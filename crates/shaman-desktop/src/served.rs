@@ -3135,3 +3135,119 @@ fn changing_and_resetting_a_setting_round_trips_through_the_server_and_updates_t
     served.close();
     drop(server);
 }
+
+#[test]
+fn renaming_choosing_icon_and_deleting_a_session_round_trip_through_the_server() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-e17-dialogs"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let ws = workspace(&holder);
+
+    let session_id = tokio.block_on(server.begin(&ws, "Original title"));
+    let mut served = Served::on(&server);
+
+    let session_ref = SessionReference::new(Default::default(), session_id);
+    let row = crate::sessions::key_of(&session_ref);
+    served.until("the Session is listed", |rt| find(rt, &row));
+    press(&mut served.rt, &row);
+    served.until("the Session opens", |rt| {
+        rt.state.model.open().snapshot().map(|_| ())
+    });
+
+    // 1. Rename via pressing the band's Title, typing a new Title, and pressing Return.
+    press(&mut served.rt, "band-title");
+    served.until("Rename dialog opens", |rt| find(rt, "rename-dialog"));
+    served.rt.update(|w, _| {
+        w.dialogs.rename_edit = rune::TextEdit::new("Renamed live");
+        w.dialogs.rename_edit.focused = true;
+        w.dialogs.rename.set_text("Renamed live");
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.until("Rename commits and updates band Title", |rt| {
+        (find(rt, "rename-dialog").is_none() && text_of(rt, "band-title") == "Renamed live")
+            .then_some(())
+    });
+
+    // 2. Choose an Icon via the row's menu and verify the band displays it.
+    let (rx, ry) = served.rt.find(&row).expect("row position");
+    served.rt.secondary_down(rx, ry);
+    served.rt.secondary_up(rx, ry);
+    served.pump();
+    press(&mut served.rt, "row-menu-icon");
+    served.until("Icon Picker opens", |rt| find(rt, "icon-picker-dialog"));
+    press(&mut served.rt, &crate::dialogs::icon::cell_key("md-bug"));
+    let bug_glyph = shaman_icons::glyph("md-bug").unwrap().to_string();
+    served.until("Icon update lands on band-icon", |rt| {
+        find(rt, "band-icon")
+            .filter(|_| text_of(rt, "band-icon") == bug_glyph)
+            .map(|_| ())
+    });
+
+    // 3. While the initial Turn is still Working, Delete is dimmed and opens no dialog.
+    let script = served.until("the Session's Provider starts", |_| server.script());
+    served.until("Session reads as Working", |rt| {
+        rt.state.model.open_session_is_working().then_some(())
+    });
+    served.rt.update(|w, _| {
+        w.open_palette();
+    });
+    served.pump();
+    press(
+        &mut served.rt,
+        &crate::palette::palette_row_key(
+            shaman_client_model::commands::SemanticCommandId::SessionDelete,
+        ),
+    );
+    served.pump();
+    assert!(
+        find(&served.rt, "delete-dialog").is_none(),
+        "Delete never opens while the Session is Working"
+    );
+    served.rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    served.pump();
+
+    // Once the Turn completes, Delete opens the confirm dialog and removes the Session on the Server.
+    say(&script, [ProviderEvent::TurnCompleted {}]);
+    served.until("the Turn settles idle", |rt| {
+        (!rt.state.model.open_session_is_working()).then_some(())
+    });
+    served.rt.update(|w, _| {
+        w.open_palette();
+    });
+    served.pump();
+    press(
+        &mut served.rt,
+        &crate::palette::palette_row_key(
+            shaman_client_model::commands::SemanticCommandId::SessionDelete,
+        ),
+    );
+    served.until("Delete confirm dialog opens", |rt| {
+        find(rt, "delete-dialog")
+    });
+    assert!(text_of(&served.rt, "delete-dialog-prompt").contains("Renamed live"));
+    served.rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    served.rt.frame(1.0 / 60.0);
+    served.rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    served.until("Session is deleted and window returns to Landing", |rt| {
+        (find(rt, "delete-dialog").is_none()
+            && find(rt, &row).is_none()
+            && rt.state.model.open().route().is_none())
+        .then_some(())
+    });
+
+    served.close();
+    drop(server);
+}

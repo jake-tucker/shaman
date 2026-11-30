@@ -1558,7 +1558,7 @@ fn remote_becoming_unreachable_while_picker_open_shows_single_banner_after_grace
 
 #[test]
 fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_cleanly() {
-    // 1. Unbuilt known bare & text-taking slash commands (/context, /rename ..., /move ...)
+    // 1. Unbuilt known bare & text-taking slash commands (/context, /move ...)
     // never fall through as literal user Prompts; /compact dispatches CompactSession cleanly.
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let _ = asked(&mut replies);
@@ -1582,7 +1582,7 @@ fn slash_commands_handle_unbuilt_unreachable_grace_and_provisional_session_clean
     );
     let _ = asked(&mut replies);
 
-    for unbuilt in ["/context", "/rename New title", "/move /tmp"] {
+    for unbuilt in ["/context", "/move /tmp"] {
         rt.state.composer.text.clear();
         rt.update(|w, _| {
             let key = w.model.draft_in_view();

@@ -196,6 +196,7 @@ impl Window {
         self.replier = None;
         self.restart.clear();
         self.settings.close_and_clear();
+        let _ = self.dialogs.close_all();
         self.pictures.clear_in_flight();
         self.model.note_run_ended();
         // A start that launched a Server and then failed asked for an instance that will not answer.
@@ -445,6 +446,48 @@ impl Window {
                 self.handle_setting_mutation_failed(tx, request_id);
                 return Vec::new();
             }
+            RuntimeEvent::TitleProposalOffered {
+                opening_id,
+                offered,
+            } => {
+                self.land_title_proposal_offer(opening_id, offered);
+                return Vec::new();
+            }
+            RuntimeEvent::TitleProposed { request_id, result } => {
+                self.land_title_proposal(request_id, result);
+                return Vec::new();
+            }
+            RuntimeEvent::SessionTitleSaved { session } => {
+                self.land_session_title_saved(&session);
+                return Vec::new();
+            }
+            RuntimeEvent::SessionTitleSetFailed { session, error } => {
+                self.land_session_title_failed(&session, error);
+                return Vec::new();
+            }
+            RuntimeEvent::SessionDeleted { session } => {
+                self.land_session_deleted(&session);
+                return Vec::new();
+            }
+            RuntimeEvent::SessionDeletionFailed {
+                session,
+                code,
+                error,
+            } => {
+                self.land_session_deletion_failed(&session, code, error);
+                return Vec::new();
+            }
+            RuntimeEvent::SessionIconSet { .. } | RuntimeEvent::WorkspaceIconSet { .. } => {
+                return Vec::new();
+            }
+            RuntimeEvent::SessionIconSetFailed { error, .. } => {
+                self.land_session_icon_failed(error);
+                return Vec::new();
+            }
+            RuntimeEvent::WorkspaceIconSetFailed { origin, error, .. } => {
+                self.land_workspace_icon_failed(&origin, error);
+                return Vec::new();
+            }
             RuntimeEvent::CheckoutPrepared {
                 attempt,
                 prompt_id,
@@ -547,6 +590,21 @@ impl Window {
 
     /// Updates the Sidebar's listing and reachability tracking for one Origin's catalog event.
     fn take_sidebar_catalog_event(&mut self, origin: &Outlook, event: &ManagedEvent) {
+        match event {
+            ManagedEvent::SessionTitleChanged(changed) => {
+                self.note_session_title_changed(
+                    &SessionReference::new(origin.clone(), changed.session_id),
+                    &changed.title,
+                );
+            }
+            ManagedEvent::SessionDeleted(deleted) => {
+                self.note_session_deleted_in_dialogs(&SessionReference::new(
+                    origin.clone(),
+                    deleted.session_id,
+                ));
+            }
+            _ => {}
+        }
         let sidebar = self.model.sidebar_mut();
         match event {
             ManagedEvent::Recovering(_) => sidebar.mark_origin_recovering(origin.clone()),
@@ -576,6 +634,21 @@ impl Window {
             self.settings.clear_transient();
         }
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
+        match &event {
+            ManagedEvent::SessionTitleChanged(changed) => {
+                self.note_session_title_changed(
+                    &SessionReference::new(Outlook::Local, changed.session_id),
+                    &changed.title,
+                );
+            }
+            ManagedEvent::SessionDeleted(deleted) => {
+                self.note_session_deleted_in_dialogs(&SessionReference::new(
+                    Outlook::Local,
+                    deleted.session_id,
+                ));
+            }
+            _ => {}
+        }
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
@@ -664,6 +737,9 @@ impl Window {
         {
             self.sidebar.unreachable_menu = None;
         }
+        if let Some(ask) = self.dialogs.cleanup_origin(origin) {
+            self.reply(vec![ask]);
+        }
         self.resolution.remove_deferred_remote(origin);
         if self
             .composing
@@ -699,6 +775,9 @@ impl Window {
             self.palette.search.focused = false;
             self.palette.search = rune::TextEdit::new("");
             self.model.command_palette_mut().close();
+        }
+        if let Some(ask) = self.dialogs.close_all() {
+            asks.push(ask);
         }
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
@@ -768,6 +847,7 @@ impl Window {
                 renames.apply_draft_key(composing);
             }
             self.diffs.rename_origins(&renames);
+            self.dialogs.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
             && let Some(session) = &outlook_renamed.open_session
@@ -965,6 +1045,9 @@ impl Window {
         self.withdrawn_on_focus = None;
         self.leave_aside();
         self.model.close_subagent_picker();
+        if let Some(ask) = self.dialogs.close_all() {
+            self.reply(vec![ask]);
+        }
         self.sidebar.choosing_scope = false;
         self.sidebar.menu = None;
         self.sidebar.unreachable_menu = None;
@@ -1153,6 +1236,7 @@ impl Window {
                 && !self.model.subagent_picker().is_open()
                 && !self.aside_focused
                 && !self.restart_dialog_open()
+                && !self.dialogs.is_open()
                 && !self.settings.is_open()
                 && !self.viewer_open()
             {
@@ -1209,24 +1293,27 @@ impl Window {
                     .say("Wait for the session to open before choosing a model".to_owned());
                 return;
             }
-            let ran = if let Some((SemanticCommandId::SessionCompact, instructions)) =
-                slash_text_invocation(&written)
-            {
-                let context = CommandContext {
-                    compaction_refusal: ctx.compaction_refusal,
-                    provider_name: ctx.provider_name.map(str::to_owned),
-                    in_sidekick_workspace: ctx.in_sidekick_workspace,
-                };
-                self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
-                    SemanticSessionCommand {
-                        id: SemanticCommandId::SessionCompact,
-                        subject: instructions.map_or(CommandSubject::View, CommandSubject::Text),
-                        context,
-                    },
-                )));
-                true
-            } else {
-                self.run_command(target, tx)
+            let ran = match slash_text_invocation(&written) {
+                Some((SemanticCommandId::SessionCompact, instructions)) => {
+                    let context = CommandContext {
+                        compaction_refusal: ctx.compaction_refusal,
+                        provider_name: ctx.provider_name.map(str::to_owned),
+                        in_sidekick_workspace: ctx.in_sidekick_workspace,
+                    };
+                    self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(
+                        SemanticSessionCommand {
+                            id: SemanticCommandId::SessionCompact,
+                            subject: instructions
+                                .map_or(CommandSubject::View, CommandSubject::Text),
+                            context,
+                        },
+                    )));
+                    true
+                }
+                Some((SemanticCommandId::SessionRename, written_title)) => {
+                    self.open_rename_dialog_for_open_session(written_title)
+                }
+                _ => self.run_command(target, tx),
             };
             if ran {
                 self.model.drafts_mut().draft_mut(key.clone()).clear();
@@ -1235,7 +1322,7 @@ impl Window {
                 }
             }
             // Never fall through to `self.submit(delivery)` for a matched known slash command: an unbuilt command
-            // (such as `/context`, `/rename ...`, or `/move ...`) must never be sent on as a literal user Prompt.
+            // (such as `/context` or `/move ...`) must never be sent on as a literal user Prompt.
             return;
         }
         if let Some(name) = unknown_slash_command(&written) {
@@ -1276,6 +1363,9 @@ impl Window {
     /// keyboard focus with the main view's foot surface.
     fn close_sheets_and_pickers(&mut self) {
         self.cancel_restart_dialog();
+        if let Some(ask) = self.dialogs.close_all() {
+            self.reply(vec![ask]);
+        }
         self.settings.close();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();

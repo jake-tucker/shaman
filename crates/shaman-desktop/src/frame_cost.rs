@@ -299,3 +299,31 @@ fn snapshot_last_settled(snapshot: &SessionSnapshot) -> String {
     let message = &snapshot.messages[snapshot.messages.len() - 3];
     UnitKey::Message(message.id).to_string()
 }
+
+#[test]
+#[ignore = "a timing harness that gates nothing; run it by hand from a release build"]
+fn icon_picker_frame_cost() {
+    let mut rt = opened().rt;
+    crate::testing::pose(&mut rt, "icon-picker");
+    let count = shaman_icons::entries().len();
+    let mut open_costs = Vec::new();
+    for _ in 0..30 {
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        });
+        open_costs.push(frame(&mut rt, FRAME));
+    }
+    let mut filter_costs = Vec::new();
+    for query in ["b", "bu", "bug", "bu", "b", ""] {
+        let q = query.to_owned();
+        rt.update(move |w, _| {
+            w.dialogs.icon_search = rune::TextEdit::new(&q);
+            w.dialogs.icon.set_query(&q);
+        });
+        filter_costs.push(frame(&mut rt, FRAME));
+    }
+    println!("## Icon Picker ({count} glyphs) frame cost, headless\n");
+    println!("- stepping through the full grid: {}", spread(open_costs));
+    println!("- narrowing and clearing search: {}", spread(filter_costs));
+}

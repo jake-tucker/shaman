@@ -138,11 +138,22 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// Keys while the Sidebar's search box holds focus: list keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a Mac alone) move the
-/// highlighted row, `PageUp`/`PageDown` page, and `Return` opens the highlighted row and returns the keys to the
-/// composer. `Menu` and `Shift+F10` are left to Rune, which opens the active descendant row's context menu.
+/// highlighted row, `PageUp`/`PageDown` page, `Return` opens the highlighted row and returns the keys to the
+/// composer, and `⌘D` / `Ctrl+D` asks to delete the highlighted row. `Menu` and `Shift+F10` are left to Rune, which
+/// opens the active descendant row's context menu.
 fn sidebar_search_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.model.key_surface() != KeySurface::Sidebar {
         return false;
+    }
+    if crate::chords::matches(
+        window.platform,
+        ev,
+        shaman_client_model::chord::Chord::primary('d'),
+    ) {
+        if !tx.key_repeat() {
+            let _ = window.delete_highlighted_sidebar_row();
+        }
+        return true;
     }
     if let Some(step) = list_step(window.platform, ev) {
         window.step_sidebar_highlight(step.delta(), tx);

@@ -509,19 +509,23 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
     rt.update(|w, _| w.model.close_subagent_picker());
     settle(&mut rt);
 
-    // Row menu Settle for a Remote's row is disabled where it stands.
+    // Row menu mutating items (Settle, Rename, Choose icon, Delete) for a Remote's row are disabled where they stand.
     rt.update({
         let parent_ref = parent_ref.clone();
         move |w, _| {
             w.sidebar.menu = Some(crate::sessions::RowMenu {
                 session: parent_ref,
                 settled: false,
+                unreadable: false,
                 at: (100.0, 120.0),
             });
         }
     });
     settle(&mut rt);
     assert!(is_disabled(&rt, "row-menu-settle"));
+    assert!(is_disabled(&rt, "row-menu-rename"));
+    assert!(is_disabled(&rt, "row-menu-icon"));
+    assert!(is_disabled(&rt, "row-menu-delete"));
     rt.update(|w, _| w.sidebar.menu = None);
     settle(&mut rt);
 

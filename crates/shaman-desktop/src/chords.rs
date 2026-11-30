@@ -254,6 +254,14 @@ impl Window {
         if ev.key == RuneKey::Escape {
             return self.handle_escape(tx);
         }
+        if self.model.key_surface() == KeySurface::Sidebar
+            && matches(self.platform, ev, Chord::primary('d'))
+        {
+            if !tx.key_repeat() {
+                let _ = self.delete_highlighted_sidebar_row();
+            }
+            return true;
+        }
         pressed(self.platform, ev).is_some_and(|id| self.run_command(id, tx))
     }
 
@@ -378,6 +386,8 @@ impl Window {
                     false
                 }
             }
+            SemanticCommandId::SessionRename => self.open_rename_dialog_for_open_session(None),
+            SemanticCommandId::SessionDelete => self.open_delete_dialog_for_open_session(),
             SemanticCommandId::SessionCompact
             | SemanticCommandId::TranscriptFoldsToggle
             | SemanticCommandId::TranscriptGroupsToggle => {

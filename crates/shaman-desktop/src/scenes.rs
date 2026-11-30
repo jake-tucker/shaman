@@ -214,7 +214,29 @@ pub(crate) const SCENES: &[Scene] = &[
         w.sidebar.menu = Some(crate::sessions::RowMenu {
             session: rows[1].clone(),
             settled: false,
+            unreadable: false,
             at: (140.0, 220.0),
+        });
+    }),
+    // The menu a secondary press opened on a Working Session: Delete is dimmed with its reason.
+    ("sidebar-menu-working", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Detailed);
+        w.sidebar.menu = Some(crate::sessions::RowMenu {
+            session: rows[0].clone(),
+            settled: false,
+            unreadable: false,
+            at: (140.0, 160.0),
+        });
+    }),
+    // The menu a secondary press opened on an unreadable row: Delete alone.
+    ("sidebar-menu-unreadable", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Detailed);
+        let unreadable = rows.last().expect("unreadable row").clone();
+        w.sidebar.menu = Some(crate::sessions::RowMenu {
+            session: unreadable,
+            settled: false,
+            unreadable: true,
+            at: (140.0, 420.0),
         });
     }),
     // The Sidebar turned toward a paired Remote: the selector reads "studio › All workspaces", the listing is
@@ -1049,6 +1071,65 @@ pub(crate) const SCENES: &[Scene] = &[
         }));
         w.settings.narrow_preview = true;
         w.settings.pose_open();
+    }),
+    // Rename dialog open over the open Session, with character count and "Derive a title" offered.
+    ("rename-dialog", |w| {
+        working(w, Platform::current());
+        let session = w.model.open().reference().expect("open session").clone();
+        w.open_rename_dialog(session, None);
+        w.land_title_proposal_offer(1, true);
+    }),
+    // Rename dialog showing a save failure inside it.
+    ("rename-dialog-error", |w| {
+        working(w, Platform::current());
+        let session = w.model.open().reference().expect("open session").clone();
+        w.open_rename_dialog(session.clone(), None);
+        w.land_title_proposal_offer(1, true);
+        let _ = w.dialogs.rename.save();
+        w.land_session_title_failed(
+            &session,
+            "Could not reach the server to rename this session".to_owned(),
+        );
+    }),
+    // Delete confirm dialog open over an idle Session, naming it by Title with keys starting on "Cancel".
+    ("delete-dialog", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Detailed);
+        w.open_delete_dialog(rows[1].clone());
+    }),
+    // Delete confirm dialog after the Session began working while the dialog stood open: refusal in a line of its own.
+    ("delete-dialog-working", |w| {
+        let rows = sidebar(w, SidebarRowDensity::Detailed);
+        let target = rows[1].clone();
+        w.open_delete_dialog(target.clone());
+        w.model.sidebar_mut().take_catalog_event(
+            &target.origin,
+            &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
+                shaman_protocol::SessionWorkingChanged {
+                    session_id: target.session_id,
+                    working_since: Some(shaman_protocol::SessionTimestamp(10)),
+                },
+            ),
+            true,
+        );
+    }),
+    // Icon Picker open over the open Session with the full Icon Catalog grid in its two groups.
+    ("icon-picker", |w| {
+        working(w, Platform::current());
+        let session = w.model.open().reference().expect("open session").clone();
+        w.open_session_icon_picker(session);
+    }),
+    // Workspace Picker with the secondary-press menu open on a Workspace row ("Choose icon" and "Edit description").
+    ("workspace-row-menu", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        fixtures::landing_in_repository(w);
+        pose_workspace_picker(w);
+        if let Some((_, workspace_id)) = w.model.workspace_picker().selected_target() {
+            w.pickers.workspace_menu = Some(crate::pickers::WorkspaceRowMenu {
+                workspace_id,
+                at: (540.0, 340.0),
+            });
+        }
     }),
 ];
 

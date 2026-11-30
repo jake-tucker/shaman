@@ -63,6 +63,7 @@ pub(crate) fn stilled_dot(diameter: f32, kit: &Kit) -> El {
 
 /// Shared data extracted once for both [`composer_banner`] and [`dialog_banner`].
 struct BannerReading {
+    origin: shaman_protocol::Outlook,
     summary: String,
     detail: Option<String>,
     login_relay: Option<String>,
@@ -71,9 +72,9 @@ struct BannerReading {
 
 fn banner_reading(window: &Window) -> Option<BannerReading> {
     let remote = window.model.unreachable_remote()?;
-    let outlook = window.model.outlook();
+    let outlook = window.model.outlook().clone();
     let reason = remote.recovery.unreachable.as_ref();
-    let retrying = window.model.is_origin_retrying(outlook);
+    let retrying = window.model.is_origin_retrying(&outlook);
     let summary = summary_text(remote.name, reason);
     let detail = reason.and_then(unreachable_reason_actionable_in_full);
     let login_relay = match reason {
@@ -81,6 +82,36 @@ fn banner_reading(window: &Window) -> Option<BannerReading> {
         _ => None,
     };
     Some(BannerReading {
+        origin: outlook,
+        summary,
+        detail,
+        login_relay,
+        retrying,
+    })
+}
+
+/// Banner reading for an arbitrary `origin` (used by dialogs targeting a
+/// Session or Workspace on a Remote other than the current Outlook, e.g. from
+/// an Everywhere listing).
+fn banner_reading_for_origin(
+    window: &Window,
+    origin: &shaman_protocol::Outlook,
+) -> Option<BannerReading> {
+    if origin == window.model.outlook() {
+        return banner_reading(window);
+    }
+    let name = origin.remote_name()?;
+    let recovery = window.model.connection().presented_recovery(origin)?;
+    let reason = recovery.unreachable.as_ref();
+    let retrying = window.model.is_origin_retrying(origin);
+    let summary = summary_text(name, reason);
+    let detail = reason.and_then(unreachable_reason_actionable_in_full);
+    let login_relay = match reason {
+        Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
+        _ => None,
+    };
+    Some(BannerReading {
+        origin: origin.clone(),
         summary,
         detail,
         login_relay,
@@ -96,6 +127,7 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
     let reading = banner_reading(window)?;
     let action = action_button(
         UNREACHABLE_ACTION_KEY,
+        reading.origin,
         reading.login_relay,
         reading.retrying,
         kit,
@@ -155,9 +187,20 @@ pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
 /// Inline unreachable notice drawn inside an open modal dialog (Workspace Picker, Worktree Selector, Directory
 /// Browser, or future pickers) when the Outlook's Remote stops answering while the dialog stands open.
 pub(crate) fn dialog_banner(window: &Window, dialog_prefix: &str, kit: &Kit) -> Option<El> {
-    let reading = banner_reading(window)?;
+    dialog_banner_for_origin(window, window.model.outlook(), dialog_prefix, kit)
+}
+
+/// Inline unreachable notice drawn inside an open modal dialog targeting `origin` when `origin` stops answering.
+pub(crate) fn dialog_banner_for_origin(
+    window: &Window,
+    origin: &shaman_protocol::Outlook,
+    dialog_prefix: &str,
+    kit: &Kit,
+) -> Option<El> {
+    let reading = banner_reading_for_origin(window, origin)?;
     let action = action_button(
         format!("{dialog_prefix}-unreachable-action"),
+        reading.origin,
         reading.login_relay,
         reading.retrying,
         kit,
@@ -209,6 +252,7 @@ pub(crate) fn dialog_banner(window: &Window, dialog_prefix: &str, kit: &Kit) -> 
 /// `"Trying…"` (disabled) while an explicit retry is in flight, or `"Try again"`.
 fn action_button(
     key: impl Into<String>,
+    origin: shaman_protocol::Outlook,
     login_relay: Option<String>,
     retrying: bool,
     kit: &Kit,
@@ -236,7 +280,13 @@ fn action_button(
         Button::new(TRY_AGAIN)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .on_press(Window::retry_unreachable_outlook)
+            .on_press(move |window: &mut Window| {
+                if origin == *window.model.outlook() {
+                    window.retry_unreachable_outlook();
+                } else {
+                    window.retry_unreachable_origin(origin.clone());
+                }
+            })
             .build(kit)
             .key(key)
             .preserve_focus_on_press(true)
@@ -264,6 +314,24 @@ impl Window {
     /// Copies `shaman relay login <relay>` to the system clipboard, as `"Copy login command"` asks.
     pub(crate) fn copy_relay_login_command(&mut self, tx: &mut Tx, relay: &str) {
         self.services.clipboard.copy(tx, relay_login_command(relay));
+    }
+
+    /// Refuses an act bound for `origin` when `origin` is an Unreachable Remote, ending any remaining 1-second grace
+    /// and saying why on the composer line.
+    pub(crate) fn refuse_origin_if_unreachable(
+        &mut self,
+        origin: &shaman_protocol::Outlook,
+    ) -> bool {
+        if !crate::sessions::is_origin_unreachable(self, origin) {
+            return false;
+        }
+        self.model.present_recovery_now(origin);
+        if let Some(refusal) = self.model.connection().unreachable_refusal(origin) {
+            self.model.say(refusal);
+        } else if let Some(name) = origin.remote_name() {
+            self.model.say(format!("{name} is unreachable"));
+        }
+        true
     }
 
     /// Refuses an act bound for the current Outlook when it is an Unreachable Remote.

@@ -1,7 +1,8 @@
-//! The menu a secondary press opens on a Session's row: Open, then Settle or Unsettle as the row's Session stands.
-//! Rename, Choose icon and Delete join it with their dialogs (#884); all four are disabled where they stand when the
-//! row's Remote is Unreachable (while Open stays enabled so the reader can open the waiting view). No entry opens a
-//! second window.
+//! The menu a secondary press opens on a Session's row: Open, then Settle or Unsettle, Rename, Choose icon, and
+//! Delete. An unreadable row's menu offers Delete alone. All four mutating items (Settle, Rename, Choose icon, Delete)
+//! are disabled where they stand when the row's Remote is Unreachable (while Open stays enabled so the reader can open
+//! the waiting view), and Delete is dimmed with its reason on a Working Session (or Subagent). No entry opens a second
+//! window.
 //!
 //! A secondary press on an `[unreachable]` Remote row opens its own menu offering `"Copy login command"` when a Relay
 //! needs a login, or `"Try again"` otherwise.
@@ -23,38 +24,78 @@ pub(super) fn rows(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) ->
     });
     let mut built = context_menu("row-menu", list, point)
         .label("Session")
-        .min_width(200.0)
+        .min_width(220.0)
         // The menu dismissed, by Escape or a press outside it; the window's own close is nothing of this.
         .on_close_tx(|window: &mut Window, _| window.sidebar.menu = None);
     if let Some(menu) = menu {
-        let open = menu.session.clone();
-        let settle = menu.session.clone();
-        let settled = !menu.settled;
-        // Every mutating row action (Settle, and Rename / Choose icon / Delete in #884) is disabled where it stands
-        // when the row belongs to an Unreachable Remote.
         let remote_unreachable = is_origin_unreachable(window, &menu.session.origin);
-        built = built
-            .item(MenuItem::new(words::OPEN).key("row-menu-open").on_select(
-                move |window: &mut Window| {
-                    window.sidebar.menu = None;
-                    window.panes.sidebar.end_peek();
-                    window.sidebar.search.focused = false;
-                    window.open_session(open.clone());
-                },
-            ))
-            .separator()
-            .item(
-                MenuItem::new(if menu.settled {
-                    words::UNSETTLE
-                } else {
-                    words::SETTLE
-                })
-                .key("row-menu-settle")
-                .disabled(remote_unreachable)
-                .on_select(move |window: &mut Window| {
-                    window.settle_session(settle.clone(), settled);
-                }),
-            );
+        let delete_refusal = window.model.delete_session_refusal(&menu.session);
+        let delete_disabled = remote_unreachable || delete_refusal.is_some();
+        let delete_session = menu.session.clone();
+        let mut delete_item = MenuItem::new(words::DELETE)
+            .key("row-menu-delete")
+            .danger(true)
+            .disabled(delete_disabled);
+        if let Some(reason) = delete_refusal {
+            delete_item = delete_item.description(reason);
+        } else if !remote_unreachable {
+            delete_item = delete_item.on_select(move |window: &mut Window| {
+                window.sidebar.menu = None;
+                window.open_delete_dialog(delete_session.clone());
+            });
+        }
+
+        if menu.unreadable {
+            built = built.item(delete_item);
+        } else {
+            let open = menu.session.clone();
+            let settle = menu.session.clone();
+            let rename = menu.session.clone();
+            let icon = menu.session.clone();
+            let settled = !menu.settled;
+            built = built
+                .item(MenuItem::new(words::OPEN).key("row-menu-open").on_select(
+                    move |window: &mut Window| {
+                        window.sidebar.menu = None;
+                        window.panes.sidebar.end_peek();
+                        window.sidebar.search.focused = false;
+                        window.open_session(open.clone());
+                    },
+                ))
+                .separator()
+                .item(
+                    MenuItem::new(if menu.settled {
+                        words::UNSETTLE
+                    } else {
+                        words::SETTLE
+                    })
+                    .key("row-menu-settle")
+                    .disabled(remote_unreachable)
+                    .on_select(move |window: &mut Window| {
+                        window.settle_session(settle.clone(), settled);
+                    }),
+                )
+                .item(
+                    MenuItem::new(words::RENAME)
+                        .key("row-menu-rename")
+                        .disabled(remote_unreachable)
+                        .on_select(move |window: &mut Window| {
+                            window.sidebar.menu = None;
+                            window.open_rename_dialog(rename.clone(), None);
+                        }),
+                )
+                .item(
+                    MenuItem::new(words::CHOOSE_ICON)
+                        .key("row-menu-icon")
+                        .disabled(remote_unreachable)
+                        .on_select(move |window: &mut Window| {
+                            window.sidebar.menu = None;
+                            window.open_session_icon_picker(icon.clone());
+                        }),
+                )
+                .separator()
+                .item(delete_item);
+        }
     }
     let with_row_menu = built.build(kit, layer).w_full().grow(1.0).min_h(0.0);
 

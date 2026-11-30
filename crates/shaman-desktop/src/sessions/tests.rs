@@ -460,20 +460,15 @@ fn secondary_press(rt: &mut Runtime<Window>, key: &str) {
 }
 
 #[test]
-fn a_secondary_press_on_a_row_offers_open_and_settle_and_each_does_what_it_says() {
+fn a_secondary_press_on_a_row_offers_open_settle_rename_icon_and_delete() {
     let (mut rt, mut replies) = running_posed("sidebar-detailed");
     let second = active(&rt)[1].clone();
     secondary_press(&mut rt, &key_of(&second));
     assert_eq!(said(&rt, "row-menu-open"), words::OPEN);
     assert_eq!(said(&rt, "row-menu-settle"), words::SETTLE);
-    for absent in ["Rename", "Choose icon", "Delete"] {
-        assert!(
-            !rt.elements().iter().any(|element| {
-                element.text.as_deref() == Some(absent) || element.label.as_deref() == Some(absent)
-            }),
-            "{absent} joins with its dialog"
-        );
-    }
+    assert_eq!(said(&rt, "row-menu-rename"), words::RENAME);
+    assert_eq!(said(&rt, "row-menu-icon"), words::CHOOSE_ICON);
+    assert_eq!(said(&rt, "row-menu-delete"), words::DELETE);
     press(&mut rt, "row-menu-settle");
     settle(&mut rt);
     assert!(rt.state.sidebar.menu.is_none(), "the menu closes");
@@ -507,15 +502,26 @@ fn a_settled_row_offers_unsettle() {
 }
 
 #[test]
-fn an_unreadable_row_offers_nothing_and_opens_nothing() {
+fn an_unreadable_row_offers_delete_alone_and_opens_nothing() {
     let mut rt = posed("sidebar-detailed");
     let unreadable = active(&rt).last().cloned().expect("the unreadable row");
     let opened = rt.state.model.open().route().cloned();
-    secondary_press(&mut rt, &key_of(&unreadable));
-    assert!(rt.state.sidebar.menu.is_none());
-    assert!(find(&rt, "row-menu-open").is_none());
     press(&mut rt, &key_of(&unreadable));
     assert_eq!(rt.state.model.open().route().cloned(), opened);
+    secondary_press(&mut rt, &key_of(&unreadable));
+    assert!(rt.state.sidebar.menu.is_some());
+    assert_eq!(said(&rt, "row-menu-delete"), words::DELETE);
+    for absent in [
+        "row-menu-open",
+        "row-menu-settle",
+        "row-menu-rename",
+        "row-menu-icon",
+    ] {
+        assert!(
+            find(&rt, absent).is_none(),
+            "unreadable row must not offer {absent}"
+        );
+    }
 }
 
 #[test]

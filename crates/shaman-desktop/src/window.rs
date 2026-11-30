@@ -105,6 +105,8 @@ pub(crate) struct Window {
     pub(crate) sidebar: sessions::Sidebar,
     /// What the window holds of its pickers beside the shared model's state: their text editors and row menu.
     pub(crate) pickers: crate::pickers::Pickers,
+    /// What the window holds of the Rename, Delete, and Icon Picker dialogs.
+    pub(crate) dialogs: crate::dialogs::SessionDialogs,
     /// What the window holds of the Command Palette beside the shared model's state: its search field and saved focus.
     pub(crate) palette: crate::palette::PaletteViewState,
     /// What the window holds of the desktop app's settings view: whether the sheet is open, which row holds focus, and
@@ -230,6 +232,7 @@ impl Window {
             approval_focused: None,
             sidebar: sessions::Sidebar::default(),
             pickers: crate::pickers::Pickers::default(),
+            dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
             titled: false,
@@ -272,13 +275,15 @@ impl Window {
         }
     }
 
-    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, the
-    /// settings view, the picture viewer, or the Command Palette) currently stands over the main view.
+    /// Whether a modal overlay (the reconnect overlay, the Restart dialog, the Diff Sheet, a picker dialog, a
+    /// Session/Icon dialog, the settings view, the picture viewer, or the Command Palette) currently stands over the
+    /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
+            || self.dialogs.is_open()
             || self.settings.is_open()
             || self.viewer_open()
             || self.model.command_palette().is_open()
@@ -460,6 +465,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
     if !matches!(window.server, ServerStanding::Attached)
         || window.reconnect_overlay_open()
         || window.restart_dialog_open()
+        || window.dialogs.is_open()
         || window.settings.is_open()
         || window.viewer_open()
     {
@@ -626,6 +632,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::palette::view(window, kit, &mut layer);
             diff_sheet::view(window, &styles, &mut layer);
             crate::pickers::view(window, kit, &mut layer);
+            crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             restart::view(window, kit, &mut layer);

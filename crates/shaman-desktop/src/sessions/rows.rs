@@ -633,7 +633,12 @@ fn pressed(said: &Said, built: El, kit: &Kit) -> El {
         built = built.border(1.0, kit.c.border_focus);
     }
     if said.unreadable {
-        return built.role("listitem").opacity(0.6);
+        let menu = said.reference.clone();
+        return built.role("listitem").opacity(0.6).on_secondary_press(
+            move |window: &mut Window, press: PointerPress, _: &mut Tx| {
+                window.open_row_menu(menu.clone(), press);
+            },
+        );
     }
     let opens = said.reference.clone();
     let menu = said.reference.clone();

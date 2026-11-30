@@ -32,6 +32,9 @@ pub(crate) const BROWSE: &str = "Browse directories…";
 /// What the button and menu entry to edit a Workspace's Description read.
 pub(crate) const EDIT_DESCRIPTION: &str = "Edit description";
 
+/// What the menu entry to choose a Workspace's Icon reads.
+pub(crate) const CHOOSE_ICON: &str = "Choose icon";
+
 /// Draws the Workspace Picker (or its Description editor while open) into `layer`.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let picker = window.model.workspace_picker();
@@ -394,7 +397,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         })
         .child(list_content);
 
-    let list_with_menu = row_menu(window, scrollable_list, kit, layer);
+    let mut menu_layer = Vec::new();
+    let list_with_menu = row_menu(window, scrollable_list, kit, &mut menu_layer);
     body.push(list_with_menu);
 
     let footer = if picker.selected_target().is_some() {
@@ -458,9 +462,11 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         kit,
         layer,
     );
+    // Keep the Workspace row's context menu above the dialog's own scrim and panel so pointer presses reach it.
+    layer.extend(menu_layer);
 }
 
-/// Wraps the Workspace Picker list with the secondary-press context menu ("Edit description").
+/// Wraps the Workspace Picker list with the secondary-press context menu ("Choose icon" and "Edit description").
 fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
     let menu = window.pickers.workspace_menu.as_ref();
     let point = menu.map(|menu| PointerPress {
@@ -473,21 +479,38 @@ fn row_menu(window: &Window, list: El, kit: &Kit, layer: &mut Vec<El>) -> El {
         // Dismissal through `on_close_tx`, as `sessions/menu.rs` does.
         .on_close_tx(|window: &mut Window, _| window.pickers.workspace_menu = None);
     if let Some(menu) = menu {
-        let workspace_id = menu.workspace_id.clone();
+        let icon_workspace_id = menu.workspace_id.clone();
+        let describe_workspace_id = menu.workspace_id.clone();
+        let origin = window.model.outlook().clone();
         let unreachable = window.model.outlook_is_unreachable();
-        built = built.item(
-            MenuItem::new(EDIT_DESCRIPTION)
-                .key("workspace-row-menu-describe")
-                .disabled(unreachable)
-                .on_select(move |window: &mut Window| {
-                    window.pickers.workspace_menu = None;
-                    window
-                        .model
-                        .workspace_picker_mut()
-                        .select_workspace(&workspace_id);
-                    window.open_workspace_description_editor();
-                }),
-        );
+        built = built
+            .item(
+                MenuItem::new(CHOOSE_ICON)
+                    .key("workspace-row-menu-icon")
+                    .disabled(unreachable)
+                    .on_select(move |window: &mut Window| {
+                        window.pickers.workspace_menu = None;
+                        window
+                            .model
+                            .workspace_picker_mut()
+                            .select_workspace(&icon_workspace_id);
+                        window
+                            .open_workspace_icon_picker(origin.clone(), icon_workspace_id.clone());
+                    }),
+            )
+            .item(
+                MenuItem::new(EDIT_DESCRIPTION)
+                    .key("workspace-row-menu-describe")
+                    .disabled(unreachable)
+                    .on_select(move |window: &mut Window| {
+                        window.pickers.workspace_menu = None;
+                        window
+                            .model
+                            .workspace_picker_mut()
+                            .select_workspace(&describe_workspace_id);
+                        window.open_workspace_description_editor();
+                    }),
+            );
     }
     built
         .build(kit, layer)

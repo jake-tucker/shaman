@@ -98,7 +98,7 @@ fn header(window: &Window, kit: &Kit) -> El {
         if let Some(claimed) = crate::landing::claimed(window) {
             let mut header = window.model.header_of(window.model.outlook(), &claimed);
             header.checkout = None;
-            let line = session(window, line, &header, kit);
+            let line = session(window, line, &header, kit, false);
             let making = window
                 .model
                 .working_indicator()
@@ -150,7 +150,7 @@ fn header(window: &Window, kit: &Kit) -> El {
             if window.model.is_subagent_session() {
                 subagent_trail(window, line, &header, kit)
             } else {
-                session(window, line, &header, kit)
+                session(window, line, &header, kit, true)
             }
         }
         _ => {
@@ -269,13 +269,87 @@ fn title(said: String, kit: &Kit) -> El {
 }
 
 /// The header the model reads of the open Session, laid out along the band.
-fn session(window: &Window, mut line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
+/// When `interactive` is true (a real open Session, not a Provisional Session) and its Origin is reachable, pressing
+/// the Icon opens the Icon Picker and pressing the Title opens the Rename dialog (spec E1 / E17).
+fn session(
+    window: &Window,
+    mut line: El,
+    header: &SessionHeader<'_>,
+    kit: &Kit,
+    interactive: bool,
+) -> El {
     let c = &kit.c;
+    let open_session = interactive
+        .then(|| window.model.open().reference().cloned())
+        .flatten();
+    let unreachable = window.model.unreachable_remote().is_some();
     if !header.title.is_empty() {
         if let Some(icon) = header.icon {
-            line = line.child(icons::glyph(icon, 15.0, c.icon_base).key("band-icon"));
+            if let Some(session_ref) = open_session.clone().filter(|_| !unreachable) {
+                line = line.child(
+                    kit.interactive(
+                        row()
+                            .px(3.0)
+                            .py(2.0)
+                            .radius(kit.radius.sm)
+                            .center_y()
+                            .child(icons::glyph(icon, 15.0, c.icon_base)),
+                    )
+                    .key("band-icon")
+                    .role("button")
+                    .label("Choose icon")
+                    .help("Choose icon")
+                    .preserve_focus_on_press(true)
+                    .on_press(move |window: &mut Window| {
+                        window.open_session_icon_picker(session_ref.clone());
+                    }),
+                );
+            } else {
+                line = line.child(
+                    icons::glyph(
+                        icon,
+                        15.0,
+                        if unreachable {
+                            c.icon_muted
+                        } else {
+                            c.icon_base
+                        },
+                    )
+                    .key("band-icon"),
+                );
+            }
         }
-        line = line.child(title(header.title.clone(), kit));
+        if let Some(session_ref) = open_session.filter(|_| !unreachable) {
+            let label = format!("Rename {}", header.title);
+            line = line.child(
+                kit.interactive(
+                    row()
+                        .px(4.0)
+                        .py(2.0)
+                        .radius(kit.radius.sm)
+                        .center_y()
+                        .min_w(0.0)
+                        .shrink()
+                        .child(
+                            text(header.title.clone())
+                                .font(kit.ty.body_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .min_w(0.0),
+                        ),
+                )
+                .key("band-title")
+                .role("button")
+                .label(label)
+                .help("Rename session")
+                .preserve_focus_on_press(true)
+                .on_press(move |window: &mut Window| {
+                    window.open_rename_dialog(session_ref.clone(), None);
+                }),
+            );
+        } else {
+            line = line.child(title(header.title.clone(), kit));
+        }
     }
     if let Some(begun_by) = window.model.band_begun_by() {
         line = line.child(begun_by_view(begun_by, kit));

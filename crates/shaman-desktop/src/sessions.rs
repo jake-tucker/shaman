@@ -106,11 +106,12 @@ impl Default for Sidebar {
 }
 
 /// The menu a secondary press opened on a row: the Session it was opened on, held by identity so a listing moving
-/// behind it cannot retarget what it does, whether that Session stood settled, and where the press fell.
+/// behind it cannot retarget what it does, whether that Session stood settled or unreadable, and where the press fell.
 #[derive(Clone, Debug)]
 pub(crate) struct RowMenu {
     pub(crate) session: SessionReference,
     pub(crate) settled: bool,
+    pub(crate) unreadable: bool,
     pub(crate) at: (f32, f32),
 }
 
@@ -528,22 +529,21 @@ impl Window {
             .saturating_add(SETTLED_SHELF_BATCH);
     }
 
-    /// Opens the menu a secondary press asks for on `session`'s row, at `press`. A row the Client could not read offers
-    /// nothing yet, so none opens on it.
+    /// Opens the menu a secondary press asks for on `session`'s row, at `press`. An unreadable row opens a menu
+    /// offering Delete alone.
     pub(crate) fn open_row_menu(&mut self, session: SessionReference, press: PointerPress) {
         let Some(listed) = self.model.sidebar().listed_session(&session) else {
             return;
         };
-        if listed.readable().is_none() {
-            return;
-        }
+        let unreadable = listed.readable().is_none();
         let settlement = self.settlement();
         // The shelf item acts on the row's own Session, as the TUI's does.
-        let settled = settlement.settles(listed);
+        let settled = !unreadable && settlement.settles(listed);
         self.sidebar.unreachable_menu = None;
         self.sidebar.menu = Some(RowMenu {
             session,
             settled,
+            unreadable,
             at: (press.x, press.y),
         });
     }
