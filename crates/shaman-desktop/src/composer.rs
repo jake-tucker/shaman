@@ -896,6 +896,7 @@ impl Window {
         }
         self.composer = edit;
         self.composing = Some(key);
+        self.sync_attachment_undo_baseline();
         self.composer_completion.reset();
         self.sync_composer_skills_and_completion();
         self.fetch_draft_attachment_thumbnails();

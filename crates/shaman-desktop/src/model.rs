@@ -848,6 +848,8 @@ impl Window {
             None,
             OutlookScopeUpdate::RemovedRemoteToLocal,
         );
+        self.composing = None;
+        self.hand_draft_over(crate::composer::Caret::End);
         asks.push(owed::turning(self.catalog_origins()));
         asks.push(self.resolve_outlook_landing(Outlook::Local));
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
@@ -1111,8 +1113,7 @@ impl Window {
         if *self.model.outlook() == outlook {
             return;
         }
-        let previous_outlook = self.model.outlook().clone();
-        self.abandon_uploads_for_origin(&previous_outlook);
+        self.abandon_uploads_for_draft(&DraftKey::Landing);
         let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(outlook.clone())));
         self.finish_turning_outlook_surfaces(
             outlook.clone(),
@@ -1207,6 +1208,7 @@ impl Window {
                     None,
                 )
             };
+            self.abandon_uploads_for_draft(&DraftKey::Landing);
             let turned = self.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(origin.clone())));
             self.finish_turning_outlook_surfaces(
                 origin,
@@ -1278,6 +1280,7 @@ impl Window {
     /// (including after Undo).
     pub(crate) fn composed(&mut self) {
         self.leave_aside();
+        self.reconcile_attachment_pills_after_edit();
         let was_skill_completion = self.composer_completion.is_skill_completion();
         let key = self.model.draft_in_view();
         let pill_invocations: Vec<_> = self
@@ -1298,7 +1301,8 @@ impl Window {
                     crate::composer::completion::AttachmentPillState::Uploaded {
                         attachment_id,
                     } => Some((span, attachment_id.clone(), attachment.label.clone())),
-                    crate::composer::completion::AttachmentPillState::Uploading { .. } => None,
+                    crate::composer::completion::AttachmentPillState::Uploading { .. }
+                    | crate::composer::completion::AttachmentPillState::Failed => None,
                 }
             })
             .collect();

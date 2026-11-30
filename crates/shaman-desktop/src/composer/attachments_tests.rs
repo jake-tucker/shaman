@@ -992,3 +992,453 @@ fn attachment_and_drop_veil_scenes_render_with_accessible_roles() {
         );
     }
 }
+
+fn type_text(rt: &mut Runtime<Window>, s: &str) {
+    rt.key(key_event(Key::Text(s.to_owned()), BARE));
+}
+
+fn redo_chord(platform: Platform) -> KeyEvent {
+    let mut mods = match platform {
+        Platform::Mac => CMD,
+        Platform::Windows | Platform::Linux => CTRL,
+    };
+    mods.shift = true;
+    key_event(Key::Command('z'), mods)
+}
+
+#[test]
+fn undo_after_completed_upload_preserves_full_history_and_redo() {
+    let platform = Platform::current();
+    let snapshot = idle_session("Upload undo history");
+    let (mut rt, mut replies, _) = open_session(&snapshot, platform);
+
+    type_text(&mut rt, "Check this: ");
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Check this: ");
+
+    let png = assets::solid_png(16, 16, [40, 140, 220]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let descriptor = descriptor_for(&png, "image/png", 16, 16);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor.clone(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Check this: [Image 1] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+
+    // First undo steps transparently past the synthetic relabel back to "Check this: ".
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Check this: ");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+    assert!(find(&rt, TRAY_KEY).is_none());
+
+    // Second undo continues all the way back to empty (history was not wiped).
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+
+    // Redo restores "Check this: " and then the uploaded `[Image 1] ` pill cleanly.
+    rt.key(redo_chord(platform));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Check this: ");
+
+    rt.key(redo_chord(platform));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Check this: [Image 1] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+    assert!(!button_disabled(&rt));
+    let draft_key = rt.state.model.draft_in_view();
+    assert_eq!(
+        rt.state.model.drafts().bound_attachments(&draft_key),
+        vec![descriptor.id]
+    );
+}
+
+#[test]
+fn undo_after_deleting_uploading_pill_resumes_upload_or_promotes_completed_attachment() {
+    let platform = Platform::current();
+    let snapshot = idle_session("Undo deleted upload");
+    let (mut rt, mut replies, _) = open_session(&snapshot, platform);
+
+    // Case (a1): delete uploading pill -> Undo while upload is STILL in flight.
+    let png1 = assets::solid_png(12, 12, [200, 80, 60]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png1.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste1, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let pill1_id = rt.state.composer.pills().next().unwrap().1.to_owned();
+    assert!(button_disabled(&rt));
+
+    // Delete via tray cross: Send immediately enables.
+    press(&mut rt, &tray_remove_key(&pill1_id));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+    assert!(find(&rt, TRAY_KEY).is_none());
+    assert!(!button_disabled(&rt));
+
+    // Undo while upload is still in flight: pill returns, Send disables again, Return blocks.
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Image 1 · uploading…] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+    assert!(button_disabled(&rt));
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    assert_eq!(
+        said_by(&rt, "composer-line").as_deref(),
+        Some(UPLOADING_BLOCK_MESSAGE)
+    );
+    assert!(asked(&mut replies).is_empty());
+
+    // Upload now lands: promotes pill cleanly and submits with 1 Attachment.
+    let desc1 = descriptor_for(&png1, "image/png", 12, 12);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: paste1,
+            descriptor: desc1.clone(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert!(!button_disabled(&rt));
+
+    // Clear composer via submit so we can test Case (a2) cleanly.
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let submitted1 = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                request: AdmitPromptRequest { prompt, .. },
+                ..
+            }) => Some(prompt),
+            _ => None,
+        })
+        .expect("Prompt 1 submitted");
+    assert_eq!(submitted1.attachments.len(), 1);
+    assert_eq!(submitted1.attachments[0].attachment_id, desc1.id);
+
+    // Case (a2): delete uploading pill -> upload succeeds while deleted -> Undo restores promoted `[Image 1]`.
+    let (mut rt, mut replies, _) = open_session(&snapshot, platform);
+    let png2 = assets::solid_png(14, 14, [60, 180, 90]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png2.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste2, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let pill2_id = rt.state.composer.pills().next().unwrap().1.to_owned();
+
+    press(&mut rt, &tray_remove_key(&pill2_id));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+
+    let desc2 = descriptor_for(&png2, "image/png", 14, 14);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: paste2,
+            descriptor: desc2.clone(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.composer.text, "",
+        "completed upload does not re-insert a deleted pill until Undo"
+    );
+
+    // Undo restores the pill ALREADY promoted to its final label, bound in Draft, and ready to submit.
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert!(!button_disabled(&rt));
+    assert!(find(&rt, TRAY_KEY).is_some());
+    rt.key(key_event(Key::Enter, BARE));
+    rt.frame(0.0);
+    let submitted2 = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Model(ClientTransition::AdmitPrompt {
+                request: AdmitPromptRequest { prompt, .. },
+                ..
+            }) => Some(prompt),
+            _ => None,
+        })
+        .expect("Prompt 2 submitted");
+    assert_eq!(submitted2.text, "[Image 1] ");
+    assert_eq!(submitted2.attachments.len(), 1);
+    assert_eq!(submitted2.attachments[0].attachment_id, desc2.id);
+}
+
+#[test]
+fn undo_after_failed_upload_never_resurrects_zombie_uploading_pill() {
+    let platform = Platform::current();
+    let snapshot = idle_session("Failed upload undo");
+    let (mut rt, mut replies, _) = open_session(&snapshot, platform);
+
+    type_text(&mut rt, "Before: ");
+    settle(&mut rt);
+
+    let png = assets::solid_png(8, 8, [250, 40, 40]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    assert_eq!(rt.state.composer.text, "Before: [Image 1 · uploading…] ");
+
+    // Upload fails: pill and tray vanish and composer line states the reason.
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploadFailed {
+            paste,
+            reason: "Image is corrupt".to_owned(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Before: ");
+    assert!(find(&rt, TRAY_KEY).is_none());
+
+    // Pressing Undo must NEVER resurrect the failed uploading pill; it undoes "Before: ".
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+    assert!(find(&rt, TRAY_KEY).is_none());
+
+    // Redoing must also never resurrect the failed uploading pill.
+    rt.key(redo_chord(platform));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Before: ");
+    rt.key(redo_chord(platform));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Before: ");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+    assert!(find(&rt, TRAY_KEY).is_none());
+
+    // Typing after a failing paste and then pressing Undo undoes only the typed text, never resurrecting the pill.
+    rt.paste_content(ClipboardContent::new("").with_image(ClipboardImage::from_png(png).unwrap()));
+    settle(&mut rt);
+    let (paste2, _, _) = upload_asks(&mut replies).pop().unwrap();
+    type_text(&mut rt, "after");
+    settle(&mut rt);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploadFailed {
+            paste: paste2,
+            reason: "Image is corrupt".to_owned(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Before: after");
+
+    rt.key(primary_chord(platform, 'z'));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "Before: ");
+    assert_eq!(rt.state.composer.pills().count(), 0);
+    assert!(find(&rt, TRAY_KEY).is_none());
+}
+
+#[test]
+fn outlook_turns_and_revoked_remote_reconcile_landing_and_preserve_session_uploads() {
+    let platform = Platform::Mac;
+    let local_snap = idle_session("Local session");
+    let studio = Outlook::Remote("studio".to_owned());
+    let remote_snap = {
+        let mut s = idle_session("Remote session");
+        s.session.id = shaman_protocol::SessionId::new();
+        s
+    };
+    let remote_ref = SessionReference::new(studio.clone(), remote_snap.session.id);
+
+    let crate::testing::Opened { mut rt, .. } = opened();
+    rt.update(move |w, _| w.platform = platform);
+    let mut replies = running(&mut rt);
+    let list_req = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListSessions(req)) => Some(req),
+            _ => None,
+        })
+        .expect("initial list sessions");
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionsListed {
+            request: list_req,
+            sessions: vec![fixtures::listed(&local_snap.session, &local_snap.title)],
+        },
+    );
+    land(
+        &mut rt,
+        crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+        ])),
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+
+    // 1. Start an upload on a Local Session, then turn Outlook to `studio`.
+    // Turning Outlook abandons only `DraftKey::Landing` uploads and preserves Session uploads!
+    press(&mut rt, &crate::sessions::key_of(&reference(&local_snap)));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference(&local_snap),
+            snapshot: Box::new(local_snap.clone()),
+        },
+    );
+    settle(&mut rt);
+    asked(&mut replies);
+
+    let png_session = assets::solid_png(10, 10, [10, 120, 200]);
+    rt.paste_content(
+        ClipboardContent::new("")
+            .with_image(ClipboardImage::from_png(png_session.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (session_paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    assert_eq!(rt.state.composer.text, "[Image 1 · uploading…] ");
+
+    rt.update(|w, _| w.turn_outlook(studio.clone()));
+    settle(&mut rt);
+    asked(&mut replies);
+
+    // Complete the Local Session upload while on `studio`'s Landing -> it still binds onto the Local Session draft!
+    let session_desc = descriptor_for(&png_session, "image/png", 10, 10);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: session_paste,
+            descriptor: session_desc.clone(),
+        },
+    );
+    settle(&mut rt);
+    let local_draft_key = shaman_client_model::draft::DraftKey::Session(reference(&local_snap));
+    assert_eq!(
+        rt.state.model.drafts().text(&local_draft_key),
+        "[Image 1] ",
+        "Session upload survived Outlook turn"
+    );
+    assert_eq!(
+        rt.state.model.drafts().bound_attachments(&local_draft_key),
+        vec![session_desc.id]
+    );
+
+    // 2. Attach & complete a picture on `studio`'s Landing, then revoke `studio` while still on Landing.
+    // `finish_leaving_remote_to_local` must drop the revoked Remote's pill & tray tile so Local's Landing
+    // never keeps or re-binds the revoked Remote's AttachmentId!
+    let png_remote = assets::solid_png(12, 12, [220, 90, 40]);
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(png_remote.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (remote_paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    let remote_desc = descriptor_for(&png_remote, "image/png", 12, 12);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: remote_paste,
+            descriptor: remote_desc.clone(),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "[Image 1] ");
+    assert!(find(&rt, TRAY_KEY).is_some());
+
+    land(
+        &mut rt,
+        crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Revoked),
+        ])),
+    );
+    settle(&mut rt);
+    assert_eq!(*rt.state.model.outlook(), Outlook::Local);
+    assert!(
+        find(&rt, TRAY_KEY).is_none(),
+        "revoked Remote's Landing Attachment tray tile must clear on Local's Landing"
+    );
+    assert_eq!(
+        rt.state.composer.pills().count(),
+        0,
+        "revoked Remote's Landing Attachment pill must be demoted"
+    );
+    // Subsequent edits on Local's Landing must NOT re-bind the revoked Remote's AttachmentId.
+    type_text(&mut rt, " ok");
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .model
+            .drafts()
+            .bound_attachments(&shaman_client_model::draft::DraftKey::Landing)
+            .is_empty(),
+        "subsequent edit must not re-bind revoked Remote's AttachmentId"
+    );
+
+    // 3. Re-pair `studio`, start an upload on Local's Landing, then open a `studio` Session directly
+    // (as opening from Everywhere does). That Outlook turn must abandon the Local Landing upload so a
+    // late `AttachmentUploaded` cannot bind onto `studio`'s Landing!
+    land(
+        &mut rt,
+        crate::testing::server(shaman_managed_client::ManagedEvent::Remotes(vec![
+            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
+        ])),
+    );
+    rt.update(|w, _| {
+        w.model
+            .drafts_mut()
+            .draft_mut(shaman_client_model::draft::DraftKey::Landing)
+            .clear();
+        w.hand_draft_over(crate::composer::Caret::End);
+        w.composer.focused = true;
+    });
+    settle(&mut rt);
+    asked(&mut replies);
+
+    let png_landing = assets::solid_png(10, 10, [90, 200, 90]);
+    rt.paste_content(
+        ClipboardContent::new("")
+            .with_image(ClipboardImage::from_png(png_landing.clone()).unwrap()),
+    );
+    settle(&mut rt);
+    let (landing_paste, _, _) = upload_asks(&mut replies).pop().unwrap();
+    assert_eq!(rt.state.composer.text, "[Image 1 · uploading…] ");
+
+    rt.update(|w, _| w.open_session(remote_ref.clone()));
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: remote_ref,
+            snapshot: Box::new(remote_snap),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(*rt.state.model.outlook(), studio);
+
+    let late_desc = descriptor_for(&png_landing, "image/png", 10, 10);
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste: landing_paste,
+            descriptor: late_desc,
+        },
+    );
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .model
+            .drafts()
+            .bound_attachments(&shaman_client_model::draft::DraftKey::Landing)
+            .is_empty(),
+        "abandoned Local Landing upload must not bind onto Remote's Landing"
+    );
+}

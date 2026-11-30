@@ -757,6 +757,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 bytes: png2,
                 preview: Some(preview),
                 preview_ready_reported: true,
+                visible: true,
             },
         );
 

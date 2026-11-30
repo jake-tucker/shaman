@@ -24,8 +24,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rune::{
-    ClipboardContent, Cursor, El, Image, LiveRegion, Mark, MarkRange, PointerPress, PopupItem,
-    PopupMenu, SurfaceFit, Tx, col, el, icon, row, text,
+    ClipboardContent, Cursor, El, Image, LiveRegion, PointerPress, PopupItem, PopupMenu,
+    SurfaceFit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, Spinner};
 use shaman_client_model::attachments::{
@@ -96,6 +96,10 @@ pub(crate) struct PendingUpload {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) preview: Option<Image>,
     pub(crate) preview_ready_reported: bool,
+    /// Whether this upload's placeholder pill is currently present in its
+    /// draft (false while temporarily deleted by the user, so it neither
+    /// blocks Send nor consumes a cap slot unless restored by Undo).
+    pub(crate) visible: bool,
 }
 
 struct PendingAttachmentCheck {
@@ -122,6 +126,8 @@ pub(crate) struct ComposerAttachments {
     checks: HashMap<AttachmentCheckId, PendingAttachmentCheck>,
     pub(crate) drop_veil: Option<DropVeil>,
     upload_blocking_notice: bool,
+    last_history_len: (usize, usize),
+    last_canonical_view: String,
 }
 
 impl ComposerAttachments {
@@ -137,13 +143,13 @@ impl ComposerAttachments {
         id
     }
 
-    /// Pending uploads belonging to `draft`, as `(paste, uploading_label, final_label)`
+    /// Pending visible uploads belonging to `draft`, as `(paste, uploading_label, final_label)`
     /// tuples for restoring pills when handing a draft over.
     pub(crate) fn pending_for_draft(&self, draft: &DraftKey) -> Vec<(PasteId, String, String)> {
         let mut entries: Vec<_> = self
             .uploads
             .iter()
-            .filter(|(_, upload)| &upload.draft == draft)
+            .filter(|(_, upload)| &upload.draft == draft && upload.visible)
             .map(|(paste, upload)| {
                 (
                     *paste,
@@ -156,16 +162,18 @@ impl ComposerAttachments {
         entries
     }
 
-    /// Whether `draft` currently has any upload in flight.
+    /// Whether `draft` currently has any visible upload in flight.
     pub(crate) fn has_uploads_for(&self, draft: &DraftKey) -> bool {
-        self.uploads.values().any(|upload| &upload.draft == draft)
+        self.uploads
+            .values()
+            .any(|upload| &upload.draft == draft && upload.visible)
     }
 
-    /// Number of uploads currently in flight for `draft`.
+    /// Number of visible uploads currently in flight for `draft`.
     pub(crate) fn uploads_count_for(&self, draft: &DraftKey) -> usize {
         self.uploads
             .values()
-            .filter(|upload| &upload.draft == draft)
+            .filter(|upload| &upload.draft == draft && upload.visible)
             .count()
     }
 
@@ -219,8 +227,23 @@ impl ComposerAttachments {
         }
     }
 
+    /// Abandons every in-flight upload belonging to `draft` (for example
+    /// `DraftKey::Landing` when the Outlook turns to another Server).
+    pub(crate) fn abandon_draft(&mut self, draft: &DraftKey) -> Vec<(PasteId, PendingUpload)> {
+        let doomed: Vec<PasteId> = self
+            .uploads
+            .iter()
+            .filter(|(_, upload)| &upload.draft == draft)
+            .map(|(paste, _)| *paste)
+            .collect();
+        doomed
+            .into_iter()
+            .filter_map(|paste| self.uploads.remove(&paste).map(|upload| (paste, upload)))
+            .collect()
+    }
+
     /// Abandons every in-flight upload targeting `origin` (for example when a
-    /// Remote leaves or the Outlook turns away from it).
+    /// Remote is removed, revoked, or marked incompatible).
     pub(crate) fn abandon_origin(&mut self, origin: &Outlook) -> Vec<(PasteId, PendingUpload)> {
         let doomed: Vec<PasteId> = self
             .uploads
@@ -252,6 +275,14 @@ pub(crate) fn tray(window: &Window, kit: &Kit) -> Option<El> {
         .pills()
         .filter_map(|(_, pill_id)| {
             let attachment = window.composer_pills.attachment(pill_id)?;
+            match attachment.state {
+                AttachmentPillState::Uploading { paste }
+                    if window.composer_attachments.uploads.contains_key(&paste) => {}
+                AttachmentPillState::Uploaded { .. } => {}
+                AttachmentPillState::Uploading { .. } | AttachmentPillState::Failed => {
+                    return None;
+                }
+            }
             Some((
                 pill_id.to_owned(),
                 attachment.label.clone(),
@@ -285,6 +316,7 @@ pub(crate) fn tray(window: &Window, kit: &Kit) -> Option<El> {
                     PictureState::Loading | PictureState::Failed => None,
                 }
             }
+            AttachmentPillState::Failed => None,
         };
 
         let tile_label = if uploading {
@@ -441,6 +473,9 @@ impl Window {
     pub(crate) fn has_uploading_attachments_in_view(&self) -> bool {
         let key = self.model.draft_in_view();
         self.composer_attachments.has_uploads_for(&key)
+            || self.composer.pills().any(|(_, id)| {
+                self.composer_pills.kind_of(id) == Some(PillKind::AttachmentUploading)
+            })
     }
 
     /// Updates the main view's drop veil during a file drag hover, recording
@@ -607,20 +642,25 @@ impl Window {
         self.composer.focused = true;
     }
 
-    /// Inserts formatted file paths into the composer at the current caret or
-    /// selection, adding clean surrounding spaces.
-    fn insert_dropped_file_paths(&mut self, paths: &[String]) {
-        let joined = paths.join(" ");
+    /// Whether inserting a token at the current caret/selection needs a leading
+    /// space to separate it from preceding non-whitespace text.
+    fn needs_leading_space_before_selection(&self) -> bool {
         let (a, _) = self.composer.range();
-        let needs_leading_space = a > 0
+        a > 0
             && self
                 .composer
                 .text
                 .get(..a)
                 .and_then(|before| before.chars().next_back())
-                .is_some_and(|ch| !ch.is_whitespace());
+                .is_some_and(|ch| !ch.is_whitespace())
+    }
+
+    /// Inserts formatted file paths into the composer at the current caret or
+    /// selection, adding clean surrounding spaces.
+    fn insert_dropped_file_paths(&mut self, paths: &[String]) {
+        let joined = paths.join(" ");
         let mut insertion = String::with_capacity(joined.len() + 2);
-        if needs_leading_space {
+        if self.needs_leading_space_before_selection() {
             insertion.push(' ');
         }
         insertion.push_str(&joined);
@@ -718,20 +758,14 @@ impl Window {
                 bytes: raw.clone(),
                 preview: Some(preview),
                 preview_ready_reported: ready,
+                visible: true,
             },
         );
 
         let pill_id = self
             .composer_pills
             .register_uploading_attachment(paste, final_label);
-        let (a, _) = self.composer.range();
-        let needs_leading_space = a > 0
-            && self
-                .composer
-                .text
-                .get(..a)
-                .and_then(|before| before.chars().next_back())
-                .is_some_and(|ch| !ch.is_whitespace());
+        let needs_leading_space = self.needs_leading_space_before_selection();
         self.composer.undo_group(|edit| {
             if needs_leading_space {
                 edit.insert(" ");
@@ -777,7 +811,7 @@ impl Window {
                 self.composed();
             }
             self.clear_upload_blocking_notice_if_settled(&active_key);
-        } else if self.model.drafts().holds(&pending.draft) {
+        } else if pending.visible && self.model.drafts().holds(&pending.draft) {
             let draft = self.model.drafts_mut().draft_mut(pending.draft);
             if let Some(start) = draft.text().find(&pending.uploading_label) {
                 let end = start + pending.uploading_label.len();
@@ -789,30 +823,39 @@ impl Window {
     }
 
     /// Lands a failed Attachment upload from `RuntimeEvent::AttachmentUploadFailed`:
-    /// removes the uploading pill and tray tile from its draft and reports why
-    /// on the composer line.
+    /// marks the pill failed so Undo can never resurrect it, removes the
+    /// uploading pill and tray tile from its draft, and reports why on the
+    /// composer line.
     pub(crate) fn receive_upload_failed(&mut self, paste: PasteId, reason: String) {
         let Some(pending) = self.composer_attachments.uploads.remove(&paste) else {
             return;
         };
         let active_key = self.model.draft_in_view();
         if pending.draft == active_key {
-            if let Some(pill_id) = self.composer_pills.pill_id_for_paste(paste) {
-                self.remove_pill_span_only(&pill_id);
+            if let Some(pill_id) = self.composer_pills.mark_attachment_failed(paste)
+                && self.remove_pill_span_only(&pill_id)
+            {
                 self.composed();
             }
             self.clear_upload_blocking_notice_if_settled(&active_key);
-        } else if self.model.drafts().holds(&pending.draft) {
-            let draft = self.model.drafts_mut().draft_mut(pending.draft);
-            if let Some(start) = draft.text().find(&pending.uploading_label) {
-                let mut end = start + pending.uploading_label.len();
-                if draft.text().get(end..end + 1) == Some(" ") {
-                    end += 1;
-                }
-                draft.replace(start..end, "");
-            }
+        } else {
+            self.composer_pills.mark_attachment_failed(paste);
+            self.remove_uploading_label_from_inactive_draft(
+                &pending.draft,
+                &pending.uploading_label,
+            );
         }
-        self.model.say(reason);
+        if pending.visible {
+            self.model.say(reason);
+        }
+    }
+
+    /// Abandons every in-flight upload belonging to `draft` (for example
+    /// `DraftKey::Landing` when the Outlook turns to another Server), leaving
+    /// in-flight uploads on open Sessions untouched.
+    pub(crate) fn abandon_uploads_for_draft(&mut self, draft: &DraftKey) {
+        let abandoned = self.composer_attachments.abandon_draft(draft);
+        self.strip_abandoned_uploads(abandoned);
     }
 
     /// Abandons every in-flight upload belonging to `origin`, removing any
@@ -828,6 +871,24 @@ impl Window {
         self.strip_abandoned_uploads(abandoned);
     }
 
+    fn remove_uploading_label_from_inactive_draft(
+        &mut self,
+        draft_key: &DraftKey,
+        uploading_label: &str,
+    ) {
+        if !self.model.drafts().holds(draft_key) {
+            return;
+        }
+        let draft = self.model.drafts_mut().draft_mut(draft_key.clone());
+        if let Some(start) = draft.text().find(uploading_label) {
+            let mut end = start + uploading_label.len();
+            if draft.text().get(end..end + 1) == Some(" ") {
+                end += 1;
+            }
+            draft.replace(start..end, "");
+        }
+    }
+
     fn strip_abandoned_uploads(&mut self, abandoned: Vec<(PasteId, PendingUpload)>) {
         if abandoned.is_empty() {
             return;
@@ -835,21 +896,18 @@ impl Window {
         let active_key = self.model.draft_in_view();
         let mut active_changed = false;
         for (paste, pending) in abandoned {
+            let pill_id = self.composer_pills.mark_attachment_failed(paste);
             if pending.draft == active_key {
-                if let Some(pill_id) = self.composer_pills.pill_id_for_paste(paste)
+                if let Some(pill_id) = pill_id
                     && self.remove_pill_span_only(&pill_id)
                 {
                     active_changed = true;
                 }
-            } else if self.model.drafts().holds(&pending.draft) {
-                let draft = self.model.drafts_mut().draft_mut(pending.draft);
-                if let Some(start) = draft.text().find(&pending.uploading_label) {
-                    let mut end = start + pending.uploading_label.len();
-                    if draft.text().get(end..end + 1) == Some(" ") {
-                        end += 1;
-                    }
-                    draft.replace(start..end, "");
-                }
+            } else {
+                self.remove_uploading_label_from_inactive_draft(
+                    &pending.draft,
+                    &pending.uploading_label,
+                );
             }
         }
         if active_changed {
@@ -861,8 +919,7 @@ impl Window {
     /// Checks whether submission is blocked by in-flight Attachment uploads for
     /// the draft in view; if so, says why on the composer line and returns `true`.
     pub(crate) fn block_submit_if_uploading(&mut self) -> bool {
-        let key = self.model.draft_in_view();
-        if !self.composer_attachments.has_uploads_for(&key) {
+        if !self.has_uploading_attachments_in_view() {
             return false;
         }
         self.composer_attachments.upload_blocking_notice = true;
@@ -881,10 +938,11 @@ impl Window {
         }
     }
 
-    /// Synchronizes pending uploads against the active composer's surviving
-    /// pills after an edit (for example Backspace or Cut removing an uploading
-    /// pill): any upload whose pill is no longer present in the editor is
-    /// cancelled so it no longer counts against the cap or blocks submit.
+    /// Synchronizes pending uploads' visibility against the active composer's
+    /// surviving pills after an edit: temporarily deleted uploading pills stop
+    /// blocking Send or occupying a cap slot, while staying tracked until the
+    /// Server answers so Undo either resumes waiting or promotes the completed
+    /// Attachment cleanly.
     pub(crate) fn reconcile_uploading_pills(&mut self) {
         let key = self.model.draft_in_view();
         let active_pastes: HashSet<PasteId> = self
@@ -893,13 +951,15 @@ impl Window {
             .filter_map(
                 |(_, pill_id)| match self.composer_pills.attachment(pill_id)?.state {
                     AttachmentPillState::Uploading { paste } => Some(paste),
-                    AttachmentPillState::Uploaded { .. } => None,
+                    AttachmentPillState::Uploaded { .. } | AttachmentPillState::Failed => None,
                 },
             )
             .collect();
-        self.composer_attachments
-            .uploads
-            .retain(|paste, upload| upload.draft != key || active_pastes.contains(paste));
+        for (paste, upload) in &mut self.composer_attachments.uploads {
+            if upload.draft == key {
+                upload.visible = active_pastes.contains(paste);
+            }
+        }
         self.clear_upload_blocking_notice_if_settled(&key);
     }
 
@@ -1168,9 +1228,161 @@ impl Window {
         self.composer.set_selection(new_anchor, new_focus);
     }
 
+    /// Resets the undo-reconciliation baseline whenever `hand_draft_over`
+    /// replaces `self.composer` with a fresh `TextEdit`.
+    pub(crate) fn sync_attachment_undo_baseline(&mut self) {
+        self.composer_attachments.last_history_len = self.composer.history_len();
+        self.composer_attachments.last_canonical_view = self.canonical_composer_view();
+    }
+
+    /// Reconciles Attachment pills in `self.composer` after every edit, Undo,
+    /// or Redo so synthetic relabel/removal steps stay transparent and failed
+    /// or abandoned uploading pills can never survive in the editor.
+    ///
+    /// Workaround over Rune at rev `07bf8c5`: `rune_edit::TextEdit` has no
+    /// undo-silent `relabel_pill` or `remove_pill` operation (mutating
+    /// `self.composer.text` directly breaks `History::leads_to` and discards
+    /// the entire undo stack, while `replace_with_pill` and `insert` push undo
+    /// entries). Routing those updates through `TextEdit` and stepping past
+    /// synthetic entries here keeps undo/redo intact; upstream Rune adding
+    /// history-updating `TextEdit::relabel_pill` and
+    /// `TextEdit::remove_pill_silently` removes this workaround.
+    pub(crate) fn reconcile_attachment_pills_after_edit(&mut self) {
+        let prev_len = self.composer_attachments.last_history_len;
+        let now_len = self.composer.history_len();
+        let is_undo = now_len.0 < prev_len.0 && now_len.1 > prev_len.1;
+        let is_redo = now_len.0 > prev_len.0 && now_len.1 < prev_len.1;
+
+        if is_undo {
+            while self.canonical_composer_view() == self.composer_attachments.last_canonical_view
+                && self.composer.history_len().0 > 0
+            {
+                let before = self.composer.history_len().0;
+                self.composer.undo();
+                if self.composer.history_len().0 >= before {
+                    break;
+                }
+            }
+        } else if is_redo {
+            while self.canonical_composer_view() == self.composer_attachments.last_canonical_view
+                && self.composer.history_len().1 > 0
+            {
+                let before = self.composer.history_len().1;
+                self.composer.redo();
+                if self.composer.history_len().1 >= before {
+                    break;
+                }
+            }
+            while self.has_stale_or_dead_attachment_pill() && self.composer.history_len().1 > 0 {
+                let target = self.canonical_composer_view();
+                let before = self.composer.history_len().1;
+                self.composer.redo();
+                if self.composer.history_len().1 >= before {
+                    break;
+                }
+                if self.canonical_composer_view() != target {
+                    self.composer.undo();
+                    break;
+                }
+            }
+        }
+
+        // Never allow a failed, abandoned, or untracked uploading pill to stand
+        // in the composer after any edit or Undo/Redo.
+        loop {
+            let dead_id = self
+                .composer
+                .pills()
+                .find(|(_, id)| self.is_dead_attachment_pill(id))
+                .map(|(_, id)| id.to_owned());
+            let Some(pill_id) = dead_id else {
+                break;
+            };
+            if !self.remove_pill_span_only(&pill_id) {
+                break;
+            }
+        }
+
+        // Promote any uploaded Attachment pill whose label reverted to its
+        // uploading placeholder (for example when Undo restores a pill whose
+        // upload finished while it was deleted).
+        loop {
+            let stale = self.composer.pills().find_map(|(span, id)| {
+                let label = self.stale_uploaded_label(&span, id)?.to_owned();
+                Some((span, id.to_owned(), label))
+            });
+            let Some((span, pill_id, label)) = stale else {
+                break;
+            };
+            self.replace_composer_pill_label(span, pill_id, &label);
+        }
+
+        self.sync_attachment_undo_baseline();
+    }
+
+    fn is_dead_attachment_pill(&self, id: &str) -> bool {
+        let Some(attachment) = self.composer_pills.attachment(id) else {
+            return false;
+        };
+        match attachment.state {
+            AttachmentPillState::Failed => true,
+            AttachmentPillState::Uploading { paste } => {
+                !self.composer_attachments.uploads.contains_key(&paste)
+            }
+            AttachmentPillState::Uploaded { .. } => false,
+        }
+    }
+
+    fn stale_uploaded_label<'a>(&'a self, span: &Range<usize>, id: &str) -> Option<&'a str> {
+        let attachment = self.composer_pills.attachment(id)?;
+        matches!(attachment.state, AttachmentPillState::Uploaded { .. })
+            .then_some(attachment.label.as_str())
+            .filter(|label| self.composer.text.get(span.clone()) != Some(*label))
+    }
+
+    fn has_stale_or_dead_attachment_pill(&self) -> bool {
+        self.composer.pills().any(|(span, id)| {
+            self.is_dead_attachment_pill(id) || self.stale_uploaded_label(&span, id).is_some()
+        })
+    }
+
+    /// Canonical representation of `self.composer.text` where every `Uploaded`
+    /// Attachment pill reads as its final label and every failed/abandoned
+    /// Attachment pill (plus its trailing space, matching `remove_pill_span_only`)
+    /// is omitted. Used by `reconcile_attachment_pills_after_edit` to detect
+    /// synthetic relabel/removal undo steps without breaking `TextEdit` history.
+    fn canonical_composer_view(&self) -> String {
+        let text = &self.composer.text;
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        for (span, id) in self.composer.pills() {
+            if span.start < cursor {
+                continue;
+            }
+            if self.is_dead_attachment_pill(id) {
+                out.push_str(&text[cursor..span.start]);
+                let mut end = span.end;
+                if text.get(end..end + 1) == Some(" ") {
+                    end += 1;
+                }
+                cursor = end;
+            } else if let Some(label) = self.stale_uploaded_label(&span, id) {
+                out.push_str(&text[cursor..span.start]);
+                out.push_str(label);
+                cursor = span.end;
+            }
+        }
+        out.push_str(&text[cursor..]);
+        out
+    }
+
     /// Replaces `span` in `self.composer` with a pill keeping `pill_id` and
-    /// `new_label`, preserving the reader's caret/selection outside `span`
-    /// without pushing a spurious "uploading -> uploaded" undo step.
+    /// `new_label`, preserving the reader's caret/selection outside `span`.
+    ///
+    /// Uses `TextEdit::replace_with_pill` rather than mutating
+    /// `self.composer.text` directly so Rune's `History::leads_to` invariant
+    /// stays intact; see `reconcile_attachment_pills_after_edit` for the Rune
+    /// rev `07bf8c5` workaround comment covering the synthetic undo step.
     fn replace_composer_pill_label(
         &mut self,
         span: Range<usize>,
@@ -1190,36 +1402,7 @@ impl Window {
         };
         let new_anchor = shift_pos(old_anchor);
         let new_focus = shift_pos(old_focus);
-        self.composer.text.replace_range(span.clone(), new_label);
-        let new_end = span.start + new_label.len();
-        let mut updated_marks: Vec<MarkRange> = self
-            .composer
-            .marks()
-            .iter()
-            .filter_map(|mark| {
-                if mark.start == span.start && mark.end == span.end {
-                    return None;
-                }
-                if mark.end <= span.start {
-                    Some(mark.clone())
-                } else if mark.start >= span.end {
-                    Some(MarkRange {
-                        start: (mark.start as isize + delta).max(0) as usize,
-                        end: (mark.end as isize + delta).max(0) as usize,
-                        mark: mark.mark.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        updated_marks.push(MarkRange {
-            start: span.start,
-            end: new_end,
-            mark: Mark::Pill(pill_id),
-        });
-        updated_marks.sort_by_key(|m| m.start);
-        self.composer.set_marks(updated_marks);
+        self.composer.replace_with_pill(span, pill_id, new_label);
         self.composer.set_selection(new_anchor, new_focus);
     }
 }

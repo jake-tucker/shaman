@@ -462,12 +462,19 @@ impl SkillCatalogState {
     }
 }
 
-/// Whether an Attachment pill in the composer is still uploading or already
-/// held by its Server.
+/// Whether an Attachment pill in the composer is still uploading, already held
+/// by its Server, or failed/abandoned.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AttachmentPillState {
-    Uploading { paste: PasteId },
-    Uploaded { attachment_id: AttachmentId },
+    Uploading {
+        paste: PasteId,
+    },
+    Uploaded {
+        attachment_id: AttachmentId,
+    },
+    /// Upload failed or was abandoned; must never remain in the composer if
+    /// resurrected by Undo/Redo.
+    Failed,
 }
 
 /// Metadata remembered for one inline Attachment pill in the composer.
@@ -592,12 +599,15 @@ impl ComposerPills {
         Some((id.clone(), entry.label.clone()))
     }
 
-    /// Returns the pill ID currently tracking in-flight upload `paste`, if any.
-    pub(crate) fn pill_id_for_paste(&self, paste: PasteId) -> Option<String> {
-        self.attachments.iter().find_map(|(id, entry)| {
+    /// Marks the pill tracking `paste` as failed/abandoned so it can never be
+    /// resurrected as a live uploading pill by Undo/Redo, returning its pill ID
+    /// if present.
+    pub(crate) fn mark_attachment_failed(&mut self, paste: PasteId) -> Option<String> {
+        let (id, entry) = self.attachments.iter_mut().find(|(_, entry)| {
             matches!(entry.state, AttachmentPillState::Uploading { paste: p } if p == paste)
-                .then(|| id.clone())
-        })
+        })?;
+        entry.state = AttachmentPillState::Failed;
+        Some(id.clone())
     }
 
     /// Allocates a unique pill ID for a Collapsed Paste and remembers its label
@@ -649,10 +659,11 @@ impl ComposerPills {
         if self.skills.contains_key(id) {
             Some(PillKind::Skill)
         } else if let Some(attachment) = self.attachments.get(id) {
-            Some(match attachment.state {
-                AttachmentPillState::Uploading { .. } => PillKind::AttachmentUploading,
-                AttachmentPillState::Uploaded { .. } => PillKind::AttachmentUploaded,
-            })
+            match attachment.state {
+                AttachmentPillState::Uploading { .. } => Some(PillKind::AttachmentUploading),
+                AttachmentPillState::Uploaded { .. } => Some(PillKind::AttachmentUploaded),
+                AttachmentPillState::Failed => None,
+            }
         } else if self.pastes.contains_key(id) {
             Some(PillKind::Paste)
         } else {

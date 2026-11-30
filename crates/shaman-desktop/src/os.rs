@@ -240,30 +240,26 @@ impl OsFileDrop {
         }
     }
 
+    fn unreadable_or_other(path: &Path, err: std::io::Error) -> DroppedFileRead {
+        if is_supported_image_extension(path) {
+            DroppedFileRead::Unreadable(err.to_string())
+        } else {
+            DroppedFileRead::OtherFile
+        }
+    }
+
     fn take_disk(path: &Path) -> DroppedFileRead {
         let path = dunce::simplified(path);
         let meta = match std::fs::metadata(path) {
             Ok(meta) => meta,
-            Err(err) => {
-                return if is_supported_image_extension(path) {
-                    DroppedFileRead::Unreadable(err.to_string())
-                } else {
-                    DroppedFileRead::OtherFile
-                };
-            }
+            Err(err) => return Self::unreadable_or_other(path, err),
         };
         if meta.is_dir() {
             return DroppedFileRead::OtherFile;
         }
         let mut file = match std::fs::File::open(path) {
             Ok(file) => file,
-            Err(err) => {
-                return if is_supported_image_extension(path) {
-                    DroppedFileRead::Unreadable(err.to_string())
-                } else {
-                    DroppedFileRead::OtherFile
-                };
-            }
+            Err(err) => return Self::unreadable_or_other(path, err),
         };
         let mut head = [0u8; IMAGE_SNIFF_BYTES];
         let mut head_len = 0;
@@ -271,13 +267,7 @@ impl OsFileDrop {
             match file.read(&mut head[head_len..]) {
                 Ok(0) => break,
                 Ok(n) => head_len += n,
-                Err(err) => {
-                    return if is_supported_image_extension(path) {
-                        DroppedFileRead::Unreadable(err.to_string())
-                    } else {
-                        DroppedFileRead::OtherFile
-                    };
-                }
+                Err(err) => return Self::unreadable_or_other(path, err),
             }
         }
         if !is_supported_image_magic(&head[..head_len]) {

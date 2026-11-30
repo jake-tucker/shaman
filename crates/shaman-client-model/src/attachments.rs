@@ -207,6 +207,14 @@ mod tests {
             "\"/tmp/my folder/notes.md\""
         );
         assert_eq!(
+            format_file_path_for_draft(Path::new(r"C:\Users\me\src\lib.rs")),
+            r"C:\Users\me\src\lib.rs"
+        );
+        assert_eq!(
+            format_file_path_for_draft(Path::new(r"C:\Users\me\My Docs\notes.md")),
+            r#""C:\Users\me\My Docs\notes.md""#
+        );
+        assert_eq!(
             too_many_attachments_message(),
             "A prompt may carry at most 10 attachments"
         );
