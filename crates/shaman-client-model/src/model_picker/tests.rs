@@ -856,3 +856,739 @@ fn open_session_can_apply_posture_alone_without_selected_model() {
         })
     );
 }
+
+fn codex_model() -> ModelDescriptor {
+    ModelDescriptor {
+        provider: ProviderId::new("codex"),
+        id: ModelId::new("gpt-5.4"),
+        display_name: "GPT-5.4".to_owned(),
+        description: "Codex flagship".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![reasoning_option("medium")],
+        details: ModelDetails::default(),
+    }
+}
+
+fn copilot_auto() -> ModelDescriptor {
+    ModelDescriptor {
+        provider: ProviderId::new("copilot"),
+        id: ModelId::new("auto"),
+        display_name: "Auto".to_owned(),
+        description: "Routes across models".to_owned(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![routing_tier_option()],
+        details: ModelDetails::default(),
+    }
+}
+
+fn fresh_all_providers_catalog(
+    claude_posture: Option<ApprovalPosture>,
+    codex_posture: Option<ApprovalPosture>,
+    copilot_posture: Option<ApprovalPosture>,
+) -> ModelCatalog {
+    ModelCatalog {
+        providers: vec![
+            ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![claude_sonnet(), claude_opus()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: claude_posture,
+            },
+            ProviderModelCatalog {
+                provider: ProviderId::new("codex"),
+                display_name: "Codex".to_owned(),
+                models: vec![codex_model()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: codex_posture,
+            },
+            ProviderModelCatalog {
+                provider: ProviderId::new("copilot"),
+                display_name: "Copilot".to_owned(),
+                models: vec![copilot_auto()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: copilot_posture,
+            },
+        ],
+    }
+}
+
+#[test]
+fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
+    let settings = EffectiveSettings::default();
+    let catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        }),
+        Some(ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Ask,
+        }),
+    );
+
+    // 1. Claude: Setting gives Default ("Ask each time"); picking Default still pins it!
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    model
+        .model_picker_mut()
+        .adopt_catalog(Outlook::Local, catalog.clone());
+    let claude_sel = claude_sonnet().default_agent_selection();
+    let _ = fixtures::act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(claude_sel.clone()),
+    );
+
+    let current_posture = model.landing_approval_posture();
+    let _ = model
+        .model_picker_mut()
+        .open_landing(Some(&claude_sel), current_posture);
+    let section = model
+        .model_picker()
+        .posture_section(&settings)
+        .expect("Claude posture section on Landing");
+    assert!(section.editable);
+    assert!(section.remote_update_notice.is_none());
+    let default_posture = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::Default,
+    };
+    assert!(section.groups[0].rows[0].from_setting);
+    assert!(!section.groups[0].rows[0].overridden);
+    assert!(section.groups[0].follow_setting.as_ref().unwrap().active);
+
+    // Pick the very value the Setting gives.
+    assert!(
+        model
+            .model_picker_mut()
+            .choose_posture_override(default_posture)
+    );
+    let section = model.model_picker().posture_section(&settings).unwrap();
+    assert!(section.groups[0].rows[0].overridden);
+    assert!(!section.groups[0].rows[0].from_setting);
+    assert!(!section.groups[0].follow_setting.as_ref().unwrap().active);
+
+    let applied = model.model_picker_mut().apply().expect("Use succeeds");
+    assert_eq!(applied.selection, None);
+    assert_eq!(applied.posture, None);
+    assert_eq!(applied.landing_posture, Some(Some(default_posture)));
+    model.set_landing_approval_posture(applied.landing_posture.flatten());
+    assert_eq!(model.landing_approval_posture(), Some(default_posture));
+
+    // Submitting sends approval_posture: Some(default_posture).
+    fixtures::write(&mut model, "Pin default");
+    let submitted = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
+    let crate::entrance::ClientTransition::CreateSession { attempt, request } =
+        submitted.transition
+    else {
+        panic!("expected CreateSession");
+    };
+    assert_eq!(request.approval_posture, Some(default_posture));
+
+    // Settle the first attempt as refused, return to Landing (keeping the pinned override),
+    // then pick "Follow Claude setting" -> sends None.
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt,
+            prompt_id: request.prompt.id,
+            code: None,
+            error: "refused for test".to_owned(),
+        },
+    );
+    let _ = fixtures::open_landing(&mut model);
+    assert_eq!(model.landing_approval_posture(), Some(default_posture));
+    let current_posture = model.landing_approval_posture();
+    let _ = model
+        .model_picker_mut()
+        .open_landing(Some(&claude_sel), current_posture);
+    assert!(model.model_picker_mut().choose_posture_follow_setting());
+    let applied = model.model_picker_mut().apply().expect("Use succeeds");
+    assert_eq!(applied.landing_posture, Some(None));
+    model.set_landing_approval_posture(applied.landing_posture.flatten());
+    assert_eq!(model.landing_approval_posture(), None);
+
+    fixtures::write(&mut model, "Follow setting");
+    let submitted = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
+    let crate::entrance::ClientTransition::CreateSession { request, .. } = submitted.transition
+    else {
+        panic!("expected CreateSession");
+    };
+    assert_eq!(request.approval_posture, None);
+
+    // 2. Codex: picking OnRequest (Setting's own policy) pins OnRequest + WorkspaceWrite.
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(Outlook::Local, catalog.clone());
+    let codex_sel = codex_model().default_agent_selection();
+    let _ = picker.open_landing(Some(&codex_sel), None);
+    let codex_default = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::OnRequest,
+        sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+    };
+    assert!(picker.choose_posture_override(codex_default));
+    let applied = picker.apply().expect("Codex Use");
+    assert_eq!(applied.landing_posture, Some(Some(codex_default)));
+
+    // 3. Copilot: picking Ask (Setting's own value) pins Ask; follow clears it.
+    let copilot_sel = copilot_auto().default_agent_selection();
+    let _ = picker.open_landing(Some(&copilot_sel), None);
+    let copilot_default = ApprovalPosture::Copilot {
+        permissions: CopilotPermissions::Ask,
+    };
+    assert!(picker.choose_posture_override(copilot_default));
+    let applied = picker.apply().expect("Copilot Use");
+    assert_eq!(applied.landing_posture, Some(Some(copilot_default)));
+
+    let _ = picker.open_landing(Some(&copilot_sel), Some(copilot_default));
+    assert!(picker.choose_posture_follow_setting());
+    let applied = picker.apply().expect("Copilot follow");
+    assert_eq!(applied.landing_posture, Some(None));
+}
+
+#[test]
+fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_provider() {
+    let settings = EffectiveSettings::default();
+    let catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        Some(ApprovalPosture::Codex {
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+        }),
+        Some(ApprovalPosture::Copilot {
+            permissions: CopilotPermissions::Ask,
+        }),
+    );
+
+    let claude_sel = claude_sonnet().default_agent_selection();
+    let codex_sel = codex_model().default_agent_selection();
+    let accept_edits = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    let codex_never = ApprovalPosture::Codex {
+        approval_policy: CodexApprovalPolicy::Never,
+        sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+    };
+    let copilot_allow_all = ApprovalPosture::Copilot {
+        permissions: CopilotPermissions::AllowAll,
+    };
+
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(Outlook::Local, catalog.clone());
+    // Open on Claude with AcceptEdits already pinned on the Landing.
+    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits));
+    let claude_sec = picker.posture_section(&settings).unwrap();
+    assert!(
+        claude_sec.groups[0]
+            .rows
+            .iter()
+            .any(|r| r.value == accept_edits && r.overridden)
+    );
+
+    // Flip to Codex: nothing carried across (Codex follows Setting).
+    assert!(picker.select_model(&ProviderId::new("codex"), &ModelId::new("gpt-5.4")));
+    let codex_sec = picker.posture_section(&settings).unwrap();
+    assert!(codex_sec.groups[1].follow_setting.as_ref().unwrap().active);
+    assert!(
+        codex_sec
+            .groups
+            .iter()
+            .flat_map(|g| &g.rows)
+            .all(|r| !r.overridden)
+    );
+
+    // Stage Never for Codex, then flip to Copilot and stage AllowAll.
+    assert!(picker.choose_posture_override(codex_never));
+    assert!(picker.select_model(&ProviderId::new("copilot"), &ModelId::new("auto")));
+    let copilot_sec = picker.posture_section(&settings).unwrap();
+    assert!(
+        copilot_sec.groups[0]
+            .follow_setting
+            .as_ref()
+            .unwrap()
+            .active
+    );
+    assert!(picker.choose_posture_override(copilot_allow_all));
+
+    // Flip back to Claude, then Codex, then Copilot: each remembers its staged pick!
+    assert!(picker.select_model(
+        &ProviderId::new("claude"),
+        &ModelId::new("claude-sonnet-4-6")
+    ));
+    let claude_back = picker.posture_section(&settings).unwrap();
+    assert!(
+        claude_back.groups[0]
+            .rows
+            .iter()
+            .any(|r| r.value == accept_edits && r.overridden)
+    );
+
+    assert!(picker.select_model(&ProviderId::new("codex"), &ModelId::new("gpt-5.4")));
+    let codex_back = picker.posture_section(&settings).unwrap();
+    assert!(codex_back.groups[0].rows.iter().any(|r| {
+        matches!(
+            r.value,
+            ApprovalPosture::Codex {
+                approval_policy: CodexApprovalPolicy::Never,
+                ..
+            }
+        ) && r.overridden
+    }));
+
+    // Press "Use" on Codex -> only Codex's override applies!
+    let applied = picker.apply().expect("Use on Codex");
+    assert_eq!(applied.selection, Some(codex_sel.clone()));
+    assert_eq!(applied.landing_posture, Some(Some(codex_never)));
+
+    // Switch Provider from Claude (with override) to Codex (untouched, following Setting) -> clears override!
+    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits));
+    assert!(picker.select_model(&ProviderId::new("codex"), &ModelId::new("gpt-5.4")));
+    let applied = picker.apply().expect("Use on Codex without posture pick");
+    assert_eq!(applied.selection, Some(codex_sel.clone()));
+    assert_eq!(
+        applied.landing_posture,
+        Some(None),
+        "switching Provider without picking a posture clears the previous Provider's override"
+    );
+
+    // Direct ChooseAgentSelection changing Provider on ClientModel also clears the override.
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
+    model.set_landing_approval_posture(Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(codex_sel));
+    assert_eq!(
+        model.landing_approval_posture(),
+        None,
+        "Provider change on Landing carries nothing across"
+    );
+}
+
+#[test]
+fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() {
+    use shaman_protocol::{
+        ExecutionDirectory, ExecutionDirectoryStatus, PromptDelivery, PromptOrder, Remote,
+        RemoteStatus, ResolvedWorkspace,
+    };
+
+    let catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        }),
+        None,
+        None,
+    );
+    let studio_catalog = fresh_all_providers_catalog(
+        Some(ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::DontAsk,
+        }),
+        None,
+        None,
+    );
+
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    let claude_sel = claude_sonnet().default_agent_selection();
+    model
+        .model_picker_mut()
+        .adopt_catalog(Outlook::Local, catalog);
+    let _ = fixtures::act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(claude_sel.clone()),
+    );
+
+    // Pair Remote "studio" and deliver its catalog.
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(crate::events::ManagedEvent::Remotes(vec![Remote {
+                name: "studio".to_owned(),
+                fingerprint: "fp-studio".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: fixtures::moment(),
+        },
+    );
+    model
+        .model_picker_mut()
+        .adopt_catalog(fixtures::studio(), studio_catalog);
+
+    let accept_edits = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    let bypass = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::BypassPermissions,
+    };
+    model.set_landing_approval_posture(Some(accept_edits));
+
+    // 1. Changing Workspace, Worktree, and subdirectory keeps the choice!
+    let ws_b = fixtures::root().join("repo-b");
+    let wt_path = ws_b.join("worktree-1");
+    let sub_path = wt_path.join("crates").join("app");
+    for (ws, dir) in [
+        (ws_b.clone(), ws_b.clone()),
+        (ws_b.clone(), wt_path.clone()),
+        (ws_b.clone(), sub_path.clone()),
+    ] {
+        let resolved = ResolvedWorkspace {
+            workspace: Workspace::directory(ws),
+            execution_directory: Some(ExecutionDirectory { path: dir }),
+            execution_status: ExecutionDirectoryStatus::Available,
+            checkout: None,
+            checkouts: Vec::new(),
+        };
+        let _ = model.adopt_landing(resolved);
+        assert_eq!(
+            model.landing_approval_posture(),
+            Some(accept_edits),
+            "changing Workspace/Worktree/subdirectory keeps Landing posture"
+        );
+    }
+
+    // 2. Turning Outlook to studio shows studio's own Landing (None, reading studio's Setting).
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(fixtures::studio()));
+    let _ = fixtures::act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(claude_sel.clone()),
+    );
+    assert_eq!(model.landing_approval_posture(), None);
+    assert_eq!(
+        model.composer_agent_reading().posture_words.as_deref(),
+        Some("Never ask"),
+        "studio's Landing follows studio's Setting from its catalog"
+    );
+    model.set_landing_approval_posture(Some(bypass));
+    assert_eq!(
+        model.composer_agent_reading().posture_words.as_deref(),
+        Some("Allow everything")
+    );
+
+    // Renaming studio -> lab preserves its Landing posture!
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(crate::events::ManagedEvent::Remotes(vec![Remote {
+                name: "lab".to_owned(),
+                fingerprint: "fp-studio".to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            }])),
+            moment: fixtures::moment(),
+        },
+    );
+    assert_eq!(model.outlook(), &Outlook::Remote("lab".to_owned()));
+    assert_eq!(model.landing_approval_posture(), Some(bypass));
+
+    // Turning back to Local restores Local's AcceptEdits!
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+
+    // Turning back to lab restores lab's BypassPermissions!
+    let _ = fixtures::act(
+        &mut model,
+        ReaderAct::TurnOutlook(Outlook::Remote("lab".to_owned())),
+    );
+    assert_eq!(model.landing_approval_posture(), Some(bypass));
+
+    // Unreachable Remote auto-retry preserves approval_posture!
+    fixtures::write(&mut model, "Run on lab");
+    let submitted = fixtures::submit(&mut model, PromptDelivery::Steer);
+    let crate::entrance::ClientTransition::CreateSession { request, .. } = submitted.transition
+    else {
+        panic!("expected CreateSession on lab");
+    };
+    assert_eq!(request.approval_posture, Some(bypass));
+    // lab stops answering mid-creation, then recovers -> auto-retry resends the exact same posture!
+    let lab = Outlook::Remote("lab".to_owned());
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: lab.clone(),
+            event: Box::new(crate::events::ManagedEvent::Recovering(
+                fixtures::recovering(1),
+            )),
+            moment: fixtures::moment(),
+        },
+    );
+    let recovered = fixtures::apply(
+        &mut model,
+        ClientEvent::Catalog {
+            origin: lab.clone(),
+            event: Box::new(crate::events::ManagedEvent::RemoteRecovered),
+            moment: fixtures::moment(),
+        },
+    );
+    let crate::entrance::ClientTransition::CreateSession {
+        request: retried_req,
+        ..
+    } = recovered.transition
+    else {
+        panic!("expected automatic retry CreateSession on lab recovery");
+    };
+    assert_eq!(retried_req.approval_posture, Some(bypass));
+    assert_eq!(retried_req.prompt.text, "Run on lab");
+
+    // Back to Local: Worktree preparation carries approval_posture into CreateSessionRequest,
+    // NOT spent until SessionCreated!
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    let intent = fixtures::intent();
+    model.landing_mut().set_new_worktree(Some(intent.clone()));
+    fixtures::write(&mut model, "Work in new worktree");
+    let prep = fixtures::submit_preparing(&mut model);
+    let crate::entrance::ClientTransition::PrepareCheckout {
+        attempt,
+        prompt_id,
+        request: prep_req,
+    } = prep.transition
+    else {
+        panic!("expected PrepareCheckout");
+    };
+    // Provisional Session names the chosen posture and is NOT interactive.
+    let prov_reading = model.composer_agent_reading();
+    assert_eq!(prov_reading.posture_words.as_deref(), Some("Accept edits"));
+    assert!(!prov_reading.interactive);
+    // Not spent yet!
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+
+    let prepared = fixtures::apply(
+        &mut model,
+        ClientEvent::CheckoutPrepared {
+            attempt,
+            prompt_id,
+            prepared: crate::submission::Prepared {
+                id: prep_req.id,
+                destination: ExecutionDirectory {
+                    path: fixtures::root().join("prepared-wt"),
+                },
+                ready: true,
+            },
+            error: None,
+        },
+    );
+    let crate::entrance::ClientTransition::CreateSession {
+        request: wt_req, ..
+    } = prepared.transition
+    else {
+        panic!("expected CreateSession after PrepareCheckout");
+    };
+    assert_eq!(wt_req.approval_posture, Some(accept_edits));
+    // Still NOT spent until Server answers with SessionCreated!
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+
+    // Server answers with SessionCreated -> Local's Landing posture is NOW spent!
+    let mut created = fixtures::snapshot();
+    created.prompts.push(shaman_protocol::Prompt {
+        id: prompt_id,
+        text: "Work in new worktree".to_owned(),
+        delivery: PromptDelivery::Steer,
+        status: shaman_protocol::PromptStatus::Delivered,
+        admission_order: PromptOrder(1),
+        taken: None,
+        refused_in: None,
+        skill_invocations: Vec::new(),
+        attachments: Vec::new(),
+        author: None,
+        withdrawal: None,
+    });
+    created.session.approval_posture = Some(SessionApprovalPosture {
+        value: accept_edits,
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+    });
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreated {
+            snapshot: Box::new(created),
+            moment: fixtures::moment(),
+        },
+    );
+    assert_eq!(
+        model.landing_approval_posture(),
+        None,
+        "Local Landing posture is spent once Server answers with the Session"
+    );
+
+    // Meanwhile lab's own Landing override was NOT touched!
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(lab));
+    assert_eq!(model.landing_approval_posture(), Some(bypass));
+
+    // Quitting drops it: a fresh ClientModel has no Landing posture override.
+    let fresh = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    assert_eq!(fresh.landing_approval_posture(), None);
+}
+
+#[test]
+fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    let claude_sel = claude_sonnet().default_agent_selection();
+    let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
+    let accept_edits = ApprovalPosture::Claude {
+        permission_mode: ClaudePermissionMode::AcceptEdits,
+    };
+    model.set_landing_approval_posture(Some(accept_edits));
+
+    fixtures::write(&mut model, "Ship release");
+    let submitted = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
+    let crate::entrance::ClientTransition::CreateSession { attempt, request } =
+        submitted.transition
+    else {
+        panic!("expected CreateSession");
+    };
+    let prompt_id = request.prompt.id;
+    assert_eq!(request.approval_posture, Some(accept_edits));
+
+    // Server refuses the posture.
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt,
+            prompt_id,
+            code: Some(shaman_protocol::SessionErrorCode::ServerTooOld),
+            error: "studio cannot begin a session under an approval posture yet; update Shaman on studio".to_owned(),
+        },
+    );
+    let claim = model
+        .provisional()
+        .expect("Provisional Session stays in view");
+    assert!(claim.refused());
+    assert_eq!(claim.approval_posture(), Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+
+    // Retry sends the EXACT same Prompt and posture!
+    let retried = fixtures::act(
+        &mut model,
+        ReaderAct::RetryClaim {
+            landing: fixtures::landing(),
+        },
+    );
+    let crate::entrance::ClientTransition::CreateSession {
+        attempt: attempt2,
+        request: req2,
+    } = retried.transition
+    else {
+        panic!("expected retried CreateSession");
+    };
+    assert_eq!(req2.prompt.id, prompt_id);
+    assert_eq!(req2.prompt.text, "Ship release");
+    assert_eq!(req2.approval_posture, Some(accept_edits));
+
+    // Refuse again, then leave the failed view -> draft and posture both stay on Landing!
+    let _ = fixtures::apply(
+        &mut model,
+        ClientEvent::SessionCreationFailed {
+            attempt: attempt2,
+            prompt_id,
+            code: Some(shaman_protocol::SessionErrorCode::ServerTooOld),
+            error: "studio cannot begin a session under an approval posture yet; update Shaman on studio".to_owned(),
+        },
+    );
+    let _ = fixtures::open_landing(&mut model);
+    assert!(model.provisional().is_none());
+    assert_eq!(
+        model.drafts().text(&crate::draft::DraftKey::Landing),
+        "Ship release"
+    );
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+}
+
+#[test]
+fn landing_posture_toward_older_remote_is_inert_and_names_remote() {
+    let settings = EffectiveSettings::default();
+    let legacy = Outlook::Remote("legacy".to_owned());
+    let legacy_catalog = fresh_all_providers_catalog(None, None, None);
+    let claude_sel = claude_sonnet().default_agent_selection();
+
+    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
+    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(legacy.clone()));
+    let _ = fixtures::act(
+        &mut model,
+        ReaderAct::ChooseAgentSelection(claude_sel.clone()),
+    );
+    model
+        .model_picker_mut()
+        .adopt_catalog(legacy.clone(), legacy_catalog);
+
+    // Under-composer reading says the Remote's Setting decides, with no posture value.
+    let reading = model.composer_agent_reading();
+    assert_eq!(
+        reading.posture_words.as_deref(),
+        Some("legacy's setting decides")
+    );
+    assert!(!reading.posture_unknown);
+
+    // Opening picker on legacy's Landing returns a ListModels request for legacy.
+    let current_posture = model.landing_approval_posture();
+    let req = model
+        .model_picker_mut()
+        .open_landing(Some(&claude_sel), current_posture);
+    assert_eq!(req.outlook(), &legacy);
+
+    let section = model
+        .model_picker()
+        .posture_section(&settings)
+        .expect("posture section shown on legacy Remote");
+    assert!(
+        !section.editable,
+        "posture rows take no press on a Remote that does not know a posture on a new Session"
+    );
+    let notice = section
+        .remote_update_notice
+        .as_deref()
+        .expect("update notice naming Remote");
+    assert!(notice.contains("legacy"), "notice names Remote: {notice}");
+    assert!(
+        !notice.to_lowercase().contains("version") && !notice.to_lowercase().contains("floor"),
+        "notice never says version or floor: {notice}"
+    );
+    assert_eq!(
+        section.groups[0]
+            .follow_setting
+            .as_ref()
+            .unwrap()
+            .setting_words
+            .as_deref(),
+        Some("legacy's setting decides")
+    );
+
+    // Every posture mutation returns false on legacy's Landing!
+    assert!(
+        !model
+            .model_picker_mut()
+            .choose_posture_override(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            })
+    );
+    assert!(!model.model_picker_mut().choose_posture_follow_setting());
+    assert!(!model.model_picker_mut().step_posture(0, 1, &settings));
+
+    // Meanwhile in an OPEN Session on legacy, posture rows remain editable!
+    let open_posture = SessionApprovalPosture {
+        value: ApprovalPosture::Claude {
+            permission_mode: ClaudePermissionMode::Default,
+        },
+        pinned: false,
+        application: ApprovalPostureApplication::Applied,
+    };
+    let _ = model.model_picker_mut().open(
+        Some(&claude_sel),
+        Some(ProviderId::new("claude")),
+        Some(open_posture),
+        true,
+    );
+    let open_section = model.model_picker().posture_section(&settings).unwrap();
+    assert!(open_section.editable);
+    assert!(open_section.remote_update_notice.is_none());
+    assert!(
+        model
+            .model_picker_mut()
+            .choose_posture_override(ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            })
+    );
+}

@@ -10,11 +10,12 @@ use std::collections::HashMap;
 
 use shaman_protocol::{
     AgentSelection, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-    CopilotPermissions, EffectiveSettings, ModelAvailability, ModelCatalog, ModelDescriptor,
-    ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole,
-    ModelOptionSelection, ModelOptionValue, ModelPrice, ModelPriceCategory, ModelPriceTier,
-    Outlook, ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderUnavailability,
-    SessionApprovalPosture, UpdateApprovalPostureRequest, actual_model_row,
+    CopilotPermissions, EffectiveSettings, Health, ModelAvailability, ModelCatalog,
+    ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
+    ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice, ModelPriceCategory,
+    ModelPriceTier, NEW_SESSION_APPROVAL_POSTURE_SINCE, Outlook, ProviderCatalogStatus, ProviderId,
+    ProviderModelCatalog, ProviderUnavailability, SessionApprovalPosture,
+    UpdateApprovalPostureRequest, actual_model_row,
     settings::{SCHEMA, SettingChoice, keys as setting_keys},
 };
 
@@ -52,6 +53,25 @@ pub const NO_MODELS_FOUND: &str = "No models found";
 
 /// Fallback words when no Agent Selection is available yet.
 pub const AGENT_UNAVAILABLE: &str = "Agent unavailable";
+
+/// Whether `provider` defines an Approval Posture in the Settings schema.
+pub fn provider_has_approval_posture(provider: &ProviderId) -> bool {
+    matches!(provider.as_str(), "claude" | "codex" | "copilot")
+}
+
+/// Reading shown when a Remote is too old to report its Provider's Setting
+/// posture on its Model Catalog: names the Remote as deciding, with no value.
+pub fn remote_setting_decides(remote: &str) -> String {
+    format!("{remote}'s setting decides")
+}
+
+/// Notice shown in the Model Picker on the Landing (and on the composer line
+/// when cycling) when a Remote does not know an Approval Posture on a new
+/// Session: names the Remote as the side to update (never saying "version" or
+/// "floor", ADR-0078).
+pub fn remote_new_session_posture_update_notice(remote: &str) -> String {
+    format!("Update Shaman on {remote} to choose a posture for a new session.")
+}
 
 /// One catalog listing request issued by the Model Picker for a specific Outlook.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -255,11 +275,14 @@ pub struct PostureDimensionGroup {
 /// The complete Approval Posture section projected for the open Model Picker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostureSection {
-    /// Whether posture rows accept input (open Session: true; Landing before
-    /// #878: false).
+    /// Whether posture rows accept input (open Session: true; Landing: true
+    /// unless the Outlook's Remote does not know a posture on a new Session).
     pub editable: bool,
     pub groups: Vec<PostureDimensionGroup>,
     pub unknown_notice: Option<&'static str>,
+    /// Notice naming the Remote to update when on the Landing toward a Remote
+    /// that does not know an Approval Posture on a new Session.
+    pub remote_update_notice: Option<String>,
 }
 
 /// One choice inside a Model Option row in the Model Picker.
@@ -285,7 +308,12 @@ pub struct OptionRowView {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelPickerApplied {
     pub selection: Option<AgentSelection>,
+    /// Open Session Approval Posture update, when opened in an open Session.
     pub posture: Option<UpdateApprovalPostureRequest>,
+    /// Landing Approval Posture override update, when opened on the Landing:
+    /// `None` means unchanged, `Some(Some(posture))` pins `posture` as a
+    /// one-Session override, and `Some(None)` follows the Provider's Setting.
+    pub landing_posture: Option<Option<ApprovalPosture>>,
 }
 
 /// Result of advancing a Model's unique Reasoning Effort option (`⌘T` / `Ctrl+T`).
@@ -326,6 +354,8 @@ pub struct ModelPicker {
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
     cached_providers: HashMap<Outlook, Vec<ProviderModels>>,
+    /// Protocol versions last reported by each Origin's `Health`, when heard.
+    server_protocol_versions: HashMap<Outlook, u32>,
     catalog_revision: u64,
     providers: Vec<ProviderModels>,
     provider_scope: Option<ProviderId>,
@@ -334,12 +364,15 @@ pub struct ModelPicker {
     cursor_moved: bool,
     opened_selection: Option<AgentSelection>,
     opened_posture: Option<SessionApprovalPosture>,
+    opened_landing_posture: Option<ApprovalPosture>,
     in_open_session: bool,
     /// Staged option selections per `(ProviderId, ModelId)` while the picker is
     /// open so browsing between Models keeps edited options until closed.
     staged_options: HashMap<ModelKey, AgentSelection>,
-    /// Staged Approval Posture while the picker is open.
-    staged_posture: Option<PendingPosture>,
+    /// Staged Approval Posture per Provider while the picker is open so
+    /// switching between Providers on the Landing remembers what was picked
+    /// for each Provider without carrying anything across on `"Use"`.
+    staged_postures: HashMap<ProviderId, PendingPosture>,
     selection_presentations: Vec<SelectionPresentation>,
 }
 
@@ -392,6 +425,7 @@ impl ModelPicker {
             active.rename_origins(renames);
         }
         renames.rekey_origin_map(&mut self.cached_providers);
+        renames.rekey_origin_map(&mut self.server_protocol_versions);
         for presentation in &mut self.selection_presentations {
             renames.apply_origin(&mut presentation.outlook);
         }
@@ -399,13 +433,29 @@ impl ModelPicker {
 
     pub fn forget_origin(&mut self, outlook: &Outlook) {
         self.cached_providers.remove(outlook);
+        self.server_protocol_versions.remove(outlook);
         self.selection_presentations
             .retain(|presentation| &presentation.outlook != outlook);
+    }
+
+    /// Notes the protocol version reported by `origin`'s `Health`, used to tell
+    /// whether a Remote supports choosing an Approval Posture on a new Session
+    /// before or alongside its Model Catalog.
+    pub fn note_server_health(&mut self, origin: &Outlook, health: &Health) {
+        self.server_protocol_versions
+            .insert(origin.clone(), health.identity.protocol_version);
     }
 
     /// Takes in a catalog pushed unasked by `outlook`'s Server.
     pub fn adopt_catalog(&mut self, outlook: Outlook, catalog: ModelCatalog) {
         let providers = normalize_catalog(catalog.providers);
+        if self.open && outlook == self.outlook {
+            if self.providers.is_empty() {
+                self.providers = providers.clone();
+            } else {
+                merge_providers(&mut self.providers, providers.clone());
+            }
+        }
         self.cached_providers.insert(outlook, providers);
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
     }
@@ -420,6 +470,38 @@ impl ModelPicker {
         session_posture: Option<SessionApprovalPosture>,
         in_open_session: bool,
     ) -> ModelListRequest {
+        if !in_open_session {
+            return self.open_landing(current_selection, None);
+        }
+        self.open_internal(
+            current_selection,
+            provider_scope,
+            session_posture,
+            None,
+            true,
+        )
+    }
+
+    /// Opens the Model Picker on the Landing over the current Outlook's cached
+    /// catalog, staging `current_selection` and this Outlook's one-Session
+    /// `landing_posture` override (if any) without applying anything until
+    /// `"Use"`, and returns a listing request to refresh the catalog.
+    pub fn open_landing(
+        &mut self,
+        current_selection: Option<&AgentSelection>,
+        landing_posture: Option<ApprovalPosture>,
+    ) -> ModelListRequest {
+        self.open_internal(current_selection, None, None, landing_posture, false)
+    }
+
+    fn open_internal(
+        &mut self,
+        current_selection: Option<&AgentSelection>,
+        provider_scope: Option<ProviderId>,
+        session_posture: Option<SessionApprovalPosture>,
+        landing_posture: Option<ApprovalPosture>,
+        in_open_session: bool,
+    ) -> ModelListRequest {
         self.open = true;
         self.query.clear();
         self.provider_scope = provider_scope;
@@ -427,21 +509,41 @@ impl ModelPicker {
         self.cursor_moved = false;
         self.opened_selection = current_selection.cloned();
         self.opened_posture = session_posture;
+        self.opened_landing_posture = landing_posture;
         self.in_open_session = in_open_session;
         self.staged_options.clear();
-        self.staged_posture = if in_open_session {
-            session_posture.map(|posture| {
-                if !posture.value.is_known() {
+        self.staged_postures.clear();
+        if in_open_session {
+            if let Some(posture) = session_posture {
+                let staged = if !posture.value.is_known() {
                     PendingPosture::KeepUnknown
                 } else if posture.pinned {
                     PendingPosture::Override(posture.value)
                 } else {
                     PendingPosture::FollowSetting
-                }
-            })
-        } else {
-            Some(PendingPosture::FollowSetting)
-        };
+                };
+                let provider = self
+                    .provider_scope
+                    .clone()
+                    .or_else(|| current_selection.map(|sel| sel.provider.clone()))
+                    .unwrap_or_else(|| posture.value.provider());
+                self.staged_postures.insert(provider, staged);
+            }
+        } else if let Some(posture) = landing_posture {
+            let staged = if posture.is_known() {
+                PendingPosture::Override(posture)
+            } else {
+                PendingPosture::KeepUnknown
+            };
+            let provider = if posture.is_known() {
+                posture.provider()
+            } else {
+                current_selection
+                    .map(|sel| sel.provider.clone())
+                    .unwrap_or_else(|| posture.provider())
+            };
+            self.staged_postures.insert(provider, staged);
+        }
         self.focus(current_selection, false);
         self.ensure_staged_for_focused();
         self.begin_refresh()
@@ -455,9 +557,10 @@ impl ModelPicker {
         self.cursor_moved = false;
         self.opened_selection = None;
         self.opened_posture = None;
+        self.opened_landing_posture = None;
         self.in_open_session = false;
         self.staged_options.clear();
-        self.staged_posture = None;
+        self.staged_postures.clear();
     }
 
     /// Begins a catalog refresh request for the current Outlook.
@@ -802,58 +905,98 @@ impl ModelPicker {
 
     /// The Approval Posture section for the open Model Picker.
     pub fn posture_section(&self, settings: &EffectiveSettings) -> Option<PostureSection> {
-        let provider = self
-            .focused_model()
-            .map(|model| model.provider.clone())
-            .or_else(|| self.provider_scope.clone())
-            .or_else(|| {
-                self.opened_selection
-                    .as_ref()
-                    .map(|sel| sel.provider.clone())
-            })?;
+        let provider = self.active_posture_provider()?;
         let provider_name = self.provider_display_name(&provider).to_owned();
-        let session_unknown = self
-            .opened_posture
-            .is_some_and(|posture| !posture.value.is_known());
-        let setting_posture = self.effective_setting_posture(&provider, settings);
-        let staged = self.staged_posture.unwrap_or(if session_unknown {
-            PendingPosture::KeepUnknown
+        let session_unknown = if self.in_open_session {
+            self.opened_posture
+                .is_some_and(|posture| !posture.value.is_known())
         } else {
+            self.opened_landing_posture
+                .is_some_and(|posture| !posture.is_known())
+        };
+        let remote_lacks_new_session =
+            !self.in_open_session && self.remote_lacks_new_session_posture(&provider);
+        let setting_posture = self.effective_setting_posture(&provider, settings);
+        let setting_words_fallback = if setting_posture.is_none() {
+            if let Some(remote) = self.outlook.remote_name()
+                && self.remote_too_old_for_setting_posture(&provider)
+            {
+                Some(remote_setting_decides(remote))
+            } else if self
+                .catalog_setting_posture(&provider)
+                .is_some_and(|posture| !posture.is_known())
+            {
+                Some(UNKNOWN_POSTURE.to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let staged = if remote_lacks_new_session {
             PendingPosture::FollowSetting
-        });
+        } else {
+            self.staged_postures
+                .get(&provider)
+                .copied()
+                .unwrap_or(if session_unknown {
+                    PendingPosture::KeepUnknown
+                } else {
+                    PendingPosture::FollowSetting
+                })
+        };
         let groups = posture_groups_for_provider(
             &provider,
             &provider_name,
             setting_posture,
+            setting_words_fallback,
             staged,
             session_unknown,
         );
         if groups.is_empty() && !session_unknown {
             return None;
         }
+        let remote_update_notice = remote_lacks_new_session
+            .then(|| {
+                self.outlook
+                    .remote_name()
+                    .map(remote_new_session_posture_update_notice)
+            })
+            .flatten();
         Some(PostureSection {
-            editable: self.in_open_session,
+            editable: self.in_open_session || !remote_lacks_new_session,
             groups,
             unknown_notice: session_unknown.then_some(UNKNOWN_POSTURE_UPDATE_NOTICE),
+            remote_update_notice,
         })
     }
 
-    /// Stages an explicit posture override without applying it yet.
+    /// Stages an explicit posture override for `posture`'s Provider without
+    /// applying it yet.
     pub fn choose_posture_override(&mut self, posture: ApprovalPosture) -> bool {
-        if !self.in_open_session || !posture.is_known() {
+        if !posture.is_known() {
             return false;
         }
-        self.staged_posture = Some(PendingPosture::Override(posture));
+        let provider = posture.provider();
+        if !self.in_open_session && self.remote_lacks_new_session_posture(&provider) {
+            return false;
+        }
+        self.staged_postures
+            .insert(provider, PendingPosture::Override(posture));
         true
     }
 
-    /// Stages following the Provider's Setting (resetting any Session override)
-    /// without applying it yet.
+    /// Stages following the active Provider's Setting (resetting any override
+    /// for that Provider) without applying it yet.
     pub fn choose_posture_follow_setting(&mut self) -> bool {
-        if !self.in_open_session {
+        let Some(provider) = self.active_posture_provider() else {
+            return false;
+        };
+        if !self.in_open_session && self.remote_lacks_new_session_posture(&provider) {
             return false;
         }
-        self.staged_posture = Some(PendingPosture::FollowSetting);
+        self.staged_postures
+            .insert(provider, PendingPosture::FollowSetting);
         true
     }
 
@@ -865,12 +1008,12 @@ impl ModelPicker {
         delta: isize,
         settings: &EffectiveSettings,
     ) -> bool {
-        if !self.in_open_session {
-            return false;
-        }
         let Some(section) = self.posture_section(settings) else {
             return false;
         };
+        if !section.editable {
+            return false;
+        }
         let Some(group) = section.groups.get(group_index) else {
             return false;
         };
@@ -914,11 +1057,12 @@ impl ModelPicker {
     }
 
     /// Whether `"Use"` is currently enabled: either a valid, available Model is
-    /// focused and its staged options materialize cleanly, or (in an open
-    /// Session) a staged Approval Posture change can be committed on its own.
+    /// focused and its staged options materialize cleanly, or a staged Approval
+    /// Posture change can be committed on its own.
     pub fn can_apply(&self) -> bool {
         self.can_apply_focused_model()
             || (self.in_open_session && self.pending_posture_request().is_some())
+            || (!self.in_open_session && self.pending_landing_posture().is_some())
     }
 
     /// Commits staged edits on `"Use"`, closing the picker and returning what
@@ -934,8 +1078,13 @@ impl ModelPicker {
             None
         };
         let posture = self.pending_posture_request();
+        let landing_posture = self.pending_landing_posture();
         self.close();
-        Some(ModelPickerApplied { selection, posture })
+        Some(ModelPickerApplied {
+            selection,
+            posture,
+            landing_posture,
+        })
     }
 
     fn can_apply_focused_model(&self) -> bool {
@@ -959,7 +1108,8 @@ impl ModelPicker {
         if !self.in_open_session {
             return None;
         }
-        match self.staged_posture {
+        let provider = self.active_posture_provider()?;
+        match self.staged_postures.get(&provider).copied() {
             Some(PendingPosture::Override(next)) => {
                 let unchanged = self
                     .opened_posture
@@ -974,6 +1124,81 @@ impl ModelPicker {
             }
             Some(PendingPosture::KeepUnknown) | None => None,
         }
+    }
+
+    fn pending_landing_posture(&self) -> Option<Option<ApprovalPosture>> {
+        if self.in_open_session {
+            return None;
+        }
+        let provider = self.active_posture_provider()?;
+        if self.remote_lacks_new_session_posture(&provider) {
+            return self.opened_landing_posture.is_some().then_some(None);
+        }
+        let staged = self
+            .staged_postures
+            .get(&provider)
+            .copied()
+            .unwrap_or(PendingPosture::FollowSetting);
+        match staged {
+            PendingPosture::Override(next) => {
+                let unchanged = self.opened_landing_posture == Some(next);
+                (!unchanged).then_some(Some(next))
+            }
+            PendingPosture::FollowSetting => {
+                let unchanged = self.opened_landing_posture.is_none();
+                (!unchanged).then_some(None)
+            }
+            PendingPosture::KeepUnknown => None,
+        }
+    }
+
+    fn active_posture_provider(&self) -> Option<ProviderId> {
+        self.focused_model()
+            .map(|model| model.provider.clone())
+            .or_else(|| self.provider_scope.clone())
+            .or_else(|| {
+                self.opened_selection
+                    .as_ref()
+                    .map(|sel| sel.provider.clone())
+            })
+    }
+
+    /// The Approval Posture reported on the current Outlook's cached catalog
+    /// for `provider`, if any.
+    pub fn catalog_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
+        self.listed_provider(provider)
+            .and_then(|catalog| catalog.approval_posture)
+    }
+
+    /// Whether the current Outlook is a Remote known not to support choosing an
+    /// Approval Posture on a new Session (`NEW_SESSION_APPROVAL_POSTURE_SINCE`).
+    pub fn remote_lacks_new_session_posture(&self, provider: &ProviderId) -> bool {
+        if self.outlook == Outlook::Local {
+            return false;
+        }
+        if self
+            .server_protocol_versions
+            .get(&self.outlook)
+            .is_some_and(|&version| version < NEW_SESSION_APPROVAL_POSTURE_SINCE)
+        {
+            return true;
+        }
+        provider_has_approval_posture(provider)
+            && self
+                .listed_provider(provider)
+                .is_some_and(|catalog| catalog.approval_posture.is_none())
+    }
+
+    /// Whether the current Outlook is a Remote too old to report `provider`'s
+    /// Setting posture on its Model Catalog.
+    pub fn remote_too_old_for_setting_posture(&self, provider: &ProviderId) -> bool {
+        if self.outlook == Outlook::Local {
+            return false;
+        }
+        if self.catalog_setting_posture(provider).is_some() {
+            return false;
+        }
+        self.remote_lacks_new_session_posture(provider)
     }
 
     // ---- Catalog lookup & readings ----
@@ -1415,13 +1640,15 @@ fn posture_groups_for_provider(
     provider: &ProviderId,
     provider_name: &str,
     setting_posture: Option<ApprovalPosture>,
+    setting_words_fallback: Option<String>,
     staged: PendingPosture,
     session_unknown: bool,
 ) -> Vec<PostureDimensionGroup> {
     let follow_label = format!("Follow {provider_name} setting");
     let setting_words = setting_posture
         .filter(|posture| posture.is_known())
-        .map(posture_plain_words);
+        .map(posture_plain_words)
+        .or(setting_words_fallback);
     let hide_marks = session_unknown && staged == PendingPosture::KeepUnknown;
 
     match provider.as_str() {

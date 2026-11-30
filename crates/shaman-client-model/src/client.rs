@@ -10,9 +10,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ModelDescriptor, Outlook,
-    RemoteStatus, SessionChange, SessionId, SessionReference, SettingsDiagnostic, SettingsSnapshot,
-    TurnStatus, UpdateApprovalPostureRequest, Workspace,
+    AgentSelection, ApprovalPosture, ApprovalPostureApplication, EffectiveSettings,
+    ModelDescriptor, Outlook, ProviderId, RemoteStatus, SessionChange, SessionId, SessionReference,
+    SettingsDiagnostic, SettingsSnapshot, TurnStatus, UpdateApprovalPostureRequest, Workspace,
 };
 
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
     listing::SessionListRequest,
     model_picker::{
         AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureStatus, posture_plain_words,
+        provider_has_approval_posture, remote_setting_decides,
     },
     moves::MovesInFlight,
     notice::ModelNotices,
@@ -368,6 +369,61 @@ impl ClientModel {
             .current_model_descriptor(self.agent_selection())
     }
 
+    /// The one-Session Approval Posture override chosen on the current
+    /// Outlook's Landing, or `None` when the next Session follows its
+    /// Provider's Setting.
+    pub fn landing_approval_posture(&self) -> Option<ApprovalPosture> {
+        self.landing.approval_posture(&self.outlook)
+    }
+
+    /// Sets or clears the one-Session Approval Posture override on the current
+    /// Outlook's Landing.
+    pub fn set_landing_approval_posture(&mut self, posture: Option<ApprovalPosture>) {
+        self.landing.set_approval_posture(&self.outlook, posture);
+    }
+
+    /// The Provider whose Approval Posture applies on the current Outlook's
+    /// Landing: the Landing's chosen Agent Selection's Provider, else the
+    /// Server's `new_session_agent` Provider from `Health`, else the unique
+    /// default Model's Provider in the cached catalog.
+    pub fn landing_posture_provider(&self) -> Option<ProviderId> {
+        self.landing_agent_selection()
+            .map(|selection| selection.provider.clone())
+            .or_else(|| self.worktree_provider())
+            .or_else(|| {
+                self.model_picker
+                    .current_model_descriptor(None)
+                    .map(|model| model.provider.clone())
+            })
+    }
+
+    /// The Approval Posture that the current Outlook Server's Setting gives
+    /// for `provider`, when known: this machine's `EffectiveSettings` on Local,
+    /// or the Remote's cached Model Catalog entry on a Remote.
+    pub fn landing_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
+        if self.outlook == Outlook::Local {
+            ApprovalPosture::for_provider(provider, &self.settings)
+        } else {
+            self.model_picker.catalog_setting_posture(provider)
+        }
+    }
+
+    /// Clears `outlook`'s Landing Approval Posture override if it belongs to a
+    /// different Provider than `selection`: a change of Provider carries
+    /// nothing across.
+    pub(crate) fn clear_mismatched_landing_posture(
+        &mut self,
+        outlook: &Outlook,
+        selection: Option<&AgentSelection>,
+    ) {
+        if let Some(selection) = selection
+            && let Some(posture) = self.landing.approval_posture(outlook)
+            && posture.provider() != selection.provider
+        {
+            self.landing.clear_approval_posture(outlook);
+        }
+    }
+
     /// Notes that an Approval Posture update request for `session` is on its way.
     pub fn note_posture_update_started(
         &mut self,
@@ -468,20 +524,51 @@ impl ClientModel {
         if self.open.route().is_none() {
             // Provisional Session or Landing.
             let interactive = self.provisional().is_none() && !unreachable;
-            let posture_words = (self.outlook == Outlook::Local)
-                .then(|| {
-                    selection.and_then(|sel| {
-                        ApprovalPosture::for_provider(&sel.provider, &self.settings)
-                            .map(posture_plain_words)
-                    })
-                })
-                .flatten();
+            let chosen = if let Some(provisional) = self.provisional() {
+                provisional.approval_posture()
+            } else {
+                self.landing_approval_posture()
+            };
+            let (posture_words, posture_unknown) = if let Some(posture) = chosen {
+                (Some(posture_plain_words(posture)), !posture.is_known())
+            } else if let Some(provider_id) = provider
+                .as_ref()
+                .cloned()
+                .or_else(|| self.landing_posture_provider())
+                .filter(provider_has_approval_posture)
+            {
+                match &self.outlook {
+                    Outlook::Local => {
+                        let posture = ApprovalPosture::for_provider(&provider_id, &self.settings);
+                        (
+                            posture.map(posture_plain_words),
+                            posture.is_some_and(|p| !p.is_known()),
+                        )
+                    }
+                    Outlook::Remote(remote_name) => {
+                        if let Some(posture) =
+                            self.model_picker.catalog_setting_posture(&provider_id)
+                        {
+                            (Some(posture_plain_words(posture)), !posture.is_known())
+                        } else if self
+                            .model_picker
+                            .remote_too_old_for_setting_posture(&provider_id)
+                        {
+                            (Some(remote_setting_decides(remote_name)), false)
+                        } else {
+                            (None, false)
+                        }
+                    }
+                }
+            } else {
+                (None, false)
+            };
             return ComposerAgentReading {
                 provider,
                 selection_parts,
                 from_next_turn: false,
                 posture_words,
-                posture_unknown: false,
+                posture_unknown,
                 posture_status: None,
                 interactive,
             };
@@ -578,6 +665,7 @@ impl ClientModel {
             }
             ManagedEvent::Connected(health) => {
                 self.selections.note_server_health(origin, health);
+                self.model_picker.note_server_health(origin, health);
                 if origin == &self.outlook {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());
@@ -779,6 +867,7 @@ impl ClientModel {
         origin: &Outlook,
     ) -> Vec<NotificationChange> {
         self.sidebar.end_origin(origin);
+        self.landing.clear_approval_posture(origin);
         self.end_recovery(origin);
         self.submissions.forget_origin(origin);
         self.views

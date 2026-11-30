@@ -25,9 +25,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    AfterWorktreeCreation, CheckoutAssociation, CheckoutSummary, ExecutionDirectory,
-    ExecutionDirectoryStatus, Outlook, PrepareCheckoutRequest, PrepareCheckoutResult,
-    ResolveWorkspaceRequest, ResolvedWorkspace, Workspace, WorkspaceId,
+    AfterWorktreeCreation, ApprovalPosture, CheckoutAssociation, CheckoutSummary,
+    ExecutionDirectory, ExecutionDirectoryStatus, Outlook, PrepareCheckoutRequest,
+    PrepareCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace, Workspace, WorkspaceId,
 };
 
 use crate::{
@@ -111,6 +111,12 @@ pub struct Landing {
     /// Checkout State never blank while the catalog is still on its way. An
     /// Outlook with nothing here has no Checkout State to present.
     checkouts: HashMap<Outlook, ResolvedCheckout>,
+    /// The one-Session Approval Posture override chosen on each Outlook's
+    /// Landing, sent on `CreateSessionRequest.approval_posture`. Kept across
+    /// Workspace, Worktree, and subdirectory changes and across Outlook turns;
+    /// cleared when the Provider changes, when the reader follows the Setting,
+    /// or when the Server answers with the created Session; never persisted.
+    approval_postures: HashMap<Outlook, ApprovalPosture>,
 }
 
 impl Landing {
@@ -127,6 +133,7 @@ impl Landing {
             directories: HashMap::from([(Outlook::Local, Some(path))]),
             remembered: HashMap::new(),
             checkouts: HashMap::new(),
+            approval_postures: HashMap::new(),
         }
     }
 
@@ -166,6 +173,32 @@ impl Landing {
     /// Gives up the Worktree intent, answering it where there was one.
     pub fn take_new_worktree(&mut self) -> Option<PrepareCheckoutRequest> {
         self.new_worktree.take()
+    }
+
+    /// The one-Session Approval Posture override chosen on `outlook`'s Landing,
+    /// or `None` when the next Session follows its Provider's Setting.
+    pub fn approval_posture(&self, outlook: &Outlook) -> Option<ApprovalPosture> {
+        self.approval_postures.get(outlook).copied()
+    }
+
+    /// Sets or clears the one-Session Approval Posture override for `outlook`'s
+    /// Landing.
+    pub fn set_approval_posture(&mut self, outlook: &Outlook, posture: Option<ApprovalPosture>) {
+        match posture {
+            Some(posture) => {
+                self.approval_postures.insert(outlook.clone(), posture);
+            }
+            None => {
+                self.approval_postures.remove(outlook);
+            }
+        }
+    }
+
+    /// Clears any one-Session Approval Posture override held on `outlook`'s
+    /// Landing (for example when the Server answers with the created Session or
+    /// when the Landing's Provider changes).
+    pub fn clear_approval_posture(&mut self, outlook: &Outlook) {
+        self.approval_postures.remove(outlook);
     }
 
     /// The directory a Session begun here would begin in: the Execution
@@ -429,6 +462,7 @@ impl Landing {
         self.workspaces.remove(outlook);
         self.directories.remove(outlook);
         self.checkouts.remove(outlook);
+        self.approval_postures.remove(outlook);
         self.remembered.retain(|(origin, _), _| origin != outlook);
     }
 
@@ -444,6 +478,7 @@ impl Landing {
         renames.rekey_origin_map(&mut self.workspaces);
         renames.rekey_origin_map(&mut self.directories);
         renames.rekey_origin_map(&mut self.checkouts);
+        renames.rekey_origin_map(&mut self.approval_postures);
         self.remembered = std::mem::take(&mut self.remembered)
             .into_iter()
             .map(|((mut origin, workspace), remembered)| {

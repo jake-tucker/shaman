@@ -63,6 +63,8 @@ impl ClientModel {
         self.keys.close();
         let (left, released) = self.leave_session();
         if left {
+            let outlook = self.outlook.clone();
+            self.clear_mismatched_landing_posture(&outlook, inherited.as_ref());
             self.selections.land_with(inherited);
             self.block_session_events();
         } else {

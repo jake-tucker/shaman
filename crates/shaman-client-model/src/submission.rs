@@ -25,9 +25,9 @@ use std::{
 };
 
 use shaman_protocol::{
-    CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Outlook,
-    PreparationId, PrepareCheckoutRequest, Prompt, PromptDelivery, PromptId, PromptStatus,
-    PromptWithdrawal, SessionId, SessionReference, SessionSnapshot,
+    ApprovalPosture, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
+    InitialPrompt, Outlook, PreparationId, PrepareCheckoutRequest, Prompt, PromptDelivery,
+    PromptId, PromptStatus, PromptWithdrawal, SessionId, SessionReference, SessionSnapshot,
 };
 
 use crate::draft::DraftKey;
@@ -120,6 +120,10 @@ pub struct ProvisionalSession {
     /// The Worktree prepared for this Session, once one has been. A retry uses
     /// it rather than preparing again: a claim never makes two.
     prepared: Option<Prepared>,
+    /// The Approval Posture override chosen on the Landing for this beginning,
+    /// if any, so the Provisional Session's reading names it and every retry
+    /// sends the same posture.
+    approval_posture: Option<ApprovalPosture>,
     state: ClaimState,
     phase: ProvisionalSessionPhase,
     /// Whether the Client has already automatically retried this beginning once
@@ -186,6 +190,12 @@ impl ProvisionalSession {
     /// The Prompt the claim was made with.
     pub fn prompt(&self) -> &InitialPrompt {
         &self.prompt
+    }
+
+    /// The Approval Posture override chosen on the Landing for this beginning,
+    /// or `None` when the Session begins following its Provider's Setting.
+    pub const fn approval_posture(&self) -> Option<ApprovalPosture> {
+        self.approval_posture
     }
 
     /// Where the claim is.
@@ -778,13 +788,20 @@ impl Submissions {
     }
 
     /// Claims a Provisional Session for `prompt`, preparing its Worktree
-    /// first where `preparing`.
-    pub(crate) fn claim(&mut self, prompt: InitialPrompt, preparing: bool) {
+    /// first where `preparing` and carrying `approval_posture` as the chosen
+    /// Landing override (if any).
+    pub(crate) fn claim(
+        &mut self,
+        prompt: InitialPrompt,
+        preparing: bool,
+        approval_posture: Option<ApprovalPosture>,
+    ) {
         self.pending_remote_retry = None;
         self.provisional = Some(ProvisionalSession {
             session_id: SessionId::new(),
             prompt,
             prepared: None,
+            approval_posture,
             phase: if preparing {
                 ProvisionalSessionPhase::PreparingWorktree
             } else {

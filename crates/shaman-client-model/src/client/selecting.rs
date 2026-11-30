@@ -50,6 +50,8 @@ impl ClientModel {
         }
         self.model_picker.remember_selection(Some(&selection));
         let Some(session) = self.open.reference().cloned() else {
+            let outlook = self.outlook.clone();
+            self.clear_mismatched_landing_posture(&outlook, Some(&selection));
             return self.selections.choose_for_landing(selection);
         };
         self.submissions.clear_line();
@@ -73,6 +75,9 @@ impl ClientModel {
         error: String,
     ) -> Option<SelectionAsk> {
         let answer = self.selections.take_landing_refusal();
+        let outlook = self.outlook.clone();
+        let reverted = self.selections.landing().cloned();
+        self.clear_mismatched_landing_posture(&outlook, reverted.as_ref());
         self.settled_saying(answer, error)
     }
 
@@ -141,6 +146,7 @@ impl ClientModel {
         selection: Option<AgentSelection>,
     ) -> bool {
         let in_view = self.open.projection().is_none() && self.outlook == Outlook::Local;
+        self.clear_mismatched_landing_posture(&Outlook::Local, selection.as_ref());
         self.selections.take_server_landing(selection, in_view);
         in_view
     }

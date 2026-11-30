@@ -4,10 +4,10 @@
 use std::path::Path;
 
 use shaman_protocol::{
-    AdmitPromptRequest, CreateSessionRequest, ExecutionDirectory, ExecutionDirectoryStatus,
-    InitialPrompt, Outlook, PreparationPrompt, Prompt, PromptDelivery, PromptId, PromptStatus,
-    PromptWithdrawal, SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus,
-    Workspace,
+    AdmitPromptRequest, ApprovalPosture, ApprovalPostureApplication, CreateSessionRequest,
+    ExecutionDirectory, ExecutionDirectoryStatus, InitialPrompt, Outlook, PreparationPrompt,
+    Prompt, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionApprovalPosture,
+    SessionErrorCode, SessionId, SessionReference, SessionSnapshot, TurnStatus, Workspace,
 };
 
 use super::ClientModel;
@@ -233,8 +233,12 @@ impl ClientModel {
     ) -> ClientTransition {
         self.keys.close();
         self.clear_composer_line();
-        self.submissions
-            .claim(prompt.clone(), landing.new_worktree.is_some());
+        let chosen_posture = self.landing_approval_posture();
+        self.submissions.claim(
+            prompt.clone(),
+            landing.new_worktree.is_some(),
+            chosen_posture,
+        );
         self.renew_transcript();
         self.creation(prompt, landing)
     }
@@ -340,7 +344,7 @@ impl ClientModel {
                 agent_selection: self.landing_agent_selection().cloned(),
                 execution_directory: prepared.destination,
                 prompt,
-                approval_posture: None,
+                approval_posture: self.creation_approval_posture(),
             });
             return ClientTransition::CreateSession { attempt, request };
         }
@@ -379,9 +383,18 @@ impl ClientModel {
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: ExecutionDirectory { path },
             prompt,
-            approval_posture: None,
+            approval_posture: self.creation_approval_posture(),
         });
         ClientTransition::CreateSession { attempt, request }
+    }
+
+    /// The Approval Posture override to carry on `CreateSessionRequest`: the
+    /// standing claim's chosen posture (so retries resend the exact same
+    /// posture), or the Landing's current override.
+    fn creation_approval_posture(&self) -> Option<ApprovalPosture> {
+        self.provisional()
+            .and_then(ProvisionalSession::approval_posture)
+            .or_else(|| self.landing_approval_posture())
     }
 
     /// Asks for the Session `request` asks for, of the Server the Client is
@@ -447,7 +460,7 @@ impl ClientModel {
             agent_selection: self.landing_agent_selection().cloned(),
             execution_directory: destination,
             prompt,
-            approval_posture: None,
+            approval_posture: self.creation_approval_posture(),
         });
         (ClientTransition::CreateSession { attempt, request }, None)
     }
@@ -718,6 +731,9 @@ impl ClientModel {
         }
         let released = self.release_claim();
         self.landing.set_new_worktree(None);
+        // The Landing's one-Session posture override is spent only now that the
+        // Server has answered with the Session.
+        self.landing.clear_approval_posture(&self.outlook);
         // Without a claim, the only creation this client could have walked away
         // from is the submission still waiting on an answer. A Session arriving
         // for anything else — a client that never drew a claim for it — is
@@ -1176,7 +1192,13 @@ impl ClientModel {
                 checkout: None,
                 agent_selection: self.landing_agent_selection().cloned(),
                 agent_selection_availability: shaman_protocol::ModelAvailability::Available,
-                approval_posture: None,
+                approval_posture: provisional.approval_posture().map(|value| {
+                    SessionApprovalPosture {
+                        value,
+                        pinned: true,
+                        application: ApprovalPostureApplication::Applied,
+                    }
+                }),
                 status: shaman_protocol::SessionStatus::Active,
                 working_since: None,
                 monitoring_since: None,
