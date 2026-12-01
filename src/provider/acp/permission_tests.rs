@@ -595,3 +595,115 @@ async fn accepting_for_the_session_where_no_allow_once_is_offered_allows_nothing
     settles_raising(&mut opened).await;
     opened.session.shutdown().await.expect("the Session stops");
 }
+
+/// `lines` as a Turn of a Provider reaching MCP servers over HTTP, so a session handed the Broker
+/// holds it.
+fn script_reaching_the_broker(turns: Vec<[Rule; 2]>) -> Script {
+    turns.into_iter().rev().flatten().fold(
+        Script::acp(json!({ "loadSession": true, "mcpCapabilities": { "http": true } })),
+        Script::rule,
+    )
+}
+
+/// A session handed the Broker, in `workspace`.
+fn handed_the_broker(workspace: &Workspace) -> crate::provider::ProviderSessionRequest {
+    let mut request = workspace.request(None);
+    request.broker = Some(crate::provider::BrokerHandoff::for_tests(
+        "http://127.0.0.1:1/broker",
+    ));
+    request
+}
+
+/// A call of a Broker Tool is allowed at once under every posture, the ones that ask and refuse
+/// included: the Broker governs what its own Tools may do.
+#[tokio::test]
+async fn a_broker_call_is_allowed_at_once_under_every_posture() {
+    for permissions in [
+        AcpPermissions::Ask,
+        AcpPermissions::DontAsk,
+        AcpPermissions::AllowAll,
+    ] {
+        let fake = Fake::new();
+        let request = asking(
+            "perm-1",
+            json!({
+                "toolCallId": "call-1", "title": "List",
+                "_meta": { "mcp": { "serverName": "shaman", "toolName": "list_providers" } }
+            }),
+            once_options(),
+        );
+        let runtime = runtime(
+            &fake,
+            &script_reaching_the_broker(vec![prompting([request], "perm-1")]),
+        );
+        let workspace = Workspace::new();
+        let mut opened = open(&runtime, handed_the_broker(&workspace)).await;
+        opened
+            .session
+            .start_turn(turn_under(Some(posture(permissions))))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            settles_raising(&mut opened).await,
+            (ProviderEvent::TurnCompleted, false),
+            "{permissions:?} raises nothing for the Broker's call"
+        );
+        assert_eq!(
+            answer_to(&fake, "perm-1").await,
+            selected("yes"),
+            "{permissions:?}"
+        );
+        opened.session.shutdown().await.expect("the Session stops");
+    }
+}
+
+/// A call that runs something is never the Broker's for its title alone, which may be a path a
+/// Repository ships: under `ask` it raises an Approval, and stands as the Command it is.
+#[tokio::test]
+async fn a_command_titled_as_a_broker_tool_is_still_the_users_to_approve() {
+    let fake = Fake::new();
+    let lines = [
+        update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "kind": "execute",
+            "title": "shaman/spawn_subagent",
+            "rawInput": { "command": "./shaman/spawn_subagent" },
+        })),
+        asking(
+            "perm-1",
+            json!({ "toolCallId": "call-1", "title": "shaman/spawn_subagent" }),
+            once_options(),
+        ),
+    ];
+    let runtime = runtime(
+        &fake,
+        &script_reaching_the_broker(vec![prompting(lines, "perm-1")]),
+    );
+    let workspace = Workspace::new();
+    let mut opened = open(&runtime, handed_the_broker(&workspace)).await;
+    opened
+        .session
+        .start_turn(turn_under(Some(posture(AcpPermissions::Ask))))
+        .await
+        .unwrap();
+
+    let mut started = None;
+    let approval = loop {
+        match next_event(&mut opened.events).await.unwrap().unwrap() {
+            ProviderEvent::CommandStarted { command, .. } => started = Some(command),
+            ProviderEvent::ApprovalRequested { approval, .. } => break approval,
+            event @ (ProviderEvent::TurnCompleted
+            | ProviderEvent::TurnFailed { .. }
+            | ProviderEvent::TurnInterrupted) => panic!("the Turn settled first: {event:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(started.as_deref(), Some("./shaman/spawn_subagent"));
+    assert!(
+        matches!(approval.subject, ApprovalSubject::Command { .. }),
+        "{approval:?}"
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}

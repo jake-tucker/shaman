@@ -843,6 +843,61 @@ async fn an_interrupt_while_the_selection_is_applied_settles_the_turn_and_keeps_
     opened.session.shutdown().await.expect("the Session stops");
 }
 
+/// The note heading a conversation's first Turn is spent only on a prompt the Provider is sent:
+/// a Turn an interrupt settles while its Selection applies leaves it to the next.
+#[tokio::test]
+async fn a_turn_settled_before_its_prompt_was_sent_leaves_the_brokers_note_to_the_next() {
+    let fake = Fake::new();
+    let script = switching_models()
+        .rule(Rule::on("initialize").result(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "mcpCapabilities": { "http": true } },
+        })))
+        .rule(Rule::on("session/set_config_option").once().hold());
+    let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
+    let workspace = Workspace::new();
+    let mut request = workspace.request(None);
+    request.broker = Some(crate::provider::BrokerHandoff::for_tests(
+        "http://127.0.0.1:1/broker",
+    ));
+    let mut opened = open(&runtime, request).await;
+    opened
+        .session
+        .start_turn(turn_under(selecting("flash", Vec::new())))
+        .await
+        .unwrap();
+    fake.wait_for("the model's request", |line| {
+        line["method"] == "session/set_config_option"
+    })
+    .await;
+    timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .expect("the interrupt ends in time")
+        .expect("the interrupt succeeds");
+    assert_eq!(
+        settled(&mut opened).await.last(),
+        Some(&ProviderEvent::TurnInterrupted)
+    );
+
+    opened
+        .session
+        .start_turn(turn_under(selecting("pro", Vec::new())))
+        .await
+        .unwrap();
+    settled(&mut opened).await;
+    let prompts = fake.received("session/prompt");
+    assert_eq!(prompts.len(), 1, "the interrupted Turn sent no prompt");
+    let blocks = &prompts[0]["params"]["prompt"];
+    assert!(
+        blocks[0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Shaman, the app hosting this session")),
+        "the next Turn carries the note: {blocks}"
+    );
+    assert_eq!(blocks[1]["text"], "Go.");
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
 /// A Provider whose session, resumed, says nothing of its Models and options.
 fn resuming_silently(set_config: Option<Value>) -> Script {
     let mut script = Script::acp(json!({ "loadSession": true }))
