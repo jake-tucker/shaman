@@ -35,6 +35,7 @@ mod orchestration;
 mod reasoning;
 mod report;
 mod tool_call_presentation;
+mod unified_hunks;
 pub use tool_call_presentation::ToolCallInput;
 mod version;
 

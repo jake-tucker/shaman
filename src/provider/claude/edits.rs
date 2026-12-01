@@ -29,11 +29,13 @@ use std::{
 };
 
 use serde_json::Value;
-use similar::{Algorithm, ChangeTag, TextDiff};
 
 use crate::{
     protocol::FileChange,
-    provider::{ReportedDiffBody, ReportedFileDiff},
+    provider::{
+        ReportedDiffBody, ReportedFileDiff,
+        unified_hunks::{hunk_header, hunks},
+    },
 };
 
 /// The most text of one file the Server reads, or diffs, to build its hunks. Past it the file gets
@@ -44,13 +46,6 @@ pub(super) const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 /// without one, so a file on a stalled mount holds up nothing past it. Building the diff a
 /// completion reports is given as long, after which Claude's own hunks stand.
 pub(super) const DIFF_WORK_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How long building one file's hunks may search for the smallest diff. Past it the diff is still
-/// whole and right, only larger than it need be, so nothing ever waits on it.
-const DIFF_DEADLINE: Duration = Duration::from_millis(100);
-
-/// How many lines of context Claude gives a hunk.
-const CONTEXT_LINES: usize = 3;
 
 /// The ranges of a hunk of Claude's own `structuredPatch`, in the order a `@@` line writes them.
 const STRUCTURED_HUNK_FIELDS: [&str; 4] = ["oldStart", "oldLines", "newStart", "newLines"];
@@ -563,48 +558,6 @@ fn names_a_windows_device(path: &str) -> bool {
         || numbered("LPT")
 }
 
-/// The hunks taking `old` to `new`, line by line with three lines of context, a line ending only
-/// at a newline, as unified diff text with no header: each range written with its length, as
-/// Claude writes its own, and a range of no lines starting at the line before it. `None` where the
-/// two do not differ.
-fn hunks(old: &str, new: &str) -> Option<String> {
-    let old = old.split_inclusive('\n').collect::<Vec<_>>();
-    let new = new.split_inclusive('\n').collect::<Vec<_>>();
-    let diff = TextDiff::configure()
-        .algorithm(Algorithm::Myers)
-        .timeout(DIFF_DEADLINE)
-        .diff_slices(&old, &new);
-    let mut text = String::new();
-    for group in diff.grouped_ops(CONTEXT_LINES) {
-        let (Some(first), Some(last)) = (group.first(), group.last()) else {
-            continue;
-        };
-        let old_range = first.old_range().start..last.old_range().end;
-        let new_range = first.new_range().start..last.new_range().end;
-        text.push_str(&hunk_header(
-            old_range.start + 1,
-            old_range.len(),
-            new_range.start + 1,
-            new_range.len(),
-        ));
-        for op in &group {
-            for change in diff.iter_changes(op) {
-                text.push(match change.tag() {
-                    ChangeTag::Equal => ' ',
-                    ChangeTag::Delete => '-',
-                    ChangeTag::Insert => '+',
-                });
-                let line = change.value();
-                text.push_str(line);
-                if !line.ends_with('\n') {
-                    text.push_str("\n\\ No newline at end of file\n");
-                }
-            }
-        }
-    }
-    (!text.is_empty()).then_some(text)
-}
-
 /// `hunks` as Claude's own hunks draw them for a terminal: each tab that leads a line's text
 /// written as two spaces.
 ///
@@ -628,24 +581,6 @@ fn as_claude_draws_them(hunks: &str) -> String {
         }
     }
     drawn
-}
-
-/// A hunk's `@@` line, for a hunk spanning `old_length` lines of the old file from line
-/// `old_start` and `new_length` of the new from `new_start`. A range of no lines names the line
-/// before it, as unified diff writes one.
-fn hunk_header(old_start: usize, old_length: usize, new_start: usize, new_length: usize) -> String {
-    let start = |start: usize, length: usize| {
-        if length == 0 {
-            start.saturating_sub(1)
-        } else {
-            start
-        }
-    };
-    format!(
-        "@@ -{},{old_length} +{},{new_length} @@\n",
-        start(old_start, old_length),
-        start(new_start, new_length),
-    )
 }
 
 /// Claude's own `structuredPatch` as unified diff text: each hunk's ranges, as Claude writes them
