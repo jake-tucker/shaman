@@ -131,6 +131,10 @@ pub struct BrokerHandoff {
     /// named them when the token was minted — but one naming Shaman's own data
     /// directory, which no Clone goes in — and none for any other Agent.
     roots: Vec<String>,
+    /// Whether the Provider started can Move the Session it runs for to
+    /// another directory, which decides what its Agent is told `move_session`
+    /// reaches.
+    moves_own_session: bool,
 }
 
 impl BrokerHandoff {
@@ -155,7 +159,29 @@ impl BrokerHandoff {
     /// are bound to, and the titles of the Memories most recently changed
     /// where there are any; every other Agent's is the same.
     pub fn instruction_note(&self, tool_name: impl Fn(&str) -> String) -> String {
-        super::instruction_note(self.role, &self.memories, &self.roots, tool_name)
+        super::note_for(
+            self.role,
+            &self.memories,
+            &self.roots,
+            self.moves_own_session,
+            tool_name,
+        )
+    }
+
+    /// What a harness that could not hand its Provider the note as it
+    /// started tells the Agent of a conversation it already holds, ahead of
+    /// its first Turn there: for a Sidekick, the Workspace Roots and the index
+    /// of Memories as they stand now, which replace what it was told when its
+    /// conversation began; nothing for any other Agent, whose note says
+    /// nothing that changes.
+    pub fn refreshed_note(&self, tool_name: impl Fn(&str) -> String) -> Option<String> {
+        super::refresh_for(self.role, &self.memories, &self.roots, tool_name)
+    }
+
+    /// The note as the Broker's own MCP `initialize` answers it: naming each
+    /// Tool as the Broker serves it.
+    fn served_note(&self) -> Arc<str> {
+        Arc::from(self.instruction_note(str::to_owned))
     }
 }
 
@@ -176,7 +202,15 @@ impl BrokerHandoff {
             role,
             memories: MemoryIndex::default(),
             roots: Vec::new(),
+            moves_own_session: true,
         }
+    }
+
+    /// As [`Self::for_tests_as`], for a Provider that cannot Move its own
+    /// Session.
+    pub(crate) fn not_moving(mut self) -> Self {
+        self.moves_own_session = false;
+        self
     }
 }
 
@@ -269,6 +303,9 @@ struct LiveTokens {
 struct LiveToken {
     token: BrokerToken,
     caller: BrokerCaller,
+    /// The note the token's Agent is told, as the Broker's MCP `initialize`
+    /// answers it.
+    note: Arc<str>,
 }
 
 impl BrokerAccess {
@@ -305,9 +342,15 @@ impl BrokerAccess {
     /// until the returned grant is dropped, and fixes what its Agent is to the
     /// Broker from where `session` stands as it is started — and, for a
     /// Sidekick, what it begins knowing of Memories, from what the Server
-    /// keeps now. Nothing while the Broker is off, so a Provider started then
+    /// keeps now. Whether that Provider can Move its own Session,
+    /// `moves_own_session`, decides what the Agent is told `move_session`
+    /// reaches. Nothing while the Broker is off, so a Provider started then
     /// is handed no endpoint at all — a Sidekick's no more than any other.
-    pub(crate) async fn grant(&self, session: &Session) -> Option<BrokerGrant> {
+    pub(crate) async fn grant(
+        &self,
+        session: &Session,
+        moves_own_session: bool,
+    ) -> Option<BrokerGrant> {
         if !self.is_enabled() {
             return None;
         }
@@ -323,7 +366,14 @@ impl BrokerAccess {
             }
             BrokerRole::Agent => (MemoryIndex::default(), Vec::new()),
         };
-        let token = BrokerToken::mint();
+        let handoff = BrokerHandoff {
+            endpoint: self.endpoint.clone(),
+            token: BrokerToken::mint(),
+            role,
+            memories,
+            roots,
+            moves_own_session,
+        };
         let id = {
             let mut live = self.live.lock().expect("Broker token lock is not poisoned");
             let id = live.next_id;
@@ -331,8 +381,9 @@ impl BrokerAccess {
             live.tokens.insert(
                 id,
                 LiveToken {
-                    token: token.clone(),
+                    token: handoff.token.clone(),
                     caller: BrokerCaller { session_id, role },
+                    note: handoff.served_note(),
                 },
             );
             id
@@ -340,13 +391,7 @@ impl BrokerAccess {
         Some(BrokerGrant {
             live: self.live.clone(),
             id,
-            handoff: BrokerHandoff {
-                endpoint: self.endpoint.clone(),
-                token,
-                role,
-                memories,
-                roots,
-            },
+            handoff,
         })
     }
 
@@ -367,7 +412,14 @@ impl BrokerAccess {
     /// or nothing for a token never minted, one already retired, or none at
     /// all. Every live token is compared in constant time, so how long the
     /// answer takes says nothing about how close a guess came.
+    #[cfg(test)]
     pub(crate) fn caller(&self, headers: &HeaderMap) -> Option<BrokerCaller> {
+        self.presented(headers).map(|(caller, _)| caller)
+    }
+
+    /// The Session whose live token `headers` present, as [`Self::caller`]
+    /// answers it, beside the note that token's Agent is told.
+    pub(crate) fn presented(&self, headers: &HeaderMap) -> Option<(BrokerCaller, Arc<str>)> {
         let presented = headers.get(AUTHORIZATION)?.to_str().ok()?;
         let (scheme, token) = presented.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("bearer") {
@@ -380,7 +432,7 @@ impl BrokerAccess {
             .tokens
             .values()
             .find(|live| bool::from(live.token.0.as_bytes().ct_eq(token)))
-            .map(|live| live.caller)
+            .map(|live| (live.caller, live.note.clone()))
     }
 }
 
@@ -504,7 +556,10 @@ mod tests {
         let access = access(true).await;
         let session = ordinary();
         let session_id = session.id;
-        let grant = access.grant(&session).await.expect("the Broker is on");
+        let grant = access
+            .grant(&session, true)
+            .await
+            .expect("the Broker is on");
         let headers = presenting(&grant.handoff().token().bearer());
 
         assert_eq!(
@@ -535,8 +590,14 @@ mod tests {
         let access = access(true).await;
         let session = ordinary();
         let session_id = session.id;
-        let first = access.grant(&session).await.expect("the Broker is on");
-        let second = access.grant(&session).await.expect("the Broker is on");
+        let first = access
+            .grant(&session, true)
+            .await
+            .expect("the Broker is on");
+        let second = access
+            .grant(&session, true)
+            .await
+            .expect("the Broker is on");
         assert_ne!(first.handoff().token(), second.handoff().token());
         assert_eq!(first.handoff().endpoint(), second.handoff().endpoint());
 
@@ -554,7 +615,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_granted_while_the_broker_is_off() {
         let access = access(false).await;
-        assert!(access.grant(&ordinary()).await.is_none());
+        assert!(access.grant(&ordinary(), true).await.is_none());
         let sidekick = Session::for_tests(Workspace::directory(
             access
                 .sidekick
@@ -562,12 +623,12 @@ mod tests {
                 .expect("make the Sidekick Workspace"),
         ));
         assert!(
-            access.grant(&sidekick).await.is_none(),
+            access.grant(&sidekick, true).await.is_none(),
             "a Sidekick's Session is handed nothing either"
         );
         access.settings.send_replace(settings(true));
         assert!(
-            access.grant(&ordinary()).await.is_some(),
+            access.grant(&ordinary(), true).await.is_some(),
             "turning the Broker back on reaches the very next grant"
         );
     }
@@ -575,7 +636,10 @@ mod tests {
     #[tokio::test]
     async fn an_unknown_or_malformed_credential_names_no_one() {
         let access = access(true).await;
-        let grant = access.grant(&ordinary()).await.expect("the Broker is on");
+        let grant = access
+            .grant(&ordinary(), true)
+            .await
+            .expect("the Broker is on");
         for refused in [
             "Bearer made-up".to_owned(),
             grant.handoff().token().secret().to_owned(),
@@ -590,7 +654,10 @@ mod tests {
     #[tokio::test]
     async fn a_handoff_never_prints_its_token() {
         let access = access(true).await;
-        let grant = access.grant(&ordinary()).await.expect("the Broker is on");
+        let grant = access
+            .grant(&ordinary(), true)
+            .await
+            .expect("the Broker is on");
         let printed = format!("{grant:?}");
         assert!(!printed.contains(grant.handoff().token().secret()));
         assert!(printed.contains("http://127.0.0.1:1/broker"));
@@ -627,7 +694,7 @@ mod tests {
     /// What `session`'s Agent is to the Broker, as the token a grant for it
     /// mints resolves.
     async fn granted_role(access: &Access, session: &Session) -> Option<BrokerRole> {
-        let grant = access.grant(session).await.expect("the Broker is on");
+        let grant = access.grant(session, true).await.expect("the Broker is on");
         access
             .caller(&presenting(&grant.handoff().token().bearer()))
             .map(BrokerCaller::role)
@@ -646,7 +713,10 @@ mod tests {
         let sidekick = Session::for_tests(Workspace::directory(root));
         let memories = |grant: &BrokerGrant| grant.handoff().memories.clone();
 
-        let before = access.grant(&sidekick).await.expect("the Broker is on");
+        let before = access
+            .grant(&sidekick, true)
+            .await
+            .expect("the Broker is on");
         assert_eq!(memories(&before), MemoryIndex::default());
         let kept = access
             .memories
@@ -662,7 +732,10 @@ mod tests {
             MemoryIndex::default(),
             "a grant already minted is not told of a Memory stored since"
         );
-        let after = access.grant(&sidekick).await.expect("the Broker is on");
+        let after = access
+            .grant(&sidekick, true)
+            .await
+            .expect("the Broker is on");
         assert_eq!(
             memories(&after),
             MemoryIndex {
@@ -673,7 +746,10 @@ mod tests {
                 older: 0,
             }
         );
-        let ordinary = access.grant(&ordinary()).await.expect("the Broker is on");
+        let ordinary = access
+            .grant(&ordinary(), true)
+            .await
+            .expect("the Broker is on");
         assert_eq!(memories(&ordinary), MemoryIndex::default());
     }
 }

@@ -923,7 +923,8 @@ async fn every_update_replayed_while_a_session_is_restored_is_passed_over() {
         let params = RestoreSessionParams {
             session_id: "stored-session",
             cwd: "/wherever",
-            mcp_servers: Vec::new(),
+            mcp_servers: &[],
+            system_prompt: None,
         };
 
         let restored = launch.transport.restore(method, &params, DEADLINE).await;

@@ -13,8 +13,8 @@ use approvals::{DecisionDeliveries, LiveApprovals};
 use compactions::{CompactionOutcome, LiveCompaction};
 pub(crate) use delegations::{BrokeredDelivery, BrokeredSendRefusal};
 use delegations::{
-    PendingDelegation, SteerOutcome, open_resume, refuse_while_stopping, refuse_withdrawn,
-    resume_refusal, run_delegated_turn, steer_with_delegation,
+    PendingDelegation, SteerOutcome, open_resume, refuse_while_stopping, refuse_while_working,
+    refuse_withdrawn, resume_refusal, run_delegated_turn, steer_with_delegation,
 };
 use questionnaires::{LiveQuestionnaires, QuestionnaireDeliveries};
 use watch_outcomes::{HeldWatchOutcomes, WatchOutcome};
@@ -4528,6 +4528,13 @@ async fn run_provider_session(
                     // it: the Delegation is refused, where one arriving while
                     // a Continuation is stopped is held and resumes after.
                     None if current.interruption_acknowledged => refuse_while_stopping(pending),
+                    // A Provider that takes no steer would hold the call
+                    // until the Turn settles, however long it works: it is
+                    // refused at once, and the Agent resumes the Subagent
+                    // once it has settled (ADR 0035).
+                    None if steer_support(&*runtime) == SteerSupport::Unsupported => {
+                        refuse_while_working(pending);
+                    }
                     None => match steer_with_delegation(
                         &sessions,
                         &updates,
@@ -5347,8 +5354,11 @@ impl ProviderConnector<'_> {
         // opens, or here if the start fails. What the Session's Agent is to
         // the Broker is read from the Session as it stands now, so a Session
         // restored after a stop is what it was before, and a Sidekick is told
-        // of the Memories kept as it is started.
-        let broker_grant = broker.grant(&snapshot.session).await;
+        // of the Memories kept as it is started. Whether its Provider can
+        // Move it decides what its Agent is told `move_session` reaches.
+        let broker_grant = broker
+            .grant(&snapshot.session, runtime.supports_move())
+            .await;
         let connection = tokio::select! {
             biased;
             _ = shutdown.wait() => return Err(ConnectionFailure::Stopping),

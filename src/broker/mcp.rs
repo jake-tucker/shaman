@@ -7,6 +7,10 @@
 //! only the Tools its caller is offered, and a call of a Tool its caller is not
 //! offered is answered as a call of a Tool the Broker does not have, so a
 //! Sidekick's Tools are neither shown to nor run for anyone else (ADR 0042).
+//! So does what `initialize` and `server/discover` give as the server's
+//! instructions: the note its caller's Agent is told, written for what that
+//! Agent is to the Broker and naming each Tool as the Broker serves it — all an
+//! Agent whose harness took no note of its own reads of the Broker.
 //!
 //! The transport runs statelessly: every POST is answered on its own, with no
 //! MCP session for the Server to keep or expire when a Provider goes away, and
@@ -32,8 +36,9 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-        Implementation, InitializeResult, ListToolsResult, PaginatedRequestParams,
-        ProgressNotificationParam, RequestMetaObject, ServerCapabilities, Tool, ToolAnnotations,
+        DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListToolsResult,
+        PaginatedRequestParams, ProgressNotificationParam, RequestMetaObject, ServerCapabilities,
+        Tool, ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -48,23 +53,6 @@ use super::{
     tools::{BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress},
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
-
-/// What the Broker tells an Agent about itself as the MCP session opens.
-const INSTRUCTIONS: &str = "\
-Shaman's Broker offers Tools for working across every Provider Shaman hosts, \
-beside the Tools your own Provider gives you. Call list_providers to learn \
-which Providers, Models and Model Options may be chosen, and spawn_subagent to \
-delegate a piece of work to a Subagent on any of them. \
-Call read_subagent with the session_id spawn_subagent answered with to learn \
-how that Subagent is doing and read what it last wrote, send_to_subagent to \
-send it more work, and stop_subagent to stop one whose work you no longer need. \
-When a Subagent settles, Shaman reports it to you as a new message that wakes you \
-if your turn has ended, so once you have nothing left to do but wait on one, \
-end your turn. Call wait_subagents only when you must have a Subagent's result \
-before your turn ends. Call list_workspaces to learn where the user's other \
-work lives: the Workspaces they work in on this machine, each with what it is \
-for. Call move_session to change where a Session works; its description says \
-which Sessions and directories you reach.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;
 
@@ -113,7 +101,7 @@ async fn serve(State(route): State<BrokerRoute>, mut request: Request) -> Respon
     if !route.access.is_enabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(caller) = route.access.caller(request.headers()) else {
+    let Some((caller, note)) = route.access.presented(request.headers()) else {
         return (
             StatusCode::UNAUTHORIZED,
             [(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
@@ -122,8 +110,14 @@ async fn serve(State(route): State<BrokerRoute>, mut request: Request) -> Respon
             .into_response();
     };
     request.extensions_mut().insert(caller);
+    request.extensions_mut().insert(CallerNote(note));
     route.transport.handle(request).await.map(Body::new)
 }
+
+/// The note the calling Agent is told of the Broker, written for what it is to the Broker and
+/// naming each Tool as the Broker serves it, as the gate in [`serve`] found it beside the caller.
+#[derive(Clone)]
+struct CallerNote(Arc<str>);
 
 /// One request's view of the Broker as an MCP server. rmcp builds one per
 /// request, so it holds nothing a request could leave behind for the next.
@@ -158,6 +152,15 @@ fn caller(context: &RequestContext<RoleServer>) -> Option<BrokerCaller> {
         .copied()
 }
 
+/// The note the calling Agent is told of the Broker, as the gate in [`serve`] carried it.
+fn caller_note(context: &RequestContext<RoleServer>) -> Option<String> {
+    context
+        .extensions
+        .get::<Parts>()
+        .and_then(|parts| parts.extensions.get::<CallerNote>())
+        .map(|note| note.0.to_string())
+}
+
 /// The Provider's own identity for the Agent making a call, where the call's
 /// `_meta` names one. Codex names the thread making each call in
 /// `_meta.threadId` — a native Subagent's own thread for that Subagent's call
@@ -179,7 +182,35 @@ impl ServerHandler for BrokerServer {
                 Implementation::new("shaman", env!("CARGO_PKG_VERSION"))
                     .with_title("Shaman Broker"),
             )
-            .with_instructions(INSTRUCTIONS)
+    }
+
+    /// Answers as rmcp would, with the note the caller's own Agent is told as the server's
+    /// instructions — written for what that Agent is to the Broker and naming each Tool as the
+    /// Broker serves it — so a harness that reads them tells its Agent what its system prompt
+    /// already does, or what nothing else told it.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut answer = self.negotiate_initialize(&request)?;
+        answer.instructions = caller_note(&context);
+        Ok(answer)
+    }
+
+    /// As rmcp answers `server/discover`, with the caller's own note as [`Self::initialize`]
+    /// gives it.
+    async fn discover(
+        &self,
+        context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        let mut answer = DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        );
+        answer.instructions = caller_note(&context);
+        Ok(answer)
     }
 
     /// Every Tool the Broker serves, saying — as the 2026-07-28 revision

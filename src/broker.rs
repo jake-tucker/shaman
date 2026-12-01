@@ -35,6 +35,7 @@
 mod access;
 mod instructions;
 mod mcp;
+pub mod stdio_relay;
 mod tools;
 mod wait;
 
@@ -45,7 +46,7 @@ use tokio::sync::watch;
 
 pub(crate) use access::{BrokerAccess, BrokerCaller, BrokerGrant, BrokerRole};
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
-use instructions::instruction_note;
+use instructions::{note_for, refresh_for};
 pub(crate) use tools::BrokerTools;
 pub(crate) use wait::WaitTimings;
 
@@ -62,6 +63,39 @@ pub(crate) use crate::protocol::BROKER_SERVER_NAME;
 /// is no Tool Call on any Provider.
 pub(crate) fn tool_is_recorded_by_its_row(name: &str) -> bool {
     tools::BrokerTool::named(name).is_some_and(tools::BrokerTool::is_recorded_by_its_row)
+}
+
+/// The Broker Tool called `name`, named as the Broker names it, where it is
+/// one: the name as the Broker serves it, which the note and every row use.
+pub(crate) fn tool_named(name: &str) -> Option<&'static str> {
+    tools::BrokerTool::named(name).map(tools::BrokerTool::name)
+}
+
+/// The ways a harness spells a Tool of the MCP server `shaman` it names in
+/// one string: Claude's and Codex's `mcp__shaman__`, and the separators other
+/// harnesses put between a server and its Tool.
+const PREFIXES: [&str; 6] = [
+    "mcp__shaman__",
+    "shaman__",
+    "shaman_",
+    "shaman-",
+    "shaman:",
+    "shaman/",
+];
+
+/// The Broker Tool `name` spells with the `shaman` server's name ahead of it,
+/// as a harness that names a server's Tools in one string spells it — the
+/// rest exactly a Broker Tool's name. A bare name is no Broker Tool's here,
+/// since any server may offer a Tool of that name.
+pub(crate) fn prefixed_tool(name: &str) -> Option<&'static str> {
+    debug_assert!(
+        PREFIXES
+            .iter()
+            .all(|prefix| prefix.contains(BROKER_SERVER_NAME))
+    );
+    PREFIXES
+        .iter()
+        .find_map(|prefix| tool_named(name.strip_prefix(prefix)?))
 }
 
 /// What a Transcript may keep of the arguments a call of the Broker Tool
@@ -109,6 +143,31 @@ pub(crate) fn router(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broker_tool_is_known_by_the_shaman_prefix_and_its_exact_name_alone() {
+        for name in [
+            "mcp__shaman__spawn_subagent",
+            "shaman__spawn_subagent",
+            "shaman_spawn_subagent",
+            "shaman-spawn_subagent",
+            "shaman:spawn_subagent",
+            "shaman/spawn_subagent",
+        ] {
+            assert_eq!(prefixed_tool(name), Some("spawn_subagent"), "{name}");
+        }
+        for name in [
+            "spawn_subagent",
+            "other__spawn_subagent",
+            "mcp__other__spawn_subagent",
+            "shaman__spawn_subagents",
+            "Shaman__spawn_subagent",
+            "shaman__",
+            "shamanspawn_subagent",
+        ] {
+            assert_eq!(prefixed_tool(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn only_the_broker_and_what_lies_beneath_it_are_broker_paths() {

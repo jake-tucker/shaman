@@ -18,6 +18,12 @@
 //! take it — the first begins a resume once the Subagent is idle, and those
 //! behind it steer that resume's Turn — for as long as the call sending it
 //! waits. A stop reaching the Subagent meanwhile withdraws it.
+//!
+//! A Subagent whose Provider takes no steer at all, as an ACP Provider's does
+//! not, is the exception: a Delegation reaching its Turn under way is refused
+//! at once rather than held for as long as that Turn works, and the sending
+//! Agent resumes the Subagent once it has settled (ADR 0035). An idle one is
+//! resumed as any other.
 
 use std::ops::ControlFlow;
 
@@ -387,6 +393,20 @@ pub(super) fn refuse_while_stopping(pending: PendingDelegation) {
     pending.answer(Err(BrokeredSendRefusal::Refused(
         "The Subagent's work is being stopped, so the message was not delivered. Once \
          read_subagent says it has settled, call send_to_subagent again to resume it."
+            .to_owned(),
+    )));
+}
+
+/// Refuses `pending` because the Subagent is working and its Provider takes
+/// nothing into a Turn under way: rather than hold the sending Agent's call
+/// until that Turn settles, however long it works, the Agent is told to wait
+/// for the Subagent's Report and resume it then.
+pub(super) fn refuse_while_working(pending: PendingDelegation) {
+    pending.answer(Err(BrokeredSendRefusal::Refused(
+        "The Subagent is still working, and its Provider cannot take a message into a turn \
+         under way, so the message was not delivered. Its Subagent Report reaches you once it \
+         settles, or call wait_subagents to wait for it or stop_subagent to stop it; then call \
+         send_to_subagent again to resume it."
             .to_owned(),
     )));
 }

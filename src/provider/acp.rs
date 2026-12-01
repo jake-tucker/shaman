@@ -9,7 +9,7 @@
 //! a session reaches the Transcript, Metering and Compaction through its [`projection`]; what it
 //! offers of Models and options reaches the Model Catalog through its [`catalog`] mapping; and
 //! what it asks permission for is governed by Shaman's own posture for it ([`permission`],
-//! ADR 0093).
+//! ADR 0093). Each session is handed the Broker, and its Agent told of it, through [`broker`].
 
 use std::{
     borrow::Cow,
@@ -38,6 +38,7 @@ use crate::{
     },
 };
 
+mod broker;
 mod catalog;
 mod memory;
 mod permission;
@@ -358,6 +359,9 @@ pub struct AcpRuntime {
     memory: memory::SessionMemory,
     /// Where what a Session learns of its Models is announced.
     learned: broadcast::Sender<ProviderModelDiscovery>,
+    /// How a Provider reaching MCP servers only over stdio launches the Broker's relay: Shaman's
+    /// own executable, unless a test stands another in.
+    relay: Option<broker::BrokerRelay>,
 }
 
 impl AcpRuntime {
@@ -375,7 +379,23 @@ impl AcpRuntime {
             probed: Arc::new(StdMutex::new(None)),
             memory: memory::SessionMemory::default(),
             learned: broadcast::channel(LEARNED_BACKLOG).0,
+            relay: broker::BrokerRelay::shaman(),
         }
+    }
+
+    /// Has a Provider reaching MCP servers only over stdio launch the Broker's relay as `program`
+    /// run with `args` does, in place of Shaman's own executable: for a test, whose executable
+    /// is no Shaman.
+    pub fn with_broker_relay(
+        mut self,
+        program: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Self {
+        self.relay = Some(broker::BrokerRelay::new(
+            program.into(),
+            args.into_iter().map(Into::into).collect(),
+        ));
+        self
     }
 
     /// Asks the Provider about itself under `directory`, one of Shaman's own: a Server's is
@@ -576,6 +596,7 @@ impl ProviderRuntime for AcpRuntime {
                 image_attachments: self.image_attachments.clone(),
                 memory: self.memory.clone(),
                 learned: self.learned.clone(),
+                relay: self.relay.clone(),
                 request,
             })
             .await?;

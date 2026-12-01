@@ -317,6 +317,8 @@ pub(super) struct PermissionRequests {
     posture: StdMutex<AcpPermissions>,
     held: StdMutex<HashMap<ApprovalId, Held>>,
     memory: SessionMemory,
+    /// Whether the session holds the Broker, whose Tools are allowed whatever the posture.
+    holds_broker: bool,
 }
 
 /// A request raised as an Approval: what answers it, and what accepting it for the session would
@@ -353,12 +355,21 @@ impl PermissionRequests {
             posture: StdMutex::new(AcpPermissions::default()),
             held: StdMutex::new(HashMap::new()),
             memory,
+            holds_broker: false,
         };
         if let Some(posture) = posture {
             // A posture of another Provider's governs nothing here; this one asks.
             let _ = requests.adopt(posture);
         }
         requests
+    }
+
+    /// The requests of a session holding the Broker where `holds_broker` says so: a request for a
+    /// call of one of its Tools is then allowed at once, raising nothing under any posture, since
+    /// the Broker governs what its own Tools may do (ADR 0043).
+    pub(super) fn holding_broker(mut self, holds_broker: bool) -> Self {
+        self.holds_broker = holds_broker;
+        self
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<ApprovalId, Held>> {
@@ -392,6 +403,9 @@ impl PermissionRequests {
         call: &ToolCall,
         options: Vec<PermissionOption>,
     ) -> Handling {
+        if self.holds_broker && super::broker::broker_tool(call).is_some() {
+            return Handling::Answer(Reply::Allow.outcome(&options));
+        }
         let posture = *self
             .posture
             .lock()

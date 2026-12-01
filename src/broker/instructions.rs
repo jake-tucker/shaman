@@ -53,18 +53,37 @@ use serde::Serialize;
 use crate::memories::{self, INDEXED_TITLES, MAX_TITLE_CHARS, MemoryId, MemoryIndex};
 
 /// The note for an Agent that is `role` to the Broker, naming each of the Broker's Tools as
-/// `tool_name` spells the Tool the Broker serves under the given name. A Sidekick's names `roots`,
-/// the Workspace Roots its Clones are bound to, and ends with the index of `memories`, where it
-/// holds any; no other Agent is told of either.
+/// `tool_name` spells the Tool the Broker serves under the given name, on a Provider that moves a
+/// Session of its own to another directory. A Sidekick's names `roots`, the Workspace Roots its
+/// Clones are bound to, and ends with the index of `memories`, where it holds any; no other Agent
+/// is told of either.
+#[cfg(test)]
 pub(crate) fn instruction_note(
     role: BrokerRole,
     memories: &MemoryIndex,
     roots: &[String],
     tool_name: impl Fn(&str) -> String,
 ) -> String {
+    note_for(role, memories, roots, true, tool_name)
+}
+
+/// The note for an Agent that is `role` to the Broker, as [`instruction_note`] writes it, on a
+/// Provider that moves a Session of its own to another directory only where `moves_own_session`
+/// says it does: an Agent on one that does not is told `move_session` reaches only the Subagents
+/// it spawned on Providers that do.
+pub(crate) fn note_for(
+    role: BrokerRole,
+    memories: &MemoryIndex,
+    roots: &[String],
+    moves_own_session: bool,
+    tool_name: impl Fn(&str) -> String,
+) -> String {
     let note = agent_note(&tool_name);
     match role {
-        BrokerRole::Agent => format!("{note} {}", ordinary_move_note(&tool_name)),
+        BrokerRole::Agent if moves_own_session => {
+            format!("{note} {}", ordinary_move_note(&tool_name))
+        }
+        BrokerRole::Agent => format!("{note} {}", unmoving_move_note(&tool_name)),
         BrokerRole::Sidekick if memories.is_empty() => {
             format!("{note} {}", sidekick_note(roots, &tool_name))
         }
@@ -74,6 +93,35 @@ pub(crate) fn instruction_note(
             memory_note(memories, &tool_name)
         ),
     }
+}
+
+/// What a Sidekick whose Provider was started afresh on a conversation it already holds is told,
+/// where the note could not be handed to that Provider as it started: what has changed of what its
+/// note told it, the Workspace Roots `roots` its Clones are bound to and the index of `memories`,
+/// as they stand now. Nothing for any other Agent, whose note says nothing that changes.
+pub(crate) fn refresh_for(
+    role: BrokerRole,
+    memories: &MemoryIndex,
+    roots: &[String],
+    tool_name: impl Fn(&str) -> String,
+) -> Option<String> {
+    if role != BrokerRole::Sidekick {
+        return None;
+    }
+    let memories = if memories.is_empty() {
+        let search_memory = tool_name(BrokerTool::SearchMemory.name());
+        format!(
+            "No Memories were kept when you were started here; find any stored since with \
+             {search_memory}."
+        )
+    } else {
+        memory_note(memories, &tool_name)
+    };
+    Some(format!(
+        "Shaman started your Provider afresh on this conversation, so what you were told of \
+         Workspace Roots and Memories is replaced by what follows, as it stands now. {} {memories}",
+        clone_note(roots, &tool_name)
+    ))
 }
 
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
@@ -108,6 +156,17 @@ fn ordinary_move_note(tool_name: &impl Fn(&str) -> String) -> String {
         "Call {move_session} to Move your Session, or a Subagent you spawned through Shaman, into a \
          Worktree of your Repository or, outside source control, beneath your Workspace's \
          directory."
+    )
+}
+
+/// What an Agent on a Provider that cannot Move its own Session is told `move_session` reaches:
+/// the Subagents it spawned through Shaman, where their Providers can, and never its own Session.
+fn unmoving_move_note(tool_name: &impl Fn(&str) -> String) -> String {
+    let move_session = tool_name(BrokerTool::MoveSession.name());
+    format!(
+        "Call {move_session} to Move a Subagent you spawned through Shaman on a Provider that \
+         can Move, into a Worktree of your Repository or, outside source control, beneath your \
+         Workspace's directory; your own Provider cannot Move your Session."
     )
 }
 

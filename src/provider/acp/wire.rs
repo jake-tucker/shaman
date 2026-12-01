@@ -268,10 +268,6 @@ pub(super) struct AgentInfo {
     pub(super) version: Option<String>,
 }
 
-#[expect(
-    dead_code,
-    reason = "prompt and MCP capabilities decide attachments and how the Broker is offered"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AgentCapabilities {
@@ -308,13 +304,12 @@ pub(super) struct PromptCapabilities {
     pub(super) embedded_context: bool,
 }
 
-#[expect(dead_code, reason = "decides how the Broker is offered")]
+/// Which transports the Provider reaches an MCP server over besides stdio, which every Provider
+/// does: only `http` decides how the Broker is offered, since Shaman never offers it over `sse`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct McpCapabilities {
     #[serde(default, deserialize_with = "lenient")]
     pub(super) http: bool,
-    #[serde(default, deserialize_with = "lenient")]
-    pub(super) sse: bool,
 }
 
 #[cfg_attr(
@@ -332,6 +327,10 @@ pub(super) struct SessionCapabilities {
     pub(super) list: Advertised,
     #[serde(default)]
     pub(super) delete: Advertised,
+    /// Whether a session takes `systemPrompt` as it opens, new, resumed or loaded: how the
+    /// Broker's note reaches the Provider's instructions where it does.
+    #[serde(default)]
+    pub(super) system_prompt: Advertised,
 }
 
 // --- session setup ------------------------------------------------------------------------------
@@ -341,7 +340,9 @@ pub(super) struct SessionCapabilities {
 pub(super) struct NewSessionParams<'a> {
     pub(super) cwd: &'a str,
     /// Required by ACP v1, even empty.
-    pub(super) mcp_servers: Vec<Value>,
+    pub(super) mcp_servers: &'a [McpServer],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) system_prompt: Option<&'a SystemPrompt>,
 }
 
 /// What `session/load` and `session/resume` both take.
@@ -350,7 +351,63 @@ pub(super) struct NewSessionParams<'a> {
 pub(super) struct RestoreSessionParams<'a> {
     pub(super) session_id: &'a str,
     pub(super) cwd: &'a str,
-    pub(super) mcp_servers: Vec<Value>,
+    pub(super) mcp_servers: &'a [McpServer],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) system_prompt: Option<&'a SystemPrompt>,
+}
+
+/// An MCP server a session is handed as it opens. ACP's stdio server carries no `type`; every
+/// other transport is told apart by one.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(super) enum McpServer {
+    Http(HttpMcpServer),
+    Stdio(StdioMcpServer),
+}
+
+/// An MCP server reached over streamable HTTP, presenting `headers` on every request.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct HttpMcpServer {
+    /// Always `http`.
+    #[serde(rename = "type")]
+    pub(super) kind: &'static str,
+    pub(super) name: &'static str,
+    pub(super) url: String,
+    pub(super) headers: Vec<NameValue>,
+}
+
+/// An MCP server the Provider launches itself and speaks to over the launched process's stdio.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct StdioMcpServer {
+    pub(super) name: &'static str,
+    pub(super) command: String,
+    pub(super) args: Vec<String>,
+    pub(super) env: Vec<NameValue>,
+}
+
+/// One header, or one environment variable, as ACP names it.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+pub(super) struct NameValue {
+    pub(super) name: String,
+    pub(super) value: String,
+}
+
+/// Names the header or variable and never its value, which carries the Broker's token.
+impl std::fmt::Debug for NameValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NameValue")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a session is told to add to the Provider's own instructions as it opens.
+#[derive(Serialize)]
+pub(super) struct SystemPrompt {
+    /// Always `append`: added to the Provider's instructions, never replacing them.
+    pub(super) mode: &'static str,
+    pub(super) content: Vec<OutgoingContent>,
 }
 
 #[derive(Serialize)]

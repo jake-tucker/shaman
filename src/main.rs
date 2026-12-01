@@ -96,6 +96,10 @@ enum CliCommand {
     /// A Channel's Keeper, as a Login start runs it.
     #[command(name = login_start::KEEPER_COMMAND, hide = true)]
     Keeper(KeeperArguments),
+    /// The Broker over stdio, as an ACP Provider reaching MCP servers no other way launches it,
+    /// its endpoint and token in its environment.
+    #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
+    BrokerStdio,
 }
 
 #[derive(Debug, Subcommand)]
@@ -133,6 +137,7 @@ async fn main() -> Result<ExitCode> {
     std::hint::black_box(&BUILD_ID);
     let finished: Result<()> = match Cli::parse().command {
         // These alone say how they exit.
+        Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
         Some(CliCommand::Relay { command }) => {
             return Ok(ExitCode::from(
                 cli::relay(default_client_config()?, command).await,

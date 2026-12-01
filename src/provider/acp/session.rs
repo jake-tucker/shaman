@@ -34,6 +34,7 @@ use tokio::{
 
 use super::{
     AcpProvider, AcpTimings, Availability,
+    broker::{BrokerRelay, NoteDelivery, mcp_servers},
     catalog::Surface,
     default_selection,
     memory::SessionMemory,
@@ -44,9 +45,9 @@ use super::{
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
     wire::{
         AUTH_REQUIRED, AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
-        NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PermissionOutcome, PromptParams,
-        PromptResponse, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionIdParams,
-        SessionSetupResponse,
+        McpServer, NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PermissionOutcome,
+        PromptParams, PromptResponse, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionIdParams,
+        SessionSetupResponse, SystemPrompt,
     },
 };
 use crate::{
@@ -112,7 +113,7 @@ pub(super) async fn probe(
     } = AcpTransport::launch(&provider.harness(Some(directory.to_owned())), processes).await?;
     let probed = async {
         let agreed = handshake(&transport, provider, timings).await?;
-        let setup = open(&transport, &agreed.sign_in, &cwd, timings).await?;
+        let setup = open(&transport, &agreed.sign_in, &cwd, &[], None, timings).await?;
         if let Some(session_id) = &setup.session_id {
             let capabilities = &agreed.capabilities.session_capabilities;
             let method = if capabilities.delete.0 {
@@ -230,6 +231,9 @@ pub(super) struct SessionStart {
     pub(super) memory: SessionMemory,
     /// Where what a session learns of its Models is taught.
     pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
+    /// How a Provider reaching MCP servers only over stdio launches the Broker's relay, where it
+    /// can be.
+    pub(super) relay: Option<BrokerRelay>,
     pub(super) request: ProviderSessionRequest,
 }
 
@@ -245,6 +249,7 @@ pub(super) async fn start(
         image_attachments,
         memory,
         learned,
+        relay,
         request,
     } = start;
     let name: Arc<str> = Arc::from(provider.display_name.as_str());
@@ -291,21 +296,46 @@ pub(super) async fn start(
     // from the probe's is told at the next catalog read; until then this Session still refuses
     // a Prompt carrying an image it does not take, and sends one it does.
     image_attachments.store(takes_images, Ordering::Release);
+    // Every open is handed the Broker afresh, with the token minted for this start.
+    let servers = mcp_servers(
+        request.broker.as_ref(),
+        &capabilities.mcp_capabilities,
+        relay.as_ref(),
+        &name,
+    );
+    let holds_broker = !servers.is_empty();
+    let note = NoteDelivery::of(
+        request.broker.as_ref().filter(|_| holds_broker),
+        capabilities.session_capabilities.system_prompt.0,
+        stored.is_some(),
+    );
     let (acp_session_id, cost, setup) = match stored {
         Some(stored) => {
             let setup = restore(
                 &transport,
                 &sign_in,
                 &capabilities,
-                &stored.acp_session_id,
-                &cwd,
+                Restoring {
+                    session_id: &stored.acp_session_id,
+                    cwd: &cwd,
+                    servers: &servers,
+                    system_prompt: note.system_prompt(),
+                },
                 timings,
             )
             .await?;
             (stored.acp_session_id, stored.cost, setup)
         }
         None => {
-            let setup = open(&transport, &sign_in, &cwd, timings).await?;
+            let setup = open(
+                &transport,
+                &sign_in,
+                &cwd,
+                &servers,
+                note.system_prompt(),
+                timings,
+            )
+            .await?;
             let session_id = setup.session_id.clone().unwrap_or_default();
             (session_id, None, setup)
         }
@@ -331,13 +361,16 @@ pub(super) async fn start(
             .unwrap_or_else(|| default_selection(&provider.id).model),
         ..default_selection(&provider.id)
     };
-    let permissions = Arc::new(PermissionRequests::new(
-        provider.id.clone(),
-        request.session_id,
-        request.execution_directory.clone(),
-        request.approval_posture.as_ref(),
-        memory,
-    ));
+    let permissions = Arc::new(
+        PermissionRequests::new(
+            provider.id.clone(),
+            request.session_id,
+            request.execution_directory.clone(),
+            request.approval_posture.as_ref(),
+            memory,
+        )
+        .holding_broker(holds_broker),
+    );
     let resumable = capabilities.can_resume();
     let resume = AcpResumeState {
         acp_session_id: acp_session_id.clone(),
@@ -350,12 +383,15 @@ pub(super) async fn start(
     );
 
     let (turn, _) = watch::channel(TurnSlot::default());
-    let projection = Arc::new(StdMutex::new(Projection::new(
-        name.clone(),
-        provider.id.as_str(),
-        resume,
-        selection.clone(),
-    )));
+    let projection = Arc::new(StdMutex::new(
+        Projection::new(
+            name.clone(),
+            provider.id.as_str(),
+            resume,
+            selection.clone(),
+        )
+        .holding_broker(holds_broker),
+    ));
     let core = Arc::new(SessionCore {
         name,
         sign_in_fix: sign_in.fix,
@@ -373,6 +409,7 @@ pub(super) async fn start(
         timings,
         stopping,
         turn,
+        first_turn_note: StdMutex::new(note.into_first_turn()),
         next_turn: AtomicU64::new(1),
         shutdown_started: AtomicBool::new(false),
         goodbye_started: AtomicBool::new(false),
@@ -397,12 +434,14 @@ pub(super) async fn start(
     Ok((core, connection))
 }
 
-/// Opens a new session of the Provider's in `cwd`, answering what it says of it, its identifier
-/// among it.
+/// Opens a new session of the Provider's in `cwd`, handed `servers` and told `system_prompt`
+/// where there is one, answering what it says of it, its identifier among it.
 async fn open(
     transport: &AcpTransport,
     sign_in: &SignIn,
     cwd: &str,
+    servers: &[McpServer],
+    system_prompt: Option<&SystemPrompt>,
     timings: AcpTimings,
 ) -> Result<SessionSetupResponse, ProviderError> {
     let answer = transport
@@ -410,7 +449,8 @@ async fn open(
             "session/new",
             &NewSessionParams {
                 cwd,
-                mcp_servers: Vec::new(),
+                mcp_servers: servers,
+                system_prompt,
             },
             Some(timings.control),
         )
@@ -428,22 +468,31 @@ async fn open(
         .ok_or_else(|| ProviderError::new(format!("{name} opened a session without naming it")))
 }
 
-/// Carries the Provider's session `session_id` into this process: by `session/resume` where the
-/// Provider offers it, falling back to `session/load` only where it answers that it has no
+/// What carrying a Provider's session into a fresh process names: the session, the directory it
+/// was opened in, and what it is handed and told afresh as it opens here.
+struct Restoring<'a> {
+    session_id: &'a str,
+    cwd: &'a str,
+    servers: &'a [McpServer],
+    system_prompt: Option<&'a SystemPrompt>,
+}
+
+/// Carries the Provider's session `restoring` names into this process: by `session/resume` where
+/// the Provider offers it, falling back to `session/load` only where it answers that it has no
 /// `session/resume` after all — never where it answers that it has no such session.
 async fn restore(
     transport: &AcpTransport,
     sign_in: &SignIn,
     capabilities: &AgentCapabilities,
-    session_id: &str,
-    cwd: &str,
+    restoring: Restoring<'_>,
     timings: AcpTimings,
 ) -> Result<SessionSetupResponse, ProviderError> {
     let name = &sign_in.name;
     let params = RestoreSessionParams {
-        session_id,
-        cwd,
-        mcp_servers: Vec::new(),
+        session_id: restoring.session_id,
+        cwd: restoring.cwd,
+        mcp_servers: restoring.servers,
+        system_prompt: restoring.system_prompt,
     };
     if capabilities.session_capabilities.resume.0 {
         match transport
@@ -521,6 +570,9 @@ pub(super) struct SessionCore {
     timings: AcpTimings,
     stopping: Arc<AtomicBool>,
     turn: watch::Sender<TurnSlot>,
+    /// What heads the input of the first Turn this process runs, for the Provider alone: the
+    /// Broker's note, or what has changed of it, where the Provider took none as it opened.
+    first_turn_note: StdMutex<Option<String>>,
     next_turn: AtomicU64,
     shutdown_started: AtomicBool,
     goodbye_started: AtomicBool,
@@ -929,6 +981,15 @@ impl ProviderSession for AcpSession {
                     core.name
                 )));
             };
+            let mut prompt = prompt;
+            if let Some(note) = core
+                .first_turn_note
+                .lock()
+                .expect("ACP first Turn note lock is not poisoned")
+                .take()
+            {
+                prompt.insert(0, OutgoingContent::Text { text: note });
+            }
             // Ahead of the prompt, so every update it brings falls in the Turn.
             core.mark(SessionMark::TurnBegan(input.selection.clone()));
             // The Turn runs on its own from here, its Selection applied and then its prompt

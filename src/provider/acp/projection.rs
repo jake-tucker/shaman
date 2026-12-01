@@ -226,6 +226,8 @@ pub(super) struct Projection {
     resume: AcpResumeState,
     /// What a Continuation the Provider begins runs under: what the last Turn ran under.
     selection: AgentSelection,
+    /// Whether the session holds the Broker, whose Tools' calls then stand as its own.
+    holds_broker: bool,
     work: Work,
     message: Option<OpenMessage>,
     reasoning: Option<OpenReasoning>,
@@ -261,6 +263,7 @@ impl Projection {
             name,
             resume,
             selection,
+            holds_broker: false,
             work: Work::Idle,
             message: None,
             reasoning: None,
@@ -272,6 +275,13 @@ impl Projection {
             fill_readings: 0,
             cost,
         }
+    }
+
+    /// The projection of a session holding the Broker where `holds_broker` says so: a call of
+    /// one of its Tools then stands as the Broker's, and in no row where its own row records it.
+    pub(super) fn holding_broker(mut self, holds_broker: bool) -> Self {
+        self.holds_broker = holds_broker;
+        self
     }
 
     /// What `mark` makes of the Session's Turn.
@@ -550,7 +560,10 @@ impl Projection {
             return self.tool_call_update(ToolCallUpdate::restating(call));
         }
         let id = call.tool_call_id.clone();
-        let tool = self.tools.entry(id).or_insert(Tool::new(call));
+        let tool = self
+            .tools
+            .entry(id)
+            .or_insert(Tool::new(call, self.holds_broker));
         let advance = tool.advance();
         self.advanced(advance)
     }

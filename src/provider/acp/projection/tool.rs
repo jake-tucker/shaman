@@ -11,6 +11,11 @@
 //! command among its arguments, and is not yet running, waits for them before its row opens: it
 //! opens as its arguments name a command, as it starts to run or report output, or as it settles,
 //! standing as its title where its arguments never named one.
+//!
+//! In a session holding the Broker, a call of one of its Tools stands as a Tool Call of the
+//! server `shaman`, named as the Broker serves it, whatever kind the Provider gives it, so what
+//! the Broker withholds of its arguments is withheld; and one whose own row records it, in the
+//! caller's Transcript or a Subagent's, stands in no row at all.
 
 use std::path::PathBuf;
 
@@ -18,6 +23,7 @@ use serde_json::Value;
 
 use super::text_of;
 use crate::{
+    broker::{BROKER_SERVER_NAME, tool_is_recorded_by_its_row},
     protocol::{FileChange, FileRead, ReadLayout},
     provider::{
         ProviderActivityId, ProviderCommandStatus, ProviderEvent, ProviderFileChangeStatus,
@@ -125,21 +131,41 @@ pub(super) struct Tool {
     changes: Vec<FileChange>,
     proposed: Vec<ReportedFileDiff>,
     settled: bool,
+    /// Whether it stands in no row at all: a call of a Broker Tool whose own row, in the
+    /// caller's Transcript or a Subagent's, records it.
+    unrecorded: bool,
 }
 
 impl Tool {
-    pub(super) fn new(call: ToolCall) -> Self {
-        let McpTool { server, tool } = McpTool::of(call.meta.as_ref());
-        let name = call
-            .name
-            .clone()
-            .filter(|name| !name.is_empty())
-            .or(tool)
-            .or_else(|| (!call.title.is_empty()).then(|| call.title.clone()))
-            .unwrap_or_else(|| "tool".to_owned());
+    /// The call as it opens, in a session that holds the Broker where `holds_broker` says so, in
+    /// which a call of one of its Tools stands as the Broker's own.
+    pub(super) fn new(call: ToolCall, holds_broker: bool) -> Self {
+        let brokered = holds_broker
+            .then(|| super::super::broker::broker_tool(&call))
+            .flatten();
+        let (name, server) = match brokered {
+            Some(tool) => (tool.to_owned(), Some(BROKER_SERVER_NAME.to_owned())),
+            None => {
+                let McpTool { server, tool } = McpTool::of(call.meta.as_ref());
+                let name = call
+                    .name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .or(tool)
+                    .or_else(|| (!call.title.is_empty()).then(|| call.title.clone()))
+                    .unwrap_or_else(|| "tool".to_owned());
+                (name, server)
+            }
+        };
         Self {
             activity_id: ProviderActivityId::new(call.tool_call_id.clone()),
-            row: Row::of(call.kind),
+            // A Broker Tool's call is a Tool Call whatever kind the Provider gives it.
+            row: if brokered.is_some() {
+                Row::ToolCall
+            } else {
+                Row::of(call.kind)
+            },
+            unrecorded: brokered.is_some_and(tool_is_recorded_by_its_row),
             kind: call.kind,
             call,
             opened: false,
@@ -166,8 +192,16 @@ impl Tool {
         self.call.merge(update);
     }
 
-    /// What the call's latest state says that its row has not yet been told.
+    /// What the call's latest state says that its row has not yet been told: nothing ever, for a
+    /// call that stands in no row.
     pub(super) fn advance(&mut self) -> Advance {
+        if self.unrecorded {
+            self.settled |= self.settling().is_some();
+            return Advance {
+                opened: false,
+                events: Vec::new(),
+            };
+        }
         let mut events = Vec::new();
         let opened = !self.opened && self.may_open();
         if opened {

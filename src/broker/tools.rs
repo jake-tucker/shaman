@@ -665,7 +665,9 @@ the summary, or the message's first line where you gave none — and you are \
 sent its Subagent Report when that stretch settles, as after a spawn. When it \
 is still working on what it was delegated, the message \
 steers that work and reaches it there; nothing new begins and no row is \
-added. Work it took up of its own accord since it settled is stopped instead, \
+added — unless its Provider takes nothing into work under way, when the \
+message is refused at once rather than held: send it again once the Subagent \
+has settled, which its Subagent Report tells you. Work it took up of its own accord since it settled is stopped instead, \
 and it is resumed with the message; so is one whose work ends as the message \
 arrives, once that work has settled. Answers once the message has been \
 delivered, with JSON of the shape {\"session_id\": \"...\", \"delivered\": \
