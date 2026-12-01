@@ -49,6 +49,8 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
+mod broker_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 pub(super) mod fake_provider;

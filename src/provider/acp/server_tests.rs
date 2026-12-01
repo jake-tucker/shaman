@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tokio::time::{Duration, timeout};
 
-use super::fake_provider::{Fake, Rule, Script};
+use super::fake_provider::{Fake, Rule, Script, relay_invocation};
 use crate::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
@@ -23,12 +23,12 @@ use crate::{
 };
 
 /// Longer than any step a passing test waits on; bounds only a failure.
-const DEADLINE: Duration = Duration::from_secs(20);
+pub(super) const DEADLINE: Duration = Duration::from_secs(20);
 
-const PROVIDER: &str = "fake";
+pub(super) const PROVIDER: &str = "fake";
 
 /// Directories a Server keeps across its restarts.
-struct Home {
+pub(super) struct Home {
     state: tempfile::TempDir,
     config: tempfile::TempDir,
     workspace: tempfile::TempDir,
@@ -36,7 +36,7 @@ struct Home {
 }
 
 impl Home {
-    fn new(channel: &str) -> Self {
+    pub(super) fn new(channel: &str) -> Self {
         Self {
             state: tempfile::tempdir().expect("create a state directory"),
             config: tempfile::tempdir().expect("create a config directory"),
@@ -46,7 +46,7 @@ impl Home {
     }
 
     /// Defines the fake by hand in `shaman.jsonc`, launched as `script` runs, beside `pins`.
-    fn define(&self, fake: &Fake, script: &Script, pins: Value) {
+    pub(super) fn define(&self, fake: &Fake, script: &Script, pins: Value) {
         let (program, args, env) = fake.invocation(script);
         let mut provider = json!({
             "acp": {
@@ -80,10 +80,28 @@ impl Home {
     }
 
     /// Runs a Server hosting no Provider but what `shaman.jsonc` defines, and a Client of it.
-    async fn run(&self) -> Running {
+    pub(super) async fn run(&self) -> Running {
+        self.run_with(crate::server::ServerTimings::default()).await
+    }
+
+    /// Runs a Server keeping `timings`, hosting no Provider but what `shaman.jsonc` defines, each
+    /// launching the Broker's relay from this test binary, and a Client of it.
+    pub(super) async fn run_with(&self, timings: crate::server::ServerTimings) -> Running {
         let config = self.config();
         let data_dir = config.data_dir().to_owned();
-        let server = crate::server::spawn_with_providers(config, Vec::new())
+        let probes = data_dir.join(crate::provider::registry::ACP_PROBE_DIRECTORY);
+        let registry = crate::provider::ProviderRegistry::launching_acp_with(
+            Vec::new(),
+            std::sync::Arc::new(move |provider| {
+                let (program, args) = relay_invocation();
+                std::sync::Arc::new(
+                    super::AcpRuntime::new(provider)
+                        .with_probe_directory(probes.clone())
+                        .with_broker_relay(program, args),
+                )
+            }),
+        );
+        let server = crate::server::spawn_with_registry_and_timings(config, registry, timings)
             .await
             .expect("spawn the Server");
         let descriptor = server.descriptor();
@@ -116,19 +134,19 @@ impl Home {
         }
     }
 
-    fn workspace(&self) -> &Path {
+    pub(super) fn workspace(&self) -> &Path {
         self.workspace.path()
     }
 }
 
-struct Running {
-    server: RunningServer,
-    client: ManagedClient,
-    data_dir: std::path::PathBuf,
+pub(super) struct Running {
+    pub(super) server: RunningServer,
+    pub(super) client: ManagedClient,
+    pub(super) data_dir: std::path::PathBuf,
 }
 
 impl Running {
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         drop(self.client);
         timeout(DEADLINE, self.server.shutdown())
             .await
@@ -162,7 +180,7 @@ impl Running {
         .expect("the catalog settles as expected")
     }
 
-    async fn begin(
+    pub(super) async fn begin(
         &self,
         home: &Home,
         selection: AgentSelection,
@@ -185,7 +203,7 @@ impl Running {
             .id
     }
 
-    async fn admit(&self, session: SessionId) {
+    pub(super) async fn admit(&self, session: SessionId) {
         self.client
             .admit_prompt(
                 session,
@@ -198,7 +216,7 @@ impl Running {
             .expect("admit a Prompt");
     }
 
-    async fn read_until(
+    pub(super) async fn read_until(
         &self,
         session: SessionId,
         settled: impl Fn(&SessionSnapshot) -> bool,
@@ -221,14 +239,14 @@ impl Running {
     }
 
     /// The Approval pending in `session` once one is.
-    async fn pending_approval(&self, session: SessionId) -> crate::protocol::ApprovalId {
+    pub(super) async fn pending_approval(&self, session: SessionId) -> crate::protocol::ApprovalId {
         let snapshot = self
             .read_until(session, |snapshot| pending(snapshot).is_some())
             .await;
         pending(&snapshot).expect("an Approval is pending")
     }
 
-    async fn decide(
+    pub(super) async fn decide(
         &self,
         session: SessionId,
         approval: crate::protocol::ApprovalId,
@@ -241,7 +259,7 @@ impl Running {
     }
 
     /// The Session once its `count`th Turn has settled.
-    async fn settled_turns(&self, session: SessionId, count: usize) -> SessionSnapshot {
+    pub(super) async fn settled_turns(&self, session: SessionId, count: usize) -> SessionSnapshot {
         self.read_until(session, |snapshot| {
             snapshot.turns.len() == count
                 && snapshot.turns.iter().all(|turn| turn.status.is_terminal())
@@ -250,7 +268,7 @@ impl Running {
     }
 }
 
-fn pending(snapshot: &SessionSnapshot) -> Option<crate::protocol::ApprovalId> {
+pub(super) fn pending(snapshot: &SessionSnapshot) -> Option<crate::protocol::ApprovalId> {
     snapshot
         .activities
         .iter()
@@ -275,7 +293,7 @@ fn approvals(snapshot: &SessionSnapshot) -> Vec<(ApprovalOutcome, Option<Decisio
         .collect()
 }
 
-fn prompt(text: &str) -> InitialPrompt {
+pub(super) fn prompt(text: &str) -> InitialPrompt {
     InitialPrompt {
         id: PromptId::new(),
         text: text.to_owned(),

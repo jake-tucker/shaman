@@ -11,11 +11,20 @@
 //!
 //! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
 //! client tolerating non-JSON stdout passes over as it would any Provider's stray output.
+//!
+//! A fake is also an MCP client of the Broker its session is handed, as a Provider is: a rule may
+//! send the Broker requests ([`Rule::broker`]) over whichever server the latest `session/new`,
+//! `session/resume` or `session/load` named — POSTing to its URL with its headers where it is an
+//! HTTP server, and otherwise launching its command with its environment and speaking to it over
+//! stdio, as a Provider does Shaman's `__broker-stdio` relay. Every message the Broker answers,
+//! progress included, is logged as `{"broker": message}` as it is read. The relay a test hands its
+//! fakes is this test binary too, re-entered at [`broker_stdio_relay`] ([`relay_invocation`]).
 
 use std::{
     ffi::OsString,
-    io::{BufRead, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -29,6 +38,8 @@ const REPLY: &str = "reply:";
 const LOG_VAR: &str = "SHAMAN_ACP_FAKE_LOG";
 /// A variable a test sets through the Provider's own environment, which the fake reports.
 pub(in crate::provider) const PROBE_VAR: &str = "SHAMAN_ACP_FAKE_PROBE";
+/// What a Broker request names the Subagent the fake last spawned by.
+pub(in crate::provider) const SPAWNED: &str = "$spawned";
 /// The longest a fake lingers after its stdin closes, so one a failing test never ends is gone.
 const LINGER_LIMIT: Duration = Duration::from_secs(30);
 
@@ -55,6 +66,13 @@ pub(in crate::provider) struct Rule {
     answer_held: Option<(String, Value)>,
     then_send: Vec<Value>,
     exit: bool,
+    /// Fires only on a message whose line holds this text.
+    matching: Option<String>,
+    /// How long the rule waits before it answers, as a Provider at work does.
+    delay_ms: u64,
+    /// Requests sent the Broker once the rule's lines before its answer are written, each
+    /// waited on in turn.
+    broker: Vec<Value>,
 }
 
 impl Script {
@@ -150,6 +168,26 @@ impl Rule {
         self.exit = true;
         self
     }
+
+    /// Fires only on a message whose line holds `text`, such as one Prompt among several.
+    pub(in crate::provider) fn matching(mut self, text: &str) -> Self {
+        self.matching = Some(text.to_owned());
+        self
+    }
+
+    /// Waits `delay` before answering.
+    pub(in crate::provider) fn delay(mut self, delay: Duration) -> Self {
+        self.delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self
+    }
+
+    /// Sends the Broker `request`, a JSON-RPC message, and waits for its answer before going on.
+    /// A string in it reading [`SPAWNED`] is replaced by the session_id the last `spawn_subagent`
+    /// this fake made was answered with.
+    pub(in crate::provider) fn broker(mut self, request: Value) -> Self {
+        self.broker.push(request);
+        self
+    }
 }
 
 /// A fake ACP Provider's directory: where its log goes.
@@ -207,6 +245,23 @@ impl Fake {
             .collect()
     }
 
+    /// Every message the Broker has answered the fake so far, progress among them, in order.
+    pub(in crate::provider) fn broker_said(&self) -> Vec<Value> {
+        self.logged()
+            .into_iter()
+            .filter_map(|line| line.get("broker").cloned())
+            .collect()
+    }
+
+    /// Waits until the Broker has answered the fake's request `id`, answering that answer.
+    pub(in crate::provider) async fn broker_answer(&self, id: &str) -> Value {
+        self.wait_for(&format!("the Broker's answer to {id}"), |line| {
+            line["broker"]["id"] == id && line["broker"].get("method").is_none()
+        })
+        .await["broker"]
+            .clone()
+    }
+
     /// Every message of `method` the fake has read so far.
     pub(in crate::provider) fn received(&self, method: &str) -> Vec<Value> {
         self.logged()
@@ -242,6 +297,46 @@ impl Fake {
             .filter(|line| line.get("started").is_some())
             .collect()
     }
+}
+
+/// The program and arguments that run Shaman's Broker relay from this test binary, re-entered at
+/// [`broker_stdio_relay`].
+pub(in crate::provider) fn relay_invocation() -> (OsString, Vec<OsString>) {
+    let program = std::env::current_exe()
+        .expect("the test binary has a path")
+        .into_os_string();
+    let args = [
+        "provider::acp::fake_provider::broker_stdio_relay",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+        "-q",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    (program, args)
+}
+
+/// Shaman's `__broker-stdio` relay, run from this test binary as a Provider launches it, which does
+/// nothing unless this binary was re-entered as one.
+#[test]
+#[ignore = "run only as the Broker's relay"]
+fn broker_stdio_relay() {
+    if std::env::var_os(crate::broker::stdio_relay::URL_VAR).is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the relay");
+    let code = runtime.block_on(crate::broker::stdio_relay::run());
+    // Whatever the harness would write after the test is no line the Provider should read.
+    std::process::exit(if code == std::process::ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    });
 }
 
 /// The fake ACP Provider's entry point, which does nothing unless this binary was re-entered
@@ -290,6 +385,7 @@ fn serve(mut script: Script, log: &Path) {
         write(&line);
     }
     let mut held: Vec<(String, Value)> = Vec::new();
+    let mut broker = BrokerClient::default();
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
@@ -313,7 +409,16 @@ fn serve(mut script: Script, log: &Path) {
         let replying = message["method"].is_null();
         // An answer of Shaman's is answered nothing in turn.
         let id = message.get("id").cloned().filter(|_| !replying);
-        let Some(index) = script.rules.iter().position(|rule| rule.method == method) else {
+        if matches!(method, "session/new" | "session/resume" | "session/load") {
+            broker.handed(message["params"]["mcpServers"].clone());
+        }
+        let Some(index) = script.rules.iter().position(|rule| {
+            rule.method == method
+                && rule
+                    .matching
+                    .as_deref()
+                    .is_none_or(|text| line.contains(text))
+        }) else {
             if let Some(id) = id {
                 write(&json!({
                     "jsonrpc": "2.0", "id": id,
@@ -329,6 +434,12 @@ fn serve(mut script: Script, log: &Path) {
         };
         for line in &rule.send {
             write(line);
+        }
+        for request in &rule.broker {
+            broker.ask(request, &append);
+        }
+        if rule.delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(rule.delay_ms));
         }
         if let Some((method, result)) = &rule.answer_held
             && let Some(position) = held.iter().position(|(held, _)| held == method)
@@ -361,4 +472,171 @@ fn serve(mut script: Script, log: &Path) {
     if script.linger_after_eof {
         std::thread::sleep(LINGER_LIMIT);
     }
+}
+
+/// The fake as an MCP client of the Broker its session was last handed.
+#[derive(Default)]
+struct BrokerClient {
+    /// The `mcpServers` the latest session setup named.
+    servers: Value,
+    /// The relay launched over stdio, once a request needs it.
+    relay: Option<Relay>,
+    /// The session_id the last `spawn_subagent` was answered with.
+    spawned: Option<Value>,
+}
+
+struct Relay {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: std::io::Lines<BufReader<ChildStdout>>,
+}
+
+impl BrokerClient {
+    fn handed(&mut self, servers: Value) {
+        self.servers = servers;
+        // A relay launched for an earlier session holds that session's token.
+        self.relay = None;
+    }
+
+    /// Sends the Broker `request` over the server the session was handed, logging every message
+    /// it answers through `append` until the answer to `request` itself, if it has an ID.
+    fn ask(&mut self, request: &Value, append: &impl Fn(&Value)) {
+        let mut request = request.clone();
+        if let Some(spawned) = &self.spawned {
+            replace_spawned(&mut request, spawned);
+        }
+        let spawning = request["params"]["name"] == "spawn_subagent";
+        let spawned = std::cell::RefCell::new(None);
+        let append = |said: &Value| {
+            if spawning
+                && let Some(id) = said["broker"]["result"]["structuredContent"].get("session_id")
+            {
+                *spawned.borrow_mut() = Some(id.clone());
+            }
+            append(said);
+        };
+        let request = &request;
+        let server = self
+            .servers
+            .get(0)
+            .cloned()
+            .expect("the session was handed the Broker");
+        if server["type"] == "http" {
+            ask_over_http(&server, request, &append);
+        } else {
+            self.ask_relay(&server, request, &append);
+        }
+        if let Some(id) = spawned.into_inner() {
+            self.spawned = Some(id);
+        }
+    }
+
+    /// Sends `request` to the relay `server` names, launching it first where it is not yet
+    /// running, and logs every message it answers until the answer to `request` itself.
+    fn ask_relay(&mut self, server: &Value, request: &Value, append: &impl Fn(&Value)) {
+        let relay = self.relay.get_or_insert_with(|| launch_relay(server));
+        writeln!(relay.stdin, "{request}").expect("write to the relay");
+        relay.stdin.flush().expect("flush the relay");
+        let Some(id) = request.get("id") else {
+            return;
+        };
+        for line in relay.stdout.by_ref() {
+            let line = line.expect("read the relay");
+            let Ok(said) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            append(&json!({ "broker": said }));
+            if said.get("id") == Some(id) && said.get("method").is_none() {
+                return;
+            }
+        }
+        panic!("the relay ended before it answered {request}");
+    }
+}
+
+/// Replaces every string in `value` reading [`SPAWNED`] with `spawned`.
+fn replace_spawned(value: &mut Value, spawned: &Value) {
+    match value {
+        Value::String(text) if text == SPAWNED => *value = spawned.clone(),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| replace_spawned(value, spawned)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| replace_spawned(value, spawned)),
+        _ => {}
+    }
+}
+
+/// Launches the stdio server `server` names, with its arguments and environment.
+fn launch_relay(server: &Value) -> Relay {
+    let text = |value: &Value| value.as_str().expect("a string").to_owned();
+    let mut command = Command::new(text(&server["command"]));
+    command
+        .args(server["args"].as_array().into_iter().flatten().map(text))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    for variable in server["env"].as_array().into_iter().flatten() {
+        command.env(text(&variable["name"]), text(&variable["value"]));
+    }
+    let mut child = command.spawn().expect("launch the relay");
+    let stdin = child.stdin.take().expect("the relay's stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("the relay's stdout")).lines();
+    Relay {
+        _child: child,
+        stdin,
+        stdout,
+    }
+}
+
+/// POSTs `request` to the HTTP server `server` names, with its headers, logging every message it
+/// answers, as JSON or as an event stream.
+fn ask_over_http(server: &Value, request: &Value, append: &impl Fn(&Value)) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the fake's HTTP client");
+    runtime.block_on(async {
+        let mut post = crate::runtime::loopback_http_client()
+            .post(server["url"].as_str().expect("a URL"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(request.to_string());
+        for header in server["headers"].as_array().into_iter().flatten() {
+            post = post.header(
+                header["name"].as_str().expect("a header name"),
+                header["value"].as_str().expect("a header value"),
+            );
+        }
+        if request["method"] != "initialize" {
+            post = post.header("mcp-protocol-version", "2025-06-18");
+        }
+        let response = post.send().await.expect("reach the Broker");
+        let status = response.status();
+        let body = response.text().await.expect("read the Broker's answer");
+        if let Ok(said) = serde_json::from_str::<Value>(&body) {
+            append(&json!({ "broker": said }));
+            return;
+        }
+        let events: Vec<Value> = body
+            .split("\n\n")
+            .filter_map(|event| {
+                let data = event
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim_start)
+                    .collect::<String>();
+                serde_json::from_str(&data).ok()
+            })
+            .collect();
+        if events.is_empty() && request.get("id").is_some() {
+            append(&json!({ "broker": {
+                "id": request["id"], "error": { "status": status.as_u16(), "body": body }
+            }}));
+        }
+        for said in events {
+            append(&json!({ "broker": said }));
+        }
+    });
 }
