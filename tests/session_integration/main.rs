@@ -21,6 +21,7 @@ mod model_shares;
 mod monitoring;
 mod moves;
 mod multi_provider;
+mod notices;
 mod promotions;
 mod prompt_cache;
 mod prompts;

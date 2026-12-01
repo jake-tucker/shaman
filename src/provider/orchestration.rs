@@ -3089,6 +3089,10 @@ async fn run_provider_session(
                 .flatten();
             let compaction_due_at = compaction_due.map_or(SessionTimestamp(0), |due| due.due_at);
             let input = if let Some(connected) = provider.as_mut() {
+                // Asked of the connection as well as its runtime: a process
+                // that could not resume the conversation is never stopped.
+                let stops_this_connection_when_idle =
+                    stops_when_idle && connected.session.can_stop_when_idle();
                 tokio::select! {
                     biased;
                     _ = shutdown.wait() => break,
@@ -3136,7 +3140,7 @@ async fn run_provider_session(
                     // Restarted with every input but a scheduled Compaction's
                     // wake that begins nothing, so it elapses only once
                     // nothing else has reached the actor for that long.
-                    () = tokio::time::sleep_until(idle_wait_from + idle_shutdown), if stops_when_idle => {
+                    () = tokio::time::sleep_until(idle_wait_from + idle_shutdown), if stops_this_connection_when_idle => {
                         ActorInput::Idle
                     }
                 }
@@ -3316,8 +3320,12 @@ async fn run_provider_session(
                                 }
                             }
                             // With no Turn active there is nothing for a
-                            // terminal or selection event to land on.
-                            ProviderEvent::TurnCompleted
+                            // terminal or selection event to land on, nor a
+                            // notice: one is no output owed a Continuation,
+                            // so a stray one never opens a Turn to hold it.
+                            ProviderEvent::StatusMessage { .. }
+                            | ProviderEvent::ErrorMessage { .. }
+                            | ProviderEvent::TurnCompleted
                             | ProviderEvent::TurnInterrupted
                             | ProviderEvent::TurnFailed { .. }
                             | ProviderEvent::AgentSelectionChanged { .. }
@@ -3474,6 +3482,9 @@ async fn run_provider_session(
                 ActorInput::Idle => {
                     if !actor_owes_work
                         && sessions.provider_may_stop_idle(session_id)
+                        && provider
+                            .as_ref()
+                            .is_some_and(|connected| connected.session.can_stop_when_idle())
                         && let Some(idle) = provider.take()
                     {
                         connected_incarnations.lock().unwrap().remove(&session_id);
@@ -6772,6 +6783,30 @@ fn project_provider_event(
                     },
                 )
                 .map(|_| ProviderEventProjection::Continue),
+            ProviderEvent::StatusMessage { text } => sessions
+                .publish_agent_output(
+                    session_id,
+                    SessionChange::ActivityAdded {
+                        activity: Activity::Status {
+                            id: ActivityId::new(),
+                            turn_id: active.turn_id,
+                            text: normalize_provider_text(&text),
+                        },
+                    },
+                )
+                .map(|_| ProviderEventProjection::Continue),
+            ProviderEvent::ErrorMessage { text } => sessions
+                .publish_agent_output(
+                    session_id,
+                    SessionChange::ActivityAdded {
+                        activity: Activity::Error {
+                            id: ActivityId::new(),
+                            turn_id: active.turn_id,
+                            text: normalize_provider_text(&text),
+                        },
+                    },
+                )
+                .map(|_| ProviderEventProjection::Continue),
             ProviderEvent::Rerouted { from, to, reason } => sessions
                 .publish_agent_output(
                     session_id,
@@ -8958,6 +8993,8 @@ running 1 test",
     struct HandSession {
         /// Held until the test lets this Session's shutdown finish.
         shutdown: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+        /// Whether its process may be stopped once it has waited idle.
+        can_stop_when_idle: bool,
     }
 
     impl ProviderRuntime for HandRuntime {
@@ -9044,6 +9081,10 @@ running 1 test",
             Box::pin(async { Ok(()) })
         }
 
+        fn can_stop_when_idle(&self) -> bool {
+            self.can_stop_when_idle
+        }
+
         fn interrupt_turn(&self) -> ProviderFuture<'_, crate::provider::ProviderInterruption> {
             Box::pin(async { Ok(crate::provider::ProviderInterruption::Stopped) })
         }
@@ -9069,6 +9110,17 @@ running 1 test",
         shutdown: Option<oneshot::Receiver<()>>,
     ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
     {
+        answer_with(start, shutdown, true)
+    }
+
+    /// [`answer`], with a Session saying whether its process may be stopped
+    /// once it has waited idle.
+    fn answer_with(
+        start: HandStart,
+        shutdown: Option<oneshot::Receiver<()>>,
+        can_stop_when_idle: bool,
+    ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
+    {
         let (events, received) = mpsc::unbounded_channel();
         let stream: crate::provider::ProviderEventStream = Box::pin(futures_util::stream::unfold(
             received,
@@ -9079,6 +9131,7 @@ running 1 test",
             None,
             Arc::new(HandSession {
                 shutdown: tokio::sync::Mutex::new(shutdown),
+                can_stop_when_idle,
             }),
             stream,
         ));
@@ -9350,6 +9403,89 @@ running 1 test",
             fixture.sessions.snapshot(session_id).unwrap().turns.len(),
             2,
             "the second Prompt ran a Turn of its own"
+        );
+
+        fixture.stop.send_replace(true);
+        within("the orchestrator stops", fixture.providers.shutdown()).await;
+    }
+
+    /// A Session whose own process could not carry its conversation into a
+    /// fresh one says so, and keeps that process however long it waits idle,
+    /// though its runtime launches a process for each Session: the next Turn
+    /// runs over the same connection.
+    #[tokio::test]
+    async fn an_idle_session_that_cannot_stop_when_idle_keeps_its_own_process() {
+        let idle = Duration::from_millis(20);
+        let mut fixture = hand_fixture(true, idle).await;
+        let created = create_session(&fixture.sessions, fixture.workspace.path(), "First");
+        let session_id = created.session.id;
+        fixture
+            .providers
+            .schedule_prompt(session_id, created.prompts[0].id)
+            .expect("schedule the first Prompt");
+        let events = answer_with(
+            within("the Provider starts", fixture.started.recv())
+                .await
+                .expect("the Provider start"),
+            None,
+            false,
+        );
+        let sessions = &fixture.sessions;
+        waited("the Turn runs", || {
+            sessions
+                .snapshot(session_id)
+                .filter(|snapshot| {
+                    snapshot
+                        .turns
+                        .last()
+                        .is_some_and(|turn| turn.status == TurnStatus::Active)
+                })
+                .map(drop)
+        })
+        .await;
+        events
+            .send(Ok(ProviderEvent::TurnCompleted.into()))
+            .expect("the actor reads its events");
+        waited("the Turn settles", || {
+            sessions
+                .snapshot(session_id)
+                .filter(|snapshot| snapshot.session.working_since.is_none())
+                .map(drop)
+        })
+        .await;
+        let incarnation = fixture.providers.connected_incarnation(session_id);
+        assert!(incarnation.is_some(), "the Session is connected");
+
+        tokio::time::sleep(idle * 10).await;
+
+        assert!(
+            !events.is_closed(),
+            "a Session that cannot stop when idle keeps its process"
+        );
+        assert_eq!(
+            fixture.providers.connected_incarnation(session_id),
+            incarnation,
+            "the same connection stands"
+        );
+
+        // The next Turn runs over that connection rather than a fresh one.
+        let second = queue_prompt(&fixture.sessions, session_id, "Second");
+        fixture
+            .providers
+            .schedule_prompt(session_id, second)
+            .expect("schedule the second Prompt");
+        waited("the second Turn runs", || {
+            sessions
+                .snapshot(session_id)
+                .filter(|snapshot| {
+                    snapshot.turns.len() == 2 && snapshot.turns[1].status == TurnStatus::Active
+                })
+                .map(drop)
+        })
+        .await;
+        assert!(
+            fixture.started.try_recv().is_err(),
+            "no fresh process was asked for"
         );
 
         fixture.stop.send_replace(true);
