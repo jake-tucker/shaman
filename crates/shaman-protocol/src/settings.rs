@@ -20,13 +20,14 @@ use std::{
 };
 
 use crate::{
-    AfterWorktreeCreation, AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim,
-    AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
-    CopilotPermissions, DerivationErrand, EffectiveSettings, FoldPosture, GroupPosture,
-    LandingPage, NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail,
-    ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
-    SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility, TextSelectionCopy,
-    TextSelectionPlainText, ToolCallVisibility, holdable_relay_address, holdable_relay_addresses,
+    AcpProviderPin, AcpProviderSettings, AfterWorktreeCreation, AgentSelection, AppearanceMode,
+    AsideVisibility, AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy,
+    CodexSandboxMode, CommandAutoExpand, CopilotPermissions, DerivationErrand, EffectiveSettings,
+    FoldPosture, GroupPosture, LandingPage, NotificationEvents, PenaltyThreshold, ProviderId,
+    ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth,
+    SettingMutation, SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility,
+    TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, holdable_relay_address,
+    holdable_relay_addresses,
 };
 
 use keys::*;
@@ -955,17 +956,8 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
                 value: Some(settings.provider.claude.permission_mode),
             }
         }
-        SettingMutation::ProviderAcpEnabled { provider, .. } => {
-            AcpProviderSetting::Enabled.in_force(provider, settings)
-        }
-        SettingMutation::ProviderAcpDisplayName { provider, .. } => {
-            AcpProviderSetting::DisplayName.in_force(provider, settings)
-        }
-        SettingMutation::ProviderAcpPermissions { provider, .. } => {
-            AcpProviderSetting::Permissions.in_force(provider, settings)
-        }
-        SettingMutation::ProviderAcpLaunch { provider, .. } => {
-            AcpProviderSetting::Launch.in_force(provider, settings)
+        SettingMutation::ProviderAcp { provider, pin } => {
+            pin.setting().in_force(provider, settings)
         }
         SettingMutation::ServingEnabled { .. } => SettingMutation::ServingEnabled {
             value: Some(settings.serving.enabled),
@@ -2271,6 +2263,14 @@ pub fn provider_settings(provider: &ProviderId) -> Vec<&'static SettingDescripto
 /// Provider may take, and what it holds is the pin alone: whether an ACP
 /// Provider is enabled where nothing pins it is its source's to say, so no
 /// built-in default stands in for one.
+///
+/// So these Settings are declared in halves of their own beside the
+/// schema's two. A [`SettingDescriptor`] names one key and resets through a
+/// mutation naming no Provider, which no key with an ID in it can be;
+/// [`ACP_PROVIDER_SCHEMA`] is what every Client reads of each of these, as
+/// [`SCHEMA`] is of the rest, and the Server's `acp_providers::declaration`
+/// is what only the Server needs of each, as `server_declaration` is. The
+/// compiler holds both to every variant here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcpProviderSetting {
     /// Whether the Provider is on.
@@ -2298,7 +2298,11 @@ pub struct AcpProviderSettingDescriptor {
     pub scope: SettingScope,
 }
 
-/// Every Setting an ACP Provider takes, in the order a surface lists them.
+/// Every Setting an ACP Provider takes, in the order a surface lists them:
+/// the Client's half of their declaration, as [`SCHEMA`] is of the schema's
+/// Settings, and needed because a Setting keyed by an ID can have no one key
+/// for a [`SettingDescriptor`] to name (ADR-0091). The Server's half is
+/// `acp_providers::declaration`, beside `server_declaration`.
 pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
     AcpProviderSettingDescriptor {
         setting: AcpProviderSetting::Enabled,
@@ -2379,51 +2383,45 @@ impl AcpProviderSetting {
         Some((Self::named(name)?, ProviderId::new(id)))
     }
 
+    /// The pin taking this Setting's pin out.
+    pub fn unpinned(self) -> AcpProviderPin {
+        match self {
+            Self::Enabled => AcpProviderPin::Enabled(None),
+            Self::DisplayName => AcpProviderPin::DisplayName(None),
+            Self::Permissions => AcpProviderPin::Permissions(None),
+            Self::Launch => AcpProviderPin::Launch(None),
+        }
+    }
+
+    /// The pin holding this Setting where `pinned` has it, which is no pin
+    /// where it holds none.
+    pub fn pinned_in(self, pinned: Option<&AcpProviderSettings>) -> AcpProviderPin {
+        match self {
+            Self::Enabled => AcpProviderPin::Enabled(pinned.and_then(|pinned| pinned.enabled)),
+            Self::DisplayName => {
+                AcpProviderPin::DisplayName(pinned.and_then(|pinned| pinned.display_name.clone()))
+            }
+            Self::Permissions => {
+                AcpProviderPin::Permissions(pinned.and_then(|pinned| pinned.permissions))
+            }
+            Self::Launch => AcpProviderPin::Launch(pinned.and_then(|pinned| pinned.launch.clone())),
+        }
+    }
+
     /// The change that takes its pin out for `provider`.
     pub fn reset(self, provider: &ProviderId) -> SettingMutation {
-        let provider = provider.clone();
-        match self {
-            Self::Enabled => SettingMutation::ProviderAcpEnabled {
-                provider,
-                value: None,
-            },
-            Self::DisplayName => SettingMutation::ProviderAcpDisplayName {
-                provider,
-                value: None,
-            },
-            Self::Permissions => SettingMutation::ProviderAcpPermissions {
-                provider,
-                value: None,
-            },
-            Self::Launch => SettingMutation::ProviderAcpLaunch {
-                provider,
-                value: None,
-            },
+        SettingMutation::ProviderAcp {
+            provider: provider.clone(),
+            pin: self.unpinned(),
         }
     }
 
     /// The change pinning it for `provider` exactly where `settings` have
     /// it, which is no pin where they hold none.
     pub fn in_force(self, provider: &ProviderId, settings: &EffectiveSettings) -> SettingMutation {
-        let pinned = settings.acp_provider(provider);
-        let provider = provider.clone();
-        match self {
-            Self::Enabled => SettingMutation::ProviderAcpEnabled {
-                provider,
-                value: pinned.and_then(|pinned| pinned.enabled),
-            },
-            Self::DisplayName => SettingMutation::ProviderAcpDisplayName {
-                provider,
-                value: pinned.and_then(|pinned| pinned.display_name.clone()),
-            },
-            Self::Permissions => SettingMutation::ProviderAcpPermissions {
-                provider,
-                value: pinned.and_then(|pinned| pinned.permissions),
-            },
-            Self::Launch => SettingMutation::ProviderAcpLaunch {
-                provider,
-                value: pinned.and_then(|pinned| pinned.launch.clone()),
-            },
+        SettingMutation::ProviderAcp {
+            provider: provider.clone(),
+            pin: self.pinned_in(settings.acp_provider(provider)),
         }
     }
 
@@ -2431,15 +2429,20 @@ impl AcpProviderSetting {
     /// change is of one.
     pub fn of_mutation(mutation: &SettingMutation) -> Option<(Self, &ProviderId)> {
         match mutation {
-            SettingMutation::ProviderAcpEnabled { provider, .. } => Some((Self::Enabled, provider)),
-            SettingMutation::ProviderAcpDisplayName { provider, .. } => {
-                Some((Self::DisplayName, provider))
-            }
-            SettingMutation::ProviderAcpPermissions { provider, .. } => {
-                Some((Self::Permissions, provider))
-            }
-            SettingMutation::ProviderAcpLaunch { provider, .. } => Some((Self::Launch, provider)),
+            SettingMutation::ProviderAcp { provider, pin } => Some((pin.setting(), provider)),
             _ => None,
+        }
+    }
+}
+
+impl AcpProviderPin {
+    /// The Setting this pins.
+    pub fn setting(&self) -> AcpProviderSetting {
+        match self {
+            Self::Enabled(_) => AcpProviderSetting::Enabled,
+            Self::DisplayName(_) => AcpProviderSetting::DisplayName,
+            Self::Permissions(_) => AcpProviderSetting::Permissions,
+            Self::Launch(_) => AcpProviderSetting::Launch,
         }
     }
 }
@@ -2479,7 +2482,7 @@ mod tests {
         for key in [
             "provider.codex.permissions",
             "provider.claude.acp",
-            "provider.My-Agent.enabled",
+            "provider.My-Acp.enabled",
             "provider.gemini.permissionMode",
             "provider.gemini",
             "serving.gemini.enabled",
@@ -2489,6 +2492,34 @@ mod tests {
         for descriptor in ACP_PROVIDER_SCHEMA {
             assert_eq!(descriptor.group, SettingGroup::Providers);
             assert_eq!(descriptor.scope, SettingScope::Server);
+        }
+    }
+
+    /// A change of an ACP Provider's Setting names the Provider and the pin,
+    /// each as a Config Document spells it, and reads back as it was sent.
+    #[test]
+    fn a_change_of_an_acp_providers_setting_names_its_provider_and_pin() {
+        let change = SettingMutation::ProviderAcp {
+            provider: ProviderId::new("gemini"),
+            pin: AcpProviderPin::Permissions(Some(AcpPermissions::DontAsk)),
+        };
+        let spelled = serde_json::to_value(&change).expect("a change serializes");
+        assert_eq!(
+            spelled,
+            serde_json::json!({
+                "setting": "provider_acp",
+                "provider": "gemini",
+                "pin": { "name": "permissions", "value": "dontAsk" },
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SettingMutation>(spelled).expect("it reads back"),
+            change
+        );
+        for setting in AcpProviderSetting::ALL {
+            let unpinned = serde_json::to_value(setting.unpinned()).expect("a pin serializes");
+            assert_eq!(unpinned["name"], setting.name(), "{setting:?}");
+            assert!(unpinned["value"].is_null(), "{setting:?}");
         }
     }
 
@@ -2506,9 +2537,9 @@ mod tests {
                 permissions: AcpPermissions::Ask,
             })
         );
-        assert!(settings.provider_enabled(&gemini));
-        assert!(settings.provider_enabled_from(&gemini, crate::ProviderSource::Registry));
-        assert!(!settings.provider_enabled_from(&gemini, crate::ProviderSource::AutoDetected));
+        assert!(settings.provider_enabled(&gemini, crate::ProviderSource::Manual));
+        assert!(settings.provider_enabled(&gemini, crate::ProviderSource::Registry));
+        assert!(!settings.provider_enabled(&gemini, crate::ProviderSource::AutoDetected));
 
         settings.provider.acp.insert(
             gemini.clone(),
@@ -2525,9 +2556,9 @@ mod tests {
                 permissions: AcpPermissions::DontAsk,
             })
         );
-        assert!(settings.provider_enabled_from(&gemini, crate::ProviderSource::AutoDetected));
+        assert!(settings.provider_enabled(&gemini, crate::ProviderSource::AutoDetected));
         settings.provider.acp.get_mut(&gemini).unwrap().enabled = Some(false);
-        assert!(!settings.provider_enabled(&gemini));
+        assert!(!settings.provider_enabled(&gemini, crate::ProviderSource::Manual));
         assert_eq!(
             ApprovalPosture::for_provider(&ProviderId::new("Not An Id"), &settings),
             None,

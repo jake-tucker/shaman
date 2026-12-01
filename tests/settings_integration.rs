@@ -7,13 +7,13 @@ use crate::support::deadlines::PROGRESS_DEADLINE;
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        AcpPermissions, AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim, AutoSettle,
-        ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
-        CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture, ModelId,
-        NotificationEvents, PenaltyThreshold, ProviderId, ProviderSource, ReasoningSummaryDetail,
-        ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
-        SettingsDiagnosticSeverity, SettingsSnapshot, SidebarRowDensity, SidebarScope,
-        SidebarVisibility, ToolCallVisibility,
+        AcpPermissions, AcpProviderPin, AgentSelection, AppearanceMode, AsideVisibility,
+        AutoReclaim, AutoSettle, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+        CommandAutoExpand, CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture,
+        ModelId, NotificationEvents, PenaltyThreshold, ProviderId, ProviderSource,
+        ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions,
+        SessionContentWidth, SettingMutation, SettingsDiagnosticSeverity, SettingsSnapshot,
+        SidebarRowDensity, SidebarScope, SidebarVisibility, ToolCallVisibility,
     },
     server::{self, ServerConfig},
 };
@@ -4010,7 +4010,7 @@ async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
         format!(
             r#"{{ "provider": {{
                  "gemini": {{ "enabled": true, "permissions": "allowAll" }},
-                 "my-agent": {{ "acp": {{ "command": "my-agent", "env": {{ "TOKEN": "{SECRET}" }} }} }}
+                 "my-acp": {{ "acp": {{ "command": "my-acp", "env": {{ "TOKEN": "{SECRET}" }} }} }}
                }} }}"#
         ),
     )
@@ -4029,7 +4029,7 @@ async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
         [
             "provider.gemini.enabled",
             "provider.gemini.permissions",
-            "provider.my-agent.acp",
+            "provider.my-acp.acp",
         ]
     );
     let unrelated = client
@@ -4045,9 +4045,9 @@ async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
     );
 
     let won = client
-        .mutate_setting(SettingMutation::ProviderAcpPermissions {
+        .mutate_setting(SettingMutation::ProviderAcp {
             provider: ProviderId::new("gemini"),
-            value: Some(AcpPermissions::DontAsk),
+            pin: AcpProviderPin::Permissions(Some(AcpPermissions::DontAsk)),
         })
         .await
         .expect("change the very setting");
@@ -4057,7 +4057,7 @@ async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
     );
     assert!(
         won.settings
-            .acp_provider(&ProviderId::new("my-agent"))
+            .acp_provider(&ProviderId::new("my-acp"))
             .is_none(),
         "and still nothing else"
     );
@@ -4075,16 +4075,16 @@ async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
     assert!(
         started
             .settings
-            .provider_enabled_from(&ProviderId::new("gemini"), ProviderSource::AutoDetected),
+            .provider_enabled(&ProviderId::new("gemini"), ProviderSource::AutoDetected),
         "the next start takes the document whole"
     );
     assert_eq!(
         started
             .settings
-            .acp_provider(&ProviderId::new("my-agent"))
+            .acp_provider(&ProviderId::new("my-acp"))
             .and_then(|pinned| pinned.launch.as_ref())
             .map(|launch| launch.command.as_str()),
-        Some("my-agent")
+        Some("my-acp")
     );
     drop(client);
     server.shutdown().await.expect("shut down server");

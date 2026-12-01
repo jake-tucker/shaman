@@ -46,7 +46,7 @@ use std::{
 
 use jsonc_parser::{
     ParseOptions,
-    cst::{CstInputValue, CstNode, CstObject, CstRootNode},
+    cst::{CstInputValue, CstNode, CstObject, CstObjectProp, CstRootNode},
 };
 use serde_json::{Map, Value};
 
@@ -56,15 +56,14 @@ mod acp_providers;
 /// rendering tests name them here.
 pub use crate::protocol::settings::{SCHEMA, SettingGroup};
 use crate::protocol::{
-    AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+    AcpProviderPin, AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
     CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId, ModelOptionChoiceId,
     ModelOptionId, ModelOptionSelection, ModelOptionValue, NATIVE_PROVIDER_IDS, ProviderId,
-    SettingMutation, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
-    holdable_relay_addresses,
+    SettingMutation, SettingScope, SettingsDiagnostic, SettingsDiagnosticSeverity,
+    SettingsSnapshot, holdable_relay_addresses,
     settings::{
-        AcpProviderSetting, MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST,
-        SettingChoice, SettingDescriptor, SettingValues, TextListSettingChoice,
-        WORKSPACE_ROOTS_LIST, keys::*,
+        MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
+        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST, keys::*,
     },
 };
 pub use acp_providers::AcpProviderEntry;
@@ -520,12 +519,12 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
             },
         },
         // An ACP Provider's Settings are one for every ID an ACP Provider may
-        // take, so none is in the schema; `acp_providers` declares them.
-        SettingMutation::ProviderAcpEnabled { .. }
-        | SettingMutation::ProviderAcpDisplayName { .. }
-        | SettingMutation::ProviderAcpPermissions { .. }
-        | SettingMutation::ProviderAcpLaunch { .. } => {
-            unreachable!("no Setting of the schema resets through an ACP provider's")
+        // take, so none is in the schema: `acp_providers::declaration`
+        // declares them, as this declares the schema's. A descriptor's reset
+        // names its own Setting, so none is this, which
+        // `no_setting_of_the_schema_resets_through_an_acp_providers_pin` holds.
+        SettingMutation::ProviderAcp { .. } => {
+            unreachable!("no Setting of the schema resets through an ACP provider's pin")
         }
         SettingMutation::ServingEnabled { .. } => ServerDeclaration {
             sidekick: SidekickAccess::Hidden,
@@ -711,6 +710,84 @@ impl ServerSide for SettingDescriptor {
             Some((last, [first])) => format!("one of {first} or {last}"),
             Some((last, rest)) => format!("one of {}, or {last}", rest.join(", ")),
         }
+    }
+}
+
+/// A Setting as a Sidekick's Tools meet it (ADR-0043): one of the schema's,
+/// or one of an ACP Provider's. What it is told of one is [`Self::told`],
+/// which is each Setting's own spelling for a Sidekick, so a Tool has no way
+/// to tell a Sidekick more than the Setting allows: nothing at all of one
+/// [`SidekickAccess::Hidden`], and of an ACP Provider's definition its `env`
+/// by names alone.
+pub trait SidekickSetting: Send + Sync {
+    fn key(&self) -> Cow<'static, str>;
+    fn label(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    fn group(&self) -> SettingGroup;
+    fn scope(&self) -> SettingScope;
+    /// What a Sidekick may do with this Setting.
+    fn access(&self) -> SidekickAccess;
+    /// The value in force as a Sidekick is told it, spelled as a Config
+    /// Document spells it, save what the Setting tells no Sidekick.
+    fn told(&self, settings: &EffectiveSettings) -> Value;
+    /// Shaman's built-in value of it, told as [`Self::told`] tells one.
+    fn told_default(&self) -> Value;
+    /// The change taking its pin out.
+    fn reset(&self) -> SettingMutation;
+    /// The pin putting `value` in force, or `None` where it is refused.
+    fn pin_from(&self, value: &Value) -> Option<SettingMutation>;
+    /// What it accepts, as a diagnostic phrases it.
+    fn accepts(&self) -> String;
+}
+
+impl SidekickSetting for &'static SettingDescriptor {
+    fn key(&self) -> Cow<'static, str> {
+        Cow::Borrowed(self.key)
+    }
+
+    fn label(&self) -> &'static str {
+        self.label
+    }
+
+    fn description(&self) -> &'static str {
+        self.description
+    }
+
+    fn group(&self) -> SettingGroup {
+        self.group
+    }
+
+    fn scope(&self) -> SettingScope {
+        self.scope
+    }
+
+    fn access(&self) -> SidekickAccess {
+        self.sidekick()
+    }
+
+    /// The value in force, or `null` for a Setting hidden from every
+    /// Sidekick.
+    fn told(&self, settings: &EffectiveSettings) -> Value {
+        match self.sidekick() {
+            SidekickAccess::Hidden => Value::Null,
+            SidekickAccess::ReadAndChange | SidekickAccess::ReadOnly { .. } => self.value(settings),
+        }
+    }
+
+    fn told_default(&self) -> Value {
+        self.told(&EffectiveSettings::default())
+    }
+
+    fn reset(&self) -> SettingMutation {
+        self.reset.clone()
+    }
+
+    fn pin_from(&self, value: &Value) -> Option<SettingMutation> {
+        self.pin(value)
+    }
+
+    fn accepts(&self) -> String {
+        self.expected()
     }
 }
 
@@ -1159,17 +1236,10 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
             .as_ref()
             .map(|value| serde_json::to_value(value).expect("Setting values always serialize"))
     }
-    if let Some((setting, provider)) = AcpProviderSetting::of_mutation(mutation) {
-        let value = match mutation {
-            SettingMutation::ProviderAcpEnabled { value, .. } => pinned(value),
-            SettingMutation::ProviderAcpDisplayName { value, .. } => pinned(value),
-            SettingMutation::ProviderAcpPermissions { value, .. } => pinned(value),
-            SettingMutation::ProviderAcpLaunch { value, .. } => pinned(value),
-            _ => unreachable!("an ACP provider's Setting pins through its own mutation"),
-        };
-        return (Cow::Owned(setting.key(provider)), value);
-    }
     let (key, value) = match mutation {
+        SettingMutation::ProviderAcp { provider, pin } => {
+            return (Cow::Owned(pin.setting().key(provider)), pinned_value(pin));
+        }
         SettingMutation::TextSelectionCopy { value } => (TEXT_SELECTION_COPY, pinned(value)),
         SettingMutation::TextSelectionPlainText { value } => {
             (TEXT_SELECTION_PLAIN_TEXT, pinned(value))
@@ -1265,14 +1335,17 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::CompactionScheduledSessions { value } => {
             (COMPACTION_SCHEDULED_SESSIONS, pinned(value))
         }
-        SettingMutation::ProviderAcpEnabled { .. }
-        | SettingMutation::ProviderAcpDisplayName { .. }
-        | SettingMutation::ProviderAcpPermissions { .. }
-        | SettingMutation::ProviderAcpLaunch { .. } => {
-            unreachable!("an ACP provider's Setting is keyed above")
-        }
     };
     (Cow::Borrowed(key), value)
+}
+
+/// The JSON `pin` writes into a Config Document, `None` where it takes a pin
+/// out: its value, as it crosses the wire.
+fn pinned_value(pin: &AcpProviderPin) -> Option<Value> {
+    match serde_json::to_value(pin).expect("a pin always serializes") {
+        Value::Object(mut pin) => pin.remove("value").filter(|value| !value.is_null()),
+        _ => unreachable!("a pin serializes as its name and value"),
+    }
 }
 
 /// Reads the winning Config Document, edits it, and writes it back. Parsing,
@@ -1411,8 +1484,19 @@ fn write_property(object: &CstObject, name: &str, value: &Value) {
     };
     match (value, property.object_value()) {
         (Value::Object(members), Some(written)) => write_members(&written, members),
+        // A member already holding the value is left as its author wrote
+        // it, comments and layout and all, so a change beside it touches
+        // nothing of it.
+        _ if written_value(&property) == Some(value.clone()) => {}
         _ => property.set_value(input_value(value)),
     }
+}
+
+/// The value `property` holds, read as the loader reads a document.
+fn written_value(property: &CstObjectProp) -> Option<Value> {
+    jsonc_parser::parse_to_serde_value(&property.value()?.to_string(), &parse_options())
+        .ok()
+        .flatten()
 }
 
 /// Makes `object` hold `members` and nothing else, as [`write_property`]
@@ -1839,6 +1923,19 @@ mod tests {
                 );
             }
             assert_eq!(settings, EffectiveSettings::default(), "{key}");
+        }
+    }
+
+    /// No Setting of the schema resets through an ACP Provider's pin, which
+    /// is what lets `server_declaration` leave that pin to `acp_providers`.
+    #[test]
+    fn no_setting_of_the_schema_resets_through_an_acp_providers_pin() {
+        for descriptor in SCHEMA {
+            assert!(
+                !matches!(descriptor.reset, SettingMutation::ProviderAcp { .. }),
+                "{}",
+                descriptor.key
+            );
         }
     }
 
@@ -2290,7 +2387,7 @@ mod tests {
             };
             let mut settings = EffectiveSettings::default();
             assert!(
-                settings.provider_enabled(&provider),
+                settings.provider_enabled(&provider, crate::protocol::ProviderSource::Native),
                 "{} must leave its provider on unless the user says otherwise",
                 descriptor.key
             );
@@ -2301,7 +2398,7 @@ mod tests {
                 descriptor.key
             );
             assert!(
-                !settings.provider_enabled(&provider),
+                !settings.provider_enabled(&provider, crate::protocol::ProviderSource::Native),
                 "{} does not reach the gate that reads provider `{provider}`'s enablement",
                 descriptor.key
             );

@@ -14,7 +14,7 @@ use super::{
     wire::{METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionUpdate},
 };
 use crate::{
-    protocol::{ProviderId, ProviderUnavailability, TurnId},
+    protocol::{ProviderId, ProviderSource, ProviderUnavailability, TurnId},
     provider::{
         ProviderError, ProviderEvent, ProviderEventStream, ProviderInput, ProviderInterruption,
         ProviderPrompt, ProviderResumeState, ProviderRuntime, ProviderSession,
@@ -32,13 +32,18 @@ pub(super) const NAME: &str = "Fake ACP";
 
 pub(super) fn provider(fake: &Fake, script: &Script) -> AcpProvider {
     let (program, args, env) = fake.invocation(script);
-    AcpProvider::new(ProviderId::new("fake-acp"), NAME, program)
-        .with_args(args)
-        .with_env(env.into_iter().chain([(
-            PROBE_VAR.into(),
-            // Literal, as a Config Document's `acp.env` is: nothing is interpolated.
-            "literal ${HOME}".into(),
-        )]))
+    AcpProvider::new(
+        ProviderId::new("fake-acp"),
+        ProviderSource::Manual,
+        NAME,
+        program,
+    )
+    .with_args(args)
+    .with_env(env.into_iter().chain([(
+        PROBE_VAR.into(),
+        // Literal, as a Config Document's `acp.env` is: nothing is interpolated.
+        "literal ${HOME}".into(),
+    )]))
 }
 
 pub(super) fn runtime(fake: &Fake, script: &Script) -> AcpRuntime {
@@ -1013,8 +1018,13 @@ async fn a_provider_naming_no_protocol_it_speaks_is_unavailable_until_it_is_upda
 
 #[test]
 fn a_providers_environment_shows_its_names_and_never_its_values() {
-    let provider = AcpProvider::new(ProviderId::new("fake-acp"), NAME, "fake")
-        .with_env([("API_TOKEN", "hunter2-secret")]);
+    let provider = AcpProvider::new(
+        ProviderId::new("fake-acp"),
+        ProviderSource::Manual,
+        NAME,
+        "fake",
+    )
+    .with_env([("API_TOKEN", "hunter2-secret")]);
 
     let shown = format!("{provider:?} {:?}", provider.harness(None));
 

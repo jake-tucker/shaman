@@ -243,7 +243,7 @@ session_identity!(ActId);
 
 macro_rules! named_identity {
     ($name:ident) => {
-        #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+        #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(transparent)]
         pub struct $name(String);
@@ -272,6 +272,20 @@ named_identity!(ProviderId);
 /// The IDs of the Providers Shaman builds in, each reserved to it: no ACP
 /// Provider may take one (ADR-0091).
 pub const NATIVE_PROVIDER_IDS: [&str; 3] = ["codex", "copilot", "claude"];
+
+/// Provider IDs order by their spelling, which is the order ACP Providers are
+/// listed in after the Native ones (ADR-0091).
+impl Ord for ProviderId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl PartialOrd for ProviderId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl ProviderId {
     /// Whether this is the ID of one of the Providers Shaman builds in,
@@ -3525,7 +3539,7 @@ impl ApprovalPosture {
             }),
             // Any other ID an ACP Provider may take is one's, whose posture is
             // its `provider.<id>.permissions`, `ask` where nothing pins it.
-            _ if provider.is_acp() => Some(Self::Acp {
+            _ if provider.may_name_an_acp_provider() => Some(Self::Acp {
                 provider_id: provider.clone(),
                 permissions: settings.acp_permissions(provider),
             }),
@@ -3688,24 +3702,17 @@ pub enum ApprovalPostureApplication {
 }
 
 impl EffectiveSettings {
-    /// Whether the user has left `provider` on, where the user chose it: a
-    /// Native Provider, or one they installed or defined. This is the one
-    /// predicate every site consults before asking a Provider for anything,
-    /// and the only place a Provider id is read back off the settings tree.
+    /// Whether the user has left `provider`, which comes from `source`, on.
+    /// This is the one predicate every site consults before asking a Provider
+    /// for anything: each says where the Provider it asks of comes from,
+    /// since only that says whether one nothing pins is on.
     ///
     /// A Native Provider reads its own `enabled` Setting, and a server-side
     /// test asserts every one has one. Any other reads its
-    /// `provider.<id>.enabled` pin, and is on where nothing pins it, as a test
-    /// double is; [`Self::provider_enabled_from`] reads one Shaman merely
-    /// found, which is off until the user turns it on.
-    pub fn provider_enabled(&self, provider: &ProviderId) -> bool {
-        self.provider_enabled_from(provider, ProviderSource::Manual)
-    }
-
-    /// Whether the user has left `provider` on, where it came from `source`:
-    /// its pin, or its source's default where nothing pins it. A Native
-    /// Provider is always on unless its own Setting says otherwise.
-    pub fn provider_enabled_from(&self, provider: &ProviderId, source: ProviderSource) -> bool {
+    /// `provider.<id>.enabled` pin, and where nothing pins it, its source's
+    /// default: on for one the user installed or defined, off for one Shaman
+    /// merely found (CONTEXT.md: Provider Enablement).
+    pub fn provider_enabled(&self, provider: &ProviderId, source: ProviderSource) -> bool {
         match provider.as_str() {
             "codex" => self.provider.codex.enabled,
             "copilot" => self.provider.copilot.enabled,
@@ -3856,27 +3863,12 @@ pub enum SettingMutation {
     ProviderClaudePermissionMode {
         value: Option<ClaudePermissionMode>,
     },
-    /// Pins whether the ACP Provider `provider` is enabled; `null` leaves it
-    /// to its source's default.
-    ProviderAcpEnabled {
+    /// Pins one of the Settings the ACP Provider `provider` takes under
+    /// `provider.<id>`, one for every ID an ACP Provider may take and so none
+    /// of them in the schema (ADR-0091).
+    ProviderAcp {
         provider: ProviderId,
-        value: Option<bool>,
-    },
-    /// Pins the name the ACP Provider `provider` is shown by.
-    ProviderAcpDisplayName {
-        provider: ProviderId,
-        value: Option<String>,
-    },
-    /// Pins the Approval Posture of the ACP Provider `provider`.
-    ProviderAcpPermissions {
-        provider: ProviderId,
-        value: Option<AcpPermissions>,
-    },
-    /// Pins how the ACP Provider `provider` is started, defining it by hand;
-    /// `null` takes that definition away.
-    ProviderAcpLaunch {
-        provider: ProviderId,
-        value: Option<AcpLaunch>,
+        pin: AcpProviderPin,
     },
     ServingEnabled {
         value: Option<bool>,

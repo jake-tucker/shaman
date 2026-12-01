@@ -198,10 +198,8 @@ pub(super) fn resume_refusal(
     pending: &PendingDelegation,
 ) -> Option<BrokeredSendRefusal> {
     if !connector
-        .settings
-        .borrow()
-        .settings
-        .provider_enabled(connector.provider_id)
+        .runtime
+        .is_enabled(&connector.settings.borrow().settings)
     {
         return Some(BrokeredSendRefusal::Refused(turned_off(
             connector.provider_id,
@@ -234,10 +232,8 @@ pub(super) fn open_resume(
     pending: PendingDelegation,
 ) -> Option<(TurnId, ProviderPrompt)> {
     if !connector
-        .settings
-        .borrow()
-        .settings
-        .provider_enabled(connector.provider_id)
+        .runtime
+        .is_enabled(&connector.settings.borrow().settings)
     {
         pending.answer(Err(BrokeredSendRefusal::Refused(turned_off(
             connector.provider_id,

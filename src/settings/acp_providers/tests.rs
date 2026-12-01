@@ -4,7 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    protocol::AcpProviderSettings,
+    protocol::{AcpProviderPin, AcpProviderSettings},
     settings::{ConfigDocuments, PRIMARY_CONFIG_FILE, SettingsMutationError},
 };
 
@@ -40,22 +40,22 @@ fn gemini() -> ProviderId {
     ProviderId::new("gemini")
 }
 
-fn my_agent() -> ProviderId {
-    ProviderId::new("my-agent")
+fn my_acp() -> ProviderId {
+    ProviderId::new("my-acp")
 }
 
 /// An absolute command for the platform the test runs on.
 fn absolute_command() -> &'static str {
     if cfg!(windows) {
-        r"C:\agents\my-agent.exe"
+        r"C:\acp\my-acp.exe"
     } else {
-        "/usr/local/bin/my-agent"
+        "/usr/local/bin/my-acp"
     }
 }
 
-/// Every one of an ACP Provider's Settings declares that an outside edit
-/// waits for the next start, and none is a Sidekick's to change; what an
-/// `acp` definition holds in its `env` is told no Sidekick at all.
+/// Every one of an ACP Provider's Settings waits for the next start where
+/// anything but this Server edits the document, and none is a Sidekick's to
+/// change.
 #[test]
 fn every_acp_provider_setting_waits_for_the_next_start_and_is_read_only_to_a_sidekick() {
     for setting in AcpProviderSetting::ALL {
@@ -69,16 +69,7 @@ fn every_acp_provider_setting_waits_for_the_next_start_and_is_read_only_to_a_sid
             "{setting:?}"
         );
         assert!(
-            matches!(entry.sidekick(), SidekickAccess::ReadOnly { .. }),
-            "{setting:?}"
-        );
-        assert_eq!(
-            declaration(setting).withheld,
-            if setting == AcpProviderSetting::Launch {
-                &["env"][..]
-            } else {
-                &[][..]
-            },
+            matches!(entry.access(), SidekickAccess::ReadOnly { .. }),
             "{setting:?}"
         );
     }
@@ -100,13 +91,13 @@ fn a_valid_pin_of_any_acp_provider_is_taken_quietly() {
             "codex": {{ "enabled": false }},
             "gemini": {{ "enabled": true, "permissions": "dontAsk" }},
             "not-installed-here": {{ "displayName": "Elsewhere", "enabled": false }},
-            "my-agent": {{
-              "displayName": "My Agent",
+            "my-acp": {{
+              "displayName": "My ACP",
               "permissions": "allowAll",
               "acp": {{
                 "command": {command:?},
                 "args": ["--acp"],
-                "env": {{ "MY_AGENT_TOKEN": "{SECRET}" }}
+                "env": {{ "MY_ACP_TOKEN": "{SECRET}" }}
               }}
             }}
           }}
@@ -125,20 +116,20 @@ fn a_valid_pin_of_any_acp_provider_is_taken_quietly() {
         })
     );
     assert_eq!(
-        settings.acp_provider(&my_agent()),
+        settings.acp_provider(&my_acp()),
         Some(&AcpProviderSettings {
-            display_name: Some("My Agent".to_owned()),
+            display_name: Some("My ACP".to_owned()),
             permissions: Some(AcpPermissions::AllowAll),
             launch: Some(AcpLaunch {
                 command: absolute_command().to_owned(),
                 args: vec!["--acp".to_owned()],
-                env: AcpEnv::from([("MY_AGENT_TOKEN", SECRET)]),
+                env: AcpEnv::from([("MY_ACP_TOKEN", SECRET)]),
             }),
             ..Default::default()
         })
     );
     assert_eq!(
-        settings.acp_permissions(&my_agent()),
+        settings.acp_permissions(&my_acp()),
         AcpPermissions::AllowAll
     );
     assert_eq!(
@@ -147,9 +138,9 @@ fn a_valid_pin_of_any_acp_provider_is_taken_quietly() {
             "provider.codex.enabled",
             "provider.gemini.enabled",
             "provider.gemini.permissions",
-            "provider.my-agent.acp",
-            "provider.my-agent.displayName",
-            "provider.my-agent.permissions",
+            "provider.my-acp.acp",
+            "provider.my-acp.displayName",
+            "provider.my-acp.permissions",
             "provider.not-installed-here.displayName",
             "provider.not-installed-here.enabled",
         ]
@@ -166,7 +157,7 @@ fn what_no_acp_provider_takes_is_diagnosed_alone_and_never_by_its_value() {
     let (_root, _documents, snapshot) = loaded(&format!(
         r#"{{
           "provider": {{
-            "My Agent": {{ "enabled": true }},
+            "My ACP": {{ "enabled": true }},
             "{long}": {{ "enabled": true }},
             "codex": {{ "acp": {{ "command": "codex-acp" }}, "enabled": false }},
             "claude": {{ "displayName": "Mine" }},
@@ -177,11 +168,11 @@ fn what_no_acp_provider_takes_is_diagnosed_alone_and_never_by_its_value() {
               "permissionMode": "auto"
             }},
             "relative": {{ "acp": {{ "command": "./{SECRET}" }}, "enabled": true }},
-            "stray": {{ "acp": {{ "command": "agent", "cwd": "{SECRET}" }} }},
-            "env-nul": {{ "acp": {{ "command": "agent", "env": {{ "TOKEN": "{SECRET}\u0000" }} }} }},
-            "env-name": {{ "acp": {{ "command": "agent", "env": {{ "A=B": "{SECRET}" }} }} }},
+            "stray": {{ "acp": {{ "command": "my-acp", "cwd": "{SECRET}" }} }},
+            "env-nul": {{ "acp": {{ "command": "my-acp", "env": {{ "TOKEN": "{SECRET}\u0000" }} }} }},
+            "env-name": {{ "acp": {{ "command": "my-acp", "env": {{ "A=B": "{SECRET}" }} }} }},
             "no-command": {{ "acp": {{ "args": ["{SECRET}"] }} }},
-            "args": {{ "acp": {{ "command": "agent", "args": ["--acp", 1] }} }},
+            "args": {{ "acp": {{ "command": "my-acp", "args": ["--acp", 1] }} }},
             "flat": "{SECRET}"
           }}
         }}"#
@@ -194,7 +185,7 @@ fn what_no_acp_provider_takes_is_diagnosed_alone_and_never_by_its_value() {
     assert_eq!(
         keys,
         [
-            "provider.My Agent",
+            "provider.My ACP",
             format!("provider.{long}").as_str(),
             "provider.codex.acp",
             "provider.claude.displayName",
@@ -218,7 +209,7 @@ fn what_no_acp_provider_takes_is_diagnosed_alone_and_never_by_its_value() {
             .map(|(_, message)| *message)
             .unwrap_or_else(|| panic!("{key} is diagnosed"))
     };
-    assert!(said("provider.My Agent").contains("lowercase"));
+    assert!(said("provider.My ACP").contains("lowercase"));
     assert!(said(&format!("provider.{long}")).contains("at most 64"));
     assert_eq!(said("provider.codex.acp"), RESERVED_DEFINITION);
     assert!(said("provider.gemini.enabled").contains("one of true or false"));
@@ -254,17 +245,17 @@ fn what_no_acp_provider_takes_is_diagnosed_alone_and_never_by_its_value() {
 #[test]
 fn a_command_that_is_not_there_is_taken_as_written() {
     let (_root, _documents, snapshot) = loaded(
-        r#"{ "provider": { "my-agent": { "acp": { "command": "~/bin/no-such-agent" } },
-             "bare": { "acp": { "command": "no-such-agent-on-path" } } } }"#,
+        r#"{ "provider": { "my-acp": { "acp": { "command": "~/bin/no-such-acp" } },
+             "bare": { "acp": { "command": "no-such-acp-on-path" } } } }"#,
     );
     assert_eq!(diagnosed(&snapshot), [] as [(&str, &str); 0]);
     assert_eq!(
         snapshot
             .settings
-            .acp_provider(&my_agent())
+            .acp_provider(&my_acp())
             .and_then(|pinned| pinned.launch.as_ref())
             .map(|launch| launch.command.as_str()),
-        Some("~/bin/no-such-agent")
+        Some("~/bin/no-such-acp")
     );
 }
 
@@ -279,12 +270,16 @@ fn an_acp_providers_settings_are_written_in_place_and_read_back() {
   // My providers.
   "provider": {{
     "codex": {{ "enabled": true }}, // keep Codex
-    "my-agent": {{
+    "my-acp": {{
       "acp": {{
         "command": {command:?},
+        "args": [
+          // speak ACP
+          "--acp"
+        ],
         "env": {{
-          // The token my agent signs in with.
-          "MY_AGENT_TOKEN": "{SECRET}"
+          // The token my provider signs in with.
+          "MY_ACP_TOKEN": "{SECRET}"
         }}
       }}
     }}
@@ -295,25 +290,25 @@ fn an_acp_providers_settings_are_written_in_place_and_read_back() {
     );
     let (root, documents, in_force) = loaded(&original);
     let changes = [
-        SettingMutation::ProviderAcpEnabled {
+        SettingMutation::ProviderAcp {
             provider: gemini(),
-            value: Some(false),
+            pin: AcpProviderPin::Enabled(Some(false)),
         },
-        SettingMutation::ProviderAcpPermissions {
+        SettingMutation::ProviderAcp {
             provider: gemini(),
-            value: Some(AcpPermissions::AllowAll),
+            pin: AcpProviderPin::Permissions(Some(AcpPermissions::AllowAll)),
         },
-        SettingMutation::ProviderAcpDisplayName {
-            provider: my_agent(),
-            value: Some("My Agent".to_owned()),
+        SettingMutation::ProviderAcp {
+            provider: my_acp(),
+            pin: AcpProviderPin::DisplayName(Some("My ACP".to_owned())),
         },
-        SettingMutation::ProviderAcpLaunch {
-            provider: my_agent(),
-            value: Some(AcpLaunch {
+        SettingMutation::ProviderAcp {
+            provider: my_acp(),
+            pin: AcpProviderPin::Launch(Some(AcpLaunch {
                 command: absolute_command().to_owned(),
                 args: vec!["--acp".to_owned()],
-                env: AcpEnv::from([("MY_AGENT_TOKEN", SECRET), ("MY_AGENT_MODE", "fast")]),
-            }),
+                env: AcpEnv::from([("MY_ACP_TOKEN", SECRET), ("MY_ACP_MODE", "fast")]),
+            })),
         },
     ];
     let mut snapshot = in_force;
@@ -334,7 +329,10 @@ fn an_acp_providers_settings_are_written_in_place_and_read_back() {
     for kept in [
         "// My providers.",
         "\"codex\": { \"enabled\": true }, // keep Codex",
-        "// The token my agent signs in with.",
+        "// The token my provider signs in with.",
+        // A change of the definition's env alone leaves its args, comment,
+        // lines and all, as the author wrote them.
+        "\"args\": [\n          // speak ACP\n          \"--acp\"\n        ],",
     ] {
         assert!(written.contains(kept), "{kept:?} is kept in:\n{written}");
     }
@@ -366,34 +364,34 @@ fn a_change_the_loader_would_not_read_back_is_refused_and_writes_nothing() {
     let (root, documents, in_force) = loaded("{}\n");
     for (change, says) in [
         (
-            SettingMutation::ProviderAcpEnabled {
+            SettingMutation::ProviderAcp {
                 provider: ProviderId::new("codex"),
-                value: Some(true),
+                pin: AcpProviderPin::Enabled(Some(true)),
             },
             "built into Shaman",
         ),
         (
-            SettingMutation::ProviderAcpLaunch {
-                provider: ProviderId::new("my.agent"),
-                value: None,
+            SettingMutation::ProviderAcp {
+                provider: ProviderId::new("my.acp"),
+                pin: AcpProviderPin::Launch(None),
             },
             "lowercase",
         ),
         (
-            SettingMutation::ProviderAcpLaunch {
-                provider: my_agent(),
-                value: Some(AcpLaunch {
-                    command: "bin/my-agent".to_owned(),
+            SettingMutation::ProviderAcp {
+                provider: my_acp(),
+                pin: AcpProviderPin::Launch(Some(AcpLaunch {
+                    command: "bin/my-acp".to_owned(),
                     args: Vec::new(),
                     env: AcpEnv::from([("TOKEN", SECRET)]),
-                }),
+                })),
             },
             "relative path",
         ),
         (
-            SettingMutation::ProviderAcpDisplayName {
-                provider: my_agent(),
-                value: Some(String::new()),
+            SettingMutation::ProviderAcp {
+                provider: my_acp(),
+                pin: AcpProviderPin::DisplayName(Some(String::new())),
             },
             "not blank",
         ),
@@ -422,7 +420,7 @@ fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
         &path,
         format!(
             r#"{{ "provider": {{ "gemini": {{ "enabled": true, "permissions": "allowAll" }},
-                 "my-agent": {{ "acp": {{ "command": "my-agent", "env": {{ "T": "{SECRET}" }} }} }} }} }}"#
+                 "my-acp": {{ "acp": {{ "command": "my-acp", "env": {{ "T": "{SECRET}" }} }} }} }} }}"#
         ),
     )
     .unwrap();
@@ -447,7 +445,7 @@ fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
         [
             "provider.gemini.enabled",
             "provider.gemini.permissions",
-            "provider.my-agent.acp",
+            "provider.my-acp.acp",
         ]
     );
 
@@ -466,9 +464,9 @@ fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
 
     let enabled = documents
         .mutate(
-            &SettingMutation::ProviderAcpEnabled {
+            &SettingMutation::ProviderAcp {
                 provider: gemini(),
-                value: Some(true),
+                pin: AcpProviderPin::Enabled(Some(true)),
             },
             &changed,
         )
@@ -487,7 +485,7 @@ fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
             .iter()
             .filter_map(|diagnostic| diagnostic.key.as_deref())
             .collect::<Vec<_>>(),
-        ["provider.gemini.permissions", "provider.my-agent.acp"]
+        ["provider.gemini.permissions", "provider.my-acp.acp"]
     );
     assert_eq!(
         documents.load().settings.provider.acp.len(),
@@ -502,41 +500,33 @@ fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
 #[test]
 fn a_sidekick_is_told_an_env_by_its_names_alone_and_changes_nothing() {
     let (_root, _documents, snapshot) = loaded(&format!(
-        r#"{{ "provider": {{ "my-agent": {{ "permissions": "ask",
-             "acp": {{ "command": "my-agent", "args": ["--acp"], "env": {{ "TOKEN": "{SECRET}" }} }} }} }} }}"#
+        r#"{{ "provider": {{ "my-acp": {{ "permissions": "ask",
+             "acp": {{ "command": "my-acp", "args": ["--acp"], "env": {{ "TOKEN": "{SECRET}" }} }} }} }} }}"#
     ));
     let pinned = AcpProviderEntry::pinned(&snapshot.settings).collect::<Vec<_>>();
     assert_eq!(
-        pinned.iter().map(AcpProviderEntry::key).collect::<Vec<_>>(),
-        ["provider.my-agent.permissions", "provider.my-agent.acp"]
+        pinned.iter().map(|entry| entry.key()).collect::<Vec<_>>(),
+        ["provider.my-acp.permissions", "provider.my-acp.acp"]
     );
-    let launch = AcpProviderEntry::of_key("provider.my-agent.acp").expect("an ACP setting");
+    let launch = AcpProviderEntry::of_key("provider.my-acp.acp").expect("an ACP setting");
     assert_eq!(
-        launch.told_a_sidekick(&snapshot.settings),
-        json!({ "command": "my-agent", "args": ["--acp"], "env": ["TOKEN"] })
-    );
-    assert_eq!(
-        launch.value(&snapshot.settings)["env"]["TOKEN"],
-        SECRET,
-        "the Server's own spelling is whole, for the document it writes"
+        launch.told(&snapshot.settings),
+        json!({ "command": "my-acp", "args": ["--acp"], "env": ["TOKEN"] })
     );
     for entry in &pinned {
         assert!(
-            !entry
-                .told_a_sidekick(&snapshot.settings)
-                .to_string()
-                .contains(SECRET),
+            !entry.told(&snapshot.settings).to_string().contains(SECRET),
             "{}",
             entry.key()
         );
     }
     assert_eq!(
-        AcpProviderEntry::of_key("provider.my-agent.permissions")
+        AcpProviderEntry::of_key("provider.my-acp.permissions")
             .unwrap()
-            .default_value(),
+            .told_default(),
         json!("ask")
     );
-    assert_eq!(launch.default_value(), Value::Null);
+    assert_eq!(launch.told_default(), Value::Null);
 }
 
 /// What the Log and a debugger are shown of the Settings in force holds no
@@ -544,7 +534,7 @@ fn a_sidekick_is_told_an_env_by_its_names_alone_and_changes_nothing() {
 #[test]
 fn no_env_value_is_formatted_for_the_log_or_a_debugger() {
     let (_root, _documents, snapshot) = loaded(&format!(
-        r#"{{ "provider": {{ "my-agent": {{ "acp": {{ "command": "my-agent", "env": {{ "TOKEN": "{SECRET}" }} }} }} }} }}"#
+        r#"{{ "provider": {{ "my-acp": {{ "acp": {{ "command": "my-acp", "env": {{ "TOKEN": "{SECRET}" }} }} }} }} }}"#
     ));
     let debugged = format!("{snapshot:?}");
     assert!(debugged.contains("TOKEN"), "{debugged}");

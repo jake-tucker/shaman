@@ -1858,8 +1858,15 @@ impl ProviderOrchestrator {
         }
     }
 
+    /// Whether the user has left `provider` on. One this Server does not host
+    /// is not refused as off here: it is refused as not hosted, which says
+    /// more.
     fn is_enabled(&self, provider: &ProviderId) -> bool {
-        self.settings.borrow().settings.provider_enabled(provider)
+        let settings = self.settings.borrow();
+        self.runtimes
+            .iter()
+            .find(|runtime| runtime.provider_id() == *provider)
+            .is_none_or(|runtime| runtime.is_enabled(&settings.settings))
     }
 
     /// Spawns a brokered Subagent for the Agent of `caller`, and answers with
@@ -2010,7 +2017,7 @@ impl ProviderOrchestrator {
             return self
                 .runtimes
                 .iter()
-                .find(|runtime| self.is_enabled(&runtime.provider_id()))
+                .find(|runtime| runtime.is_enabled(&self.settings.borrow().settings))
                 .cloned()
                 .ok_or_else(|| {
                     "Provider startup failed: every Provider is disabled. \
@@ -5586,6 +5593,7 @@ async fn wake_idle_agent(
     shutdown: &mut ProviderShutdown,
 ) -> AgentWake {
     let ProviderConnector {
+        runtime,
         sessions,
         updates,
         settings,
@@ -5598,7 +5606,7 @@ async fn wake_idle_agent(
     // the Continuation owed for it is begun over one opened for it.
     let opens_a_connection = sessions.owes_move_continuation(session_id);
     if (provider.is_none() && !opens_a_connection)
-        || !settings.borrow().settings.provider_enabled(provider_id)
+        || !runtime.is_enabled(&settings.borrow().settings)
     {
         return AgentWake::Waiting;
     }
@@ -9426,9 +9434,14 @@ running 1 test",
             &Script::acp(serde_json::json!({})).rule(Rule::on("session/prompt").hold()),
         );
         let runtime = crate::provider::AcpRuntime::new(
-            crate::provider::AcpProvider::new(ProviderId::new("fake-acp"), "Fake ACP", program)
-                .with_args(args)
-                .with_env(env),
+            crate::provider::AcpProvider::new(
+                ProviderId::new("fake-acp"),
+                crate::protocol::ProviderSource::Manual,
+                "Fake ACP",
+                program,
+            )
+            .with_args(args)
+            .with_env(env),
         )
         .with_interrupt_timeout(Duration::from_millis(100))
         .with_shutdown_cancel_timeout(Duration::from_millis(100))

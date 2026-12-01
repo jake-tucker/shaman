@@ -427,8 +427,9 @@ pub(crate) struct SessionOperations {
     settings: watch::Receiver<SettingsSnapshot>,
     /// The Providers this server hosts, in the fixed built-in order. Agent
     /// Selections normalize against this set rather than any single Provider
-    /// identity.
-    hosted_providers: Arc<Vec<ProviderId>>,
+    /// identity. Each is beside where it comes from, which says whether it is
+    /// on where nothing pins it.
+    hosted_providers: Arc<Vec<(ProviderId, crate::protocol::ProviderSource)>>,
     checkout_skill_timeout: Duration,
     /// The home and the timeout a Sidekick's Clone of a Repository URL
     /// takes.
@@ -471,7 +472,7 @@ impl SessionOperations {
         landing_agent_selection: LandingAgentSelectionStore,
         derivation: Derivation,
         settings: watch::Receiver<SettingsSnapshot>,
-        hosted_providers: Arc<Vec<ProviderId>>,
+        hosted_providers: Arc<Vec<(ProviderId, crate::protocol::ProviderSource)>>,
         checkout_skill_timeout: Duration,
         cloning: WorkspaceCloning,
         sidekick_workspace: SidekickWorkspace,
@@ -1500,7 +1501,7 @@ impl SessionOperations {
         &self,
         selection: AgentSelection,
     ) -> Result<AgentSelection, AgentSelectionRefusal> {
-        if !self.hosted_providers.contains(&selection.provider) {
+        if !self.hosts(&selection.provider) {
             return Err(AgentSelectionRefusal::ProviderNotHosted);
         }
         self.model_catalog
@@ -1638,9 +1639,18 @@ impl SessionOperations {
     /// the user can fix from outside Shaman keeps the selection they made, and
     /// the fresh-Landing default behind this is what passes over one that
     /// cannot work.
+    /// Whether this Server hosts `provider`.
+    fn hosts(&self, provider: &ProviderId) -> bool {
+        self.hosted_providers
+            .iter()
+            .any(|(hosted, _)| hosted == provider)
+    }
+
     fn is_selectable_provider(&self, provider: &ProviderId) -> bool {
-        self.hosted_providers.contains(provider)
-            && self.settings.borrow().settings.provider_enabled(provider)
+        let settings = self.settings.borrow();
+        self.hosted_providers.iter().any(|(hosted, source)| {
+            hosted == provider && settings.settings.provider_enabled(hosted, *source)
+        })
     }
 
     /// The Provider a new Session beginning with `selection` will open on:
@@ -1654,8 +1664,10 @@ impl SessionOperations {
                 let settings = self.settings.borrow();
                 self.hosted_providers
                     .iter()
-                    .find(|provider| settings.settings.provider_enabled(provider))
-                    .cloned()
+                    .find(|(provider, source)| {
+                        settings.settings.provider_enabled(provider, *source)
+                    })
+                    .map(|(provider, _)| provider.clone())
             })
     }
 
@@ -1665,7 +1677,11 @@ impl SessionOperations {
     fn skill_catalog_provider(&self, selection: Option<&AgentSelection>) -> Option<ProviderId> {
         selection
             .map(|selection| selection.provider.clone())
-            .or_else(|| self.hosted_providers.first().cloned())
+            .or_else(|| {
+                self.hosted_providers
+                    .first()
+                    .map(|(provider, _)| provider.clone())
+            })
     }
 
     /// Whether an act `author` performs on `session_id` is refused for its

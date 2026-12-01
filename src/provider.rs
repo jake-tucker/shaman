@@ -20,7 +20,7 @@ use crate::protocol::{
     AgentIdentity, AgentSelection, ApprovalPosture, Cost, CostBasis, CostCoverage,
     EffectiveSettings, FileChange, ManualCompaction, ModelDescriptor, ModelId, ModelOptionKind,
     ModelOptionRole, ModelOptionSelection, ModelShare, ProviderCapabilities, ProviderId,
-    ProviderKind, ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities,
+    ProviderKind, ProviderSource, ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities,
     SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
 };
 
@@ -2056,6 +2056,20 @@ pub trait ProviderRuntime: Send + Sync + 'static {
         ProviderKind::Native
     }
 
+    /// Where this Provider comes from, which says whether it is on where
+    /// nothing pins it. Defaulted to [`ProviderSource::Native`], which every
+    /// runtime but an ACP Provider's is; an ACP Provider's says its own.
+    fn source(&self) -> ProviderSource {
+        ProviderSource::Native
+    }
+
+    /// Whether the user has left this Provider on under `settings`, its
+    /// source's default where nothing pins it. Every site asking whether a
+    /// hosted Provider is on asks here, so none can leave out its source.
+    fn is_enabled(&self, settings: &EffectiveSettings) -> bool {
+        settings.provider_enabled(&self.provider_id(), self.source())
+    }
+
     /// Whether a Prompt may steer one of this Provider's Turns already
     /// running. Defaulted to `true`, which every Native Provider does.
     fn supports_steer(&self) -> bool {
@@ -2774,7 +2788,7 @@ mod tests {
                 "Provider `{provider}` has no provider.{provider}.enabled Setting, so nothing can turn it off"
             );
             assert!(
-                EffectiveSettings::default().provider_enabled(&provider),
+                runtime.is_enabled(&EffectiveSettings::default()),
                 "Provider `{provider}` must be enabled unless the user says otherwise"
             );
         }

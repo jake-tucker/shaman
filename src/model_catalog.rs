@@ -434,10 +434,7 @@ impl ProviderCatalog {
     /// Whether the user has left this Provider on. Everything that would
     /// consult the runtime asks here first.
     fn is_enabled(&self) -> bool {
-        self.settings
-            .borrow()
-            .settings
-            .provider_enabled(&self.provider)
+        self.runtime.is_enabled(&self.settings.borrow().settings)
     }
 
     fn catalog_settings_fingerprint(&self) -> u64 {

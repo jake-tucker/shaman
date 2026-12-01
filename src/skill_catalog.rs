@@ -368,14 +368,12 @@ impl SkillCatalogService {
             .ok_or_else(|| SkillCatalogError::ProviderNotHosted(provider.clone()))
     }
 
+    /// The catalog of a Provider the user has turned off. One this Server does
+    /// not host is refused as not hosted, which says more.
     fn disabled_catalog(&self, key: &CatalogKey) -> Option<SkillCatalog> {
-        (!self
-            .inner
-            .settings
-            .borrow()
-            .settings
-            .provider_enabled(&key.provider))
-        .then(|| unavailable_catalog(key, "Provider is disabled"))
+        let runtime = self.runtime(&key.provider).ok()?;
+        (!runtime.is_enabled(&self.inner.settings.borrow().settings))
+            .then(|| unavailable_catalog(key, "Provider is disabled"))
     }
 
     fn invalidate_provider(&self, provider: &ProviderId) {

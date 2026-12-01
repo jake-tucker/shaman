@@ -213,12 +213,7 @@ impl ErrandRunner {
         else {
             return Err(ErrandFailure::ProviderNotHosted);
         };
-        if !self
-            .settings
-            .borrow()
-            .settings
-            .provider_enabled(&errand.selection.provider)
-        {
+        if !runtime.is_enabled(&self.settings.borrow().settings) {
             return Err(ErrandFailure::ProviderDisabled);
         }
         // A server already stopping never calls the Provider, so the Errand

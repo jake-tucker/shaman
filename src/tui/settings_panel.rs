@@ -980,7 +980,10 @@ impl SettingsPanel {
         Some(ProviderFocus {
             row: self.row(entry, true, settings, pinned),
             enablement: entry.descriptor,
-            enabled: settings.provider_enabled(provider),
+            enabled: settings.provider_enabled(
+                provider,
+                crate::protocol::ProviderSource::of_catalogued(provider),
+            ),
             settings: further
                 .iter()
                 .enumerate()
@@ -1007,13 +1010,20 @@ impl SettingsPanel {
         pinned: &[String],
     ) -> SettingRow {
         let (value, availability) = match entry.provider {
-            Some(provider) if settings.provider_enabled(provider) => (
-                RowValue::ProviderEnabled,
-                self.reading(provider, settings)
-                    .map_or(RowAvailability::Quiet, |reading| {
-                        reading.availability.clone()
-                    }),
-            ),
+            Some(provider)
+                if settings.provider_enabled(
+                    provider,
+                    crate::protocol::ProviderSource::of_catalogued(provider),
+                ) =>
+            {
+                (
+                    RowValue::ProviderEnabled,
+                    self.reading(provider, settings)
+                        .map_or(RowAvailability::Quiet, |reading| {
+                            reading.availability.clone()
+                        }),
+                )
+            }
             // A Provider the reader turned off is one Shaman leaves entirely
             // alone, so its row reports that choice and never a condition
             // nothing looked for.
@@ -1281,7 +1291,12 @@ impl SettingsPanel {
     fn begin_availability_read(&mut self, settings: &EffectiveSettings) {
         self.availability = built_in_providers()
             .iter()
-            .filter(|provider| settings.provider_enabled(&provider.id))
+            .filter(|provider| {
+                settings.provider_enabled(
+                    &provider.id,
+                    crate::protocol::ProviderSource::of_catalogued(&provider.id),
+                )
+            })
             .map(|provider| ProviderReading {
                 provider: provider.id.clone(),
                 availability: RowAvailability::Reading,
@@ -1300,7 +1315,10 @@ impl SettingsPanel {
         provider: &ProviderId,
         settings: &EffectiveSettings,
     ) -> Option<&ProviderReading> {
-        if !settings.provider_enabled(provider) {
+        if !settings.provider_enabled(
+            provider,
+            crate::protocol::ProviderSource::of_catalogued(provider),
+        ) {
             return None;
         }
         self.availability

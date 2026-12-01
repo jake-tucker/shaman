@@ -500,7 +500,10 @@ impl ProvidersStep {
             request,
             provider: &provider.id,
             name: &provider.display_name,
-            enabling: !settings.provider_enabled(&provider.id),
+            enabling: !settings.provider_enabled(
+                &provider.id,
+                crate::protocol::ProviderSource::of_catalogued(&provider.id),
+            ),
             answered: false,
         });
         Some((mutation, request))
@@ -564,7 +567,11 @@ impl ProvidersStep {
     /// Settles each answered toggle `settings`, those now in force, show.
     fn follow(&mut self, settings: &EffectiveSettings) {
         self.toggles.retain(|toggle| {
-            !toggle.answered || settings.provider_enabled(toggle.provider) != toggle.enabling
+            !toggle.answered
+                || settings.provider_enabled(
+                    toggle.provider,
+                    crate::protocol::ProviderSource::of_catalogued(toggle.provider),
+                ) != toggle.enabling
         });
     }
 
@@ -875,7 +882,10 @@ enum Standing<'a> {
 
 impl<'a> Standing<'a> {
     fn of(provider: &ProviderId, server: OwnServer<'a>) -> Self {
-        if !server.settings.provider_enabled(provider) {
+        if !server.settings.provider_enabled(
+            provider,
+            crate::protocol::ProviderSource::of_catalogued(provider),
+        ) {
             return Self::Disabled;
         }
         match server.catalog.status(provider) {
@@ -1126,11 +1136,13 @@ fn usable_providers(server: OwnServer<'_>) -> Vec<ProviderModels> {
         .providers
         .iter()
         .filter(|provider| {
-            server.settings.provider_enabled(&provider.provider)
-                && !matches!(
-                    provider.status,
-                    ProviderCatalogStatus::Disabled | ProviderCatalogStatus::Unavailable { .. }
-                )
+            server.settings.provider_enabled(
+                &provider.provider,
+                crate::protocol::ProviderSource::of_catalogued(&provider.provider),
+            ) && !matches!(
+                provider.status,
+                ProviderCatalogStatus::Disabled | ProviderCatalogStatus::Unavailable { .. }
+            )
         })
         .cloned()
         .collect()

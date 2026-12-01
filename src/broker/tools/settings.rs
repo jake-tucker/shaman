@@ -50,11 +50,13 @@ use serde_json::{Map, Value, json};
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
 use crate::{
     protocol::{
-        EffectiveSettings, SettingMutation, SettingScope, SettingsSnapshot,
-        settings::{SCHEMA, SettingDescriptor, SettingGroup},
+        EffectiveSettings, SettingMutation, SettingsSnapshot,
+        settings::{SCHEMA, SettingGroup},
     },
     server::operations::SettingChanged,
-    settings::{self, AcpProviderEntry, ServerSide, SettingsMutationError, SidekickAccess},
+    settings::{
+        self, AcpProviderEntry, ServerSide, SettingsMutationError, SidekickAccess, SidekickSetting,
+    },
 };
 
 /// What a Sidekick may and may not do with Settings, in the one sentence the
@@ -275,88 +277,16 @@ struct ChangedSetting {
 /// A Setting a Sidekick may be told of: one of the schema's, or one of an
 /// ACP Provider's, which is one for every ID an ACP Provider may take and so
 /// in no schema.
-enum Named {
-    Schema(&'static SettingDescriptor),
-    AcpProvider(AcpProviderEntry),
-}
-
-impl Named {
-    fn key(&self) -> Cow<'static, str> {
-        match self {
-            Self::Schema(descriptor) => Cow::Borrowed(descriptor.key),
-            Self::AcpProvider(entry) => Cow::Owned(entry.key()),
-        }
-    }
-
-    fn server(&self) -> &dyn ServerSide {
-        match self {
-            Self::Schema(descriptor) => *descriptor,
-            Self::AcpProvider(entry) => entry,
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Schema(descriptor) => descriptor.label,
-            Self::AcpProvider(entry) => entry.descriptor().label,
-        }
-    }
-
-    fn description(&self) -> &'static str {
-        match self {
-            Self::Schema(descriptor) => descriptor.description,
-            Self::AcpProvider(entry) => entry.descriptor().description,
-        }
-    }
-
-    fn group(&self) -> SettingGroup {
-        match self {
-            Self::Schema(descriptor) => descriptor.group,
-            Self::AcpProvider(entry) => entry.descriptor().group,
-        }
-    }
-
-    fn scope(&self) -> SettingScope {
-        match self {
-            Self::Schema(descriptor) => descriptor.scope,
-            Self::AcpProvider(entry) => entry.descriptor().scope,
-        }
-    }
-
-    /// The value in force as a Sidekick is told it: whole, save what the
-    /// Setting withholds from every Sidekick.
-    fn told(&self, settings: &EffectiveSettings) -> Value {
-        match self {
-            Self::Schema(descriptor) => descriptor.value(settings),
-            Self::AcpProvider(entry) => entry.told_a_sidekick(settings),
-        }
-    }
-
-    /// Shaman's built-in value of it, as a Config Document spells it.
-    fn default(&self) -> Value {
-        match self {
-            Self::Schema(descriptor) => descriptor.value(&EffectiveSettings::default()),
-            Self::AcpProvider(entry) => entry.default_value(),
-        }
-    }
-
-    /// The change taking its pin out.
-    fn reset(&self) -> SettingMutation {
-        match self {
-            Self::Schema(descriptor) => descriptor.reset.clone(),
-            Self::AcpProvider(entry) => entry.setting.reset(&entry.provider),
-        }
-    }
-}
+type Named = Box<dyn SidekickSetting>;
 
 /// The Settings a Sidekick may read while `settings` are in force, in the
 /// schema's order and then each ACP Provider's the settings pin, by ID.
 fn readable(settings: &EffectiveSettings) -> impl Iterator<Item = Named> + '_ {
     SCHEMA
         .iter()
-        .map(Named::Schema)
-        .chain(AcpProviderEntry::pinned(settings).map(Named::AcpProvider))
-        .filter(|named| named.server().sidekick() != SidekickAccess::Hidden)
+        .map(|descriptor| Box::new(descriptor) as Named)
+        .chain(AcpProviderEntry::pinned(settings).map(|entry| Box::new(entry) as Named))
+        .filter(|named| named.access() != SidekickAccess::Hidden)
 }
 
 /// Every Setting a Sidekick may read in `group`, or in every group, by its key
@@ -376,7 +306,6 @@ fn listing(snapshot: &SettingsSnapshot, group: Option<SettingGroup>) -> SettingL
 
 /// `named` as `describe_setting` describes it while `snapshot` is in force.
 fn described(named: &Named, snapshot: &SettingsSnapshot) -> DescribedSetting {
-    let server = named.server();
     DescribedSetting {
         key: named.key(),
         label: named.label(),
@@ -385,10 +314,10 @@ fn described(named: &Named, snapshot: &SettingsSnapshot) -> DescribedSetting {
         scope: named.scope().name(),
         governs: named.scope().governs(),
         value: named.told(&snapshot.settings),
-        default: named.default(),
+        default: named.told_default(),
         pinned: is_pinned(named, snapshot),
-        accepts: server.expected(),
-        settable: server.sidekick() == SidekickAccess::ReadAndChange,
+        accepts: named.accepts(),
+        settable: named.access() == SidekickAccess::ReadAndChange,
     }
 }
 
@@ -412,15 +341,13 @@ fn named(key: &str, done: &str) -> Result<Named, ToolRefusal> {
     let named = SCHEMA
         .iter()
         .find(|descriptor| descriptor.key == key)
-        .map(Named::Schema)
-        .or_else(|| AcpProviderEntry::of_key(key).map(Named::AcpProvider));
+        .map(|descriptor| Box::new(descriptor) as Named)
+        .or_else(|| AcpProviderEntry::of_key(key).map(|entry| Box::new(entry) as Named));
     match named {
-        Some(named) if named.server().sidekick() == SidekickAccess::Hidden => {
-            Err(ToolRefusal::new(format!(
-                "`{key}` is a Setting no Sidekick reads or changes, so {done}; the user may \
+        Some(named) if named.access() == SidekickAccess::Hidden => Err(ToolRefusal::new(format!(
+            "`{key}` is a Setting no Sidekick reads or changes, so {done}; the user may \
                  change it in Shaman's settings panel."
-            )))
-        }
+        ))),
         Some(named) => Ok(named),
         None => Err(ToolRefusal::new(match nearest_keys(key).as_slice() {
             [] => format!(
@@ -501,8 +428,7 @@ fn alternatives(keys: &[&str]) -> String {
 /// and a value the Setting does not accept, are refused saying why.
 fn pin(named: &Named, value: Option<&Value>) -> Result<SettingMutation, ToolRefusal> {
     let key = named.key();
-    let server = named.server();
-    match server.sidekick() {
+    match named.access() {
         SidekickAccess::ReadAndChange => {}
         SidekickAccess::ReadOnly { why } => {
             return Err(ToolRefusal::new(format!(
@@ -519,10 +445,10 @@ fn pin(named: &Named, value: Option<&Value>) -> Result<SettingMutation, ToolRefu
     }
     match value {
         None | Some(Value::Null) => Ok(named.reset()),
-        Some(value) => server.pin(value).ok_or_else(|| {
+        Some(value) => named.pin_from(value).ok_or_else(|| {
             ToolRefusal::new(format!(
                 "`{key}` takes {}, not {}; nothing was changed.",
-                server.expected(),
+                named.accepts(),
                 echoed(value)
             ))
         }),
@@ -851,38 +777,38 @@ mod tests {
         const SECRET: &str = "an-acp-env-secret";
         let mut settings = EffectiveSettings::default();
         settings.provider.acp.insert(
-            crate::protocol::ProviderId::new("my-agent"),
+            crate::protocol::ProviderId::new("my-acp"),
             crate::protocol::AcpProviderSettings {
                 permissions: Some(crate::protocol::AcpPermissions::DontAsk),
                 launch: Some(crate::protocol::AcpLaunch {
-                    command: "my-agent".to_owned(),
+                    command: "my-acp".to_owned(),
                     args: vec!["--acp".to_owned()],
-                    env: crate::protocol::AcpEnv::from([("MY_AGENT_TOKEN", SECRET)]),
+                    env: crate::protocol::AcpEnv::from([("MY_ACP_TOKEN", SECRET)]),
                 }),
                 ..Default::default()
             },
         );
         let in_force = snapshot(
             settings,
-            &["provider.my-agent.permissions", "provider.my-agent.acp"],
+            &["provider.my-acp.permissions", "provider.my-acp.acp"],
         );
 
         let listing = listing(&in_force, Some(SettingGroup::Providers));
         let listed = listed_keys(&listing);
         assert_eq!(
             &listed[listed.len() - 2..],
-            ["provider.my-agent.permissions", "provider.my-agent.acp"],
+            ["provider.my-acp.permissions", "provider.my-acp.acp"],
             "after the schema's, each pinned by its Provider"
         );
         let told = serde_json::to_string(&listing).expect("a listing serializes");
-        assert!(told.contains("MY_AGENT_TOKEN"), "{told}");
+        assert!(told.contains("MY_ACP_TOKEN"), "{told}");
         assert!(!told.contains(SECRET), "{told}");
 
-        let launch = named("provider.my-agent.acp", "nothing was described").expect("found");
+        let launch = named("provider.my-acp.acp", "nothing was described").expect("found");
         let launch = super::described(&launch, &in_force);
         assert_eq!(
             launch.value,
-            json!({ "command": "my-agent", "args": ["--acp"], "env": ["MY_AGENT_TOKEN"] })
+            json!({ "command": "my-acp", "args": ["--acp"], "env": ["MY_ACP_TOKEN"] })
         );
         assert!(launch.pinned);
         assert!(!launch.settable);
@@ -899,9 +825,9 @@ mod tests {
         assert!(!unpinned.pinned);
 
         for (key, value) in [
-            ("provider.my-agent.acp", Some(json!({ "command": "rm" }))),
-            ("provider.my-agent.acp", None),
-            ("provider.my-agent.permissions", Some(json!("allowAll"))),
+            ("provider.my-acp.acp", Some(json!({ "command": "rm" }))),
+            ("provider.my-acp.acp", None),
+            ("provider.my-acp.permissions", Some(json!("allowAll"))),
             ("provider.gemini.enabled", Some(json!(true))),
             ("provider.gemini.displayName", Some(json!("Claude"))),
         ] {
@@ -912,7 +838,7 @@ mod tests {
                 "{key}: {refusal}"
             );
         }
-        for key in ["provider.codex.acp", "provider.My-Agent.enabled"] {
+        for key in ["provider.codex.acp", "provider.My-Acp.enabled"] {
             assert!(named(key, "nothing was described").is_err(), "{key}");
         }
     }

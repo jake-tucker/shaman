@@ -2103,7 +2103,12 @@ async fn start(
         landing_agent_selection.clone(),
         derivation,
         settings.subscribe(),
-        Arc::new(hosted_providers),
+        Arc::new(
+            runtimes
+                .iter()
+                .map(|runtime| (runtime.provider_id(), runtime.source()))
+                .collect(),
+        ),
         timings.checkout_skill_timeout,
         operations::WorkspaceCloning::new(
             clone_roots,

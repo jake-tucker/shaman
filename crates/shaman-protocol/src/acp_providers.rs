@@ -36,25 +36,22 @@ pub enum AcpProviderIdRefusal {
     Native,
 }
 
-impl AcpProviderIdRefusal {
-    /// Why, in words following "because".
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::Malformed => {
-                "a provider ID is lowercase letters, digits, - and _, beginning with a letter or \
-                 digit"
-            }
-            Self::TooLong => "a provider ID is at most 64 characters",
-            Self::Native => {
-                "it is the ID of a provider built into Shaman, which no ACP provider may take"
-            }
-        }
-    }
-}
-
 impl fmt::Display for AcpProviderIdRefusal {
+    /// Why, in words following "because".
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.reason())
+        match self {
+            Self::Malformed => formatter.write_str(
+                "a provider ID is lowercase letters, digits, - and _, beginning with a letter or \
+                 digit",
+            ),
+            Self::TooLong => write!(
+                formatter,
+                "a provider ID is at most {ACP_PROVIDER_ID_MAX_CHARS} characters"
+            ),
+            Self::Native => formatter.write_str(
+                "it is the ID of a provider built into Shaman, which no ACP provider may take",
+            ),
+        }
     }
 }
 
@@ -82,8 +79,9 @@ impl ProviderId {
         }
     }
 
-    /// Whether this ID may name an ACP Provider.
-    pub fn is_acp(&self) -> bool {
+    /// Whether this ID may name an ACP Provider: whether it does is a
+    /// question of what this Server hosts, which an ID cannot say.
+    pub fn may_name_an_acp_provider(&self) -> bool {
         Self::acp_refusal(self.as_str()).is_none()
     }
 }
@@ -106,6 +104,20 @@ pub enum ProviderSource {
 }
 
 impl ProviderSource {
+    /// Where a Client takes a Provider a Server's Model Catalog lists, or one
+    /// it builds in, to come from, so far as whether it is on goes: a Native
+    /// Provider's ID is Native, and any other is one the user chose, by hand
+    /// or from the Registry, since a Server lists no Provider it merely found
+    /// until the user turns it on (ADR-0091). A Client knows no more of where
+    /// a Provider comes from than that.
+    pub fn of_catalogued(provider: &ProviderId) -> Self {
+        if provider.is_native() {
+            Self::Native
+        } else {
+            Self::Manual
+        }
+    }
+
     /// Whether a Provider from this source is enabled where nothing pins it.
     pub const fn enabled_by_default(self) -> bool {
         !matches!(self, Self::AutoDetected)
@@ -140,6 +152,48 @@ impl AcpProviderSettings {
     }
 }
 
+/// One of an ACP Provider's Settings and the pin a change makes of it: a
+/// value, or `None` to take the pin out. Every one is a pin and nothing else,
+/// so `None` leaves no built-in value in force but the Provider's own: its
+/// source's enablement, the name its source gives it, `ask`, or no
+/// definition by hand.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "name", content = "value", rename_all = "camelCase")]
+pub enum AcpProviderPin {
+    Enabled(Option<bool>),
+    DisplayName(Option<String>),
+    Permissions(Option<AcpPermissions>),
+    /// The Provider's definition by hand. This is the one way a definition
+    /// reaches a Config Document: #930's `PUT /v1/providers/manual/{id}`
+    /// writes it through this pin and the Server's one writer, so the two
+    /// can never disagree about what a definition may hold.
+    #[serde(rename = "acp")]
+    Launch(Option<AcpLaunch>),
+}
+
+impl AcpProviderPin {
+    /// Puts this pin on what a Config Document pins of its Provider.
+    pub fn put_on(self, pinned: &mut AcpProviderSettings) {
+        match self {
+            Self::Enabled(value) => pinned.enabled = value,
+            Self::DisplayName(value) => pinned.display_name = value,
+            Self::Permissions(value) => pinned.permissions = value,
+            Self::Launch(value) => pinned.launch = value,
+        }
+    }
+
+    /// Whether this pins a value rather than taking one out.
+    pub fn pins(&self) -> bool {
+        match self {
+            Self::Enabled(value) => value.is_some(),
+            Self::DisplayName(value) => value.is_some(),
+            Self::Permissions(value) => value.is_some(),
+            Self::Launch(value) => value.is_some(),
+        }
+    }
+}
+
 /// How Shaman starts an ACP Provider the user defines by hand: `command`, run
 /// with `args`, its environment the Server's own with `env` laid over it,
 /// literally and with nothing interpolated. Whether `command` is there is
@@ -157,6 +211,23 @@ pub struct AcpLaunch {
 }
 
 impl AcpLaunch {
+    /// What a Config Document calls each member of a definition, in the order
+    /// a reader is told them.
+    pub const COMMAND: &'static str = "command";
+    pub const ARGS: &'static str = "args";
+    pub const ENV: &'static str = "env";
+    pub const MEMBERS: [&'static str; 3] = [Self::COMMAND, Self::ARGS, Self::ENV];
+
+    /// What a Sidekick is told of this definition: all of it but the values
+    /// of its `env`, of which it is told the names alone (ADR-0043).
+    pub fn outline(&self) -> AcpLaunchOutline {
+        AcpLaunchOutline {
+            command: self.command.clone(),
+            args: self.args.clone(),
+            env: self.env.names().map(str::to_owned).collect(),
+        }
+    }
+
     /// Why this definition may not start a Provider, or `None` where it may.
     pub fn refusal(&self) -> Option<AcpLaunchRefusal> {
         let command = self.command.as_str();
@@ -188,6 +259,15 @@ impl AcpLaunch {
     }
 }
 
+/// An [`AcpLaunch`] as a Sidekick is told it: its `env` as the names of its
+/// variables, so no value of one is there to tell.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AcpLaunchOutline {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+}
+
 /// Whether `text` holds a NUL or a line break, which no command line carries.
 fn breaks_a_line(text: &str) -> bool {
     text.contains(['\0', '\r', '\n'])
@@ -195,21 +275,32 @@ fn breaks_a_line(text: &str) -> bool {
 
 /// Whether `command` names a path relative to wherever Shaman happens to run:
 /// neither absolute, nor beginning with `~` as a Workspace Root may, nor a bare
-/// name that `PATH` finds. A path from the root of a drive counts as absolute
-/// on Windows, so a Config Document shared with a Mac or Linux machine says
-/// nothing there of a command it names as `/usr/local/bin/agent`: that it is
-/// not there is told when the Provider is wanted, as for any missing command.
+/// name that `PATH` finds. Absolute is as the platform has it, so on Windows a
+/// path needs its drive or share: `\my-acp` or `/usr/local/bin/my-acp` there
+/// names a place on whichever drive the Server runs from, which is relative. A
+/// bare name holds no separator of either platform and no drive, so on Unix
+/// `C:\my-acp` is no bare name either, but a Windows path written down there.
 fn is_relative_path(command: &str) -> bool {
     let path = Path::new(command);
-    if path.is_absolute() || path.has_root() || path.starts_with("~") {
+    if path.is_absolute() || path.starts_with("~") {
         return false;
     }
     let mut components = path.components();
-    let bare = matches!(
+    let one_name = matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
-    ) && !command.chars().any(std::path::is_separator);
+    );
+    let bare = one_name && !command.contains(['/', '\\']) && !names_a_drive(command);
     !bare
+}
+
+/// Whether `command` begins with a Windows drive, as `C:` does.
+fn names_a_drive(command: &str) -> bool {
+    let mut characters = command.chars();
+    matches!(
+        (characters.next(), characters.next()),
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic()
+    )
 }
 
 /// Why a launch definition may not start a Provider. None of it names a value
@@ -338,23 +429,16 @@ mod tests {
     fn an_acp_provider_id_is_a_lowercase_slug_of_at_most_64_and_never_a_native_providers() {
         for id in [
             "gemini",
-            "my-agent",
+            "my-acp",
             "qwen_code",
-            "0agent",
+            "0acp",
             "a",
             &"a".repeat(64),
         ] {
             assert_eq!(ProviderId::acp_refusal(id), None, "{id}");
         }
         for id in [
-            "",
-            "-agent",
-            "_agent",
-            "My-Agent",
-            "my.agent",
-            "my agent",
-            "my\tagent",
-            "agént",
+            "", "-acp", "_acp", "My-Acp", "my.acp", "my acp", "my\tacp", "acpé",
         ] {
             assert_eq!(
                 ProviderId::acp_refusal(id),
@@ -371,27 +455,32 @@ mod tests {
                 ProviderId::acp_refusal(id),
                 Some(AcpProviderIdRefusal::Native)
             );
-            assert!(!ProviderId::new(id).is_acp());
+            assert!(!ProviderId::new(id).may_name_an_acp_provider());
         }
     }
 
     #[test]
     fn a_command_is_absolute_begins_with_a_tilde_or_is_a_bare_name_and_need_not_exist() {
         #[cfg(windows)]
-        let absolute = r"C:\Program Files\agent\agent.exe";
+        let absolute = [
+            r"C:\Program Files\acp\my-acp.exe",
+            r"\\server\share\my-acp.exe",
+        ];
         #[cfg(not(windows))]
-        let absolute = "/opt/agent/bin/agent";
-        for command in [
-            absolute,
-            "/usr/local/bin/no-such-agent",
-            "~/.local/bin/agent",
-            "~",
-            "agent",
-            "agy.exe",
-        ] {
+        let absolute = ["/opt/acp/bin/my-acp", "/usr/local/bin/no-such-acp"];
+        for command in absolute
+            .into_iter()
+            .chain(["~/.local/bin/my-acp", "~", "my-acp", "agy.exe"])
+        {
             assert_eq!(launch(command).refusal(), None, "{command}");
         }
-        for command in ["./agent", "bin/agent", "../agent", ".", "~other/bin/agent"] {
+        for command in [
+            "./my-acp",
+            "bin/my-acp",
+            "../my-acp",
+            ".",
+            "~other/bin/my-acp",
+        ] {
             assert_eq!(
                 launch(command).refusal(),
                 Some(AcpLaunchRefusal::RelativeCommand),
@@ -399,7 +488,7 @@ mod tests {
             );
         }
         assert_eq!(launch("").refusal(), Some(AcpLaunchRefusal::EmptyCommand));
-        for command in ["agent\0", "agent\n--acp", "agent\r"] {
+        for command in ["my-acp\0", "my-acp\n--acp", "my-acp\r"] {
             assert_eq!(
                 launch(command).refusal(),
                 Some(AcpLaunchRefusal::CommandBreaksALine),
@@ -408,10 +497,39 @@ mod tests {
         }
     }
 
+    /// On Windows a path from the root of no drive in particular resolves
+    /// against whichever drive the Server runs from, so it is relative.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_path_needs_its_drive_or_share() {
+        for command in [r"\my-acp.exe", "/usr/local/bin/my-acp", r"C:my-acp.exe"] {
+            assert_eq!(
+                launch(command).refusal(),
+                Some(AcpLaunchRefusal::RelativeCommand),
+                "{command}"
+            );
+        }
+        assert_eq!(launch(r"~\bin\my-acp.exe").refusal(), None);
+    }
+
+    /// On Unix a backslash or a drive is no part of a bare name, but a
+    /// Windows path a shared Config Document carries.
+    #[cfg(not(windows))]
+    #[test]
+    fn on_unix_a_windows_path_is_no_bare_name() {
+        for command in [r"C:\acp\my-acp.exe", r"my\acp", "C:my-acp", r"~\bin\my-acp"] {
+            assert_eq!(
+                launch(command).refusal(),
+                Some(AcpLaunchRefusal::RelativeCommand),
+                "{command}"
+            );
+        }
+    }
+
     #[test]
     fn arguments_and_env_carry_no_line_breaks_and_env_names_no_equals_sign() {
         let with = |args: &[&str], env: AcpEnv| AcpLaunch {
-            command: "agent".to_owned(),
+            command: "my-acp".to_owned(),
             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
             env,
         };
@@ -451,12 +569,25 @@ mod tests {
     }
 
     #[test]
+    fn a_sidekick_is_told_an_env_by_its_names_alone() {
+        let launch = AcpLaunch {
+            command: "my-acp".to_owned(),
+            args: vec!["--acp".to_owned()],
+            env: AcpEnv::from([("TOKEN", "a-secret-value"), ("MODE", "fast")]),
+        };
+        assert_eq!(
+            serde_json::to_value(launch.outline()).unwrap(),
+            serde_json::json!({ "command": "my-acp", "args": ["--acp"], "env": ["MODE", "TOKEN"] })
+        );
+    }
+
+    #[test]
     fn an_env_is_debugged_by_its_names_alone_and_serialized_whole() {
         let env = AcpEnv::from([("TOKEN", "a-secret-value")]);
         let debugged = format!(
             "{:?}",
             AcpLaunch {
-                command: "agent".to_owned(),
+                command: "my-acp".to_owned(),
                 args: Vec::new(),
                 env: env.clone(),
             }

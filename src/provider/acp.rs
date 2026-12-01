@@ -22,7 +22,7 @@ use tokio::time::{Duration, Instant};
 use crate::{
     protocol::{
         AgentSelection, ManualCompaction, ModelAvailability, ModelDescriptor, ModelDetails,
-        ModelId, ProviderId, ProviderKind, ProviderUnavailability,
+        ModelId, ProviderId, ProviderKind, ProviderSource, ProviderUnavailability,
     },
     provider::{
         CacheLifetime, ErrandFuture, ProviderErrand, ProviderError, ProviderFuture,
@@ -69,6 +69,8 @@ const DEFAULT_MODEL_ID: &str = "default";
 #[derive(Clone)]
 pub struct AcpProvider {
     id: ProviderId,
+    /// Where it comes from, which says whether it is on where nothing pins it.
+    source: ProviderSource,
     display_name: String,
     command: OsString,
     args: Vec<OsString>,
@@ -83,6 +85,7 @@ impl std::fmt::Debug for AcpProvider {
         formatter
             .debug_struct("AcpProvider")
             .field("id", &self.id)
+            .field("source", &self.source)
             .field("display_name", &self.display_name)
             .field("command", &self.command)
             .field("args", &self.args)
@@ -95,6 +98,7 @@ impl std::fmt::Debug for AcpProvider {
 impl AcpProvider {
     pub fn new(
         id: ProviderId,
+        source: ProviderSource,
         display_name: impl Into<String>,
         command: impl Into<OsString>,
     ) -> Self {
@@ -104,6 +108,7 @@ impl AcpProvider {
         ));
         Self {
             id,
+            source,
             display_name,
             command: command.into(),
             args: Vec::new(),
@@ -336,6 +341,10 @@ impl ProviderRuntime for AcpRuntime {
 
     fn kind(&self) -> ProviderKind {
         ProviderKind::Acp
+    }
+
+    fn source(&self) -> ProviderSource {
+        self.provider.source
     }
 
     // ACP v1 runs one `session/prompt` at a time and offers nothing to steer it with.

@@ -50,8 +50,8 @@ impl ScheduledCompactionRules {
             .is_some_and(|runtime| {
                 runtime.cache_lifetime() != CacheLifetime::None
                     && runtime.manual_compaction() != ManualCompaction::Unsupported
-            })
-            && in_force.settings.provider_enabled(provider);
+                    && runtime.is_enabled(&in_force.settings)
+            });
         ScheduledCompactionRule {
             settings: in_force.settings.compaction.scheduled,
             auto_settle: in_force.settings.sidebar.auto_settle,

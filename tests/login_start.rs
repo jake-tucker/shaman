@@ -899,10 +899,10 @@ async fn a_registration_carries_where_providers_keep_data_and_never_an_acp_env()
         machine.servers.state_dir().join("shaman.jsonc"),
         r#"{
           "provider": {
-            "my-agent": {
+            "my-acp": {
               "acp": {
-                "command": "my-agent",
-                "env": { "MY_AGENT_TOKEN": "an-acp-env-secret" }
+                "command": "my-acp",
+                "env": { "MY_ACP_TOKEN": "an-acp-env-secret" }
               }
             }
           }
