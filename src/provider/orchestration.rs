@@ -3321,8 +3321,9 @@ async fn run_provider_session(
                             }
                             // With no Turn active there is nothing for a
                             // terminal or selection event to land on, nor a
-                            // notice: one is no output owed a Continuation,
-                            // so a stray one never opens a Turn to hold it.
+                            // status or error message: neither is output
+                            // owed a Continuation, so a stray one never
+                            // opens a Turn to hold it.
                             ProviderEvent::StatusMessage { .. }
                             | ProviderEvent::ErrorMessage { .. }
                             | ProviderEvent::TurnCompleted
@@ -3480,6 +3481,11 @@ async fn run_provider_session(
                 // State, as after a restart. Anything still owed keeps it for
                 // another wait.
                 ActorInput::Idle => {
+                    // The connection is asked again here, not only where
+                    // the idle wait is armed: a Move giving up on the
+                    // Continuation it awaited sends this input too, armed
+                    // or not, and a process that could not resume the
+                    // conversation must outlast that as well.
                     if !actor_owes_work
                         && sessions.provider_may_stop_idle(session_id)
                         && provider
@@ -6783,30 +6789,16 @@ fn project_provider_event(
                     },
                 )
                 .map(|_| ProviderEventProjection::Continue),
-            ProviderEvent::StatusMessage { text } => sessions
-                .publish_agent_output(
-                    session_id,
-                    SessionChange::ActivityAdded {
-                        activity: Activity::Status {
-                            id: ActivityId::new(),
-                            turn_id: active.turn_id,
-                            text: normalize_provider_text(&text),
-                        },
-                    },
-                )
-                .map(|_| ProviderEventProjection::Continue),
-            ProviderEvent::ErrorMessage { text } => sessions
-                .publish_agent_output(
-                    session_id,
-                    SessionChange::ActivityAdded {
-                        activity: Activity::Error {
-                            id: ActivityId::new(),
-                            turn_id: active.turn_id,
-                            text: normalize_provider_text(&text),
-                        },
-                    },
-                )
-                .map(|_| ProviderEventProjection::Continue),
+            ProviderEvent::StatusMessage { text } => {
+                publish_given_message(sessions, session_id, active.turn_id, &text, |id, turn_id, text| {
+                    Activity::Status { id, turn_id, text }
+                })
+            }
+            ProviderEvent::ErrorMessage { text } => {
+                publish_given_message(sessions, session_id, active.turn_id, &text, |id, turn_id, text| {
+                    Activity::Error { id, turn_id, text }
+                })
+            }
             ProviderEvent::Rerouted { from, to, reason } => sessions
                 .publish_agent_output(
                     session_id,
@@ -7688,6 +7680,25 @@ fn fail_invalid_provider_event(
         active,
         format!("Provider execution failed: {message}"),
     )
+}
+
+/// Records a status or error message the Provider gave in `turn_id` as the
+/// row `row` makes of it, which carries on the Turn whichever it is.
+fn publish_given_message(
+    sessions: &SessionStore,
+    session_id: SessionId,
+    turn_id: TurnId,
+    text: &str,
+    row: fn(ActivityId, TurnId, String) -> Activity,
+) -> anyhow::Result<ProviderEventProjection> {
+    sessions
+        .publish_agent_output(
+            session_id,
+            SessionChange::ActivityAdded {
+                activity: row(ActivityId::new(), turn_id, normalize_provider_text(text)),
+            },
+        )
+        .map(|_| ProviderEventProjection::Continue)
 }
 
 /// `decision` as it is stored: what the Provider said of it normalized like any
@@ -8994,7 +9005,15 @@ running 1 test",
         /// Held until the test lets this Session's shutdown finish.
         shutdown: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
         /// Whether its process may be stopped once it has waited idle.
-        can_stop_when_idle: bool,
+        idle_stop: IdleStop,
+    }
+
+    /// Whether a [`HandSession`]'s process may be stopped once it has waited
+    /// idle, as [`ProviderSession::can_stop_when_idle`] answers.
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum IdleStop {
+        Allowed,
+        Declined,
     }
 
     impl ProviderRuntime for HandRuntime {
@@ -9082,7 +9101,7 @@ running 1 test",
         }
 
         fn can_stop_when_idle(&self) -> bool {
-            self.can_stop_when_idle
+            self.idle_stop == IdleStop::Allowed
         }
 
         fn interrupt_turn(&self) -> ProviderFuture<'_, crate::provider::ProviderInterruption> {
@@ -9110,7 +9129,7 @@ running 1 test",
         shutdown: Option<oneshot::Receiver<()>>,
     ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
     {
-        answer_with(start, shutdown, true)
+        answer_with(start, shutdown, IdleStop::Allowed)
     }
 
     /// [`answer`], with a Session saying whether its process may be stopped
@@ -9118,7 +9137,7 @@ running 1 test",
     fn answer_with(
         start: HandStart,
         shutdown: Option<oneshot::Receiver<()>>,
-        can_stop_when_idle: bool,
+        idle_stop: IdleStop,
     ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
     {
         let (events, received) = mpsc::unbounded_channel();
@@ -9131,7 +9150,7 @@ running 1 test",
             None,
             Arc::new(HandSession {
                 shutdown: tokio::sync::Mutex::new(shutdown),
-                can_stop_when_idle,
+                idle_stop,
             }),
             stream,
         ));
@@ -9271,11 +9290,25 @@ running 1 test",
         output: Vec<ProviderEvent>,
     ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
     {
-        let events = answer(
+        run_to_idle_with(fixture, session_id, shutdown, output, IdleStop::Allowed).await
+    }
+
+    /// [`run_to_idle_after`], over a Session answering `idle_stop` of whether
+    /// its process may be stopped once it has waited idle.
+    async fn run_to_idle_with(
+        fixture: &mut HandFixture,
+        session_id: SessionId,
+        shutdown: Option<oneshot::Receiver<()>>,
+        output: Vec<ProviderEvent>,
+        idle_stop: IdleStop,
+    ) -> mpsc::UnboundedSender<Result<crate::provider::AttributedProviderEvent, ProviderError>>
+    {
+        let events = answer_with(
             within("the Provider starts", fixture.started.recv())
                 .await
                 .expect("the Provider start"),
             shutdown,
+            idle_stop,
         );
         let sessions = &fixture.sessions;
         waited("the Turn runs", || {
@@ -9423,35 +9456,13 @@ running 1 test",
             .providers
             .schedule_prompt(session_id, created.prompts[0].id)
             .expect("schedule the first Prompt");
-        let events = answer_with(
-            within("the Provider starts", fixture.started.recv())
-                .await
-                .expect("the Provider start"),
+        let events = run_to_idle_with(
+            &mut fixture,
+            session_id,
             None,
-            false,
-        );
-        let sessions = &fixture.sessions;
-        waited("the Turn runs", || {
-            sessions
-                .snapshot(session_id)
-                .filter(|snapshot| {
-                    snapshot
-                        .turns
-                        .last()
-                        .is_some_and(|turn| turn.status == TurnStatus::Active)
-                })
-                .map(drop)
-        })
-        .await;
-        events
-            .send(Ok(ProviderEvent::TurnCompleted.into()))
-            .expect("the actor reads its events");
-        waited("the Turn settles", || {
-            sessions
-                .snapshot(session_id)
-                .filter(|snapshot| snapshot.session.working_since.is_none())
-                .map(drop)
-        })
+            Vec::new(),
+            IdleStop::Declined,
+        )
         .await;
         let incarnation = fixture.providers.connected_incarnation(session_id);
         assert!(incarnation.is_some(), "the Session is connected");
@@ -9474,6 +9485,7 @@ running 1 test",
             .providers
             .schedule_prompt(session_id, second)
             .expect("schedule the second Prompt");
+        let sessions = &fixture.sessions;
         waited("the second Turn runs", || {
             sessions
                 .snapshot(session_id)

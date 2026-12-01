@@ -1506,16 +1506,17 @@ pub enum ProviderEvent {
         cost: Option<MeteredCost>,
         model_shares: Vec<ModelShare>,
     },
-    /// A notice the Provider gave the Turn that it means a reader to see,
-    /// such as an ACP Provider's informational `notice`, recorded as a Status
-    /// row where the event falls in its Turn. It is no output owed a
+    /// A status message the Provider gave the Turn for a reader to see, such
+    /// as an ACP Provider's informational `notice` update, recorded as a
+    /// Status row where the event falls in its Turn. It is no output owed a
     /// Continuation on its own: one arriving with no Turn active is dropped,
-    /// so a stray notice never opens a Turn to hold it.
+    /// so a stray status message never opens a Turn to hold it.
     StatusMessage {
         text: String,
     },
     /// A failure the Provider reported within the Turn that does not end it,
-    /// such as an ACP Provider's `error` notice, recorded as an Error row
+    /// such as an ACP Provider's `notice` update of `error` severity,
+    /// recorded as an Error row
     /// where the event falls in its Turn; the Turn Settles only as its own
     /// terminal event says. Like [`Self::StatusMessage`], one arriving with
     /// no Turn active is dropped.
@@ -2097,11 +2098,13 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     /// Whether this Provider runs a process of its own for each Session,
     /// rather than one every Session shares. A Session whose Provider does
     /// has that process stopped once it has waited idle for the Server's
-    /// `provider_idle_shutdown` with nothing owed on it, and its conversation
-    /// resumes from its stored Resume State at its next Turn, so idle
-    /// Sessions hold no processes, nor the pipes to them, however many there
-    /// are. A process every Session shares costs nothing more for each idle
-    /// Session, and is kept. Defaulted to `false`, keeping every connection.
+    /// `provider_idle_shutdown` with nothing owed on it, unless its
+    /// connection declines through [`ProviderSession::can_stop_when_idle`],
+    /// and its conversation resumes from its stored Resume State at its next
+    /// Turn, so idle Sessions hold no processes, nor the pipes to them,
+    /// however many there are. A process every Session shares costs nothing
+    /// more for each idle Session, and its connections are not stopped for
+    /// waiting idle. Defaulted to `false`.
     fn launches_a_process_per_session(&self) -> bool {
         false
     }
@@ -2270,15 +2273,17 @@ pub trait ProviderSession: Send + Sync + 'static {
 
     fn steer_turn(&self, input: ProviderSteerInput) -> ProviderFuture<'_, ()>;
 
-    /// Whether this connection's own process may be stopped once the Session
-    /// has waited idle (ADR 0058), for its next Turn to resume the
-    /// conversation from the stored Resume State. Asked only of a Session
-    /// whose runtime [`ProviderRuntime::launches_a_process_per_session`],
-    /// and defaulted to `true`, so such a Session stops as that declaration
-    /// says. One whose Provider could not carry the conversation into a fresh
-    /// process answers `false`, and its process runs until the Session is let
-    /// go of or the Server stops: an ACP Provider advertising no way to load
-    /// or resume a session would otherwise lose it.
+    /// Whether this connection may be stopped once the Session has waited
+    /// idle (ADR 0058), for its next Turn to resume the conversation from the
+    /// stored Resume State. Only a Session whose runtime
+    /// [`ProviderRuntime::launches_a_process_per_session`] waits out the idle
+    /// wait, but whatever stops a connection for idleness asks this first,
+    /// including a Move ceasing to wait on a Continuation. Defaulted to
+    /// `true`, so such a Session stops as its runtime's declaration says. One
+    /// whose Provider could not carry the conversation into a fresh process
+    /// answers `false`, and its process runs until its tree is evicted or the
+    /// Server stops: an ACP Provider advertising no way to load or resume a
+    /// session would otherwise lose it.
     fn can_stop_when_idle(&self) -> bool {
         true
     }

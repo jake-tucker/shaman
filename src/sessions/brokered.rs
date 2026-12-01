@@ -1020,21 +1020,26 @@ pub(crate) fn latest_agent_message(
         .find(|message| message.turn_id == turn_id && message.may_answer_its_turn())
 }
 
-/// What `turn` failed with, as its Transcript says: the text of the last
-/// error row recorded in it, which is the row that settled it. `None` for a
-/// Turn that has not failed, and for one that failed with no row saying why.
+/// What `turn` failed with, as its Transcript says: the text of the row that
+/// settled it, which every failure saying why records last of the Turn's rows.
+/// An error row with a row after it is no account of the failure: a
+/// Provider's error message, or a steer refused, which the Turn worked on
+/// past. `None` for a Turn that has not failed, and for one that failed with
+/// no row saying why, as a Compaction failing does — unless an error row
+/// happens to be its last row, which nothing tells from a settling one, and
+/// is then the last word the Turn has on what failed.
 pub(crate) fn turn_failure<'a>(snapshot: &'a SessionSnapshot, turn: &Turn) -> Option<&'a str> {
     if turn.status != TurnStatus::Failed {
         return None;
     }
-    snapshot
+    match snapshot
         .activities
         .iter()
-        .rev()
-        .find_map(|activity| match activity {
-            Activity::Error { turn_id, text, .. } if *turn_id == turn.id => Some(text.as_str()),
-            _ => None,
-        })
+        .rfind(|activity| activity.turn_id() == Some(turn.id))?
+    {
+        Activity::Error { text, .. } => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 /// The Session whose Agent delegated the stretch of work `turn_id` is: the
@@ -1048,5 +1053,54 @@ pub(super) fn delegating_session(snapshot: &SessionSnapshot, turn_id: TurnId) ->
     {
         MessageRole::Delegation(delegator) => Some(delegator.session_id),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_failure;
+    use crate::protocol::{Activity, ActivityId, TurnStatus};
+    use crate::sessions::restoration_tests::{persisted, turn};
+
+    fn error(turn_id: crate::protocol::TurnId, text: &str) -> Activity {
+        Activity::Error {
+            id: ActivityId::new(),
+            turn_id,
+            text: text.to_owned(),
+        }
+    }
+
+    /// A Turn's failure is the row that settled it, never an error row the
+    /// Turn worked on past: one with a later row standing after it says
+    /// nothing, having failed with no row saying why.
+    #[test]
+    fn a_turn_failure_is_the_settling_row_never_an_earlier_error_message() {
+        let directory = tempfile::tempdir().expect("create a directory");
+        let mut snapshot = persisted(directory.path(), None).snapshot;
+        let mut failed = turn(1, Some(4), None);
+        failed.status = TurnStatus::Failed;
+        let mut status_last = turn(9, Some(12), None);
+        status_last.status = TurnStatus::Failed;
+        snapshot.activities = vec![
+            error(failed.id, "The search tool is unavailable"),
+            error(status_last.id, "The search tool is unavailable"),
+            Activity::Status {
+                id: ActivityId::new(),
+                turn_id: status_last.id,
+                text: "Retrying".to_owned(),
+            },
+            error(failed.id, "Provider execution failed: the model refused"),
+        ];
+        let completed = turn(13, Some(14), None);
+        snapshot
+            .activities
+            .push(error(completed.id, "Settled well"));
+
+        assert_eq!(
+            turn_failure(&snapshot, &failed),
+            Some("Provider execution failed: the model refused")
+        );
+        assert_eq!(turn_failure(&snapshot, &status_last), None);
+        assert_eq!(turn_failure(&snapshot, &completed), None);
     }
 }

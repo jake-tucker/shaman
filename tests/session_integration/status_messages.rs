@@ -1,7 +1,7 @@
-//! A notice a Provider gives in its own words — an ACP Provider's `notice` — at the
-//! provider-neutral seam: within a Turn it is a Status or Error row of that Turn, and the Turn
-//! settles only as its own terminal event says; with no Turn active it is dropped, and opens no
-//! Continuation to hold it, even where late output would.
+//! A status or error message a Provider gives in its own words — an ACP Provider's `notice`
+//! update — at the provider-neutral seam: within a Turn it is a Status or Error row of that Turn,
+//! and the Turn settles only as its own terminal event says; with no Turn active it is dropped,
+//! and opens no Continuation to hold it, even where late output would.
 
 use crate::session_integration::support::{read_session_until, working_turn};
 use shaman::{
@@ -10,7 +10,7 @@ use shaman::{
 };
 
 /// The texts of the Status and Error rows `snapshot` holds, in the order they stand.
-fn notices(snapshot: &SessionSnapshot) -> Vec<(&'static str, String)> {
+fn messages_given(snapshot: &SessionSnapshot) -> Vec<(&'static str, String)> {
     snapshot
         .activities
         .iter()
@@ -23,9 +23,9 @@ fn notices(snapshot: &SessionSnapshot) -> Vec<(&'static str, String)> {
 }
 
 #[tokio::test]
-async fn a_notice_within_a_turn_is_a_row_of_it_and_an_error_notice_ends_nothing() {
+async fn a_status_or_error_message_within_a_turn_is_a_row_of_it_and_ends_nothing() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let fixture = working_turn(state_dir.path(), "notice-in-turn-test").await;
+    let fixture = working_turn(state_dir.path(), "message-in-turn-test").await;
 
     for event in [
         ProviderEvent::StatusMessage {
@@ -44,12 +44,12 @@ async fn a_notice_within_a_turn_is_a_row_of_it_and_an_error_notice_ends_nothing(
         &fixture.client,
         fixture.server.descriptor(),
         fixture.session_id,
-        "both notices stand in the Turn",
-        |snapshot| notices(snapshot).len() == 2,
+        "both messages stand in the Turn",
+        |snapshot| messages_given(snapshot).len() == 2,
     )
     .await;
     assert_eq!(
-        notices(&working),
+        messages_given(&working),
         [
             ("status", "Rate limited: retrying shortly".to_owned()),
             ("error", "The search tool is unavailable".to_owned()),
@@ -62,12 +62,12 @@ async fn a_notice_within_a_turn_is_a_row_of_it_and_an_error_notice_ends_nothing(
             .iter()
             .filter(|activity| matches!(activity, Activity::Status { .. } | Activity::Error { .. }))
             .all(|activity| activity.turn_id() == Some(turn_id)),
-        "each notice is a row of the Turn it fell in"
+        "each message is a row of the Turn it fell in"
     );
     assert_eq!(
         working.turns[0].status,
         TurnStatus::Active,
-        "an error notice is no terminal event"
+        "an error message is no terminal event"
     );
 
     fixture
@@ -88,12 +88,12 @@ async fn a_notice_within_a_turn_is_a_row_of_it_and_an_error_notice_ends_nothing(
     fixture.server.shutdown().await.expect("shut down server");
 }
 
-/// A Subagent working past its Turn's settle makes late output owed a Continuation; a notice
-/// arriving then is still dropped, and the late output after it begins the Continuation alone.
+/// A Subagent working past its Turn's settle makes late output owed a Continuation; a status or
+/// error message arriving then is still dropped, and the late output after it begins the Continuation alone.
 #[tokio::test]
-async fn a_notice_with_no_turn_active_is_dropped_and_opens_no_continuation() {
+async fn a_status_or_error_message_with_no_turn_active_is_dropped_and_opens_no_continuation() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let fixture = working_turn(state_dir.path(), "notice-idle-test").await;
+    let fixture = working_turn(state_dir.path(), "message-idle-test").await;
     fixture
         .provider_session
         .emit_and_wait_until_observed(ProviderEvent::SubagentStarted {
@@ -123,7 +123,7 @@ async fn a_notice_with_no_turn_active_is_dropped_and_opens_no_continuation() {
         ProviderEvent::ErrorMessage {
             text: "Stray error".to_owned(),
         },
-        // Read in order behind the notices, so once it lands they have been judged.
+        // Read in order behind the messages, so once it lands they have been judged.
         ProviderEvent::AgentMessageStarted,
         ProviderEvent::AgentMessageDelta {
             content: "Late findings.".to_owned(),
@@ -145,9 +145,9 @@ async fn a_notice_with_no_turn_active_is_dropped_and_opens_no_continuation() {
     .await;
 
     assert_eq!(
-        notices(&parent),
+        messages_given(&parent),
         [],
-        "no notice with no Turn active stands anywhere"
+        "no message given with no Turn active stands anywhere"
     );
     assert_eq!(parent.turns.len(), 2, "only the late output began a Turn");
     assert_eq!(

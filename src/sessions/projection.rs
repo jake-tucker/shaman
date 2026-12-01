@@ -705,8 +705,10 @@ fn stamp_output_evidence(
                         .find(|message| message.id == *message_id)
                         .map(|message| message.turn_id)
                 }),
-            // An Error is Shaman's own account of a failure, not output the
-            // Turn produced, so it is no evidence the Turn was still at work.
+            // An Error is no evidence the Turn was still at work, whoever
+            // wrote it: Shaman's own account of a failure is no output the
+            // Turn produced, and a Provider's error message tells of
+            // something that failed rather than of work done.
             SessionChange::ActivityAdded { activity }
                 if !matches!(activity, crate::protocol::Activity::Error { .. }) =>
             {

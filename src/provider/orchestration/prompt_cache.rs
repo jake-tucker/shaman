@@ -23,7 +23,8 @@ use super::{ProviderEvent, ProviderRuntime, ProviderUpdateGate};
 /// What `event` says of the Prompt Cache, where it says anything: Context
 /// Fill and Resume State are no output the Model wrote, nor are a Turn's
 /// settling and its Agent Selection, which a Turn that called nothing reports
-/// all the same, nor a notice the Provider gives in its own words.
+/// all the same, nor a status or error message the Provider gives in its own
+/// words.
 fn cache_output(event: &ProviderEvent) -> Option<CacheOutput> {
     match event {
         ProviderEvent::PromptCacheLapseReported {
