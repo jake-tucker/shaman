@@ -1964,6 +1964,10 @@ async fn forward_peer_api(
     // proof this listener vouches for added, after every header of the
     // Peer's, so nothing it sent can remove or shadow them.
     let takes_an_author = takes_an_author(request.method(), &canonical_path);
+    // The version the Peer stated, which this listener judged it speaks
+    // with, rides on to this Server's own API, where a command is refused as
+    // the Peer's to update when it sends back what it could not have read.
+    let stated = request.headers().get(PAIRING_PROTOCOL_HEADER).cloned();
     let headers = request.headers_mut();
     // The coding the Peer asks for is the listener's to answer, not this
     // Server's own API's: it goes no further (see `passed_on`).
@@ -1978,6 +1982,9 @@ async fn forward_peer_api(
     headers.remove(FORWARDED_AUTHOR_PROOF_HEADER);
     remove_hop_by_hop_headers(headers);
     let mut vouched = local_forward_headers(&state.controller.local_api.token);
+    if let Some(stated) = stated {
+        vouched.insert(PAIRING_PROTOCOL_HEADER, stated);
+    }
     if let Some(claimed) = claimed {
         // Only an act whose operation judges its author takes one: the
         // Sidekick Workspace's refusal stands where every such act passes,
@@ -4185,6 +4192,61 @@ mod tests {
                 "the act stands as the authenticated Peer's Sidekick's, proven: {connection}"
             );
         }
+    }
+
+    /// The version a Peer stated, once the listener judged it speaks with
+    /// it, rides on to the Session API, which refuses a posture an older Peer
+    /// sent back unread as that Peer's to update: one stated version, the
+    /// Peer's, whatever else the Peer sent.
+    #[tokio::test]
+    async fn a_peers_stated_version_reaches_the_session_api() {
+        let data = tempfile::tempdir().expect("create a data directory");
+        let (base_url, mut arrived) = recording_local_api().await;
+        let controller =
+            ServingController::for_tests(data.path(), IdentityKey::new(data.path()), base_url);
+        let public_key = b"the peer's public key".to_vec();
+        controller.peers.write().push(StoredPeer {
+            id: "ab12cd34ef567890".to_owned(),
+            public_key: public_key.clone(),
+            name: "laptop".to_owned(),
+            offer: None,
+        });
+        let state = ServingState {
+            controller,
+            hostname: "workstation".to_owned(),
+            protocol: PairingProtocol::CURRENT,
+        };
+        let older = crate::protocol::PROTOCOL_FLOOR;
+        let path = "/v1/sessions/0198b27e-26ec-7c4c-a83b-a83a4787453f/approval-posture";
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PEER_API_PREFIX}{path}"))
+            .header(PAIRING_PROTOCOL_HEADER, older)
+            .header(header::CONNECTION, "x-shaman-protocol-version")
+            .body(Body::empty())
+            .expect("a Peer's request");
+        let response = forward_peer_api(
+            State(state),
+            ConnectInfo(ServingConnectionInfo {
+                peer_key: Some(public_key),
+            }),
+            AxumPath(path.to_owned()),
+            request,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = arrived
+            .recv()
+            .await
+            .expect("the command reaches the Session API");
+        assert_eq!(
+            headers
+                .get_all(PAIRING_PROTOCOL_HEADER)
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![&header::HeaderValue::from(older)],
+            "the Peer's stated version, once"
+        );
     }
 
     /// A route a Peer may ask is carried on only where this Server's route

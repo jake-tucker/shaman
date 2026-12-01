@@ -158,6 +158,12 @@ pub const SESSION_ERROR_CODE_HEADER: &str = "x-shaman-error-code";
 /// that knows no such route, or no such kind of value as a request named
 /// (ADR-0078). It says which side to update.
 pub const TOO_OLD_FOR_THIS: &str = "That server is too old for this; update Shaman there";
+
+/// What a client is told when it sends back an Approval Posture it could not
+/// read — the fallback it reads a newer side's posture as — rather than one
+/// it chose (ADR-0093). It says which side to update.
+pub const CLIENT_TOO_OLD_FOR_THIS_POSTURE: &str =
+    "Update Shaman on this client to change this provider's approval posture.";
 pub const SERVER_SHUTDOWN_EVENT: &str = "server_shutdown";
 pub const SETTINGS_SNAPSHOT_EVENT: &str = "settings_snapshot";
 pub const MODEL_CATALOG_EVENT: &str = "model_catalog";

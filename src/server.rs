@@ -74,6 +74,7 @@ mod attachments;
 mod connections;
 mod cutoff;
 mod election;
+mod older_peers;
 pub(crate) mod operations;
 mod reads_apart;
 mod reclaim;
@@ -3726,13 +3727,17 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
         Ok(author) => author,
         Err(response) => return response,
     };
-    let request =
-        match decode_session_command::<CreateSessionRequest>(&state, request, "Session creation")
-            .await
-        {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
+    let request = match decode_posture_command::<CreateSessionRequest>(
+        &state,
+        request,
+        "Session creation",
+        "approval_posture",
+    )
+    .await
+    {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     match state.operations.begin_session(request, author).await {
         Ok(StoreOutcome::Created(snapshot)) => {
             (StatusCode::CREATED, Json(snapshot)).into_response()
@@ -3747,10 +3752,11 @@ async fn update_approval_posture(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
-    let request = match decode_session_command::<UpdateApprovalPostureRequest>(
+    let request = match decode_posture_command::<UpdateApprovalPostureRequest>(
         &state,
         request,
         "Approval Posture update",
+        "posture",
     )
     .await
     {
@@ -4474,6 +4480,61 @@ async fn decode_session_command<T: DeserializeOwned>(
     request: Request,
     command_name: &str,
 ) -> std::result::Result<T, Response> {
+    let body = session_command_body(state, request, command_name).await?;
+    typed_session_command(&body, command_name)
+}
+
+/// [`decode_session_command`] for a command carrying an Approval Posture
+/// under `posture_field`, which is refused as its sender's to update where
+/// the sender sent back a posture it could not have read (ADR-0093). That is
+/// judged on the posture as it was spelled, and on the version the Peer
+/// stated where a Peer sent it, since once typed it reads as a posture a
+/// newer side chose that this Server is too old for.
+#[allow(clippy::result_large_err)]
+async fn decode_posture_command<T: DeserializeOwned>(
+    state: &AppState,
+    request: Request,
+    command_name: &str,
+    posture_field: &str,
+) -> std::result::Result<T, Response> {
+    let peer = crate::pairing::stated_version(request.headers());
+    let body = session_command_body(state, request, command_name).await?;
+    if serde_json::from_slice::<serde_json::Value>(&body)
+        .is_ok_and(|raw| older_peers::posture_sent_back_unread(raw.get(posture_field), peer))
+    {
+        return Err(session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::ClientTooOld,
+            crate::protocol::CLIENT_TOO_OLD_FOR_THIS_POSTURE,
+        ));
+    }
+    typed_session_command(&body, command_name)
+}
+
+/// `body` read as the command `T`, or the answer refusing it as not valid
+/// JSON.
+#[allow(clippy::result_large_err)]
+fn typed_session_command<T: DeserializeOwned>(
+    body: &[u8],
+    command_name: &str,
+) -> std::result::Result<T, Response> {
+    serde_json::from_slice(body).map_err(|_| {
+        session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            format!("{command_name} command is not valid JSON"),
+        )
+    })
+}
+
+/// The body of a Session command, once its sender is authenticated, or the
+/// answer refusing it.
+#[allow(clippy::result_large_err)]
+async fn session_command_body(
+    state: &AppState,
+    request: Request,
+    command_name: &str,
+) -> std::result::Result<axum::body::Bytes, Response> {
     if !is_authenticated(request.headers(), &state.descriptor.token) {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
@@ -4485,7 +4546,7 @@ async fn decode_session_command<T: DeserializeOwned>(
         .get(header::CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok())
         .and_then(|length| length.parse::<u64>().ok());
-    let body = to_bytes(request.into_body(), SESSION_COMMAND_LIMIT)
+    to_bytes(request.into_body(), SESSION_COMMAND_LIMIT)
         .await
         .map_err(|_| {
             session_error_response(
@@ -4493,14 +4554,7 @@ async fn decode_session_command<T: DeserializeOwned>(
                 SessionErrorCode::InvalidCommand,
                 oversized_command(command_name, declared),
             )
-        })?;
-    serde_json::from_slice(&body).map_err(|_| {
-        session_error_response(
-            StatusCode::BAD_REQUEST,
-            SessionErrorCode::InvalidCommand,
-            format!("{command_name} command is not valid JSON"),
-        )
-    })
+        })
 }
 
 /// Who performs the act a request asks for on the user's behalf, where anyone

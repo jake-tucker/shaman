@@ -1570,3 +1570,116 @@ async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_po
 
     server.shutdown().await.unwrap();
 }
+
+/// A posture its sender could only have read as a fallback — spelled as one,
+/// or one this Server does not know from a Peer older than ACP postures — is
+/// refused as the sender's to update, on beginning a Session and on changing
+/// one's posture alike, while one a newer side chose is still this Server's.
+#[tokio::test]
+async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
+    use shaman::protocol::{
+        ACP_APPROVAL_POSTURE_SINCE, CLIENT_TOO_OLD_FOR_THIS_POSTURE, PROTOCOL_VERSION,
+        SessionError, SessionErrorCode, TOO_OLD_FOR_THIS,
+    };
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "posture-sent-back-unread").unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "posture-sent-back-unread").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: Some(hosted_selection("codex", "gpt-test")),
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().into(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "work".into(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .await
+        .unwrap();
+    let _native = provider.next_start().await;
+    let session_id = created.session.id;
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+
+    let fallback = serde_json::json!({ "provider": "unknown" });
+    let newer = serde_json::json!({ "provider": "gemini_native", "mode": "careful" });
+    let older_peer = Some(ACP_APPROVAL_POSTURE_SINCE - 1);
+    let current_peer = Some(PROTOCOL_VERSION);
+    let client_too_old = (
+        SessionErrorCode::ClientTooOld,
+        CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
+    );
+    let server_too_old = (SessionErrorCode::ServerTooOld, TOO_OLD_FOR_THIS.to_owned());
+    for (posture, peer, expected) in [
+        (&fallback, None, &client_too_old),
+        (&fallback, current_peer, &client_too_old),
+        (&fallback, older_peer, &client_too_old),
+        (&newer, older_peer, &client_too_old),
+        (&newer, current_peer, &server_too_old),
+        (&newer, None, &server_too_old),
+    ] {
+        let beginning = serde_json::json!({
+            "agent_selection": hosted_selection("codex", "gpt-test"),
+            "execution_directory": { "path": workspace.path() },
+            "prompt": {
+                "id": PromptId::new(),
+                "text": "begun under a posture",
+                "skill_invocations": [],
+            },
+            "approval_posture": posture,
+        });
+        for (path, body) in [
+            ("/v1/sessions".to_owned(), beginning),
+            (
+                format!("/v1/sessions/{session_id}/approval-posture"),
+                serde_json::json!({ "posture": posture }),
+            ),
+        ] {
+            let mut request = http
+                .post(format!("{}{path}", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .json(&body);
+            if let Some(peer) = peer {
+                request = request.header("x-shaman-protocol-version", peer);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "{path} {posture} {peer:?}"
+            );
+            let refused: SessionError = response.json().await.unwrap();
+            assert_eq!(
+                &(refused.code, refused.message),
+                expected,
+                "{path} {posture} {peer:?}"
+            );
+        }
+    }
+    assert_eq!(
+        client.list_sessions(None).await.unwrap().len(),
+        1,
+        "no refused beginning makes a Session"
+    );
+}
