@@ -23,7 +23,10 @@ use copilot_sdk::{
         PermissionsSetModeRequest,
     },
     session::Session as NativeSession,
-    session_events::{AssistedApprovalRecommendation, PermissionAssistedApproval, PermissionMode},
+    session_events::{
+        AssistedApprovalAssessment, AssistedApprovalCompletedRecommendation,
+        AssistedApprovalRecommendation, PermissionAssistedApproval, PermissionMode,
+    },
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -410,16 +413,22 @@ fn is_broker_call(data: &PermissionRequestData) -> bool {
 
 /// Whether Copilot's safety judge reviewed `data` and recommends approving it. Every other
 /// outcome — doubt, exclusion, a judge that failed, or no review at all — leaves it to the user.
+///
+/// Copilot reports the verdict as an assessment beside the request, not inside it, and that
+/// assessment is the whole answer wherever it is present: one Shaman cannot read approves nothing.
+/// A CLI from before the assessment reported the verdict inside the request instead, which is
+/// read only when no assessment came.
 fn judge_approves(data: &PermissionRequestData) -> bool {
-    request(data)
-        .get("assistedApproval")
-        .and_then(|judged| PermissionAssistedApproval::deserialize(judged).ok())
-        .is_some_and(|judged| {
-            matches!(
-                judged.recommendation,
-                AssistedApprovalRecommendation::Approve
-            )
-        })
+    match data.assisted_approval_assessment() {
+        Ok(Some(AssistedApprovalAssessment::Completed(judged))) => {
+            judged.recommendation == AssistedApprovalCompletedRecommendation::Approve
+        }
+        Ok(Some(_)) | Err(_) => false,
+        Ok(None) => request(data)
+            .get("assistedApproval")
+            .and_then(|judged| PermissionAssistedApproval::deserialize(judged).ok())
+            .is_some_and(|judged| judged.recommendation == AssistedApprovalRecommendation::Approve),
+    }
 }
 
 fn reason(data: &PermissionRequestData) -> Option<String> {
@@ -569,4 +578,94 @@ fn url_domain(url: &str) -> String {
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
         .unwrap_or_else(|| url.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn asked(data: Value) -> PermissionRequestData {
+        serde_json::from_value(data).expect("permission request data")
+    }
+
+    /// A read as Copilot CLI 1.0.117 asks it in assisted mode: the verdict beside the request and
+    /// on the derived prompt, and nowhere inside the request itself.
+    #[test]
+    fn the_judge_approves_through_the_assessment_beside_the_request() {
+        assert!(judge_approves(&asked(json!({
+            "requestId": "read",
+            "permissionMode": "assisted",
+            "permissionRequest": {
+                "kind": "read",
+                "path": "/workspace/Cargo.toml",
+                "intention": "Read file: /workspace/Cargo.toml"
+            },
+            "promptRequest": {
+                "kind": "read",
+                "path": "/workspace/Cargo.toml",
+                "intention": "Read file: /workspace/Cargo.toml",
+                "assistedApproval": {
+                    "recommendation": "approve",
+                    "reason": "The decision model found no risk that needs review.",
+                    "evaluation": {
+                        "reasonCode": "judge-verdict",
+                        "judgeStatus": "completed",
+                        "evaluationStage": "judge",
+                        "judgeAttempted": true
+                    }
+                }
+            },
+            "assistedApprovalAssessment": {
+                "status": "completed",
+                "recommendation": "approve",
+                "rationale": "The decision model found no risk that needs review."
+            }
+        }))));
+    }
+
+    #[test]
+    fn every_assessment_but_an_approval_leaves_the_request_to_the_user() {
+        for assessment in [
+            json!({ "status": "completed", "recommendation": "requireApproval" }),
+            json!({ "status": "completed", "recommendation": "a verdict from the future" }),
+            json!({ "status": "excluded", "reason": "path-not-authorized" }),
+            json!({ "status": "not-run", "reason": "inactive" }),
+            json!({ "status": "failed", "reason": "timeout" }),
+            json!({ "status": "unavailable" }),
+            json!({ "status": "a status from the future", "recommendation": "approve" }),
+        ] {
+            // The verdict inside the request is the older report of the same review, so it never
+            // overrules an assessment that came.
+            let data = asked(json!({
+                "permissionRequest": {
+                    "kind": "read",
+                    "path": "/workspace/Cargo.toml",
+                    "assistedApproval": { "recommendation": "approve" }
+                },
+                "assistedApprovalAssessment": assessment
+            }));
+            assert!(!judge_approves(&data), "{assessment} must ask");
+        }
+    }
+
+    #[test]
+    fn a_cli_without_the_assessment_is_read_through_the_verdict_inside_the_request() {
+        let judged = |recommendation: &str| {
+            asked(json!({
+                "permissionRequest": {
+                    "kind": "read",
+                    "path": "/workspace/Cargo.toml",
+                    "assistedApproval": { "recommendation": recommendation }
+                }
+            }))
+        };
+        assert!(judge_approves(&judged("approve")));
+        assert!(!judge_approves(&judged("requireApproval")));
+        assert!(!judge_approves(&judged("excluded")));
+        assert!(!judge_approves(&asked(json!({
+            "permissionRequest": { "kind": "read", "path": "/workspace/Cargo.toml" }
+        }))));
+    }
 }

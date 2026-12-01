@@ -184,8 +184,8 @@ fn permission_modes(fixture: &ScriptedCopilot) -> Vec<String> {
 #[tokio::test]
 async fn auto_approves_what_copilots_judge_recommends_and_asks_for_the_rest() {
     let copilot = fixture(
-        r#"      event judged permission.requested '{"requestId":"judged","permissionRequest":{"kind":"read","path":"src/lib.rs","intention":"Read the library","assistedApproval":{"recommendation":"approve","reason":"Reading inside the workspace","model":"gpt-5.5"}}}'
-      event doubted permission.requested '{"requestId":"doubted","permissionRequest":{"kind":"shell","fullCommandText":"rm -rf build","intention":"Clear the build","commands":[{"identifier":"rm","readOnly":false}],"assistedApproval":{"recommendation":"requireApproval","reason":"Deletes files"}}}'
+        r#"      event judged permission.requested '{"requestId":"judged","permissionRequest":{"kind":"read","path":"src/lib.rs","intention":"Read the library"},"promptRequest":{"kind":"read","path":"src/lib.rs","intention":"Read the library","assistedApproval":{"recommendation":"approve","reason":"Reading inside the workspace","model":"gpt-5.5"}},"assistedApprovalAssessment":{"status":"completed","recommendation":"approve","rationale":"Reading inside the workspace"}}'
+      event doubted permission.requested '{"requestId":"doubted","permissionRequest":{"kind":"shell","fullCommandText":"rm -rf build","intention":"Clear the build","commands":[{"identifier":"rm","readOnly":false}]},"assistedApprovalAssessment":{"status":"completed","recommendation":"requireApproval","rationale":"Deletes files"}}'
 "#,
         "",
     );
@@ -222,7 +222,7 @@ async fn auto_approves_what_copilots_judge_recommends_and_asks_for_the_rest() {
 async fn leaving_auto_returns_copilot_to_manual_and_asks_despite_the_judge() {
     let copilot = on_permission_mode(
         "manual",
-        r#"{"requestId":"stale","permissionRequest":{"kind":"read","path":"src/lib.rs","intention":"Read after leaving auto","assistedApproval":{"recommendation":"approve"}}}"#,
+        r#"{"requestId":"stale","permissionRequest":{"kind":"read","path":"src/lib.rs","intention":"Read after leaving auto"},"assistedApprovalAssessment":{"status":"completed","recommendation":"approve"}}"#,
     );
     let mut live = LiveTurn::start(
         CopilotRuntime::new(copilot.executable()),
@@ -1360,7 +1360,7 @@ async fn kept_write_approval_respects_managed_policy_pending_approvals_and_postu
     );
     let mode_arm = r#"    *'"method":"session.permissions.setMode"'*'"mode":"assisted"'*)
       reply '{"jsonrpc":"2.0","id":'"$id"',"result":{"mode":"assisted","success":true}}'
-      event pr_auto permission.requested '{"requestId":"req-under-auto","permissionRequest":{"kind":"write","fileName":"auto.txt","intention":"Write under Auto","assistedApproval":{"recommendation":"requireApproval","reason":"Judge doubts"}}}'
+      event pr_auto permission.requested '{"requestId":"req-under-auto","permissionRequest":{"kind":"write","fileName":"auto.txt","intention":"Write under Auto"},"assistedApprovalAssessment":{"status":"completed","recommendation":"requireApproval","rationale":"Judge doubts"}}'
       ;;
     *'"method":"session.permissions.setMode"'*'"mode":"manual"'*)
       manual_calls=$(( ${manual_calls:-0} + 1 ))
