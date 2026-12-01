@@ -1598,10 +1598,10 @@ pub trait ServerLaunch: Future<Output = Result<RunningServer>> + Send + 'static 
 
 impl<F: Future<Output = Result<RunningServer>> + Send + 'static> ServerLaunch for F {}
 
+/// Spawns the Server a user runs: over the built-in Native Providers, and
+/// finding the ACP Providers installed on this machine as it starts.
 pub fn spawn(config: ServerConfig) -> impl ServerLaunch {
-    let config = election::follow_last_stop(config);
-    let runtimes = built_in_runtimes(config.data_dir());
-    spawn_with_providers(config, runtimes)
+    spawn_with_timings(config, ServerTimings::default())
 }
 
 pub fn spawn_with_provider(
@@ -1618,10 +1618,20 @@ pub fn spawn_with_providers(
     spawn_with_providers_and_timings(config, runtimes, ServerTimings::default())
 }
 
+/// [`spawn`], under `timings`. Every other way of spawning a Server hosts
+/// only what it is handed, and finds nothing on the machine it runs on.
 pub fn spawn_with_timings(config: ServerConfig, timings: ServerTimings) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
     let runtimes = built_in_runtimes(config.data_dir());
-    spawn_with_providers_and_timings(config, runtimes, timings)
+    let registry = ProviderRegistry::probing_under(runtimes, config.data_dir());
+    let machine = crate::provider::detection::Machine::this_one(config.home_dir());
+    start(
+        config,
+        registry,
+        timings,
+        Arc::new(crate::source_control::GitSourceControl::default()),
+        Some(machine),
+    )
 }
 
 pub fn spawn_with_provider_and_timings(
@@ -1654,7 +1664,7 @@ pub fn spawn_with_source_control(
 ) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
     let registry = ProviderRegistry::probing_under(runtimes, config.data_dir());
-    start(config, registry, timings, source_control)
+    start(config, registry, timings, source_control, None)
 }
 
 /// Hosts whatever `registry` hosts, which changes while the Server runs: the
@@ -1670,14 +1680,18 @@ pub fn spawn_with_registry_and_timings(
         registry,
         timings,
         Arc::new(crate::source_control::GitSourceControl::default()),
+        None,
     )
 }
 
+/// Starts a Server hosting what `registry` hosts, beside the ACP Providers
+/// found installed on `machine`, where it is given one to look at.
 async fn start(
     config: ServerConfig,
     registry: ProviderRegistry,
     timings: ServerTimings,
     source_control: Arc<dyn crate::source_control::SourceControl>,
+    machine: Option<crate::provider::detection::Machine>,
 ) -> Result<RunningServer> {
     {
         let mut seen = std::collections::HashSet::new();
@@ -2141,6 +2155,16 @@ async fn start(
         )
         .with_report_wake_grace(timings.remote_report_wake_grace),
     );
+    let operations = match machine {
+        Some(machine) => operations.with_provider_detection(operations::ProviderDetection::new(
+            machine,
+            registry.clone(),
+        )),
+        None => operations,
+    };
+    // The ACP Providers installed here are found, starting none of them,
+    // before any Client is answered.
+    operations.rescan_detected_providers().await;
     // A pending Move settles as its Session's Turn does, asked for by that
     // Session's Provider actor, and as this Server starts.
     let (move_settlements, asked_move_settlements) = tokio::sync::mpsc::unbounded_channel();
@@ -6049,5 +6073,54 @@ mod tests {
             .expect("lifecycle stream is infallible");
         assert!(first.next().await.is_none());
         assert!(second.next().await.is_none());
+    }
+
+    /// A Server given a machine to look at offers what is installed there as
+    /// it starts, before it answers anyone, and disabled.
+    #[tokio::test]
+    async fn a_server_offers_the_acp_providers_installed_on_its_machine_as_it_starts() {
+        let state_dir = tempfile::tempdir().expect("create state directory");
+        let home = tempfile::tempdir().expect("create a home");
+        let bin = home.path().join(".opencode").join("bin");
+        fs::create_dir_all(&bin).expect("create an installer's directory");
+        let opencode = bin.join(if cfg!(windows) {
+            "opencode.exe"
+        } else {
+            "opencode"
+        });
+        fs::write(&opencode, "").expect("install opencode");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&opencode, fs::Permissions::from_mode(0o755))
+                .expect("make opencode executable");
+        }
+        let machine = crate::provider::detection::Machine::bare(
+            crate::provider::detection::Platform::CURRENT,
+        )
+        .with_home(home.path());
+        let registry = ProviderRegistry::new(Vec::new());
+
+        let server = start(
+            ServerConfig::new(state_dir.path(), "detects")
+                .expect("configure server")
+                .with_home_dir(home.path()),
+            registry.clone(),
+            ServerTimings::default(),
+            Arc::new(crate::source_control::GitSourceControl::default()),
+            Some(machine),
+        )
+        .await
+        .expect("start the server");
+
+        let runtime = registry
+            .runtime(&crate::protocol::ProviderId::new("opencode"))
+            .expect("opencode is offered as the Server starts");
+        assert_eq!(
+            runtime.source(),
+            crate::protocol::ProviderSource::AutoDetected
+        );
+        assert!(!runtime.is_enabled(&crate::protocol::EffectiveSettings::default()));
+        server.shutdown().await.expect("shut down the server");
     }
 }

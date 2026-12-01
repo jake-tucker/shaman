@@ -58,11 +58,6 @@ impl ProviderRemovals {
     /// `provider`, unless a Session on it is Working and the withdrawal would
     /// retire the runtime it runs on. Judged and made under the Session
     /// store's lock, so no Prompt is admitted between the two.
-    #[allow(
-        dead_code,
-        reason = "an ACP Registry uninstall and the loopback provider routes withdraw through \
-                  this; until they land only tests do"
-    )]
     pub(crate) fn withdraw_unless_working(
         &self,
         source: ProviderSource,

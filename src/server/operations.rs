@@ -80,6 +80,7 @@ mod beginnings;
 mod clones;
 mod memories;
 mod origins;
+mod provider_detection;
 mod provider_removals;
 mod remote_entries;
 mod session_moves;
@@ -94,6 +95,7 @@ pub(crate) use origins::{
     Gathered, OriginRefusal, Origins, Refusal, RemoteActRefusal, RemoteReach, SessionReadRefusal,
     SilentRemote, WorkspaceListingChanges,
 };
+pub(crate) use provider_detection::ProviderDetection;
 pub(crate) use provider_removals::ProviderRemovals;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
@@ -433,6 +435,9 @@ pub(crate) struct SessionOperations {
     registry: ProviderRegistry,
     /// Where taking a Provider away is judged against the Sessions on it.
     provider_removals: ProviderRemovals,
+    /// What finds the ACP Providers installed on this machine; none for a
+    /// Server built to host only what it is handed.
+    provider_detection: Option<ProviderDetection>,
     checkout_skill_timeout: Duration,
     /// The home and the timeout a Sidekick's Clone of a Repository URL
     /// takes.
@@ -501,6 +506,7 @@ impl SessionOperations {
             derivation,
             settings,
             provider_removals,
+            provider_detection: None,
             registry,
             checkout_skill_timeout,
             cloning,
@@ -513,6 +519,23 @@ impl SessionOperations {
             workspace_listings: workspace_listings::WorkspaceListings::new(),
             memories,
             remote_watches,
+        }
+    }
+
+    /// Finds the ACP Providers installed on the machine `detection` looks at,
+    /// each time [`Self::rescan_detected_providers`] asks.
+    pub(super) fn with_provider_detection(mut self, detection: ProviderDetection) -> Self {
+        self.provider_detection = Some(detection);
+        self
+    }
+
+    /// Looks at this machine again for the ACP Providers installed on it,
+    /// starting none of them: as the Server starts, and before each read of
+    /// the Providers it could host, so one installed or removed since is
+    /// known without a restart.
+    pub(crate) async fn rescan_detected_providers(&self) {
+        if let Some(detection) = &self.provider_detection {
+            detection.rescan(&self.provider_removals).await;
         }
     }
 
