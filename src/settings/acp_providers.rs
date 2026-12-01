@@ -426,7 +426,7 @@ pub(super) const RESERVED_DEFINITION: &str = "ignored because this ID is a provi
 pub(super) fn next_in_force(
     in_force: &SettingsSnapshot,
     said: &SettingsSnapshot,
-    changed: Option<&str>,
+    changed: &[&str],
     next: &mut SettingsSnapshot,
 ) {
     let providers = in_force
@@ -445,7 +445,7 @@ pub(super) fn next_in_force(
             };
             let key = entry.key().into_owned();
             let saying = entry.in_force(&said.settings);
-            if changed == Some(key.as_str()) {
+            if changed.contains(&key.as_str()) {
                 put(&mut next.settings, &saying);
                 match said.pinned.get(&key) {
                     Some(document) => {

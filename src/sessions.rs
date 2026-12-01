@@ -850,6 +850,14 @@ impl SessionStore {
             .works_on_provider(provider)
     }
 
+    /// How many Sessions held on `provider` are Working.
+    pub(crate) fn working_on_provider(&self, provider: &ProviderId) -> usize {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .working_on_provider(provider)
+    }
+
     /// Runs `act` where no Session held on `provider` is Working, under the
     /// store's lock, so no Prompt is admitted to one until it has: nothing,
     /// where one is. `act` must not call back into the store.
@@ -1142,15 +1150,22 @@ impl SessionStore {
 impl SessionStoreState {
     /// Whether any Session held on `provider` is Working.
     fn works_on_provider(&self, provider: &ProviderId) -> bool {
-        self.sessions.values().any(|record| {
-            record.summary.session.working_since.is_some()
-                && record
-                    .snapshot
-                    .session
-                    .agent_selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.provider == *provider)
-        })
+        self.working_on_provider(provider) > 0
+    }
+
+    fn working_on_provider(&self, provider: &ProviderId) -> usize {
+        self.sessions
+            .values()
+            .filter(|record| {
+                record.summary.session.working_since.is_some()
+                    && record
+                        .snapshot
+                        .session
+                        .agent_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.provider == *provider)
+            })
+            .count()
     }
 }
 

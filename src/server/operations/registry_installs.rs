@@ -9,7 +9,7 @@ use crate::{
         AcpProviderPin, ProviderId, ProviderSource, RegistryInstall, RegistryInstallRequest,
         SettingMutation,
     },
-    provider::{AcpInstalls, InstallRefusal},
+    provider::{AcpInstalls, InstallRefusal, Updated},
     settings::SettingsMutationError,
 };
 
@@ -74,6 +74,24 @@ impl SessionOperations {
             self.unpin_enabled(provider).await?;
         }
         Ok(installed)
+    }
+
+    /// Updates `provider` to what the ACP Registry offers now, through the
+    /// channel `request` names, else the one it was installed through,
+    /// beside how many of its Sessions finish their Turn on the version it
+    /// replaced.
+    pub(crate) async fn update_registry_provider(
+        &self,
+        provider: &ProviderId,
+        request: RegistryInstallRequest,
+    ) -> Result<(Updated, u32), InstallRefusal> {
+        let before = self.registry.runtime(provider);
+        let updated = self.acp_installs.update(provider, request).await?;
+        let draining = match updated {
+            Updated::Changed(_) => self.draining_from(provider, before.as_ref()),
+            Updated::UpToDate(_) => 0,
+        };
+        Ok((updated, draining))
     }
 
     /// Uninstalls `provider`, installed from the ACP Registry, unless a Session

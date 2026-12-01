@@ -45,6 +45,7 @@ mod keeper;
 mod launcher;
 mod lifecycle;
 mod loopback;
+mod provider_refusal;
 mod recovery;
 pub mod temporary;
 
@@ -53,6 +54,7 @@ pub use keeper::{KeeperTimings, keep_server};
 #[doc(hidden)]
 pub use launcher::launch_detached;
 pub use launcher::{ConnectStage, RestartStage, StartupError, StartupFailure, StoppedDuringLaunch};
+pub use provider_refusal::{ProviderRefusal, ProviderRefusalKind};
 pub use shaman_client::{
     NotReached, RecoveryBackoff, SESSION_EVENT_CAPACITY, SessionCatalogEvent,
     SessionCommandTimings, SessionCommands, SessionStreamError, SessionSubscription,
@@ -796,18 +798,21 @@ impl ManagedClient {
 
     /// Every Provider the Client's own Server hosts, whichever way the
     /// Outlook is turned: those found on its machine and never turned on
-    /// included, as it finds them now.
+    /// included, as it finds them now. This and each method setting the
+    /// Providers up beside it refuse with a [`ProviderRefusal`], whose kind
+    /// tells a malformed request from one naming nothing, one in conflict,
+    /// and one the ACP Registry failed.
     pub async fn provider_inventory(&self) -> Result<crate::protocol::ProviderInventory> {
         self.administration().provider_inventory().await
     }
 
     /// The ACP Registry as the Client's own Server may install from it, read
     /// afresh where `refresh` asks or what it read last is too old.
-    pub async fn registry_catalog(
+    pub async fn acp_registry_catalog(
         &self,
         refresh: bool,
     ) -> Result<crate::protocol::RegistryCatalog> {
-        self.administration().registry_catalog(refresh).await
+        self.administration().acp_registry_catalog(refresh).await
     }
 
     /// Has the Client's own Server install `provider` from the ACP Registry,
@@ -834,6 +839,8 @@ impl ManagedClient {
             .await
     }
 
+    /// Has the Client's own Server uninstall `provider`, installed from the
+    /// ACP Registry, unless a Session on it is Working.
     pub async fn uninstall_registry_provider(
         &self,
         provider: &crate::protocol::ProviderId,
@@ -849,7 +856,7 @@ impl ManagedClient {
         &self,
         provider: &crate::protocol::ProviderId,
         definition: &crate::protocol::ManualAcpProvider,
-    ) -> Result<crate::protocol::ProviderInventoryEntry> {
+    ) -> Result<crate::protocol::ManualAcpProviderSaved> {
         self.administration()
             .define_manual_provider(provider, definition)
             .await

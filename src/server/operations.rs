@@ -98,6 +98,7 @@ pub(crate) use origins::{
     SilentRemote, WorkspaceListingChanges,
 };
 pub(crate) use provider_detection::ProviderDetection;
+pub(crate) use provider_inventory::ManualDefined;
 pub(crate) use provider_removals::ProviderRemovals;
 pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_entries::RemoteWatches;

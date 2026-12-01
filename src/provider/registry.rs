@@ -142,10 +142,10 @@ impl Drop for RuntimeLease {
 pub(crate) struct Listed {
     pub(crate) runtime: Arc<dyn ProviderRuntime>,
     pub(crate) display_name: String,
-    /// Every source offering it, the one it runs from first and then each it shadows, in the
-    /// order one would take its place: Native alone for a runtime hosted for as long as the
-    /// Server runs.
-    pub(crate) sources: Vec<ProviderSource>,
+    /// The source it runs from: Native for a runtime hosted for as long as the Server runs.
+    pub(crate) source: ProviderSource,
+    /// Every other source offering it, in the order one would take its place.
+    pub(crate) shadowed: Vec<ProviderSource>,
     /// What it was launched as, for an ACP Provider.
     pub(crate) launch: Option<AcpProvider>,
 }
@@ -322,18 +322,35 @@ impl ProviderRegistry {
                     .get(&id)
                     .filter(|launched| same_runtime(&launched.runtime, &hosted.runtime))
                     .map(|launched| launched.provider.clone());
-                let sources = match (&launch, state.offered.get(&id)) {
-                    (Some(_), Some(by_source)) => by_source.keys().copied().collect(),
-                    _ => vec![hosted.runtime.source()],
+                let (source, shadowed) = match (&launch, state.offered.get(&id)) {
+                    (Some(launched), Some(by_source)) => (
+                        launched.source(),
+                        by_source
+                            .keys()
+                            .copied()
+                            .filter(|source| *source != launched.source())
+                            .collect(),
+                    ),
+                    _ => (hosted.runtime.source(), Vec::new()),
                 };
                 Listed {
                     runtime: hosted.runtime.clone(),
                     display_name: hosted.display_name.to_string(),
-                    sources,
+                    source,
+                    shadowed,
                     launch,
                 }
             })
             .collect()
+    }
+
+    /// Every source offering the ACP Provider `provider` now, the one it runs from first.
+    pub(crate) fn offered_by(&self, provider: &ProviderId) -> Vec<ProviderSource> {
+        self.lock()
+            .offered
+            .get(provider)
+            .map(|by_source| by_source.keys().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Every runtime a Session may still run on: those hosted, and those retired that something

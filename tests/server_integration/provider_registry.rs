@@ -12,7 +12,9 @@ use std::{
 };
 
 use shaman::{
-    managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
+    managed_client::{
+        ManagedClient, ManagedClientConfig, ManagedEvent, ProviderRefusal, ProviderRefusalKind,
+    },
     protocol::{
         AcpLaunch, AcpProviderPin, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection,
         CreateSessionRequest, ExecutionDirectory, InitialPrompt, ManualAcpProvider,
@@ -720,10 +722,34 @@ async fn a_client_defines_a_provider_by_hand_over_one_found_and_takes_it_away_ag
         )
         .await
         .expect("define a provider by hand");
-    assert_eq!(entry.source, ProviderSource::Manual);
-    assert_eq!(entry.shadowed, [ProviderSource::AutoDetected]);
-    assert_eq!(entry.display_name, "My found");
+    assert_eq!(entry.provider.source, ProviderSource::Manual);
+    assert_eq!(entry.provider.shadowed, [ProviderSource::AutoDetected]);
+    assert_eq!(entry.provider.display_name, "My found");
+    assert_eq!(entry.draining_sessions, 0, "nothing ran on it");
     assert_eq!(catalogued(client).await, ["controlled", "found"]);
+
+    let refused = client
+        .define_manual_provider(
+            &found,
+            &ManualAcpProvider {
+                display_name: None,
+                acp: AcpLaunch {
+                    command: "./relative".to_owned(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            },
+        )
+        .await
+        .expect_err("a relative command is refused");
+    let refused = refused
+        .downcast_ref::<ProviderRefusal>()
+        .expect("the refusal says its kind");
+    assert_eq!(refused.kind, ProviderRefusalKind::Invalid);
+    assert_eq!(
+        refused.session_error().map(|error| error.code),
+        Some(SessionErrorCode::InvalidCommand)
+    );
 
     client
         .remove_manual_provider(&found)
@@ -747,9 +773,12 @@ async fn a_client_defines_a_provider_by_hand_over_one_found_and_takes_it_away_ag
         .remove_manual_provider(&found)
         .await
         .expect_err("nothing is defined by hand any more");
-    assert!(
-        refused.downcast_ref::<SessionError>().is_some(),
-        "the refusal is typed: {refused:#}"
+    assert_eq!(
+        refused
+            .downcast_ref::<ProviderRefusal>()
+            .map(|refused| refused.kind),
+        Some(ProviderRefusalKind::NotFound),
+        "{refused:#}"
     );
 
     drop(running.client);

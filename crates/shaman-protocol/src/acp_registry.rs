@@ -29,7 +29,7 @@ impl AcpChannel {
     /// Every channel, most preferred first.
     pub const ALL: [Self; 3] = [Self::Binary, Self::Npx, Self::Uvx];
 
-    /// The channel as the Registry and the API spell it.
+    /// The channel as the ACP Registry and the API spell it.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Binary => "binary",
@@ -50,10 +50,10 @@ impl std::fmt::Display for AcpChannel {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryCatalog {
     pub entries: Vec<RegistryCatalogEntry>,
-    /// Whether the Registry could not be reached, so what is offered is what
+    /// Whether the ACP Registry could not be reached, so what is offered is what
     /// was read of it last.
     pub stale: bool,
-    /// When the Registry was last read, in milliseconds since the Unix epoch.
+    /// When the ACP Registry was last read, in milliseconds since the Unix epoch.
     pub fetched_at_millis: u64,
 }
 
@@ -62,7 +62,7 @@ pub struct RegistryCatalog {
 pub struct RegistryCatalogEntry {
     pub id: ProviderId,
     pub name: String,
-    /// The version the Registry offers now.
+    /// The version the ACP Registry offers now.
     pub version: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,13 +79,20 @@ pub struct RegistryCatalogEntry {
     /// Whether any channel runs on this machine: false for an entry offering
     /// only `binary` builds for other platforms.
     pub platform_supported: bool,
-    /// Why the Registry has quarantined it, where it has: it may still be
+    /// Why the ACP Registry has quarantined it, where it has: it may still be
     /// installed, at the user's word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine_reason: Option<String>,
     /// The version installed on this machine, where one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
+    /// Whether its `binary` build for this machine publishes a SHA-256 to
+    /// check the download against, so a reader is told before installing
+    /// that it is not checked where it publishes none. `None` where there is
+    /// no `binary` build for this machine: a package a toolchain fetches is
+    /// downloaded by that toolchain, not by Shaman.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_published: Option<bool>,
 }
 
 /// A Provider installed from the ACP Registry, as this machine holds it.
@@ -98,11 +105,11 @@ pub struct RegistryInstall {
     /// unless the user names another.
     pub channel: AcpChannel,
     /// Whether a `binary` install's archive was checked against the digest
-    /// the Registry published for it: false where it published none. `None`
+    /// the ACP Registry published for it: false where it published none. `None`
     /// for a package a toolchain fetches, which Shaman downloads nothing of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum_verified: Option<bool>,
-    /// The newer version the Registry offered when last read, where it
+    /// The newer version the ACP Registry offered when last read, where it
     /// offered one. Never fetched to answer this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_available: Option<String>,
@@ -119,11 +126,16 @@ pub struct RegistryInstallRequest {
 
 /// What an update from the ACP Registry did: the install as it stands now,
 /// and whether anything changed, which nothing does where what is installed
-/// is what the Registry offers through the channel kept to.
+/// is what the ACP Registry offers through the channel kept to.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryUpdate {
     pub install: RegistryInstall,
     pub changed: bool,
+    /// How many Sessions of the Provider were Working as the new version took
+    /// the old one's place: each finishes its Turn on the old version, and the
+    /// next Turn runs on the new.
+    #[serde(default)]
+    pub draining_sessions: u32,
 }
 
 /// What a look at the ACP Registry asks: whether to read it afresh rather

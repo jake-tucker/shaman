@@ -562,6 +562,10 @@ impl AcpInstalls {
                 .filter(|entry| installable(entry, installs))
                 .map(|entry| {
                     let available_channels = entry.available_channels(platform);
+                    let checksum_published = entry
+                        .binary_for(platform)
+                        .filter(|_| available_channels.contains(&AcpChannel::Binary))
+                        .map(|target| target.sha256.is_some());
                     RegistryCatalogEntry {
                         id: entry.id(),
                         name: entry.name.clone(),
@@ -577,6 +581,7 @@ impl AcpInstalls {
                             .providers
                             .get(&entry.id)
                             .map(|record| record.version.clone()),
+                        checksum_published,
                     }
                 })
                 .collect()

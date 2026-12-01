@@ -39,7 +39,7 @@ pub struct ProviderInventoryEntry {
     /// else the name its source gives it, else its ID.
     pub display_name: String,
     pub kind: ProviderKind,
-    /// Where it runs from: the first of Manual, Registry and Auto-detected
+    /// Where it runs from: the first of Manual, ACP Registry and Auto-detected
     /// that offers it, or Native.
     pub source: ProviderSource,
     /// Every other source offering it, which [`Self::source`] shadows, in the
@@ -65,6 +65,17 @@ pub struct ProviderInventoryEntry {
     /// that runs or not, as `PUT /v1/providers/manual/{id}` takes it back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual: Option<ManualAcpProvider>,
+}
+
+/// What `PUT /v1/providers/manual/{id}` answers: the Provider as the Server
+/// now hosts it, and how many of its Sessions were Working as the definition
+/// changed under them. Each finishes its Turn on the Provider as it was
+/// launched before, and the next Turn runs on the edited one.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManualAcpProviderSaved {
+    pub provider: ProviderInventoryEntry,
+    #[serde(default)]
+    pub draining_sessions: u32,
 }
 
 /// An ACP Provider the user defines by hand, as `PUT

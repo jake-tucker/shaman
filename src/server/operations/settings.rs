@@ -180,61 +180,43 @@ impl SessionOperations {
         &self,
         mutation: SettingMutation,
     ) -> Result<SettingChanged, SettingsMutationError> {
-        self.change_settings(vec![mutation]).await
+        let changed = self.change_settings_as(move |_| Ok(vec![mutation])).await?;
+        Ok(changed.expect("a mutation always yields settings to put in force"))
     }
 
-    /// Applies each of `mutations` in turn, as one change: all that
-    /// [`Self::change_setting`] says of one holds for them together, and
-    /// every one is judged before any is written, so one the document would
-    /// refuse, or one taking away a Provider a Session is at work on, leaves
-    /// the document as it was. Should the filesystem fail one after another
-    /// was written, what was written is put in force all the same, and the
-    /// failure answered.
-    pub(crate) async fn change_settings(
+    /// Applies whatever `decide` answers, given the settings in force once no
+    /// other change is running, as one change: all that
+    /// [`Self::change_setting`] says of one holds for them together, and they
+    /// reach the document in one write, every one judged first, so the
+    /// document takes them all or none. Answers `None` where `decide` answers
+    /// nothing to change, and writes nothing then.
+    pub(crate) async fn change_settings_as<D>(
         &self,
-        mutations: Vec<SettingMutation>,
-    ) -> Result<SettingChanged, SettingsMutationError> {
+        decide: D,
+    ) -> Result<Option<SettingChanged>, SettingsMutationError>
+    where
+        D: FnOnce(&SettingsSnapshot) -> Result<Vec<SettingMutation>, SettingsMutationError>
+            + Send
+            + 'static,
+    {
         let removals = self.provider_removals.clone();
-        let unfinished = Arc::new(std::sync::Mutex::new(None));
-        let failed_partway = unfinished.clone();
-        let changed = self
-            .put_settings_in_force(move |documents, in_force| {
-                for mutation in &mutations {
-                    if let Some(refused) = ConfigDocuments::refusal(mutation) {
-                        return Err(refused);
-                    }
-                    if let Some(provider) = removed_definition(mutation, &in_force) {
-                        removals
-                            .refusal(ProviderSource::Manual, provider)
-                            .map_err(|working| SettingsMutationError::ProviderWorking {
-                                provider: working.provider,
-                            })?;
-                    }
+        self.put_settings_in_force(move |documents, in_force| {
+            let mutations = decide(&in_force)?;
+            if mutations.is_empty() {
+                return Ok(None);
+            }
+            for mutation in &mutations {
+                if let Some(provider) = removed_definition(mutation, &in_force) {
+                    removals
+                        .refusal(ProviderSource::Manual, provider)
+                        .map_err(|working| SettingsMutationError::ProviderWorking {
+                            provider: working.provider,
+                        })?;
                 }
-                let mut changed = in_force;
-                for (written, mutation) in mutations.iter().enumerate() {
-                    match documents.mutate(mutation, &changed) {
-                        Ok(next) => changed = next,
-                        Err(error) if written == 0 => return Err(error),
-                        Err(error) => {
-                            *failed_partway
-                                .lock()
-                                .expect("a change's failure is not poisoned") = Some(error);
-                            break;
-                        }
-                    }
-                }
-                Ok(Some(changed))
-            })
-            .await?;
-        let failed_partway = unfinished
-            .lock()
-            .expect("a change's failure is not poisoned")
-            .take();
-        match failed_partway {
-            Some(error) => Err(error),
-            None => Ok(changed.expect("a mutation always yields settings to put in force")),
-        }
+            }
+            documents.mutate_together(&mutations, &in_force).map(Some)
+        })
+        .await
     }
 
     /// Looks at the Config Documents every `interval` until `shutdown`, putting

@@ -25,9 +25,9 @@ use tokio::{
 use crate::{
     protocol::{
         AcpChannel, AgentSelection, CreateSessionRequest, ExecutionDirectory, InitialPrompt,
-        ModelId, PromptId, ProviderCatalogStatus, ProviderId, ProviderInventory,
-        ProviderInventoryEntry, ProviderKind, ProviderSource, RegistryCatalog, RegistryInstall,
-        RegistryUpdate,
+        ManualAcpProviderSaved, ModelId, PromptId, ProviderCatalogStatus, ProviderId,
+        ProviderInventory, ProviderInventoryEntry, ProviderKind, ProviderSource, RegistryCatalog,
+        RegistryInstall, RegistryUpdate,
     },
     provider::{
         AcpProvider, AcpRegistryAccess, AcpRuntimeFactory, ErrandFuture, ProviderErrand,
@@ -186,8 +186,14 @@ fn manifest_at(base: &str, version: &str) -> Value {
     json!({ "version": "1.0.0", "agents": [
         {
             "id": "tool", "name": "Tool", "version": version, "description": "d",
-            "distribution": { "binary": { target: {
+            "distribution": { "binary": { target.clone(): {
                 "archive": format!("{base}/files/tool"), "cmd": "./tool", "sha256": hex(BUILD),
+            } } },
+        },
+        {
+            "id": "unchecked", "name": "Unchecked", "version": "1.0.0", "description": "d",
+            "distribution": { "binary": { target: {
+                "archive": format!("{base}/files/tool"), "cmd": "./tool",
             } } },
         },
         {
@@ -490,7 +496,9 @@ async fn a_provider_is_defined_by_hand_edited_and_removed_live_leaving_what_it_s
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    let defined: ProviderInventoryEntry = serde_json::from_value(body).unwrap();
+    let saved: ManualAcpProviderSaved = serde_json::from_value(body).unwrap();
+    assert_eq!(saved.draining_sessions, 0);
+    let defined = saved.provider;
     assert_eq!(defined.source, ProviderSource::Manual);
     assert_eq!(defined.shadowed, [ProviderSource::AutoDetected]);
     assert_eq!(defined.display_name, "My OpenCode");
@@ -515,7 +523,8 @@ async fn a_provider_is_defined_by_hand_edited_and_removed_live_leaving_what_it_s
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["display_name"], "OpenCode");
+    assert_eq!(body["provider"]["display_name"], "OpenCode");
+    assert_eq!(body["draining_sessions"], 0, "no Session was at work on it");
     assert_eq!(
         home.document()["provider"]["opencode"],
         json!({ "acp": { "command": MANUAL_COMMAND, "args": ["acp"] } })
@@ -548,8 +557,18 @@ async fn a_provider_is_defined_by_hand_edited_and_removed_live_leaving_what_it_s
     }
     assert_eq!(home.document(), before);
 
-    // Taken away while a Session on it is Working, it stays.
+    // Edited while a Session on it is Working, that Session finishes its Turn
+    // on what ran before; taken away, it stays.
     working_session(&server, &home, "busy");
+    let (status, body) = api
+        .send(
+            Method::PUT,
+            "/v1/providers/manual/busy",
+            Some(json!({ "acp": { "command": MANUAL_COMMAND, "args": ["--edited"] } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["draining_sessions"], 1);
     let (status, body) = api
         .send(Method::DELETE, "/v1/providers/manual/busy", None)
         .await;
@@ -557,15 +576,50 @@ async fn a_provider_is_defined_by_hand_edited_and_removed_live_leaving_what_it_s
     assert_eq!(body["code"], "working_session");
     assert!(home.document()["provider"]["busy"]["acp"].is_object());
 
-    // Taken away, what it shadowed runs in its place.
+    // Renamed alone, it runs on as it was, so nothing drains.
+    let (status, body) = api
+        .send(
+            Method::PUT,
+            "/v1/providers/manual/opencode",
+            Some(json!({
+                "display_name": "My OpenCode",
+                "acp": { "command": MANUAL_COMMAND, "args": ["acp"] },
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["draining_sessions"], 0);
+
+    // Taken away, what it shadowed runs in its place, under the name the user
+    // gave it.
     let (status, body) = api
         .send(Method::DELETE, "/v1/providers/manual/opencode", None)
         .await;
     assert_eq!(status, 204, "{body}");
-    assert!(home.document()["provider"].get("opencode").is_none());
+    assert_eq!(
+        home.document()["provider"]["opencode"],
+        json!({ "displayName": "My OpenCode" })
+    );
     let opencode = entry(&api.inventory().await, "opencode").clone();
     assert_eq!(opencode.source, ProviderSource::AutoDetected);
+    assert_eq!(opencode.display_name, "My OpenCode");
     assert!(opencode.manual.is_none() && opencode.shadowed.is_empty());
+
+    // Taken away with nothing beneath it, its name goes too, naming nothing.
+    let (status, body) = api
+        .send(
+            Method::PUT,
+            "/v1/providers/manual/lonely",
+            Some(json!({ "display_name": "Lonely", "acp": { "command": MANUAL_COMMAND } })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = api
+        .send(Method::DELETE, "/v1/providers/manual/lonely", None)
+        .await;
+    assert_eq!(status, 204, "{body}");
+    assert!(home.document()["provider"].get("lonely").is_none());
+    assert!(api.inventory().await.entry(&id("lonely")).is_none());
 
     let (status, body) = api
         .send(Method::DELETE, "/v1/providers/manual/opencode", None)
@@ -615,6 +669,21 @@ async fn the_registry_is_browsed_installed_updated_and_uninstalled_one_at_a_time
     assert_eq!(tool.available_channels, [AcpChannel::Binary]);
     assert_eq!(tool.default_channel, Some(AcpChannel::Binary));
     assert!(tool.platform_supported && tool.installed_version.is_none());
+    assert_eq!(tool.checksum_published, Some(true));
+    let published = |provider: &str| {
+        catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == id(provider))
+            .unwrap()
+            .checksum_published
+    };
+    assert_eq!(published("unchecked"), Some(false));
+    assert_eq!(
+        published("gemini"),
+        None,
+        "a package's toolchain downloads it"
+    );
     let (status, _) = api
         .send(Method::GET, "/v1/providers/registry?refresh=maybe", None)
         .await;
@@ -658,6 +727,8 @@ async fn the_registry_is_browsed_installed_updated_and_uninstalled_one_at_a_time
     let update: RegistryUpdate = serde_json::from_value(body).unwrap();
     assert!(!update.changed, "nothing newer is offered");
 
+    // A Session at work on the old version finishes its Turn there.
+    working_session(&server, &home, "tool");
     *cdn.manifest.lock().unwrap() = manifest_at(&base, "1.1.0");
     let (status, body) = api
         .send(
@@ -670,6 +741,7 @@ async fn the_registry_is_browsed_installed_updated_and_uninstalled_one_at_a_time
     let update: RegistryUpdate = serde_json::from_value(body).unwrap();
     assert!(update.changed);
     assert_eq!(update.install.version, "1.1.0");
+    assert_eq!(update.draining_sessions, 1);
 
     let tool = entry(&api.inventory().await, "tool").clone();
     assert_eq!(tool.source, ProviderSource::Registry);
@@ -703,20 +775,19 @@ async fn the_registry_is_browsed_installed_updated_and_uninstalled_one_at_a_time
     assert_eq!(status, 404);
 
     // Uninstalled while a Session on it is Working, it stays.
-    working_session(&server, &home, "gemini");
     let (status, body) = api
-        .send(Method::DELETE, "/v1/providers/registry/gemini", None)
+        .send(Method::DELETE, "/v1/providers/registry/tool", None)
         .await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["code"], "working_session");
 
     let (status, body) = api
-        .send(Method::DELETE, "/v1/providers/registry/tool", None)
+        .send(Method::DELETE, "/v1/providers/registry/gemini", None)
         .await;
     assert_eq!(status, 204, "{body}");
-    assert_eq!(ids(&api.inventory().await), ["codex", "gemini"]);
+    assert_eq!(ids(&api.inventory().await), ["codex", "tool"]);
     let (status, _) = api
-        .send(Method::DELETE, "/v1/providers/registry/tool", None)
+        .send(Method::DELETE, "/v1/providers/registry/gemini", None)
         .await;
     assert_eq!(status, 404);
     stop(server).await;

@@ -3813,7 +3813,22 @@ mod tests {
                 route.path == "/v1/providers" || route.path.starts_with("/v1/providers/")
             })
             .collect();
-        assert_eq!(providers.len(), 7, "{providers:?}");
+        for (method, path) in [
+            ("GET", "/v1/providers"),
+            ("GET", "/v1/providers/registry"),
+            ("POST", "/v1/providers/registry/{id}/install"),
+            ("POST", "/v1/providers/registry/{id}/update"),
+            ("DELETE", "/v1/providers/registry/{id}"),
+            ("PUT", "/v1/providers/manual/{id}"),
+            ("DELETE", "/v1/providers/manual/{id}"),
+        ] {
+            assert!(
+                providers
+                    .iter()
+                    .any(|route| route.method == method && route.path == path),
+                "{method} {path} is served: {providers:?}"
+            );
+        }
         for route in providers {
             let (method, path) = asked(route);
             assert!(

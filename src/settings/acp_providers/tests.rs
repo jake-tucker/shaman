@@ -540,3 +540,59 @@ fn no_env_value_is_formatted_for_the_log_or_a_debugger() {
     assert!(debugged.contains("TOKEN"), "{debugged}");
     assert!(!debugged.contains(SECRET), "{debugged}");
 }
+
+/// A definition and the name it goes by land in one write, or, where the
+/// document would refuse either, neither does.
+#[test]
+fn a_definition_and_its_name_land_together_or_not_at_all() {
+    let original = "{\n  // Mine.\n}\n";
+    let (root, documents, in_force) = loaded(original);
+    let launch = AcpProviderPin::Launch(Some(AcpLaunch {
+        command: absolute_command().to_owned(),
+        args: Vec::new(),
+        env: AcpEnv::default(),
+    }));
+    let refused = documents.mutate_together(
+        &[
+            SettingMutation::ProviderAcp {
+                provider: my_acp(),
+                pin: launch.clone(),
+            },
+            SettingMutation::ProviderAcp {
+                provider: my_acp(),
+                pin: AcpProviderPin::DisplayName(Some(String::new())),
+            },
+        ],
+        &in_force,
+    );
+    assert!(
+        matches!(refused, Err(SettingsMutationError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(document(root.path()), original, "nothing was written");
+
+    let snapshot = documents
+        .mutate_together(
+            &[
+                SettingMutation::ProviderAcp {
+                    provider: my_acp(),
+                    pin: launch,
+                },
+                SettingMutation::ProviderAcp {
+                    provider: my_acp(),
+                    pin: AcpProviderPin::DisplayName(Some("My ACP".to_owned())),
+                },
+            ],
+            &in_force,
+        )
+        .expect("both land");
+    let pinned = snapshot.settings.acp_provider(&my_acp()).expect("pinned");
+    assert_eq!(pinned.display_name.as_deref(), Some("My ACP"));
+    assert!(pinned.launch.is_some());
+    assert_eq!(
+        snapshot,
+        documents.load(),
+        "what is in force is what is read back"
+    );
+    assert!(document(root.path()).contains("// Mine."));
+}

@@ -10,6 +10,8 @@
 //! a download takes, and each runs on a task of the Server's own, so one whose
 //! Client hangs up partway still finishes rather than being left half made.
 
+use std::future::Future;
+
 use axum::{
     Json,
     body::Bytes,
@@ -24,11 +26,11 @@ use super::{
 };
 use crate::{
     protocol::{
-        ManualAcpProvider, ProviderId, RegistryCatalogQuery, RegistryInstallRequest,
-        RegistryUpdate, SessionErrorCode,
+        ManualAcpProvider, ManualAcpProviderSaved, ProviderId, RegistryCatalogQuery,
+        RegistryInstallRequest, RegistryUpdate, SessionErrorCode,
     },
-    provider::{InstallRefusal, Updated},
-    server::operations::{RegistryRefusal, SettingChanged},
+    provider::{InstallRefusal, RegistryUnreachable, Updated},
+    server::operations::{ManualDefined, RegistryRefusal, SettingChanged},
 };
 
 pub(super) fn routes() -> crate::route_table::Routes<AppState> {
@@ -71,14 +73,7 @@ async fn browse_registry(
     };
     match state.operations.acp_installs().catalog(query.refresh).await {
         Ok(catalog) => Json(catalog).into_response(),
-        Err(unreachable) => {
-            tracing::warn!("could not read the ACP Registry: {}", unreachable.detail);
-            session_error_response(
-                StatusCode::BAD_GATEWAY,
-                SessionErrorCode::InvalidCommand,
-                unreachable.to_string(),
-            )
-        }
+        Err(unreachable) => unreachable_response(&unreachable),
     }
 }
 
@@ -92,7 +87,7 @@ async fn install_from_registry(
         Err(response) => return response,
     };
     let operations = state.operations.clone();
-    let installed = tokio::spawn(async move {
+    let installed = run_to_the_end("install", async move {
         operations
             .install_registry_provider(&provider, request)
             .await
@@ -101,7 +96,7 @@ async fn install_from_registry(
     match installed {
         Ok(Ok(install)) => Json(install).into_response(),
         Ok(Err(refusal)) => registry_refusal_response(&refusal),
-        Err(_) => unfinished("install"),
+        Err(unfinished) => unfinished,
     }
 }
 
@@ -114,22 +109,25 @@ async fn update_from_registry(
         Ok(command) => command,
         Err(response) => return response,
     };
-    let installs = state.operations.acp_installs().clone();
-    let updated = tokio::spawn(async move { installs.update(&provider, request).await }).await;
-    match updated {
-        Ok(Ok(Updated::Changed(install))) => Json(RegistryUpdate {
-            install,
-            changed: true,
-        })
-        .into_response(),
-        Ok(Ok(Updated::UpToDate(install))) => Json(RegistryUpdate {
-            install,
-            changed: false,
-        })
-        .into_response(),
-        Ok(Err(refusal)) => install_refusal_response(&refusal),
-        Err(_) => unfinished("update"),
-    }
+    let operations = state.operations.clone();
+    let updated = run_to_the_end("update", async move {
+        operations
+            .update_registry_provider(&provider, request)
+            .await
+    })
+    .await;
+    let (install, changed, draining_sessions) = match updated {
+        Ok(Ok((Updated::Changed(install), draining))) => (install, true, draining),
+        Ok(Ok((Updated::UpToDate(install), draining))) => (install, false, draining),
+        Ok(Err(refusal)) => return install_refusal_response(&refusal),
+        Err(unfinished) => return unfinished,
+    };
+    Json(RegistryUpdate {
+        install,
+        changed,
+        draining_sessions,
+    })
+    .into_response()
 }
 
 async fn uninstall_from_registry(
@@ -145,17 +143,20 @@ async fn uninstall_from_registry(
         Err(response) => return response,
     };
     let operations = state.operations.clone();
-    let uninstalled =
-        tokio::spawn(async move { operations.uninstall_registry_provider(&provider).await }).await;
+    let uninstalled = run_to_the_end("uninstall", async move {
+        operations.uninstall_registry_provider(&provider).await
+    })
+    .await;
     match uninstalled {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(refusal)) => registry_refusal_response(&refusal),
-        Err(_) => unfinished("uninstall"),
+        Err(unfinished) => unfinished,
     }
 }
 
 /// Defines an ACP Provider by hand, or edits the user's definition of it,
-/// answering it as the Server now hosts it.
+/// answering it as the Server now hosts it. A definition this machine could
+/// not start is refused before anything is saved.
 async fn define_manual_provider(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -174,26 +175,42 @@ async fn define_manual_provider(
         Ok(definition) => definition,
         Err(response) => return response,
     };
-    match state
+    let ManualDefined {
+        changed,
+        draining_sessions,
+    } = match state
         .operations
         .define_manual_provider(&provider, definition)
         .await
     {
-        Ok(SettingChanged { .. }) => {
-            match state.operations.provider_inventory_now().entry(&provider) {
-                Some(entry) => Json(entry).into_response(),
-                // Its definition passed every check a document's is held to,
-                // so only a command beneath a home this machine has none of
-                // leaves it unhosted, which the Log tells.
-                None => session_error_response(
-                    StatusCode::CONFLICT,
-                    SessionErrorCode::InvalidCommand,
-                    "it was saved, but Shaman cannot start it on this machine; correct its \
-                     command",
-                ),
-            }
+        Ok(defined) => defined,
+        Err(error) => return settings_mutation_response(&error),
+    };
+    // As a change of any Setting answers it: the definition is in force, but
+    // the Serving listener could not follow what the Settings now say.
+    if let Some(not_adopted) = changed.serving {
+        return session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::ServingListenerFailed,
+            not_adopted.detail(),
+        );
+    }
+    match state.operations.provider_inventory_now().entry(&provider) {
+        Some(entry) => Json(ManualAcpProviderSaved {
+            provider: entry.clone(),
+            draining_sessions,
+        })
+        .into_response(),
+        // Every definition this machine could start was let through, and the
+        // registry hosts every one it is offered, so this is a fault.
+        None => {
+            tracing::error!(%provider, "a provider defined by hand is not hosted");
+            session_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                SessionErrorCode::InvalidCommand,
+                "it was saved, but Shaman does not host it; Shaman's log says more",
+            )
         }
-        Err(error) => settings_mutation_response(&error),
     }
 }
 
@@ -213,14 +230,31 @@ async fn remove_manual_provider(
         Err(response) => return response,
     };
     match state.operations.remove_manual_provider(&provider).await {
-        Some(Ok(SettingChanged { .. })) => StatusCode::NO_CONTENT.into_response(),
-        Some(Err(error)) => settings_mutation_response(&error),
-        None => session_error_response(
+        Ok(Some(SettingChanged { .. })) => StatusCode::NO_CONTENT.into_response(),
+        Ok(None) => session_error_response(
             StatusCode::NOT_FOUND,
             SessionErrorCode::InvalidCommand,
             format!("no provider {provider} is defined by hand"),
         ),
+        Err(error) => settings_mutation_response(&error),
     }
+}
+
+/// Runs `act` on a task of the Server's own, so it finishes whether or not
+/// the Client waits for it, answering its outcome, or why it did not finish.
+#[allow(clippy::result_large_err)]
+async fn run_to_the_end<T: Send + 'static>(
+    act: &str,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Result<T, Response> {
+    tokio::spawn(work).await.map_err(|error| {
+        tracing::error!("an ACP registry {act} did not finish: {error}");
+        session_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SessionErrorCode::InvalidCommand,
+            format!("the {act} did not finish; Shaman's log says why"),
+        )
+    })
 }
 
 /// The Provider an install or an update from the ACP Registry names, and the
@@ -278,12 +312,23 @@ fn registry_refusal_response(refusal: &RegistryRefusal) -> Response {
 
 fn install_refusal_response(refusal: &InstallRefusal) -> Response {
     if let InstallRefusal::Registry(unreachable) = refusal {
-        tracing::warn!("could not read the ACP Registry: {}", unreachable.detail);
+        return unreachable_response(unreachable);
     }
     session_error_response(
         install_refusal_status(refusal),
         SessionErrorCode::InvalidCommand,
         refusal.to_string(),
+    )
+}
+
+/// The answer where the ACP Registry could not be read and nothing read of it
+/// before is kept, telling the Log what went wrong.
+fn unreachable_response(unreachable: &RegistryUnreachable) -> Response {
+    tracing::warn!("could not read the ACP Registry: {}", unreachable.detail);
+    session_error_response(
+        StatusCode::BAD_GATEWAY,
+        SessionErrorCode::InvalidCommand,
+        unreachable.to_string(),
     )
 }
 
@@ -315,16 +360,6 @@ fn install_refusal_status(refusal: &InstallRefusal) -> StatusCode {
         | InstallRefusal::Storage { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         InstallRefusal::Unpack(_) => StatusCode::BAD_GATEWAY,
     }
-}
-
-/// The answer to an install, update or uninstall whose task ended before it
-/// did: the Server stopping, or a fault the Log tells.
-fn unfinished(act: &str) -> Response {
-    session_error_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        SessionErrorCode::InvalidCommand,
-        format!("the {act} did not finish; Shaman's log says why"),
-    )
 }
 
 #[cfg(test)]

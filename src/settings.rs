@@ -1026,7 +1026,7 @@ impl ConfigDocuments {
     /// other than a change of this Server's: only what the Settings declaring
     /// [`OutsideEdit::Followed`] say, and `in_force` for the rest.
     pub fn read_again(&self, in_force: &SettingsSnapshot) -> SettingsSnapshot {
-        next_in_force(in_force, self.load(), None)
+        next_in_force(in_force, self.load(), &[])
     }
 
     /// Why [`Self::mutate`] would refuse `mutation` whatever the document
@@ -1052,19 +1052,37 @@ impl ConfigDocuments {
         mutation: &SettingMutation,
         in_force: &SettingsSnapshot,
     ) -> Result<SettingsSnapshot, SettingsMutationError> {
+        self.mutate_together(std::slice::from_ref(mutation), in_force)
+    }
+
+    /// Applies every one of `mutations` as [`Self::mutate`] applies one, in a
+    /// single write of the document: each is judged first, so the document
+    /// takes them all or, refusing any, none.
+    pub fn mutate_together(
+        &self,
+        mutations: &[SettingMutation],
+        in_force: &SettingsSnapshot,
+    ) -> Result<SettingsSnapshot, SettingsMutationError> {
         let Some(root) = self.root.as_deref() else {
             return Err(SettingsMutationError::NoConfigRoot);
         };
-        if let Some(refused) = Self::refusal(mutation) {
+        if let Some(refused) = mutations.iter().find_map(Self::refusal) {
             return Err(refused);
         }
-        let (key, value) = pin_for(mutation);
+        let pins = mutations
+            .iter()
+            .map(|mutation| {
+                let (key, value) = pin_for(mutation);
+                (key.into_owned(), value)
+            })
+            .collect::<Vec<_>>();
         let _writer = self
             .writer
             .lock()
             .expect("Config document writer lock is not poisoned");
-        write_pin(root, &key, value.as_ref())?;
-        Ok(next_in_force(in_force, load(Some(root)), Some(&key)))
+        write_pins(root, &pins)?;
+        let changed = pins.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>();
+        Ok(next_in_force(in_force, load(Some(root)), &changed))
     }
 }
 
@@ -1142,7 +1160,7 @@ impl DocumentStamp {
 fn next_in_force(
     in_force: &SettingsSnapshot,
     said: SettingsSnapshot,
-    changed: Option<&str>,
+    changed: &[&str],
 ) -> SettingsSnapshot {
     if said
         .diagnostics
@@ -1159,7 +1177,7 @@ fn next_in_force(
         ..in_force.clone()
     };
     for descriptor in SCHEMA {
-        if descriptor.outside_edit() == OutsideEdit::Followed || changed == Some(descriptor.key) {
+        if descriptor.outside_edit() == OutsideEdit::Followed || changed.contains(&descriptor.key) {
             apply(
                 descriptor,
                 &mut next.settings,
@@ -1367,10 +1385,9 @@ fn pinned_value(pin: &AcpProviderPin) -> Option<Value> {
 /// Reads the winning Config Document, edits it, and writes it back. Parsing,
 /// editing, and serializing happen in this one scope because CST handles are
 /// not `Send`; an edit that changes nothing writes nothing.
-fn write_pin(
+fn write_pins(
     config_dir: &Path,
-    key: &str,
-    value: Option<&Value>,
+    pins: &[(String, Option<Value>)],
 ) -> Result<(), SettingsMutationError> {
     // The document a pin lands in is the one the loader reads back: the
     // highest-precedence document of the stack, or the primary name when the
@@ -1405,7 +1422,10 @@ fn write_pin(
     // object as empty as it found it — an unset of something never pinned —
     // writes nothing, so a reset on a fresh install creates no file.
     let before = existing.as_deref().unwrap_or(EMPTY_DOCUMENT);
-    let edited = edited_document(before, &path, key, value)?;
+    let mut edited = before.to_owned();
+    for (key, value) in pins {
+        edited = edited_document(&edited, &path, key, value.as_ref())?;
+    }
     if edited == before {
         return Ok(());
     }
@@ -2797,7 +2817,7 @@ mod tests {
         };
         let relay = "https://relay.example.test";
 
-        let looked = next_in_force(&in_force, said(9443, &[relay]), None);
+        let looked = next_in_force(&in_force, said(9443, &[relay]), &[]);
         assert_eq!(looked.settings.serving.port, in_force.settings.serving.port);
         assert_eq!(looked.settings.serving.relays, [relay]);
         assert_eq!(looked.pinned_keys(), [SERVING_RELAYS]);
@@ -2808,12 +2828,12 @@ mod tests {
         assert_eq!(waiting.key.as_deref(), Some(SERVING_PORT));
         assert!(!waiting.message.contains("9443"), "{}", waiting.message);
 
-        let changed = next_in_force(&looked, said(9443, &[relay]), Some(SERVING_PORT));
+        let changed = next_in_force(&looked, said(9443, &[relay]), &[SERVING_PORT]);
         assert_eq!(changed.settings.serving.port, 9443);
         assert_eq!(changed.pinned_keys(), [SERVING_PORT, SERVING_RELAYS]);
         assert_eq!(changed.diagnostics, []);
         assert_eq!(
-            next_in_force(&changed, said(9443, &[relay]), None),
+            next_in_force(&changed, said(9443, &[relay]), &[]),
             changed,
             "reading again changes nothing, so a look adopts nothing more"
         );
