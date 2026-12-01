@@ -1,0 +1,494 @@
+//! Headless Rune tests for the Aside's Context & Cost section (B1) and Band fallback pill.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rune::Runtime;
+use shaman_client_model::context::ContextBreakdownRefusal;
+use shaman_client_model::entrance::ClientTransition;
+use shaman_client_model::events::SessionEvent;
+use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
+use shaman_protocol::{
+    CacheWritePrice, ContextBreakdown, ContextFill, ContextItem, ContextPart, ContextSource, Cost,
+    CostTotal, LapsePenalty, ModelId, Outlook, PromptCache, SessionReference, SessionSnapshot,
+    SessionTimestamp,
+};
+
+use super::context::*;
+use crate::fixtures;
+use crate::testing::{
+    NOW, Opening, asked, element, find, hand, land, press, running, settings, text_of,
+};
+use crate::window::{SessionClock, Window};
+
+fn settle(rt: &mut Runtime<Window>) {
+    rt.settle_all();
+    rt.frame(0.0);
+    for _ in 0..4 {
+        rt.frame(0.25);
+    }
+}
+
+fn open_session(
+    now_cell: Rc<Cell<u64>>,
+    build: impl FnOnce(&mut SessionSnapshot),
+) -> (
+    Runtime<Window>,
+    Replies<crate::run::Desktop>,
+    SessionReference,
+) {
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    land(&mut rt, settings(shaman_protocol::AppearanceMode::System));
+    let _ = asked(&mut replies);
+    rt.update(|w, _| {
+        w.session_clock = SessionClock::at(now_cell);
+    });
+    let session = fixtures::session();
+    let reference = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Draw the context view");
+    build(&mut snapshot);
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    rt.frame(0.0);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut rt);
+    (rt, replies, reference)
+}
+
+fn context_breakdown_requests(replies: &mut Replies<crate::run::Desktop>) -> Vec<uuid::Uuid> {
+    asked(replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ReadContextBreakdown { request_id, .. }) => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn aside_context_is_hidden_when_session_has_no_telemetry_and_renders_fill_and_cost_when_present() {
+    let now = Rc::new(Cell::new(NOW));
+    let (rt_empty, _, _) = open_session(now.clone(), |_| {});
+    assert!(
+        find(&rt_empty, ASIDE_CONTEXT_KEY).is_none(),
+        "no empty context section before telemetry arrives"
+    );
+    assert!(find(&rt_empty, BAND_CONTEXT_PILL_KEY).is_none());
+
+    let (rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(1.42).unwrap(),
+            is_partial: false,
+        });
+        snap.own_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.48).unwrap(),
+            is_partial: false,
+        });
+    });
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_HEADER_KEY), "Context");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "27%");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_COST_KEY), "Cost\n$0.48 ($1.42)");
+    assert_eq!(
+        element(&rt, ASIDE_CONTEXT_COST_KEY).label.as_deref(),
+        Some("This session $0.48 · Subagents $0.94 · Total $1.42")
+    );
+    assert!(
+        find(&rt, ASIDE_CONTEXT_DETAILS_KEY).is_none(),
+        "Details (and Total token count) stay hidden by default"
+    );
+    assert!(
+        find(&rt, BAND_CONTEXT_PILL_KEY).is_none(),
+        "Band fallback pill stays hidden while the Aside is open"
+    );
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "collapsed Aside does not eagerly ask ReadContextBreakdown"
+    );
+}
+
+#[test]
+fn expanding_details_shows_total_reads_breakdown_once_and_expands_source_items() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(1.42).unwrap(),
+            is_partial: false,
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "54.2K / 200K");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_some(),
+        "shows loading indicator while awaiting provider breakdown"
+    );
+    let requests = context_breakdown_requests(&mut replies);
+    assert_eq!(requests.len(), 1, "asks ReadContextBreakdown once");
+    let request_id = requests[0];
+
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 54_200,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 3_400,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Instructions,
+                        tokens: 14_800,
+                        items: vec![
+                            ContextItem {
+                                label: "AGENTS.md".to_owned(),
+                                tokens: 4_800,
+                            },
+                            ContextItem {
+                                label: "CONTEXT.md".to_owned(),
+                                tokens: 3_600,
+                            },
+                        ],
+                    },
+                ],
+                reserved_tokens: Some(33_000),
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none());
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "54.2K / 200K");
+    assert!(find(&rt, &part_row_key(0)).is_some());
+    assert!(find(&rt, &part_row_key(1)).is_some());
+    assert!(find(&rt, &capacity_row_key("Reserved")).is_some());
+    assert!(find(&rt, &capacity_row_key("Free")).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_COMPACT_KEY).is_some());
+
+    // Source items are collapsed initially, then expand on press.
+    assert!(find(&rt, &item_row_key(1, 0)).is_none());
+    press(&mut rt, &part_row_key(1));
+    settle(&mut rt);
+    assert!(text_of(&rt, &item_row_key(1, 0)).contains("AGENTS.md"));
+    assert!(text_of(&rt, &item_row_key(1, 1)).contains("CONTEXT.md"));
+
+    // Collapsing and reopening with unchanged fill reuses cached breakdown without re-fetching.
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "reuses cached breakdown when context_fill has not changed"
+    );
+}
+
+#[test]
+fn unsupported_provider_shows_total_without_persistent_noise_and_does_not_reask() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 42_500,
+            capacity_tokens: Some(128_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.84).unwrap(),
+            is_partial: false,
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let request_id = context_breakdown_requests(&mut replies)[0];
+
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id,
+            result: Err(ContextBreakdownRefusal::Unsupported),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "42.5K / 128K");
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none());
+    assert!(find(&rt, ASIDE_CONTEXT_ERROR_KEY).is_none());
+    assert!(find(&rt, &part_row_key(0)).is_none());
+    assert!(find(&rt, ASIDE_CONTEXT_COMPACT_KEY).is_some());
+
+    // Closing and reopening does not ask again once Unsupported was reported for this session.
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    assert!(context_breakdown_requests(&mut replies).is_empty());
+}
+
+#[test]
+fn prompt_cache_badge_shows_tui_wording_tooltip_and_updates_when_clock_crosses_lapse() {
+    let now = Rc::new(Cell::new(NOW));
+    let lapses_at = NOW + 42_000;
+    let (mut rt, _, _) = open_session(now.clone(), |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 176_000,
+            capacity_tokens: Some(200_000),
+        });
+        snap.session.prompt_cache = Some(PromptCache {
+            lapses_at: SessionTimestamp(lapses_at),
+            written_in: None,
+            written_by: ModelId::new("claude-opus-4-6"),
+            lifetime_ms: Some(300_000),
+            write_price: CacheWritePrice::Default,
+            prompt_limit_tokens: None,
+            lapse_penalty: Some(LapsePenalty::from_nano_usd(380_000_000)),
+            compaction_due_at: None,
+        });
+    });
+
+    // Final stretch: countdown badge + full TUI wording label/tooltip.
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_CACHE_KEY), "0:42");
+    assert_eq!(
+        element(&rt, ASIDE_CONTEXT_CACHE_KEY).label.as_deref(),
+        Some("Prompt cache lapses in 0:42")
+    );
+
+    // Advance by one second: poll detects the changed countdown and redraws 0:41 with no external event.
+    now.set(NOW + 1_000);
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_CACHE_KEY), "0:41");
+
+    // Move clock past lapse: switches to Cold warning badge + TUI lapsed penalty wording.
+    now.set(lapses_at + 1_000);
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_CACHE_KEY), "Cold +~$0.38");
+    assert_eq!(
+        element(&rt, ASIDE_CONTEXT_CACHE_KEY).label.as_deref(),
+        Some("Prompt cache lapsed · next prompt costs ~$0.38 more")
+    );
+}
+
+#[test]
+fn unknown_capacity_shows_token_count_without_fabricated_fill_bar() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, _, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 18_400,
+            capacity_tokens: None,
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_nano_usd(0),
+            is_partial: true,
+        });
+    });
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "18.4K");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_COST_KEY), "Cost\n$0.00");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_KEY).is_none(),
+        "unknown window omits the fill bar rather than fabricating a percentage"
+    );
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "18.4K");
+}
+
+#[test]
+fn closing_aside_shows_band_fallback_pill_and_pressing_it_reopens_aside() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, _, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(1.42).unwrap(),
+            is_partial: false,
+        });
+        snap.own_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.48).unwrap(),
+            is_partial: false,
+        });
+    });
+
+    assert!(rt.state.panes.aside.is_open());
+    assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_none());
+
+    // Close the Aside via the toolbar toggle.
+    press(&mut rt, "aside-toggle");
+    settle(&mut rt);
+    assert!(!rt.state.panes.aside.is_open());
+    assert_eq!(text_of(&rt, BAND_CONTEXT_FILL_KEY), "27%");
+    assert_eq!(text_of(&rt, BAND_CONTEXT_COST_KEY), "$0.48 ($1.42)");
+
+    // Pressing the Band fallback pill reopens the Aside and hides the pill again.
+    press(&mut rt, BAND_CONTEXT_PILL_KEY);
+    settle(&mut rt);
+    assert!(rt.state.panes.aside.is_open());
+    assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_none());
+    assert!(find(&rt, ASIDE_CONTEXT_KEY).is_some());
+}
+
+#[test]
+fn context_fill_change_refreshes_open_details_breakdown() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 50_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let first_req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: first_req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 50_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 50_000,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+            }),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "25%");
+
+    // Server updates context_fill after another turn.
+    let mut updated = rt.state.model.open().snapshot().expect("snapshot").clone();
+    updated.session.context_fill = Some(ContextFill {
+        occupied_tokens: 100_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(updated))),
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "50%");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "100K / 200K");
+    assert_eq!(
+        context_breakdown_requests(&mut replies).len(),
+        1,
+        "stale open Details refreshes breakdown automatically after context_fill changes"
+    );
+}
+
+#[test]
+fn failed_breakdown_shows_error_and_retry_reasks_once() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 40_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let first_req = context_breakdown_requests(&mut replies)[0];
+
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: first_req,
+            result: Err(ContextBreakdownRefusal::Failed(
+                "provider timed out".to_owned(),
+            )),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_ERROR_KEY), "provider timed out");
+    assert!(find(&rt, ASIDE_CONTEXT_RETRY_KEY).is_some());
+
+    press(&mut rt, ASIDE_CONTEXT_RETRY_KEY);
+    settle(&mut rt);
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_some());
+    assert_eq!(context_breakdown_requests(&mut replies).len(), 1);
+}
+
+#[test]
+fn compact_button_in_details_dispatches_session_compact_and_is_hidden_on_subagents() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, reference) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 120_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_COMPACT_KEY);
+    settle(&mut rt);
+    let compacted = asked(&mut replies).into_iter().any(|ask| {
+        matches!(
+            ask,
+            Ask::Model(ClientTransition::CompactSession { session, request })
+                if session == reference && request.instructions.is_none()
+        )
+    });
+    assert!(
+        compacted,
+        "Compact context button dispatches CompactSession"
+    );
+
+    // Subagent sessions omit the Compact context button.
+    let mut sub_snap = rt.state.model.open().snapshot().expect("snapshot").clone();
+    sub_snap.session.parent = Some(shaman_protocol::SessionId::new());
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(sub_snap))),
+    );
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "120K / 200K");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_COMPACT_KEY).is_none(),
+        "subagent sessions omit Compact context"
+    );
+}

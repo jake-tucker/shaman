@@ -519,7 +519,11 @@ impl Window {
                 return Vec::new();
             }
             RuntimeEvent::ContextBreakdownRead { request_id, result } => {
-                self.land_context_breakdown(request_id, result);
+                if self.aside_state.context.expects(request_id) {
+                    let _ = self.aside_state.context.receive(request_id, result);
+                } else {
+                    self.land_context_breakdown(request_id, result);
+                }
                 return Vec::new();
             }
             RuntimeEvent::AttachmentUploaded { paste, descriptor } => {
@@ -916,6 +920,7 @@ impl Window {
             }
             self.diffs.rename_origins(&renames);
             self.dialogs.rename_origins(&renames);
+            self.aside_state.context.rename_origins(&renames);
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);

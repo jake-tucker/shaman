@@ -48,6 +48,8 @@ use crate::transcript::mark;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
+pub(crate) mod context;
+
 /// Each Section the Aside holds, in the order it holds them: its key and its default name.
 pub(crate) const SECTIONS: [(&str, &str); 2] = [
     ("aside-subagents", SUBAGENTS_LABEL),
@@ -168,13 +170,14 @@ impl SectionKind {
     }
 }
 
-/// What the window holds for the Aside's live duration ticks and measured
-/// Section heights.
+/// What the window holds for the Aside's live duration ticks, measured Section
+/// heights, and Context & Cost disclosure state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AsideState {
     pub(crate) ticked_at: Option<f64>,
     pub(crate) shows_live_work: Cell<bool>,
     pub(crate) layout: AsideLayout,
+    pub(crate) context: context::AsideContextState,
 }
 
 impl AsideState {
@@ -309,7 +312,14 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
     } else {
         (window.viewport[1] - crate::window::BAND).max(0.0)
     };
-    let avail = (outer_h - 2.0 * ASIDE_PAD - 2.0 * ASIDE_GAP - ASIDE_RULE_H).max(0.0);
+    let context_el = context::view(window, kit);
+    let context_reserved = if context_el.is_some() {
+        window.aside_state.context.section_h + 2.0 * ASIDE_GAP + ASIDE_RULE_H
+    } else {
+        0.0
+    };
+    let avail =
+        (outer_h - 2.0 * ASIDE_PAD - 2.0 * ASIDE_GAP - ASIDE_RULE_H - context_reserved).max(0.0);
     let need_sub = if layout.subagents_header_h > 0.0 {
         layout.subagents_header_h + SECTION_GAP + layout.subagents_body_h
     } else {
@@ -361,7 +371,16 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> El {
         .on_press_tx(|window: &mut Window, tx: &mut Tx| window.focus_aside(tx))
         .on_key_preview(handle_key)
         // Registers this list container as owning its keyboard so Tab visits it even with macOS Full Keyboard Access off.
-        .on_key(|_: &mut Window, _, _| false)
+        .on_key(|_: &mut Window, _, _| false);
+    if let Some(context_el) = context_el {
+        container = container.child(context_el).child(
+            el().w_full()
+                .h(ASIDE_RULE_H)
+                .fill(kit.c.border_muted)
+                .a11y_hidden(),
+        );
+    }
+    container = container
         .child(subagents_el)
         .child(
             el().w_full()
@@ -1560,6 +1579,9 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    if attached {
+        changed |= context::poll_cache_tick(window, tx);
+    }
     if !attached || !window.aside_state.shows_live_work.get() {
         window.aside_state.ticked_at = None;
         return changed;
@@ -1609,5 +1631,7 @@ impl Window {
     }
 }
 
+#[cfg(test)]
+mod context_tests;
 #[cfg(test)]
 mod tests;

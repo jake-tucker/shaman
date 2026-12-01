@@ -1546,6 +1546,22 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         pose_context_unsupported(w);
     }),
+    // Aside Context & Cost section (collapsed) above Subagents and Changes.
+    ("aside-context", |w| {
+        pose_aside_context(w, AsideContextPose::Collapsed);
+    }),
+    // Aside Context & Cost section with Details expanded, breakdown loaded, and Instructions items open.
+    ("aside-context-open", |w| {
+        pose_aside_context(w, AsideContextPose::Open);
+    }),
+    // Aside Context & Cost section at high occupancy with a lapsed Prompt Cache and cold-prompt penalty.
+    ("aside-context-cold", |w| {
+        pose_aside_context(w, AsideContextPose::HighCold);
+    }),
+    // Band fallback telemetry pill while the Aside is closed.
+    ("aside-context-aside-shut", |w| {
+        pose_aside_context(w, AsideContextPose::AsideShut);
+    }),
 ];
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
@@ -3165,6 +3181,183 @@ fn pose_context_unsupported(window: &mut Window) {
         request_id,
         Err(shaman_client_model::context::ContextBreakdownRefusal::Unsupported),
     );
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AsideContextPose {
+    Collapsed,
+    Open,
+    HighCold,
+    AsideShut,
+}
+
+/// Poses an open Session with Context Fill, own/tree Cost, Subagents, and Changed Files for the
+/// Aside Context & Cost section scenes.
+fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
+    let open_details = pose == AsideContextPose::Open;
+    let high_cold = pose == AsideContextPose::HighCold;
+    let shut_aside = pose == AsideContextPose::AsideShut;
+    attached(window, Platform::current());
+    let mut open = listed(window);
+    let association = fixtures::worktree(fixtures::workspace(), CheckoutKind::Main);
+    open.checkout = Some(association.clone());
+    fixtures::reads_branch(
+        window,
+        &Outlook::Local,
+        &association,
+        "desktop-context-cost",
+    );
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    snapshot.icon = Some(ICON.to_owned());
+    fixtures::settled_conversation(&mut snapshot, 1);
+    let _ = fixtures::worked(&mut snapshot);
+
+    let fill = if high_cold {
+        shaman_protocol::ContextFill {
+            occupied_tokens: 176_000,
+            capacity_tokens: Some(200_000),
+        }
+    } else {
+        shaman_protocol::ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        }
+    };
+    snapshot.session.context_fill = Some(fill);
+    snapshot.total_cost = Some(shaman_protocol::CostTotal {
+        cost: shaman_protocol::Cost::from_usd(if high_cold { 12.64 } else { 1.42 }).unwrap(),
+        is_partial: false,
+    });
+    snapshot.own_cost = Some(shaman_protocol::CostTotal {
+        cost: shaman_protocol::Cost::from_usd(if high_cold { 4.18 } else { 0.48 }).unwrap(),
+        is_partial: false,
+    });
+    if high_cold {
+        let now = window.session_clock.now();
+        snapshot.session.prompt_cache = Some(shaman_protocol::PromptCache {
+            lapses_at: shaman_protocol::SessionTimestamp(now.0.saturating_sub(15_000)),
+            written_in: None,
+            written_by: shaman_protocol::ModelId::new("claude-opus-4-6"),
+            lifetime_ms: Some(300_000),
+            write_price: shaman_protocol::CacheWritePrice::Default,
+            prompt_limit_tokens: None,
+            lapse_penalty: Some(shaman_protocol::LapsePenalty::from_nano_usd(380_000_000)),
+            compaction_due_at: None,
+        });
+    }
+    fixtures::open(window, snapshot);
+
+    let open_ref = SessionReference::new(Outlook::Local, open.id);
+    let scout = fixtures::subagent_session(open.id, "claude", Some("claude-sonnet-4-6"));
+    let verifier = fixtures::subagent_session(open.id, "claude", Some("claude-haiku-4-5"));
+    let tree = shaman_protocol::SubagentTreeSnapshot {
+        revision: shaman_protocol::SubagentTreeRevision::INITIAL,
+        top_level: fixtures::tree_top_level(
+            &open,
+            TITLES[0],
+            false,
+            Some("claude"),
+            Some(shaman_protocol::ActivityStatus::Completed),
+        ),
+        subagents: vec![
+            fixtures::tree_entry(
+                scout.id,
+                open.id,
+                0,
+                "Scout",
+                "Inspect TUI footer metrics",
+                shaman_protocol::ActivityStatus::Completed,
+                Some("claude-sonnet-4-6"),
+            ),
+            fixtures::tree_entry(
+                verifier.id,
+                open.id,
+                1,
+                "Verifier",
+                "Check cost formatting rules",
+                shaman_protocol::ActivityStatus::Completed,
+                Some("claude-haiku-4-5"),
+            ),
+        ],
+        sessions: Vec::new(),
+    };
+    fixtures::subagent_tree(window, open_ref.clone(), tree);
+
+    if open_details {
+        window.aside_state.context.pose_breakdown(
+            open_ref,
+            Some(fill),
+            shaman_protocol::ContextBreakdown {
+                fill,
+                parts: vec![
+                    shaman_protocol::ContextPart {
+                        source: shaman_protocol::ContextSource::SystemPrompt,
+                        tokens: 3_400,
+                        items: Vec::new(),
+                    },
+                    shaman_protocol::ContextPart {
+                        source: shaman_protocol::ContextSource::Instructions,
+                        tokens: 14_800,
+                        items: vec![
+                            shaman_protocol::ContextItem {
+                                label: "AGENTS.md".to_owned(),
+                                tokens: 4_800,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "CONTEXT.md".to_owned(),
+                                tokens: 3_600,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "crates/shaman-desktop/AGENTS.md".to_owned(),
+                                tokens: 2_400,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "docs/adr/0084-shared-model.md".to_owned(),
+                                tokens: 1_500,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "docs/adr/0083-desktop-app.md".to_owned(),
+                                tokens: 1_100,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "docs/agents/domain.md".to_owned(),
+                                tokens: 800,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "docs/agents/issue-tracker.md".to_owned(),
+                                tokens: 600,
+                            },
+                        ],
+                    },
+                    shaman_protocol::ContextPart {
+                        source: shaman_protocol::ContextSource::McpTools,
+                        tokens: 6_000,
+                        items: vec![
+                            shaman_protocol::ContextItem {
+                                label: "shaman/sessions".to_owned(),
+                                tokens: 3_600,
+                            },
+                            shaman_protocol::ContextItem {
+                                label: "github/issues".to_owned(),
+                                tokens: 2_400,
+                            },
+                        ],
+                    },
+                    shaman_protocol::ContextPart {
+                        source: shaman_protocol::ContextSource::Messages,
+                        tokens: 30_000,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: Some(33_000),
+            },
+            Some(1),
+        );
+    }
+
+    if shut_aside {
+        window.panes.aside.set_open(false);
+    }
 }
 
 /// The scene named `name`.

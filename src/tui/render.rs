@@ -104,7 +104,7 @@ use super::{
     theme_picker::ThemePickerRow,
     transcript::{TranscriptModelNames, TranscriptView, client_error_lines, model_display_name},
     unreachable_reason,
-    usage::{compact_cost, compact_count, compact_dollars},
+    usage::compact_count,
     workspace_picker::{WorkspacePickerMenuGeometry, WorkspacePickerRowKind, WorkspaceRow},
     wrapped_text::WrappedText,
 };
@@ -8328,25 +8328,13 @@ fn composer_top_parts(line: Option<ComposerTopLine>, theme: &Theme) -> Vec<SlotT
 /// the composer says it: `penalty` more than it would warm, or, where that
 /// cannot be priced, that it re-reads the whole context.
 fn cold_prompt_cost(penalty: Option<LapsePenalty>) -> String {
-    match penalty {
-        Some(penalty) => format!(
-            "next prompt costs ~{} more",
-            compact_dollars(penalty.nano_usd())
-        ),
-        None => "next prompt re-reads the whole context".to_owned(),
-    }
+    shaman_client_model::context::cold_prompt_cost(penalty)
 }
 
 /// One Cost figure as the footer states it: a known zero only where more may
 /// yet accrue, and unknown Cost never.
 fn footer_cost(total: CostTotal) -> Option<String> {
-    if !total.cost.is_zero() {
-        Some(compact_cost(total.cost))
-    } else if total.is_partial {
-        Some("$0.00".to_owned())
-    } else {
-        None
-    }
+    shaman_client_model::context::displayable_cost(total)
 }
 
 fn working_indicator_line(

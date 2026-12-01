@@ -1,24 +1,8 @@
 //! Compact Usage and Cost presentation shared by Session surfaces.
 
-use crate::protocol::Cost;
-
-pub(super) use shaman_client_model::figures::{compact_count, grouped_count};
-
-pub(super) fn compact_cost(cost: Cost) -> String {
-    compact_dollars(cost.nano_usd())
-}
-
-/// `nano_usd` billionths of a dollar, written as every dollar figure is —
-/// a Cost's, and an estimate that is none — to the cent, its whole dollars'
-/// thousands grouped as [`grouped_count`] groups a count's: `$1,104.00`.
-pub(super) fn compact_dollars(nano_usd: u64) -> String {
-    let cents = format!("{:.2}", Cost::from_nano_usd(nano_usd).as_usd());
-    let (dollars, cents) = cents.split_once('.').unwrap_or((&cents, "00"));
-    let dollars = dollars
-        .parse()
-        .map_or_else(|_| dollars.to_owned(), grouped_count);
-    format!("${dollars}.{cents}")
-}
+pub(super) use shaman_client_model::figures::{
+    compact_cost, compact_count, compact_dollars, grouped_count,
+};
 
 #[cfg(test)]
 mod tests {

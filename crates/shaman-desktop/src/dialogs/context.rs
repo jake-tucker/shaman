@@ -397,7 +397,8 @@ impl Window {
         true
     }
 
-    /// Takes the Server's answer to the open Context Breakdown request, ignoring stale or duplicate responses.
+    /// Takes the Server's answer to the open Context Breakdown dialog request,
+    /// ignoring stale or duplicate responses.
     pub(crate) fn land_context_breakdown(
         &mut self,
         request_id: uuid::Uuid,

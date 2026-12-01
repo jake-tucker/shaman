@@ -76,8 +76,11 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     } else {
         toggle = toggle.help(label);
     }
-    Toolbar::new()
-        .leading(header(window, kit))
+    let mut toolbar = Toolbar::new().leading(header(window, kit));
+    if let Some(pill) = crate::aside::context::band_fallback_pill(window, kit) {
+        toolbar = toolbar.trailing(pill);
+    }
+    toolbar
         .trailing(toggle)
         // The caption buttons Rune draws over the band's trailing end on Windows, kept clear of.
         .trailing(el().key("band-clear").w(controls.trailing).a11y_hidden())

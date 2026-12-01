@@ -5,10 +5,11 @@
 //! Provider cannot attribute its context beside the Session's Context Fill.
 
 use shaman_protocol::{
-    ContextBreakdown, ContextFill, ContextItem, ContextSource, SessionReference,
+    ContextBreakdown, ContextFill, ContextItem, ContextSource, CostTotal, LapsePenalty,
+    PromptCache, SessionReference, SessionSnapshot, SessionTimestamp,
 };
 
-use crate::figures::compact_count;
+use crate::figures::{compact_cost, compact_count, compact_dollars};
 use crate::remotes::RemoteRenames;
 
 /// How many of a source's items are named before the rest are summed into one row.
@@ -178,72 +179,59 @@ impl<Id: Copy + Eq> ContextBreakdownDialog<Id> {
 /// names: the Session's own Context Fill may have been measured under another
 /// Model by the time the answer arrives, so it is never borrowed.
 pub fn rows(breakdown: &ContextBreakdown) -> Vec<ContextRow> {
+    let summary = breakdown_summary(breakdown);
     let capacity = window(breakdown.fill.capacity_tokens);
     let mut rows = vec![
         ContextRow::Fill(fill_text(breakdown.fill, capacity)),
         ContextRow::Blank,
     ];
-    for part in breakdown.parts.iter().filter(|part| part.tokens > 0) {
+    for part in summary.parts {
         rows.push(ContextRow::Part {
-            label: source_label(&part.source).to_owned(),
-            tokens: compact_count(part.tokens),
-            share: capacity.map(|capacity| share(part.tokens, capacity)),
+            label: part.label,
+            tokens: part.tokens,
+            share: part.share,
         });
-        rows.extend(item_rows(&part.items));
+        for item in part.items {
+            rows.push(ContextRow::Item {
+                label: item.label,
+                tokens: item.tokens,
+            });
+        }
     }
-    if let Some(capacity) = capacity {
+    if !summary.capacities.is_empty() {
         rows.push(ContextRow::Blank);
-        let unoccupied = capacity.saturating_sub(breakdown.fill.occupied_tokens);
-        // What is free is what neither fills nor is held back, so it is known
-        // only where the reserve is; otherwise the remainder is only said to
-        // be unoccupied, since some of it may be held back.
-        match breakdown.reserved_tokens {
-            Some(reserved) => {
-                if reserved > 0 {
-                    rows.push(ContextRow::Capacity {
-                        label: "Reserved",
-                        tokens: compact_count(reserved),
-                        share: share(reserved, capacity),
-                    });
-                }
-                let free = unoccupied.saturating_sub(reserved);
-                rows.push(ContextRow::Capacity {
-                    label: "Free",
-                    tokens: compact_count(free),
-                    share: share(free, capacity),
-                });
-            }
-            None => rows.push(ContextRow::Capacity {
-                label: "Unoccupied",
-                tokens: compact_count(unoccupied),
-                share: share(unoccupied, capacity),
-            }),
+        for cap in summary.capacities {
+            rows.push(ContextRow::Capacity {
+                label: cap.label,
+                tokens: cap.tokens,
+                share: cap.share,
+            });
         }
     }
     rows
 }
 
-fn item_rows(items: &[ContextItem]) -> Vec<ContextRow> {
+fn breakdown_items(items: &[ContextItem]) -> Vec<ContextBreakdownItem> {
     let mut items = items
         .iter()
         .filter(|item| item.tokens > 0)
         .collect::<Vec<_>>();
     items.sort_by_key(|item| std::cmp::Reverse(item.tokens));
     let rest = items.split_off(items.len().min(NAMED_ITEMS));
-    let mut rows = items
+    let mut out = items
         .into_iter()
-        .map(|item| ContextRow::Item {
+        .map(|item| ContextBreakdownItem {
             label: item.label.clone(),
             tokens: compact_count(item.tokens),
         })
         .collect::<Vec<_>>();
     if !rest.is_empty() {
-        rows.push(ContextRow::Item {
+        out.push(ContextBreakdownItem {
             label: format!("{} more", rest.len()),
             tokens: compact_count(rest.iter().map(|item| item.tokens).sum()),
         });
     }
-    rows
+    out
 }
 
 fn source_label(source: &ContextSource) -> &str {
@@ -281,11 +269,446 @@ pub fn fill_text(fill: ContextFill, capacity: Option<u64>) -> String {
 /// as the footer's Context Fill does, except that a share too small to round
 /// to one percent still reads as more than nothing.
 fn share(tokens: u64, capacity: u64) -> String {
-    let rounded = (u128::from(tokens) * 100 + u128::from(capacity) / 2) / u128::from(capacity);
+    let rounded = rounded_percent(tokens, capacity);
     if rounded == 0 && tokens > 0 {
         "<1%".to_owned()
     } else {
         format!("{rounded}%")
+    }
+}
+
+fn rounded_percent(tokens: u64, capacity: u64) -> u64 {
+    ((u128::from(tokens) * 100 + u128::from(capacity) / 2) / u128::from(capacity)) as u64
+}
+
+// ---- Structured breakdown summary (for interactive Aside / inspector surfaces) ----
+
+/// One named item (or `"N more"` remainder) under a [`ContextBreakdownPart`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextBreakdownItem {
+    pub label: String,
+    pub tokens: String,
+}
+
+/// One non-empty source inside a [`ContextBreakdownSummary`], carrying both its
+/// raw token count (for proportional segmented bars) and its formatted labels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextBreakdownPart {
+    pub source: ContextSource,
+    pub label: String,
+    pub raw_tokens: u64,
+    pub tokens: String,
+    pub share: Option<String>,
+    pub items: Vec<ContextBreakdownItem>,
+}
+
+/// One window-remainder row (`Reserved`, `Free`, or `Unoccupied`) in a
+/// [`ContextBreakdownSummary`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextBreakdownCapacity {
+    pub label: &'static str,
+    pub tokens: String,
+    pub share: String,
+}
+
+/// Structured projection of a [`ContextBreakdown`], sharing the same naming,
+/// top-five item truncation, and capacity rules as [`rows`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextBreakdownSummary {
+    /// Total occupancy written for the Details `"Total"` line (`54.2K / 200K` or `54.2K`).
+    pub total_text: String,
+    pub reserved_tokens: Option<u64>,
+    pub free_tokens: Option<u64>,
+    pub parts: Vec<ContextBreakdownPart>,
+    pub capacities: Vec<ContextBreakdownCapacity>,
+}
+
+/// Builds a [`ContextBreakdownSummary`] from a Provider's [`ContextBreakdown`].
+pub fn breakdown_summary(breakdown: &ContextBreakdown) -> ContextBreakdownSummary {
+    let capacity = window(breakdown.fill.capacity_tokens);
+    let total_text = total_tokens_text(breakdown.fill);
+    let parts = breakdown
+        .parts
+        .iter()
+        .filter(|part| part.tokens > 0)
+        .map(|part| ContextBreakdownPart {
+            source: part.source.clone(),
+            label: source_label(&part.source).to_owned(),
+            raw_tokens: part.tokens,
+            tokens: compact_count(part.tokens),
+            share: capacity.map(|cap| share(part.tokens, cap)),
+            items: breakdown_items(&part.items),
+        })
+        .collect();
+
+    let mut capacities = Vec::new();
+    let mut free_tokens = None;
+    if let Some(cap) = capacity {
+        let unoccupied = cap.saturating_sub(breakdown.fill.occupied_tokens);
+        // What is free is what neither fills nor is held back, so it is known
+        // only where the reserve is; otherwise the remainder is only said to
+        // be unoccupied, since some of it may be held back.
+        match breakdown.reserved_tokens {
+            Some(reserved) => {
+                if reserved > 0 {
+                    capacities.push(ContextBreakdownCapacity {
+                        label: "Reserved",
+                        tokens: compact_count(reserved),
+                        share: share(reserved, cap),
+                    });
+                }
+                let free = unoccupied.saturating_sub(reserved);
+                free_tokens = Some(free);
+                capacities.push(ContextBreakdownCapacity {
+                    label: "Free",
+                    tokens: compact_count(free),
+                    share: share(free, cap),
+                });
+            }
+            None => {
+                free_tokens = Some(unoccupied);
+                capacities.push(ContextBreakdownCapacity {
+                    label: "Unoccupied",
+                    tokens: compact_count(unoccupied),
+                    share: share(unoccupied, cap),
+                });
+            }
+        }
+    }
+
+    ContextBreakdownSummary {
+        total_text,
+        reserved_tokens: breakdown.reserved_tokens.filter(|r| *r > 0),
+        free_tokens,
+        parts,
+        capacities,
+    }
+}
+
+/// Formats occupancy for the Details `"Total"` line: `54.2K / 200K` when the
+/// window is known, else `54.2K`.
+pub fn total_tokens_text(fill: ContextFill) -> String {
+    let occupied = compact_count(fill.occupied_tokens);
+    match window(fill.capacity_tokens) {
+        Some(cap) => format!("{occupied} / {}", compact_count(cap)),
+        None => occupied,
+    }
+}
+
+// ---- Live Prompt Cache standing (shared by TUI ComposerTop & desktop Aside) ----
+
+/// The longest final stretch before a lapse that is counted down: a minute.
+const FINAL_STRETCH_MS: u64 = 60_000;
+
+/// How long before a pending scheduled Compaction falls due it is counted down: two minutes.
+const COMPACTION_COUNTDOWN_MS: u64 = 120_000;
+
+/// The least Lapse Penalty worth a warning, in billionths of a USD: five cents.
+const LAPSE_PENALTY_FLOOR_NANO_USD: u64 = 50_000_000;
+
+/// What stands above a Session's composer (TUI) or in its Aside telemetry (desktop)
+/// for its Prompt Cache / scheduled Compaction at a moment on the Session clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptCacheLine {
+    /// The Prompt Cache is warm and in its final stretch (`seconds` counted up).
+    LapsesIn { seconds: u64 },
+    /// The Prompt Cache has lapsed, with optional cold-prompt cost penalty.
+    Lapsed { penalty: Option<LapsePenalty> },
+    /// The Prompt Cache is warm under a different Agent Selection than now stands.
+    SelectionChanged { penalty: Option<LapsePenalty> },
+    /// A scheduled Compaction is pending and falls due in `seconds` (counted up).
+    CompactingIn { seconds: u64 },
+}
+
+impl PromptCacheLine {
+    /// Whether this standing warns of a cold-cache read rather than counting down.
+    pub fn is_warning(self) -> bool {
+        matches!(self, Self::Lapsed { .. } | Self::SelectionChanged { .. })
+    }
+
+    /// Full TUI wording for tooltips and single-line banners.
+    pub fn full_text(self) -> String {
+        match self {
+            Self::LapsesIn { seconds } => {
+                format!("Prompt cache lapses in {}", format_countdown(seconds))
+            }
+            Self::Lapsed { penalty } => {
+                format!("Prompt cache lapsed · {}", cold_prompt_cost(penalty))
+            }
+            Self::SelectionChanged { penalty } => format!(
+                "Prompt cache does not cover this selection · {}",
+                cold_prompt_cost(penalty)
+            ),
+            Self::CompactingIn { seconds } => {
+                format!("Compacting in {}", format_countdown(seconds))
+            }
+        }
+    }
+
+    /// Compact badge label for tight spaces like the Aside metadata row or Band pill.
+    pub fn short_badge(self) -> String {
+        match self {
+            Self::LapsesIn { seconds } => format_countdown(seconds),
+            Self::CompactingIn { seconds } => format!("Compact {}", format_countdown(seconds)),
+            Self::Lapsed { penalty } => match penalty {
+                Some(p) => format!("Cold +~{}", compact_dollars(p.nano_usd())),
+                None => "Cold".to_owned(),
+            },
+            Self::SelectionChanged { .. } => "Cache miss".to_owned(),
+        }
+    }
+}
+
+fn format_countdown(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// What the next Prompt pays for reading the context cold, shared by TUI and desktop.
+pub fn cold_prompt_cost(penalty: Option<LapsePenalty>) -> String {
+    match penalty {
+        Some(penalty) => format!(
+            "next prompt costs ~{} more",
+            compact_dollars(penalty.nano_usd())
+        ),
+        None => "next prompt re-reads the whole context".to_owned(),
+    }
+}
+
+/// Prompt Cache reading at one moment on the Session clock, and the next moment
+/// that changes of its own accord.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PromptCacheReading {
+    pub line: Option<PromptCacheLine>,
+    pub changes_at: Option<SessionTimestamp>,
+}
+
+impl PromptCacheReading {
+    pub const QUIET: Self = Self {
+        line: None,
+        changes_at: None,
+    };
+
+    /// Computes the standing of `snapshot`'s Prompt Cache at `now`.
+    /// Quiet for Subagent Sessions and while a Turn is working.
+    pub fn of(snapshot: &SessionSnapshot, now: SessionTimestamp) -> Self {
+        if snapshot.session.is_subagent() || snapshot.working_since().is_some() {
+            return Self::QUIET;
+        }
+        snapshot
+            .session
+            .prompt_cache
+            .as_ref()
+            .map_or(Self::QUIET, |cache| {
+                let selection_changed = snapshot
+                    .selection_changed_since_cache_written()
+                    .unwrap_or(false);
+                Self::of_prompt_cache(cache, selection_changed, now)
+            })
+    }
+
+    fn of_prompt_cache(
+        cache: &PromptCache,
+        selection_changed: bool,
+        now: SessionTimestamp,
+    ) -> Self {
+        let penalty = cache.lapse_penalty;
+        if cache.has_lapsed(now) {
+            return Self {
+                line: worth_warning(penalty).then_some(PromptCacheLine::Lapsed { penalty }),
+                changes_at: None,
+            };
+        }
+        if selection_changed {
+            return if worth_warning(penalty) {
+                Self {
+                    line: Some(PromptCacheLine::SelectionChanged { penalty }),
+                    changes_at: Some(cache.lapses_at),
+                }
+            } else {
+                Self::QUIET
+            };
+        }
+        if let Some(due_at) = cache.compaction_due_at.filter(|due_at| now < *due_at) {
+            if due_at.0 - now.0 <= COMPACTION_COUNTDOWN_MS {
+                let (seconds, changes_at) = counting_down_to(due_at, now);
+                return Self {
+                    line: Some(PromptCacheLine::CompactingIn { seconds }),
+                    changes_at: Some(changes_at),
+                };
+            }
+            let counts_from = SessionTimestamp(due_at.0 - COMPACTION_COUNTDOWN_MS);
+            let lapse = Self::lapse_countdown(cache, now);
+            return Self {
+                changes_at: Some(
+                    lapse
+                        .changes_at
+                        .map_or(counts_from, |at| at.min(counts_from)),
+                ),
+                ..lapse
+            };
+        }
+        Self::lapse_countdown(cache, now)
+    }
+
+    fn lapse_countdown(cache: &PromptCache, now: SessionTimestamp) -> Self {
+        let left = cache.lapses_at.0 - now.0;
+        let stretch = final_stretch_ms(cache);
+        if left > stretch {
+            return Self {
+                line: None,
+                changes_at: Some(SessionTimestamp(cache.lapses_at.0 - stretch)),
+            };
+        }
+        let (seconds, changes_at) = counting_down_to(cache.lapses_at, now);
+        Self {
+            line: Some(PromptCacheLine::LapsesIn { seconds }),
+            changes_at: Some(changes_at),
+        }
+    }
+}
+
+fn counting_down_to(moment: SessionTimestamp, now: SessionTimestamp) -> (u64, SessionTimestamp) {
+    let seconds = (moment.0 - now.0).div_ceil(1_000);
+    (seconds, SessionTimestamp(moment.0 - (seconds - 1) * 1_000))
+}
+
+fn worth_warning(penalty: Option<LapsePenalty>) -> bool {
+    penalty.is_none_or(|penalty| penalty.nano_usd() >= LAPSE_PENALTY_FLOOR_NANO_USD)
+}
+
+fn final_stretch_ms(cache: &PromptCache) -> u64 {
+    cache.lifetime_ms.map_or(FINAL_STRETCH_MS, |lifetime| {
+        (lifetime / 5).min(FINAL_STRETCH_MS)
+    })
+}
+
+// ---- Live Session Context Fill + Cost Telemetry ----
+
+/// Context Fill reading derived from a Session snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextFillReading {
+    pub occupied_tokens: u64,
+    pub capacity_tokens: Option<u64>,
+    /// Whole-number occupancy percentage (halves-up, uncapped), when capacity is known.
+    pub percent: Option<u64>,
+    /// Clamped `0.0..=1.0` fill ratio for bar rendering (`0.0` when capacity is unknown).
+    pub fraction: f32,
+    /// Headline reading: `27%` when capacity is known, else `18.4K`.
+    pub headline: String,
+    /// Value for the Details `"Total"` row: `54.2K / 200K` or `18.4K`.
+    pub total_text: String,
+    /// Compact TUI-style reading: `54.2K (27%)` or `18.4K`.
+    pub compact_text: String,
+}
+
+impl ContextFillReading {
+    pub fn of(fill: ContextFill) -> Self {
+        let capacity = window(fill.capacity_tokens);
+        let percent = capacity.map(|cap| rounded_percent(fill.occupied_tokens, cap));
+        let fraction = capacity.map_or(0.0, |cap| {
+            (fill.occupied_tokens as f32 / cap as f32).clamp(0.0, 1.0)
+        });
+        let occupied = compact_count(fill.occupied_tokens);
+        let headline = match percent {
+            Some(pct) => format!("{pct}%"),
+            None => occupied.clone(),
+        };
+        let total_text = total_tokens_text(fill);
+        let compact_text = match percent {
+            Some(pct) => format!("{occupied} ({pct}%)"),
+            None => occupied,
+        };
+        Self {
+            occupied_tokens: fill.occupied_tokens,
+            capacity_tokens: capacity,
+            percent,
+            fraction,
+            headline,
+            total_text,
+            compact_text,
+        }
+    }
+
+    pub fn is_high(&self) -> bool {
+        self.percent.is_some_and(|p| p >= 75)
+    }
+
+    pub fn is_critical(&self) -> bool {
+        self.percent.is_some_and(|p| p >= 90)
+    }
+}
+
+/// Session Cost reading derived from a Session snapshot (compact TUI form and
+/// plain-English hover tooltip).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionCostReading {
+    /// `$0.48 ($1.42)` when descendants moved the tree total, otherwise `$1.42`.
+    pub compact: String,
+    pub tooltip: String,
+}
+
+impl SessionCostReading {
+    pub fn of(snapshot: &SessionSnapshot) -> Option<Self> {
+        let tree_total = snapshot.total_usage().and_then(|total| {
+            total.cost.map(|cost| CostTotal {
+                cost,
+                is_partial: total.cost_is_partial,
+            })
+        })?;
+        let tree = displayable_cost(tree_total)?;
+        let own_total = snapshot.own_cost;
+        let own = own_total.and_then(displayable_cost);
+        let compact = match &own {
+            Some(own) if *own != tree => format!("{own} ({tree})"),
+            _ => tree.clone(),
+        };
+        let subagents = own_total.and_then(|own_t| {
+            let tree_n = tree_total.cost.nano_usd();
+            let own_n = own_t.cost.nano_usd();
+            (tree_n > own_n && own.as_deref() != Some(tree.as_str()))
+                .then(|| compact_dollars(tree_n - own_n))
+        });
+        let tooltip = match (&own, &subagents) {
+            (Some(own), Some(sub)) => {
+                format!("This session {own} · Subagents {sub} · Total {tree}")
+            }
+            _ => format!("Session cost {tree}"),
+        };
+        Some(Self { compact, tooltip })
+    }
+}
+
+/// One Cost figure as a Session surface states it: a known zero only where more
+/// may yet accrue, and unknown Cost never.
+pub fn displayable_cost(total: CostTotal) -> Option<String> {
+    if !total.cost.is_zero() {
+        Some(compact_cost(total.cost))
+    } else if total.is_partial {
+        Some("$0.00".to_owned())
+    } else {
+        None
+    }
+}
+
+/// Complete live telemetry reading for an open Session (Context Fill, Cost, Prompt Cache).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTelemetry {
+    pub fill: Option<ContextFillReading>,
+    pub cost: Option<SessionCostReading>,
+    pub cache: PromptCacheReading,
+}
+
+impl SessionTelemetry {
+    pub fn of(snapshot: &SessionSnapshot, now: SessionTimestamp) -> Self {
+        Self {
+            fill: snapshot.session.context_fill.map(ContextFillReading::of),
+            cost: SessionCostReading::of(snapshot),
+            cache: PromptCacheReading::of(snapshot, now),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fill.is_none() && self.cost.is_none() && self.cache.line.is_none()
     }
 }
 
@@ -479,5 +902,165 @@ mod tests {
             dialog.view(),
             ContextBreakdownView::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn breakdown_summary_projects_total_parts_top_items_and_capacities() {
+        let breakdown = ContextBreakdown {
+            fill: ContextFill {
+                occupied_tokens: 54_200,
+                capacity_tokens: Some(200_000),
+            },
+            parts: vec![
+                ContextPart {
+                    source: ContextSource::SystemPrompt,
+                    tokens: 3_400,
+                    items: Vec::new(),
+                },
+                ContextPart {
+                    source: ContextSource::Instructions,
+                    tokens: 14_800,
+                    items: vec![
+                        ContextItem {
+                            label: "a.md".to_owned(),
+                            tokens: 4_800,
+                        },
+                        ContextItem {
+                            label: "b.md".to_owned(),
+                            tokens: 3_600,
+                        },
+                        ContextItem {
+                            label: "c.md".to_owned(),
+                            tokens: 2_400,
+                        },
+                        ContextItem {
+                            label: "d.md".to_owned(),
+                            tokens: 1_500,
+                        },
+                        ContextItem {
+                            label: "e.md".to_owned(),
+                            tokens: 1_100,
+                        },
+                        ContextItem {
+                            label: "f.md".to_owned(),
+                            tokens: 800,
+                        },
+                        ContextItem {
+                            label: "g.md".to_owned(),
+                            tokens: 600,
+                        },
+                    ],
+                },
+                ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 0,
+                    items: Vec::new(),
+                },
+            ],
+            reserved_tokens: Some(33_000),
+        };
+        let summary = breakdown_summary(&breakdown);
+        assert_eq!(summary.total_text, "54.2K / 200K");
+        assert_eq!(summary.parts.len(), 2);
+        assert_eq!(summary.parts[0].label, "System prompt");
+        assert_eq!(summary.parts[0].tokens, "3.4K");
+        assert_eq!(summary.parts[0].share.as_deref(), Some("2%"));
+        assert_eq!(summary.parts[1].items.len(), 6);
+        assert_eq!(
+            summary.parts[1].items[5],
+            ContextBreakdownItem {
+                label: "2 more".to_owned(),
+                tokens: "1.4K".to_owned(),
+            }
+        );
+        assert_eq!(summary.reserved_tokens, Some(33_000));
+        assert_eq!(summary.free_tokens, Some(112_800));
+        assert_eq!(summary.capacities.len(), 2);
+        assert_eq!(summary.capacities[0].label, "Reserved");
+        assert_eq!(summary.capacities[1].label, "Free");
+    }
+
+    #[test]
+    fn session_telemetry_reads_fill_own_and_tree_cost_and_prompt_cache_wording() {
+        use crate::fixtures::snapshot;
+        use shaman_protocol::Cost;
+
+        let mut snap = snapshot();
+        assert!(SessionTelemetry::of(&snap, SessionTimestamp(10_000)).is_empty());
+
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(1.42).unwrap(),
+            is_partial: false,
+        });
+        snap.own_cost = Some(CostTotal {
+            cost: Cost::from_usd(0.48).unwrap(),
+            is_partial: false,
+        });
+        snap.session.prompt_cache = Some(PromptCache {
+            lapses_at: SessionTimestamp(50_000),
+            lifetime_ms: Some(300_000),
+            lapse_penalty: Some(LapsePenalty::from_nano_usd(380_000_000)),
+            compaction_due_at: None,
+            written_in: None,
+            written_by: shaman_protocol::ModelId::new("claude-opus-4-6"),
+            write_price: shaman_protocol::CacheWritePrice::Default,
+            prompt_limit_tokens: None,
+        });
+
+        // Final stretch countdown (42s left).
+        let counting = SessionTelemetry::of(&snap, SessionTimestamp(8_000));
+        assert!(!counting.is_empty());
+        let fill = counting.fill.as_ref().unwrap();
+        assert_eq!(fill.headline, "27%");
+        assert_eq!(fill.total_text, "54.2K / 200K");
+        assert!(!fill.is_high());
+
+        let cost = counting.cost.as_ref().unwrap();
+        assert_eq!(cost.compact, "$0.48 ($1.42)");
+        assert_eq!(
+            cost.tooltip,
+            "This session $0.48 · Subagents $0.94 · Total $1.42"
+        );
+
+        let line = counting.cache.line.unwrap();
+        assert!(!line.is_warning());
+        assert_eq!(line.short_badge(), "0:42");
+        assert_eq!(line.full_text(), "Prompt cache lapses in 0:42");
+        assert_eq!(counting.cache.changes_at, Some(SessionTimestamp(9_000)));
+
+        // After lapse: warning + penalty wording.
+        let lapsed = SessionTelemetry::of(&snap, SessionTimestamp(55_000));
+        let line = lapsed.cache.line.unwrap();
+        assert!(line.is_warning());
+        assert_eq!(line.short_badge(), "Cold +~$0.38");
+        assert_eq!(
+            line.full_text(),
+            "Prompt cache lapsed · next prompt costs ~$0.38 more"
+        );
+        assert_eq!(lapsed.cache.changes_at, None);
+
+        // Unknown capacity & partial-zero cost.
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 18_400,
+            capacity_tokens: None,
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_nano_usd(0),
+            is_partial: true,
+        });
+        snap.own_cost = None;
+        snap.session.prompt_cache = None;
+        let sparse = SessionTelemetry::of(&snap, SessionTimestamp(55_000));
+        let fill = sparse.fill.unwrap();
+        assert_eq!(fill.headline, "18.4K");
+        assert_eq!(fill.total_text, "18.4K");
+        assert_eq!(fill.percent, None);
+        let cost = sparse.cost.unwrap();
+        assert_eq!(cost.compact, "$0.00");
+        assert_eq!(cost.tooltip, "Session cost $0.00");
     }
 }
