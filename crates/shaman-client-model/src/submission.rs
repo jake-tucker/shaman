@@ -480,10 +480,16 @@ pub struct QueuedPrompt<'a> {
 }
 
 impl QueuedPrompt<'_> {
-    /// Whether it may be promoted to steer the working Turn: admitted, not a
+    /// Whether a Client offers to steer the working Turn with it: not a
     /// steer already, and bound for a Provider that takes one.
+    pub const fn offers_steer(&self) -> bool {
+        !self.refused && self.provider_steers
+    }
+
+    /// Whether it may be promoted to steer the working Turn now: offered
+    /// one ([`Self::offers_steer`]) and admitted.
     pub const fn steerable(&self) -> bool {
-        self.admitted && !self.refused && self.provider_steers
+        self.admitted && self.offers_steer()
     }
 }
 

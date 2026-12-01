@@ -542,7 +542,7 @@ impl Window {
             }
         }
 
-        // Pictures alone, for a Provider taking none, are refused before they drop.
+        // Images alone, for a Provider taking none, are refused before they drop.
         if images > 0
             && others == 0
             && let Some(refusal) = self.model.image_attachment_refusal()

@@ -8,15 +8,14 @@
 //! sentence.
 
 use shaman_protocol::{
-    Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ManualCompactionRefusal,
-    ModelAvailability, ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue,
-    SessionStatus, TurnStatus,
+    Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ModelAvailability,
+    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, SessionStatus, TurnStatus,
 };
 
 use super::ClientModel;
 use crate::{
     commands::{SemanticCommandId, SemanticReach, descriptor, tui_command_unavailable_message},
-    compaction::{CompactionRefusal, compaction_refusal_text},
+    compaction::compaction_refusal_text,
     model_picker::PostureCycle,
     transcript::Grouping,
 };
@@ -159,12 +158,6 @@ impl ClientModel {
             .open_session_capabilities()?
             .manual_compaction
             .refusal(with_instructions)?;
-        let refusal = match refusal {
-            ManualCompactionRefusal::Unsupported => CompactionRefusal::Unsupported,
-            ManualCompactionRefusal::InstructionsUnsupported => {
-                CompactionRefusal::InstructionsUnsupported
-            }
-        };
         let provider = self.open_session_provider_name();
         Some(compaction_refusal_text(refusal, provider.as_deref()))
     }

@@ -20,10 +20,15 @@ pub(super) fn provider_label(
     kind: Option<ProviderKind>,
     label: &str,
 ) -> String {
-    if show_icons && let Some(icon) = provider_icon(provider, kind) {
-        format!("{icon} {label}")
-    } else {
-        label.to_owned()
+    glyph_label(show_icons, provider_icon(provider, kind), label)
+}
+
+/// `label` led by `glyph`, a Provider's as its Origin's catalog resolved it,
+/// where `show_icons` is on and there is one.
+pub(super) fn glyph_label(show_icons: bool, glyph: Option<char>, label: &str) -> String {
+    match glyph.filter(|_| show_icons) {
+        Some(icon) => format!("{icon} {label}"),
+        None => label.to_owned(),
     }
 }
 

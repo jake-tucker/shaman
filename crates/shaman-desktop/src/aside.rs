@@ -1275,7 +1275,11 @@ fn session_detail_line(
     }
     let mut parts = Vec::new();
     if let Some(provider) = provider {
-        parts.push(picker.display_name_on(&reference.origin, provider));
+        parts.push(
+            picker
+                .display_name_on(&reference.origin, provider)
+                .to_owned(),
+        );
     }
     if let Some(model) = model {
         parts.push(model_named(model).to_owned());

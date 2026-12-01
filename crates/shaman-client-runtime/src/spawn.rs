@@ -6,7 +6,7 @@ use std::{future::Future, path::PathBuf};
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
     attachments::{AttachmentCheckId, PasteId, ThumbnailRequest},
-    compaction::{CompactionRefusal, compaction_refusal_text},
+    compaction::compaction_refusal_text,
     context::ContextBreakdownRefusal,
     directory_browser::DirectoryListingId,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
@@ -26,13 +26,13 @@ use shaman_managed_client::{
 use shaman_protocol::{
     Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
     ApprovalId, ApprovalOutcome, AttachmentId, CheckoutRemovalTarget, CompactSessionRequest,
-    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ModelCatalog, MoveOutcome,
-    MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId, QuestionnaireId,
-    QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest, RemoveCheckoutResult,
-    ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem,
-    SessionReference, SessionSnapshot, SettingMutation, SkillCatalog, SkillCatalogRequest,
-    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
-    ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
+    CreateSessionRequest, Decision, InsightsQuery, ListDirectoryRequest, ManualCompactionRefusal,
+    ModelCatalog, MoveOutcome, MoveSessionRequest, Outlook, PrepareCheckoutResult, PromptId,
+    QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, RemoveCheckoutRequest,
+    RemoveCheckoutResult, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
+    SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SkillCatalog,
+    SkillCatalogRequest, UpdateAgentSelectionRequest, UpdateApprovalPostureRequest,
+    UsageMetricsQuery, ViewSessionOperationId, ViewSessionRequest, WorkspaceId, WorkspaceListing,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -1043,10 +1043,10 @@ pub(crate) fn compaction_refusal(error: &anyhow::Error) -> String {
             "A subagent's context is compacted only when its provider chooses to".to_owned()
         }
         SessionErrorCode::CompactionUnsupported => {
-            compaction_refusal_text(CompactionRefusal::Unsupported, None)
+            compaction_refusal_text(ManualCompactionRefusal::Unsupported, None)
         }
         SessionErrorCode::CompactionInstructionsUnsupported => {
-            compaction_refusal_text(CompactionRefusal::InstructionsUnsupported, None)
+            compaction_refusal_text(ManualCompactionRefusal::InstructionsUnsupported, None)
         }
         _ => refusal.message.clone(),
     }

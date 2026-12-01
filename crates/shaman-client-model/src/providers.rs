@@ -46,6 +46,12 @@ pub fn floor_display_name(provider: &ProviderId) -> Option<&'static str> {
     }
 }
 
+/// What `provider` is called where no catalog in hand names it: a Native
+/// Provider's own name, else its identifier.
+pub fn name_without_catalog(provider: &ProviderId) -> &str {
+    floor_display_name(provider).unwrap_or(provider.as_str())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

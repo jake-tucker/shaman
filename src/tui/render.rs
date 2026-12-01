@@ -60,7 +60,7 @@ use super::{
     model_picker::SelectionPart,
     onboarding::OwnServer,
     pair_back::{self, OfferFix, PairBackOption, PickerRow},
-    provider_icons::provider_label,
+    provider_icons::glyph_label,
     relay_overlay::{ListNote, RelaySurface, serve_through_status},
     rename_dialog::RenameGeometry,
     serve_overlay::{
@@ -6770,9 +6770,9 @@ fn render_landing(
     // the footer. Carry submission errors in the footer to keep input usable.
     let footer_error = state
         .model
-        .composer_line()
+        .composer_notice()
         .filter(|_| area.height == MINIMUM_TERMINAL_HEIGHT);
-    let context = match footer_error {
+    let context = match &footer_error {
         Some(error) => vec![SlotText::new(
             format!("Error: {error}"),
             theme.form_field.invalid,
@@ -6806,7 +6806,7 @@ fn render_landing(
     );
     let error = state
         .model
-        .composer_line()
+        .composer_notice()
         .filter(|_| footer_error.is_none());
     let error_height = u16::from(error.is_some());
     let workspace_height = 1;
@@ -7315,10 +7315,10 @@ fn render_session_surface(
     }
     let usage = session_footer_metrics_text(snapshot, content_width)
         .map(|text| SlotText::new(text, theme.text.subdued));
-    let agent = if let Some(error) = state.model.composer_line() {
+    let agent = if let Some(error) = state.model.composer_notice() {
         vec![SlotText::new(
             session_footer_error(
-                error,
+                &error,
                 &agent_selection_context(state, ResponsiveDetail::CoreOnly),
                 usage.as_ref().map_or(usize::from(content_width), |usage| {
                     usize::from(content_width).saturating_sub(usage.text.width() + 2)
@@ -8077,10 +8077,9 @@ fn agent_selection_readings(
             // The Provider's glyph leads the detailed summary, as part of the
             // Provider it stands for.
             SelectionPart::Provider => (
-                provider_label(
+                glyph_label(
                     show_icons,
-                    &selection.provider,
-                    state.model_picker.provider_kind(&selection.provider),
+                    state.model.composer_agent_reading().provider_glyph,
                     &reading.text,
                 ),
                 SemanticCommandId::ModelList,

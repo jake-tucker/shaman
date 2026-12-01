@@ -21,7 +21,7 @@ use shaman_protocol::{
 
 use crate::{
     matching::fuzzy_matches,
-    providers::{floor_capabilities, floor_display_name},
+    providers::{floor_capabilities, name_without_catalog},
     remotes::RemoteRenames,
     working::model_named,
 };
@@ -1310,21 +1310,34 @@ impl ModelPicker {
     }
 
     /// The catalog `origin`'s Server last gave for `provider`, if one is in
-    /// hand.
+    /// hand. For the Outlook the picker looks at, the list it shows stands
+    /// in front of the cache while it is open, since it holds what the
+    /// listing it asked for merged in, and behind it while closed; any other
+    /// Origin has only its cache.
     fn listed_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<&ProviderModels> {
-        let open = (self.open && &self.outlook == origin)
-            .then(|| {
-                self.providers
-                    .iter()
-                    .find(|candidate| &candidate.provider == provider)
-            })
-            .flatten();
-        open.or_else(|| {
-            self.cached_providers
-                .get(origin)?
+        fn find<'p>(
+            providers: &'p [ProviderModels],
+            provider: &ProviderId,
+        ) -> Option<&'p ProviderModels> {
+            providers
                 .iter()
                 .find(|candidate| &candidate.provider == provider)
-        })
+        }
+        let shown = || {
+            (&self.outlook == origin)
+                .then(|| find(&self.providers, provider))
+                .flatten()
+        };
+        let cached = || {
+            self.cached_providers
+                .get(origin)
+                .and_then(|providers| find(providers, provider))
+        };
+        if self.open {
+            shown().or_else(cached)
+        } else {
+            cached().or_else(shown)
+        }
     }
 
     /// What `provider` on `origin` can do, as that Origin's catalog declares
@@ -1357,10 +1370,10 @@ impl ModelPicker {
 
     /// What `provider` on `origin` is called: its catalog's name for it, else
     /// a Native Provider's own name, else its identifier.
-    pub fn display_name_on(&self, origin: &Outlook, provider: &ProviderId) -> String {
+    pub fn display_name_on<'a>(&'a self, origin: &Outlook, provider: &'a ProviderId) -> &'a str {
         self.listed_on(origin, provider).map_or_else(
-            || floor_display_name(provider).map_or_else(|| provider.to_string(), ToOwned::to_owned),
-            |catalog| catalog.display_name.clone(),
+            || name_without_catalog(provider),
+            |catalog| catalog.display_name.as_str(),
         )
     }
 
@@ -1470,9 +1483,10 @@ impl ModelPicker {
         defaults.next().is_none().then_some(model)
     }
 
+    /// What `provider` is called on the Outlook the picker looks at, as
+    /// [`Self::display_name_on`] names it.
     pub fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
-        self.listed_provider(provider)
-            .map_or(provider.as_str(), |candidate| &candidate.display_name)
+        self.display_name_on(&self.outlook, provider)
     }
 
     pub fn model_display_name(&self, provider: &ProviderId, model: &ModelId) -> String {
@@ -1635,23 +1649,7 @@ impl ModelPicker {
     }
 
     fn listed_provider(&self, provider: &ProviderId) -> Option<&ProviderModels> {
-        let cached = || {
-            self.cache()
-                .iter()
-                .find(|candidate| &candidate.provider == provider)
-        };
-        if self.open {
-            self.providers
-                .iter()
-                .find(|candidate| &candidate.provider == provider)
-                .or_else(cached)
-        } else {
-            cached().or_else(|| {
-                self.providers
-                    .iter()
-                    .find(|candidate| &candidate.provider == provider)
-            })
-        }
+        self.listed_on(&self.outlook, provider)
     }
 
     fn listed_model(&self, key: &ModelKey) -> Option<&ModelDescriptor> {

@@ -2805,11 +2805,10 @@ impl TuiState {
     }
 
     /// Whether the working Subagent `subagent` may be stopped on its own from
-    /// its Subagent Picker row. A brokered one always may: Shaman runs it on a
-    /// Provider actor of its own (ADR 0035). A native one may where the open
-    /// Session's Provider offers stopping one of its Subagents on its own —
-    /// read off the Session's own settled Selection, because the native
-    /// Subagents on offer run under it whatever Selection edit may be pending.
+    /// its Subagent Picker row: one of the Sessions a Sidekick has a hand in
+    /// always may, and a Subagent of the open Session may as the shared
+    /// model's rule says (brokered, or its Provider stopping one alone as its
+    /// Origin's catalog declares).
     pub(super) fn subagent_stop_offered(&self, subagent: &SessionReference) -> bool {
         // A Session a Sidekick has a hand in is a top-level Session of its
         // own, which may always be interrupted — on a Remote, through it.
@@ -2819,30 +2818,10 @@ impl TuiState {
         {
             return true;
         }
-        if self
-            .reference_in_current_origin(subagent.session_id)
+        self.reference_in_current_origin(subagent.session_id)
             .as_ref()
-            != Some(subagent)
-        {
-            return false;
-        }
-        let subagent = subagent.session_id;
-        let Some(snapshot) = self
-            .model
-            .open()
-            .projection()
-            .map(|session| session.snapshot())
-        else {
-            return false;
-        };
-        let brokered = working_subagents(snapshot)
-            .iter()
-            .any(|working| working.session_id == subagent && working.brokered);
-        brokered
-            || self
-                .model
-                .open_session_capabilities()
-                .is_some_and(|capabilities| capabilities.supports_subagent_stop)
+            == Some(subagent)
+            && self.model.entry_offers_stop(subagent)
     }
 
     fn composer_down_is_inert(&self) -> bool {

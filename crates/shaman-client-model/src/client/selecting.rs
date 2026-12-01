@@ -51,16 +51,25 @@ impl ClientModel {
     /// names it.
     pub fn open_session_provider_name(&self) -> Option<String> {
         let (origin, provider) = self.open_session_provider()?;
-        Some(self.model_picker.display_name_on(origin, provider))
+        Some(
+            self.model_picker
+                .display_name_on(origin, provider)
+                .to_owned(),
+        )
     }
 
     /// The Provider the composer in view writes to, beside the Origin whose
-    /// catalog speaks for it: the open Session's, or the one a Session begun
-    /// on the Landing would begin with.
+    /// catalog speaks for it: the routed Session's, once it has hydrated, or
+    /// the one a Session begun on the Landing would begin with. A Session on
+    /// its way has no Provider known yet, so none is answered for its draft,
+    /// rather than the Landing's.
     pub(crate) fn provider_in_view(&self) -> Option<(Outlook, ProviderId)> {
-        if self.open.reference().is_some() {
+        if let Some(route) = self.open.route() {
             return self
                 .open_session_provider()
+                .filter(|(origin, _)| {
+                    self.open.reference() == Some(route) && *origin == &route.origin
+                })
                 .map(|(origin, provider)| (origin.clone(), provider.clone()));
         }
         self.worktree_provider()
@@ -96,19 +105,10 @@ impl ClientModel {
         let Some(session) = self.open.reference().cloned() else {
             let outlook = self.outlook.clone();
             self.clear_mismatched_landing_posture(&outlook, Some(&selection));
-            let held_before = self.held_images_warning();
-            let ask = self.selections.choose_for_landing(selection);
             // Turning to a Provider that takes no images leaves the draft's
-            // images where they are, saying why it will not send; turning
-            // back takes the warning away.
-            match self.held_images_warning() {
-                Some(warning) => self.say(warning),
-                None if held_before.is_some() && self.composer_line() == held_before.as_deref() => {
-                    self.clear_composer_line();
-                }
-                None => {}
-            }
-            return ask;
+            // images where they are, under the standing warning
+            // `composer_notice` reads; turning back takes it away.
+            return self.selections.choose_for_landing(selection);
         };
         self.submissions.clear_line();
         self.selections.choose_for_session(session, selection)

@@ -2022,8 +2022,11 @@ fn activity_line_named(
 ) -> String {
     let provider_name = |provider: &shaman_protocol::ProviderId| {
         picker
-            .map(|picker| picker.provider_display_name(provider).to_owned())
-            .unwrap_or_else(|| provider.to_string())
+            .map_or_else(
+                || shaman_client_model::providers::name_without_catalog(provider),
+                |picker| picker.provider_display_name(provider),
+            )
+            .to_owned()
     };
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     match activity {

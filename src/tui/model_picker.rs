@@ -87,17 +87,21 @@ pub(super) struct ModelPicker {
 pub(in crate::tui) struct CatalogNames<'a>(&'a HashMap<Outlook, Vec<ProviderModels>>);
 
 impl<'a> CatalogNames<'a> {
+    /// What `outlook`'s catalog lists for `provider`.
+    fn listed(&self, outlook: &Outlook, provider: &ProviderId) -> Option<&'a ProviderModels> {
+        self.0
+            .get(outlook)?
+            .iter()
+            .find(|candidate| &candidate.provider == provider)
+    }
+
     /// Which kind of Provider `outlook`'s catalog says `provider` is.
     pub(in crate::tui) fn kind(
         &self,
         outlook: &Outlook,
         provider: &ProviderId,
     ) -> Option<ProviderKind> {
-        self.0
-            .get(outlook)?
-            .iter()
-            .find(|candidate| &candidate.provider == provider)?
-            .kind
+        self.listed(outlook, provider)?.kind
     }
 
     /// What `outlook`'s catalog calls `provider`.
@@ -106,10 +110,7 @@ impl<'a> CatalogNames<'a> {
         outlook: &Outlook,
         provider: &ProviderId,
     ) -> Option<&'a str> {
-        self.0
-            .get(outlook)?
-            .iter()
-            .find(|candidate| &candidate.provider == provider)
+        self.listed(outlook, provider)
             .map(|candidate| candidate.display_name.as_str())
     }
 
@@ -334,13 +335,6 @@ impl ModelPicker {
     /// The Provider's name as the user reads it, from whichever catalog the
     /// picker has heard — the live list first, then the cache. A Provider no
     /// catalog has named yet goes by its wire identifier, the only name known.
-    /// Which kind of Provider the current Outlook's catalog says `provider`
-    /// is.
-    pub(super) fn provider_kind(&self, provider: &ProviderId) -> Option<ProviderKind> {
-        self.listed_provider(provider)
-            .and_then(|candidate| candidate.kind)
-    }
-
     pub(super) fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
         self.listed_provider(provider)
             .map_or(provider.as_str(), |candidate| &candidate.display_name)

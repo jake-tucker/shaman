@@ -167,9 +167,10 @@ impl ClientModel {
             return nothing;
         }
         // A draft holding an image its Provider takes none of keeps it, and
-        // waits for the reader to remove it or choose another Provider.
-        if let Some(warning) = self.held_images_warning() {
-            self.say(warning);
+        // waits for the reader to remove it or choose another Provider: the
+        // standing warning says so, with nothing said over it.
+        if self.held_images_warning().is_some() {
+            self.clear_composer_line();
             return nothing;
         }
         // New-Worktree preparation has the Server rebind what the Landing's

@@ -240,9 +240,11 @@ impl Default for TreeState {
 }
 
 /// The Providers Shaman ships that can stop one working Subagent of theirs
-/// alone, leaving the rest of the Session running: what the TUI reads from
-/// each runtime's own declaration, which a phone, holding no runtime, holds
-/// here. A test holds it to those declarations.
+/// alone, leaving the rest of the Session running. The TUI and the desktop app
+/// read this off each Origin's Model Catalog, falling back on the floor
+/// `shaman-client-model` keeps for a catalog naming no capabilities; a phone
+/// holds that floor here until it reads the catalog too. A test holds it to
+/// that floor.
 pub(crate) const STOPS_A_SUBAGENT_ALONE: [&str; 2] = ["claude", "codex"];
 
 /// Said on a working Subagent's entry, which its swipe stops.

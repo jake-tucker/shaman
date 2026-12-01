@@ -14,10 +14,10 @@ use crate::{
     client::AvailabilityContext,
     commands::SemanticCommandId,
     draft::DraftKey,
-    entrance::{ClientTransition, ReaderAct},
+    entrance::{ClientEvent, ClientTransition, ReaderAct},
     fixtures::{
-        acp, act, hear_catalog, holding, land, listed, model, on_provider, open_on, snapshot,
-        submit, turn, write,
+        acp, act, apply, hear_catalog, holding, land, listed, model, on_provider, open_on,
+        snapshot, submit, turn, write,
     },
     keys::{ComposerAct, ComposerButton},
 };
@@ -201,11 +201,15 @@ fn a_landing_turned_to_a_provider_taking_no_images_keeps_its_image_and_will_not_
         .expect("the start is a span");
 
     choose(&mut model, "gemini");
-    let warning = "Gemini takes no images: remove the image or choose another provider to send";
-    assert_eq!(model.composer_line(), Some(warning));
+    let warning = "Gemini takes no images; remove the image or switch provider";
+    let notice = |model: &ClientModel| model.composer_notice().map(|notice| notice.into_owned());
+    assert_eq!(notice(&model).as_deref(), Some(warning));
+    // Something said over it goes, and the warning stands again.
+    model.say("Something else");
+    assert_eq!(notice(&model).as_deref(), Some("Something else"));
     let refused = submit(&mut model, PromptDelivery::Steer);
     assert_eq!(refused.transition, ClientTransition::Continue);
-    assert_eq!(model.composer_line(), Some(warning));
+    assert_eq!(notice(&model).as_deref(), Some(warning));
     assert_eq!(
         model
             .drafts()
@@ -215,14 +219,55 @@ fn a_landing_turned_to_a_provider_taking_no_images_keeps_its_image_and_will_not_
         "the image stays in the draft"
     );
 
+    // Removing the image takes the warning with it.
+    let mut removed = model.clone();
+    removed
+        .drafts_mut()
+        .draft_mut(DraftKey::Landing)
+        .demote_attachments(|_| true);
+    assert_eq!(notice(&removed), None);
+
     // Turning back takes the warning away, and the draft sends.
     choose(&mut model, "codex");
-    assert_eq!(model.composer_line(), None);
-    assert!(model.held_images_warning().is_none());
+    assert_eq!(notice(&model), None);
     assert!(matches!(
         submit(&mut model, PromptDelivery::Steer).transition,
         ClientTransition::CreateSession { .. }
     ));
+}
+
+/// While the Session a route names is on its way, its draft goes to a
+/// Provider not yet known: none is named for it, least of all the Landing's.
+#[test]
+fn a_session_still_loading_takes_its_draft_for_no_providers_but_its_own() {
+    let mut model = model();
+    hear_local(
+        &mut model,
+        declaring(|c| c.supports_image_attachments = false),
+    );
+    choose(&mut model, "gemini");
+    assert!(model.image_attachment_refusal().is_some());
+
+    let session = on_provider(snapshot(), "codex");
+    let target = model.in_outlook(session.session.id);
+    act(
+        &mut model,
+        ReaderAct::OpenSession(target, crate::fixtures::moment()),
+    );
+    assert!(model.open().is_loading());
+    assert_eq!(model.image_attachment_refusal(), None);
+    assert_eq!(model.capabilities_in_view(), None);
+
+    apply(
+        &mut model,
+        ClientEvent::SessionAttached {
+            snapshot: Box::new(session.clone()),
+            moment: crate::fixtures::moment(),
+        },
+    );
+    assert!(!model.open().is_loading());
+    assert_eq!(model.image_attachment_refusal(), None);
+    assert!(model.capabilities_in_view().is_some());
 }
 
 #[test]

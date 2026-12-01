@@ -337,12 +337,17 @@ fn line(window: &Window, kit: &Kit) -> El {
         .role("status")
         .live_region(LiveRegion::Polite);
     // An interrupt armed, or held for the Session a claim asked for, says so in the model's words, whatever the button
-    // stands for; otherwise the model's own line.
+    // stands for; otherwise the model's own line, or the warning standing over a draft its Provider can't take.
     let said = window
         .model
         .interrupt_armed_said(STOP_KEY, window.model.sessions_beneath_working())
         .or_else(|| window.model.interrupt_requested_said())
-        .or_else(|| window.model.composer_line().map(str::to_owned));
+        .or_else(|| {
+            window
+                .model
+                .composer_notice()
+                .map(std::borrow::Cow::into_owned)
+        });
     if let Some(said) = said {
         region = region.child(
             text(said)
