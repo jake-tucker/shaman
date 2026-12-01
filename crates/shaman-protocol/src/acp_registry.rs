@@ -94,10 +94,9 @@ pub struct RegistryInstall {
     pub id: ProviderId,
     pub name: String,
     pub version: String,
+    /// The channel it was installed through, which every update keeps to
+    /// unless the user names another.
     pub channel: AcpChannel,
-    /// Whether the user chose the channel, which an update then keeps to,
-    /// rather than it being the one preferred when it was installed.
-    pub channel_pinned: bool,
     /// Whether a `binary` install's archive was checked against the digest
     /// the Registry published for it: false where it published none. `None`
     /// for a package a toolchain fetches, which Shaman downloads nothing of.
@@ -110,7 +109,8 @@ pub struct RegistryInstall {
 }
 
 /// What an install or an update from the ACP Registry asks for: a channel,
-/// where the user names one over the one preferred or the one kept to.
+/// where the user names one over the one preferred or the one kept to. The
+/// channel installed through is kept to by every update after.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RegistryInstallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]

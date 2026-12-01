@@ -1,57 +1,49 @@
 //! The ACP Registry as the Server's operations reach it: browsing it, and
 //! installing, updating and uninstalling the Providers installed from it.
-//! Browsing, installing and updating are [`AcpInstalls`]' alone; uninstalling
-//! is decided here, since it also takes the Provider away from the Sessions on
-//! it and edits the Config Document.
+//! Browsing and updating are [`AcpInstalls`]' alone; installing and
+//! uninstalling are decided here, since each also edits the Config Document,
+//! and uninstalling takes the Provider away from the Sessions on it.
 
 use crate::{
-    protocol::{AcpProviderPin, ProviderId, ProviderSource, SettingMutation},
+    protocol::{
+        AcpProviderPin, ProviderId, ProviderSource, RegistryInstall, RegistryInstallRequest,
+        SettingMutation,
+    },
     provider::{AcpInstalls, InstallRefusal},
     settings::SettingsMutationError,
 };
 
 use super::SessionOperations;
 
-/// Why an uninstall was refused.
+/// Why an install or uninstall from the ACP Registry was refused, or did not
+/// finish.
 #[allow(
     dead_code,
-    reason = "the loopback provider routes (#930) browse, install, update and uninstall through \
-              these; until they land only tests do"
+    reason = "the loopback provider routes (#930) answer an install's or uninstall's refusal \
+              through this; until they land only tests do"
 )]
 #[derive(Debug)]
-pub(crate) enum UninstallRefusal {
-    /// Another install, update or uninstall of the Provider is under way.
-    Busy { provider: ProviderId },
-    /// The Provider is not installed from the Registry.
-    NotInstalled { provider: ProviderId },
-    /// A Session on the Provider is Working.
-    Working { provider: ProviderId },
-    /// What is installed could not be forgotten.
+pub(crate) enum RegistryRefusal {
+    /// What is installed refused it.
     Installs(InstallRefusal),
-    /// The install is gone, but its `enabled` pin could not be taken out of the
-    /// Config Document.
+    /// A Session on the Provider is Working, so it is not uninstalled.
+    Working { provider: ProviderId },
+    /// The install changed, but its `enabled` pin could not be changed in the
+    /// Config Document to match.
     Settings(SettingsMutationError),
 }
 
-impl std::fmt::Display for UninstallRefusal {
+impl std::fmt::Display for RegistryRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy { provider } => InstallRefusal::Busy {
-                provider: provider.clone(),
-            }
-            .fmt(formatter),
-            Self::NotInstalled { provider } => InstallRefusal::NotInstalled {
-                provider: provider.clone(),
-            }
-            .fmt(formatter),
+            Self::Installs(refusal) => refusal.fmt(formatter),
             Self::Working { provider } => write!(
                 formatter,
                 "a session of {provider} is working; uninstall it once that has finished"
             ),
-            Self::Installs(refusal) => refusal.fmt(formatter),
             Self::Settings(error) => write!(
                 formatter,
-                "it was uninstalled, but Shaman's settings could not be updated: {error}"
+                "it was changed, but Shaman's settings could not be updated to match: {error}"
             ),
         }
     }
@@ -68,36 +60,62 @@ impl SessionOperations {
         &self.acp_installs
     }
 
+    /// Installs `provider` from the ACP Registry and turns it on: a
+    /// `provider.<id>.enabled: false` pin is taken out of the Config Document,
+    /// since installing is the user's word that they want it.
+    pub(crate) async fn install_registry_provider(
+        &self,
+        provider: &ProviderId,
+        request: RegistryInstallRequest,
+    ) -> Result<RegistryInstall, RegistryRefusal> {
+        let installed = self
+            .acp_installs
+            .install(provider, request)
+            .await
+            .map_err(RegistryRefusal::Installs)?;
+        let pinned_off = self
+            .settings
+            .borrow()
+            .settings
+            .acp_provider(provider)
+            .and_then(|pinned| pinned.enabled)
+            == Some(false);
+        if pinned_off {
+            self.unpin_enabled(provider).await?;
+        }
+        Ok(installed)
+    }
+
     /// Uninstalls `provider`, installed from the ACP Registry, unless a Session
     /// on it is Working: it is withdrawn, so a Session idle on it lets its
     /// process go and whatever another source offers under its ID runs in its
-    /// place; its record and its files go; and where nothing defines it by hand,
-    /// its `provider.<id>.enabled` pin is taken out of the Config Document, so
-    /// uninstalling never leaves the same ID found on `PATH` switched on
-    /// unasked. Its other pins, and the Sessions it ran, stay.
+    /// place; its record goes, and every version nothing runs from; and where
+    /// nothing defines it by hand, its `provider.<id>.enabled` pin is taken out
+    /// of the Config Document, so uninstalling never leaves the same ID found
+    /// on `PATH` switched on unasked. Its other pins, and the Sessions it ran,
+    /// stay.
     pub(crate) async fn uninstall_registry_provider(
         &self,
         provider: &ProviderId,
-    ) -> Result<(), UninstallRefusal> {
+    ) -> Result<(), RegistryRefusal> {
         let held = self
             .acp_installs
             .hold(provider)
-            .map_err(|_| UninstallRefusal::Busy {
-                provider: provider.clone(),
-            })?;
+            .map_err(RegistryRefusal::Installs)?;
         if !self.acp_installs.is_installed(provider) {
-            return Err(UninstallRefusal::NotInstalled {
+            return Err(RegistryRefusal::Installs(InstallRefusal::NotInstalled {
                 provider: provider.clone(),
-            });
+            }));
         }
         self.provider_removals
             .withdraw_unless_working(ProviderSource::Registry, provider)
-            .map_err(|working| UninstallRefusal::Working {
+            .map_err(|working| RegistryRefusal::Working {
                 provider: working.provider,
             })?;
         self.acp_installs
             .forget(&held)
-            .map_err(UninstallRefusal::Installs)?;
+            .await
+            .map_err(RegistryRefusal::Installs)?;
         drop(held);
         let pins_enabled_alone = self
             .settings
@@ -106,14 +124,19 @@ impl SessionOperations {
             .acp_provider(provider)
             .is_some_and(|pinned| pinned.launch.is_none() && pinned.enabled.is_some());
         if pins_enabled_alone {
-            self.change_setting(SettingMutation::ProviderAcp {
-                provider: provider.clone(),
-                pin: AcpProviderPin::Enabled(None),
-            })
-            .await
-            .map_err(UninstallRefusal::Settings)?;
+            self.unpin_enabled(provider).await?;
         }
         Ok(())
+    }
+
+    async fn unpin_enabled(&self, provider: &ProviderId) -> Result<(), RegistryRefusal> {
+        self.change_setting(SettingMutation::ProviderAcp {
+            provider: provider.clone(),
+            pin: AcpProviderPin::Enabled(None),
+        })
+        .await
+        .map(drop)
+        .map_err(RegistryRefusal::Settings)
     }
 }
 
@@ -122,7 +145,8 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::time::{Duration, timeout};
 
-    use super::UninstallRefusal;
+    use super::RegistryRefusal;
+    use crate::provider::InstallRefusal;
     use crate::{
         protocol::{
             AgentSelection, CreateSessionRequest, ExecutionDirectory, InitialPrompt, ModelId,
@@ -133,11 +157,18 @@ mod tests {
 
     const DEADLINE: Duration = Duration::from_secs(20);
 
+    /// An absolute command for a definition by hand, as each platform spells one.
+    const MANUAL_COMMAND: &str = if cfg!(windows) {
+        "C:\\manual\\bin\\acp.exe"
+    } else {
+        "/opt/manual/bin/acp"
+    };
+
     /// A package install as `acp-providers.json` records it.
     fn package(name: &str) -> Value {
         json!({
-            "name": name, "version": "1.0.0", "channel": "npx",
-            "command": "npx", "args": ["--yes", format!("{name}@1.0.0")],
+            "name": name, "version": "1.0.0",
+            "installed": { "channel": "npx", "package": format!("{name}@1.0.0") },
         })
     }
 
@@ -192,13 +223,13 @@ mod tests {
     }
 
     async fn spawn(config: ServerConfig) -> RunningServer {
+        spawn_with(config, ServerTimings::default()).await
+    }
+
+    async fn spawn_with(config: ServerConfig, timings: ServerTimings) -> RunningServer {
         timeout(
             DEADLINE,
-            crate::server::spawn_with_providers_and_timings(
-                config,
-                Vec::new(),
-                ServerTimings::default(),
-            ),
+            crate::server::spawn_with_providers_and_timings(config, Vec::new(), timings),
         )
         .await
         .expect("the Server starts in time")
@@ -216,7 +247,7 @@ mod tests {
             json!({ "provider": {
                 "tool": { "enabled": true, "displayName": "My tool", "permissions": "dontAsk" },
                 "busy": { "enabled": true },
-                "manual": { "enabled": true, "acp": { "command": "/opt/manual/bin/acp" } },
+                "manual": { "enabled": true, "acp": { "command": MANUAL_COMMAND } },
             } }),
         );
         let data_dir = config.data_dir().to_owned();
@@ -259,7 +290,7 @@ mod tests {
             .unwrap();
         let refused = operations.uninstall_registry_provider(&id("busy")).await;
         assert!(
-            matches!(refused, Err(UninstallRefusal::Working { .. })),
+            matches!(refused, Err(RegistryRefusal::Working { .. })),
             "{refused:?}"
         );
         assert!(operations.acp_installs().is_installed(&id("busy")));
@@ -297,9 +328,72 @@ mod tests {
 
         let refused = operations.uninstall_registry_provider(&id("tool")).await;
         assert!(
-            matches!(refused, Err(UninstallRefusal::NotInstalled { .. })),
+            matches!(
+                refused,
+                Err(RegistryRefusal::Installs(
+                    InstallRefusal::NotInstalled { .. }
+                ))
+            ),
             "{refused:?}"
         );
+        timeout(DEADLINE, server.shutdown())
+            .await
+            .expect("the Server stops in time")
+            .expect("the Server stops");
+    }
+
+    /// Serves `manifest` as the ACP Registry's, on loopback, answering its base URL.
+    async fn serve_manifest(manifest: Value) -> String {
+        let app = axum::Router::new().route(
+            "/registry.json",
+            axum::routing::get(move || {
+                let manifest = manifest.clone();
+                async move { axum::Json(manifest) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    #[tokio::test]
+    async fn installing_turns_on_a_provider_the_user_pinned_off() {
+        let base = serve_manifest(json!({ "version": "1.0.0", "agents": [{
+            "id": "gemini", "name": "Gemini CLI", "version": "0.71.1", "description": "d",
+            "distribution": { "npx": { "package": "@google/gemini-cli@0.71.1", "args": ["--acp"] } },
+        }] }))
+        .await;
+        let (home, config) = Home::new(
+            json!({}),
+            json!({ "provider": { "gemini": { "enabled": false, "displayName": "Gemini" } } }),
+        );
+        let timings = ServerTimings::default().with_acp_registry(
+            crate::provider::AcpRegistryAccess::default()
+                .for_loopback_fixtures()
+                .with_registry_urls(
+                    format!("{base}/registry.json"),
+                    format!("{base}/quarantine.json"),
+                )
+                .with_toolchain_lookup(std::sync::Arc::new(|_| true)),
+        );
+        let server = spawn_with(config, timings).await;
+        let operations = server.operations();
+        let installed = operations
+            .install_registry_provider(&id("gemini"), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(installed.version, "0.71.1");
+        assert_eq!(
+            home.document()["provider"]["gemini"],
+            json!({ "displayName": "Gemini" }),
+            "only the pin turning it off goes"
+        );
+        let settings = operations.settings.borrow().settings.clone();
+        let runtime = operations.registry.runtime(&id("gemini")).unwrap();
+        assert!(runtime.is_enabled(&settings));
         timeout(DEADLINE, server.shutdown())
             .await
             .expect("the Server stops in time")

@@ -1926,9 +1926,12 @@ async fn start(
     // any Session resumes, and what no install needs any longer is swept now
     // and as each retired runtime is let go. The Registry itself is read only
     // when asked for, never here.
-    let acp_installs = crate::provider::AcpInstalls::builder(config.data_dir(), registry.clone())
-        .with_access(timings.acp_registry.clone())
-        .build();
+    let acp_installs = crate::provider::AcpInstalls::new(
+        config.data_dir(),
+        registry.clone(),
+        timings.acp_registry.clone(),
+        timings.clock.clone(),
+    );
     acp_installs.adopt_installed();
     acp_installs.sweep_as_runtimes_are_let_go(provider_shutdown_rx.clone());
     let attachment_store = crate::attachments::AttachmentStore::new(repository.clone());

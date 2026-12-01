@@ -100,9 +100,10 @@ pub(crate) use provider_detection::ProviderDetection;
 pub(crate) use provider_removals::ProviderRemovals;
 #[allow(
     unused_imports,
-    reason = "the loopback provider routes (#930) answer an uninstall's refusal through this"
+    reason = "the loopback provider routes (#930) answer an install's or uninstall's refusal \
+              through this"
 )]
-pub(crate) use registry_installs::UninstallRefusal;
+pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};

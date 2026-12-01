@@ -24,12 +24,13 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use super::{
-    AcpInstalls, InstallRefusal, Platform, Updated,
+    AcpInstalls, AcpRegistryAccess, InstallRefusal, Platform, Updated,
     manifest::{Arch, Os},
     unpack::{UnpackFailure, fixtures, fixtures::Item},
 };
 use crate::{
-    protocol::{AcpChannel, ProviderId, ProviderSource, RegistryInstallRequest},
+    clock::{ManualClock, ServerClock},
+    protocol::{AcpChannel, ProviderId, ProviderSource, RegistryInstall, RegistryInstallRequest},
     provider::{AcpProvider, ProviderRegistry, ProviderRuntime},
 };
 
@@ -55,9 +56,9 @@ struct Cdn {
 }
 
 impl Cdn {
-    fn set_manifest(&self, agents: Value, etag: &str) {
+    fn set_manifest(&self, entries: Value, etag: &str) {
         *self.manifest.lock().unwrap() =
-            json!({ "version": "1.0.0", "agents": agents, "extensions": [] });
+            json!({ "version": "1.0.0", "agents": entries, "extensions": [] });
         *self.etag.lock().unwrap() = Some(format!("\"{etag}\""));
     }
 
@@ -112,6 +113,33 @@ async fn file(State(cdn): State<Arc<Cdn>>, uri: Uri) -> Response {
     }
 }
 
+/// The access installs read a mock CDN at `base` with, finding the toolchains `toolchains`
+/// names installed.
+fn access_over(base: &str, toolchains: &Arc<Mutex<Vec<&'static str>>>) -> AcpRegistryAccess {
+    let toolchains = toolchains.clone();
+    AcpRegistryAccess::default()
+        .for_loopback_fixtures()
+        .with_registry_urls(
+            format!("{base}/registry.json"),
+            format!("{base}/quarantine.json"),
+        )
+        .with_fetch_timeout(Duration::from_secs(5))
+        .with_download_timeout(Duration::from_secs(5))
+        .with_platform(Some(PLATFORM))
+        .with_toolchain_lookup(Arc::new(move |toolchain| {
+            toolchains.lock().unwrap().contains(&toolchain)
+        }))
+}
+
+fn registry() -> ProviderRegistry {
+    ProviderRegistry::launching_acp_with(
+        Vec::new(),
+        Arc::new(|provider| {
+            Arc::new(crate::provider::AcpRuntime::new(provider)) as Arc<dyn ProviderRuntime>
+        }),
+    )
+}
+
 /// A Server's ACP installs over a mock CDN, in a data directory of their own.
 struct Fixture {
     cdn: Arc<Cdn>,
@@ -120,14 +148,12 @@ struct Fixture {
     registry: ProviderRegistry,
     installs: AcpInstalls,
     toolchains: Arc<Mutex<Vec<&'static str>>>,
+    clock: ServerClock,
+    hand: ManualClock,
 }
 
 impl Fixture {
     async fn new() -> Self {
-        Self::with_ttl(Duration::from_secs(300)).await
-    }
-
-    async fn with_ttl(ttl: Duration) -> Self {
         let cdn = Arc::new(Cdn::default());
         let app = Router::new()
             .route("/registry.json", get(manifest))
@@ -140,14 +166,15 @@ impl Fixture {
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let data_dir = tempfile::tempdir().unwrap();
-        let registry = ProviderRegistry::launching_acp_with(
-            Vec::new(),
-            Arc::new(|provider| {
-                Arc::new(crate::provider::AcpRuntime::new(provider)) as Arc<dyn ProviderRuntime>
-            }),
-        );
+        let registry = registry();
         let toolchains = Arc::new(Mutex::new(vec!["npx", "uvx"]));
-        let installs = Self::installs_over(&base, data_dir.path(), &registry, &toolchains, ttl);
+        let (clock, hand) = ServerClock::manual();
+        let installs = AcpInstalls::new(
+            data_dir.path(),
+            registry.clone(),
+            access_over(&base, &toolchains),
+            clock.clone(),
+        );
         Self {
             cdn,
             base,
@@ -155,48 +182,35 @@ impl Fixture {
             registry,
             installs,
             toolchains,
+            clock,
+            hand,
         }
     }
 
-    fn installs_over(
-        base: &str,
-        data_dir: &Path,
+    /// The access the fixture's installs read the mock CDN with.
+    fn access(&self) -> AcpRegistryAccess {
+        access_over(&self.base, &self.toolchains)
+    }
+
+    /// Installs over the fixture's data directory and CDN, hosted by `registry`, reading what
+    /// the data directory holds now.
+    fn installs_with(
+        &self,
         registry: &ProviderRegistry,
-        toolchains: &Arc<Mutex<Vec<&'static str>>>,
-        ttl: Duration,
+        access: impl FnOnce(AcpRegistryAccess) -> AcpRegistryAccess,
     ) -> AcpInstalls {
-        let toolchains = toolchains.clone();
-        AcpInstalls::builder(data_dir, registry.clone())
-            .for_loopback_fixtures()
-            .with_registry_urls(
-                format!("{base}/registry.json"),
-                format!("{base}/quarantine.json"),
-            )
-            .with_cache_ttl(ttl)
-            .with_fetch_timeout(Duration::from_secs(5))
-            .with_download_timeout(Duration::from_secs(5))
-            .with_platform(Some(PLATFORM))
-            .with_toolchain_lookup(Arc::new(move |toolchain| {
-                toolchains.lock().unwrap().contains(&toolchain)
-            }))
-            .build()
+        AcpInstalls::new(
+            self.data_dir.path(),
+            registry.clone(),
+            access(self.access()),
+            self.clock.clone(),
+        )
     }
 
     /// Another Server's installs over the same data directory and CDN, as after a restart.
     fn restarted(&self) -> (ProviderRegistry, AcpInstalls) {
-        let registry = ProviderRegistry::launching_acp_with(
-            Vec::new(),
-            Arc::new(|provider| {
-                Arc::new(crate::provider::AcpRuntime::new(provider)) as Arc<dyn ProviderRuntime>
-            }),
-        );
-        let installs = Self::installs_over(
-            &self.base,
-            self.data_dir.path(),
-            &registry,
-            &self.toolchains,
-            Duration::from_secs(300),
-        );
+        let registry = registry();
+        let installs = self.installs_with(&registry, |access| access);
         (registry, installs)
     }
 
@@ -204,12 +218,12 @@ impl Fixture {
         format!("{}/files/{name}", self.base)
     }
 
+    fn providers_dir(&self) -> PathBuf {
+        self.data_dir.path().join("acp-providers")
+    }
+
     fn version_dir(&self, id: &str, version: &str) -> PathBuf {
-        self.data_dir
-            .path()
-            .join("acp-providers")
-            .join(id)
-            .join(version)
+        self.providers_dir().join(id).join(version)
     }
 
     /// A `binary` entry for this platform whose archive the CDN serves, with its digest.
@@ -256,11 +270,22 @@ impl Fixture {
         })
     }
 
+    /// A `binary` entry holding one executable, `./tool`.
+    fn tool(&self, id: &str, version: &str) -> Value {
+        self.binary_entry(
+            id,
+            version,
+            "a.tar.gz",
+            fixtures::tar_gz(&[Item::File("tool", PROGRAM)]),
+            "./tool",
+        )
+    }
+
     fn id(id: &str) -> ProviderId {
         ProviderId::new(id.to_owned())
     }
 
-    async fn install(&self, id: &str) -> Result<crate::protocol::RegistryInstall, InstallRefusal> {
+    async fn install(&self, id: &str) -> Result<RegistryInstall, InstallRefusal> {
         self.installs
             .install(&Self::id(id), RegistryInstallRequest::default())
             .await
@@ -270,7 +295,7 @@ impl Fixture {
         &self,
         id: &str,
         channel: AcpChannel,
-    ) -> Result<crate::protocol::RegistryInstall, InstallRefusal> {
+    ) -> Result<RegistryInstall, InstallRefusal> {
         self.installs
             .install(
                 &Self::id(id),
@@ -287,11 +312,36 @@ impl Fixture {
             .await
     }
 
-    fn hosted_command(&self, id: &str) -> Option<String> {
+    async fn update_through(
+        &self,
+        id: &str,
+        channel: AcpChannel,
+    ) -> Result<Updated, InstallRefusal> {
+        self.installs
+            .update(
+                &Self::id(id),
+                RegistryInstallRequest {
+                    channel: Some(channel),
+                },
+            )
+            .await
+    }
+
+    /// Serves `entries` as a newer manifest, read afresh.
+    async fn publish(&self, entries: Value, etag: &str) {
+        self.cdn.set_manifest(entries, etag);
+        self.installs.catalog(true).await.unwrap();
+    }
+
+    fn hosted(&self, id: &str) -> Option<AcpProvider> {
         self.registry
             .launches_in_use()
             .into_iter()
-            .find(|provider: &AcpProvider| provider.id().as_str() == id)
+            .find(|provider| provider.id().as_str() == id)
+    }
+
+    fn hosted_command(&self, id: &str) -> Option<String> {
+        self.hosted(id)
             .map(|provider| provider.command().to_string_lossy().into_owned())
     }
 
@@ -299,6 +349,21 @@ impl Fixture {
         let text = std::fs::read(self.data_dir.path().join("acp-providers.json")).unwrap();
         serde_json::from_slice(&text).unwrap()
     }
+
+    /// Whether `id` is recorded nowhere.
+    fn recorded_or_none(&self, id: &str) -> bool {
+        let path = self.data_dir.path().join("acp-providers.json");
+        !path.exists() || self.recorded()["providers"].get(id).is_none()
+    }
+}
+
+fn names(path: &Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -336,6 +401,7 @@ async fn the_registry_is_read_lazily_kept_five_minutes_and_asked_again_condition
     let first = fixture.installs.catalog(false).await.unwrap();
     assert!(!first.stale);
     assert_eq!(first.entries.len(), 1);
+    fixture.hand.advance(Duration::from_secs(299));
     let again = fixture.installs.catalog(false).await.unwrap();
     assert_eq!(again.fetched_at_millis, first.fetched_at_millis);
     assert_eq!(
@@ -344,12 +410,21 @@ async fn the_registry_is_read_lazily_kept_five_minutes_and_asked_again_condition
         "within five minutes nothing is asked again"
     );
 
-    fixture.installs.catalog(true).await.unwrap();
+    fixture.hand.advance(Duration::from_secs(2));
+    let expired = fixture.installs.catalog(false).await.unwrap();
     assert_eq!(fixture.cdn.manifest_reads.load(Ordering::SeqCst), 2);
     assert_eq!(
         fixture.cdn.not_modified.load(Ordering::SeqCst),
         1,
-        "a refresh asks with the ETag it has"
+        "past five minutes it is asked again with the ETag it has"
+    );
+    assert!(expired.fetched_at_millis > first.fetched_at_millis);
+
+    fixture.installs.catalog(true).await.unwrap();
+    assert_eq!(
+        fixture.cdn.manifest_reads.load(Ordering::SeqCst),
+        3,
+        "a refresh asks at once"
     );
 
     let cache: Value = serde_json::from_slice(
@@ -361,19 +436,30 @@ async fn the_registry_is_read_lazily_kept_five_minutes_and_asked_again_condition
 }
 
 #[tokio::test]
-async fn an_expired_cache_is_asked_again_and_a_changed_manifest_replaces_it() {
-    let fixture = Fixture::with_ttl(Duration::ZERO).await;
+async fn a_changed_manifest_replaces_what_was_kept() {
+    let fixture = Fixture::new().await;
     fixture
         .cdn
         .set_manifest(json!([npx_entry("gemini", "1.0.0")]), "v1");
     fixture.installs.catalog(false).await.unwrap();
-    fixture.installs.catalog(false).await.unwrap();
-    assert_eq!(fixture.cdn.not_modified.load(Ordering::SeqCst), 1);
     fixture
         .cdn
         .set_manifest(json!([npx_entry("gemini", "2.0.0")]), "v2");
-    let catalog = fixture.installs.catalog(false).await.unwrap();
+    let catalog = fixture.installs.catalog(true).await.unwrap();
     assert_eq!(catalog.entries[0].version, "2.0.0");
+}
+
+#[tokio::test]
+async fn a_manifest_past_its_bound_is_not_read() {
+    let fixture = Fixture::new().await;
+    let installs = fixture.installs_with(&fixture.registry, |access| {
+        access.with_most_manifest_bytes(1024)
+    });
+    let padded = (0..64)
+        .map(|index| npx_entry(&format!("p{index}"), "1.0.0"))
+        .collect::<Vec<_>>();
+    fixture.cdn.set_manifest(json!(padded), "v1");
+    assert!(installs.catalog(false).await.is_err());
 }
 
 #[tokio::test]
@@ -399,9 +485,9 @@ async fn offline_the_registry_last_read_is_offered_stale_and_cold_it_is_an_error
 
     // A Server started afresh offers what its predecessor read.
     let (_registry, restarted) = fixture.restarted();
-    let stale = restarted.catalog(false).await.unwrap();
+    let kept = restarted.catalog(false).await.unwrap();
     assert!(
-        !stale.stale,
+        !kept.stale,
         "within five minutes the cache is trusted as it is"
     );
     let stale = restarted.catalog(true).await.unwrap();
@@ -457,6 +543,8 @@ async fn the_catalog_hides_native_counterparts_and_aliases_and_marks_what_cannot
     let mut musl_only = npx_entry("musl-only", "1.0.0");
     musl_only["distribution"] = json!({ "binary": { "linux-x86_64-musl": {
         "archive": "https://example.test/a.tar.gz", "cmd": "./a" } } });
+    let mut musl_or_npx = npx_entry("musl-or-npx", "1.0.0");
+    musl_or_npx["distribution"]["binary"] = musl_only["distribution"]["binary"].clone();
     let mut aliased = npx_entry("opencode-v2", "1.0.0");
     aliased["name"] = json!("OpenCode (legacy ID)");
     let mut copilot = npx_entry("copilot-mirror", "1.0.0");
@@ -472,6 +560,7 @@ async fn the_catalog_hides_native_counterparts_and_aliases_and_marks_what_cannot
             npx_entry("opencode", "1.0.0"),
             mac_only,
             musl_only,
+            musl_or_npx,
         ]),
         "v1",
     );
@@ -483,12 +572,18 @@ async fn the_catalog_hides_native_counterparts_and_aliases_and_marks_what_cannot
         .collect::<Vec<_>>();
     assert_eq!(
         listed,
-        [("opencode", true), ("mac-only", false), ("musl-only", true)],
-        "a glibc Linux runs a musl build where there is no other"
+        [
+            ("opencode", true),
+            ("mac-only", false),
+            ("musl-only", false),
+            ("musl-or-npx", true)
+        ],
+        "a glibc Linux runs no musl build"
     );
     let mac_only = &catalog.entries[1];
     assert!(mac_only.available_channels.is_empty());
     assert_eq!(mac_only.default_channel, None);
+    assert_eq!(catalog.entries[3].default_channel, Some(AcpChannel::Npx));
 
     for hidden in ["codex-acp", "opencode-v2", "copilot-mirror"] {
         assert_eq!(
@@ -513,22 +608,11 @@ async fn a_musl_linux_never_installs_a_glibc_build() {
         musl: true,
         ..PLATFORM
     };
-    let installs = AcpInstalls::builder(fixture.data_dir.path(), fixture.registry.clone())
-        .for_loopback_fixtures()
-        .with_registry_urls(
-            format!("{}/registry.json", fixture.base),
-            format!("{}/quarantine.json", fixture.base),
-        )
-        .with_platform(Some(musl))
-        .build();
-    let entry = fixture.binary_entry(
-        "glibc",
-        "1.0.0",
-        "a.tar.gz",
-        fixtures::tar_gz(&[Item::File("a", PROGRAM)]),
-        "./a",
-    );
-    fixture.cdn.set_manifest(json!([entry]), "v1");
+    let installs =
+        fixture.installs_with(&fixture.registry, |access| access.with_platform(Some(musl)));
+    fixture
+        .cdn
+        .set_manifest(json!([fixture.tool("glibc", "1.0.0")]), "v1");
     let catalog = installs.catalog(false).await.unwrap();
     assert!(!catalog.entries[0].platform_supported);
     assert_eq!(
@@ -547,24 +631,63 @@ async fn a_legacy_alias_already_installed_stays_listed() {
     std::fs::write(
         fixture.data_dir.path().join("acp-providers.json"),
         json!({ "providers": { "opencode-v2": {
-            "name": "OpenCode (legacy ID)", "version": "1.0.0", "channel": "npx",
-            "command": "npx", "args": ["--yes", "opencode@1.0.0"],
+            "name": "OpenCode (legacy ID)", "version": "1.0.0",
+            "installed": { "channel": "npx", "package": "opencode@1.0.0" },
         } } })
         .to_string(),
     )
     .unwrap();
-    fixture.installs.adopt_installed();
+    let (registry, installs) = fixture.restarted();
+    installs.adopt_installed();
+    assert!(registry.runtime(&Fixture::id("opencode-v2")).is_some());
     let mut aliased = npx_entry("opencode-v2", "1.0.1");
     aliased["name"] = json!("OpenCode (legacy ID)");
     fixture.cdn.set_manifest(json!([aliased]), "v1");
-    let catalog = fixture.installs.catalog(false).await.unwrap();
+    let catalog = installs.catalog(false).await.unwrap();
     assert_eq!(catalog.entries.len(), 1);
     assert_eq!(
         catalog.entries[0].installed_version.as_deref(),
         Some("1.0.0")
     );
-    let installed = fixture.installs.installed();
+    let installed = installs.installed();
     assert_eq!(installed[0].update_available.as_deref(), Some("1.0.1"));
+}
+
+#[tokio::test]
+async fn an_unreadable_record_of_installs_is_never_taken_for_none() {
+    let fixture = Fixture::new().await;
+    fixture
+        .cdn
+        .set_manifest(json!([fixture.tool("tool", "1.0.0")]), "v1");
+    fixture.install("tool").await.unwrap();
+    let record = fixture.data_dir.path().join("acp-providers.json");
+    std::fs::write(&record, b"{ not json").unwrap();
+    std::fs::create_dir_all(fixture.providers_dir().join("tool").join(".staging-left")).unwrap();
+
+    let (registry, restarted) = fixture.restarted();
+    restarted.adopt_installed();
+    assert!(
+        registry.hosted().is_empty(),
+        "nothing unreadable is offered"
+    );
+    restarted.sweep();
+    assert_eq!(
+        names(&fixture.providers_dir().join("tool")),
+        [".staging-left", "1.0.0"],
+        "nothing is swept while what is installed is unreadable"
+    );
+    let refused = restarted
+        .install(&Fixture::id("tool"), RegistryInstallRequest::default())
+        .await;
+    assert!(
+        matches!(refused, Err(InstallRefusal::InstallsUnreadable { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read(&record).unwrap(),
+        b"{ not json",
+        "nothing overwrote it"
+    );
 }
 
 #[tokio::test]
@@ -596,12 +719,11 @@ async fn every_archive_format_installs_into_its_version_directory() {
             fixture.hosted_command("tool").as_deref(),
             Some(command.to_string_lossy().as_ref())
         );
-        let leftovers =
-            std::fs::read_dir(fixture.data_dir.path().join("acp-providers").join("tool"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect::<Vec<_>>();
-        assert_eq!(leftovers, ["1.2.3"], "{archive} leaves no staging behind");
+        assert_eq!(
+            names(&fixture.providers_dir().join("tool")),
+            ["1.2.3"],
+            "{archive} leaves no staging behind"
+        );
     }
 }
 
@@ -624,8 +746,8 @@ async fn a_raw_executable_installs_through_a_windows_command_path() {
         .join("sigit.exe");
     assert_eq!(std::fs::read(&command).unwrap(), PROGRAM);
     assert_eq!(
-        fixture.recorded()["providers"]["sigit"]["command"],
-        "dist/sigit.exe"
+        fixture.recorded()["providers"]["sigit"]["installed"],
+        json!({ "channel": "binary", "executable": "dist/sigit.exe", "checksum_verified": true })
     );
 }
 
@@ -641,6 +763,14 @@ async fn a_download_is_verified_when_a_digest_is_published_and_marked_unverified
         bytes.clone(),
         "./tool",
         Some(&wrong),
+    );
+    let blank = fixture.serve_binary(
+        "blank",
+        "1.0.0",
+        "a.tar.gz",
+        bytes.clone(),
+        "./tool",
+        Some(" "),
     );
     let unverified = fixture.serve_binary(
         "unverified",
@@ -661,7 +791,7 @@ async fn a_download_is_verified_when_a_digest_is_published_and_marked_unverified
     );
     fixture
         .cdn
-        .set_manifest(json!([tampered, unverified, verified]), "v1");
+        .set_manifest(json!([tampered, blank, unverified, verified]), "v1");
 
     assert_eq!(
         fixture.install("tampered").await,
@@ -670,19 +800,16 @@ async fn a_download_is_verified_when_a_digest_is_published_and_marked_unverified
     assert!(!fixture.version_dir("tampered", "1.0.0").exists());
     assert!(fixture.hosted_command("tampered").is_none());
     assert!(fixture.recorded_or_none("tampered"));
+    assert_eq!(
+        fixture.install("blank").await,
+        Err(InstallRefusal::MalformedChecksum),
+        "a blank digest fails closed"
+    );
 
     let unverified = fixture.install("unverified").await.unwrap();
     assert_eq!(unverified.checksum_verified, Some(false));
     let verified = fixture.install("verified").await.unwrap();
     assert_eq!(verified.checksum_verified, Some(true));
-}
-
-impl Fixture {
-    /// Whether `id` is recorded nowhere.
-    fn recorded_or_none(&self, id: &str) -> bool {
-        let path = self.data_dir.path().join("acp-providers.json");
-        !path.exists() || self.recorded()["providers"].get(id).is_none()
-    }
 }
 
 #[tokio::test]
@@ -708,8 +835,21 @@ async fn an_archive_escaping_its_directory_installs_nothing() {
         ]),
         "./tool",
     );
-    fixture.cdn.set_manifest(json!([slip, link]), "v1");
-    for id in ["slip", "link"] {
+    let chain = fixture.binary_entry(
+        "chain",
+        "1.0.0",
+        "a.zip",
+        fixtures::zip(&[
+            Item::Symlink("d/l", ".."),
+            Item::Symlink("d/l/d/l/up", "../.."),
+            Item::Symlink("f", "up/victim.txt"),
+            Item::File("d/l/f", b"pwned"),
+            Item::File("tool", PROGRAM),
+        ]),
+        "./tool",
+    );
+    fixture.cdn.set_manifest(json!([slip, link, chain]), "v1");
+    for id in ["slip", "link", "chain"] {
         let refused = fixture.install(id).await;
         assert!(
             matches!(
@@ -721,29 +861,56 @@ async fn an_archive_escaping_its_directory_installs_nothing() {
         assert!(!fixture.version_dir(id, "1.0.0").exists());
         assert!(fixture.recorded_or_none(id));
     }
-    assert!(
-        !fixture
-            .data_dir
-            .path()
-            .join("acp-providers")
-            .join("escaped")
-            .exists()
+    assert!(!fixture.providers_dir().join("escaped").exists());
+    assert!(!fixture.providers_dir().join("victim.txt").exists());
+}
+
+#[tokio::test]
+async fn an_archive_expanding_past_its_bounds_installs_nothing() {
+    let fixture = Fixture::new().await;
+    let installs = fixture.installs_with(&fixture.registry, |access| {
+        access.with_unpack_bounds(1024 * 1024, 100, Duration::from_secs(30))
+    });
+    let zeros = vec![0_u8; 8 * 1024 * 1024];
+    let bomb = fixture.binary_entry(
+        "bomb",
+        "1.0.0",
+        "a.tar.gz",
+        fixtures::tar_gz(&[Item::File("tool", PROGRAM), Item::File("zeros", &zeros)]),
+        "./tool",
     );
+    fixture.cdn.set_manifest(json!([bomb]), "v1");
+    assert_eq!(
+        installs
+            .install(&Fixture::id("bomb"), RegistryInstallRequest::default())
+            .await,
+        Err(InstallRefusal::Unpack(UnpackFailure::TooLarge(1024 * 1024)))
+    );
+    assert!(!fixture.version_dir("bomb", "1.0.0").exists());
 }
 
 #[tokio::test]
 async fn an_installer_package_or_a_download_not_over_https_is_refused() {
     let fixture = Fixture::new().await;
     let installer = fixture.binary_entry("dmg", "1.0.0", "a.dmg", PROGRAM.to_vec(), "./tool");
+    let xz = fixture.binary_entry("xz", "1.0.0", "a.tar.xz", PROGRAM.to_vec(), "./tool");
     let mut insecure =
         fixture.binary_entry("insecure", "1.0.0", "a.tar.gz", PROGRAM.to_vec(), "./tool");
     insecure["distribution"]["binary"][TARGET]["archive"] =
         json!("http://cdn.example.test/a.tar.gz");
-    fixture.cdn.set_manifest(json!([installer, insecure]), "v1");
+    fixture
+        .cdn
+        .set_manifest(json!([installer, xz, insecure]), "v1");
     assert_eq!(
         fixture.install("dmg").await,
         Err(InstallRefusal::Unpack(UnpackFailure::Installer(
             ".dmg".to_owned()
+        )))
+    );
+    assert_eq!(
+        fixture.install("xz").await,
+        Err(InstallRefusal::Unpack(UnpackFailure::UnsupportedArchive(
+            ".tar.xz".to_owned()
         )))
     );
     assert!(matches!(
@@ -755,16 +922,10 @@ async fn an_installer_package_or_a_download_not_over_https_is_refused() {
 #[tokio::test]
 async fn a_registry_env_is_stripped_of_reserved_variables_before_it_is_recorded() {
     let fixture = Fixture::new().await;
-    let binary = fixture.binary_entry(
-        "tool",
-        "1.0.0",
-        "a.tar.gz",
-        fixtures::tar_gz(&[Item::File("tool", PROGRAM)]),
-        "./tool",
+    fixture.cdn.set_manifest(
+        json!([fixture.tool("tool", "1.0.0"), npx_entry("gemini", "1.0.0")]),
+        "v1",
     );
-    fixture
-        .cdn
-        .set_manifest(json!([binary, npx_entry("gemini", "1.0.0")]), "v1");
     fixture.install("tool").await.unwrap();
     fixture.install("gemini").await.unwrap();
     let recorded = fixture.recorded();
@@ -783,9 +944,11 @@ async fn a_package_install_checks_its_toolchain_and_records_the_pinned_package()
     let mut uvx = npx_entry("fast", "0.10.66");
     uvx["distribution"] =
         json!({ "uvx": { "package": "fast-agent-acp==0.10.66", "args": ["-x"] } });
+    let mut injected = npx_entry("injected", "1.0.0");
+    injected["distribution"]["npx"]["package"] = json!("--registry=https://evil.test");
     fixture
         .cdn
-        .set_manifest(json!([npx_entry("gemini", "0.71.1"), uvx]), "v1");
+        .set_manifest(json!([npx_entry("gemini", "0.71.1"), uvx, injected]), "v1");
     fixture.toolchains.lock().unwrap().clear();
 
     let missing = fixture.install("gemini").await.unwrap_err();
@@ -802,67 +965,65 @@ async fn a_package_install_checks_its_toolchain_and_records_the_pinned_package()
     assert!(fixture.recorded_or_none("gemini"));
 
     *fixture.toolchains.lock().unwrap() = vec!["npx", "uvx"];
+    assert_eq!(
+        fixture.install("injected").await,
+        Err(InstallRefusal::MalformedPackage {
+            package: "--registry=https://evil.test".to_owned()
+        })
+    );
     let installed = fixture.install("gemini").await.unwrap();
     assert_eq!(installed.channel, AcpChannel::Npx);
     assert_eq!(installed.checksum_verified, None);
     fixture.install("fast").await.unwrap();
     let recorded = fixture.recorded();
-    assert_eq!(recorded["providers"]["gemini"]["command"], "npx");
     assert_eq!(
-        recorded["providers"]["gemini"]["args"],
-        json!(["--yes", "gemini@0.71.1", "--acp"])
+        recorded["providers"]["gemini"]["installed"],
+        json!({ "channel": "npx", "package": "gemini@0.71.1" })
     );
-    assert_eq!(
-        recorded["providers"]["fast"]["args"],
-        json!(["fast-agent-acp==0.10.66", "-x"])
-    );
-    assert_eq!(fixture.hosted_command("gemini").as_deref(), Some("npx"));
+    let gemini = fixture.hosted("gemini").unwrap();
+    assert_eq!(gemini.command(), "npx");
+    assert_eq!(gemini.args(), ["--yes", "--", "gemini@0.71.1", "--acp"]);
+    let fast = fixture.hosted("fast").unwrap();
+    assert_eq!(fast.command(), "uvx");
+    assert_eq!(fast.args(), ["fast-agent-acp==0.10.66", "-x"]);
     assert!(
-        fixture
-            .data_dir
-            .path()
-            .join("acp-providers")
-            .read_dir()
-            .is_err(),
+        fixture.providers_dir().read_dir().is_err(),
         "a package install downloads nothing"
     );
 }
 
 #[tokio::test]
-async fn binary_is_preferred_and_a_named_channel_is_kept_to_by_updates() {
+async fn binary_is_preferred_and_the_channel_installed_through_is_kept_to() {
     let fixture = Fixture::new().await;
-    let both = |fixture: &Fixture, version: &str| {
-        let mut entry = fixture.binary_entry(
-            "kilo",
-            version,
-            "a.tar.gz",
-            fixtures::tar_gz(&[Item::File("kilo", PROGRAM)]),
-            "./kilo",
-        );
-        entry["distribution"]["npx"] = json!({ "package": format!("kilo@{version}") });
+    let entry = |version: &str, binary: bool, npx: bool| {
+        let mut entry = fixture.tool("kilo", version);
+        if !binary {
+            entry["distribution"]
+                .as_object_mut()
+                .unwrap()
+                .remove("binary");
+        }
+        if npx {
+            entry["distribution"]["npx"] = json!({ "package": format!("kilo@{version}") });
+        }
         entry
     };
     fixture
         .cdn
-        .set_manifest(json!([both(&fixture, "1.0.0")]), "v1");
-    let catalog = fixture.installs.catalog(false).await.unwrap();
-    assert_eq!(catalog.entries[0].default_channel, Some(AcpChannel::Binary));
+        .set_manifest(json!([entry("1.0.0", false, true)]), "v1");
+    let installed = fixture.install("kilo").await.unwrap();
     assert_eq!(
-        catalog.entries[0].available_channels,
-        [AcpChannel::Binary, AcpChannel::Npx]
+        installed.channel,
+        AcpChannel::Npx,
+        "the only channel offered"
     );
 
-    let installed = fixture
-        .install_through("kilo", AcpChannel::Npx)
-        .await
-        .unwrap();
-    assert_eq!(installed.channel, AcpChannel::Npx);
-    assert!(installed.channel_pinned);
-
+    // Upstream now offers binary too: the update keeps to npx, the channel installed through.
     fixture
-        .cdn
-        .set_manifest(json!([both(&fixture, "1.1.0")]), "v2");
-    fixture.installs.catalog(true).await.unwrap();
+        .publish(json!([entry("1.1.0", true, true)]), "v2")
+        .await;
+    let catalog = fixture.installs.catalog(false).await.unwrap();
+    assert_eq!(catalog.entries[0].default_channel, Some(AcpChannel::Binary));
     let Updated::Changed(updated) = fixture.update("kilo").await.unwrap() else {
         panic!("a newer version updates");
     };
@@ -871,14 +1032,10 @@ async fn binary_is_preferred_and_a_named_channel_is_kept_to_by_updates() {
         ("1.1.0", AcpChannel::Npx)
     );
 
-    // Upstream drops the channel the user chose: the update is refused, naming what is left.
-    let mut binary_only = both(&fixture, "1.2.0");
-    binary_only["distribution"]
-        .as_object_mut()
-        .unwrap()
-        .remove("npx");
-    fixture.cdn.set_manifest(json!([binary_only]), "v3");
-    fixture.installs.catalog(true).await.unwrap();
+    // Upstream drops it: the update is refused, naming what is left.
+    fixture
+        .publish(json!([entry("1.2.0", true, false)]), "v3")
+        .await;
     let refused = fixture.update("kilo").await.unwrap_err();
     assert_eq!(
         refused,
@@ -891,13 +1048,7 @@ async fn binary_is_preferred_and_a_named_channel_is_kept_to_by_updates() {
 
     // Naming the channel left updates through it, and keeps to it after.
     let Updated::Changed(updated) = fixture
-        .installs
-        .update(
-            &Fixture::id("kilo"),
-            RegistryInstallRequest {
-                channel: Some(AcpChannel::Binary),
-            },
-        )
+        .update_through("kilo", AcpChannel::Binary)
         .await
         .unwrap()
     else {
@@ -908,29 +1059,24 @@ async fn binary_is_preferred_and_a_named_channel_is_kept_to_by_updates() {
         ("1.2.0", AcpChannel::Binary)
     );
     assert_eq!(fixture.update("kilo").await, Ok(Updated::UpToDate(updated)));
-}
 
-#[tokio::test]
-async fn an_unnamed_channel_follows_the_preference_on_update() {
-    let fixture = Fixture::new().await;
+    // A channel installed by default is kept to as surely as one named.
     fixture
-        .cdn
-        .set_manifest(json!([npx_entry("tool", "1.0.0")]), "v1");
-    let installed = fixture.install("tool").await.unwrap();
-    assert!(!installed.channel_pinned);
-    let entry = fixture.binary_entry(
-        "tool",
-        "1.1.0",
-        "a.tar.gz",
-        fixtures::tar_gz(&[Item::File("tool", PROGRAM)]),
-        "./tool",
+        .publish(json!([entry("1.3.0", false, true)]), "v4")
+        .await;
+    assert_eq!(
+        fixture.update("kilo").await,
+        Err(InstallRefusal::StickyChannelDropped {
+            channel: AcpChannel::Binary,
+            available: vec![AcpChannel::Npx]
+        })
     );
-    fixture.cdn.set_manifest(json!([entry]), "v2");
-    fixture.installs.catalog(true).await.unwrap();
-    let Updated::Changed(updated) = fixture.update("tool").await.unwrap() else {
-        panic!("a newer version updates");
-    };
-    assert_eq!(updated.channel, AcpChannel::Binary);
+    assert_eq!(
+        fixture.install_through("other", AcpChannel::Uvx).await,
+        Err(InstallRefusal::NotOffered {
+            provider: Fixture::id("other")
+        })
+    );
 }
 
 #[tokio::test]
@@ -953,15 +1099,15 @@ async fn an_install_is_refused_twice_and_an_update_of_nothing_installed() {
         })
     );
     assert_eq!(
-        fixture.install_through("gemini-2", AcpChannel::Uvx).await,
-        Err(InstallRefusal::NotOffered {
-            provider: Fixture::id("gemini-2")
+        fixture.install_through("gemini", AcpChannel::Uvx).await,
+        Err(InstallRefusal::AlreadyInstalled {
+            provider: Fixture::id("gemini")
         })
     );
     let held = fixture.installs.hold(&Fixture::id("gemini")).unwrap();
     assert_eq!(
         fixture.update("gemini").await,
-        Err(InstallRefusal::Busy {
+        Err(InstallRefusal::InProgress {
             provider: Fixture::id("gemini")
         })
     );
@@ -970,6 +1116,34 @@ async fn an_install_is_refused_twice_and_an_update_of_nothing_installed() {
         fixture.update("gemini").await,
         Ok(Updated::UpToDate(_))
     ));
+}
+
+/// Waits until `id`'s directory under `acp-providers/` holds just `expected`, or is gone where
+/// `expected` is empty. A sweep runs beside it, so a directory may go between two looks.
+async fn swept_to(fixture: &Fixture, id: &str, expected: &[&str]) {
+    let directory = fixture.providers_dir().join(id);
+    let swept = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let left = std::fs::read_dir(&directory).ok().map(|entries| {
+                let mut names = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().into_string().unwrap())
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            });
+            let done = match &left {
+                None => expected.is_empty(),
+                Some(names) => !expected.is_empty() && names == expected,
+            };
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(swept.is_ok(), "{id} is swept to {expected:?}");
 }
 
 #[tokio::test]
@@ -989,10 +1163,8 @@ async fn an_update_installs_beside_the_old_version_which_is_swept_once_let_go() 
     let old = fixture.registry.runtime(&Fixture::id("tool")).unwrap();
     // A Session still on the old runtime holds it.
     let (_, lease) = fixture.registry.lease(&old);
-    let mut let_go = fixture.registry.subscribe_let_go();
 
-    fixture.cdn.set_manifest(json!([entry("2.0.0")]), "v2");
-    fixture.installs.catalog(true).await.unwrap();
+    fixture.publish(json!([entry("2.0.0")]), "v2").await;
     assert!(matches!(
         fixture.update("tool").await,
         Ok(Updated::Changed(_))
@@ -1014,59 +1186,57 @@ async fn an_update_installs_beside_the_old_version_which_is_swept_once_let_go() 
     // While the old runtime is held its version stays, though a sweep runs.
     fixture.installs.sweep();
     assert!(fixture.version_dir("tool", "1.0.0").exists());
-    std::fs::create_dir_all(
-        fixture
-            .data_dir
-            .path()
-            .join("acp-providers")
-            .join("tool")
-            .join(".staging-left"),
-    )
-    .unwrap();
+    std::fs::create_dir_all(fixture.providers_dir().join("tool").join(".staging-left")).unwrap();
 
     let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
     fixture.installs.sweep_as_runtimes_are_let_go(shutdown);
     drop(lease);
-    tokio::time::timeout(Duration::from_secs(5), let_go.changed())
-        .await
-        .unwrap()
-        .unwrap();
-    let swept = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let names =
-                std::fs::read_dir(fixture.data_dir.path().join("acp-providers").join("tool"))
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                    .collect::<Vec<_>>();
-            if names == ["2.0.0"] {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(
-        swept.is_ok(),
-        "the old version and staging are swept once let go"
+    swept_to(&fixture, "tool", &["2.0.0"]).await;
+}
+
+#[tokio::test]
+async fn forgetting_an_install_keeps_a_version_a_turn_still_drains_on_until_let_go() {
+    let fixture = Fixture::new().await;
+    fixture
+        .cdn
+        .set_manifest(json!([fixture.tool("tool", "1.0.0")]), "v1");
+    fixture.install("tool").await.unwrap();
+    let old = fixture.registry.runtime(&Fixture::id("tool")).unwrap();
+    let (_, lease) = fixture.registry.lease(&old);
+    fixture
+        .publish(json!([fixture.tool("tool", "2.0.0")]), "v2")
+        .await;
+    fixture.update("tool").await.unwrap();
+
+    // Uninstalled while a Turn still drains on 1.0.0.
+    let id = Fixture::id("tool");
+    let held = fixture.installs.hold(&id).unwrap();
+    fixture.registry.withdraw(ProviderSource::Registry, &id);
+    assert_eq!(fixture.installs.forget(&held).await, Ok(true));
+    drop(held);
+    assert!(fixture.recorded_or_none("tool"));
+    assert_eq!(
+        names(&fixture.providers_dir().join("tool")),
+        ["1.0.0"],
+        "only the version still in use stays"
     );
+
+    let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+    fixture.installs.sweep_as_runtimes_are_let_go(shutdown);
+    drop(lease);
+    swept_to(&fixture, "tool", &[]).await;
 }
 
 #[tokio::test]
 async fn a_restart_offers_every_install_and_sweeps_what_none_records() {
     let fixture = Fixture::new().await;
-    let entry = fixture.binary_entry(
-        "tool",
-        "1.0.0",
-        "a.tar.gz",
-        fixtures::tar_gz(&[Item::File("tool", PROGRAM)]),
-        "./tool",
+    fixture.cdn.set_manifest(
+        json!([fixture.tool("tool", "1.0.0"), npx_entry("gemini", "1.0.0")]),
+        "v1",
     );
-    fixture
-        .cdn
-        .set_manifest(json!([entry, npx_entry("gemini", "1.0.0")]), "v1");
     fixture.install("tool").await.unwrap();
     fixture.install("gemini").await.unwrap();
-    let providers = fixture.data_dir.path().join("acp-providers");
+    let providers = fixture.providers_dir();
     std::fs::create_dir_all(providers.join("tool").join("0.9.0")).unwrap();
     std::fs::create_dir_all(providers.join("tool").join(".staging-abc")).unwrap();
     std::fs::create_dir_all(providers.join("gone").join("1.0.0")).unwrap();
@@ -1086,12 +1256,6 @@ async fn a_restart_offers_every_install_and_sweeps_what_none_records() {
         ]
     );
     restarted.sweep();
-    let names = |path: &Path| {
-        std::fs::read_dir(path)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>()
-    };
     assert_eq!(names(&providers), ["tool"]);
     assert_eq!(names(&providers.join("tool")), ["1.0.0"]);
 }
@@ -1099,29 +1263,17 @@ async fn a_restart_offers_every_install_and_sweeps_what_none_records() {
 #[tokio::test]
 async fn forgetting_an_install_removes_its_record_and_its_files() {
     let fixture = Fixture::new().await;
-    let entry = fixture.binary_entry(
-        "tool",
-        "1.0.0",
-        "a.tar.gz",
-        fixtures::tar_gz(&[Item::File("tool", PROGRAM)]),
-        "./tool",
-    );
-    fixture.cdn.set_manifest(json!([entry]), "v1");
+    fixture
+        .cdn
+        .set_manifest(json!([fixture.tool("tool", "1.0.0")]), "v1");
     fixture.install("tool").await.unwrap();
     let id = Fixture::id("tool");
     let held = fixture.installs.hold(&id).unwrap();
     fixture.registry.withdraw(ProviderSource::Registry, &id);
-    assert_eq!(fixture.installs.forget(&held), Ok(true));
-    assert_eq!(fixture.installs.forget(&held), Ok(false));
+    assert_eq!(fixture.installs.forget(&held).await, Ok(true));
+    assert_eq!(fixture.installs.forget(&held).await, Ok(false));
     drop(held);
-    assert!(
-        !fixture
-            .data_dir
-            .path()
-            .join("acp-providers")
-            .join("tool")
-            .exists()
-    );
+    assert!(!fixture.providers_dir().join("tool").exists());
     assert!(fixture.recorded_or_none("tool"));
     assert!(fixture.installs.installed().is_empty());
     let (registry, restarted) = fixture.restarted();

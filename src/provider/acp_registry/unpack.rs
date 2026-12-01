@@ -1,17 +1,31 @@
-//! Unpacking what a `binary` install downloads, in pure Rust: a `.tar.gz` or `.tgz`, a
-//! `.tar.bz2` or `.tbz2`, a `.zip`, or the executable itself. An installer package —
-//! `.dmg`, `.pkg`, `.deb`, `.rpm`, `.msi`, `.appimage` — is refused, since installing one would
-//! run the platform's installer rather than unpack a program Shaman launches.
+//! Unpacking what a `binary` install from the ACP Registry downloads, in pure Rust: a
+//! `.tar.gz` or `.tgz`, a `.tar.bz2` or `.tbz2`, a `.zip`, or the executable itself. An
+//! installer package — `.dmg`, `.pkg`, `.deb`, `.rpm`, `.msi`, `.appimage` — is refused, since
+//! installing one would run the platform's installer rather than unpack a program Shaman
+//! launches, and so is an archive in any other format, rather than being taken for an
+//! executable.
 //!
-//! Nothing an archive holds may land outside the directory it is unpacked into: an entry
-//! naming an absolute path or climbing out with `..` refuses the whole archive, and so does a
-//! link leading outside it. The executable an entry names is found within that directory once
-//! everything is unpacked, through any links inside it, and refused where it leads outside.
+//! Nothing an archive holds may land outside the directory it is unpacked into:
+//! - an entry naming an absolute path or climbing out with `..` refuses the whole archive;
+//! - nothing is ever written through a link, nor over one: an entry whose path passes through a
+//!   link already unpacked, or ends on one, refuses the whole archive;
+//! - a link's target may climb no higher than the directory holding it, and only before it
+//!   descends: `../../lib/x` beneath `a/b/` is taken, `x/../..` is not.
+//!
+//! Since no entry is written through a link, every directory a link is unpacked into is a real
+//! one, so a target climbing no higher than its depth stays inside; and since every link stays
+//! inside, a target descending through another link does too.
+//!
+//! Unpacking is bounded: by how many bytes it writes, how many entries it holds, and when it
+//! must be done, so an archive that expands without end refuses itself rather than filling the
+//! disk. The executable an entry names is found within the directory once everything is
+//! unpacked, through any links inside it, and refused where it leads outside.
 
 use std::{
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use reqwest::Url;
@@ -22,22 +36,44 @@ pub(crate) enum ArchiveKind {
     TarGz,
     TarBz2,
     Zip,
-    /// The executable itself, whatever its name: `.exe`, or no extension at all.
+    /// The executable itself: an `.exe`, or a name with no archive's extension.
     Raw,
 }
 
 /// The installer packages a `binary` install refuses.
 const INSTALLER_EXTENSIONS: [&str; 6] = [".dmg", ".pkg", ".deb", ".rpm", ".msi", ".appimage"];
 
+/// The archives and compressed files Shaman cannot unpack, refused rather than taken for an
+/// executable.
+const UNSUPPORTED_EXTENSIONS: [&str; 16] = [
+    ".tar.xz", ".txz", ".xz", ".tar.zst", ".tzst", ".zst", ".tar.lz", ".lz", ".lzma", ".lz4",
+    ".7z", ".rar", ".cab", ".tar", ".gz", ".bz2",
+];
+
+/// The most bytes a link's target may be within a `.zip`.
+const MOST_LINK_TARGET_BYTES: u64 = 4096;
+
+/// How much is copied between looks at the bounds.
+const CHUNK_BYTES: usize = 64 * 1024;
+
 /// Why what was downloaded could not be unpacked.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnpackFailure {
     /// It is an installer package, named by its extension.
     Installer(String),
-    /// An entry, named, would land outside the directory it is unpacked into.
+    /// It is an archive in a format Shaman does not unpack, named by its extension.
+    UnsupportedArchive(String),
+    /// An entry, named, would land outside the directory it is unpacked into, or be written
+    /// through or over a link.
     Escapes(String),
     /// The archive could not be read.
     Unreadable(String),
+    /// It expands past this many bytes.
+    TooLarge(u64),
+    /// It holds more than this many entries.
+    TooManyEntries(u64),
+    /// It took longer to unpack than unpacking may.
+    TimedOut,
     /// The executable the entry names is not in it.
     MissingCommand(String),
     /// The executable the entry names leads outside the directory it is unpacked into.
@@ -53,13 +89,30 @@ impl std::fmt::Display for UnpackFailure {
         match self {
             Self::Installer(extension) => write!(
                 formatter,
-                "the registry offers it as a {extension} installer, which Shaman does not run"
+                "the ACP registry offers it as a {extension} installer, which Shaman does not run"
+            ),
+            Self::UnsupportedArchive(extension) => write!(
+                formatter,
+                "the ACP registry offers it as a {extension} archive, which Shaman cannot unpack"
             ),
             Self::Escapes(entry) => write!(
                 formatter,
                 "its archive holds `{entry}`, which would land outside where it is installed"
             ),
             Self::Unreadable(why) => write!(formatter, "its archive could not be read: {why}"),
+            Self::TooLarge(most) => {
+                write!(
+                    formatter,
+                    "its archive expands past {most} bytes, more than Shaman unpacks"
+                )
+            }
+            Self::TooManyEntries(most) => {
+                write!(
+                    formatter,
+                    "its archive holds more than {most} files, more than Shaman unpacks"
+                )
+            }
+            Self::TimedOut => formatter.write_str("its archive took too long to unpack"),
             Self::MissingCommand(command) => {
                 write!(formatter, "its archive holds no `{command}` to launch")
             }
@@ -69,7 +122,7 @@ impl std::fmt::Display for UnpackFailure {
             ),
             Self::MalformedCommand(command) => write!(
                 formatter,
-                "the registry names `{command}` to launch, which is no path within its archive"
+                "the ACP registry names `{command}` to launch, which is no path within its archive"
             ),
             Self::Io(why) => write!(formatter, "it could not be unpacked: {why}"),
         }
@@ -80,6 +133,76 @@ fn io_failure(error: io::Error) -> UnpackFailure {
     UnpackFailure::Io(error.to_string())
 }
 
+/// How far one unpacking may go.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UnpackBounds {
+    /// The most bytes it may write, across every file.
+    pub(crate) most_bytes: u64,
+    /// The most entries the archive may hold.
+    pub(crate) most_entries: u64,
+    /// How long it may take.
+    pub(crate) timeout: Duration,
+}
+
+/// What an unpacking has left of its bounds.
+struct Budget {
+    bounds: UnpackBounds,
+    bytes: u64,
+    entries: u64,
+    deadline: Instant,
+}
+
+impl Budget {
+    fn new(bounds: UnpackBounds) -> Self {
+        Self {
+            bounds,
+            bytes: 0,
+            entries: 0,
+            deadline: Instant::now() + bounds.timeout,
+        }
+    }
+
+    fn in_time(&self) -> Result<(), UnpackFailure> {
+        if Instant::now() > self.deadline {
+            Err(UnpackFailure::TimedOut)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Counts one more entry.
+    fn entry(&mut self) -> Result<(), UnpackFailure> {
+        self.entries += 1;
+        if self.entries > self.bounds.most_entries {
+            return Err(UnpackFailure::TooManyEntries(self.bounds.most_entries));
+        }
+        self.in_time()
+    }
+
+    /// Copies `reader` into `writer`, counting every byte against the bounds.
+    fn copy(
+        &mut self,
+        reader: &mut dyn Read,
+        writer: &mut dyn io::Write,
+    ) -> Result<(), UnpackFailure> {
+        let mut chunk = vec![0; CHUNK_BYTES];
+        loop {
+            let read = match reader.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(UnpackFailure::Unreadable(error.to_string())),
+            };
+            self.bytes += read as u64;
+            if self.bytes > self.bounds.most_bytes {
+                return Err(UnpackFailure::TooLarge(self.bounds.most_bytes));
+            }
+            writer.write_all(&chunk[..read]).map_err(io_failure)?;
+            self.in_time()?;
+        }
+    }
+}
+
 /// What `url` downloads, as the last segment of its path says, its query and fragment aside.
 pub(crate) fn archive_kind(url: &Url) -> Result<ArchiveKind, UnpackFailure> {
     let name = url
@@ -87,25 +210,32 @@ pub(crate) fn archive_kind(url: &Url) -> Result<ArchiveKind, UnpackFailure> {
         .and_then(|mut segments| segments.next_back())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if let Some(extension) = INSTALLER_EXTENSIONS
-        .iter()
-        .find(|extension| name.ends_with(*extension))
-    {
-        return Err(UnpackFailure::Installer((*extension).to_owned()));
+    let ending = |extensions: &[&str]| {
+        extensions
+            .iter()
+            .find(|extension| name.ends_with(*extension))
+            .map(|extension| (*extension).to_owned())
+    };
+    if let Some(extension) = ending(&INSTALLER_EXTENSIONS) {
+        return Err(UnpackFailure::Installer(extension));
     }
-    Ok(if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        ArchiveKind::TarGz
-    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
-        ArchiveKind::TarBz2
-    } else if name.ends_with(".zip") {
-        ArchiveKind::Zip
-    } else {
-        ArchiveKind::Raw
-    })
+    if ending(&[".tar.gz", ".tgz"]).is_some() {
+        return Ok(ArchiveKind::TarGz);
+    }
+    if ending(&[".tar.bz2", ".tbz2"]).is_some() {
+        return Ok(ArchiveKind::TarBz2);
+    }
+    if ending(&[".zip"]).is_some() {
+        return Ok(ArchiveKind::Zip);
+    }
+    if let Some(extension) = ending(&UNSUPPORTED_EXTENSIONS) {
+        return Err(UnpackFailure::UnsupportedArchive(extension));
+    }
+    Ok(ArchiveKind::Raw)
 }
 
-/// The executable a Registry entry's `cmd` names, as a path relative to where it is unpacked:
-/// separated by `/` or by `\` alike, since an entry for Windows may name
+/// The executable an ACP Registry entry's `cmd` names, as a path relative to where it is
+/// unpacked: separated by `/` or by `\` alike, since an entry for Windows may name
 /// `./goose-package\goose.exe`, with every `.` dropped. `None` where it names nothing, an
 /// absolute path, a drive, or climbs out with `..`.
 pub(crate) fn relative_command(cmd: &str) -> Option<PathBuf> {
@@ -147,127 +277,260 @@ fn contained(path: &Path) -> Option<PathBuf> {
     Some(inside)
 }
 
-/// Whether a link at `entry`, within the directory unpacked into, leading to `target` stays
-/// within that directory, read lexically.
-fn link_stays_inside(entry: &Path, target: &Path) -> bool {
-    if target.has_root() || target.is_absolute() {
+/// Whether a link at `entry`, a path within the directory unpacked into, may lead to
+/// `target`: relative, separated by `/` alone, climbing with `..` only before it descends and
+/// no higher than the directory holding the link.
+fn link_target_stays_inside(entry: &Path, target: &str) -> bool {
+    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':', '\0']) {
         return false;
     }
-    let mut depth: Vec<&std::ffi::OsStr> = entry
+    let depth = entry
         .parent()
-        .map(|parent| {
-            parent
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(part) => Some(part),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for component in target.components() {
-        match component {
-            Component::Normal(part) => depth.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if depth.pop().is_none() {
-                    return false;
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
+        .map_or(0, |parent| parent.components().count());
+    let mut climbs = 0;
+    let mut descended = false;
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if descended => return false,
+            ".." => climbs += 1,
+            _ => descended = true,
         }
     }
-    true
+    climbs <= depth
+}
+
+/// The directory an archive is unpacked into, written so nothing passes through a link.
+struct Tree<'a> {
+    root: &'a Path,
+}
+
+impl Tree<'_> {
+    /// Makes `inside` and every directory above it, refusing any that is a link or a file.
+    fn directories(&self, inside: &Path, named: &str) -> Result<(), UnpackFailure> {
+        let mut at = self.root.to_owned();
+        for component in inside.components() {
+            at.push(component);
+            match fs::symlink_metadata(&at) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(UnpackFailure::Escapes(named.to_owned()));
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    return Err(UnpackFailure::Unreadable(format!(
+                        "`{named}` lies beneath a file"
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&at).map_err(io_failure)?;
+                }
+                Err(error) => return Err(io_failure(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Where `inside` is written, every directory above it made: refused where something is
+    /// there already but a file, which is taken away.
+    fn place(&self, inside: &Path, named: &str) -> Result<PathBuf, UnpackFailure> {
+        if let Some(parent) = inside.parent() {
+            self.directories(parent, named)?;
+        }
+        let placed = self.root.join(inside);
+        match fs::symlink_metadata(&placed) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Err(UnpackFailure::Escapes(named.to_owned()))
+            }
+            Ok(metadata) if metadata.is_dir() => Err(UnpackFailure::Unreadable(format!(
+                "`{named}` is both a directory and a file"
+            ))),
+            Ok(_) => {
+                fs::remove_file(&placed).map_err(io_failure)?;
+                Ok(placed)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(placed),
+            Err(error) => Err(io_failure(error)),
+        }
+    }
+
+    fn file(
+        &self,
+        inside: &Path,
+        named: &str,
+        contents: &mut dyn Read,
+        mode: Option<u32>,
+        budget: &mut Budget,
+    ) -> Result<(), UnpackFailure> {
+        let placed = self.place(inside, named)?;
+        // Made afresh, so not even a link raced in its place is followed.
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&placed)
+            .map_err(io_failure)?;
+        budget.copy(contents, &mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // No file comes out writable by anyone but its owner, nor set-user-ID.
+            let mode = mode.unwrap_or(0o644) & 0o755;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(io_failure)?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok(())
+    }
+
+    fn symlink(&self, inside: &Path, target: &str, named: &str) -> Result<(), UnpackFailure> {
+        if !link_target_stays_inside(inside, target) {
+            return Err(UnpackFailure::Escapes(named.to_owned()));
+        }
+        let placed = self.place(inside, named)?;
+        // Windows makes a link only for a user allowed to, so none is made there: an archive
+        // for Windows names its executable as a file.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &placed).map_err(io_failure)?;
+        #[cfg(not(unix))]
+        let _ = placed;
+        Ok(())
+    }
+
+    /// A hard link, unpacked as a copy of the file it links to, which must already be
+    /// unpacked and reached through no link.
+    fn hard_link(
+        &self,
+        inside: &Path,
+        target: &Path,
+        named: &str,
+        budget: &mut Budget,
+    ) -> Result<(), UnpackFailure> {
+        let source = contained(target).ok_or_else(|| UnpackFailure::Escapes(named.to_owned()))?;
+        let mut at = self.root.to_owned();
+        for component in source.components() {
+            at.push(component);
+            let metadata = fs::symlink_metadata(&at).map_err(|_| {
+                UnpackFailure::Unreadable(format!("`{named}` links to nothing unpacked before it"))
+            })?;
+            if metadata.file_type().is_symlink() {
+                return Err(UnpackFailure::Escapes(named.to_owned()));
+            }
+        }
+        if !fs::symlink_metadata(&at).is_ok_and(|metadata| metadata.is_file()) {
+            return Err(UnpackFailure::Unreadable(format!(
+                "`{named}` links to no file"
+            )));
+        }
+        let mode = file_mode(&at);
+        let mut source = fs::File::open(&at).map_err(io_failure)?;
+        self.file(inside, named, &mut source, mode, budget)
+    }
+}
+
+#[cfg(unix)]
+fn file_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn file_mode(_path: &Path) -> Option<u32> {
+    None
 }
 
 /// Unpacks `download`, a file of `kind`, into `into`, a directory of its own that exists and
-/// holds nothing, then finds the executable `command` names within it and makes it executable.
-/// Answers where that executable is.
+/// holds nothing, within `bounds`, then finds the executable `command` names within it and
+/// makes it executable. Answers where that executable is.
 pub(crate) fn unpack(
     kind: ArchiveKind,
     download: &Path,
     into: &Path,
     command: &Path,
+    bounds: UnpackBounds,
 ) -> Result<PathBuf, UnpackFailure> {
+    let tree = Tree { root: into };
+    let mut budget = Budget::new(bounds);
+    let open = || {
+        fs::File::open(download)
+            .map(io::BufReader::new)
+            .map_err(io_failure)
+    };
     match kind {
         ArchiveKind::TarGz => {
-            let file = fs::File::open(download).map_err(io_failure)?;
-            unpack_tar(flate2::read::GzDecoder::new(io::BufReader::new(file)), into)?;
+            unpack_tar(flate2::read::GzDecoder::new(open()?), &tree, &mut budget)?
         }
         ArchiveKind::TarBz2 => {
-            let file = fs::File::open(download).map_err(io_failure)?;
-            unpack_tar(bzip2::read::BzDecoder::new(io::BufReader::new(file)), into)?;
+            unpack_tar(bzip2::read::BzDecoder::new(open()?), &tree, &mut budget)?;
         }
-        ArchiveKind::Zip => unpack_zip(download, into)?,
+        ArchiveKind::Zip => unpack_zip(open()?, &tree, &mut budget)?,
         ArchiveKind::Raw => {
-            let placed = into.join(command);
-            if let Some(parent) = placed.parent() {
-                fs::create_dir_all(parent).map_err(io_failure)?;
-            }
-            fs::copy(download, &placed).map_err(io_failure)?;
+            let named = command_key(command);
+            budget.entry()?;
+            tree.file(command, &named, &mut open()?, Some(0o755), &mut budget)?;
         }
     }
     locate_command(into, command)
 }
 
-fn unpack_tar(reader: impl Read, into: &Path) -> Result<(), UnpackFailure> {
+fn unpack_tar(
+    reader: impl Read,
+    tree: &Tree<'_>,
+    budget: &mut Budget,
+) -> Result<(), UnpackFailure> {
     let unreadable = |error: io::Error| UnpackFailure::Unreadable(error.to_string());
     let mut archive = tar::Archive::new(reader);
-    archive.set_preserve_permissions(false);
-    archive.set_unpack_xattrs(false);
-    archive.set_preserve_mtime(false);
-    archive.set_overwrite(true);
-    // No file comes out writable by anyone but its owner.
-    archive.set_mask(0o022);
     for entry in archive.entries().map_err(unreadable)? {
+        budget.entry()?;
         let mut entry = entry.map_err(unreadable)?;
         let path = entry.path().map_err(unreadable)?.into_owned();
         let named = path.to_string_lossy().into_owned();
         let Some(inside) = contained(&path) else {
             return Err(UnpackFailure::Escapes(named));
         };
+        if inside.as_os_str().is_empty() {
+            continue;
+        }
         let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
+        if kind.is_dir() {
+            tree.directories(&inside, &named)?;
+        } else if kind.is_file() || kind.is_contiguous() {
+            let mode = entry.header().mode().ok();
+            tree.file(&inside, &named, &mut entry, mode, budget)?;
+        } else if kind.is_symlink() || kind.is_hard_link() {
             let target = entry
                 .link_name()
                 .map_err(unreadable)?
                 .ok_or_else(|| UnpackFailure::Unreadable(format!("`{named}` links nowhere")))?
                 .into_owned();
-            let stays = if kind.is_symlink() {
-                link_stays_inside(&inside, &target)
+            if kind.is_symlink() {
+                let target = target
+                    .to_str()
+                    .ok_or_else(|| UnpackFailure::Escapes(named.clone()))?;
+                tree.symlink(&inside, target, &named)?;
             } else {
-                contained(&target).is_some()
-            };
-            if !stays {
-                return Err(UnpackFailure::Escapes(named));
+                tree.hard_link(&inside, &target, &named, budget)?;
             }
-            // Windows makes a link only for a user allowed to, so none is made there: an
-            // archive for Windows names its executable as a file.
-            if cfg!(windows) && kind.is_symlink() {
-                continue;
-            }
-        } else if !(kind.is_file() || kind.is_dir() || kind.is_contiguous() || kind.is_gnu_sparse())
-        {
-            // A device, a FIFO, or a header of the archive's own, which unpacks nothing.
-            continue;
+        } else if kind.is_gnu_sparse() {
+            return Err(UnpackFailure::Unreadable(format!(
+                "`{named}` is a sparse file, which Shaman does not unpack"
+            )));
         }
-        if inside.as_os_str().is_empty() {
-            continue;
-        }
-        // Refuses, too, an entry whose directory a link unpacked earlier leads outside.
-        if !entry.unpack_in(into).map_err(io_failure)? {
-            return Err(UnpackFailure::Escapes(named));
-        }
+        // Anything else — a device, a FIFO, a header of the archive's own — unpacks nothing.
     }
     Ok(())
 }
 
-fn unpack_zip(download: &Path, into: &Path) -> Result<(), UnpackFailure> {
+fn unpack_zip(
+    reader: impl Read + io::Seek,
+    tree: &Tree<'_>,
+    budget: &mut Budget,
+) -> Result<(), UnpackFailure> {
     let unreadable = |error: zip::result::ZipError| UnpackFailure::Unreadable(error.to_string());
-    let file = fs::File::open(download).map_err(io_failure)?;
-    let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(unreadable)?;
-    let root = dunce::canonicalize(into).map_err(io_failure)?;
+    let mut archive = zip::ZipArchive::new(reader).map_err(unreadable)?;
     for index in 0..archive.len() {
+        budget.entry()?;
         let mut entry = archive.by_index(index).map_err(unreadable)?;
         let named = entry.name_raw().escape_ascii().to_string();
         // The zip crate reads `/etc/x` as `etc/x`; an archive naming an absolute path, or a
@@ -284,50 +547,21 @@ fn unpack_zip(download: &Path, into: &Path) -> Result<(), UnpackFailure> {
         if inside.as_os_str().is_empty() {
             continue;
         }
-        let placed = into.join(&inside);
         if entry.is_dir() {
-            fs::create_dir_all(&placed).map_err(io_failure)?;
-            ensure_inside(&root, &placed, &named)?;
-            continue;
-        }
-        if let Some(parent) = placed.parent() {
-            fs::create_dir_all(parent).map_err(io_failure)?;
-            ensure_inside(&root, parent, &named)?;
-        }
-        if entry.is_symlink() {
+            tree.directories(&inside, &named)?;
+        } else if entry.is_symlink() {
             let mut target = String::new();
-            entry
+            (&mut entry)
+                .take(MOST_LINK_TARGET_BYTES)
                 .read_to_string(&mut target)
                 .map_err(|error| UnpackFailure::Unreadable(error.to_string()))?;
-            if !link_stays_inside(&inside, Path::new(&target)) {
-                return Err(UnpackFailure::Escapes(named));
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, &placed).map_err(io_failure)?;
-            continue;
-        }
-        let mut written = fs::File::create(&placed).map_err(io_failure)?;
-        io::copy(&mut entry, &mut written)
-            .map_err(|error| UnpackFailure::Unreadable(error.to_string()))?;
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt as _;
-            written
-                .set_permissions(fs::Permissions::from_mode(mode & 0o755))
-                .map_err(io_failure)?;
+            tree.symlink(&inside, &target, &named)?;
+        } else {
+            let mode = entry.unix_mode();
+            tree.file(&inside, &named, &mut entry, mode, budget)?;
         }
     }
     Ok(())
-}
-
-/// Refuses `path`, just made within `root`, where it resolves outside it through a link.
-fn ensure_inside(root: &Path, path: &Path, named: &str) -> Result<(), UnpackFailure> {
-    let resolved = dunce::canonicalize(path).map_err(io_failure)?;
-    if resolved.starts_with(root) {
-        Ok(())
-    } else {
-        Err(UnpackFailure::Escapes(named.to_owned()))
-    }
 }
 
 /// The executable `command` names within `root`, which must be a file there, reached through
@@ -362,7 +596,7 @@ pub(crate) fn locate_command(root: &Path, command: &Path) -> Result<PathBuf, Unp
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    //! Archives built in memory, as a Registry entry's download would be.
+    //! Archives built in memory, as an ACP Registry entry's download would be.
 
     use std::io::Write as _;
 
@@ -371,6 +605,7 @@ pub(crate) mod fixtures {
         File(&'a str, &'a [u8]),
         Dir(&'a str),
         Symlink(&'a str, &'a str),
+        HardLink(&'a str, &'a str),
     }
 
     pub(crate) fn tar(items: &[Item<'_>]) -> Vec<u8> {
@@ -394,8 +629,12 @@ pub(crate) mod fixtures {
                     header.set_cksum();
                     builder.append(&header, std::io::empty()).unwrap();
                 }
-                Item::Symlink(path, target) => {
-                    header.set_entry_type(tar::EntryType::Symlink);
+                Item::Symlink(path, target) | Item::HardLink(path, target) => {
+                    header.set_entry_type(if matches!(item, Item::Symlink(..)) {
+                        tar::EntryType::Symlink
+                    } else {
+                        tar::EntryType::Link
+                    });
                     header.set_size(0);
                     header.set_mode(0o777);
                     raw_path(&mut header, path);
@@ -442,6 +681,7 @@ pub(crate) mod fixtures {
                 }
                 Item::Dir(path) => writer.add_directory(*path, options).unwrap(),
                 Item::Symlink(path, target) => writer.add_symlink(*path, *target, options).unwrap(),
+                Item::HardLink(..) => panic!("a zip holds no hard link"),
             }
         }
         writer.finish().unwrap().into_inner()
@@ -450,13 +690,22 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        path::{Path, PathBuf},
+        time::Duration,
+    };
 
     use reqwest::Url;
 
     use super::{
-        ArchiveKind, UnpackFailure, archive_kind, command_key, fixtures, fixtures::Item,
-        relative_command, unpack,
+        ArchiveKind, UnpackBounds, UnpackFailure, archive_kind, command_key, fixtures,
+        fixtures::Item, link_target_stays_inside, relative_command, unpack,
+    };
+
+    const BOUNDS: UnpackBounds = UnpackBounds {
+        most_bytes: 64 * 1024 * 1024,
+        most_entries: 1000,
+        timeout: Duration::from_secs(30),
     };
 
     fn kind(url: &str) -> Result<ArchiveKind, UnpackFailure> {
@@ -483,6 +732,19 @@ mod tests {
                     ".{}",
                     installer.to_ascii_lowercase()
                 )))
+            );
+        }
+        for (url, extension) in [
+            ("https://x.test/a.tar.xz", ".tar.xz"),
+            ("https://x.test/a.7z", ".7z"),
+            ("https://x.test/a.tar.zst", ".tar.zst"),
+            ("https://x.test/a.tar", ".tar"),
+            ("https://x.test/a.gz", ".gz"),
+        ] {
+            assert_eq!(
+                kind(url),
+                Err(UnpackFailure::UnsupportedArchive(extension.to_owned())),
+                "{url}"
             );
         }
     }
@@ -515,24 +777,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_link_may_climb_no_higher_than_its_directory_and_only_before_descending() {
+        let entry = Path::new("a").join("b").join("link");
+        for (target, stays) in [
+            ("x", true),
+            ("./x/y", true),
+            ("../x", true),
+            ("../../lib/x", true),
+            ("..", true),
+            ("../../..", false),
+            ("x/../..", false),
+            ("x/../y", false),
+            ("/etc/passwd", false),
+            ("..\\x", false),
+            ("C:x", false),
+            ("", false),
+        ] {
+            assert_eq!(link_target_stays_inside(&entry, target), stays, "{target}");
+        }
+        assert!(!link_target_stays_inside(Path::new("top"), ".."));
+    }
+
     struct Unpacked {
-        _root: tempfile::TempDir,
+        root: tempfile::TempDir,
         into: PathBuf,
         result: Result<PathBuf, UnpackFailure>,
     }
 
-    fn unpacked(kind: ArchiveKind, bytes: &[u8], command: &str) -> Unpacked {
+    impl Unpacked {
+        /// Whether anything was written beside the directory unpacked into.
+        fn wrote_outside(&self) -> bool {
+            std::fs::read_dir(self.root.path()).unwrap().any(|entry| {
+                !["download", "into"].contains(&entry.unwrap().file_name().to_str().unwrap())
+            })
+        }
+    }
+
+    fn unpacked_within(
+        kind: ArchiveKind,
+        bytes: &[u8],
+        command: &str,
+        bounds: UnpackBounds,
+    ) -> Unpacked {
         let root = tempfile::tempdir().unwrap();
         let download = root.path().join("download");
         std::fs::write(&download, bytes).unwrap();
         let into = root.path().join("into");
         std::fs::create_dir(&into).unwrap();
-        let result = unpack(kind, &download, &into, &relative_command(command).unwrap());
-        Unpacked {
-            _root: root,
-            into,
-            result,
-        }
+        let result = unpack(
+            kind,
+            &download,
+            &into,
+            &relative_command(command).unwrap(),
+            bounds,
+        );
+        Unpacked { root, into, result }
+    }
+
+    fn unpacked(kind: ArchiveKind, bytes: &[u8], command: &str) -> Unpacked {
+        unpacked_within(kind, bytes, command, BOUNDS)
     }
 
     const PROGRAM: &[u8] = b"#!/bin/sh\necho acp\n";
@@ -552,6 +856,7 @@ mod tests {
             let unpacked = unpacked(kind, &bytes, "./pkg/bin/tool");
             let command = unpacked
                 .result
+                .clone()
                 .unwrap_or_else(|error| panic!("{kind:?}: {error}"));
             assert_eq!(command, unpacked.into.join("pkg").join("bin").join("tool"));
             assert_eq!(std::fs::read(&command).unwrap(), PROGRAM);
@@ -581,6 +886,22 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_link_unpacks_as_a_copy_of_what_it_links_to() {
+        let bytes = fixtures::tar_gz(&[
+            Item::File("pkg/real", PROGRAM),
+            Item::HardLink("pkg/tool", "pkg/real"),
+        ]);
+        let copied = unpacked(ArchiveKind::TarGz, &bytes, "pkg/tool");
+        assert_eq!(std::fs::read(copied.result.unwrap()).unwrap(), PROGRAM);
+        let escaping = fixtures::tar_gz(&[
+            Item::File("pkg/tool", PROGRAM),
+            Item::HardLink("pkg/other", "../outside"),
+        ]);
+        let unpacked = unpacked(ArchiveKind::TarGz, &escaping, "pkg/tool");
+        assert!(matches!(unpacked.result, Err(UnpackFailure::Escapes(_))));
+    }
+
+    #[test]
     fn an_entry_climbing_out_refuses_the_whole_archive() {
         for path in ["../escape", "pkg/../../escape", "/etc/escape"] {
             let items = [Item::File("pkg/tool", PROGRAM), Item::File(path, b"x")];
@@ -594,15 +915,14 @@ mod tests {
                     "{kind:?} {path}: {:?}",
                     unpacked.result
                 );
-                let outside = unpacked.into.parent().unwrap().join("escape");
-                assert!(!outside.exists(), "{kind:?} {path} wrote outside");
+                assert!(!unpacked.wrote_outside(), "{kind:?} {path} wrote outside");
             }
         }
     }
 
     #[test]
     fn a_link_leading_outside_refuses_the_whole_archive() {
-        for target in ["../../outside", "/etc/passwd"] {
+        for target in ["../../outside", "/etc/passwd", "x/../.."] {
             let items = [
                 Item::File("pkg/tool", PROGRAM),
                 Item::Symlink("pkg/link", target),
@@ -621,18 +941,65 @@ mod tests {
         }
     }
 
+    /// The chain a review found: a link to its own parent, a link written through it, and a
+    /// file written through that, which a lexical check alone would let land two levels up.
+    #[test]
+    fn a_chain_of_links_never_writes_outside() {
+        let items = [
+            Item::Symlink("d/l", ".."),
+            Item::Symlink("d/l/d/l/up", "../.."),
+            Item::Symlink("f", "up/victim.txt"),
+            Item::File("d/l/f", b"pwned"),
+            Item::File("tool", PROGRAM),
+        ];
+        for (kind, bytes) in [
+            (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+            (ArchiveKind::Zip, fixtures::zip(&items)),
+        ] {
+            let unpacked = unpacked(kind, &bytes, "tool");
+            assert!(
+                matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+                "{kind:?}: {:?}",
+                unpacked.result
+            );
+            assert!(!unpacked.wrote_outside(), "{kind:?} wrote outside");
+            let above = unpacked.root.path().parent().unwrap().join("victim.txt");
+            assert!(!above.exists(), "{kind:?} wrote two levels up");
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_over_a_link() {
+        // A link inside, then a file of the same name, which would follow it. A zip holds no
+        // two entries of one name, so only a tar can try it.
+        let items = [
+            Item::File("tool", PROGRAM),
+            Item::Symlink("alias", "tool"),
+            Item::File("alias", b"overwritten"),
+        ];
+        let unpacked = unpacked(ArchiveKind::TarGz, &fixtures::tar_gz(&items), "tool");
+        assert!(
+            matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+            "{:?}",
+            unpacked.result
+        );
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(unpacked.into.join("tool")).unwrap(), PROGRAM);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_staying_inside_unpacks_and_leads_to_its_executable() {
         let items = [
             Item::File("pkg/versions/1/tool", PROGRAM),
             Item::Symlink("pkg/current", "versions/1"),
+            Item::Symlink("pkg/bin/tool", "../current/tool"),
         ];
         for (kind, bytes) in [
             (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
             (ArchiveKind::Zip, fixtures::zip(&items)),
         ] {
-            let unpacked = unpacked(kind, &bytes, "pkg/current/tool");
+            let unpacked = unpacked(kind, &bytes, "pkg/bin/tool");
             assert!(unpacked.result.is_ok(), "{kind:?}: {:?}", unpacked.result);
         }
     }
@@ -650,6 +1017,49 @@ mod tests {
             super::locate_command(&into, Path::new("tool")),
             Err(UnpackFailure::CommandEscapes("tool".to_owned()))
         );
+    }
+
+    #[test]
+    fn an_archive_expanding_past_its_bounds_is_refused() {
+        // A few kilobytes that expand to eight megabytes.
+        let zeros = vec![0_u8; 8 * 1024 * 1024];
+        let items = [Item::File("tool", PROGRAM), Item::File("bomb", &zeros)];
+        let small = UnpackBounds {
+            most_bytes: 1024 * 1024,
+            ..BOUNDS
+        };
+        for (kind, bytes) in [
+            (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+            (ArchiveKind::TarBz2, fixtures::tar_bz2(&items)),
+            (ArchiveKind::Zip, fixtures::zip(&items)),
+        ] {
+            assert!(bytes.len() < 128 * 1024, "{kind:?} compresses the bomb");
+            let unpacked = unpacked_within(kind, &bytes, "tool", small);
+            assert_eq!(
+                unpacked.result,
+                Err(UnpackFailure::TooLarge(1024 * 1024)),
+                "{kind:?}"
+            );
+        }
+
+        let many = (0..20).map(|index| format!("f{index}")).collect::<Vec<_>>();
+        let items = many
+            .iter()
+            .map(|name| Item::File(name, b"x"))
+            .collect::<Vec<_>>();
+        let few = UnpackBounds {
+            most_entries: 10,
+            ..BOUNDS
+        };
+        let unpacked = unpacked_within(ArchiveKind::Zip, &fixtures::zip(&items), "f0", few);
+        assert_eq!(unpacked.result, Err(UnpackFailure::TooManyEntries(10)));
+
+        let none = UnpackBounds {
+            timeout: Duration::ZERO,
+            ..BOUNDS
+        };
+        let unpacked = unpacked_within(ArchiveKind::Zip, &fixtures::zip(&items), "f0", none);
+        assert_eq!(unpacked.result, Err(UnpackFailure::TimedOut));
     }
 
     #[test]

@@ -47,8 +47,8 @@ pub use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
 pub use crate::pictures::ToolCallPictures;
 pub use acp::{AcpProvider, AcpRuntime};
 pub use acp_registry::{
-    AcpInstalls, AcpInstallsBuilder, AcpRegistryAccess, InstallRefusal, RegistryUnreachable,
-    ToolchainLookup, UnpackFailure, Updated,
+    AcpInstalls, AcpRegistryAccess, InstallRefusal, RegistryUnreachable, ToolchainLookup,
+    UnpackFailure, Updated,
 };
 pub use claude::{ClaudeCacheLifetimes, ClaudeRuntime};
 pub use codex::CodexRuntime;

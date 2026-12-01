@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::protocol::{AcpChannel, ProviderId};
 
-/// The Registry IDs of the ACP adapters of the Native Providers, which Shaman hosts itself.
+/// The ACP Registry IDs of the ACP adapters of the Native Providers, which Shaman hosts itself.
 const NATIVE_COUNTERPART_IDS: [&str; 4] = [
     "codex-acp",
     "claude-acp",
@@ -35,25 +35,30 @@ const NATIVE_COUNTERPART_REPOSITORIES: [&str; 4] = [
     "github.com/github/copilot-language-server-release",
 ];
 
-/// The Registry's compatibility aliases of entries since renamed, which the Registry keeps so
+/// The ACP Registry's compatibility aliases of entries since renamed, which it keeps so
 /// a client that saved the old ID still finds it.
 const LEGACY_ALIAS_IDS: [&str; 1] = ["opencode-v2"];
 
-/// The suffix the Registry gives the name of a compatibility alias.
+/// The suffix the ACP Registry gives the name of a compatibility alias.
 const LEGACY_ALIAS_SUFFIX: &str = "(legacy ID)";
 
-/// Environment variables no Registry entry may set: what the Registry's own runner strips
-/// (`AGENT_ENV_RESERVED_NAMES` in `registry_utils.py`), and beside it the proxy variables, the
-/// Windows profile directories, and the shell's and Python's startup hooks. Each would let a
-/// manifest redirect the process's plumbing, its credentials, or where it fetches packages
-/// from. Matched whatever their case.
+/// Environment variables no ACP Registry entry may set: what the ACP Registry's own runner
+/// strips (`AGENT_ENV_RESERVED_NAMES` in `registry_utils.py`), and beside it the proxy
+/// variables, the Windows profile directories, the CA bundles, and the startup hooks of the
+/// shells and of the Java, Ruby and Perl runtimes. Each would let a manifest redirect the
+/// process's plumbing, its credentials, or where it fetches packages from. Matched whatever
+/// their case.
 const RESERVED_ENV_NAMES: &[&str] = &[
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_URL",
     "ALL_PROXY",
+    "APPDATA",
+    "BASH_ENV",
     "CI",
     "COMSPEC",
+    "CURL_CA_BUNDLE",
     "DYLD_INSERT_LIBRARIES",
+    "ENV",
     "GITHUB_ACTION",
     "GITHUB_ACTIONS",
     "GITHUB_ACTOR",
@@ -75,9 +80,13 @@ const RESERVED_ENV_NAMES: &[&str] = &[
     "GITHUB_WORKFLOW",
     "GITHUB_WORKSPACE",
     "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "HTTPS_PROXY",
     "HTTP_PROXY",
+    "JAVA_TOOL_OPTIONS",
     "LD_PRELOAD",
+    "LOCALAPPDATA",
     "NODE_EXTRA_CA_CERTS",
     "NODE_OPTIONS",
     "NO_PROXY",
@@ -86,14 +95,15 @@ const RESERVED_ENV_NAMES: &[&str] = &[
     "NPM_TOKEN",
     "PATH",
     "PATHEXT",
+    "PERL5OPT",
     "PIP_INDEX_URL",
     "PIP_TRUSTED_HOST",
-    "PYTHONHOME",
-    "PYTHONPATH",
     "REQUESTS_CA_BUNDLE",
+    "RUBYOPT",
     "RUNNER_TEMP",
     "RUNNER_TOOL_CACHE",
     "RUNNER_WORKSPACE",
+    "SHELL",
     "SSL_CERT_DIR",
     "SSL_CERT_FILE",
     "SYSTEMROOT",
@@ -106,36 +116,38 @@ const RESERVED_ENV_NAMES: &[&str] = &[
     "WINDIR",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "SHELL",
-    "PYTHONSTARTUP",
-    "BASH_ENV",
+    "ZDOTDIR",
 ];
 
-/// The prefixes of environment variables no Registry entry may set, as
-/// `AGENT_ENV_RESERVED_PREFIXES` in `registry_utils.py` names them, with `SSL_CERT_` beside.
+/// The prefixes of environment variables no ACP Registry entry may set: those
+/// `AGENT_ENV_RESERVED_PREFIXES` in `registry_utils.py` names, with every Python variable
+/// (`PYTHON`, which takes in `PYTHONPATH` and `PYTHONSTARTUP`), Git's, the CA bundle's, and
+/// those of the Bun, Yarn and pnpm package managers beside them.
 const RESERVED_ENV_PREFIXES: &[&str] = &[
     "ACTIONS_",
     "AWS_",
     "AZURE_",
+    "BUN_",
     "DYLD_",
     "GCLOUD_",
     "GITHUB_",
+    "GIT_",
     "GOOGLE_",
     "LD_",
     "NODE_",
     "NPM_",
     "PIP_",
-    "PYTHON_",
+    "PNPM_",
+    "PYTHON",
     "RUNNER_",
     "SSH_",
     "SSL_CERT_",
     "UV_",
     "XDG_",
+    "YARN_",
 ];
 
-/// The Registry's manifest: every entry Shaman could read.
+/// The ACP Registry's manifest: every entry Shaman could read.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Manifest {
     pub(crate) entries: Vec<Entry>,
@@ -146,10 +158,11 @@ impl Manifest {
     /// with an `agents` array. An entry that cannot be read, or whose ID no ACP Provider may
     /// take, is passed over, and so is a second entry under one ID.
     pub(crate) fn read(value: &Value) -> Option<Self> {
-        let agents = value.as_object()?.get("agents")?.as_array()?;
-        let mut entries: Vec<Entry> = Vec::with_capacity(agents.len());
-        for agent in agents {
-            let entry = match Entry::deserialize(agent) {
+        // The manifest's own key for its entries.
+        let listed = value.as_object()?.get("agents")?.as_array()?;
+        let mut entries: Vec<Entry> = Vec::with_capacity(listed.len());
+        for listing in listed {
+            let entry = match Entry::deserialize(listing) {
                 Ok(entry) => entry,
                 Err(error) => {
                     tracing::debug!(
@@ -175,7 +188,7 @@ impl Manifest {
     }
 }
 
-/// One Provider the Registry offers.
+/// One Provider the ACP Registry offers.
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Entry {
     pub(crate) id: String,
@@ -194,13 +207,37 @@ pub(crate) struct Entry {
 /// The channels an entry may be installed through.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Distribution {
-    /// A build for each platform, keyed as `darwin-aarch64` or `linux-x86_64-musl`.
-    #[serde(default)]
+    /// A build for each platform, keyed as `darwin-aarch64` or `linux-x86_64-musl`. A build
+    /// Shaman cannot read is passed over alone, leaving the entry's others.
+    #[serde(default, deserialize_with = "readable_targets")]
     pub(crate) binary: BTreeMap<String, BinaryTarget>,
     #[serde(default)]
     pub(crate) npx: Option<Package>,
     #[serde(default)]
     pub(crate) uvx: Option<Package>,
+}
+
+/// Every build in `binary` Shaman can read.
+fn readable_targets<'de, D>(deserializer: D) -> Result<BTreeMap<String, BinaryTarget>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let listed = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    Ok(listed
+        .into_iter()
+        .filter_map(
+            |(platform, target)| match BinaryTarget::deserialize(target) {
+                Ok(target) => Some((platform, target)),
+                Err(error) => {
+                    tracing::debug!(
+                        platform,
+                        "passed over an ACP Registry build Shaman cannot read: {error}"
+                    );
+                    None
+                }
+            },
+        )
+        .collect())
 }
 
 /// One platform's build of a `binary` entry.
@@ -210,7 +247,7 @@ pub(crate) struct BinaryTarget {
     pub(crate) archive: String,
     /// The executable within it, relative to where it is unpacked.
     pub(crate) cmd: String,
-    /// The archive's SHA-256, in hex, where the Registry publishes one.
+    /// The archive's SHA-256, in hex, where the ACP Registry publishes one.
     #[serde(default)]
     pub(crate) sha256: Option<String>,
     #[serde(default)]
@@ -227,6 +264,24 @@ pub(crate) struct Package {
     pub(crate) args: Vec<String>,
     #[serde(default)]
     pub(crate) env: BTreeMap<String, String>,
+}
+
+impl Package {
+    /// The package spec, where it is one `channel`'s toolchain runs as a package and could
+    /// never be read as an option of its own: no leading `-`, and only what an npm or a PyPI
+    /// spec is spelled with.
+    pub(crate) fn spec(&self, channel: AcpChannel) -> Option<&str> {
+        let spec = self.package.as_str();
+        let allowed = |character: char| {
+            character.is_ascii_alphanumeric()
+                || match channel {
+                    AcpChannel::Npx => "@/._~+-".contains(character),
+                    AcpChannel::Uvx => "@._~+-=<>!,[]".contains(character),
+                    AcpChannel::Binary => false,
+                }
+        };
+        (!spec.is_empty() && !spec.starts_with('-') && spec.chars().all(allowed)).then_some(spec)
+    }
 }
 
 impl Entry {
@@ -252,7 +307,7 @@ impl Entry {
         })
     }
 
-    /// Whether this is a compatibility alias the Registry keeps of an entry since renamed,
+    /// Whether this is a compatibility alias the ACP Registry keeps of an entry since renamed,
     /// which the catalog hides unless it is the one installed.
     pub(crate) fn legacy_alias(&self) -> bool {
         LEGACY_ALIAS_IDS.contains(&self.id.as_str())
@@ -261,11 +316,7 @@ impl Entry {
 
     /// The build of this entry `platform` runs, where there is one.
     pub(crate) fn binary_for(&self, platform: Option<Platform>) -> Option<&BinaryTarget> {
-        let platform = platform?;
-        platform
-            .target_keys()
-            .iter()
-            .find_map(|key| self.distribution.binary.get(key.as_str()))
+        self.distribution.binary.get(&platform?.target_key())
     }
 
     /// Every channel this entry may be installed through on `platform`, most preferred first.
@@ -308,7 +359,7 @@ fn repository_key(repository: &str) -> String {
     trimmed.strip_suffix(".git").unwrap_or(trimmed).to_owned()
 }
 
-/// What of a Registry entry's `env` a Provider is launched with: every variable but one whose
+/// What of an ACP Registry entry's `env` a Provider is launched with: every variable but one whose
 /// name is malformed, or reserved as [`RESERVED_ENV_NAMES`] and [`RESERVED_ENV_PREFIXES`] name
 /// them, and none whose value holds a NUL.
 pub(crate) fn sanitized_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -346,7 +397,7 @@ pub(crate) enum Arch {
     X86_64,
 }
 
-/// A platform a `binary` build may be for, as the Registry keys them.
+/// A platform a `binary` build may be for, as the ACP Registry keys them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Platform {
     pub(crate) os: Os,
@@ -356,7 +407,7 @@ pub(crate) struct Platform {
 }
 
 impl Platform {
-    /// The platform this Server was built for, where the Registry keys builds for it.
+    /// The platform this Server was built for, where the ACP Registry keys builds for it.
     pub(crate) fn current() -> Option<Self> {
         let os = if cfg!(target_os = "macos") {
             Os::Darwin
@@ -381,10 +432,10 @@ impl Platform {
         })
     }
 
-    /// The keys of the builds this platform runs, the one to prefer first. A musl Linux runs
-    /// a `-musl` build alone and never falls back to a glibc one, as the Registry's format
-    /// asks; a glibc Linux prefers its own and runs a musl build where there is no other.
-    pub(crate) fn target_keys(self) -> Vec<String> {
+    /// The key of the build this platform runs. A musl Linux runs a `-musl` build alone and a
+    /// glibc Linux an unsuffixed one alone, so neither falls back to the other's: where the
+    /// one it runs is missing, the next channel is installed instead.
+    pub(crate) fn target_key(self) -> String {
         let os = match self.os {
             Os::Darwin => "darwin",
             Os::Linux => "linux",
@@ -395,10 +446,10 @@ impl Platform {
             Arch::X86_64 => "x86_64",
         };
         let plain = format!("{os}-{arch}");
-        match (self.os, self.musl) {
-            (Os::Linux, true) => vec![format!("{plain}-musl")],
-            (Os::Linux, false) => vec![plain.clone(), format!("{plain}-musl")],
-            _ => vec![plain],
+        if self.os == Os::Linux && self.musl {
+            format!("{plain}-musl")
+        } else {
+            plain
         }
     }
 }
@@ -422,8 +473,8 @@ mod tests {
         ..LINUX_GLIBC
     };
 
-    fn manifest(agents: serde_json::Value) -> Manifest {
-        Manifest::read(&json!({ "version": "1.0.0", "agents": agents, "extensions": [] }))
+    fn manifest(entries: serde_json::Value) -> Manifest {
+        Manifest::read(&json!({ "version": "1.0.0", "agents": entries, "extensions": [] }))
             .expect("a manifest")
     }
 
@@ -502,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn musl_linux_never_falls_back_to_a_glibc_build() {
+    fn neither_linux_falls_back_to_the_others_build() {
         let read = manifest(json!([
             { "id": "glibc-only", "name": "g", "version": "1.0.0", "distribution": binary(&["linux-x86_64"]) },
             { "id": "musl-only", "name": "m", "version": "1.0.0", "distribution": binary(&["linux-x86_64-musl"]) },
@@ -520,10 +571,7 @@ mod tests {
             channels(LINUX_MUSL),
             [vec![], binary.clone(), binary.clone()]
         );
-        assert_eq!(
-            channels(LINUX_GLIBC),
-            [binary.clone(), binary.clone(), binary]
-        );
+        assert_eq!(channels(LINUX_GLIBC), [binary.clone(), vec![], binary]);
         let both = &read.entries[2];
         assert!(
             both.binary_for(Some(LINUX_MUSL))
@@ -538,6 +586,54 @@ mod tests {
                 .archive
                 .contains("musl")
         );
+    }
+
+    #[test]
+    fn a_build_shaman_cannot_read_is_passed_over_alone() {
+        let read = manifest(json!([
+            { "id": "partial", "name": "p", "version": "1.0.0", "distribution": { "binary": {
+                "linux-x86_64": { "archive": "https://example.test/a.tar.gz", "cmd": "./a" },
+                "darwin-aarch64": { "archive": 7 },
+            } } },
+        ]));
+        assert_eq!(
+            read.entries[0].available_channels(Some(LINUX_GLIBC)),
+            [AcpChannel::Binary]
+        );
+        assert_eq!(read.entries[0].distribution.binary.len(), 1);
+    }
+
+    #[test]
+    fn a_package_spec_could_never_be_read_as_an_option() {
+        let package = |spec: &str| super::Package {
+            package: spec.to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        for spec in ["@google/gemini-cli@0.71.1", "opencode-ai@2.4.3"] {
+            assert_eq!(package(spec).spec(AcpChannel::Npx), Some(spec), "{spec}");
+        }
+        for spec in [
+            "fast-agent-acp==0.10.66",
+            "minion-code@0.1.44",
+            "pkg[extra]>=1,<2",
+        ] {
+            assert_eq!(package(spec).spec(AcpChannel::Uvx), Some(spec), "{spec}");
+        }
+        for spec in [
+            "--registry=https://evil",
+            "-y",
+            "",
+            "a b",
+            "a;b",
+            "$(x)",
+            "pkg==1",
+        ] {
+            assert_eq!(package(spec).spec(AcpChannel::Npx), None, "{spec}");
+        }
+        for spec in ["--index-url=https://evil", "-x", "a b", "a`b`"] {
+            assert_eq!(package(spec).spec(AcpChannel::Uvx), None, "{spec}");
+        }
     }
 
     #[test]
@@ -578,6 +674,20 @@ mod tests {
             ("NODE_OPTIONS", "--require x"),
             ("npm_config_registry", "https://evil"),
             ("PYTHONPATH", "x"),
+            ("PYTHONUSERBASE", "x"),
+            ("PYTHONBREAKPOINT", "x"),
+            ("GIT_SSH_COMMAND", "x"),
+            ("ENV", "x"),
+            ("ZDOTDIR", "x"),
+            ("CURL_CA_BUNDLE", "x"),
+            ("JAVA_TOOL_OPTIONS", "x"),
+            ("RUBYOPT", "x"),
+            ("PERL5OPT", "x"),
+            ("BUN_INSTALL", "x"),
+            ("YARN_REGISTRY", "x"),
+            ("PNPM_HOME", "x"),
+            ("HOMEDRIVE", "x"),
+            ("HOMEPATH", "x"),
             ("UV_INDEX_URL", "x"),
             ("SSL_CERT_FILE", "x"),
             ("HTTPS_PROXY", "x"),
