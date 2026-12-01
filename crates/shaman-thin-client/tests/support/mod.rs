@@ -17,11 +17,12 @@ use std::{
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::{
-        AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
-        Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelAvailability,
-        ModelDescriptor, ModelDetails, ModelId, Peer, PromptId, ProviderId, ProviderKind,
-        QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation,
-        SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, Way,
+        AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture,
+        CreateSessionRequest, Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest,
+        ModelAvailability, ModelDescriptor, ModelDetails, ModelId, Peer, PromptDelivery, PromptId,
+        ProviderId, ProviderKind, QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest,
+        SessionId, SettingMutation, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus,
+        Way,
     },
     provider::{
         AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
@@ -111,9 +112,23 @@ pub struct ServingServer {
     submissions: Submissions,
 }
 
+/// How a [`ServingServer`] starts: by default its Provider discovers no
+/// Model, is Native, and its Invites live as long as a Server's do.
+#[derive(Clone, Copy, Debug, Default)]
+struct Starting {
+    /// Whether its Provider offers its one Model and Skills.
+    offers_a_model: bool,
+    /// How long each Invite it issues lives, where not as long as a
+    /// Server's do.
+    invite_ttl: Option<Duration>,
+    /// Whether its Provider is an ACP Provider, which takes no steer and
+    /// stops no Subagent alone.
+    acp: bool,
+}
+
 impl ServingServer {
     pub async fn start(channel: &str) -> Self {
-        Self::starting(channel, false, None, false).await
+        Self::starting(channel, Starting::default()).await
     }
 
     /// A Server whose Provider offers one Model, so that a Session its
@@ -121,27 +136,49 @@ impl ServingServer {
     /// Session begun with no Agent Selection would get it, as its health
     /// says; and Skills, so a new Worktree can be prepared for it.
     pub async fn start_offering_a_model(channel: &str) -> Self {
-        Self::starting(channel, true, None, false).await
+        Self::starting(
+            channel,
+            Starting {
+                offers_a_model: true,
+                ..Starting::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::start_offering_a_model`], its Provider an ACP Provider called
     /// "Gemini CLI", which takes no steer and stops no Subagent alone, as
     /// ACP v1 declares.
     pub async fn start_hosting_an_acp_provider(channel: &str) -> Self {
-        Self::starting(channel, true, None, true).await
+        Self::starting(
+            channel,
+            Starting {
+                offers_a_model: true,
+                acp: true,
+                ..Starting::default()
+            },
+        )
+        .await
     }
 
     /// [`Self::start`], each Invite it issues living for `ttl`.
     pub async fn start_with_invites_living(channel: &str, ttl: Duration) -> Self {
-        Self::starting(channel, false, Some(ttl), false).await
+        Self::starting(
+            channel,
+            Starting {
+                invite_ttl: Some(ttl),
+                ..Starting::default()
+            },
+        )
+        .await
     }
 
-    async fn starting(
-        channel: &str,
-        offers_a_model: bool,
-        invite_ttl: Option<Duration>,
-        acp: bool,
-    ) -> Self {
+    async fn starting(channel: &str, starting: Starting) -> Self {
+        let Starting {
+            offers_a_model,
+            invite_ttl,
+            acp,
+        } = starting;
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
         // It stands in the OS's temporary directory rather than this process's, which is the
@@ -248,6 +285,29 @@ impl ServingServer {
             .await
             .expect("pair with the other Server");
         assert_eq!(remote.name, name);
+    }
+
+    /// Sends `text` to steer the working Turn of the Session `session` on
+    /// its Remote `remote`, as a Peer of it, over their Pairing.
+    pub async fn steer_on(&self, remote: &str, session: SessionId, text: &str) -> PromptId {
+        let id = PromptId::new();
+        self.client
+            .outlook(shaman::protocol::Outlook::Remote(remote.to_owned()))
+            .admit_prompt(
+                session,
+                AdmitPromptRequest {
+                    prompt: InitialPrompt {
+                        id,
+                        text: text.to_owned(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                    delivery: PromptDelivery::Steer,
+                },
+            )
+            .await
+            .expect("the Remote admits the steer");
+        id
     }
 
     /// Every Questionnaire submission a scripted Session's Provider has been

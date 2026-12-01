@@ -3,14 +3,19 @@
 //! across a gap that cannot be bridged the listing names the side to update
 //! where an Unreachable Remote's row would stand, and the Pairing is kept, so
 //! updating that side heals it; a Server merely newer is worked with as ever;
-//! a Server hosting an ACP Provider is worked with as its catalog says, by a
-//! phone of this build and by one older than ACP Providers alike; and "This
-//! device" shows the protocol the core states.
+//! a Server hosting an ACP Provider is worked with as its catalog says, and
+//! answers a Peer older than ACP Providers, which reads none of that, by
+//! refusing what that Provider does not take; and "This device" shows the
+//! protocol the core states. What an older side reads of such a catalog is
+//! held in `shaman-pairing-wire`'s `across_acp_providers`.
 
 mod support;
 
 use shaman::{
-    protocol::{ACP_PROVIDERS_SINCE, PROTOCOL_FLOOR, PROTOCOL_VERSION, PromptDelivery, Way},
+    protocol::{
+        ACP_PROVIDERS_SINCE, Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PromptDelivery,
+        PromptStatus, SessionId, Way,
+    },
     provider::{ProviderActivityId, ProviderEvent},
     server::PairingProtocol,
 };
@@ -507,26 +512,23 @@ async fn a_server_sending_what_this_build_does_not_know_is_said_once_to_be_newer
     server.shutdown().await;
 }
 
-/// A phone older than ACP Providers, yet at the floor.
-const BEFORE_ACP_PROVIDERS: PairingProtocol = PairingProtocol {
-    version: ACP_PROVIDERS_SINCE - 1,
-    floor: PROTOCOL_FLOOR,
-};
-
 /// What a Session's composer says while a Turn works on a Provider that
 /// takes no steer, where send itself queues.
 const QUEUES: &str = "Queue for after this turn";
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_on_an_acp_provider_that_takes_no_steer_has_sends_queued_behind_it_and_no_steer_offered()
- {
-    let server = ServingServer::start_hosting_an_acp_provider("thin-compat-acp").await;
-    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+/// A Serving Server hosting an ACP Provider that takes no steer, and a
+/// Session of it whose Turn works, scripted on so it stays working.
+async fn working_on_an_acp_provider(
+    channel: &str,
+    holder: &tempfile::TempDir,
+) -> (ServingServer, SessionId) {
+    let server = ServingServer::start_hosting_an_acp_provider(channel).await;
     let session = server
-        .begin(&workspace(&holder, SCRIPTED), "Map the workspace")
+        .begin(&workspace(holder, SCRIPTED), "Map the workspace")
         .await;
-    let script = server.script().await;
-    script
+    server
+        .script()
+        .await
         .send(Ok(ProviderEvent::CommandStarted {
             read: None,
             activity_id: ProviderActivityId::new("map"),
@@ -535,95 +537,167 @@ async fn a_turn_on_an_acp_provider_that_takes_no_steer_has_sends_queued_behind_i
         }
         .into()))
         .expect("the Session hears its Provider");
+    (server, session)
+}
 
-    for (protocol, name, text) in [
-        (PairingProtocol::CURRENT, "desk", "Then the changelog"),
-        (BEFORE_ACP_PROVIDERS, "desk", "And the docs"),
-    ] {
-        let phone = Phone::speaking(support::timings(), protocol);
-        pair(&phone, &server, name).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_on_an_acp_provider_that_takes_no_steer_has_sends_queued_behind_it_and_no_steer_offered()
+ {
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let (server, session) = working_on_an_acp_provider("thin-compat-acp", &holder).await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
 
-        // The new-session screen names the Provider as its catalog does,
-        // led by the plug every ACP Provider shares.
-        let landing = phone
-            .landing_until(|landing| landing.agent.as_deref() == Some("Gemini CLI · Scripted"))
-            .await;
-        assert_eq!(
-            landing.provider_glyph,
-            Some(shaman_icons::ACP_PROVIDER.to_string())
-        );
+    // The new-session screen names the Provider as its catalog does, led by
+    // the plug every ACP Provider shares.
+    let landing = phone
+        .landing_until(|landing| landing.agent.as_deref() == Some("Gemini CLI · Scripted"))
+        .await;
+    assert_eq!(
+        landing.provider_glyph,
+        Some(shaman_icons::ACP_PROVIDER.to_string())
+    );
 
-        let listing = phone
-            .listing_until(|listing| listing.active.len() == 1)
-            .await;
-        let reading = phone.open(&listing.active[0].session);
-        let frame = reading
-            .frame_until(|frame| {
-                frame
-                    .composer
-                    .as_ref()
-                    .is_some_and(|composer| composer.placeholder == QUEUES)
-            })
-            .await;
-        assert!(frame.bar.is_some(), "it works");
-        assert_eq!(
-            frame.composer.and_then(|composer| composer.queue),
-            None,
-            "holding send offers nothing more"
-        );
+    let listing = phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    let reading = phone.open(&listing.active[0].session);
+    let frame = reading
+        .frame_until(|frame| {
+            frame
+                .composer
+                .as_ref()
+                .is_some_and(|composer| composer.placeholder == QUEUES)
+        })
+        .await;
+    assert!(frame.bar.is_some(), "it works");
+    assert_eq!(
+        frame.composer.and_then(|composer| composer.queue),
+        None,
+        "holding send offers nothing more"
+    );
 
-        // Tapped, send queues it for after the Turn.
-        reading.session.send(text.to_owned()).await.expect("queued");
-        let delivered = server
+    // Tapped, send queues it for after the Turn.
+    let text = "Then the changelog";
+    reading.session.send(text.to_owned()).await.expect("queued");
+    let delivered = server
+        .read(session)
+        .await
+        .prompts
+        .into_iter()
+        .find(|prompt| prompt.text == text)
+        .map(|prompt| prompt.delivery);
+    assert_eq!(delivered, Some(PromptDelivery::Queue));
+    let frame = reading
+        .frame_until(|frame| {
+            frame
+                .queued
+                .iter()
+                .any(|queued| queued.text == text && queued.label == "Queued")
+        })
+        .await;
+    let queued = frame
+        .queued
+        .iter()
+        .find(|queued| queued.text == text)
+        .expect("queued");
+    assert_eq!(queued.steer_now, None, "steering it now is not offered");
+    assert_eq!(queued.cancel.as_deref(), Some("Cancel"));
+
+    // Asked to steer with it all the same, its Server refuses that alone, in
+    // its own words, and the Prompt waits on.
+    let refused = reading.session.steer_now(queued.prompt.clone()).await;
+    let Err(ActError::Refused { message }) = refused else {
+        panic!("refused: {refused:?}");
+    };
+    assert!(message.contains("does not support steering"), "{message}");
+    assert!(plain(&message), "{message}");
+    assert_eq!(
+        server
             .read(session)
             .await
             .prompts
-            .into_iter()
+            .iter()
             .find(|prompt| prompt.text == text)
-            .map(|prompt| prompt.delivery);
-        assert_eq!(delivered, Some(PromptDelivery::Queue));
-        let frame = reading
-            .frame_until(|frame| {
-                frame
-                    .queued
-                    .iter()
-                    .any(|queued| queued.text == text && queued.label == "Queued")
+            .map(|prompt| prompt.delivery),
+        Some(PromptDelivery::Queue),
+        "it stays queued"
+    );
+    assert!(
+        phone.listing_until(|_| true).await.unreachable.is_empty(),
+        "the Pairing stands"
+    );
+
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+/// A Peer older than ACP Providers offers to steer every Provider's Turn, as
+/// no catalog it reads says otherwise. A steer it sends to a Turn on an ACP
+/// Provider that takes none is never handed to that Provider: it waits,
+/// refused, with nothing saying anything went wrong, as a steer reaching a
+/// Turn that ended first does (ADR-0087), and the Pairing stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_peers_steer_to_an_acp_providers_working_turn_is_refused_without_a_word() {
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let (host, session) = working_on_an_acp_provider("thin-compat-acp-host", &holder).await;
+    for (version, channel) in [
+        (ACP_PROVIDERS_SINCE - 1, "thin-compat-acp-peer-before"),
+        (PROTOCOL_FLOOR, "thin-compat-acp-peer-floor"),
+    ] {
+        let peer = ServingServer::start(channel).await;
+        peer.pair_with(&host, "desk").await;
+        let peer = peer
+            .restarted_speaking(PairingProtocol {
+                version,
+                floor: PROTOCOL_FLOOR,
             })
             .await;
-        let queued = frame
-            .queued
-            .iter()
-            .find(|queued| queued.text == text)
-            .expect("queued");
-        assert_eq!(queued.steer_now, None, "steering it now is not offered");
-        assert_eq!(queued.cancel.as_deref(), Some("Cancel"));
 
-        // Asked to steer with it all the same, its Server refuses that alone,
-        // in its own words, and the Prompt waits on.
-        let refused = reading.session.steer_now(queued.prompt.clone()).await;
-        let Err(ActError::Refused { message }) = refused else {
-            panic!("refused: {refused:?}");
+        let text = format!("Steer from a Peer at {version}");
+        let steer = peer.steer_on("desk", session, &text).await;
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let snapshot = host.read(session).await;
+                if let Some(prompt) = snapshot
+                    .prompts
+                    .iter()
+                    .find(|prompt| prompt.id == steer && prompt.refused_in.is_some())
+                {
+                    return (prompt.clone(), snapshot);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let Ok((prompt, snapshot)) = refused else {
+            panic!("the steer from a Peer at {version} is never refused");
         };
-        assert!(message.contains("does not support steering"), "{message}");
-        assert!(plain(&message), "{message}");
+        assert_eq!(prompt.text, text);
+        assert_eq!(prompt.delivery, PromptDelivery::Steer, "{version}");
         assert_eq!(
-            server
-                .read(session)
-                .await
-                .prompts
-                .iter()
-                .find(|prompt| prompt.text == text)
-                .map(|prompt| prompt.delivery),
-            Some(PromptDelivery::Queue),
-            "it stays queued"
+            prompt.status,
+            PromptStatus::Pending,
+            "it is held, waiting, from a Peer at {version}"
         );
         assert!(
-            phone.listing_until(|_| true).await.unreachable.is_empty(),
-            "the Pairing stands"
+            !snapshot
+                .activities
+                .iter()
+                .any(|activity| matches!(activity, Activity::Error { .. })),
+            "nothing went wrong, so no Error stands, from a Peer at {version}"
+        );
+        assert!(
+            snapshot.working_since().is_some(),
+            "the Turn works on, from a Peer at {version}"
+        );
+        assert!(
+            host.peers().await.iter().all(|peer| !peer.behind),
+            "the Pairing stands, a Peer at {version} being no side to update"
         );
 
-        phone.shutdown();
+        peer.shutdown().await;
     }
 
-    server.shutdown().await;
+    host.shutdown().await;
 }
