@@ -1795,6 +1795,46 @@ fn an_act_a_server_too_old_answers_with_a_bare_not_found_is_refused_as_it_being_
     );
 }
 
+/// A command the Server refuses as sent by an app too old to have meant it is refused alone, in
+/// the Server's own words, which name the side to update: it is no refusal of the pairing.
+#[test]
+fn an_act_a_server_refuses_as_from_an_app_too_old_for_it_is_refused_in_the_servers_words() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (listings, _directory) = listings(&runtime);
+    let desk = remote("desk", vec![session("Mine", "shaman", 1, NOW.0)]);
+    let reference = reference(&desk.fingerprint, desk.sessions.as_ref().unwrap()[0].id());
+    let message = "Update Shaman on this client to change this provider's approval posture.";
+    let body = serde_json::to_vec(&SessionError {
+        code: SessionErrorCode::ClientTooOld,
+        message: message.to_owned(),
+        unreachable: None,
+    })
+    .unwrap();
+    let mut refused = http::Response::new(shaman_client::full_body(body));
+    *refused.status_mut() = http::StatusCode::BAD_REQUEST;
+    refused.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    refused.headers_mut().insert(
+        shaman_protocol::SESSION_ERROR_CODE_HEADER,
+        http::HeaderValue::from_static("client_too_old"),
+    );
+    listings.hold_over(
+        desk,
+        Arc::new(shaman_client::testing::ScriptedTransport::new(vec![Ok(
+            refused,
+        )])),
+    );
+
+    assert_eq!(
+        runtime.block_on(listings.settle(&reference, true)),
+        Err(ActError::Refused {
+            message: message.to_owned()
+        })
+    );
+}
+
 #[test]
 fn a_change_a_newer_servers_catalog_sent_is_passed_over_and_the_remote_said_newer_once() {
     use shaman_protocol::{

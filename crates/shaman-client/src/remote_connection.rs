@@ -188,23 +188,35 @@ mod tests {
     }
 
     /// A Client too old for one command it sent is refused that command alone, in the Server's
-    /// own words, and reads on: it is no refusal of the side behind.
+    /// own words, however the refusal came back: never tried again as a failure to reach, as one
+    /// a Pairing transport carries back otherwise is, and no refusal of the side behind.
     #[tokio::test]
     async fn a_client_too_old_for_one_command_is_refused_it_alone_in_the_servers_words() {
         let message = "Update Shaman on this client to change this provider's approval posture.";
-        let refused = classify(answered(
+        let error = || SessionError {
+            code: SessionErrorCode::ClientTooOld,
+            message: message.to_owned(),
+            unreachable: None,
+        };
+        let through_the_proxy = classify(answered(
             400,
-            serde_json::json!({ "code": "client_too_old", "message": message }),
+            serde_json::to_value(error()).expect("encode the refusal"),
         ))
         .await;
+        let over_a_pairing = classify(Err(error())).await;
 
-        assert!(
-            matches!(
-                refused,
-                Err(RemoteConnectionFailure::Rejected(ref said)) if said == message
-            ),
-            "the command is refused in the Server's words, and nothing more"
-        );
+        for (way, refused) in [
+            ("through the proxy", through_the_proxy),
+            ("over a Pairing", over_a_pairing),
+        ] {
+            assert!(
+                matches!(
+                    refused,
+                    Err(RemoteConnectionFailure::Rejected(ref said)) if said == message
+                ),
+                "{way}, the command is refused in the Server's words, and nothing more"
+            );
+        }
     }
 
     /// A refusal that says which side of the Pairing is behind ends the
