@@ -42,6 +42,7 @@ use super::{
     projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
     selection::{Belonging, SelectionApplier},
     setup_failure, sign_in_fix,
+    skills::SkillPlaces,
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
     wire::{
         AUTH_REQUIRED, AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
@@ -58,7 +59,7 @@ use crate::{
     provider::{
         ProviderAttachment, ProviderDecisionDelivery, ProviderError, ProviderEvent,
         ProviderEventStream, ProviderFuture, ProviderInterruption, ProviderModelDiscovery,
-        ProviderPostureApplication, ProviderResumeState, ProviderSession,
+        ProviderPostureApplication, ProviderPrompt, ProviderResumeState, ProviderSession,
         ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderTurnInput,
         harness::{ProcessGuard, ProcessRegistry},
         headed_text,
@@ -235,6 +236,8 @@ pub(super) struct SessionStart {
     /// How a Provider reaching MCP servers only over stdio launches `__broker-stdio`, where it
     /// can be.
     pub(super) broker_stdio: Option<BrokerStdio>,
+    /// Where the Skills a Prompt invokes are read from as its Turn begins.
+    pub(super) skills: SkillPlaces,
     pub(super) request: ProviderSessionRequest,
 }
 
@@ -251,6 +254,7 @@ pub(super) async fn start(
         memory,
         learned,
         broker_stdio,
+        skills,
         request,
     } = start;
     let name: Arc<str> = Arc::from(provider.display_name.as_str());
@@ -421,6 +425,8 @@ pub(super) async fn start(
         incoming: transport.incoming(),
         transport,
         process: process.clone(),
+        skills,
+        execution_directory: request.execution_directory.clone(),
         resumable,
         can_close: capabilities.session_capabilities.close.0,
         timings,
@@ -568,6 +574,9 @@ pub(super) struct SessionCore {
     /// Where a Turn's settling goes: in line behind everything the Provider said before it.
     incoming: mpsc::UnboundedSender<AcpIncoming>,
     process: Arc<ProcessGuard>,
+    /// Where the Skills a Prompt invokes are read from, in the directory the session works in.
+    skills: SkillPlaces,
+    execution_directory: std::path::PathBuf,
     resumable: bool,
     can_close: bool,
     timings: AcpTimings,
@@ -738,6 +747,29 @@ impl SessionCore {
 }
 
 impl SessionCore {
+    /// The text `prompt` is sent as, with `head` ahead of it and each Skill it invokes read again
+    /// from the disk ahead of its words ([`SkillPlaces::lower`]).
+    async fn lower_prompt(
+        &self,
+        prompt: ProviderPrompt,
+        head: Option<String>,
+    ) -> Result<String, ProviderError> {
+        if prompt.skill_invocations.is_empty() {
+            return Ok(headed_text(head, prompt.text));
+        }
+        let skills = self.skills.clone();
+        let name = self.name.clone();
+        let execution_directory = self.execution_directory.clone();
+        tokio::task::spawn_blocking(move || skills.lower(&name, &execution_directory, prompt, head))
+            .await
+            .map_err(|error| {
+                ProviderError::new(format!(
+                    "{} was not sent this prompt: its skills could not be read: {error}",
+                    self.name
+                ))
+            })?
+    }
+
     /// Sends `session/cancel` and answers every permission still waiting `cancelled`. A Turn
     /// whose `session/prompt` will not settle within the interrupt bound settles interrupted, and
     /// the Provider's process is ended under it (ADR 0039).
@@ -996,7 +1028,7 @@ impl ProviderSession for AcpSession {
                     async |mut prompt, head| {
                         let attachments = std::mem::take(&mut prompt.attachments);
                         let mut blocks = vec![OutgoingContent::Text {
-                            text: headed_text(head, prompt.text),
+                            text: core.lower_prompt(prompt, head).await?,
                         }];
                         blocks.extend(attachments.iter().map(image_block));
                         Ok(blocks)

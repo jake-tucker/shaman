@@ -14,7 +14,7 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -29,7 +29,7 @@ use tokio::{
 use crate::{
     protocol::{
         AgentSelection, ManualCompaction, ModelId, ProviderId, ProviderKind, ProviderSource,
-        ProviderUnavailability,
+        ProviderUnavailability, SkillCatalog,
     },
     provider::{
         CacheLifetime, ErrandFuture, ProviderErrand, ProviderError, ProviderFuture,
@@ -45,6 +45,7 @@ mod permission;
 mod projection;
 mod selection;
 mod session;
+mod skills;
 mod transport;
 mod wire;
 
@@ -58,6 +59,8 @@ pub(super) mod fake_provider;
 mod permission_tests;
 #[cfg(test)]
 mod server_tests;
+#[cfg(test)]
+mod skill_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -363,11 +366,14 @@ pub struct AcpRuntime {
     /// How a Provider reaching MCP servers only over stdio launches `__broker-stdio`: Shaman's own
     /// executable, unless a test stands another in.
     broker_stdio: Option<broker::BrokerStdio>,
+    /// Where the Provider's Skills are found, which Shaman reads for it (ADR 0014).
+    skills: skills::SkillPlaces,
 }
 
 impl AcpRuntime {
     pub fn new(provider: AcpProvider) -> Self {
         let processes = ProcessRegistry::new(provider.display_name.clone());
+        let skills = skills::SkillPlaces::new(provider.id.clone(), dirs::home_dir());
         Self {
             provider: Arc::new(provider),
             processes,
@@ -381,7 +387,15 @@ impl AcpRuntime {
             memory: memory::SessionMemory::default(),
             learned: broadcast::channel(LEARNED_BACKLOG).0,
             broker_stdio: broker::BrokerStdio::shaman(),
+            skills,
         }
+    }
+
+    /// Reads the user's Skills under `home` rather than the user's own home.
+    #[cfg(test)]
+    pub(super) fn with_skill_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.skills = skills::SkillPlaces::new(self.provider.id.clone(), Some(home.into()));
+        self
     }
 
     /// Has a Provider reaching MCP servers only over stdio launch `__broker-stdio` as `program`
@@ -580,6 +594,21 @@ impl ProviderRuntime for AcpRuntime {
         })
     }
 
+    /// The Skills of `.agents/skills`, which ACP itself offers no way to discover: read afresh
+    /// from the disk, so a refresh needs nothing more. `available_commands_update` mixes a
+    /// Provider's slash commands with whatever else it offers, and is no Skill Catalog.
+    fn skill_catalog(&self, execution_directory: &Path) -> ProviderFuture<'_, SkillCatalog> {
+        let skills = self.skills.clone();
+        let execution_directory = execution_directory.to_owned();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || skills.catalog(&execution_directory))
+                .await
+                .map_err(|error| {
+                    ProviderError::new(format!("could not read the skills of a directory: {error}"))
+                })
+        })
+    }
+
     fn subscribe_learned_models(&self) -> Option<broadcast::Receiver<ProviderModelDiscovery>> {
         Some(self.learned.subscribe())
     }
@@ -604,6 +633,7 @@ impl ProviderRuntime for AcpRuntime {
                 memory: self.memory.clone(),
                 learned: self.learned.clone(),
                 broker_stdio: self.broker_stdio.clone(),
+                skills: self.skills.clone(),
                 request,
             })
             .await?;

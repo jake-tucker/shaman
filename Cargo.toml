@@ -169,6 +169,9 @@ zeroize = "1.9.0"
 x509-parser = "0.18.1"
 # Reads the `.zip` archives an ACP Registry install downloads, inflating only, through the flate2 above.
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
+# Reads the YAML frontmatter of the `.agents/skills/*/SKILL.md` files an ACP Provider's Skill Catalog is discovered
+# from (ADR 0014). Pure Rust; without its defaults it compiles no input-encoding detection.
+yaml-rust2 = { version = "0.11.1", default-features = false }
 jsonc-parser = { version = "0.33.1", features = ["cst", "serde"] }
 copilot-sdk = { version = "2.0.1", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
