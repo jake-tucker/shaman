@@ -2124,6 +2124,9 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     let own_events = path == "/v1/events";
     // Only a Client's own Server is onboarded; a Remote's is its own affair.
     let onboarding = path == "/v1/onboarded";
+    // Only a Client's own Server says where a Client with no directory of
+    // its own opens; the Outlook is never turned toward a Remote then.
+    let recent_workspace = path == "/v1/workspaces/recent";
     if crate::broker::is_broker_path(path) {
         PeerRouteClass::LoopbackOnly
     } else if settings_mutation
@@ -2133,6 +2136,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || provider_management
         || own_events
         || onboarding
+        || recent_workspace
     {
         PeerRouteClass::Administration
     } else {

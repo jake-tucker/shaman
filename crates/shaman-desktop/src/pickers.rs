@@ -537,7 +537,7 @@ impl Window {
                 .say("Start a new session before choosing a worktree".to_owned());
             return;
         }
-        if self.resolution.resolving_workspace().is_some() {
+        if self.landing_wait().is_some() {
             return;
         }
         self.leave_aside();

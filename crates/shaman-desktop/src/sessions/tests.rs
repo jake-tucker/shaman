@@ -1327,43 +1327,21 @@ fn an_unfollowed_remote_in_look_into_reads_its_servers_status_rather_than_stale_
 
 #[test]
 fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_reconnect() {
-    use shaman_client_model::workspaces::WorkspaceResolutionSurface;
-    use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
+    use shaman_client_runtime::RuntimeRequest;
     use shaman_protocol::{Outlook, RemoteStatus};
 
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
-    let asks = asked(&mut replies);
-    let request_id = asks
-        .iter()
-        .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                outlook: Outlook::Local,
-                surface: WorkspaceResolutionSurface::Outlook,
-                request_id,
-                ..
-            }) => Some(*request_id),
-            _ => None,
-        })
-        .expect("startup resolves the local Landing");
+    let _ = asked(&mut replies);
 
     let chosen_path = if cfg!(windows) {
         std::path::PathBuf::from(r"C:\Users\someone\chosen")
     } else {
         std::path::PathBuf::from("/Users/someone/chosen")
     };
-    crate::testing::hand(
+    crate::testing::opens_in(
         &mut rt,
-        RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
-            request_id,
-            result: Ok(crate::fixtures::in_a_repository(
-                &chosen_path,
-                &chosen_path,
-                "main",
-            )),
-        },
+        crate::fixtures::in_a_repository(&chosen_path, &chosen_path, "main"),
     );
     assert!(rt.state.resolution.is_answered());
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
@@ -1419,7 +1397,7 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     assert_eq!(rt.state.model.outlook(), &Outlook::Local);
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 
-    // Reconnect the local run: startup resolution must not re-run launch_request() and clobber the remembered Workspace.
+    // Reconnect the local run: the window must not ask where it opens again and clobber the remembered Workspace.
     rt.update(|window, _| window.end_run());
     let (replier, mut reconnected_replies) = shaman_client_runtime::replies();
     crate::testing::land(&mut rt, crate::start::StartEvent::Running(replier));
@@ -1431,13 +1409,9 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     assert!(
         !reconnect_asks.iter().any(|ask| matches!(
             ask,
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                outlook: Outlook::Local,
-                surface: WorkspaceResolutionSurface::Outlook,
-                ..
-            })
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
         )),
-        "reconnect must not re-run startup launch_request(): {reconnect_asks:?}"
+        "reconnect must not ask where the window opens again: {reconnect_asks:?}"
     );
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 }

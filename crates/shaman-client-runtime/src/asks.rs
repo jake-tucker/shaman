@@ -18,8 +18,9 @@ use shaman_client_model::{
 };
 use shaman_protocol::{
     ActivityId, AttachmentId, CheckoutRemovalTarget, InsightsQuery, ListDirectoryRequest, Outlook,
-    RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference, SettingMutation,
-    SkillCatalogRequest, UpdateApprovalPostureRequest, UsageMetricsQuery, WorkspaceId,
+    RecentWorkspaceRequest, RemoveCheckoutRequest, ResolveWorkspaceRequest, SessionReference,
+    SettingMutation, SkillCatalogRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    WorkspaceId,
 };
 
 use crate::Client;
@@ -326,6 +327,13 @@ pub enum RuntimeRequest {
         surface: WorkspaceResolutionSurface,
         request_id: u64,
         request: ResolveWorkspaceRequest,
+    },
+    /// Ask the Client's own Server where a Client with no directory of its
+    /// own to begin in opens — the Workspace most recently worked in there,
+    /// or `request`'s fallback — as the Outlook resolution `request_id`.
+    ResolveRecentWorkspace {
+        request_id: u64,
+        request: RecentWorkspaceRequest,
     },
     /// Ask `outlook`'s Server for its Sidekick Workspace, as the Sidekick
     /// resolution `request_id`.

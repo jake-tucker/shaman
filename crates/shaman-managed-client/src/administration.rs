@@ -1,5 +1,6 @@
 //! A Client's administration of its own Server: its Settings and Onboarding,
-//! the Pairings it serves and redeems, and the Relays it keeps. None of it is
+//! where a Client with no directory of its own opens, the Pairings it serves
+//! and redeems, and the Relays it keeps. None of it is
 //! anything a Peer may ask, so it is never turned toward an Outlook: it is
 //! sent to the local Server the descriptor names, with that Server's token.
 
@@ -46,6 +47,22 @@ impl Administration {
             .await
             .context("send the mark that this Server is onboarded")?;
         decode_empty_api_response(response, "Onboarding mark").await
+    }
+
+    /// The Workspace most recently worked in on this Server, or `request`'s
+    /// fallback where none can be opened: where a Client with no directory
+    /// of its own to begin in opens. Only a Client's own Server is asked,
+    /// since such a Client opens with its Outlook there.
+    pub async fn recent_workspace(
+        &self,
+        request: crate::protocol::RecentWorkspaceRequest,
+    ) -> Result<crate::protocol::ResolvedWorkspace> {
+        self.post(
+            &["workspaces", "recent"],
+            &request,
+            "Recent Workspace resolution command",
+        )
+        .await
     }
 
     pub async fn issue_invite(&self, request: IssueInviteRequest) -> Result<IssuedInvite> {

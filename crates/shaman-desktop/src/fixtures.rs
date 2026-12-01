@@ -761,9 +761,13 @@ pub(crate) fn in_a_repository(
     }
 }
 
-/// The window's Landing stands in the fixtures' Repository, on `main`, as its Server resolved it.
+/// The window's Landing stands in the fixtures' Repository, on `main`, as its Server resolved it: a window still
+/// waiting to be told where it opens waits no longer.
 pub(crate) fn landing_in_repository(window: &mut Window) {
     let root = workspace();
+    window
+        .resolution
+        .cancel(shaman_client_model::workspaces::WorkspaceResolutionSurface::Outlook);
     window
         .model
         .adopt_landing(in_a_repository(&root, &root, "main"));

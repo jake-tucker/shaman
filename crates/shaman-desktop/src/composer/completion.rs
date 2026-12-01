@@ -1101,13 +1101,13 @@ fn skill_row(skill: &SkillDescriptor, kind: SkillRowKind, layout: RowLayout, kit
 
 impl Window {
     /// The Skill Catalog request for the Session or Landing currently in view,
-    /// or `None` while an open Session is still loading or a chosen Workspace
-    /// is still resolving.
+    /// or `None` while an open Session is still loading or the Landing still
+    /// waits on its Server to say where it stands.
     pub(crate) fn skill_catalog_request(&self) -> Option<SkillCatalogRequest> {
         if self.model.open().is_loading() {
             return None;
         }
-        if self.resolution.resolving_workspace().is_some() {
+        if self.landing_wait().is_some() {
             return None;
         }
         let selection = self.model.agent_selection()?;

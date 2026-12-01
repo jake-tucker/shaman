@@ -19,7 +19,8 @@ use shaman_protocol::{
 use super::*;
 use crate::fixtures;
 use crate::testing::{
-    Opened, asked, element, find, hand, land, opened, press, rect, running, settings_as, text_of,
+    Opened, asked, element, find, hand, land, opened, opens_in, press, rect, running, settings_as,
+    text_of,
 };
 
 type Replies = shaman_client_runtime::Replies<crate::run::Desktop>;
@@ -49,29 +50,188 @@ fn repository_root() -> PathBuf {
 fn landed_in(resolved: ResolvedWorkspace) -> (Runtime<Window>, Replies) {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
-    let request_id = asked(&mut replies)
-        .into_iter()
-        .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                surface: WorkspaceResolutionSurface::Outlook,
-                request_id,
-                ..
-            }) => Some(request_id),
-            _ => None,
-        })
-        .expect("the window asks where its Landing stands as its first run begins");
-    hand(
-        &mut rt,
-        RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
-            request_id,
-            result: Ok(resolved),
-        },
-    );
+    opens_in(&mut rt, resolved);
     asked(&mut replies);
     settled(&mut rt);
     (rt, replies)
+}
+
+/// A window opened from the operating system has no directory of its own to begin in, so as its first run begins it
+/// asks its Server for the Workspace most recently worked in there, naming its user's home to stand in where there is
+/// none — and asks for that home's Workspace no other way.
+#[test]
+fn the_window_asks_its_server_where_to_open_as_its_first_run_begins() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    let asks = asked(&mut replies);
+    let fallbacks = asks
+        .iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { request, .. }) => {
+                Some(request.fallback.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(fallbacks, [crate::testing::absolute_root()]);
+    assert!(
+        !asks
+            .iter()
+            .any(|ask| matches!(ask, Ask::Runtime(RuntimeRequest::ResolveWorkspace { .. }))),
+        "its home is resolved only as what it falls back on"
+    );
+}
+
+/// Until its Server says where it opens, the Landing stands nowhere a reader could be told of: it names no Workspace,
+/// least of all the home it would fall back on, and says only that it waits. The answer stands it in the Workspace,
+/// named by its presented root.
+#[test]
+fn the_landing_names_no_workspace_until_its_server_says_where_it_opens() {
+    let Opened { mut rt, .. } = opened();
+    running(&mut rt);
+    settled(&mut rt);
+    assert!(find(&rt, "reading-workspace").is_none());
+    assert!(find(&rt, "reading-resolving").is_some());
+
+    let root = repository_root();
+    opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, "reading-workspace-text"),
+        repository_root().to_string_lossy()
+    );
+    assert!(find(&rt, "reading-resolving").is_none());
+}
+
+/// A Prompt sent before the window knows where it opens begins no Session: it would begin in the home the window
+/// only falls back on. The draft stands, the composer line says what it waits on, and once the Server has answered
+/// the same draft begins its Session where the window opened.
+#[test]
+fn a_prompt_sent_before_the_window_knows_where_it_opens_waits_for_the_answer() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    asked(&mut replies);
+    settled(&mut rt);
+    sends(&mut rt, "Chart the atlas");
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Model(ClientTransition::CreateSession { .. }))),
+        "no Session begins before the window knows where it opens"
+    );
+    assert_eq!(rt.state.composer.text, "Chart the atlas");
+    assert_eq!(
+        text_of(&rt, "composer-line"),
+        "The workspace is still resolving; this waits until its server answers"
+    );
+
+    let root = repository_root();
+    opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+    asked(&mut replies);
+    pressed(&mut rt, Key::Enter, Mods::default());
+    settled(&mut rt);
+    assert_eq!(creation(asked(&mut replies)).execution_directory.path, root);
+}
+
+/// Under the "current workspace" scope the Sidebar opens narrowed to the Workspace the window opens in, never to the
+/// home it would have fallen back on — whether its Server's Settings or its answer reaches the window first.
+#[test]
+fn the_sidebar_opens_narrowed_to_the_workspace_the_window_opens_in() {
+    use shaman_client_model::sidebar::SidebarListingScope;
+    use shaman_protocol::SidebarScope;
+
+    let root = repository_root();
+    let resolved = fixtures::in_a_repository(&root, &root, "main");
+    let current_workspace =
+        || settings_as(|settings| settings.sidebar.initial_scope = SidebarScope::CurrentWorkspace);
+    for settings_first in [true, false] {
+        let Opened { mut rt, .. } = opened();
+        let (replier, _replies) = shaman_client_runtime::replies();
+        land(&mut rt, crate::start::StartEvent::Running(replier));
+        land(&mut rt, crate::testing::answered());
+        if settings_first {
+            land(&mut rt, current_workspace());
+        }
+        opens_in(&mut rt, resolved.clone());
+        if !settings_first {
+            land(&mut rt, current_workspace());
+        }
+        assert_eq!(
+            rt.state.model.sidebar().scope(),
+            &SidebarListingScope::Workspace(resolved.workspace.clone()),
+            "Settings first: {settings_first}"
+        );
+    }
+}
+
+/// Only its opening asks where the window opens. Once told, a window that turns toward a Remote and back asks where
+/// its Landing stands on its own Server, as any turn does; should its run end before that is answered, the next run
+/// asks that again and never for the Workspace most recently worked in, which would move the Landing from where the
+/// reader left it.
+#[test]
+fn a_run_begun_once_the_window_knows_where_it_opened_asks_where_the_landing_stands() {
+    let root = repository_root();
+    let (mut rt, mut replies) = landed_in(fixtures::in_a_repository(&root, &root, "main"));
+    let studio = Outlook::Remote("studio".to_owned());
+    rt.update(move |window, _| {
+        fixtures::remotes(
+            window,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        window.turn_outlook(studio);
+    });
+    rt.update(|window, _| window.turn_outlook(Outlook::Local));
+    settled(&mut rt);
+    asked(&mut replies);
+    assert!(
+        !rt.state.resolution.is_answered(),
+        "the turn back asked where the Landing stands, and is not answered yet"
+    );
+
+    rt.update(|window, _| window.end_run());
+    let mut replies = running(&mut rt);
+    let asks = asked(&mut replies);
+    assert!(
+        !asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
+        )),
+        "the window opened long ago: {asks:?}"
+    );
+    let stands_in = asks.iter().find_map(|ask| match ask {
+        Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request,
+            ..
+        }) => Some(request.path.clone()),
+        _ => None,
+    });
+    assert_eq!(stands_in, Some(root), "it asks where its Landing stands");
+}
+
+/// A reader who opens a Session before the window has been told where it opens has chosen nowhere for the Landing to
+/// stand, so the window goes on waiting: the answer stands the Landing where the window opens, out of view, and the
+/// Session stays open.
+#[test]
+fn opening_a_session_before_the_window_knows_where_it_opens_leaves_the_landing_to_open_there() {
+    let Opened { mut rt, .. } = opened();
+    running(&mut rt);
+    let reference = SessionReference::new(Outlook::Local, fixtures::session().id);
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    settled(&mut rt);
+
+    let root = repository_root();
+    opens_in(&mut rt, fixtures::in_a_repository(&root, &root, "main"));
+    assert_eq!(rt.state.model.open().route(), Some(&reference));
+    assert_eq!(rt.state.model.landing().workspace().path, root);
 }
 
 /// A window standing on the Landing of the tests' Repository, on `main`.
@@ -902,11 +1062,9 @@ fn stop_while_the_session_is_asked_for_says_the_interrupt_is_held_and_offers_not
 fn initial_landing_resolution_is_asked_again_when_the_first_run_ends_unanswered() {
     let resolution_id = |asks: Vec<crate::run::Ask>| {
         asks.into_iter().find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                surface: WorkspaceResolutionSurface::Outlook,
-                request_id,
-                ..
-            }) => Some(request_id),
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { request_id, .. }) => {
+                Some(request_id)
+            }
             _ => None,
         })
     };

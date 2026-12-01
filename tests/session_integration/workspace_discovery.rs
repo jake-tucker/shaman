@@ -970,7 +970,7 @@ async fn no_errand_is_asked_for_a_discovered_workspace_until_a_session_begins_th
 
 /// Holds every thread that waits on it until it is opened.
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     open: std::sync::Mutex<bool>,
     opened: std::sync::Condvar,
 }
@@ -983,15 +983,21 @@ impl Gate {
         }
     }
 
-    fn open(&self) {
+    pub(super) fn open(&self) {
         *self.open.lock().expect("the gate is never poisoned") = true;
         self.opened.notify_all();
+    }
+
+    /// Holds every thread that waits on it from now on, as a mount that
+    /// answered until now goes quiet.
+    pub(super) fn shut(&self) {
+        *self.open.lock().expect("the gate is never poisoned") = false;
     }
 }
 
 /// Opens its gate once dropped, so no thread is left held when a test ends,
 /// whether or not it ends well.
-struct OpensOnDrop(Arc<Gate>);
+pub(super) struct OpensOnDrop(pub(super) Arc<Gate>);
 
 impl Drop for OpensOnDrop {
     fn drop(&mut self) {
@@ -1003,11 +1009,11 @@ impl Drop for OpensOnDrop {
 /// reading blocks the thread it is read on until the test opens `gate` — as
 /// a filesystem probe of a network mount gone quiet does — counting each
 /// such reading begun in `stalled_readings`.
-struct StallsWithin {
-    git: GitSourceControl,
-    stalled: PathBuf,
-    gate: Arc<Gate>,
-    stalled_readings: Arc<AtomicUsize>,
+pub(super) struct StallsWithin {
+    pub(super) git: GitSourceControl,
+    pub(super) stalled: PathBuf,
+    pub(super) gate: Arc<Gate>,
+    pub(super) stalled_readings: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]

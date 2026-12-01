@@ -3248,6 +3248,13 @@ async fn refuses_server_administration_to_peers(
             Some(serde_json::json!({ "command": "/usr/local/bin/my-acp" })),
         ),
         (reqwest::Method::DELETE, "/v1/providers/manual/my-acp", None),
+        // Only a Client's own Server says where it opens with no directory
+        // of its own, never a Remote.
+        (
+            reqwest::Method::POST,
+            "/v1/workspaces/recent",
+            Some(serde_json::json!({ "fallback": "." })),
+        ),
     ] {
         let mut request = http
             .request(method.clone(), format!("{remote_api}{path}"))

@@ -1094,7 +1094,7 @@ async fn a_client_hears_each_workspace_listing_its_server_pushes() {
 
 /// Waits until the Session `session_id` has stopped working, which a
 /// Session whose Provider fails it does at once.
-async fn settled(client: &ManagedClient, session_id: SessionId) {
+pub(super) async fn settled(client: &ManagedClient, session_id: SessionId) {
     tokio::time::timeout(crate::support::PROGRESS_DEADLINE, async {
         while client
             .read_session(session_id)
@@ -1113,7 +1113,7 @@ async fn settled(client: &ManagedClient, session_id: SessionId) {
 
 /// Prompts the Session `session_id` again, and waits until it has stopped
 /// working.
-async fn prompt_again(client: &ManagedClient, session_id: SessionId) {
+pub(super) async fn prompt_again(client: &ManagedClient, session_id: SessionId) {
     client
         .admit_prompt(
             session_id,

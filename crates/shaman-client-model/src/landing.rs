@@ -525,6 +525,20 @@ impl Landing {
     }
 }
 
+/// What a Landing waits on its Server to say before a Session may begin
+/// from it. Which a Client is waiting on is its own to know; what the
+/// Landing reads meanwhile, and what a Prompt sent meanwhile is told, are
+/// written here once.
+#[derive(Clone, Copy, Debug)]
+pub enum LandingWait<'a> {
+    /// A Workspace chosen in a picker, still resolving: the Landing names
+    /// it alone.
+    Chosen(&'a Workspace),
+    /// Where a Client that opened with no directory of its own opens: the
+    /// Landing has no Workspace to name yet.
+    Opening,
+}
+
 /// One reading of the line beneath the Landing's composer, in the order the
 /// Landing says them, which each Client draws in its own hand.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -537,7 +551,8 @@ pub enum LandingReading<'a> {
         workspace: &'a Workspace,
         label: String,
     },
-    /// The Workspace chosen is still resolving.
+    /// The Landing waits on its Server to say where it stands (see
+    /// [`LandingWait`]).
     Resolving,
     /// The Execution Directory cannot be worked in.
     Unavailable,
@@ -584,9 +599,18 @@ impl ClientModel {
     }
 
     /// Where the Landing stands, as the model is handed it for a Prompt
-    /// submitted from it, `resolving` the name of a Workspace it waits on.
-    pub fn landing_place(&self, resolving: Option<String>) -> LandingPlace {
-        self.landing.place(resolving)
+    /// submitted from it, `wait` being what it waits on its Server to say,
+    /// where it does: a Workspace chosen by the name a reader knows it by,
+    /// and one a Client has yet to open in as the workspace it is.
+    pub fn landing_place(&self, wait: Option<LandingWait<'_>>) -> LandingPlace {
+        self.landing.place(wait.map(|wait| {
+            match wait {
+                LandingWait::Chosen(workspace) => self
+                    .checkouts_and_paths()
+                    .workspace_name(self.outlook(), &workspace.path),
+                LandingWait::Opening => "The workspace".to_owned(),
+            }
+        }))
     }
 
     /// Whether the Landing goes on standing in a Worktree created for the
@@ -692,8 +716,9 @@ impl ClientModel {
 
     /// The readings beneath the Landing's composer, in order: the Remote the
     /// Outlook is turned toward, then the Workspace by its presented root.
-    /// While `resolving` a Workspace chosen, they name it alone, its Server
-    /// yet to answer. Otherwise they go on: `unavailable` where the Execution
+    /// While the Landing waits on a Workspace chosen, they name it alone, its
+    /// Server yet to answer, and while it waits to be told where it opens
+    /// they name none. Otherwise they go on: `unavailable` where the Execution
     /// Directory cannot be worked in; the Worktree's Checkout State, where it
     /// has one; the subdirectory, while the Landing stands in one; and a
     /// pending Worktree intent, said only where there is a Repository to make
@@ -701,7 +726,7 @@ impl ClientModel {
     /// in, the intent, or the way to choose a working copy.
     pub fn landing_readings<'a>(
         &'a self,
-        resolving: Option<&'a Workspace>,
+        wait: Option<LandingWait<'a>>,
     ) -> Vec<LandingReading<'a>> {
         let outlook = self.outlook();
         let known = self.checkouts_and_paths();
@@ -715,11 +740,13 @@ impl ClientModel {
         if let Some(remote) = outlook.remote_name() {
             readings.push(LandingReading::Remote(remote));
         }
-        if let Some(workspace) = resolving {
-            readings.push(LandingReading::Workspace {
-                workspace,
-                label: label(workspace),
-            });
+        if let Some(wait) = wait {
+            if let LandingWait::Chosen(workspace) = wait {
+                readings.push(LandingReading::Workspace {
+                    workspace,
+                    label: label(workspace),
+                });
+            }
             readings.push(LandingReading::Resolving);
             return readings;
         }

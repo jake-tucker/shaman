@@ -262,6 +262,29 @@ impl SessionStore {
         workspaces
     }
 
+    /// The Workspaces top-level Sessions work in, most recently worked in
+    /// first, each as its Registry entry presents it: where a Client with no
+    /// directory of its own to begin in might open, in the order it would.
+    /// The Sidekick Workspace is not among them, being no body of work to
+    /// open in, nor is one whose directory was last found unreadable (see
+    /// [`Self::remembered_standings`]), which need not be read again to be
+    /// passed over.
+    pub(crate) fn worked_workspaces(&self) -> Vec<Workspace> {
+        let state = self.state.lock().unwrap();
+        state
+            .worked_order()
+            .iter()
+            .filter(|id| {
+                state
+                    .sidekick_workspace
+                    .as_ref()
+                    .is_none_or(|sidekick| !sidekick.is_named_by(id))
+            })
+            .filter(|id| !state.standings.contains_key(*id))
+            .filter_map(|id| state.registry_presentation(id))
+            .collect()
+    }
+
     /// Enters `workspace`, which a Sidekick just Cloned to `directory`, in
     /// the Registry: known by its Clone where it has no entry yet, and
     /// otherwise only moved to where it is presented now (see

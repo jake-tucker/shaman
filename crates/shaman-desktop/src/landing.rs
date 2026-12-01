@@ -3,8 +3,10 @@
 //! **Where the Landing stands** is the model's ([`shaman_client_model::landing`]), as it is the TUI's: the Workspace,
 //! the Execution Directory and whether it can be worked in, the Worktree it is in, and a pending Worktree intent, with
 //! the rules that move it into a Worktree made for the Prompt and back once the claim is let go, as
-//! `worktree.afterCreation` says. The window asks its Server where it stands as its first run attaches, from its user's
-//! home ([`Resolution`]), and hands the model the answer.
+//! `worktree.afterCreation` says. A window opened from the operating system has no directory of its own to begin in,
+//! so as its first run attaches it asks its Server where it opens ([`Resolution`]): in the Workspace most recently
+//! worked in there, or in its user's home where none can be opened. It hands the model the answer, and until then its
+//! Landing names no Workspace beside its Spinner and begins no Session.
 //!
 //! **The Landing** stands the composer in the middle of the main view, [`WIDTH`] wide, the same box as at a Session's
 //! foot, with the readings the model gives in one line beneath it: the Remote where the Outlook is turned toward one,
@@ -31,7 +33,7 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct, SemanticSessionCommand};
-use shaman_client_model::landing::LandingReading;
+use shaman_client_model::landing::{LandingReading, LandingWait};
 use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
@@ -40,8 +42,8 @@ use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{RuntimeRequest, owed};
 use shaman_protocol::{
-    Outlook, PrepareCheckoutResult, PromptId, ResolvedWorkspace, SessionSnapshot, Workspace,
-    WorkspacePaths,
+    Outlook, PrepareCheckoutResult, PromptId, RecentWorkspaceRequest, ResolvedWorkspace,
+    SessionSnapshot, Workspace, WorkspacePaths,
 };
 
 use crate::run::Ask;
@@ -84,13 +86,17 @@ const INSET: f32 = 24.0;
 const SIDES: f32 = 6.0;
 
 /// The window's pending workspace resolutions across surfaces, plus the Workspace chosen in a picker while its Server
-/// resolves it so the Landing can name it beside a Spinner and keep Send waiting.
+/// resolves it so the Landing can name it beside a Spinner and keep Send waiting, and whether its Server has yet to
+/// say where the window opens, which keeps Send waiting beside a Spinner with no Workspace to name.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Resolution {
     asked: u64,
     outlook_asked: bool,
     pending: HashMap<WorkspaceResolutionSurface, u64>,
     chosen_workspace: Option<(u64, Workspace)>,
+    /// The ask that says where the window opens, while it is the one awaited: until it is answered the Landing
+    /// stands nowhere a reader could be told of.
+    opening_place: Option<u64>,
     /// A Remote Outlook whose Landing workspace could not be resolved yet because that Remote was Unreachable,
     /// queued to resolve once that Remote answers.
     deferred_remote_outlook: Option<Outlook>,
@@ -136,6 +142,27 @@ impl Resolution {
         }
         self.pending.insert(surface, self.asked);
         self.asked
+    }
+
+    /// Numbers the ask that says where the window opens, as its run attaches: the Landing names no Workspace beside
+    /// its Spinner and keeps Send waiting until its Server answers, or the reader goes somewhere of their own choosing.
+    pub(crate) fn begin_opening_place(&mut self) -> u64 {
+        let id = self.begin(WorkspaceResolutionSurface::Outlook);
+        self.opening_place = Some(id);
+        id
+    }
+
+    /// The ask that says where the window opens, while its answer is still awaited.
+    pub(crate) fn awaited_opening_place(&self) -> Option<u64> {
+        self.opening_place
+            .filter(|id| self.pending.get(&WorkspaceResolutionSurface::Outlook) == Some(id))
+    }
+
+    /// Whether the window has yet to learn where it opens: it has asked nothing of where it stands, or what it
+    /// waits on is that very ask. Once it has been told, or the reader has gone somewhere of their own choosing, it
+    /// never asks again.
+    pub(crate) fn has_yet_to_open(&self) -> bool {
+        !self.outlook_asked || self.awaited_opening_place().is_some()
     }
 
     /// Whether a resolution ask is currently in flight for `surface`.
@@ -209,7 +236,7 @@ impl Resolution {
 
     /// Drops every pending ask as the Outlook turns to another Server (the runtime's `TurnOutlook` aborts all
     /// resolutions in flight). Leaves `outlook_asked` intact so an already-resolved local Landing is not overwritten
-    /// by a fresh startup `launch_request()` on a subsequent reconnect.
+    /// by the window asking where it opens again on a subsequent reconnect.
     pub(crate) fn reset_for_outlook_turn(&mut self) {
         self.pending.clear();
         self.chosen_workspace = None;
@@ -323,7 +350,7 @@ impl Reading {
 }
 
 /// The readings beneath the Landing's composer, as the model reads them: naming a chosen Workspace beside a Spinner
-/// while its Server resolves it.
+/// while its Server resolves it, and the Spinner alone while its Server has yet to say where the window opens.
 pub(crate) fn readings(window: &Window) -> Vec<Reading> {
     let paths = window
         .model
@@ -331,7 +358,7 @@ pub(crate) fn readings(window: &Window) -> Vec<Reading> {
         .paths_for(window.model.outlook());
     window
         .model
-        .landing_readings(window.resolution.resolving_workspace())
+        .landing_readings(window.landing_wait())
         .into_iter()
         .map(|reading| Reading::of(reading, paths.as_ref()))
         .collect()
@@ -621,19 +648,25 @@ impl Window {
     /// "Try again" on a refused Provisional Session's row: the refused Prompt asked for again, whatever the composer
     /// holds, which stays where it is.
     pub(crate) fn try_again(&mut self) {
-        let landing = self.model.landing_place(self.resolving_workspace_name());
+        let landing = self.model.landing_place(self.landing_wait());
         self.apply_and_reply(ClientEvent::Reader(ReaderAct::RetryClaim { landing }));
         self.show_draft();
     }
 
-    /// The name of the Workspace currently being resolved for the Landing, if any.
-    pub(crate) fn resolving_workspace_name(&self) -> Option<String> {
-        let workspace = self.resolution.resolving_workspace()?;
-        Some(
-            self.model
-                .checkouts_and_paths()
-                .workspace_name(self.model.outlook(), &workspace.path),
-        )
+    /// What the Landing waits on its Server to say before a Session may begin from it, where it waits: a Workspace
+    /// chosen in a picker still resolving, or where the window opens. The second holds only the Landing of its own
+    /// Server while it is in view: one turned toward a Remote stands where that Remote says, and a Prompt written to
+    /// an open Session waits on nothing of the Landing's.
+    pub(crate) fn landing_wait(&self) -> Option<LandingWait<'_>> {
+        let opening = self.resolution.awaited_opening_place().is_some()
+            && *self.model.outlook() == Outlook::Local
+            && self.model.open().route().is_none();
+        if opening {
+            return Some(LandingWait::Opening);
+        }
+        self.resolution
+            .resolving_workspace()
+            .map(LandingWait::Chosen)
     }
 
     /// Cancels every route-bound workspace resolution and returns the runtime asks to abort them.
@@ -645,10 +678,22 @@ impl Window {
             .collect()
     }
 
-    /// A run has attached: until its Server has answered where the Landing stands, it asks.
+    /// A run has attached: until its Server has answered where the Landing stands, it asks. A window that has yet to
+    /// learn where it opens asks that, naming where the Landing stands meanwhile, its user's home, as the directory
+    /// to open in where no Workspace worked in can be opened. One that opened before this run, whose last run ended
+    /// with where its Landing stands unanswered, asks only that again: nothing but its opening moves the Landing to
+    /// where work last was.
     pub(crate) fn resolve_landing(&mut self) -> Option<Ask> {
         if self.resolution.is_answered() || *self.model.outlook() != Outlook::Local {
             return None;
+        }
+        if self.resolution.has_yet_to_open() {
+            return Some(Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace {
+                request_id: self.resolution.begin_opening_place(),
+                request: RecentWorkspaceRequest {
+                    fallback: self.model.landing().source_directory(),
+                },
+            }));
         }
         Some(Ask::Runtime(RuntimeRequest::ResolveWorkspace {
             outlook: Outlook::Local,
@@ -676,6 +721,14 @@ impl Window {
         self.model.sidebar_mut().adopt_workspace(workspace);
     }
 
+    /// Stands the Landing in `resolved`, where its Server says the window opens, and has the Sidebar take that as
+    /// where the window opened (see [`shaman_client_model::sidebar::SidebarListing::adopt_opening_workspace`]).
+    fn adopt_opening_place(&mut self, resolved: ResolvedWorkspace) {
+        self.model.adopt_landing(resolved);
+        let workspace = self.model.landing().workspace().clone();
+        self.model.sidebar_mut().adopt_opening_workspace(workspace);
+    }
+
     /// What a resolution of a Workspace came to, across every surface the desktop window asks for.
     pub(crate) fn take_resolution(
         &mut self,
@@ -683,6 +736,8 @@ impl Window {
         request_id: u64,
         result: Result<ResolvedWorkspace, String>,
     ) -> Vec<Ask> {
+        let opening_place = surface == WorkspaceResolutionSurface::Outlook
+            && self.resolution.awaited_opening_place() == Some(request_id);
         if !self.resolution.accept(surface, request_id) {
             return Vec::new();
         }
@@ -691,7 +746,11 @@ impl Window {
                 Ok(resolved) => {
                     self.resolution
                         .take_deferred_remote_outlook(&self.model.outlook().clone());
-                    self.adopt_resolved_landing(resolved);
+                    if opening_place {
+                        self.adopt_opening_place(resolved);
+                    } else {
+                        self.adopt_resolved_landing(resolved);
+                    }
                     // After turning toward a Remote, refresh the Sidebar once its canonical Workspace is known
                     // (replacing the temporary `.` fallback), with rows already shown standing.
                     if *self.model.outlook() != Outlook::Local

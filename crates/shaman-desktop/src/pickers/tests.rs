@@ -127,26 +127,7 @@ fn announce_server_agent(rt: &mut Runtime<Window>, provider: Option<&str>) {
 fn landed_in(resolved: ResolvedWorkspace) -> (Runtime<Window>, Replies) {
     let Opened { mut rt, .. } = opened();
     let mut replies = running(&mut rt);
-    let request_id = asked(&mut replies)
-        .into_iter()
-        .find_map(|ask| match ask {
-            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
-                surface: WorkspaceResolutionSurface::Outlook,
-                request_id,
-                ..
-            }) => Some(request_id),
-            _ => None,
-        })
-        .expect("startup asks to resolve Landing");
-    hand(
-        &mut rt,
-        RuntimeEvent::WorkspaceResolved {
-            outlook: Outlook::Local,
-            surface: WorkspaceResolutionSurface::Outlook,
-            request_id,
-            result: Ok(resolved),
-        },
-    );
+    crate::testing::opens_in(&mut rt, resolved);
     asked(&mut replies);
     settled(&mut rt);
     (rt, replies)
@@ -582,6 +563,94 @@ fn choosing_a_workspace_shows_it_beside_spinner_keeps_send_waiting_and_recovers_
         Some("main")
     );
     assert!(text_of(&rt, "composer-line").contains("permission denied"));
+}
+
+/// A reader who chooses a Workspace before the window has been told where it opens has gone somewhere of their own
+/// choosing: the window lets go of that ask, its late answer moves nothing, and no later run asks where the window
+/// opens.
+#[test]
+fn choosing_a_workspace_before_the_window_knows_where_it_opens_lets_go_of_that_ask() {
+    let Opened { mut rt, .. } = opened();
+    let mut replies = running(&mut rt);
+    let opening_id = rt
+        .state
+        .resolution
+        .awaited_opening_place()
+        .expect("the window asked where it opens");
+    asked(&mut replies);
+
+    rt.update(|window, _| window.open_workspace_picker());
+    rt.frame(0.0);
+    let request = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ListWorkspaces(request)) => Some(request),
+            _ => None,
+        })
+        .expect("the picker asks for the Workspaces");
+    let current = rt.state.model.landing().workspace().clone();
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspacesListed {
+            request,
+            listing: sample_workspace_listing(current),
+        },
+    );
+    // Row 2 is `alpha`: 0 is Browse and 1 the current Workspace.
+    press(&mut rt, "workspace-picker-row-2");
+    let choice_id = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ResolveWorkspace {
+                surface: WorkspaceResolutionSurface::WorkspacePicker,
+                request_id,
+                ..
+            }) => Some(request_id),
+            _ => None,
+        })
+        .expect("choosing a Workspace asks to resolve it");
+    assert_eq!(rt.state.resolution.awaited_opening_place(), None);
+
+    // Where the window would have opened arrives late, and moves nothing: the Landing still waits on `alpha`.
+    let root = fixtures::workspace();
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::Outlook,
+            request_id: opening_id,
+            result: Ok(fixtures::in_a_repository(&root, &root, "main")),
+        },
+    );
+    assert!(
+        said_by(&rt, "reading-workspace-text")
+            .unwrap()
+            .ends_with("alpha")
+    );
+    assert!(find(&rt, "reading-resolving").is_some());
+
+    let alpha = home_dir().join("alpha");
+    hand(
+        &mut rt,
+        RuntimeEvent::WorkspaceResolved {
+            outlook: Outlook::Local,
+            surface: WorkspaceResolutionSurface::WorkspacePicker,
+            request_id: choice_id,
+            result: Ok(ResolvedWorkspace::directory(alpha.clone())),
+        },
+    );
+    assert_eq!(rt.state.model.landing().workspace().path, alpha);
+
+    rt.update(|window, _| window.end_run());
+    let mut replies = running(&mut rt);
+    assert!(
+        !asked(&mut replies).iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ResolveRecentWorkspace { .. })
+        )),
+        "the reader chose where to stand, so no later run asks where the window opens"
+    );
+    assert_eq!(rt.state.model.landing().workspace().path, alpha);
 }
 
 // ---- Worktree Selector and Removal Confirmation ----
@@ -1499,6 +1568,7 @@ fn picker_and_landing_scenes_render_without_panicking() {
     for scene in [
         "landing-bare",
         "landing-resolving",
+        "landing-opening",
         "landing-sidekick",
         "workspace-picker",
         "workspace-picker-remote",

@@ -11,8 +11,8 @@ use crate::{
     managed_client::Administration,
     protocol::{
         AnswerOfferRequest, FetchShortInviteRequest, InviteRelays, InviteText, IssueInviteRequest,
-        OfferInviteRequest, PROTOCOL_VERSION, RedeemInviteRequest, RuntimeDescriptor,
-        ServerIdentity, SettingMutation, ShortCode,
+        OfferInviteRequest, PROTOCOL_VERSION, RecentWorkspaceRequest, RedeemInviteRequest,
+        RuntimeDescriptor, ServerIdentity, SettingMutation, ShortCode,
     },
 };
 
@@ -94,6 +94,9 @@ async fn no_administration_command_asks_what_a_peer_may_ask() {
             SettingMutation::ComposerCollapsePastes { value: None },
         ).await,
         "mark_onboarded" => administration.mark_onboarded().await,
+        "recent_workspace" => administration.recent_workspace(RecentWorkspaceRequest {
+            fallback: std::path::PathBuf::from("home"),
+        }).await,
         "issue_invite" => {
             administration.issue_invite(IssueInviteRequest { ways: Vec::new() }).await
         },

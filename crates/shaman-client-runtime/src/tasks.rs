@@ -16,9 +16,10 @@ use shaman_client_model::{
     submission::CreationAttempt,
     workspaces::{WorkspaceListRequest, WorkspaceResolutionSurface},
 };
-use shaman_managed_client::{ManagedClient, SessionCommands, SessionSubscription};
+use shaman_managed_client::{Administration, ManagedClient, SessionCommands, SessionSubscription};
 use shaman_protocol::{
-    Outlook, ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference, SkillCatalogRequest,
+    Outlook, RecentWorkspaceRequest, ResolveWorkspaceRequest, ResolvedWorkspace, SessionReference,
+    SkillCatalogRequest,
 };
 use tokio::{sync::mpsc::UnboundedSender, task::JoinHandle};
 
@@ -311,6 +312,26 @@ impl SessionTasks {
             surface,
             request_id,
             async move { commands.resolve_workspace(request).await },
+            arrivals,
+        );
+    }
+
+    /// Asks the Client's own Server where a Client with no directory of its
+    /// own to begin in opens, answering as the Outlook resolution
+    /// `request_id`: it is where the Landing stands as the Client opens, as
+    /// resolving the directory a Client was run in is for one that has one.
+    pub(crate) fn resolve_recent_workspace(
+        &mut self,
+        commands: Administration,
+        request_id: u64,
+        request: RecentWorkspaceRequest,
+        arrivals: &UnboundedSender<Arrival>,
+    ) {
+        self.schedule_workspace_resolution(
+            Outlook::Local,
+            WorkspaceResolutionSurface::Outlook,
+            request_id,
+            async move { commands.recent_workspace(request).await },
             arrivals,
         );
     }

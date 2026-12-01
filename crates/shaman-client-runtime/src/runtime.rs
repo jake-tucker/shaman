@@ -1364,6 +1364,15 @@ impl<C: Client> Runtime<C> {
                 request,
                 &self.arrivals,
             ),
+            RuntimeRequest::ResolveRecentWorkspace {
+                request_id,
+                request,
+            } => self.tasks.resolve_recent_workspace(
+                self.managed.administration(),
+                request_id,
+                request,
+                &self.arrivals,
+            ),
             RuntimeRequest::ResolveSidekickWorkspace {
                 outlook,
                 request_id,

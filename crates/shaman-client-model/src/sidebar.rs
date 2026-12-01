@@ -676,6 +676,21 @@ impl SidebarListing {
         self.listing.adopt_current_workspace(workspace.into());
     }
 
+    /// Takes the Workspace a Client with no directory of its own opened in,
+    /// which its Server has only now said. A population the initial-scope
+    /// Setting narrowed to the current Workspace before then was narrowed to
+    /// where the Client stood while it waited, which was never where the
+    /// reader is, so it is narrowed to `workspace` instead; any other
+    /// population is left as it stands.
+    pub fn adopt_opening_workspace(&mut self, workspace: impl Into<Workspace>) {
+        let workspace = workspace.into();
+        let stood_in = SidebarListingScope::Workspace(self.listing.current_workspace().to_owned());
+        self.adopt_workspace(workspace.clone());
+        if self.scope == stood_in {
+            self.choose_scope(SidebarListingScope::Workspace(workspace));
+        }
+    }
+
     /// Narrows the population to one Workspace, or widens it, and answers
     /// whether it moved. Nothing is asked of the server: the listing is the
     /// whole body of work either way, and the scope decides which of it is

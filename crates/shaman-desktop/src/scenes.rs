@@ -61,6 +61,12 @@ pub(crate) const SCENES: &[Scene] = &[
         let chosen = shaman_protocol::Workspace::directory(fixtures::workspace().join("api"));
         w.resolution.begin_workspace_choice(chosen);
     }),
+    // A window just attached, its Server yet to say where it opens: no Workspace to name, the Spinner alone.
+    ("landing-opening", |w| {
+        attached(w, Platform::current());
+        listed(w);
+        w.resolution.begin_opening_place();
+    }),
     // The Sidekick's Landing: reading "Sidekick" with its robot glyph and no Worktree reading.
     ("landing-sidekick", |w| {
         attached(w, Platform::current());

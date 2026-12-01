@@ -3576,7 +3576,7 @@ impl TuiState {
     fn landing_place(&self) -> LandingPlace {
         self.model.landing_place(
             self.resolving_workspace()
-                .map(|workspace| self.workspace_name(self.model.outlook(), &workspace.path)),
+                .map(shaman_client_model::landing::LandingWait::Chosen),
         )
     }
 

@@ -249,7 +249,7 @@ fn a_remote_leads_and_a_workspace_resolving_is_named_alone() {
     let mut model = model();
     act(&mut model, ReaderAct::TurnOutlook(studio()));
     let chosen = Workspace::directory(PathBuf::from("/studio/chosen"));
-    let readings = model.landing_readings(Some(&chosen));
+    let readings = model.landing_readings(Some(LandingWait::Chosen(&chosen)));
     assert!(matches!(readings[0], LandingReading::Remote("studio")));
     assert!(
         matches!(&readings[1], LandingReading::Workspace { workspace, .. } if workspace.path == chosen.path)

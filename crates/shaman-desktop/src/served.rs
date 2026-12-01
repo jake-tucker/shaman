@@ -957,6 +957,37 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
     drop(server);
 }
 
+/// A window opened from the operating system stands nowhere of its own, so it opens where work last was: its Server
+/// names the Workspace a Session last changed in, and the Landing stands there rather than in its user's home.
+#[test]
+fn the_window_opens_in_the_workspace_most_recently_worked_in_on_its_server() {
+    let tokio = runtime();
+    let server = tokio.block_on(TestServer::start("desktop-opens-recent"));
+    let holder = tempfile::tempdir().expect("a directory for the Workspace");
+    let directory = workspace(&holder);
+    tokio.block_on(server.begin(&directory, "Begin here"));
+    let mut served = Served::on(&server);
+    served.until("the window is told where it opens", |rt| {
+        rt.state.resolution.is_answered().then_some(())
+    });
+    served.pump();
+    let named = text_of(&served.rt, "reading-workspace-text");
+    assert!(
+        named.ends_with("scripted"),
+        "the Workspace worked in last, by its presented root: {named}"
+    );
+    assert_eq!(
+        served.rt.state.model.landing().execution_directory(),
+        Some(
+            shaman::paths::canonical(&directory)
+                .expect("read the Workspace canonically")
+                .as_path()
+        )
+    );
+    served.close();
+    drop(server);
+}
+
 /// A window attached to `server`, its Landing standing in a Workspace of its own, resolved; answers the window and the
 /// directory that holds the Workspace.
 fn on_its_landing(server: &TestServer) -> (Served, tempfile::TempDir) {

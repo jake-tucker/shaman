@@ -25,6 +25,7 @@ mod promotions;
 mod prompt_cache;
 mod prompts;
 mod provider_enablement;
+mod recent_workspace;
 mod renames;
 mod scheduled_compaction;
 mod selection;

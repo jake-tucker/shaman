@@ -351,6 +351,33 @@ pub(crate) fn running_as(
     replies
 }
 
+/// The window's Server answering where it opens: in its user's home, no Workspace having been worked in. A test whose
+/// Landing is somewhere a Session may begin hands this, or an answer of its own ([`opens_in`]), after [`running`].
+pub(crate) fn opens_at_home(rt: &mut Runtime<Window>) {
+    opens_in(
+        rt,
+        shaman_protocol::ResolvedWorkspace::directory(absolute_root()),
+    );
+}
+
+/// The window's Server answering that it opens in `resolved`, which the window, attached, waits to be told.
+pub(crate) fn opens_in(rt: &mut Runtime<Window>, resolved: shaman_protocol::ResolvedWorkspace) {
+    let request_id = rt
+        .state
+        .resolution
+        .awaited_opening_place()
+        .expect("the window asked where it opens, and waits on the answer");
+    hand(
+        rt,
+        shaman_client_runtime::RuntimeEvent::WorkspaceResolved {
+            outlook: shaman_protocol::Outlook::Local,
+            surface: shaman_client_model::workspaces::WorkspaceResolutionSurface::Outlook,
+            request_id,
+            result: Ok(resolved),
+        },
+    );
+}
+
 /// `event` handed the window by its run, and drawn.
 pub(crate) fn hand(rt: &mut Runtime<Window>, event: shaman_client_runtime::RuntimeEvent) {
     land(rt, handed(event));

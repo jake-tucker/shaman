@@ -538,6 +538,16 @@ impl ManagedClient {
         self.session_commands().create_session(request).await
     }
 
+    /// The Workspace most recently worked in on this Client's own Server, or
+    /// `request`'s fallback where none can be opened: where a Client with no
+    /// directory of its own to begin in opens.
+    pub async fn recent_workspace(
+        &self,
+        request: crate::protocol::RecentWorkspaceRequest,
+    ) -> Result<crate::protocol::ResolvedWorkspace> {
+        self.administration().recent_workspace(request).await
+    }
+
     /// The Sidekick Workspace of this Client's own Server, made there first if
     /// it is not there yet: a Session begun in it is a Sidekick's.
     pub async fn sidekick_workspace(&self) -> Result<crate::protocol::ResolvedWorkspace> {

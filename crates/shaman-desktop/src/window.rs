@@ -223,8 +223,8 @@ impl Window {
         services: Services,
         paths: &dyn Paths,
     ) -> Window {
-        // Where the window stands, which nothing it draws yet narrows to: its user's home, as a window opened from the
-        // OS has no other place of its own.
+        // Where the window stands until its Server says where it opens (`Window::resolve_landing`), and where it falls
+        // back on then: its user's home, as a window opened from the OS has no other place of its own.
         let home = paths.home().unwrap_or_default();
         let mut model = ClientModel::new(Workspace::directory(home));
         model.hold_paired_remote_catalogs(true);

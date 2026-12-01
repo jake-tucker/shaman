@@ -1513,7 +1513,7 @@ impl Window {
         self.sync_composer_skills_and_completion();
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Submit {
             delivery,
-            landing: self.model.landing_place(self.resolving_workspace_name()),
+            landing: self.model.landing_place(self.landing_wait()),
         }));
         let submitted = applied.submitted;
         let mut asks = owed::owed(applied);

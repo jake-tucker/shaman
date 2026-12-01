@@ -184,7 +184,9 @@ pub struct ServerTimings {
     /// start then waits on reading where each Workspace Registry entry is
     /// presented; and how long such a reading may go unanswered before its
     /// entry is listed as unavailable. A Workspace listing waits on neither
-    /// (ADR 0052).
+    /// (ADR 0052). It is also the longest a Client opening with no directory
+    /// of its own is kept waiting on the Workspaces worked in, and again on
+    /// reading the directory it falls back on.
     pub root_discovery_wait: Duration,
     /// The longest a look for the ACP Providers installed on this machine
     /// is waited on before what was found before stands, so a `PATH`
@@ -1610,6 +1612,10 @@ struct AppState {
     attachments: crate::attachments::AttachmentStore,
     /// The Workspace this Server owns, whose Sessions' Agents are Sidekicks.
     sidekick_workspace: crate::sidekick::SidekickWorkspace,
+    /// Reads, each apart, where a Workspace worked in, or the directory
+    /// fallen back on, resolves to for a Client opening with no directory of
+    /// its own (see [`resolve_recent_workspace`]).
+    recent_workspace_reads: Arc<reads_apart::ReadsApart>,
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
     /// The rates its Providers price their Models at today, from which
@@ -2293,6 +2299,13 @@ async fn start(
         timings,
         attachments: attachment_store,
         sidekick_workspace,
+        // One read of a path is outstanding at once whatever the limit, so
+        // no more are than this Server knows Workspaces that never answer,
+        // and one that does answer is never passed over for want of room.
+        recent_workspace_reads: Arc::new(reads_apart::ReadsApart::new(
+            "shaman-recent-workspace-read",
+            usize::MAX,
+        )),
         outlines_served: Arc::default(),
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
     };
@@ -3520,6 +3533,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         .post("/v1/workspaces/description", set_workspace_description)
         .post("/v1/workspaces/clone", clone_workspace)
         .post("/v1/workspaces/sidekick", resolve_sidekick_workspace)
+        .post("/v1/workspaces/recent", resolve_recent_workspace)
         .post("/v1/checkouts/prepare", prepare_checkout)
         .post("/v1/checkouts/removal-preview", preview_checkout_removal)
         .post("/v1/checkouts/remove", remove_checkout)
@@ -4723,6 +4737,21 @@ async fn resolve_workspace(State(state): State<AppState>, request: Request) -> R
         Ok(request) => request,
         Err(response) => return response,
     };
+    match resolved_workspace(&state, &request).await {
+        Ok(resolved) => Json(resolved).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// What `request` resolves as on this Server, or the refusal a Client asking
+/// it is answered with.
+// A refusal is the Response a handler returns as-is, as a rejected command's
+// is (see `decode_session_command`).
+#[allow(clippy::result_large_err)]
+async fn resolved_workspace(
+    state: &AppState,
+    request: &ResolveWorkspaceRequest,
+) -> std::result::Result<crate::protocol::ResolvedWorkspace, Response> {
     let known = request
         .workspace_id
         .as_ref()
@@ -4741,11 +4770,11 @@ async fn resolve_workspace(State(state): State<AppState>, request: Request) -> R
         None => match state.current_dir.clone() {
             Some(base) => base,
             None => {
-                return session_error_response(
+                return Err(session_error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     SessionErrorCode::InvalidWorkspace,
                     "Could not read the Server's current Workspace",
-                );
+                ));
             }
         },
     };
@@ -4753,31 +4782,126 @@ async fn resolve_workspace(State(state): State<AppState>, request: Request) -> R
         || base.join(&request.path),
         |workspace| workspace.path.clone(),
     );
-    let resolved = match state
+    let resolved = state
         .source_control
-        .resolve_selection(&named, known.as_ref(), &request)
+        .resolve_selection(&named, known.as_ref(), request)
         .await
-    {
-        Ok(resolved) => resolved,
-        Err(reason) => {
-            return session_error_response(
+        .map_err(|reason| {
+            session_error_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 SessionErrorCode::InvalidWorkspace,
                 reason,
-            );
-        }
-    };
-    if let Err(error) = state
+            )
+        })?;
+    state
         .sessions
         .refresh_repository_labels(&state.source_control)
+        .map_err(|error| {
+            session_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                SessionErrorCode::InvalidCommand,
+                error.to_string(),
+            )
+        })?;
+    Ok(resolved)
+}
+
+/// Answers where a Client with no directory of its own to begin in opens,
+/// as the desktop app asks once as it opens: the Workspace most recently
+/// worked in here that can be opened (see [`recent_workspace`]), or else the
+/// directory the Client names to fall back on, resolved as any path a Client
+/// names is.
+///
+/// Whatever is read for the answer is read apart (see [`reads_apart`]) and
+/// waited on no longer than [`ServerTimings::root_discovery_wait`]: once for
+/// every Workspace tried, all told, and once more for the fallback, so a
+/// directory on a mount gone quiet holds a window's opening up no longer
+/// than that. A fallback that does not answer in time is answered as the
+/// plain directory the Client named, which is all the Client took it for
+/// before it asked, rather than refused or waited on.
+async fn resolve_recent_workspace(State(state): State<AppState>, request: Request) -> Response {
+    let request = match decode_session_command::<crate::protocol::RecentWorkspaceRequest>(
+        &state,
+        request,
+        "Recent Workspace resolution",
+    )
+    .await
     {
-        return session_error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            SessionErrorCode::InvalidCommand,
-            error.to_string(),
-        );
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let wait = state.timings.root_discovery_wait;
+    let recent = tokio::time::timeout(wait, recent_workspace(&state))
+        .await
+        .ok()
+        .flatten();
+    if let Some(resolved) = recent {
+        return Json(resolved).into_response();
     }
-    Json(resolved).into_response()
+    let fallback = ResolveWorkspaceRequest {
+        checkout_id: None,
+        remembered_execution_directory: None,
+        workspace_id: None,
+        base: None,
+        path: request.fallback,
+    };
+    let read = {
+        let state = state.clone();
+        let fallback = fallback.clone();
+        move || async move { resolved_workspace(&state, &fallback).await }
+    };
+    match tokio::time::timeout(
+        wait,
+        state.recent_workspace_reads.read(&fallback.path, read),
+    )
+    .await
+    {
+        Ok(Ok(Ok(resolved))) => Json(resolved).into_response(),
+        Ok(Ok(Err(refusal))) => refusal,
+        Ok(Err(_)) | Err(_) => {
+            Json(crate::protocol::ResolvedWorkspace::directory(fallback.path)).into_response()
+        }
+    }
+}
+
+/// The Workspace most recently worked in here that can be opened, resolved
+/// as choosing it in the Workspace Picker resolves it with nothing
+/// remembered: in its main Worktree, or with a Worktree still to choose for
+/// a bare Repository. Each Workspace a top-level Session works in is tried in
+/// turn, the most recently worked in first, and one that does not resolve to
+/// somewhere a Session could begin is passed over for the next; none where
+/// none is left.
+///
+/// Each is resolved apart (see [`reads_apart`]), since resolving one reads
+/// its directory, which on a mount gone quiet never answers: whoever stops
+/// waiting on this leaves that reading to end on its own thread, and a
+/// Workspace whose reading is still outstanding is passed over.
+async fn recent_workspace(state: &AppState) -> Option<crate::protocol::ResolvedWorkspace> {
+    for workspace in state.sessions.worked_workspaces() {
+        let chosen = ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: None,
+            workspace_id: Some(workspace.id),
+            base: None,
+            path: workspace.path.clone(),
+        };
+        let resolution = {
+            let state = state.clone();
+            move || async move { resolved_workspace(&state, &chosen).await.ok() }
+        };
+        if let Ok(Some(resolved)) = state
+            .recent_workspace_reads
+            .read(&workspace.path, resolution)
+            .await
+            && !matches!(
+                resolved.execution_status,
+                crate::protocol::ExecutionDirectoryStatus::Unavailable { .. }
+            )
+        {
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 /// One directory of this Server for the Directory Browser: its root, the

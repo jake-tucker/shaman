@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 130;
+pub const PROTOCOL_VERSION: u32 = 131;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -1286,6 +1286,18 @@ pub struct ResolveWorkspaceRequest {
     pub workspace_id: Option<WorkspaceId>,
     pub base: Option<PathBuf>,
     pub path: PathBuf,
+}
+
+/// What a Client with no directory of its own to begin in asks its own
+/// Server as it opens: the Workspace most recently worked in there, resolved
+/// as choosing it in the Workspace Picker would resolve it. The Server
+/// answers `fallback`, a directory resolved as a path a Client names is,
+/// where no Workspace a Session works in can be opened. Only a Client's own
+/// Server is asked, so this crosses no Pairing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecentWorkspaceRequest {
+    pub fallback: PathBuf,
 }
 
 /// A directory a Client asks its Outlook Server to list for the Directory

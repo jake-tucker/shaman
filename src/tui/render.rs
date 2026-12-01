@@ -7175,13 +7175,16 @@ impl ExecutionReading {
 /// cannot be read wears, and the Spinner of a resolution still in flight are
 /// not choices.
 fn execution_readings(state: &TuiState, show_icons: bool, width: usize) -> Vec<ExecutionReading> {
-    use shaman_client_model::landing::LandingReading;
+    use shaman_client_model::landing::{LandingReading, LandingWait};
     // Each reading after the Workspace is parted from the one before by a dot;
     // what each says and which are ways in is the model's.
     let mut remote = None;
     let mut workspace = None;
     let mut trailing = Vec::new();
-    for reading in state.model.landing_readings(state.resolving_workspace()) {
+    for reading in state
+        .model
+        .landing_readings(state.resolving_workspace().map(LandingWait::Chosen))
+    {
         let press = reading.press();
         let said = |text: String| match press {
             Some(press) => ExecutionReading::pressable(text, press),

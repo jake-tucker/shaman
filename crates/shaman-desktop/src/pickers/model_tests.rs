@@ -99,6 +99,7 @@ fn send_chord(rt: &mut Runtime<Window>, platform: Platform, ch: char, shift: boo
 fn attached_window(platform: Platform) -> (Runtime<Window>, DesktopReplies) {
     let Opened { mut rt, .. } = Opening::new().open();
     let replies = running(&mut rt);
+    crate::testing::opens_at_home(&mut rt);
     rt.update(move |w, _| {
         w.platform = platform;
         w.sidebar.clock = crate::sessions::Clock::Held(Rc::new(Cell::new(crate::testing::NOW)));
