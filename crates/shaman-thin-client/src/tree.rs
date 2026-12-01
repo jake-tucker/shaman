@@ -42,6 +42,7 @@ use crate::{
     conversation::{Tone, humanized_duration},
     intervention::{self, Owed},
     notices::Notices,
+    providers::{Providers, UNCATALOGUED},
 };
 
 /// The button an open Session's navigation bar offers its tree by, where the
@@ -93,6 +94,10 @@ pub struct TreeRow {
     /// Beneath the title: its name and Model, and its outcome where the
     /// Marker alone would not tell it.
     pub line: Option<String>,
+    /// The glyph leading `line`, where it names a Provider that has one, as
+    /// the catalog of the Server it lives on says: none leaves the line
+    /// text alone.
+    pub provider_glyph: Option<String>,
     /// Why choosing it opens nothing, where it lives on a Server this phone
     /// cannot open it on.
     pub note: Option<String>,
@@ -178,21 +183,7 @@ impl Known {
     /// What `snapshot` says of its Session, on a Remote whose paths are
     /// `paths`, once its Server has said.
     pub fn of(snapshot: &SessionSnapshot, paths: Option<&WorkspacePaths>) -> Self {
-        // A Subagent's Agent is its latest Turn's; a Session's Selection may
-        // be an edit still pending.
-        let provider = snapshot
-            .turns
-            .iter()
-            .rev()
-            .find_map(|turn| turn.agent.as_ref())
-            .map(|agent| agent.selection.provider.clone())
-            .or_else(|| {
-                snapshot
-                    .session
-                    .agent_selection
-                    .as_ref()
-                    .map(|selection| selection.provider.clone())
-            });
+        let provider = provider(snapshot);
         let mut brokered = snapshot
             .activities
             .iter()
@@ -222,6 +213,25 @@ impl Known {
     }
 }
 
+/// The Provider the Agent of the Session `snapshot` holds runs on: its
+/// latest Turn's, the working one's where one works, as a Session's
+/// Selection may be an edit still pending; else what its Selection names.
+pub(crate) fn provider(snapshot: &SessionSnapshot) -> Option<ProviderId> {
+    snapshot
+        .turns
+        .iter()
+        .rev()
+        .find_map(|turn| turn.agent.as_ref())
+        .map(|agent| agent.selection.provider.clone())
+        .or_else(|| {
+            snapshot
+                .session
+                .agent_selection
+                .as_ref()
+                .map(|selection| selection.provider.clone())
+        })
+}
+
 /// A tree as each Session holding it sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TreeState {
@@ -239,14 +249,6 @@ impl Default for TreeState {
     }
 }
 
-/// The Providers Shaman ships that can stop one working Subagent of theirs
-/// alone, leaving the rest of the Session running. The TUI and the desktop app
-/// read this off each Origin's Model Catalog, falling back on the floor
-/// `shaman-client-model` keeps for a catalog naming no capabilities; a phone
-/// holds that floor here until it reads the catalog too. A test holds it to
-/// that floor.
-pub(crate) const STOPS_A_SUBAGENT_ALONE: [&str; 2] = ["claude", "codex"];
-
 /// Said on a working Subagent's entry, which its swipe stops.
 const STOP: &str = "Stop";
 
@@ -259,6 +261,9 @@ pub(crate) struct Paired {
     pub name: String,
     /// How it spells and names its paths, once its Server has said.
     pub paths: Option<WorkspacePaths>,
+    /// What its Model Catalog says of each Provider it hosts, or nothing
+    /// before one is in hand.
+    pub providers: Providers,
 }
 
 /// Every Remote this phone holds a Pairing with: what an entry of a tree,
@@ -288,6 +293,14 @@ impl Pairings {
         self.0
             .iter()
             .find(|paired| paired.fingerprint == fingerprint)
+    }
+
+    /// What the Model Catalog of the Remote whose key is `fingerprint` says
+    /// of each Provider it hosts: nothing where the phone holds no catalog
+    /// of it.
+    pub fn providers(&self, fingerprint: &str) -> &Providers {
+        self.by_key(fingerprint)
+            .map_or(&UNCATALOGUED, |paired| &paired.providers)
     }
 
     /// How the Session `session_id` is reached that the Server whose key is
@@ -909,6 +922,7 @@ pub(crate) fn in_tree(
     state: &TreeState,
     open: SessionId,
     snapshot: Option<&SessionSnapshot>,
+    providers: &Providers,
 ) -> InTree {
     let shown = snapshot.is_some_and(has_subagents);
     let uncounted = || TreeButton {
@@ -957,7 +971,7 @@ pub(crate) fn in_tree(
                 .collect::<Vec<_>>()
                 .join(" · ")
         }),
-        stoppable: entry.is_some() && stoppable(state, tree, open),
+        stoppable: entry.is_some() && stoppable(state, tree, open, providers),
         names: tree
             .subagents
             .iter()
@@ -976,7 +990,8 @@ fn own(tree: &SubagentTreeSnapshot, session_id: SessionId) -> Option<&SubagentTr
 
 /// Whether the Subagent `subagent` can be stopped alone: one Shaman spawned
 /// through the Broker always can, and a native one where the Provider its
-/// Agent runs on can stop one of its Subagents alone.
+/// Agent runs on can stop one of its Subagents alone, as `providers`, what
+/// the catalog of the Server heading the tree says, has it.
 ///
 /// Neither fact is on the wire: which Subagents are brokered is read from the
 /// rows of the tree's Sessions open on this phone, and the Provider from the
@@ -986,7 +1001,12 @@ fn own(tree: &SubagentTreeSnapshot, session_id: SessionId) -> Option<&SubagentTr
 /// is not open here, offers no Stop; and one whose Provider the phone takes
 /// for its spawner's may offer a Stop its Server refuses, which the banner
 /// says in the Server's words while the entry stays as it stands.
-fn stoppable(state: &TreeState, tree: &SubagentTreeSnapshot, subagent: SessionId) -> bool {
+fn stoppable(
+    state: &TreeState,
+    tree: &SubagentTreeSnapshot,
+    subagent: SessionId,
+    providers: &Providers,
+) -> bool {
     if state
         .known
         .values()
@@ -994,11 +1014,8 @@ fn stoppable(state: &TreeState, tree: &SubagentTreeSnapshot, subagent: SessionId
     {
         return true;
     }
-    provider_of(state, tree, subagent).is_some_and(|provider| {
-        STOPS_A_SUBAGENT_ALONE
-            .iter()
-            .any(|stops| *stops == provider.as_str())
-    })
+    provider_of(state, tree, subagent)
+        .is_some_and(|provider| providers.capabilities(&provider).supports_subagent_stop)
 }
 
 /// The Provider the Agent of the Session `session_id` runs on, as far as the
@@ -1237,7 +1254,17 @@ pub(crate) fn sheet(
         marker: top.status.map(Tone::from),
         title: top.title.clone(),
         place,
-        line: selection_line(top.provider.as_ref(), top.model.as_ref(), false, top.status),
+        line: selection_line(
+            pairings.providers(remote),
+            top.provider.as_ref(),
+            top.model.as_ref(),
+            false,
+            top.status,
+        ),
+        provider_glyph: top
+            .provider
+            .as_ref()
+            .and_then(|provider| pairings.providers(remote).glyph(provider)),
         open: top.session_id == open,
         ..slot(Slot {
             waits_on: top
@@ -1319,6 +1346,7 @@ fn subagent_row(
             title: entry.title.clone(),
             place: None,
             line: Some(format!("{} · {NOT_ANSWERING}", entry.name)),
+            provider_glyph: None,
             note,
             dimmed: true,
             trailing: None,
@@ -1346,7 +1374,7 @@ fn subagent_row(
         stop: (working
             && entry.origin.is_none()
             && session.is_some()
-            && stoppable(state, tree, entry.session_id))
+            && stoppable(state, tree, entry.session_id, pairings.providers(remote)))
         .then(|| STOP.to_owned()),
         session,
         ..slot(Slot {
@@ -1386,8 +1414,9 @@ fn session_row(
         session.origin_fingerprint.as_deref(),
         session.session_id,
     ));
-    // Its Workspace is named in the paths of the Server it lives on, where
-    // the phone holds that Server.
+    // Its Workspace is named in the paths of the Server it lives on, and its
+    // Provider as that Server's catalog names it, where the phone holds that
+    // Server.
     let paths_of = match origin {
         None => pairings.by_key(remote),
         Some(_) => session
@@ -1395,6 +1424,7 @@ fn session_row(
             .as_deref()
             .and_then(|key| pairings.by_key(key)),
     };
+    let providers = paths_of.map_or(&UNCATALOGUED, |paired| &paired.providers);
     let place = located(
         on.as_deref(),
         &session.workspace_path,
@@ -1420,6 +1450,7 @@ fn session_row(
         },
         place,
         line: None,
+        provider_glyph: None,
         note,
         dimmed: false,
         trailing: None,
@@ -1451,11 +1482,16 @@ fn session_row(
     TreeRow {
         marker: session.status.map(Tone::from),
         line: selection_line(
+            providers,
             session.provider.as_ref(),
             session.model.as_ref(),
             session.subagents_unshown,
             session.status,
         ),
+        provider_glyph: session
+            .provider
+            .as_ref()
+            .and_then(|provider| providers.glyph(provider)),
         trailing: slotted.trailing,
         needs_you: slotted.needs_you,
         since: slotted.since,
@@ -1464,9 +1500,11 @@ fn session_row(
 }
 
 /// The line beneath a Session's Title: the Provider and Model its Agent
-/// Selection names, that opening it shows Subagents not shown here, and its
-/// outcome where the Marker would not tell it.
+/// Selection names, the Provider by the name `providers` gives it, that
+/// opening it shows Subagents not shown here, and its outcome where the
+/// Marker would not tell it.
 fn selection_line(
+    providers: &Providers,
     provider: Option<&ProviderId>,
     model: Option<&shaman_protocol::ModelId>,
     subagents_unshown: bool,
@@ -1474,7 +1512,7 @@ fn selection_line(
 ) -> Option<String> {
     Some(
         provider
-            .map(crate::work::provider_name)
+            .map(|provider| providers.name(provider))
             .into_iter()
             .chain(model.map(ToString::to_string))
             .chain(subagents_unshown.then(|| NOT_ALL_SHOWN.to_owned()))
@@ -1593,6 +1631,7 @@ fn slot(slot: Slot) -> TreeRow {
         title: String::new(),
         place: None,
         line: None,
+        provider_glyph: None,
         note: None,
         dimmed: false,
         trailing,

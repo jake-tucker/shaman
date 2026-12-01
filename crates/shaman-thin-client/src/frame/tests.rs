@@ -88,6 +88,53 @@ fn a_working_session_has_a_bar_saying_so_since_it_began_with_stop_and_a_composer
 }
 
 #[test]
+fn a_turn_working_on_a_provider_that_takes_no_steer_queues_what_is_sent_and_offers_no_steer() {
+    assert!(queues(Some(&working()), false));
+    assert!(!queues(Some(&working()), true), "one that steers steers");
+    assert!(
+        !queues(Some(&snapshot()), false),
+        "with no Turn working a send begins one"
+    );
+    assert!(!queues(None, false));
+
+    let mut snapshot = working();
+    let queued = prompt("Then tidy the docs", PromptDelivery::Queue, 1);
+    snapshot.prompts = vec![queued.clone()];
+    let local = Local {
+        queues: true,
+        ..Local::default()
+    };
+    let frame = framed(&snapshot, &local, false);
+    assert_eq!(
+        frame.composer,
+        Some(Composer {
+            placeholder: "Queue for after this turn".to_owned(),
+            queue: None,
+            unreachable: None,
+            note: None,
+            can_send: true,
+        }),
+        "send itself queues, so holding it offers nothing"
+    );
+    assert_eq!(
+        frame.queued,
+        [QueuedPrompt {
+            prompt: queued.id.to_string(),
+            text: "Then tidy the docs".to_owned(),
+            note: None,
+            label: "Queued".to_owned(),
+            steer_now: None,
+            cancel: Some("Cancel".to_owned()),
+        }]
+    );
+    assert_eq!(
+        frame.bar.and_then(|bar| bar.stop).as_deref(),
+        Some("Stop"),
+        "it stops as any Turn does"
+    );
+}
+
+#[test]
 fn a_monitoring_session_names_its_watch_or_counts_them() {
     let mut monitoring = snapshot();
     monitoring.session.monitoring_since = Some(SessionTimestamp(30_000));

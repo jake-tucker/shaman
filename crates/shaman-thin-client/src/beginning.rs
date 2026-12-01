@@ -39,7 +39,7 @@ use shaman_protocol::{
     SessionSnapshot, SourceControlAvailability, SourceControlCapability, Workspace,
 };
 
-use crate::{behind::Behind, device::RememberedWorkspace};
+use crate::{behind::Behind, device::RememberedWorkspace, providers::Providers};
 
 /// The key the Landing's own draft is kept under, which no Session's
 /// reference can be.
@@ -81,6 +81,10 @@ pub struct Landing {
     /// Server's health last said: "Agent unavailable" where it says none,
     /// and none where it has yet to say, or is too old to.
     pub agent: Option<String>,
+    /// The glyph leading `agent`, its Provider's: a Native Provider's own,
+    /// or the plug every ACP Provider shares. None where that Provider has
+    /// none, which Swift leads with a sparkle.
+    pub provider_glyph: Option<String>,
     /// Said above the composer while the Outlook's Remote is Unreachable,
     /// or it and the phone can no longer work together, naming the side to
     /// update: the composer takes a draft and nothing begins.
@@ -142,6 +146,8 @@ pub(crate) struct Known {
     pub origin_named: bool,
     /// The Agent a Session begun there would get, in words.
     pub agent: Option<String>,
+    /// The glyph of that Agent's Provider, where it has one.
+    pub provider_glyph: Option<String>,
     /// What it may begin on there.
     pub worktrees: Worktrees,
 }
@@ -258,6 +264,7 @@ pub(crate) fn landing(
             worktree: None,
             working_copy: None,
             agent: None,
+            provider_glyph: None,
             unreachable: None,
             note,
             placeholder: PLACEHOLDER.to_owned(),
@@ -311,6 +318,7 @@ pub(crate) fn landing(
             .then(|| asks(known.origin_named.then_some(remote))),
         elsewhere: Some(ELSEWHERE.to_owned()),
         agent: known.agent.clone(),
+        provider_glyph: known.provider_glyph.clone(),
         can_send: workspace.is_some() && unreachable.is_none() && working_copy.is_none(),
         worktree,
         working_copy,
@@ -351,35 +359,31 @@ pub(crate) fn agent_words(
 }
 
 /// `selection` as "Claude · Fable 5.2 · high", by the names `models` gives,
-/// and by its identities where it gives none.
+/// each choice of an Option by its label and each Option turned on by its
+/// own, and by its identities where it gives none, a Native Provider by its
+/// own name.
 fn selection_words(selection: &AgentSelection, models: Option<&ModelCatalog>) -> String {
-    let provider = models.and_then(|models| {
-        models
-            .providers
-            .iter()
-            .find(|provider| provider.provider == selection.provider)
-    });
     let model = models.and_then(|models| models.model(&selection.provider, &selection.model));
     let choices = selection.options.iter().filter_map(|chosen| {
         let option = model?
             .options
             .iter()
             .find(|option| option.id == chosen.id)?;
-        let (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) =
-            (&option.kind, &chosen.value)
-        else {
-            return None;
-        };
-        choices
-            .iter()
-            .find(|candidate| candidate.id == *choice)
-            .map(|candidate| candidate.label.clone())
+        match (&option.kind, &chosen.value) {
+            (ModelOptionKind::Select { choices, .. }, ModelOptionValue::Select { choice }) => {
+                choices
+                    .iter()
+                    .find(|candidate| candidate.id == *choice)
+                    .map(|candidate| candidate.label.clone())
+            }
+            (ModelOptionKind::Toggle { .. }, ModelOptionValue::Toggle { enabled: true }) => {
+                Some(option.label.clone())
+            }
+            _ => None,
+        }
     });
     [
-        provider.map_or_else(
-            || selection.provider.as_str().to_owned(),
-            |provider| provider.display_name.clone(),
-        ),
+        Providers::of(models).name(&selection.provider),
         model.map_or_else(
             || selection.model.as_str().to_owned(),
             |model| model.display_name.clone(),
@@ -662,6 +666,7 @@ mod tests {
             behind: None,
             origin_named: true,
             agent: None,
+            provider_glyph: None,
             worktrees: Worktrees::Directory,
         };
         let landing = landing(Some(("desk", Some(&workspace))), &known, None);
@@ -729,6 +734,89 @@ mod tests {
         .expect("an Agent Selection")
     }
 
+    /// An ACP Provider's catalog, as a Server since ACP Providers lists one:
+    /// its Mode a choice, and a toggle the user may turn on.
+    fn acp_catalog() -> ModelCatalog {
+        serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "provider": "gemini",
+                "display_name": "Gemini CLI",
+                "status": {"state": "fresh"},
+                "kind": "acp",
+                "capabilities": {"supports_steer": false},
+                "models": [{
+                    "provider": "gemini",
+                    "id": "gemini-3-pro",
+                    "display_name": "Gemini 3 Pro",
+                    "description": "",
+                    "is_default": true,
+                    "availability": "available",
+                    "details": serde_json::to_value(shaman_protocol::ModelDetails::default()).unwrap(),
+                    "options": [
+                        {
+                            "id": "mode",
+                            "label": "Mode",
+                            "description": null,
+                            "role": "mode",
+                            "kind": {
+                                "type": "select",
+                                "default": "default",
+                                "choices": [
+                                    {"id": "default", "label": "Default", "description": null,
+                                     "availability": "available"},
+                                    {"id": "yolo", "label": "YOLO", "description": null,
+                                     "availability": "available"}
+                                ]
+                            }
+                        },
+                        {
+                            "id": "sandbox",
+                            "label": "Sandbox",
+                            "description": null,
+                            "role": "other",
+                            "kind": {"type": "toggle", "default": false}
+                        },
+                        {
+                            "id": "checkpoints",
+                            "label": "Checkpoints",
+                            "description": null,
+                            "role": "other",
+                            "kind": {"type": "toggle", "default": true}
+                        }
+                    ]
+                }]
+            }]
+        }))
+        .expect("an ACP Provider's Model Catalog")
+    }
+
+    #[test]
+    fn an_option_turned_on_is_named_by_its_label_and_one_turned_off_is_not() {
+        let selection: AgentSelection = serde_json::from_value(serde_json::json!({
+            "provider": "gemini",
+            "model": "gemini-3-pro",
+            "options": [
+                {"id": "mode", "value": {"type": "select", "choice": "yolo"}},
+                {"id": "sandbox", "value": {"type": "toggle", "enabled": true}},
+                {"id": "checkpoints", "value": {"type": "toggle", "enabled": false}}
+            ]
+        }))
+        .expect("an Agent Selection");
+        assert_eq!(
+            agent_words(
+                &NewSessionAgent::Agent(selection.clone()),
+                Some(&acp_catalog())
+            )
+            .as_deref(),
+            Some("Gemini CLI · Gemini 3 Pro · YOLO · Sandbox")
+        );
+        assert_eq!(
+            agent_words(&NewSessionAgent::Agent(selection), None).as_deref(),
+            Some("gemini · gemini-3-pro"),
+            "an ACP Provider by its identifier before the catalog names it"
+        );
+    }
+
     #[test]
     fn the_agent_is_named_as_the_model_catalog_names_it_and_unavailable_where_there_is_none() {
         let models = catalog();
@@ -738,8 +826,8 @@ mod tests {
         );
         assert_eq!(
             agent_words(&NewSessionAgent::Agent(fable("high")), None).as_deref(),
-            Some("claude · claude-fable-5-2"),
-            "by its identities before the catalog names it"
+            Some("Claude · claude-fable-5-2"),
+            "by its identities before the catalog names it, a Native Provider by its own name"
         );
         assert_eq!(
             agent_words(&NewSessionAgent::NoAgent, Some(&models)).as_deref(),

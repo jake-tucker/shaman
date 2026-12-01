@@ -12,6 +12,7 @@ use shaman_protocol::{
 };
 
 use super::*;
+use crate::providers::UNCATALOGUED;
 
 const REMOTE: &str = "desk-key";
 
@@ -275,14 +276,22 @@ fn a_tree_not_in_hand_says_loading_and_one_that_cannot_be_read_says_why() {
 fn the_button_stands_only_where_the_tree_has_subagents_and_counts_those_working() {
     let top = SessionId::new();
     assert_eq!(
-        in_tree(&read(tree(top, Vec::new())), top, None).button,
+        in_tree(&read(tree(top, Vec::new())), top, None, &UNCATALOGUED).button,
         None
     );
-    assert_eq!(in_tree(&TreeState::default(), top, None).button, None);
+    assert_eq!(
+        in_tree(&TreeState::default(), top, None, &UNCATALOGUED).button,
+        None
+    );
 
     let settled = entry("Reader", top, 0, ActivityStatus::Completed);
     let working = entry("Explorer", top, 1, ActivityStatus::Active);
-    let one = in_tree(&read(tree(top, vec![settled.clone()])), top, None);
+    let one = in_tree(
+        &read(tree(top, vec![settled.clone()])),
+        top,
+        None,
+        &UNCATALOGUED,
+    );
     assert_eq!(
         one.button,
         Some(TreeButton {
@@ -292,7 +301,12 @@ fn the_button_stands_only_where_the_tree_has_subagents_and_counts_those_working(
         })
     );
     assert!(!one.subagent, "the top-level Session is no Subagent's");
-    let two = in_tree(&read(tree(top, vec![settled, working])), top, None);
+    let two = in_tree(
+        &read(tree(top, vec![settled, working])),
+        top,
+        None,
+        &UNCATALOGUED,
+    );
     assert_eq!(
         two.button,
         Some(TreeButton {
@@ -312,6 +326,7 @@ fn a_subagents_session_is_named_by_its_name_and_model() {
         &read(tree(top, vec![explorer.clone()])),
         explorer.session_id,
         None,
+        &UNCATALOGUED,
     );
     assert!(framed.subagent);
     assert_eq!(framed.named.as_deref(), Some("Explorer · haiku"));
@@ -329,7 +344,7 @@ fn a_subagent_is_stopped_alone_where_brokered_or_where_its_provider_can() {
     let grandchild = entry("Reader", child.session_id, 0, ActivityStatus::Active);
     let mut state = read(tree(top, vec![child.clone(), grandchild.clone()]));
     let stops = |state: &TreeState, session: SessionId| {
-        let offered = in_tree(state, session, None).stoppable;
+        let offered = in_tree(state, session, None, &UNCATALOGUED).stoppable;
         let swiped = sheet(state, REMOTE, top, &Pairings::default())
             .rows
             .iter()
@@ -386,23 +401,6 @@ fn a_subagent_is_stopped_alone_where_brokered_or_where_its_provider_can() {
     );
 }
 
-/// The floor every Client falls back on where a catalog names no
-/// capabilities is held to each runtime's declarations by Shaman's own tests.
-#[test]
-fn the_providers_that_stop_a_subagent_alone_are_those_the_shared_floor_says() {
-    let mut declared = shaman::provider::built_in_providers()
-        .iter()
-        .filter(|provider| {
-            shaman_client_model::providers::floor_capabilities(&provider.id).supports_subagent_stop
-        })
-        .map(|provider| provider.id.as_str().to_owned())
-        .collect::<Vec<_>>();
-    declared.sort();
-    let mut held = STOPS_A_SUBAGENT_ALONE.map(str::to_owned).to_vec();
-    held.sort();
-    assert_eq!(held, declared);
-}
-
 /// A Session's snapshot holding a row of the Subagent `name`, or, where
 /// `parent` names one, a Subagent's own.
 fn snapshot_with_subagents(parent: Option<SessionId>) -> SessionSnapshot {
@@ -441,17 +439,29 @@ fn the_button_stands_where_the_session_shows_subagents_though_its_tree_is_not_re
         known: HashMap::new(),
     };
     for state in [&TreeState::default(), &failed] {
-        assert_eq!(in_tree(state, open, Some(&spawner)).button, uncounted);
-        assert_eq!(in_tree(state, open, Some(&subagent)).button, uncounted);
         assert_eq!(
-            in_tree(state, open, Some(&lone)).button,
+            in_tree(state, open, Some(&spawner), &UNCATALOGUED).button,
+            uncounted
+        );
+        assert_eq!(
+            in_tree(state, open, Some(&subagent), &UNCATALOGUED).button,
+            uncounted
+        );
+        assert_eq!(
+            in_tree(state, open, Some(&lone), &UNCATALOGUED).button,
             None,
             "no subagents"
         );
     }
     // A tree read that has yet to hear of the spawn still offers it.
     assert_eq!(
-        in_tree(&read(tree(open, Vec::new())), open, Some(&spawner)).button,
+        in_tree(
+            &read(tree(open, Vec::new())),
+            open,
+            Some(&spawner),
+            &UNCATALOGUED
+        )
+        .button,
         uncounted
     );
 }
@@ -779,11 +789,13 @@ fn pairings() -> Pairings {
                 WorkspacePaths::default()
                     .with_sidekick_workspace(std::path::Path::new("/data/sidekick")),
             ),
+            providers: Providers::default(),
         },
         Paired {
             fingerprint: LAB.to_owned(),
             name: "lab".to_owned(),
             paths: Some(WorkspacePaths::default()),
+            providers: Providers::default(),
         },
     ])
 }
@@ -1079,7 +1091,7 @@ fn a_subsession_belongs_to_its_sidekicks_tree_and_a_session_it_acted_on_heads_it
     // A Subsession opened from the tree is a top-level Session, taking
     // Prompts, though its tree is its Sidekick's.
     let state = read(tree);
-    let framed = in_tree(&state, subsession.session_id, None);
+    let framed = in_tree(&state, subsession.session_id, None, &UNCATALOGUED);
     assert!(!framed.subagent);
     assert_eq!(
         framed.button,
@@ -1114,7 +1126,7 @@ fn the_button_stands_where_a_sidekick_has_begun_a_subsession_though_its_tree_is_
         reading: Reading::Loading,
         known: HashMap::from([(snapshot.session.id, Known::of(&snapshot, None))]),
     };
-    let framed = in_tree(&state, snapshot.session.id, Some(&snapshot));
+    let framed = in_tree(&state, snapshot.session.id, Some(&snapshot), &UNCATALOGUED);
     assert_eq!(
         framed.button.map(|button| button.title).as_deref(),
         Some("Sessions")
@@ -1131,7 +1143,7 @@ fn headed(reading: Reading, snapshot: &SessionSnapshot) -> (String, String) {
         reading,
         known: HashMap::from([(open, Known::of(snapshot, paths.as_ref()))]),
     };
-    let button = in_tree(&state, open, Some(snapshot)).button;
+    let button = in_tree(&state, open, Some(snapshot), &UNCATALOGUED).button;
     (
         button.expect("the button stands").title,
         sheet(&state, REMOTE, open, &pairings()).title,
@@ -1264,7 +1276,7 @@ async fn a_subsession_open_here_reads_the_tree_it_heads_once_its_sidekicks_sessi
             matches!(&state.reading, Reading::Read(tree) if tree.top_level.session_id == docs.session_id)
         })
         .await;
-        let framed = in_tree(&state, reader.session_id, None);
+        let framed = in_tree(&state, reader.session_id, None, &UNCATALOGUED);
         assert!(framed.subagent, "the Subagent beneath it is still one");
         assert_eq!(framed.named.as_deref(), Some("Reader"));
         assert!(framed.button.is_some(), "the button stands");
@@ -1321,5 +1333,93 @@ fn a_remote_sessions_workspace_is_named_by_its_last_part_before_its_server_has_s
         place.workspace_glyph.as_deref(),
         Some(shaman_icons::FOLDER.to_string().as_str()),
         "and the Workspace by its"
+    );
+}
+
+/// The Server heading the tree, its catalog naming its one Provider, an ACP
+/// Provider called "Gemini CLI" that can do what `capabilities` says.
+fn heading_on_gemini(capabilities: shaman_protocol::ProviderCapabilities) -> Pairings {
+    Pairings(vec![Paired {
+        fingerprint: REMOTE.to_owned(),
+        name: "desk".to_owned(),
+        paths: None,
+        providers: Providers::acp("gemini", "Gemini CLI", capabilities),
+    }])
+}
+
+#[test]
+fn an_acp_providers_entry_is_named_and_led_as_its_servers_catalog_says() {
+    let top = SessionId::new();
+    let mut tree = tree(top, Vec::new());
+    tree.top_level.provider = Some(ProviderId::new("gemini"));
+    tree.top_level.model = Some(ModelId::new("gemini-3-pro"));
+    let state = read(tree);
+
+    let named = sheet(
+        &state,
+        REMOTE,
+        top,
+        &heading_on_gemini(shaman_protocol::ProviderCapabilities::default()),
+    );
+    assert_eq!(
+        named.rows[0].line.as_deref(),
+        Some("Gemini CLI · gemini-3-pro")
+    );
+    assert_eq!(
+        named.rows[0].provider_glyph,
+        Some(shaman_icons::ACP_PROVIDER.to_string())
+    );
+
+    // Before its catalog is in hand, it goes by its identifier, text alone.
+    let bare = sheet(&state, REMOTE, top, &Pairings::default());
+    assert_eq!(bare.rows[0].line.as_deref(), Some("gemini · gemini-3-pro"));
+    assert_eq!(bare.rows[0].provider_glyph, None);
+
+    // A Native Provider is led by its own, catalogued or not.
+    let mut native = tree_of(&state);
+    native.top_level.provider = Some(ProviderId::new("claude"));
+    let native = sheet(&read(native), REMOTE, top, &Pairings::default());
+    assert_eq!(
+        native.rows[0].line.as_deref(),
+        Some("Claude · gemini-3-pro")
+    );
+    assert_eq!(
+        native.rows[0].provider_glyph,
+        shaman_icons::provider_glyph("claude").map(String::from)
+    );
+}
+
+/// The tree `state` has read.
+fn tree_of(state: &TreeState) -> SubagentTreeSnapshot {
+    let Reading::Read(tree) = &state.reading else {
+        unreachable!("read")
+    };
+    (**tree).clone()
+}
+
+#[test]
+fn a_subagent_is_stopped_alone_where_its_servers_catalog_says_its_provider_can() {
+    let top = SessionId::new();
+    let child = entry("Explorer", top, 0, ActivityStatus::Active);
+    let mut tree = tree(top, vec![child.clone()]);
+    tree.top_level.provider = Some(ProviderId::new("gemini"));
+    let state = read(tree);
+    let stops = |pairings: &Pairings| {
+        let offered = in_tree(&state, child.session_id, None, pairings.providers(REMOTE)).stoppable;
+        let swiped = sheet(&state, REMOTE, top, pairings).rows[1].stop.is_some();
+        assert_eq!(offered, swiped, "its bar and its swipe agree");
+        offered
+    };
+    let can = shaman_protocol::ProviderCapabilities {
+        supports_subagent_stop: true,
+        ..shaman_protocol::ProviderCapabilities::default()
+    };
+    assert!(stops(&heading_on_gemini(can)));
+    assert!(!stops(&heading_on_gemini(
+        shaman_protocol::ProviderCapabilities::default()
+    )));
+    assert!(
+        !stops(&Pairings::default()),
+        "a Provider no catalog says can is not taken to"
     );
 }

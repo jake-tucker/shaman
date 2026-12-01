@@ -2,7 +2,8 @@
 //! Server in process whose scripted Provider spawns one: its row among the
 //! Turn's work opens its Session, which takes no Prompt and is named by the
 //! Subagent; the tree's button and sheet; the parent's bar while it only
-//! waits; a Subagent its Provider cannot stop alone offering no Stop; and a
+//! waits; a Subagent offering Stop as its Server's catalog says its Provider
+//! stops one alone; and a
 //! Subagent's Intervention, which marks the parent's bar and its row, and
 //! presents itself only in the Subagent's own Session.
 
@@ -157,8 +158,12 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
     // The Subagent's Session: its Title over the Subagent's name, each
     // Delegation a bubble naming the Agent that sent it, and no composer.
     let child = phone.open(session);
+    // Its Server's catalog says its Provider stops one of its Subagents
+    // alone, so its bar offers Stop once the catalog is in hand.
     let framed = child
-        .frame_until(|frame| frame.place == "Explorer" && frame.bar.is_some())
+        .frame_until(|frame| {
+            frame.place == "Explorer" && frame.bar.as_ref().is_some_and(|bar| bar.stop.is_some())
+        })
         .await;
     assert_eq!(
         framed.composer, None,
@@ -166,10 +171,7 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
     );
     let bar = framed.bar.expect("its bar stands alone at the foot");
     assert_eq!(bar.words, "Working");
-    assert_eq!(
-        bar.stop, None,
-        "its Provider cannot stop one of its Subagents alone"
-    );
+    assert_eq!(bar.stop.as_deref(), Some("Stop"));
     assert_eq!(
         framed.tree,
         parent.frame().await.tree,
@@ -193,7 +195,7 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
     );
 
     // The tree's sheet: the top-level Session, then the Subagent, the open
-    // one highlighted, no swipe where it cannot be stopped alone.
+    // one highlighted, its swipe stopping it alone.
     let tree = child.tree();
     let sheet = tree.until(|sheet| sheet.rows.len() == 2).await;
     assert_eq!(sheet.title, "Subagents");
@@ -207,7 +209,7 @@ async fn a_subagents_row_opens_its_session_and_the_tree_offers_every_session_of_
     assert_eq!(sheet.rows[1].marker, Some(Tone::Running));
     assert!(sheet.rows[1].since.is_some(), "its time counts");
     assert!(sheet.rows[1].open);
-    assert_eq!(sheet.rows[1].stop, None);
+    assert_eq!(sheet.rows[1].stop.as_deref(), Some("Stop"));
 
     // The Turn settles with the Subagent still working: the parent's bar
     // names what it waits on.

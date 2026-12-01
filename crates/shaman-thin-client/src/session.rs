@@ -272,7 +272,8 @@ impl OpenSession {
             .await
     }
 
-    /// Sends `text` as a Prompt: it steers the working Turn, or begins one.
+    /// Sends `text` as a Prompt: it steers the working Turn, or begins one;
+    /// where that Turn's Provider takes no steer, it is queued for after it.
     /// It stands at once as a bubble marked as sending; where the send fails
     /// the bubble goes and the text is given back to the composer's draft.
     /// On a Session being begun whose Server refused it, or never answered,
@@ -281,7 +282,12 @@ impl OpenSession {
     /// this one goes back to the composer, saying so.
     pub async fn send(&self, text: String) -> Result<(), ActError> {
         let acting = self.acting.clone();
-        self.act(async move { acting.prompt(text, PromptDelivery::Steer).await })
+        let delivery = if acting.local.borrow().queues {
+            PromptDelivery::Queue
+        } else {
+            PromptDelivery::Steer
+        };
+        self.act(async move { acting.prompt(text, delivery).await })
             .await
     }
 
@@ -507,9 +513,11 @@ impl Target {
             Self::Work(turn) => {
                 Filled::Work(work::turn_work(snapshot, turn.as_deref(), remote, pairings))
             }
-            Self::Detail(activity) => {
-                Filled::Detail(work::activity_detail(snapshot.ok(), activity))
-            }
+            Self::Detail(activity) => Filled::Detail(work::activity_detail(
+                snapshot.ok(),
+                activity,
+                pairings.providers(remote),
+            )),
         }
     }
 
@@ -743,9 +751,16 @@ fn opened(
     let named = opening
         .as_ref()
         .map(|opening| (remote.clone(), opening.session_id));
-    let in_tree = named.as_ref().map_or_else(InTree::default, |(_, open)| {
-        tree::in_tree(&tree_seen.borrow(), *open, None)
-    });
+    let in_tree = named
+        .as_ref()
+        .map_or_else(InTree::default, |(remote, open)| {
+            tree::in_tree(
+                &tree_seen.borrow(),
+                *open,
+                None,
+                listings.pairings().borrow().providers(remote),
+            )
+        });
     let held = Local {
         provisional,
         // What the composer holds that may have been sent says so, in this
@@ -2018,10 +2033,13 @@ impl Reader {
         }
     }
 
-    /// Takes what the phone's Pairings say now: its Remote's paths, and which
-    /// Sessions on other Servers the rows attached open.
+    /// Takes what the phone's Pairings say now: its Remote's paths and what
+    /// its catalog says of each Provider, and which Sessions on other
+    /// Servers the rows attached open.
     fn take_pairings(&self) {
         self.tell_tree();
+        // What its Remote's catalog says of its Provider frames it too.
+        self.show_frame();
         self.fill_attached();
     }
 
@@ -2070,11 +2088,28 @@ impl Reader {
     }
 
     fn show_frame(&self) {
+        let providers = self.pairings.borrow().providers(&self.remote).clone();
         let in_tree = tree::in_tree(
             &self.tree_seen.borrow(),
             self.session_id,
             self.snapshot.as_ref(),
+            &providers,
         );
+        // Whether a Prompt sent now queues, as the Provider its Agent runs
+        // on says, which the acts read too; written without telling, as it
+        // changes nothing the screen holds of its own.
+        let steers = self
+            .snapshot
+            .as_ref()
+            .and_then(tree::provider)
+            .is_none_or(|provider| providers.capabilities(&provider).supports_steer);
+        if let Some(local) = self.local.upgrade() {
+            let queues = frame::queues(self.snapshot.as_ref(), steers);
+            local.send_if_modified(|local| {
+                local.queues = queues;
+                false
+            });
+        }
         let frame = frame_of(
             &self.remote,
             Some(&self.listed),

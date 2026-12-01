@@ -179,6 +179,10 @@ pub(crate) struct Local {
     /// The Session being begun, until its Server answers with the one it
     /// made: what the screen is drawn from in the meantime.
     pub provisional: Option<Provisional>,
+    /// Whether a Prompt sent now is queued for after the working Turn
+    /// rather than steering it, its Provider taking no steer, as the
+    /// Session last read: what [`queues`] said of it.
+    pub queues: bool,
     /// Whether the screen has gone.
     pub closed: bool,
 }
@@ -280,6 +284,14 @@ pub(crate) fn prompt_referenced(reference: &str) -> Option<PromptId> {
     serde_json::from_value(serde_json::Value::String(reference.to_owned())).ok()
 }
 
+/// Whether a Prompt sent to the Session `snapshot` holds is queued for after
+/// its working Turn rather than steering it: where a Turn works on a
+/// Provider that, as `steers` says, takes no steer. Where none works it
+/// begins a Turn either way.
+pub(crate) fn queues(snapshot: Option<&SessionSnapshot>, steers: bool) -> bool {
+    !steers && snapshot.is_some_and(|snapshot| snapshot.working_since().is_some())
+}
+
 /// What frames a Session on the Remote `remote` names: its Title and place
 /// as the listing and its snapshot last said them, or that it is gone; what
 /// its work is doing; and what this screen sent of its own. `cut` says why
@@ -362,14 +374,18 @@ pub(crate) fn frame_of(
         };
     }
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
+    // Where the working Turn's Provider takes no steer, send queues, so
+    // nothing is offered on holding it.
     let composer = (!subagent).then(|| Composer {
-        placeholder: if working {
+        placeholder: if local.queues {
+            QUEUE_FOR_AFTER
+        } else if working {
             "Steer, or hold send to queue"
         } else {
             "Message"
         }
         .to_owned(),
-        queue: working.then(|| "Queue for after this turn".to_owned()),
+        queue: (working && !local.queues).then(|| QUEUE_FOR_AFTER.to_owned()),
         unreachable: cut.map(|cut| cut_line(cut, listed)),
         note: local.note.clone(),
         can_send: cut.is_none(),
@@ -419,6 +435,10 @@ pub(crate) fn frame_of(
         }),
     }
 }
+
+/// What a send queuing for after the working Turn says: the offer on
+/// holding send, or the empty field where send itself queues.
+const QUEUE_FOR_AFTER: &str = "Queue for after this turn";
 
 /// What frames a Session being begun, until its Server is seen holding it:
 /// its Prompt's first line as the Title, and a bar reading "Creating
@@ -689,7 +709,9 @@ fn queued(snapshot: Option<&SessionSnapshot>, local: &Local) -> Vec<QueuedPrompt
             text: prompt.text.clone(),
             note: crate::conversation::carried(prompt.attachments.len(), &prompt.skill_invocations),
             label: "Queued".to_owned(),
-            steer_now: Some("Steer now".to_owned()),
+            // Steering the working Turn now is not offered where its
+            // Provider takes no steer.
+            steer_now: (!local.queues).then(|| "Steer now".to_owned()),
             cancel: Some("Cancel".to_owned()),
         })
         .chain(

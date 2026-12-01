@@ -19,13 +19,16 @@ use std::path::Path;
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, Approval, ApprovalOutcome, ApprovalSubject, Author,
-    CommandAction, CompactionTrigger, Decision, FileChange, MessageRole, MessageStatus, ProviderId,
-    Question, QuestionAnswer, QuestionnaireOutcome, SessionSnapshot, TurnId, WatchOutcomeStatus,
+    CommandAction, CompactionTrigger, Decision, FileChange, MessageRole, MessageStatus, Question,
+    QuestionAnswer, QuestionnaireOutcome, SessionSnapshot, TurnId, WatchOutcomeStatus,
 };
 use shaman_text::ansi::{AnsiScanner, FragmentRole};
 
-use crate::conversation::{
-    Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
+use crate::{
+    conversation::{
+        Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
+    },
+    providers::Providers,
 };
 
 /// A Turn's work, on the screen its card pushes.
@@ -234,7 +237,12 @@ pub(crate) fn turn_work(
                 kind: WorkKind::Row {
                     row: subsession_opened(
                         waiting_beneath(
-                            row(activity, read.directory(), remote),
+                            row(
+                                activity,
+                                read.directory(),
+                                remote,
+                                pairings.providers(remote),
+                            ),
                             activity,
                             snapshot,
                         ),
@@ -271,10 +279,11 @@ pub(crate) fn turn_work(
 }
 
 /// The detail of the Activity `activity` names, as `snapshot` holds it, or
-/// none read yet.
+/// none read yet, its Providers named as `providers` names them.
 pub(crate) fn activity_detail(
     snapshot: Option<&SessionSnapshot>,
     activity: &str,
+    providers: &Providers,
 ) -> ActivityDetail {
     let Some(snapshot) = snapshot else {
         return said(String::new(), LOADING);
@@ -285,6 +294,7 @@ pub(crate) fn activity_detail(
             detail(
                 activity,
                 snapshot.session.execution_directory.path.as_path(),
+                providers,
             )
         })
 }
@@ -323,8 +333,14 @@ fn said(title: String, words: &str) -> ActivityDetail {
 }
 
 /// The row `activity` stands as among its Turn's work, in a Session whose
-/// execution directory is `directory` on the Remote `remote` names.
-pub(crate) fn row(activity: &Activity, directory: &Path, remote: &str) -> WorkRow {
+/// execution directory is `directory` on the Remote `remote` names, whose
+/// Providers are named as `providers` names them.
+pub(crate) fn row(
+    activity: &Activity,
+    directory: &Path,
+    remote: &str,
+    providers: &Providers,
+) -> WorkRow {
     let detail = Tap::Detail {
         activity: activity.id().to_string(),
     };
@@ -571,7 +587,7 @@ pub(crate) fn row(activity: &Activity, directory: &Path, remote: &str) -> WorkRo
             },
         ),
         Activity::Route { decision, .. } => {
-            let sentence = decision.sentence(provider_name);
+            let sentence = decision.sentence(|provider| providers.name(provider));
             row(
                 glyphs::ROUTE,
                 first_line(&sentence),
@@ -588,7 +604,7 @@ pub(crate) fn row(activity: &Activity, directory: &Path, remote: &str) -> WorkRo
             )
         }
         Activity::Reroute { reroute, .. } => {
-            let sentence = reroute_sentence(reroute);
+            let sentence = reroute_sentence(reroute, providers);
             row(
                 glyphs::REROUTE,
                 first_line(&sentence),
@@ -640,8 +656,13 @@ pub(crate) fn row(activity: &Activity, directory: &Path, remote: &str) -> WorkRo
     made
 }
 
-/// The whole of `activity`, in a Session whose execution directory is `directory`.
-pub(crate) fn detail(activity: &Activity, directory: &Path) -> ActivityDetail {
+/// The whole of `activity`, in a Session whose execution directory is `directory`, its Providers
+/// named as `providers` names them.
+pub(crate) fn detail(
+    activity: &Activity,
+    directory: &Path,
+    providers: &Providers,
+) -> ActivityDetail {
     match activity {
         Activity::Command {
             status,
@@ -804,7 +825,7 @@ pub(crate) fn detail(activity: &Activity, directory: &Path) -> ActivityDetail {
                     } else {
                         format!("{} · {}", call.selected, call.actual)
                     };
-                    fact(&provider_name(&call.provider), &value)
+                    fact(&providers.name(&call.provider), &value)
                 })
                 .collect(),
             sections: Vec::new(),
@@ -934,7 +955,10 @@ pub(crate) fn detail(activity: &Activity, directory: &Path) -> ActivityDetail {
             }
         }
         Activity::Route { decision, .. } => {
-            let mut sections = vec![prose(None, &decision.sentence(provider_name))];
+            let mut sections = vec![prose(
+                None,
+                &decision.sentence(|provider| providers.name(provider)),
+            )];
             if let Some(detail) = decision.detail() {
                 sections.push(prose(None, detail));
             }
@@ -947,7 +971,7 @@ pub(crate) fn detail(activity: &Activity, directory: &Path) -> ActivityDetail {
         Activity::Reroute { reroute, .. } => ActivityDetail {
             title: "Reroute".to_owned(),
             facts: Vec::new(),
-            sections: vec![prose(None, &reroute_sentence(reroute))],
+            sections: vec![prose(None, &reroute_sentence(reroute, providers))],
         },
         Activity::Subsession {
             title,
@@ -1378,19 +1402,8 @@ fn move_text(
     }
 }
 
-fn reroute_sentence(reroute: &shaman_protocol::Reroute) -> String {
-    reroute.sentence(provider_name, ToString::to_string)
-}
-
-/// What a Provider is called, by those Shaman ships; any other by its
-/// identifier.
-pub(crate) fn provider_name(provider: &ProviderId) -> String {
-    match provider.as_str() {
-        "claude" => "Claude".to_owned(),
-        "codex" => "Codex".to_owned(),
-        "copilot" => "Copilot".to_owned(),
-        other => other.to_owned(),
-    }
+fn reroute_sentence(reroute: &shaman_protocol::Reroute, providers: &Providers) -> String {
+    reroute.sentence(|provider| providers.name(provider), ToString::to_string)
 }
 
 /// The row an Activity of a kind this build does not know stands as, from a

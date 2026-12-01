@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 
 use shaman_protocol::{
     Answer, ApprovalId, ExecutionDirectory, Message, MessageId, ModelAttribution, ModelId,
-    MoveLocation, QuestionChoice, Questionnaire, QuestionnaireId, Reroute, RouteDecision,
-    SessionId, SessionTimestamp, TranscriptItem, Turn, TurnStatus,
+    MoveLocation, ProviderId, QuestionChoice, Questionnaire, QuestionnaireId, Reroute,
+    RouteDecision, SessionId, SessionTimestamp, TranscriptItem, Turn, TurnStatus,
 };
 
 use super::*;
+use crate::providers::UNCATALOGUED;
 
 /// The Workspace every Session here is in, rooted as its platform roots one.
 fn workspace() -> PathBuf {
@@ -96,7 +97,7 @@ impl Built {
     }
 
     fn detail(&self, activity: ActivityId) -> ActivityDetail {
-        activity_detail(Some(&self.snapshot), &activity.to_string())
+        activity_detail(Some(&self.snapshot), &activity.to_string(), &UNCATALOGUED)
     }
 }
 
@@ -343,13 +344,18 @@ fn a_turn_not_read_yet_or_no_longer_held_says_so_and_so_does_an_activity() {
         );
     }
     assert_eq!(
-        sections(&activity_detail(None, &ActivityId::new().to_string())),
+        sections(&activity_detail(
+            None,
+            &ActivityId::new().to_string(),
+            &UNCATALOGUED
+        )),
         [(None, "Loading", BodyStyle::Prose)]
     );
     assert_eq!(
         sections(&activity_detail(
             Some(&built.snapshot),
-            &ActivityId::new().to_string()
+            &ActivityId::new().to_string(),
+            &UNCATALOGUED
         )),
         [(None, "This is no longer in the session", BodyStyle::Prose)]
     );
@@ -564,7 +570,7 @@ fn a_file_change_shows_the_paths_it_touched_and_no_diff() {
             diff_summary: None,
         };
         assert_eq!(
-            row(&change, &workspace(), REMOTE).title,
+            row(&change, &workspace(), REMOTE, &UNCATALOGUED).title,
             format!("{action} {shown}")
         );
     }
@@ -685,13 +691,13 @@ fn every_kind_of_approval_names_its_facts_as_the_tuis_panel_does() {
             *detail_truncated = true;
             *decision = Some(Decision::DeclineAndInterrupt);
         }
-        let row = row(&asked, &workspace(), REMOTE);
+        let row = row(&asked, &workspace(), REMOTE, &UNCATALOGUED);
         assert_eq!(
             row.title,
             format!("Approval · {kind} · Declined and interrupted")
         );
         assert_eq!(row.tone, Tone::Stopped);
-        let detail = detail(&asked, &workspace());
+        let detail = detail(&asked, &workspace(), &UNCATALOGUED);
         let mut wanted = expected_facts
             .iter()
             .map(|(label, value)| (label.to_string(), value.clone()))
@@ -833,7 +839,7 @@ fn a_status_or_an_error_that_says_all_in_its_row_pushes_nothing_and_a_longer_one
         text: "Retrying in 5s".to_owned(),
     };
     assert_eq!(
-        row(&short, &workspace(), REMOTE),
+        row(&short, &workspace(), REMOTE, &UNCATALOGUED),
         WorkRow {
             glyph: glyph(shaman_icons::activity::STATUS),
             title: "Retrying in 5s".to_owned(),
@@ -850,7 +856,7 @@ fn a_status_or_an_error_that_says_all_in_its_row_pushes_nothing_and_a_longer_one
         turn_id: turn,
         text: "The provider stopped answering\nconnection reset by peer".to_owned(),
     };
-    let long_row = row(&long, &workspace(), REMOTE);
+    let long_row = row(&long, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(long_row.glyph, glyph(shaman_icons::activity::ERROR));
     assert_eq!(long_row.title, "The provider stopped answering …");
     assert_eq!(long_row.tone, Tone::Failed);
@@ -860,7 +866,7 @@ fn a_status_or_an_error_that_says_all_in_its_row_pushes_nothing_and_a_longer_one
             activity: long.id().to_string()
         }
     );
-    let detail = detail(&long, &workspace());
+    let detail = detail(&long, &workspace(), &UNCATALOGUED);
     assert_eq!(detail.title, "Error");
     assert_eq!(
         sections(&detail),
@@ -870,7 +876,10 @@ fn a_status_or_an_error_that_says_all_in_its_row_pushes_nothing_and_a_longer_one
             BodyStyle::Prose
         )]
     );
-    assert_eq!(super::detail(&short, &workspace()).title, "Status");
+    assert_eq!(
+        super::detail(&short, &workspace(), &UNCATALOGUED).title,
+        "Status"
+    );
 }
 
 /// The Remote every Session here is on, by its key.
@@ -891,7 +900,7 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
         duration_ms: Some(65_000),
         delegated_at: None,
     };
-    let row = row(&subagent, &workspace(), REMOTE);
+    let row = row(&subagent, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(row.glyph, glyph(shaman_icons::activity::SUBAGENT));
     assert_eq!(row.title, "Explorer");
     assert_eq!(row.line.as_deref(), Some("Find where the invite is drawn"));
@@ -939,7 +948,7 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
         (Tone::Running, None),
         "its Marker says it works"
     );
-    let detail = detail(&subagent, &workspace());
+    let detail = detail(&subagent, &workspace(), &UNCATALOGUED);
     assert_eq!(detail.title, "Explorer");
     assert_eq!(
         facts(&detail),
@@ -1034,7 +1043,7 @@ fn a_subagents_row_says_in_orange_that_it_needs_the_reader_where_an_intervention
 }
 
 fn row_of_activity(activity: Activity) -> WorkRow {
-    row(&activity, &workspace(), REMOTE)
+    row(&activity, &workspace(), REMOTE, &UNCATALOGUED)
 }
 
 #[test]
@@ -1048,7 +1057,7 @@ fn a_subsession_names_its_title_what_it_was_asked_and_where_it_was_begun() {
         title: "Rotate the relay certs".to_owned(),
         prompt: "Rotate the relay's certificates before Friday".to_owned(),
     };
-    let row = row(&subsession, &workspace(), REMOTE);
+    let row = row(&subsession, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(row.glyph, glyph(shaman_icons::activity::SUBSESSION));
     assert_eq!(row.title, "Rotate the relay certs");
     assert_eq!(
@@ -1056,7 +1065,7 @@ fn a_subsession_names_its_title_what_it_was_asked_and_where_it_was_begun() {
         Some("Rotate the relay's certificates before Friday")
     );
     assert_eq!(row.trailing.as_deref(), Some("homelab"));
-    let detail = detail(&subsession, &workspace());
+    let detail = detail(&subsession, &workspace(), &UNCATALOGUED);
     assert_eq!(detail.title, "Subsession");
     assert_eq!(
         facts(&detail),
@@ -1091,6 +1100,7 @@ fn a_subsessions_row_opens_it_where_this_phone_holds_its_server_and_says_why_not
         fingerprint: "lab-key".to_owned(),
         name: "lab".to_owned(),
         paths: Some(shaman_protocol::WorkspacePaths::default()),
+        providers: crate::providers::Providers::default(),
     }]);
     let work = turn_work(
         Ok(&built.snapshot),
@@ -1156,7 +1166,7 @@ fn a_watch_outcome_a_route_and_a_reroute_read_in_the_tuis_words() {
         description: "nightly backup".to_owned(),
         summary: None,
     };
-    let watch_row = row(&watched, &workspace(), REMOTE);
+    let watch_row = row(&watched, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(
         watch_row.glyph,
         glyph(shaman_icons::activity::WATCH_OUTCOME)
@@ -1165,7 +1175,7 @@ fn a_watch_outcome_a_route_and_a_reroute_read_in_the_tuis_words() {
     assert_eq!(watch_row.tone, Tone::Failed);
     assert_eq!(watch_row.tap, Tap::Nothing);
     assert_eq!(
-        facts(&detail(&watched, &workspace())),
+        facts(&detail(&watched, &workspace(), &UNCATALOGUED)),
         [
             ("Watch", "nightly backup", BodyStyle::Prose),
             ("Outcome", "Failed", BodyStyle::Prose),
@@ -1181,13 +1191,13 @@ fn a_watch_outcome_a_route_and_a_reroute_read_in_the_tuis_words() {
             detail: Some("The tests do not cover the light theme.".to_owned()),
         },
     };
-    let route_row = row(&verdict, &workspace(), REMOTE);
+    let route_row = row(&verdict, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(route_row.glyph, glyph(shaman_icons::activity::ROUTE));
     assert_eq!(route_row.title, "opus rejected the work");
     assert_eq!(route_row.tone, Tone::Quiet);
     assert!(matches!(route_row.tap, Tap::Detail { .. }), "its account");
     assert_eq!(
-        sections(&detail(&verdict, &workspace())),
+        sections(&detail(&verdict, &workspace(), &UNCATALOGUED)),
         [
             (None, "opus rejected the work", BodyStyle::Prose),
             (
@@ -1204,7 +1214,7 @@ fn a_watch_outcome_a_route_and_a_reroute_read_in_the_tuis_words() {
             provider: ProviderId::new("claude"),
         },
     };
-    let discarded_row = row(&discarded, &workspace(), REMOTE);
+    let discarded_row = row(&discarded, &workspace(), REMOTE, &UNCATALOGUED);
     assert!(
         discarded_row.title.starts_with("Claude discarded"),
         "{}",
@@ -1222,14 +1232,17 @@ fn a_watch_outcome_a_route_and_a_reroute_read_in_the_tuis_words() {
             reason: None,
         },
     };
-    let reroute_row = row(&rerouted, &workspace(), REMOTE);
+    let reroute_row = row(&rerouted, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(reroute_row.glyph, glyph(shaman_icons::activity::REROUTE));
     assert_eq!(
         reroute_row.title,
         "Codex rerouted from gpt-5.5 to gpt-5.5-mini"
     );
     assert_eq!(reroute_row.tap, Tap::Nothing);
-    assert_eq!(detail(&rerouted, &workspace()).title, "Reroute");
+    assert_eq!(
+        detail(&rerouted, &workspace(), &UNCATALOGUED).title,
+        "Reroute"
+    );
 }
 
 #[test]
@@ -1246,10 +1259,10 @@ fn a_compactions_detail_holds_its_instructions_and_summary() {
         summary: Some("We paired the phone.".to_owned()),
         summary_truncated: true,
     };
-    let row = row(&compaction, &workspace(), REMOTE);
+    let row = row(&compaction, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(row.glyph, glyph(shaman_icons::activity::COMPACTION));
     assert_eq!(row.title, "Compacted context · 180K → 40K");
-    let detail = detail(&compaction, &workspace());
+    let detail = detail(&compaction, &workspace(), &UNCATALOGUED);
     assert_eq!(detail.title, "Compaction");
     assert_eq!(
         facts(&detail),
@@ -1277,12 +1290,12 @@ fn a_compactions_detail_holds_its_instructions_and_summary() {
 fn reasoning_model_calls_and_a_move_are_filled_though_a_turns_work_shows_none_of_them() {
     let turn = TurnId::new();
     let thought = reasoning(turn);
-    let thought_row = row(&thought, &workspace(), REMOTE);
+    let thought_row = row(&thought, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(thought_row.glyph, glyph(shaman_icons::activity::REASONING));
     assert_eq!(thought_row.title, "Weighing the layout");
     assert_eq!(thought_row.trailing.as_deref(), Some("2s"));
     assert_eq!(
-        sections(&detail(&thought, &workspace())),
+        sections(&detail(&thought, &workspace(), &UNCATALOGUED)),
         [(None, "Half blocks halve the rows.", BodyStyle::Prose)]
     );
 
@@ -1296,11 +1309,13 @@ fn reasoning_model_calls_and_a_move_are_filled_though_a_turns_work_shows_none_of
         }],
     };
     assert_eq!(
-        row(&calls, &workspace(), REMOTE).line.as_deref(),
+        row(&calls, &workspace(), REMOTE, &UNCATALOGUED)
+            .line
+            .as_deref(),
         Some("gpt-5.5")
     );
     assert_eq!(
-        facts(&detail(&calls, &workspace())),
+        facts(&detail(&calls, &workspace(), &UNCATALOGUED)),
         [("Codex", "auto · gpt-5.5", BodyStyle::Prose)]
     );
 
@@ -1321,14 +1336,14 @@ fn reasoning_model_calls_and_a_move_are_filled_though_a_turns_work_shows_none_of
         to_checkout: None,
         settled_at: None,
     };
-    let move_row = row(&moved, &workspace(), REMOTE);
+    let move_row = row(&moved, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(move_row.glyph, glyph(shaman_icons::activity::MOVE));
     assert!(
         move_row.title.starts_with("Moved from "),
         "{}",
         move_row.title
     );
-    assert_eq!(detail(&moved, &workspace()).title, "Move");
+    assert_eq!(detail(&moved, &workspace(), &UNCATALOGUED).title, "Move");
 
     let mut built = Built::new();
     let held = built.turn(TurnStatus::Completed, Some(1_000));
@@ -1461,9 +1476,77 @@ fn a_compactions_blank_instructions_and_summary_say_nothing_and_push_nothing() {
         summary: Some("\n".to_owned()),
         summary_truncated: true,
     };
-    assert_eq!(row(&blank, &workspace(), REMOTE).tap, Tap::Nothing);
+    assert_eq!(
+        row(&blank, &workspace(), REMOTE, &UNCATALOGUED).tap,
+        Tap::Nothing
+    );
     assert!(
-        detail(&blank, &workspace()).sections.is_empty(),
+        detail(&blank, &workspace(), &UNCATALOGUED)
+            .sections
+            .is_empty(),
         "nor that a blank summary was cut short"
+    );
+}
+
+#[test]
+fn a_route_a_reroute_and_model_calls_name_a_provider_as_its_servers_catalog_does() {
+    let turn = TurnId::new();
+    let gemini = ProviderId::new("gemini");
+    let providers = Providers::acp(
+        "gemini",
+        "Gemini CLI",
+        shaman_protocol::ProviderCapabilities::default(),
+    );
+    let discarded = Activity::Route {
+        id: ActivityId::new(),
+        turn_id: turn,
+        decision: RouteDecision::Discarded {
+            provider: gemini.clone(),
+        },
+    };
+    let rerouted = Activity::Reroute {
+        id: ActivityId::new(),
+        turn_id: turn,
+        reroute: Reroute {
+            provider: gemini.clone(),
+            from: Some(ModelId::new("gemini-3-pro")),
+            to: ModelId::new("gemini-3-flash"),
+            reason: None,
+        },
+    };
+    let calls = Activity::ModelCalls {
+        id: ActivityId::new(),
+        turn_id: turn,
+        calls: vec![ModelAttribution {
+            provider: gemini,
+            selected: ModelId::new("auto"),
+            actual: ModelId::new("gemini-3-pro"),
+        }],
+    };
+
+    let title = |activity: &Activity, providers: &Providers| {
+        row(activity, &workspace(), REMOTE, providers).title
+    };
+    assert!(
+        title(&discarded, &providers).starts_with("Gemini CLI discarded"),
+        "{}",
+        title(&discarded, &providers)
+    );
+    assert_eq!(
+        sections(&detail(&discarded, &workspace(), &providers))[0].1,
+        title(&discarded, &providers)
+    );
+    assert_eq!(
+        title(&rerouted, &providers),
+        "Gemini CLI rerouted from gemini-3-pro to gemini-3-flash"
+    );
+    assert_eq!(
+        facts(&detail(&calls, &workspace(), &providers)),
+        [("Gemini CLI", "auto · gemini-3-pro", BodyStyle::Prose)]
+    );
+    // Before its Server's catalog is in hand, it goes by its identifier.
+    assert_eq!(
+        title(&rerouted, &UNCATALOGUED),
+        "gemini rerouted from gemini-3-pro to gemini-3-flash"
     );
 }

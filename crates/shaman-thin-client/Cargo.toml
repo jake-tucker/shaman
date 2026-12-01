@@ -22,6 +22,9 @@ bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 [dependencies]
 # The readers and commands each Remote is read and asked over, across its Pairing.
 shaman-client = { path = "../shaman-client" }
+# What every Client knows of a Provider before its Origin's catalog says: the Native Providers' floor, which the core
+# reads as the TUI and the desktop app do. `shaman-client` links it already.
+shaman-client-model = { path = "../shaman-client-model" }
 # What turns an Icon's name into its glyph, so every row crosses with its glyph resolved.
 shaman-icons = { path = "../shaman-icons" }
 shaman-pairing = { path = "../shaman-pairing" }
@@ -50,8 +53,6 @@ uniffi = { version = "=0.32.2", default-features = false }
 [dev-dependencies]
 # A real Serving Server in process, which the core pairs with in its tests.
 shaman = { path = "../.." }
-# The floor every Client falls back on where a catalog names no capabilities, which the core's own is held to.
-shaman-client-model = { path = "../shaman-client-model" }
 # Marks the test binaries as `src/main.rs` marks Shaman's, so a Server a test starts in process identifies its
 # executable without hashing the whole of it.
 shaman-build-id = { path = "../shaman-build-id" }

@@ -46,6 +46,7 @@ mod listing;
 mod notices;
 mod pairing;
 mod picker;
+mod providers;
 mod reach;
 mod relays;
 mod remotes;

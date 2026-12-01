@@ -59,6 +59,7 @@ use crate::{
     device::RememberedWorkspace,
     drafts::Drafts,
     notices::Notices,
+    providers::Providers,
     reach::{self, Network, Reach, Reaching, Reading, Unreached},
     relays::{self, LoginOffer, RelayHint, Relays},
     tree::{Paired, Pairings},
@@ -1837,6 +1838,12 @@ impl Listings {
                 .agent
                 .as_ref()
                 .and_then(|agent| crate::beginning::agent_words(agent, remote.models.as_ref())),
+            provider_glyph: match &remote.agent {
+                Some(NewSessionAgent::Agent(selection)) => {
+                    Providers::of(remote.models.as_ref()).glyph(&selection.provider)
+                }
+                _ => None,
+            },
             worktrees: crate::beginning::worktrees(
                 listed,
                 remote
@@ -2426,6 +2433,7 @@ impl Shared {
                         fingerprint: remote.fingerprint.clone(),
                         name: remote.name.clone(),
                         paths: remote.paths_heard.then(|| remote.paths.clone()),
+                        providers: Providers::of(remote.models.as_ref()),
                     })
                     .collect(),
             );
