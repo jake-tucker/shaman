@@ -245,7 +245,8 @@
       guard let remote = currentRemote() else {
         return Landing(
           title: "New session", place: "", workspace: nil, asks: "Pair with a server to begin a session there",
-          elsewhere: nil, worktree: nil, workingCopy: nil, agent: nil, unreachable: nil, note: note,
+          elsewhere: nil, worktree: nil, workingCopy: nil, agent: nil, providerGlyph: nil, unreachable: nil,
+          note: note,
           placeholder: "Message", canSend: false,
           draft: FakeOpenedSession.landingDraft)
       }

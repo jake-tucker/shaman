@@ -201,12 +201,17 @@ private struct LandingMiddle: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("landing.workingCopy")
       }
-      // Shown, not chosen: what the Server says a Session begun here would get.
+      // Shown, not chosen: what the Server says a Session begun here would get, led by its Provider's glyph where it
+      // has one.
       if let agent = landing.agent {
         Label {
           Text(verbatim: agent)
         } icon: {
-          Image(systemName: "sparkle")
+          if let glyph = landing.providerGlyph {
+            Glyph(glyph: glyph, style: .footnote)
+          } else {
+            Image(systemName: "sparkle")
+          }
         }
         .font(.footnote)
         .foregroundStyle(.secondary)

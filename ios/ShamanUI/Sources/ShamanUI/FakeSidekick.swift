@@ -84,8 +84,8 @@
     ) -> TreeRow {
       TreeRow(
         id: id, session: session, depth: 1, marker: marker, title: title, place: Self.place(place), line: line,
-        note: note, dimmed: dimmed, trailing: trailing, needsYou: false, since: since, open: session == open,
-        stop: nil)
+        providerGlyph: FakeProvider.glyph(leading: line), note: note, dimmed: dimmed, trailing: trailing,
+        needsYou: false, since: since, open: session == open, stop: nil)
     }
 
     /// The sheet over `open`, as of `now`.
@@ -93,7 +93,8 @@
       let rows = [
         TreeRow(
           id: top, session: top, depth: 0, marker: .running, title: title, place: place("Sidekick"),
-          line: "Claude · opus", note: nil, dimmed: false, trailing: nil, needsYou: false,
+          line: "Claude · opus", providerGlyph: FakeProvider.glyph(leading: "Claude"), note: nil, dimmed: false,
+          trailing: nil, needsYou: false,
           since: now.addingTimeInterval(-95), open: open == top, stop: nil),
         entry(
           "22@build", parser, title: "Write the parser", place: "laptop · billing-api", line: "Codex · gpt-5",

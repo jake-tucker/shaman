@@ -369,6 +369,7 @@
         worktree: workspace == nil ? nil : listed?.worktree,
         workingCopy: workingCopy ? FakeWorkspace.workingCopy : nil,
         agent: Self.agents[remote],
+        providerGlyph: Self.agents[remote].flatMap(FakeProvider.glyph(leading:)),
         unreachable: cut
           ? "\(named ? remote : "The server") is unreachable. Nothing begins there until it answers."
           : behind[remote].map { apart in

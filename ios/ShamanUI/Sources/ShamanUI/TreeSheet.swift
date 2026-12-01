@@ -163,10 +163,17 @@ private struct TreeRowView: View {
           PlaceLine(place: place)
         }
         if let line = row.line {
-          Text(verbatim: line)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+          HStack(spacing: 4) {
+            if let glyph = row.providerGlyph {
+              Glyph(glyph: glyph, style: .caption)
+            }
+            Text(verbatim: line)
+          }
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .accessibilityElement(children: .combine)
+          .accessibilityIdentifier("tree.line")
         }
         if let note = row.note {
           Text(verbatim: note)
