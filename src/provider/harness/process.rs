@@ -40,7 +40,7 @@ const PROCESS_KILL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The harness server process a Provider runtime launches: its executable, the arguments that put
 /// it in server mode, and the name the Log and failures call it, such as `Codex app-server`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct HarnessSpec {
     pub(crate) executable: OsString,
     pub(crate) args: Vec<OsString>,
@@ -55,6 +55,34 @@ pub(crate) struct HarnessSpec {
     /// installed from. Owned where the fix depends on how the Provider was
     /// configured, as an ACP Provider's does on the channel it launches from.
     pub(crate) install_fix: Cow<'static, str>,
+}
+
+/// Names the environment's variables and never their values, which may be secrets an ACP
+/// Provider's configuration sets and which must reach no Log (ADR 0067).
+impl std::fmt::Debug for HarnessSpec {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HarnessSpec")
+            .field("executable", &self.executable)
+            .field("args", &self.args)
+            .field("name", &self.name)
+            .field("cwd", &self.cwd)
+            .field("env", &EnvNames(&self.env))
+            .field("install_fix", &self.install_fix)
+            .finish()
+    }
+}
+
+/// An environment as a `Debug` shows it: its variables' names alone.
+pub(crate) struct EnvNames<'a>(pub(crate) &'a [(OsString, OsString)]);
+
+impl std::fmt::Debug for EnvNames<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_list()
+            .entries(self.0.iter().map(|(name, _)| name))
+            .finish()
+    }
 }
 
 /// The supervisor's handle into the transport running over the process it owns.
@@ -109,6 +137,16 @@ impl ProcessRegistry {
         &self.name
     }
 
+    /// Whether no process this registry's runtime launched is still running.
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.state
+            .lock()
+            .expect("harness process registry lock is not poisoned")
+            .processes
+            .is_empty()
+    }
+
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.state
             .lock()
@@ -149,14 +187,6 @@ impl ProcessRegistry {
             .remove(&id);
     }
 
-    /// Stops every live process this registry's runtime launched and refuses any later launch.
-    ///
-    /// Each process is asked to exit and given its exit grace to do so, but the runtime is
-    /// stopping, so whoever awaits this may stop waiting sooner — the Server bounds how long it
-    /// waits on each runtime. However the wait ends, every process it was stopping is taken down
-    /// with its whole process tree before the wait is let go of: a harness that ignores the
-    /// request and its stdin closing, still inside its grace when the wait is abandoned, would
-    /// otherwise outlive the runtime that launched it, along with everything it started.
     /// Takes every live process this registry's runtime launched down at once, with everything
     /// each started, skipping their exit grace. Each one's supervisor still reaps it.
     pub(crate) fn terminate_all(&self) {
@@ -173,6 +203,14 @@ impl ProcessRegistry {
         }
     }
 
+    /// Stops every live process this registry's runtime launched and refuses any later launch.
+    ///
+    /// Each process is asked to exit and given its exit grace to do so, but the runtime is
+    /// stopping, so whoever awaits this may stop waiting sooner — the Server bounds how long it
+    /// waits on each runtime. However the wait ends, every process it was stopping is taken down
+    /// with its whole process tree before the wait is let go of: a harness that ignores the
+    /// request and its stdin closing, still inside its grace when the wait is abandoned, would
+    /// otherwise outlive the runtime that launched it, along with everything it started.
     pub(crate) async fn shutdown(&self) -> Result<(), ProviderError> {
         let processes = {
             let mut state = self
@@ -475,6 +513,35 @@ pub(crate) async fn run_harness_to_completion(
         stdout: collected_stdout,
         stderr: collected_stderr,
     })
+}
+
+/// How long a transport whose harness's output has ended waits for the harness's supervisor to
+/// say how the process exited. Output ends as the process exits, a moment before the supervisor
+/// has reaped it; waiting that moment lets the failure name the exit status rather than only
+/// the closed output. Bounded and short, since it delays nothing but that one report, and a
+/// process that closed its output and runs on is reported as closing it.
+const EXIT_REPORT_WAIT: Duration = Duration::from_millis(100);
+
+/// How the harness exited, once the output a transport reads from it has ended: what its
+/// supervisor reports, waiting [`EXIT_REPORT_WAIT`] at most for the report, or nothing where the
+/// process has not exited by then.
+pub(crate) async fn exit_after_output_ended(
+    exit: &mut watch::Receiver<Option<ProviderError>>,
+) -> Option<ProviderError> {
+    if let Some(error) = exit.borrow().clone() {
+        return Some(error);
+    }
+    timeout(EXIT_REPORT_WAIT, async {
+        loop {
+            exit.changed().await.ok()?;
+            if let Some(error) = exit.borrow_and_update().clone() {
+                return Some(error);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Registers `process` and hands it to a supervisor task.

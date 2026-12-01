@@ -1,5 +1,5 @@
 //! The ACP client and its process lifecycle, against a scripted ACP Provider run as a real
-//! subprocess ([`super::fake_agent`]).
+//! subprocess ([`super::fake_provider`]).
 
 use std::time::Instant;
 
@@ -9,7 +9,7 @@ use tokio::time::{Duration, timeout};
 
 use super::{
     AcpProvider, AcpRuntime,
-    fake_agent::{Fake, PROBE_VAR, Rule, Script},
+    fake_provider::{Fake, PROBE_VAR, Rule, Script},
     transport::{AcpIncoming, AcpTransport},
     wire::{METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionUpdate},
 };
@@ -303,7 +303,7 @@ async fn model_discovery_checks_the_provider_starts_and_offers_its_default_model
 async fn noise_unknown_notifications_and_unknown_updates_leave_the_turn_running() {
     let fake = Fake::new();
     let script = Script::acp(json!({}))
-        .preamble(json!("Starting fake agent v0.0.0…"))
+        .preamble(json!("Starting fake provider v0.0.0…"))
         .preamble(json!("{ not json"))
         .preamble(json!(42))
         .rule(
@@ -544,7 +544,7 @@ async fn a_turn_cannot_be_steered() {
 
     assert_eq!(
         refusal.to_string(),
-        "This Provider does not support steering an active Turn"
+        "This provider does not support steering an active turn"
     );
     assert!(!runtime.supports_steer());
     opened.session.shutdown().await.expect("the Session stops");
@@ -800,9 +800,7 @@ async fn a_session_the_provider_no_longer_has_is_refused_never_begun_again_blank
     let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
 
     assert!(
-        error
-            .to_string()
-            .contains("no longer holds this conversation"),
+        error.to_string().contains("no longer holds this session"),
         "{error}"
     );
     assert!(
@@ -826,9 +824,7 @@ async fn a_session_its_provider_could_not_carry_is_refused_without_launching_any
     let error = start_failure(&runtime, Workspace::new().request(Some(stored))).await;
 
     assert!(
-        error
-            .to_string()
-            .contains("no longer holds this conversation"),
+        error.to_string().contains("no longer holds this session"),
         "{error}"
     );
     assert!(fake.launches().is_empty());
@@ -843,9 +839,7 @@ async fn a_provider_that_has_since_stopped_offering_a_way_back_is_refused() {
     let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
 
     assert!(
-        error
-            .to_string()
-            .contains("no longer holds this conversation"),
+        error.to_string().contains("no longer holds this session"),
         "{error}"
     );
     assert!(fake.received("session/new").is_empty());
@@ -985,4 +979,201 @@ async fn a_control_request_left_unanswered_fails_within_its_bound() {
             .contains("did not answer `session/new` in time"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_provider_naming_no_protocol_it_speaks_is_unavailable_until_it_is_updated() {
+    for answer in [
+        json!({ "agentCapabilities": {} }),
+        json!({ "protocolVersion": "one" }),
+    ] {
+        let fake = Fake::new();
+        let script = Script::default().rule(Rule::on("initialize").result(answer.clone()));
+
+        let error = start_failure(&runtime(&fake, &script), Workspace::new().request(None)).await;
+
+        assert_eq!(
+            error.unavailability_with_fix(),
+            Some((
+                ProviderUnavailability::IncompatibleVersion,
+                "update Fake ACP"
+            )),
+            "{answer}"
+        );
+        assert_reader_never_reads_version_or_floor(&error);
+    }
+}
+
+#[test]
+fn a_providers_environment_shows_its_names_and_never_its_values() {
+    let provider = AcpProvider::new(ProviderId::new("fake-acp"), NAME, "fake")
+        .with_env([("API_TOKEN", "hunter2-secret")]);
+
+    let shown = format!("{provider:?} {:?}", provider.harness(None));
+
+    assert!(shown.contains("API_TOKEN"), "{shown}");
+    assert!(!shown.contains("hunter2-secret"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_stop_let_go_of_before_its_goodbye_ends_still_stops_the_providers_process() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "sessionCapabilities": { "close": {} } }))
+        .rule(Rule::on("session/prompt").hold())
+        .rule(Rule::on("session/close").hold())
+        .linger_after_eof();
+    // A goodbye far longer than the stop waiting on it: the Provider answers nothing.
+    let runtime = runtime(&fake, &script)
+        .with_interrupt_timeout(DEADLINE)
+        .with_close_timeouts(DEADLINE, DEADLINE)
+        .with_process_exit_grace(SHORT);
+    let opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
+        .await;
+
+    let abandoned = timeout(SHORT, opened.session.shutdown()).await;
+    drop(opened);
+
+    assert!(abandoned.is_err(), "the stop is let go of mid-goodbye");
+    let started = Instant::now();
+    while !runtime.processes.is_idle() {
+        assert!(
+            started.elapsed() < DEADLINE,
+            "the Provider's process outlived the stop let go of"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        fake.logged()
+            .iter()
+            .any(|line| line.get("stdin_closed").is_some()),
+        "the process was asked to stop before it was ended"
+    );
+}
+
+#[tokio::test]
+async fn a_permission_asked_after_the_cancel_is_answered_cancelled_as_it_arrives() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(Rule::on("session/prompt").hold())
+        .rule(Rule::on("session/cancel").send(permission_request("late")));
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
+        .await;
+
+    timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let answer = fake
+        .wait_for("the late permission's answer", |line| line["id"] == "late")
+        .await;
+    assert_eq!(
+        answer["result"],
+        json!({ "outcome": { "outcome": "cancelled" } })
+    );
+    assert_eq!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        ProviderEvent::TurnInterrupted
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_turn_settles_interrupted_whatever_its_prompt_answers() {
+    let answers = [
+        Rule::on("session/cancel").answer_held("session/prompt", end_turn()),
+        Rule::on("session/cancel")
+            .answer_held("session/prompt", json!({ "stopReason": "refusal" })),
+    ];
+    for answer in answers {
+        let fake = Fake::new();
+        let script = Script::acp(json!({}))
+            .rule(Rule::on("session/prompt").hold())
+            .rule(answer);
+        let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
+        let mut opened = open(&runtime, Workspace::new().request(None)).await;
+        opened.session.start_turn(turn("Go.")).await.unwrap();
+        fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
+            .await;
+
+        timeout(DEADLINE, opened.session.interrupt_turn())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            next_event(&mut opened.events).await.unwrap().unwrap(),
+            ProviderEvent::TurnInterrupted
+        );
+        opened.session.shutdown().await.expect("the Session stops");
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_turn_whose_prompt_is_refused_settles_interrupted_too() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(Rule::on("session/prompt").hold())
+        .rule(Rule::on("session/cancel").send(json!({
+            "jsonrpc": "2.0", "id": 3, "error": { "code": -32603, "message": "aborted" }
+        })));
+    let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
+        .await;
+
+    timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        ProviderEvent::TurnInterrupted
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn a_load_of_a_session_the_provider_no_longer_has_is_refused() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(Rule::on("session/load").error(RESOURCE_NOT_FOUND, "Session not found"));
+    let runtime = runtime(&fake, &script);
+
+    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+
+    assert!(
+        error.to_string().contains("no longer holds this session"),
+        "{error}"
+    );
+    assert!(fake.received("session/new").is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_left_unanswered_fails_within_its_bound() {
+    let fake = Fake::new();
+    let script =
+        Script::acp(json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } }))
+            .rule(Rule::on("session/resume").hold());
+    let runtime = runtime(&fake, &script).with_control_timeout(SHORT);
+
+    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+
+    assert!(
+        error
+            .to_string()
+            .contains("did not answer `session/resume` in time"),
+        "{error}"
+    );
+    assert!(
+        fake.received("session/load").is_empty(),
+        "only a resume the Provider says it lacks falls back to a load"
+    );
+    assert!(fake.received("session/new").is_empty());
 }

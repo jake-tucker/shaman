@@ -45,7 +45,7 @@ use crate::{
         ProviderError,
         harness::{
             HarnessLink, HarnessSpec, ProcessGuard, ProcessRegistry, ProcessStdio,
-            spawn_harness_process, supervise_harness_process,
+            exit_after_output_ended, spawn_harness_process, supervise_harness_process,
         },
         version::SuggestedCliVersion,
     },
@@ -514,7 +514,7 @@ async fn read_stdout(
         line.clear();
         match lines.read_line(&mut line).await {
             Ok(0) => {
-                let error = await_exit_error(&mut exit).await.unwrap_or_else(|| {
+                let error = exit_after_output_ended(&mut exit).await.unwrap_or_else(|| {
                     codex_error("Codex app-server closed its output unexpectedly")
                 });
                 terminate_transport(&state, error);
@@ -541,25 +541,6 @@ async fn read_stdout(
             return;
         }
     }
-}
-
-async fn await_exit_error(
-    exit: &mut watch::Receiver<Option<ProviderError>>,
-) -> Option<ProviderError> {
-    if let Some(error) = exit.borrow().clone() {
-        return Some(error);
-    }
-    timeout(Duration::from_millis(100), async {
-        loop {
-            exit.changed().await.ok()?;
-            if let Some(error) = exit.borrow_and_update().clone() {
-                return Some(error);
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 async fn route_message(

@@ -30,13 +30,13 @@ use tokio::{
 use super::wire::{
     INVALID_PARAMS, IncomingMessage, METHOD_NOT_FOUND, OutgoingError, OutgoingNotification,
     OutgoingRequest, OutgoingResponse, PermissionOutcome, RequestPermissionParams,
-    RequestPermissionResponse, RpcError, SessionNotification,
+    RequestPermissionResponse, RpcError, SessionNotification, SessionUpdate,
 };
 use crate::provider::{
     ProviderError, concise_remote_message,
     harness::{
         HarnessLink, HarnessSpec, ProcessGuard, ProcessRegistry, ProcessStdio,
-        spawn_harness_process, supervise_harness_process,
+        exit_after_output_ended, spawn_harness_process, supervise_harness_process,
     },
 };
 
@@ -46,10 +46,11 @@ pub(super) enum AcpIncoming {
     /// A `session/update`, which arrives no later than the answer to the request it belongs to.
     Update(SessionNotification),
     /// A `session/request_permission`, which Shaman holds until it answers it, and which an
-    /// interrupt answers `cancelled`. What it asks is for Approvals to read.
-    #[allow(dead_code)]
+    /// interrupt answers `cancelled`.
     PermissionRequested {
+        #[expect(dead_code, reason = "Approvals answer the request it names")]
         request_id: Value,
+        #[expect(dead_code, reason = "Approvals read what it asks")]
         params: RequestPermissionParams,
     },
     /// The Session's own word, placed in line behind what the Provider said before it: how a Turn
@@ -96,13 +97,21 @@ impl std::fmt::Display for RpcFailure {
     }
 }
 
+/// What a request does to the `session/update`s arriving while it is out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RequestKind {
+    /// Nothing: they are the Session's, and reach it.
+    Ordinary,
+    /// `session/load` or `session/resume`: they replay a conversation the Transcript already
+    /// holds, and are passed over until the request is answered.
+    Restore,
+}
+
 type Reply = oneshot::Sender<Result<Value, RpcFailure>>;
 
 struct Pending {
     reply: Reply,
-    /// The request restores a session, `session/load` or `session/resume`, whose replay of the
-    /// conversation is suppressed until its answer arrives.
-    restores: bool,
+    kind: RequestKind,
 }
 
 struct TransportState {
@@ -111,6 +120,9 @@ struct TransportState {
     pending: StdMutex<HashMap<String, Pending>>,
     /// Every `session/request_permission` not yet answered, by the Provider's request ID.
     permissions: StdMutex<Vec<Value>>,
+    /// The running Turn has been asked to stop, so every permission it asks is answered
+    /// `cancelled` the moment it arrives, until the Turn settles.
+    cancelling: AtomicBool,
     /// How many restoring requests are out, while any of which every `session/update` is a
     /// replay of a conversation the Transcript already holds.
     restoring: AtomicUsize,
@@ -120,11 +132,112 @@ struct TransportState {
     ended: AtomicBool,
 }
 
+impl TransportState {
+    /// Takes the request `key` out of those waiting for an answer, ending its suppression of
+    /// replay where it restores a session.
+    fn take_pending(&self, key: &str) -> Option<Reply> {
+        let pending = self
+            .pending
+            .lock()
+            .expect("ACP pending request lock is not poisoned")
+            .remove(key)?;
+        Some(self.forget(pending))
+    }
+
+    fn forget(&self, pending: Pending) -> Reply {
+        if pending.kind == RequestKind::Restore {
+            self.restoring.fetch_sub(1, Ordering::AcqRel);
+        }
+        pending.reply
+    }
+
+    fn take_permissions(&self) -> Vec<Value> {
+        std::mem::take(
+            &mut *self
+                .permissions
+                .lock()
+                .expect("ACP permission lock is not poisoned"),
+        )
+    }
+}
+
+/// The failure a request meets on a connection that has ended.
+fn ended_error(name: &str) -> ProviderError {
+    ProviderError::new(format!("the connection to {name} has ended")).mark_session_lost()
+}
+
+/// The Provider's stdin and what the transport knows of the connection: everything writing to
+/// the Provider, and reading from it, takes.
+#[derive(Clone)]
+struct Channel {
+    writer: Arc<Mutex<Option<ChildStdin>>>,
+    state: Arc<TransportState>,
+}
+
+impl Channel {
+    async fn write<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        method: &str,
+    ) -> Result<(), ProviderError> {
+        let name = &self.state.name;
+        let mut bytes = serde_json::to_vec(message).map_err(|error| {
+            ProviderError::new(format!("could not encode `{method}` for {name}: {error}"))
+        })?;
+        bytes.push(b'\n');
+        let mut writer = self.writer.lock().await;
+        let writer = writer.as_mut().ok_or_else(|| ended_error(name))?;
+        let written = async {
+            writer.write_all(&bytes).await?;
+            writer.flush().await
+        };
+        written.await.map_err(|error| {
+            ProviderError::new(format!("could not send `{method}` to {name}: {error}"))
+                .mark_session_lost()
+        })
+    }
+
+    async fn answer_permission_cancelled(&self, request_id: &Value) {
+        let _ = self
+            .write(
+                &OutgoingResponse::new(
+                    request_id,
+                    &RequestPermissionResponse {
+                        outcome: PermissionOutcome::Cancelled,
+                    },
+                ),
+                "session/request_permission",
+            )
+            .await;
+    }
+
+    async fn close_stdin(&self) {
+        let stdin = self.writer.lock().await.take();
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.shutdown().await;
+        }
+    }
+}
+
+/// The process supervisor's handle to the transport running over the process it owns.
+impl HarnessLink for Channel {
+    fn close(&self) {
+        close_transport(&self.state);
+    }
+
+    fn close_stdin(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(Channel::close_stdin(self))
+    }
+
+    fn terminate(&self, error: ProviderError) {
+        terminate_transport(&self.state, error);
+    }
+}
+
 /// An initialized connection's request channel into one supervised ACP Provider process.
 #[derive(Clone)]
 pub(super) struct AcpTransport {
-    writer: Arc<Mutex<Option<ChildStdin>>>,
-    state: Arc<TransportState>,
+    channel: Channel,
     next_id: Arc<AtomicI64>,
 }
 
@@ -157,15 +270,7 @@ impl PendingReply {
             Some(bound) => match timeout(bound, receiver).await {
                 Ok(answer) => answer,
                 Err(_) => {
-                    if let Some(pending) = state
-                        .pending
-                        .lock()
-                        .expect("ACP pending request lock is not poisoned")
-                        .remove(&key)
-                        && pending.restores
-                    {
-                        state.restoring.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    state.take_pending(&key);
                     return Err(RpcFailure::local(ProviderError::new(format!(
                         "{} did not answer `{method}` in time",
                         state.name
@@ -174,15 +279,7 @@ impl PendingReply {
             },
             None => receiver.await,
         };
-        answer.unwrap_or_else(|_| {
-            Err(RpcFailure::local(
-                ProviderError::new(format!(
-                    "{} ended before it answered `{method}`",
-                    state.name
-                ))
-                .mark_session_lost(),
-            ))
-        })
+        answer.unwrap_or_else(|_| Err(RpcFailure::local(ended_error(&state.name))))
     }
 }
 
@@ -194,26 +291,25 @@ impl AcpTransport {
     ) -> Result<AcpLaunch, ProviderError> {
         let (process, ProcessStdio { stdin, stdout }) = spawn_harness_process(spec).await?;
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
-        let state = Arc::new(TransportState {
-            name: Arc::from(spec.name.as_str()),
-            pending: StdMutex::new(HashMap::new()),
-            permissions: StdMutex::new(Vec::new()),
-            restoring: AtomicUsize::new(0),
-            incoming: incoming_tx,
-            closed: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
-        });
-        let writer = Arc::new(Mutex::new(Some(stdin)));
-        let link = TransportLink {
-            writer: writer.clone(),
-            state: state.clone(),
+        let channel = Channel {
+            writer: Arc::new(Mutex::new(Some(stdin))),
+            state: Arc::new(TransportState {
+                name: Arc::from(spec.name.as_str()),
+                pending: StdMutex::new(HashMap::new()),
+                permissions: StdMutex::new(Vec::new()),
+                cancelling: AtomicBool::new(false),
+                restoring: AtomicUsize::new(0),
+                incoming: incoming_tx,
+                closed: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
+            }),
         };
-        let (process, exit) = supervise_harness_process(process, processes, link).await?;
-        tokio::spawn(read_stdout(stdout, writer.clone(), state.clone(), exit));
+        let (process, exit) =
+            supervise_harness_process(process, processes, channel.clone()).await?;
+        tokio::spawn(read_stdout(stdout, channel.clone(), exit));
         Ok(AcpLaunch {
             transport: Self {
-                writer,
-                state,
+                channel,
                 next_id: Arc::new(AtomicI64::new(1)),
             },
             incoming,
@@ -228,7 +324,7 @@ impl AcpTransport {
         params: &T,
         bound: Option<Duration>,
     ) -> Result<Value, RpcFailure> {
-        self.send_request(method, params, false)
+        self.send_request(method, params, RequestKind::Ordinary)
             .await?
             .wait(bound)
             .await
@@ -242,7 +338,7 @@ impl AcpTransport {
         params: &T,
         bound: Duration,
     ) -> Result<Value, RpcFailure> {
-        self.send_request(method, params, true)
+        self.send_request(method, params, RequestKind::Restore)
             .await?
             .wait(Some(bound))
             .await
@@ -253,43 +349,36 @@ impl AcpTransport {
         &self,
         method: &str,
         params: &T,
-        restores: bool,
+        kind: RequestKind,
     ) -> Result<PendingReply, RpcFailure> {
-        if self.state.ended.load(Ordering::Acquire) {
-            return Err(RpcFailure::local(self.ended_error()));
+        let state = &self.channel.state;
+        if state.ended.load(Ordering::Acquire) {
+            return Err(RpcFailure::local(ended_error(&state.name)));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key = id.to_string();
         let (reply, receiver) = oneshot::channel();
-        if restores {
-            self.state.restoring.fetch_add(1, Ordering::AcqRel);
+        if kind == RequestKind::Restore {
+            state.restoring.fetch_add(1, Ordering::AcqRel);
         }
-        self.state
+        state
             .pending
             .lock()
             .expect("ACP pending request lock is not poisoned")
-            .insert(key.clone(), Pending { reply, restores });
+            .insert(key.clone(), Pending { reply, kind });
         if let Err(error) = self
+            .channel
             .write(&OutgoingRequest::new(id, method, params), method)
             .await
         {
-            if let Some(pending) = self
-                .state
-                .pending
-                .lock()
-                .expect("ACP pending request lock is not poisoned")
-                .remove(&key)
-                && pending.restores
-            {
-                self.state.restoring.fetch_sub(1, Ordering::AcqRel);
-            }
+            state.take_pending(&key);
             return Err(RpcFailure::local(error));
         }
         Ok(PendingReply {
             method: method.to_owned(),
             key,
             receiver,
-            state: self.state.clone(),
+            state: state.clone(),
         })
     }
 
@@ -298,85 +387,42 @@ impl AcpTransport {
         method: &str,
         params: &T,
     ) -> Result<(), ProviderError> {
-        self.write(&OutgoingNotification::new(method, params), method)
+        self.channel
+            .write(&OutgoingNotification::new(method, params), method)
             .await
     }
 
-    /// Answers every `session/request_permission` still waiting `cancelled`, as ACP v1 requires
-    /// of a client the moment it sends `session/cancel`.
+    /// Marks the running Turn asked to stop: from here every permission it asks is answered
+    /// `cancelled` as it arrives, as ACP v1 requires of a client that has sent `session/cancel`.
+    pub(super) fn begin_cancel(&self) {
+        self.channel.state.cancelling.store(true, Ordering::Release);
+    }
+
+    /// Answers every `session/request_permission` still waiting `cancelled`.
     pub(super) async fn cancel_permissions(&self) {
-        let waiting = std::mem::take(
-            &mut *self
-                .state
-                .permissions
-                .lock()
-                .expect("ACP permission lock is not poisoned"),
-        );
-        for request_id in waiting {
-            let _ = self
-                .write(
-                    &OutgoingResponse::new(
-                        &request_id,
-                        &RequestPermissionResponse {
-                            outcome: PermissionOutcome::Cancelled,
-                        },
-                    ),
-                    "session/request_permission",
-                )
-                .await;
+        for request_id in self.channel.state.take_permissions() {
+            self.channel.answer_permission_cancelled(&request_id).await;
         }
+    }
+
+    /// The running Turn has settled: its cancel no longer stands, and a permission it asked and
+    /// never had answered is no longer waited on.
+    pub(super) fn end_turn(&self) {
+        let state = &self.channel.state;
+        state.cancelling.store(false, Ordering::Release);
+        state.take_permissions();
     }
 
     /// A sender into the same ordered stream the Provider's own messages arrive on.
     pub(super) fn incoming(&self) -> mpsc::UnboundedSender<AcpIncoming> {
-        self.state.incoming.clone()
+        self.channel.state.incoming.clone()
     }
 
     /// Ends the connection as Shaman means to: every request still out fails without the
     /// connection reading as lost, and the Provider's stdin closes so it can exit on its own.
     pub(super) async fn close(&self) {
-        close_transport(&self.state);
-        close_stdin(&self.writer).await;
-    }
-
-    fn ended_error(&self) -> ProviderError {
-        ProviderError::new(format!("the connection to {} has ended", self.state.name))
-            .mark_session_lost()
-    }
-
-    async fn write<T: Serialize + ?Sized>(
-        &self,
-        message: &T,
-        method: &str,
-    ) -> Result<(), ProviderError> {
-        write_json_line(&self.writer, &self.state, message, method).await
-    }
-}
-
-/// The process supervisor's handle to the transport running over the process it owns.
-struct TransportLink {
-    writer: Arc<Mutex<Option<ChildStdin>>>,
-    state: Arc<TransportState>,
-}
-
-impl HarnessLink for TransportLink {
-    fn close(&self) {
-        close_transport(&self.state);
-    }
-
-    fn close_stdin(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(close_stdin(&self.writer))
-    }
-
-    fn terminate(&self, error: ProviderError) {
-        terminate_transport(&self.state, error);
-    }
-}
-
-async fn close_stdin(writer: &Arc<Mutex<Option<ChildStdin>>>) {
-    let stdin = writer.lock().await.take();
-    if let Some(mut stdin) = stdin {
-        let _ = stdin.shutdown().await;
+        close_transport(&self.channel.state);
+        self.channel.close_stdin().await;
     }
 }
 
@@ -389,16 +435,11 @@ fn fail_pending(state: &TransportState, error: &ProviderError) {
             .expect("ACP pending request lock is not poisoned"),
     );
     for (_, pending) in pending {
-        if pending.restores {
-            state.restoring.fetch_sub(1, Ordering::AcqRel);
-        }
-        let _ = pending.reply.send(Err(RpcFailure::local(error.clone())));
+        let _ = state
+            .forget(pending)
+            .send(Err(RpcFailure::local(error.clone())));
     }
-    state
-        .permissions
-        .lock()
-        .expect("ACP permission lock is not poisoned")
-        .clear();
+    state.take_permissions();
 }
 
 fn close_transport(state: &TransportState) {
@@ -427,61 +468,29 @@ fn terminate_transport(state: &TransportState, error: ProviderError) {
         });
 }
 
-async fn write_json_line<T: Serialize + ?Sized>(
-    writer: &Arc<Mutex<Option<ChildStdin>>>,
-    state: &TransportState,
-    value: &T,
-    method: &str,
-) -> Result<(), ProviderError> {
-    let mut bytes = serde_json::to_vec(value).map_err(|error| {
-        ProviderError::new(format!(
-            "could not encode `{method}` for {}: {error}",
-            state.name
-        ))
-    })?;
-    bytes.push(b'\n');
-    let mut writer = writer.lock().await;
-    let ended = || {
-        ProviderError::new(format!("the connection to {} has ended", state.name))
-            .mark_session_lost()
-    };
-    let writer = writer.as_mut().ok_or_else(ended)?;
-    let written = async {
-        writer.write_all(&bytes).await?;
-        writer.flush().await
-    };
-    written.await.map_err(|error| {
-        ProviderError::new(format!(
-            "could not send `{method}` to {}: {error}",
-            state.name
-        ))
-        .mark_session_lost()
-    })
-}
-
 async fn read_stdout(
     stdout: ChildStdout,
-    writer: Arc<Mutex<Option<ChildStdin>>>,
-    state: Arc<TransportState>,
+    channel: Channel,
     mut exit: watch::Receiver<Option<ProviderError>>,
 ) {
+    let state = &channel.state;
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line).await {
             Ok(0) => {
-                let error = await_exit_error(&mut exit).await.unwrap_or_else(|| {
+                let error = exit_after_output_ended(&mut exit).await.unwrap_or_else(|| {
                     ProviderError::new(format!("{} closed its output unexpectedly", state.name))
                         .mark_session_lost()
                 });
-                terminate_transport(&state, error);
+                terminate_transport(state, error);
                 return;
             }
             Ok(_) => {}
             Err(error) => {
                 terminate_transport(
-                    &state,
+                    state,
                     ProviderError::new(format!(
                         "could not read what {} wrote: {error}",
                         state.name
@@ -507,39 +516,17 @@ async fn read_stdout(
             );
             continue;
         };
-        if let Err(error) = route(message, &writer, &state).await {
-            terminate_transport(&state, error);
+        if let Err(error) = route(message, &channel).await {
+            terminate_transport(state, error);
             return;
         }
     }
 }
 
-async fn await_exit_error(
-    exit: &mut watch::Receiver<Option<ProviderError>>,
-) -> Option<ProviderError> {
-    if let Some(error) = exit.borrow().clone() {
-        return Some(error);
-    }
-    timeout(Duration::from_millis(100), async {
-        loop {
-            exit.changed().await.ok()?;
-            if let Some(error) = exit.borrow_and_update().clone() {
-                return Some(error);
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-async fn route(
-    message: IncomingMessage,
-    writer: &Arc<Mutex<Option<ChildStdin>>>,
-    state: &Arc<TransportState>,
-) -> Result<(), ProviderError> {
+async fn route(message: IncomingMessage, channel: &Channel) -> Result<(), ProviderError> {
+    let state = &channel.state;
     match (message.method, message.id) {
-        (Some(method), Some(id)) => serve_request(method, id, message.params, writer, state).await,
+        (Some(method), Some(id)) => serve_request(method, id, message.params, channel).await,
         (Some(method), None) => {
             take_notification(&method, message.params, state);
             Ok(())
@@ -565,53 +552,48 @@ async fn serve_request(
     method: String,
     id: Value,
     params: Option<Value>,
-    writer: &Arc<Mutex<Option<ChildStdin>>>,
-    state: &Arc<TransportState>,
+    channel: &Channel,
 ) -> Result<(), ProviderError> {
-    if method == "session/request_permission" {
-        match params
-            .map(serde_json::from_value::<RequestPermissionParams>)
-            .transpose()
-        {
-            Ok(Some(params)) => {
-                state
-                    .permissions
-                    .lock()
-                    .expect("ACP permission lock is not poisoned")
-                    .push(id.clone());
-                let _ = state.incoming.send(AcpIncoming::PermissionRequested {
-                    request_id: id,
-                    params,
-                });
-                return Ok(());
-            }
-            Ok(None) | Err(_) => {
-                tracing::warn!(
-                    provider = %state.name,
-                    "ACP Provider asked permission in a request that does not read; refused"
-                );
-                return write_json_line(
-                    writer,
-                    state,
-                    &OutgoingError::new(&id, INVALID_PARAMS, "Invalid params"),
-                    &method,
-                )
-                .await;
-            }
-        }
+    let state = &channel.state;
+    if method != "session/request_permission" {
+        tracing::warn!(
+            provider = %state.name,
+            method = %method,
+            "ACP Provider made a request Shaman does not serve; refused as not found"
+        );
+        return channel
+            .write(
+                &OutgoingError::new(&id, METHOD_NOT_FOUND, "Method not found"),
+                &method,
+            )
+            .await;
     }
-    tracing::warn!(
-        provider = %state.name,
-        method = %method,
-        "ACP Provider made a request Shaman does not serve; refused as not found"
-    );
-    write_json_line(
-        writer,
-        state,
-        &OutgoingError::new(&id, METHOD_NOT_FOUND, "Method not found"),
-        &method,
-    )
-    .await
+    let Some(params) = params.and_then(|params| serde_json::from_value(params).ok()) else {
+        tracing::warn!(
+            provider = %state.name,
+            "ACP Provider asked permission in a request that does not read; refused"
+        );
+        return channel
+            .write(
+                &OutgoingError::new(&id, INVALID_PARAMS, "Invalid params"),
+                &method,
+            )
+            .await;
+    };
+    if state.cancelling.load(Ordering::Acquire) {
+        channel.answer_permission_cancelled(&id).await;
+        return Ok(());
+    }
+    state
+        .permissions
+        .lock()
+        .expect("ACP permission lock is not poisoned")
+        .push(id.clone());
+    let _ = state.incoming.send(AcpIncoming::PermissionRequested {
+        request_id: id,
+        params,
+    });
+    Ok(())
 }
 
 fn take_notification(method: &str, params: Option<Value>, state: &TransportState) {
@@ -638,7 +620,7 @@ fn take_notification(method: &str, params: Option<Value>, state: &TransportState
         );
         return;
     }
-    if let super::wire::SessionUpdate::Unknown { tag } = &notification.update {
+    if let SessionUpdate::Unknown { tag } = &notification.update {
         tracing::warn!(
             provider = %state.name,
             update = %tag,
@@ -659,19 +641,11 @@ fn answer_pending(
         Value::String(id) => id.clone(),
         id => id.to_string(),
     };
-    let Some(pending) = state
-        .pending
-        .lock()
-        .expect("ACP pending request lock is not poisoned")
-        .remove(&key)
-    else {
+    // Taken, ending any suppression of replay it holds, before the answer is handed on, so
+    // whatever the Provider sends after it is never taken for part of the replay.
+    let Some(reply) = state.take_pending(&key) else {
         return;
     };
-    // Ended before the answer is handed on, so whatever the Provider sends after it is never
-    // taken for part of the replay.
-    if pending.restores {
-        state.restoring.fetch_sub(1, Ordering::AcqRel);
-    }
     let answer = match error {
         Some(error) => Err(RpcFailure {
             code: Some(error.code),
@@ -683,5 +657,5 @@ fn answer_pending(
         }),
         None => Ok(result.unwrap_or(Value::Null)),
     };
-    let _ = pending.reply.send(answer);
+    let _ = reply.send(answer);
 }

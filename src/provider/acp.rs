@@ -26,7 +26,7 @@ use crate::{
     provider::{
         ErrandFuture, ProviderErrand, ProviderError, ProviderFuture, ProviderModelDiscovery,
         ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
-        harness::{HarnessSpec, ProcessRegistry},
+        harness::{self, HarnessSpec, ProcessRegistry},
     },
 };
 
@@ -35,7 +35,7 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
-mod fake_agent;
+mod fake_provider;
 #[cfg(test)]
 mod tests;
 
@@ -60,7 +60,7 @@ const DEFAULT_MODEL_ID: &str = "default";
 
 /// One ACP Provider as Shaman launches it: its Provider ID, the name the user reads, and the
 /// program, arguments and environment that start it speaking ACP over its stdio.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AcpProvider {
     id: ProviderId,
     display_name: String,
@@ -68,6 +68,22 @@ pub struct AcpProvider {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     install_fix: Cow<'static, str>,
+}
+
+/// Names the environment's variables and never their values, which may be secrets that must
+/// reach no Log (ADR 0067).
+impl std::fmt::Debug for AcpProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AcpProvider")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &harness::EnvNames(&self.env))
+            .field("install_fix", &self.install_fix)
+            .finish()
+    }
 }
 
 impl AcpProvider {
@@ -317,7 +333,7 @@ impl ProviderRuntime for AcpRuntime {
         let _ = errand;
         let name = self.provider.display_name.clone();
         Box::pin(
-            async move { Err(ProviderError::new(format!("{name} runs no Errands yet")).into()) },
+            async move { Err(ProviderError::new(format!("{name} runs no errands yet")).into()) },
         )
     }
 

@@ -10,7 +10,7 @@
 //! stopped while idle; one whose Provider cannot keeps its process.
 
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -23,7 +23,7 @@ use tokio::{
 
 use super::{
     AcpProvider, AcpTimings, default_selection, setup_failure,
-    transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RpcFailure},
+    transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
     wire::{
         AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
         NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PromptParams, PromptResponse,
@@ -48,6 +48,8 @@ use crate::{
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct AcpResumeState {
     pub(super) acp_session_id: String,
+    /// Kept, not yet read: ACP fixes a session's `cwd` when it opens, and the Move gate an ACP
+    /// Provider's `supports_move` will close is what compares it.
     pub(super) cwd: String,
     pub(super) resumable: bool,
 }
@@ -89,10 +91,18 @@ async fn handshake(
             "{name} answered Shaman's handshake in a form it cannot read"
         ))
     })?;
-    let Some(agreed) = response.protocol_version else {
+    let Some(agreed) = response
+        .protocol_version
+        .as_ref()
+        .and_then(serde_json::Value::as_i64)
+    else {
         return Err(ProviderError::new(format!(
-            "{name} answered Shaman's handshake without naming the protocol it speaks"
-        )));
+            "{name} answered Shaman's handshake without naming a protocol Shaman speaks"
+        ))
+        .mark_unavailable(
+            ProviderUnavailability::IncompatibleVersion,
+            format!("update {name}"),
+        ));
     };
     let ours = i64::from(PROTOCOL_VERSION);
     if agreed == ours {
@@ -134,14 +144,18 @@ pub(super) async fn start(
         .execution_directory
         .to_str()
         .ok_or_else(|| {
-            ProviderError::new(format!("the Execution Directory cannot be named to {name}"))
+            ProviderError::new(format!("the execution directory cannot be named to {name}"))
         })?
         .to_owned();
     let stored = request
         .resume_state
         .map(|state| serde_json::from_value::<AcpResumeState>(state.into_payload()))
         .transpose()
-        .map_err(|error| ProviderError::new(format!("{name} Resume State is invalid: {error}")))?;
+        .map_err(|error| {
+            ProviderError::new(format!(
+                "what Shaman kept to resume {name} is invalid: {error}"
+            ))
+        })?;
     // A conversation the Provider could not carry into a fresh process is not asked after, and
     // never begun again blank under the Transcript it already has.
     if let Some(stored) = &stored
@@ -283,21 +297,25 @@ fn restore_failure(name: &str, failure: RpcFailure) -> ProviderError {
     if matches!(failure.code(), Some(RESOURCE_NOT_FOUND | METHOD_NOT_FOUND)) {
         return lost_conversation(name);
     }
-    setup_failure(name, "continue this conversation", failure)
+    setup_failure(name, "continue this session", failure)
 }
 
 /// The refusal a Session meets whose conversation its Provider can no longer carry on.
 fn lost_conversation(name: &str) -> ProviderError {
     ProviderError::new(format!(
-        "{name} no longer holds this conversation, so Shaman cannot continue it; \
+        "{name} no longer holds this session, so Shaman cannot continue it; \
          start a new session to carry on"
     ))
 }
 
 /// Which Turn is running, if one is: its generation, so a Turn that has settled is never settled
-/// again by whatever learns of its end later.
+/// again by whatever learns of its end later, and whether it has been asked to stop, which is
+/// then how it settles whatever its `session/prompt` answers (ADR 0039).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct TurnSlot(Option<u64>);
+struct TurnSlot {
+    active: Option<u64>,
+    interrupted: bool,
+}
 
 /// What one Session's connection holds, shared between the Session, the task following each
 /// Turn's `session/prompt`, and the runtime that may say goodbye for it as it stops.
@@ -320,7 +338,24 @@ pub(super) struct SessionCore {
 
 impl SessionCore {
     fn active_turn(&self) -> Option<u64> {
-        self.turn.borrow().0
+        self.turn.borrow().active
+    }
+
+    /// Whether Turn `generation` is running and has been asked to stop.
+    fn is_interrupted(&self, generation: u64) -> bool {
+        let slot = *self.turn.borrow();
+        slot.active == Some(generation) && slot.interrupted
+    }
+
+    /// Marks Turn `generation` asked to stop, where it is still running.
+    fn mark_interrupted(&self, generation: u64) {
+        self.turn.send_if_modified(|slot| {
+            if slot.active != Some(generation) {
+                return false;
+            }
+            slot.interrupted = true;
+            true
+        });
     }
 
     /// Claims the Session's one Turn slot for a new Turn.
@@ -328,45 +363,60 @@ impl SessionCore {
         let generation = self.next_turn.fetch_add(1, Ordering::Relaxed);
         self.turn
             .send_if_modified(|slot| {
-                if slot.0.is_some() {
+                if slot.active.is_some() {
                     return false;
                 }
-                slot.0 = Some(generation);
+                *slot = TurnSlot {
+                    active: Some(generation),
+                    interrupted: false,
+                };
                 true
             })
             .then_some(generation)
     }
 
-    /// Settles Turn `generation`, answering whether this was what settled it.
+    /// Settles Turn `generation`, answering whether this was what settled it. A cancel it was
+    /// asked no longer stands, and a permission it asked and never had answered is no longer
+    /// waited on.
     fn settle(&self, generation: u64) -> bool {
-        self.turn.send_if_modified(|slot| {
-            if slot.0 != Some(generation) {
+        let settled = self.turn.send_if_modified(|slot| {
+            if slot.active != Some(generation) {
                 return false;
             }
-            slot.0 = None;
+            *slot = TurnSlot::default();
             true
-        })
+        });
+        if settled {
+            self.transport.end_turn();
+        }
+        settled
     }
 
     /// Waits at most `bound` for Turn `generation` to settle, answering whether it did.
     async fn settled_within(&self, generation: u64, bound: Duration) -> bool {
         let mut slot = self.turn.subscribe();
-        timeout(bound, slot.wait_for(|slot| slot.0 != Some(generation)))
+        timeout(bound, slot.wait_for(|slot| slot.active != Some(generation)))
             .await
             .is_ok()
     }
 
-    fn settle_with(&self, generation: u64, event: ProviderEvent) {
-        if self.settle(generation) {
+    /// Settles Turn `generation` as `event` says, answering whether this was what settled it.
+    fn settle_with(&self, generation: u64, event: ProviderEvent) -> bool {
+        let settled = self.settle(generation);
+        if settled {
             let _ = self.incoming.send(AcpIncoming::Settled(event));
         }
+        settled
     }
 
     /// Asks the running Turn, if there is one, to stop, and waits at most `bound` for it to.
     /// Every permission the Provider is still waiting on is answered `cancelled` as the request
-    /// goes, as ACP v1 requires. Answers the Turn asked to stop and whether it did.
+    /// goes, and every one it asks from here until the Turn settles as it arrives, as ACP v1
+    /// requires. Answers the Turn asked to stop and whether it did.
     async fn cancel_turn(&self, bound: Duration) -> Option<(u64, bool)> {
         let generation = self.active_turn()?;
+        self.mark_interrupted(generation);
+        self.transport.begin_cancel();
         // A Provider that is gone already has its end reported by the connection.
         let _ = self
             .transport
@@ -382,15 +432,21 @@ impl SessionCore {
     }
 
     /// Says goodbye to the Provider before its process stops, once however often it is asked:
-    /// asks a running Turn to stop, and closes the Provider's session where it offers that,
-    /// taking an answer that it has no such session for one already closed. Hurried when the
-    /// runtime is stopping with the Server.
+    /// asks a running Turn to stop, as an interrupt does, and closes the Provider's session where
+    /// it offers that, taking an answer that it has no such session for one already closed.
+    /// Hurried when the runtime is stopping with the Server. Whoever waits on it may stop waiting
+    /// sooner; the process stops all the same ([`AcpSession::shutdown`]).
     pub(super) async fn say_goodbye(&self) {
         if self.goodbye_started.swap(true, Ordering::AcqRel) {
             return;
         }
         let stopping = self.stopping.load(Ordering::Acquire);
-        self.cancel_turn(self.timings.shutdown_cancel).await;
+        let cancel_bound = if stopping {
+            self.timings.shutdown_cancel
+        } else {
+            self.timings.interrupt
+        };
+        self.cancel_turn(cancel_bound).await;
         if !self.can_close {
             return;
         }
@@ -421,25 +477,31 @@ impl SessionCore {
 }
 
 /// Follows Turn `generation`'s `session/prompt` to its answer and settles the Turn as it says,
-/// unless something else settled it first.
-async fn follow_prompt(core: Arc<SessionCore>, generation: u64, reply: PendingReply) {
-    let event = match reply.wait(None).await {
+/// unless something else settled it first; a Turn asked to stop settles interrupted, whatever
+/// the answer. It holds the Session only weakly, so a Session let go of mid-Turn is not kept
+/// running, process and all, for an answer that may never come.
+async fn follow_prompt(core: Weak<SessionCore>, generation: u64, reply: PendingReply) {
+    let answer = reply.wait(None).await;
+    let Some(core) = core.upgrade() else {
+        return;
+    };
+    let interrupted = core.is_interrupted(generation);
+    let event = match answer {
+        // A connection that ended reports its own end, and a Session stopping reports nothing.
+        Err(failure) if failure.code().is_none() => None,
+        _ if interrupted => Some(ProviderEvent::TurnInterrupted),
         Ok(answer) => {
             let response: PromptResponse = serde_json::from_value(answer).unwrap_or_default();
             Some(settling(&core.name, response.stop_reason))
         }
-        // A connection that ended reports its own end, and a Session stopping reports nothing.
-        Err(failure) if failure.code().is_none() => None,
         Err(failure) => Some(ProviderEvent::TurnFailed {
             message: failure.to_string(),
         }),
     };
     match event {
         Some(event) => core.settle_with(generation, event),
-        None => {
-            core.settle(generation);
-        }
-    }
+        None => core.settle(generation),
+    };
 }
 
 /// How a Turn settles on the reason its `session/prompt` gave for stopping.
@@ -455,7 +517,7 @@ fn settling(name: &str, stop_reason: StopReason) -> ProviderEvent {
         StopReason::Unknown => {
             tracing::warn!(
                 provider = %name,
-                "ACP Provider ended a Turn for a reason Shaman does not know; taken as completed"
+                "ACP Provider ended a turn for a reason Shaman does not know; taken as completed"
             );
             ProviderEvent::TurnCompleted
         }
@@ -475,7 +537,7 @@ impl ProviderSession for AcpSession {
         let name = self.core.name.clone();
         Box::pin(async move {
             Err(ProviderError::new(format!(
-                "{name} takes no Approval Posture yet"
+                "{name} takes no approval posture yet"
             )))
         })
     }
@@ -485,7 +547,7 @@ impl ProviderSession for AcpSession {
             let core = &self.core;
             if core.shutdown_started.load(Ordering::Acquire) {
                 return Err(ProviderError::new(format!(
-                    "{} Session is shutting down",
+                    "this {} session is shutting down",
                     core.name
                 )));
             }
@@ -496,7 +558,7 @@ impl ProviderSession for AcpSession {
                 .is_some_and(|prompt| !prompt.attachments.is_empty())
             {
                 return Err(ProviderError::new(format!(
-                    "{} cannot take a Prompt's attachments, so Shaman did not send it",
+                    "{} cannot take a prompt's attachments, so Shaman did not send it",
                     core.name
                 )));
             }
@@ -510,7 +572,7 @@ impl ProviderSession for AcpSession {
                 .await?;
             let Some(generation) = core.claim_turn() else {
                 return Err(ProviderError::new(format!(
-                    "{} is already working on a Turn",
+                    "{} is already working on a turn",
                     core.name
                 )));
             };
@@ -522,12 +584,12 @@ impl ProviderSession for AcpSession {
                         session_id: &core.acp_session_id,
                         prompt: vec![OutgoingContent::Text { text }],
                     },
-                    false,
+                    RequestKind::Ordinary,
                 )
                 .await;
             match reply {
                 Ok(reply) => {
-                    tokio::spawn(follow_prompt(core.clone(), generation, reply));
+                    tokio::spawn(follow_prompt(Arc::downgrade(core), generation, reply));
                     Ok(())
                 }
                 Err(failure) => {
@@ -541,7 +603,7 @@ impl ProviderSession for AcpSession {
     fn steer_turn(&self, _input: ProviderSteerInput) -> ProviderFuture<'_, ()> {
         Box::pin(async {
             Err(ProviderError::new(
-                "This Provider does not support steering an active Turn",
+                "This provider does not support steering an active turn",
             ))
         })
     }
@@ -559,12 +621,13 @@ impl ProviderSession for AcpSession {
             let Some((generation, settled)) = core.cancel_turn(core.timings.interrupt).await else {
                 return Ok(ProviderInterruption::AlreadyEnded);
             };
-            if !settled {
+            // A Turn that settled after all, between the wait ending and this, has nothing left
+            // to end its process for.
+            if !settled && core.settle_with(generation, ProviderEvent::TurnInterrupted) {
                 tracing::warn!(
                     provider = %core.name,
-                    "ACP Provider did not stop its Turn when asked; its process was ended"
+                    "ACP Provider did not stop its turn when asked; its process was ended"
                 );
-                core.settle_with(generation, ProviderEvent::TurnInterrupted);
                 core.process.terminate();
             }
             Ok(ProviderInterruption::Stopped)
@@ -585,18 +648,30 @@ impl ProviderSession for AcpSession {
     }
 
     /// Says goodbye to the Provider, then closes its stdin and lets its process exit, ending it
-    /// after the exit grace if it will not.
+    /// after the exit grace if it will not. Whoever waits on the stop may abandon it — the Server
+    /// bounds every Session's stop more tightly than a goodbye to a Provider that answers nothing
+    /// may take — and the process is stopped as the stop is let go of, however far it got.
     fn shutdown(&self) -> ProviderFuture<'_, ()> {
         Box::pin(async move {
             let core = &self.core;
             if core.shutdown_started.swap(true, Ordering::AcqRel) {
                 return core.process.wait_until_stopped().await;
             }
+            let _stopped = StopOnDrop(&core.process);
             core.say_goodbye().await;
             core.process.begin_shutdown();
             core.transport.close().await;
             core.process.wait_until_stopped().await
         })
+    }
+}
+
+/// Begins stopping a process as it is dropped, however the stop that holds it ends.
+struct StopOnDrop<'a>(&'a ProcessGuard);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.begin_shutdown();
     }
 }
 
@@ -630,7 +705,7 @@ fn provider_events(
                         "passed over a session update"
                     ),
                     AcpIncoming::PermissionRequested { .. } => tracing::debug!(
-                        "holding a permission request until the Turn is interrupted or ends"
+                        "holding a permission request until an interrupt answers it or its turn settles"
                     ),
                 }
             }

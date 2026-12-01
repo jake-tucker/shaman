@@ -10,9 +10,11 @@
 //! Much of what is decoded here is read by the Transcript projection, the Model Catalog, and
 //! Approvals, which each build on this client; until each does, parts of it are decoded and not
 //! yet read.
-#![allow(dead_code)]
 
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::Value;
 
 /// The one ACP protocol revision this client speaks.
@@ -221,19 +223,30 @@ pub(super) struct ConfigOptionsClientCapabilities {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(super) struct Empty {}
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "agentInfo is for the Provider's own views to name"
+    )
+)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct InitializeResponse {
     /// The protocol the Provider agreed to speak: Shaman's own where it speaks it, and otherwise
-    /// the latest it does. Kept as a plain number so an out-of-range answer is still read.
+    /// the latest it does. Kept as whatever was sent, so an answer of any form is still read.
     #[serde(default)]
-    pub(super) protocol_version: Option<i64>,
+    pub(super) protocol_version: Option<Value>,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) agent_capabilities: AgentCapabilities,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) agent_info: Option<AgentInfo>,
 }
 
+#[expect(
+    dead_code,
+    reason = "agentInfo is for the Provider's own views to name"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct AgentInfo {
     #[serde(default)]
@@ -244,6 +257,10 @@ pub(super) struct AgentInfo {
     pub(super) version: Option<String>,
 }
 
+#[expect(
+    dead_code,
+    reason = "prompt and MCP capabilities decide attachments and how the Broker is offered"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AgentCapabilities {
@@ -265,6 +282,7 @@ impl AgentCapabilities {
     }
 }
 
+#[expect(dead_code, reason = "decides which attachments a prompt may carry")]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptCapabilities {
@@ -276,6 +294,7 @@ pub(super) struct PromptCapabilities {
     pub(super) embedded_context: bool,
 }
 
+#[expect(dead_code, reason = "decides how the Broker is offered")]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct McpCapabilities {
     #[serde(default, deserialize_with = "lenient")]
@@ -284,6 +303,10 @@ pub(super) struct McpCapabilities {
     pub(super) sse: bool,
 }
 
+#[expect(
+    dead_code,
+    reason = "list and delete are for the catalog probe's cleanup"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionCapabilities {
@@ -324,6 +347,13 @@ pub(super) struct SessionIdParams<'a> {
 
 /// What `session/new` answers. `session/load` and `session/resume` answer the same, without
 /// the identifier.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+    )
+)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionSetupResponse {
@@ -331,7 +361,7 @@ pub(super) struct SessionSetupResponse {
     pub(super) session_id: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) config_options: Option<Vec<SessionConfigOption>>,
-    /// The deprecated `modes`, which agents such as Gemini CLI still send in place of a `mode`
+    /// The deprecated `modes`, which Providers such as Gemini CLI still send in place of a `mode`
     /// config option.
     #[serde(default, deserialize_with = "lenient")]
     pub(super) modes: Option<SessionModeState>,
@@ -341,6 +371,10 @@ pub(super) struct SessionSetupResponse {
     pub(super) models: Option<SessionModelState>,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModeState {
@@ -350,6 +384,10 @@ pub(super) struct SessionModeState {
     pub(super) available_modes: Vec<SessionMode>,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct SessionMode {
     pub(super) id: String,
@@ -359,6 +397,13 @@ pub(super) struct SessionMode {
     pub(super) description: Option<String>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+    )
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModelState {
@@ -368,6 +413,10 @@ pub(super) struct SessionModelState {
     pub(super) available_models: Vec<SessionModel>,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModel {
@@ -380,6 +429,10 @@ pub(super) struct SessionModel {
 
 /// One `configOptions` entry. Its kind and category are open strings, and its value whatever the
 /// Provider sent, since only the kind says how to read it.
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionConfigOption {
@@ -409,6 +462,10 @@ pub(super) enum ConfigOptionKind {
     Unknown,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 pub(super) enum ConfigSelectEntry {
@@ -424,6 +481,10 @@ pub(super) enum ConfigSelectEntry {
     Unknown(Value),
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct ConfigSelectOption {
     pub(super) value: String,
@@ -435,6 +496,10 @@ pub(super) struct ConfigSelectOption {
 
 /// `session/set_config_option`: `value` is a choice's `value` for a `select`, and a bool for a
 /// `boolean`, which must also say `type: "boolean"`.
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetConfigOptionParams<'a> {
@@ -446,6 +511,10 @@ pub(super) struct SetConfigOptionParams<'a> {
 }
 
 /// The deprecated `session/set_mode`.
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetModeParams<'a> {
@@ -454,6 +523,13 @@ pub(super) struct SetModeParams<'a> {
 }
 
 /// The legacy `session/set_model`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+    )
+)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetModelParams<'a> {
@@ -471,6 +547,10 @@ pub(super) struct PromptParams<'a> {
 }
 
 /// A content block Shaman sends in a Prompt.
+#[expect(
+    dead_code,
+    reason = "an image is lowered once a prompt's attachments are"
+)]
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum OutgoingContent {
@@ -484,6 +564,7 @@ pub(super) enum OutgoingContent {
     },
 }
 
+#[expect(dead_code, reason = "per-turn usage is read by metering")]
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptResponse {
@@ -510,6 +591,10 @@ pub(super) enum StopReason {
 // --- session/update -----------------------------------------------------------------------------
 
 /// A `session/update` notification: an update to one of the Provider's sessions.
+#[expect(
+    dead_code,
+    reason = "the Transcript projection checks the session an update names"
+)]
 #[derive(Debug)]
 pub(super) struct SessionNotification {
     pub(super) session_id: String,
@@ -531,83 +616,65 @@ impl SessionNotification {
     }
 }
 
-/// One update to a Provider's session, by its `sessionUpdate` tag. An update whose tag this
-/// build does not know, or whose payload does not read as its tag says, is kept as its tag alone,
-/// which is all a Log may say of it: the payload may hold the conversation.
-#[derive(Debug)]
-pub(super) enum SessionUpdate {
-    UserMessageChunk(ContentChunk),
-    AgentMessageChunk(ContentChunk),
-    AgentThoughtChunk(ContentChunk),
-    ToolCall(ToolCall),
-    ToolCallUpdate(ToolCallUpdate),
-    Plan,
-    AvailableCommandsUpdate,
-    CurrentModeUpdate(CurrentModeUpdate),
-    ConfigOptionUpdate(ConfigOptionUpdate),
-    SessionInfoUpdate,
-    UsageUpdate(UsageUpdate),
-    Notice(Notice),
-    CompactionUpdate(CompactionUpdate),
-    CompactionSummaryChunk(CompactionSummaryChunk),
-    Unknown { tag: String },
+/// Declares [`SessionUpdate`] from one table of its kinds: each variant, the payload it reads,
+/// and the `sessionUpdate` tag it is sent under, so decoding a tag and naming it never disagree.
+macro_rules! session_updates {
+    ($($(#[$attribute:meta])* $variant:ident($payload:ty) = $tag:literal,)*) => {
+        /// One update to a Provider's session, by its `sessionUpdate` tag. An update whose tag
+        /// this build does not know, or whose payload does not read as its tag says, is kept as
+        /// its tag alone, which is all a Log may say of it: the payload may hold the
+        /// conversation.
+        #[expect(dead_code, reason = "read by the Transcript projection")]
+        #[derive(Debug)]
+        pub(super) enum SessionUpdate {
+            $($(#[$attribute])* $variant($payload),)*
+            Unknown { tag: String },
+        }
+
+        impl SessionUpdate {
+            pub(super) fn decode(update: Value) -> Self {
+                let tag = update
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let decoded = match tag.as_str() {
+                    $($tag => serde_json::from_value(update).ok().map(Self::$variant),)*
+                    _ => None,
+                };
+                decoded.unwrap_or(Self::Unknown { tag })
+            }
+
+            /// The update's `sessionUpdate` tag, the one thing a Log may name of it.
+            pub(super) fn tag(&self) -> &str {
+                match self {
+                    $(Self::$variant(_) => $tag,)*
+                    Self::Unknown { tag } => tag,
+                }
+            }
+        }
+    };
 }
 
-impl SessionUpdate {
-    pub(super) fn decode(update: Value) -> Self {
-        let tag = update
-            .get("sessionUpdate")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        fn read<T: DeserializeOwned>(
-            update: Value,
-            wrap: fn(T) -> SessionUpdate,
-        ) -> Option<SessionUpdate> {
-            serde_json::from_value(update).ok().map(wrap)
-        }
-        let decoded = match tag.as_str() {
-            "user_message_chunk" => read(update, Self::UserMessageChunk),
-            "agent_message_chunk" => read(update, Self::AgentMessageChunk),
-            "agent_thought_chunk" => read(update, Self::AgentThoughtChunk),
-            "tool_call" => read(update, Self::ToolCall),
-            "tool_call_update" => read(update, Self::ToolCallUpdate),
-            "plan" => Some(Self::Plan),
-            "available_commands_update" => Some(Self::AvailableCommandsUpdate),
-            "current_mode_update" => read(update, Self::CurrentModeUpdate),
-            "config_option_update" => read(update, Self::ConfigOptionUpdate),
-            "session_info_update" => Some(Self::SessionInfoUpdate),
-            "usage_update" => read(update, Self::UsageUpdate),
-            "notice" => read(update, Self::Notice),
-            "compaction_update" => read(update, Self::CompactionUpdate),
-            "compaction_summary_chunk" => read(update, Self::CompactionSummaryChunk),
-            _ => None,
-        };
-        decoded.unwrap_or(Self::Unknown { tag })
-    }
-
-    /// The update's `sessionUpdate` tag, the one thing a Log may name of it.
-    pub(super) fn tag(&self) -> &str {
-        match self {
-            Self::UserMessageChunk(_) => "user_message_chunk",
-            Self::AgentMessageChunk(_) => "agent_message_chunk",
-            Self::AgentThoughtChunk(_) => "agent_thought_chunk",
-            Self::ToolCall(_) => "tool_call",
-            Self::ToolCallUpdate(_) => "tool_call_update",
-            Self::Plan => "plan",
-            Self::AvailableCommandsUpdate => "available_commands_update",
-            Self::CurrentModeUpdate(_) => "current_mode_update",
-            Self::ConfigOptionUpdate(_) => "config_option_update",
-            Self::SessionInfoUpdate => "session_info_update",
-            Self::UsageUpdate(_) => "usage_update",
-            Self::Notice(_) => "notice",
-            Self::CompactionUpdate(_) => "compaction_update",
-            Self::CompactionSummaryChunk(_) => "compaction_summary_chunk",
-            Self::Unknown { tag } => tag,
-        }
-    }
+session_updates! {
+    UserMessageChunk(ContentChunk) = "user_message_chunk",
+    AgentMessageChunk(ContentChunk) = "agent_message_chunk",
+    AgentThoughtChunk(ContentChunk) = "agent_thought_chunk",
+    ToolCall(ToolCall) = "tool_call",
+    ToolCallUpdate(ToolCallUpdate) = "tool_call_update",
+    /// Legacy plans, which cut 1 does not show.
+    Plan(IgnoredAny) = "plan",
+    AvailableCommandsUpdate(IgnoredAny) = "available_commands_update",
+    CurrentModeUpdate(CurrentModeUpdate) = "current_mode_update",
+    ConfigOptionUpdate(ConfigOptionUpdate) = "config_option_update",
+    SessionInfoUpdate(IgnoredAny) = "session_info_update",
+    UsageUpdate(UsageUpdate) = "usage_update",
+    Notice(Notice) = "notice",
+    CompactionUpdate(CompactionUpdate) = "compaction_update",
+    CompactionSummaryChunk(CompactionSummaryChunk) = "compaction_summary_chunk",
 }
 
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ContentChunk {
@@ -747,6 +814,7 @@ pub(super) enum ToolCallStatus {
 }
 
 /// A `tool_call`: a Tool Call the Provider opened.
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ToolCall {
@@ -774,6 +842,7 @@ pub(super) struct ToolCall {
 /// A `tool_call_update`, and the `toolCall` a `session/request_permission` carries: a partial
 /// update, every field but the identifier optional, and `content` and `locations` replacing the
 /// arrays they name whole.
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ToolCallUpdate {
@@ -875,12 +944,20 @@ pub(super) struct ToolCallLocation {
     pub(super) line: Option<u32>,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CurrentModeUpdate {
     pub(super) current_mode_id: String,
 }
 
+#[expect(
+    dead_code,
+    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
+)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ConfigOptionUpdate {
@@ -888,6 +965,7 @@ pub(super) struct ConfigOptionUpdate {
     pub(super) config_options: Vec<SessionConfigOption>,
 }
 
+#[expect(dead_code, reason = "read by metering")]
 #[derive(Debug, Deserialize)]
 pub(super) struct UsageUpdate {
     #[serde(default, deserialize_with = "lenient")]
@@ -898,6 +976,7 @@ pub(super) struct UsageUpdate {
     pub(super) cost: Option<UsageCost>,
 }
 
+#[expect(dead_code, reason = "read by metering")]
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UsageCost {
     pub(super) amount: f64,
@@ -905,6 +984,7 @@ pub(super) struct UsageCost {
     pub(super) currency: String,
 }
 
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 pub(super) struct Notice {
     #[serde(default, deserialize_with = "lenient")]
@@ -926,6 +1006,7 @@ pub(super) enum NoticeSeverity {
     Unknown,
 }
 
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CompactionUpdate {
@@ -950,6 +1031,7 @@ pub(super) enum CompactionStatus {
     Unknown,
 }
 
+#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CompactionSummaryChunk {
@@ -960,6 +1042,7 @@ pub(super) struct CompactionSummaryChunk {
 
 // --- session/request_permission -----------------------------------------------------------------
 
+#[expect(dead_code, reason = "read and answered by Approvals")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RequestPermissionParams {
@@ -970,6 +1053,7 @@ pub(super) struct RequestPermissionParams {
     pub(super) options: Vec<PermissionOption>,
 }
 
+#[expect(dead_code, reason = "read and answered by Approvals")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PermissionOption {
@@ -998,6 +1082,7 @@ pub(super) struct RequestPermissionResponse {
     pub(super) outcome: PermissionOutcome,
 }
 
+#[expect(dead_code, reason = "read and answered by Approvals")]
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum PermissionOutcome {

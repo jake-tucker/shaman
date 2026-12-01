@@ -158,7 +158,7 @@ impl Fake {
             .expect("the test binary has a path")
             .into_os_string();
         let args = [
-            "provider::acp::fake_agent::fake_acp_provider",
+            "provider::acp::fake_provider::fake_acp_provider",
             "--exact",
             "--ignored",
             "--nocapture",
