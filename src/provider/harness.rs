@@ -12,6 +12,8 @@
 
 mod process;
 mod shared;
+#[cfg(any(not(windows), test))]
+mod unix_command;
 #[cfg(any(windows, test))]
 mod windows_command;
 
@@ -21,5 +23,7 @@ pub(crate) use process::{
     supervise_harness_process,
 };
 pub(crate) use shared::{HarnessConnector, HarnessInvalidator, SharedHarness, SharedHarnessHandle};
+#[cfg(any(not(windows), test))]
+pub(crate) use unix_command::find_runnable;
 #[cfg(any(windows, test))]
 pub(crate) use windows_command::{find_launchable, path_directories};

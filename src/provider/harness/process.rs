@@ -421,12 +421,8 @@ fn installed(spec: &HarnessSpec) -> bool {
 
 #[cfg(not(windows))]
 fn installed(spec: &HarnessSpec) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use super::unix_command::{find_runnable, runnable};
 
-    let runnable = |path: &std::path::Path| {
-        std::fs::metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    };
     let executable = std::path::Path::new(&spec.executable);
     if executable.components().count() != 1 || executable.is_absolute() {
         return runnable(executable);
@@ -439,7 +435,7 @@ fn installed(spec: &HarnessSpec) -> bool {
         .map(|(_, value)| value.clone())
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    std::env::split_paths(&path).any(|directory| runnable(&directory.join(executable)))
+    find_runnable(executable, std::env::split_paths(&path)).is_some()
 }
 
 /// Launches `command` as the root of a process tree bound to the handle Shaman holds on it: a

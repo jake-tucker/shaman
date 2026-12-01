@@ -53,7 +53,7 @@ pub(crate) struct Place {
     beneath: Beneath,
     /// The directory's own path beneath that one, one component at a time.
     path: &'static [&'static str],
-    on: Platforms,
+    on: PlaceOn,
 }
 
 #[derive(Debug)]
@@ -66,13 +66,13 @@ enum Beneath {
 
 /// Which platforms a [`Place`] is looked in on.
 #[derive(Debug)]
-enum Platforms {
+enum PlaceOn {
     Every,
     Unix,
     Windows,
 }
 
-impl Platforms {
+impl PlaceOn {
     fn include(&self, platform: Platform) -> bool {
         match self {
             Self::Every => true,
@@ -82,7 +82,7 @@ impl Platforms {
     }
 }
 
-const fn home(path: &'static [&'static str], on: Platforms) -> Place {
+const fn home(path: &'static [&'static str], on: PlaceOn) -> Place {
     Place {
         beneath: Beneath::Home,
         path,
@@ -108,17 +108,17 @@ pub(crate) const CURATED: &[Curated] = &[
         display_name: "Antigravity CLI",
         executables: &["agy"],
         // Plain `acp`, never `--process-per-session`, whose worker processes flood its logs:
-        // Shaman's Broker reaches it over a stdio relay instead.
+        // Shaman's Broker reaches it over a stdio bridge instead.
         args: &["acp"],
         // Its self-updater flashes a console window on Windows and races over one lock file
         // between concurrent processes.
         env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
         beyond_path: &[
-            home(LOCAL_BIN, Platforms::Unix),
+            home(LOCAL_BIN, PlaceOn::Unix),
             Place {
                 beneath: Beneath::LocalAppData,
                 path: &["agy", "bin"],
-                on: Platforms::Windows,
+                on: PlaceOn::Windows,
             },
         ],
         sign_in: Some("sign in by running agy outside Shaman, then try again"),
@@ -174,7 +174,7 @@ pub(crate) const CURATED: &[Curated] = &[
         executables: &["goose"],
         args: &["acp"],
         env: &[],
-        beyond_path: &[home(LOCAL_BIN, Platforms::Unix)],
+        beyond_path: &[home(LOCAL_BIN, PlaceOn::Unix)],
         sign_in: Some("run goose configure outside Shaman, then try again"),
     },
     Curated {
@@ -220,8 +220,8 @@ pub(crate) const CURATED: &[Curated] = &[
         args: &["acp"],
         env: &[],
         beyond_path: &[
-            home(&[".opencode", "bin"], Platforms::Every),
-            home(LOCAL_BIN, Platforms::Every),
+            home(&[".opencode", "bin"], PlaceOn::Every),
+            home(LOCAL_BIN, PlaceOn::Every),
         ],
         sign_in: Some("run opencode auth login outside Shaman, then try again"),
     },
@@ -418,33 +418,17 @@ impl Machine {
     fn find(&self, name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
         match self.platform {
             #[cfg(any(not(windows), test))]
-            Platform::Unix => directories
-                .iter()
-                .map(|directory| directory.join(name))
-                .find(|candidate| runnable_on_unix(candidate)),
-            #[cfg(any(windows, test))]
-            Platform::Windows => {
-                super::harness::find_launchable(name, directories, self.pathext.as_deref())
+            Platform::Unix => {
+                super::harness::find_runnable(std::path::Path::new(name), directories.to_vec())
             }
+            #[cfg(any(windows, test))]
+            Platform::Windows => super::harness::find_launchable(
+                name,
+                directories,
+                self.pathext.as_deref(),
+                self.local_app_data.as_deref(),
+            ),
         }
-    }
-}
-
-/// Whether `path` is a file Unix would run: one with an executable bit. A Windows host running
-/// Shaman's tests of a Unix machine has no such bit, and takes any file.
-#[cfg(any(not(windows), test))]
-fn runnable_on_unix(path: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
     }
 }
 

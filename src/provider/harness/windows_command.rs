@@ -51,8 +51,7 @@ impl Lookup {
         Self {
             path: variable("PATH"),
             pathext: variable("PATHEXT"),
-            windows_apps: variable("LOCALAPPDATA")
-                .map(|local| PathBuf::from(local).join("Microsoft").join("WindowsApps")),
+            windows_apps: variable("LOCALAPPDATA").map(|local| windows_apps(Path::new(&local))),
         }
     }
 }
@@ -94,27 +93,70 @@ pub(super) fn resolve(program: &OsStr, args: &[OsString], lookup: &Lookup) -> Os
     let Some(name) = program.to_str() else {
         return program.to_owned();
     };
-    let names = candidate_names(name, lookup.pathext.as_deref());
-    let candidates: Vec<PathBuf> = if has_directory(name) {
-        names.into_iter().map(PathBuf::from).collect()
-    } else {
+    let directories = (!has_directory(name)).then(|| {
         lookup
             .path
             .as_deref()
-            .and_then(OsStr::to_str)
-            .map(split_windows_path)
+            .map(path_directories)
             .unwrap_or_default()
-            .into_iter()
-            .flat_map(|directory| {
-                names
-                    .iter()
-                    .map(move |candidate| Path::new(&directory).join(candidate))
-            })
-            .collect()
+    });
+    first_launchable(
+        name,
+        directories.as_deref(),
+        lookup.pathext.as_deref(),
+        lookup.windows_apps.as_deref(),
+        breaks_a_line(args),
+    )
+    .map_or_else(|| program.to_owned(), PathBuf::into_os_string)
+}
+
+/// The first file a Windows shell would run for the bare `name`, looking through each of
+/// `directories` in turn with each extension `pathext` names, as [`resolve`] looks through `PATH`,
+/// and passing over an app execution alias beneath `local_app_data` as it does; none where nothing
+/// answers. Looks at files alone and launches nothing, so it finds a Provider on a machine without
+/// starting it.
+pub(crate) fn find_launchable(
+    name: &str,
+    directories: &[PathBuf],
+    pathext: Option<&OsStr>,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let windows_apps = local_app_data.map(windows_apps);
+    first_launchable(
+        name,
+        Some(directories),
+        pathext,
+        windows_apps.as_deref(),
+        false,
+    )
+}
+
+/// Where Windows keeps app execution aliases, beneath `local_app_data`.
+fn windows_apps(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("Microsoft").join("WindowsApps")
+}
+
+/// The file `name` launches as, tried with each extension `pathext` names in each of `directories`
+/// in turn, or where `name` is, where no directories are given. A file in `windows_apps`, or a
+/// batch file where an argument `breaks_a_line`, is passed over for one found later, and chosen
+/// only where nothing else answers; see [`resolve`].
+fn first_launchable(
+    name: &str,
+    directories: Option<&[PathBuf]>,
+    pathext: Option<&OsStr>,
+    windows_apps: Option<&Path>,
+    breaks_a_line: bool,
+) -> Option<PathBuf> {
+    let names = candidate_names(name, pathext);
+    let candidates: Vec<PathBuf> = match directories {
+        None => names.into_iter().map(PathBuf::from).collect(),
+        Some(directories) => directories
+            .iter()
+            .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+            .collect(),
     };
-    let breaks_a_line = breaks_a_line(args);
     let passed_over = |candidate: &Path| {
-        let aliased = lookup.windows_apps.as_deref().is_some_and(|windows_apps| {
+        let aliased = windows_apps.is_some_and(|windows_apps| {
             candidate
                 .parent()
                 .is_some_and(|parent| same_windows_path(parent, windows_apps))
@@ -124,40 +166,31 @@ pub(super) fn resolve(program: &OsStr, args: &[OsString], lookup: &Lookup) -> Os
     let mut found = candidates
         .into_iter()
         .filter(|candidate| candidate.is_file());
-    let Some(first) = found.next() else {
-        return program.to_owned();
-    };
-    let chosen = if passed_over(&first) {
-        found
-            .find(|candidate| !passed_over(candidate))
-            .unwrap_or(first)
-    } else {
-        first
-    };
-    chosen.into_os_string()
+    let first = found.next()?;
+    if passed_over(&first) {
+        return Some(
+            found
+                .find(|candidate| !passed_over(candidate))
+                .unwrap_or(first),
+        );
+    }
+    Some(first)
 }
 
-/// The first file a Windows shell would run for the bare `name`, looking through each of
-/// `directories` in turn with each extension `pathext` names, as [`resolve`] looks through `PATH`;
-/// none where nothing answers. Looks at files alone and launches nothing, so it finds a Provider on
-/// a machine without starting it.
-pub(crate) fn find_launchable(
-    name: &str,
-    directories: &[PathBuf],
-    pathext: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let names = candidate_names(name, pathext);
-    directories
-        .iter()
-        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
-        .find(|candidate| candidate.is_file())
-}
-
-/// The directories the Windows `PATH` value `path` lists, as Windows reads it.
+/// The directories the Windows `PATH` value `path` lists, as Windows reads it: separated by `;`,
+/// with a `"` around any part of an entry keeping a `;` within it. Empty entries name nothing.
+#[cfg(windows)]
 pub(crate) fn path_directories(path: &OsStr) -> Vec<PathBuf> {
-    path.to_str()
-        .map(split_windows_path)
-        .unwrap_or_default()
+    std::env::split_paths(path)
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .collect()
+}
+
+/// The directories the Windows `PATH` value `path` lists, as Windows reads it, for a test of a
+/// Windows machine on another platform, whose own `split_paths` reads its own `PATH`.
+#[cfg(not(windows))]
+pub(crate) fn path_directories(path: &OsStr) -> Vec<PathBuf> {
+    split_windows_path(&path.to_string_lossy())
         .into_iter()
         .map(PathBuf::from)
         .collect()
@@ -256,6 +289,7 @@ fn extensions(pathext: Option<&OsStr>) -> Vec<&'static str> {
 
 /// The directories a Windows `PATH` lists: separated by `;`, with a `"` around any part of an
 /// entry keeping a `;` within it, as Windows reads it. Empty entries name nothing.
+#[cfg(not(windows))]
 fn split_windows_path(path: &str) -> Vec<String> {
     let mut directories = Vec::new();
     let mut directory = String::new();
@@ -281,7 +315,8 @@ mod tests {
     };
 
     use super::{
-        Lookup, child_variable, refuse_line_breaks_for_batch, resolve, split_windows_path,
+        Lookup, child_variable, find_launchable, path_directories, refuse_line_breaks_for_batch,
+        resolve,
     };
 
     const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
@@ -427,6 +462,37 @@ mod tests {
     /// A child finds its program by its own environment: the last setting `env` makes of a
     /// variable, in whatever case it names it, and otherwise what it inherits.
     #[test]
+    fn finding_a_program_passes_over_an_app_execution_alias_as_a_launch_does() {
+        let local = tempfile::tempdir().expect("create a directory");
+        let windows_apps = local.path().join("Microsoft").join("WindowsApps");
+        fs::create_dir_all(&windows_apps).expect("create the alias directory");
+        let cli_directory = tempfile::tempdir().expect("create a directory");
+        let alias = touch(&windows_apps, "gemini.exe");
+        let cli = touch(cli_directory.path(), "gemini.cmd");
+        let directories = [windows_apps.clone(), cli_directory.path().to_owned()];
+
+        assert_eq!(
+            find_launchable(
+                "gemini",
+                &directories,
+                Some(OsStr::new(PATHEXT)),
+                Some(local.path())
+            ),
+            Some(cli),
+        );
+        assert_eq!(
+            find_launchable(
+                "gemini",
+                &directories[..1],
+                Some(OsStr::new(PATHEXT)),
+                Some(local.path())
+            ),
+            Some(alias),
+            "an alias found alone is what is found"
+        );
+    }
+
+    #[test]
     fn a_child_variable_is_the_last_env_setting_else_the_inherited_one() {
         let env = [
             (OsString::from("PATH"), OsString::from("first")),
@@ -547,8 +613,8 @@ mod tests {
     #[test]
     fn a_windows_path_splits_on_semicolons_outside_quotes() {
         assert_eq!(
-            split_windows_path(r#"C:\bin;;"C:\odd;dir"\tools;D:\last"#),
-            [r"C:\bin", r"C:\odd;dir\tools", r"D:\last"]
+            path_directories(OsStr::new(r#"C:\bin;;"C:\odd;dir"\tools;D:\last"#)),
+            [r"C:\bin", r"C:\odd;dir\tools", r"D:\last"].map(PathBuf::from)
         );
     }
 

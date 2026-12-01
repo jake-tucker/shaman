@@ -79,7 +79,7 @@ fn ids(machine: &Machine) -> Vec<String> {
     found(machine).into_iter().map(|(id, _)| id).collect()
 }
 
-fn the(machine: &Machine, id: &str) -> AcpProvider {
+fn detected(machine: &Machine, id: &str) -> AcpProvider {
     machine
         .detect()
         .into_iter()
@@ -122,7 +122,7 @@ fn antigravity_cli_on_path_launches_as_agy_acp_without_its_self_updater() {
     let agy = install(&bin, "agy");
     let machine = Machine::bare(Platform::Unix).with_path(unix_path(&[&bin]));
 
-    let provider = the(&machine, "antigravity-cli");
+    let provider = detected(&machine, "antigravity-cli");
     assert_eq!(provider.source(), ProviderSource::AutoDetected);
     assert_eq!(provider.display_name(), "Antigravity CLI");
     assert_eq!(Path::new(provider.command()), agy);
@@ -162,7 +162,7 @@ fn opencode_is_found_beneath_its_own_and_the_local_bin_directory() {
         let opencode = install(&directory, "opencode");
         let machine = Machine::bare(Platform::Unix).with_home(home.path());
 
-        let provider = the(&machine, "opencode");
+        let provider = detected(&machine, "opencode");
         assert_eq!(Path::new(provider.command()), opencode);
         assert_eq!(args(&provider), ["acp"]);
     }
