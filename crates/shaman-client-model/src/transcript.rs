@@ -1783,5 +1783,6 @@ pub use rows::{KeysVersion, RevealedActivity, RowKey, RowRevision, TranscriptRow
 pub use words::{
     CutShort, MemberSummary, ReasoningRun, SettledTally, activity_kind, compaction_activity_line,
     humanized_duration, move_activity_line, reasoning_header, reasoning_label, running_member,
-    spoken_duration, tool_call_label, transcript_path, unknown_activity, work_counted,
+    spoken_duration, tool_call_label, transcript_path, unknown_activity, watch_outcome_line,
+    work_counted,
 };

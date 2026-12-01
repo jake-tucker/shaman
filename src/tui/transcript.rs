@@ -3949,19 +3949,14 @@ fn push_watch_outcome_activity(
 ) {
     use crate::protocol::{ActivityStatus, WatchOutcomeStatus};
 
-    let (settled, ended) = match status {
-        WatchOutcomeStatus::Completed => (ActivityStatus::Completed, "completed"),
-        WatchOutcomeStatus::Failed => (ActivityStatus::Failed, "failed"),
-        WatchOutcomeStatus::Stopped => (ActivityStatus::Interrupted, "stopped"),
-        WatchOutcomeStatus::Unknown => (ActivityStatus::Unknown, "ended"),
+    let settled = match status {
+        WatchOutcomeStatus::Completed => ActivityStatus::Completed,
+        WatchOutcomeStatus::Failed => ActivityStatus::Failed,
+        WatchOutcomeStatus::Stopped => ActivityStatus::Interrupted,
+        WatchOutcomeStatus::Unknown => ActivityStatus::Unknown,
     };
     let (marker, style) = subagent_marker(settled, theme);
-    let summary = summary.filter(|summary| !summary.trim().is_empty());
-    let text = match (summary, description.trim()) {
-        (Some(summary), _) => summary.to_owned(),
-        (None, "") => format!("Watch {ended}"),
-        (None, description) => format!("\"{description}\" {ended}"),
-    };
+    let text = shaman_client_model::transcript::watch_outcome_line(status, description, summary);
     push_prefixed_lines_with_indent(lines, &format!("  {marker}"), "    ", &text, style);
 }
 

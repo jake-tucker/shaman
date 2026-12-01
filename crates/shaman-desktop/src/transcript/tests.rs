@@ -1000,3 +1000,43 @@ fn a_keystroke_elsewhere_in_the_draft_keeps_what_the_draft_binds() {
 mod accessibility;
 mod opening;
 mod reading;
+
+#[test]
+fn a_watch_outcome_says_how_its_watch_settled_beside_its_glyph() {
+    use shaman_protocol::{Activity, ActivityId, WatchOutcomeStatus};
+
+    let mut snapshot = fixtures::snapshot(&fixtures::session(), "Watching");
+    let turn = fixtures::turn(TurnStatus::Active);
+    let turn_id = turn.id;
+    snapshot.turns.push(turn);
+    let outcome = |status, description: &str, summary: Option<&str>| Activity::WatchOutcome {
+        id: ActivityId::new(),
+        turn_id,
+        status,
+        description: description.to_owned(),
+        summary: summary.map(str::to_owned),
+    };
+    let described = fixtures::act(
+        &mut snapshot,
+        outcome(WatchOutcomeStatus::Completed, "cargo check", None),
+    );
+    let summarised = fixtures::act(
+        &mut snapshot,
+        outcome(
+            WatchOutcomeStatus::Failed,
+            "cargo test",
+            Some("Exit code 101"),
+        ),
+    );
+    let bare = fixtures::act(
+        &mut snapshot,
+        outcome(WatchOutcomeStatus::Stopped, "  ", Some(" ")),
+    );
+
+    let (rt, _replies) = reading(&snapshot);
+
+    let line = |id| text_of(&rt, &text_key(&UnitKey::Activity(id).to_string()));
+    assert_eq!(line(described), "\"cargo check\" completed");
+    assert_eq!(line(summarised), "Exit code 101");
+    assert_eq!(line(bare), "Watch stopped");
+}

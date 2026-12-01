@@ -7,7 +7,9 @@
 
 use std::{borrow::Cow, path::Path};
 
-use shaman_protocol::{Activity, ActivityStatus, CompactionTrigger, MoveLocation};
+use shaman_protocol::{
+    Activity, ActivityStatus, CompactionTrigger, MoveLocation, WatchOutcomeStatus,
+};
 
 use super::{SettledTurn, TurnMarker, WorkKind, WorkTally, reasoning_heading};
 use crate::figures::compact_count;
@@ -131,6 +133,31 @@ pub fn move_activity_line(
             None => format!("Move from {from} to {to} did not apply"),
         },
         ActivityStatus::Unknown => format!("Move from {from} to {to}"),
+    }
+}
+
+/// What a Watch Outcome's row says in both Clients: the Provider's own account
+/// of how the Watch settled where it gave one, and otherwise what the Watch was
+/// doing and how it ended, so the row never stands as a Marker with nothing
+/// beside it.
+pub fn watch_outcome_line(
+    status: WatchOutcomeStatus,
+    description: &str,
+    summary: Option<&str>,
+) -> String {
+    let ended = match status {
+        WatchOutcomeStatus::Completed => "completed",
+        WatchOutcomeStatus::Failed => "failed",
+        WatchOutcomeStatus::Stopped => "stopped",
+        WatchOutcomeStatus::Unknown => "ended",
+    };
+    match (
+        summary.filter(|summary| !summary.trim().is_empty()),
+        description.trim(),
+    ) {
+        (Some(summary), _) => summary.to_owned(),
+        (None, "") => format!("Watch {ended}"),
+        (None, description) => format!("\"{description}\" {ended}"),
     }
 }
 

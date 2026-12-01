@@ -67,7 +67,7 @@ use shaman_client_model::transcript::{
     Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle, SettledTally, ShownRead,
     TranscriptUnit, TurnMarker, WorkTally, activity_kind, compaction_activity_line, earlier_lines,
     move_activity_line, reasoning_header, reasoning_label, running_member, show_all_lines,
-    unknown_activity,
+    unknown_activity, watch_outcome_line,
 };
 use shaman_client_model::view::{FoldDisclosure, PressedUnit, UnitPress};
 use shaman_client_model::working::{
@@ -1993,7 +1993,7 @@ pub(crate) fn kind_glyph(activity: &Activity) -> char {
         Activity::Reroute { .. } => activity::REROUTE,
         Activity::Move { .. } => activity::MOVE,
         Activity::WatchOutcome { .. } => activity::WATCH_OUTCOME,
-        _ => activity::UNKNOWN,
+        Activity::Unknown { .. } | Activity::ModelCalls { .. } => activity::UNKNOWN,
     }
 }
 
@@ -2111,8 +2111,15 @@ fn activity_line_named(
             *after_tokens,
             error.as_deref(),
         ),
+        Activity::WatchOutcome {
+            status,
+            description,
+            summary,
+            ..
+        } => watch_outcome_line(*status, description, summary.as_deref()),
         Activity::Unknown { kind, .. } => unknown_activity(kind),
-        _ => String::new(),
+        // Never drawn as a row of its own: the Transcript leaves Model Calls out.
+        Activity::ModelCalls { .. } => String::new(),
     }
 }
 
