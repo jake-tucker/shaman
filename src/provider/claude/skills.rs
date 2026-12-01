@@ -19,7 +19,10 @@ use crate::{
         ProviderId, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, SkillDescriptor,
         SkillId, SkillPromptDelivery,
     },
-    provider::{ProviderError, ProviderPrompt, harness::ProcessRegistry, headed_text},
+    provider::{
+        ProviderError, ProviderPrompt, USER_SKILL_SCOPE, WORKSPACE_SKILL_SCOPE,
+        harness::ProcessRegistry, headed_text,
+    },
 };
 
 const DISCOVERY_CONTEXT: &str = "Claude Skill discovery failed";
@@ -261,9 +264,9 @@ fn safe_metadata(description: &str) -> SafeMetadata {
 
 fn scoped_metadata(description: &str) -> Option<SafeMetadata> {
     for (suffix, scope) in [
-        (" (project)", "Workspace"),
-        (" (project, gitignored)", "Workspace"),
-        (" (user)", "User"),
+        (" (project)", WORKSPACE_SKILL_SCOPE),
+        (" (project, gitignored)", WORKSPACE_SKILL_SCOPE),
+        (" (user)", USER_SKILL_SCOPE),
         (" (plugin)", "Plugin"),
         // The Skills a signed-in user enabled on claude.ai, which the CLI syncs down (2.1.275+).
         (" (claude.ai sync)", "claude.ai"),

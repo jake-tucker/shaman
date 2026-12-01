@@ -150,9 +150,9 @@ async fn the_closest_skill_of_each_name_stands_from_the_execution_directory_up_t
     assert_eq!(
         names,
         [
-            ("lint", Some("project")),
-            ("notes", Some("user")),
-            ("review", Some("project")),
+            ("lint", Some("Workspace")),
+            ("notes", Some("User")),
+            ("review", Some("Workspace")),
         ]
     );
     assert_eq!(named(&read, "review").description, "Review this crate.");
@@ -312,7 +312,7 @@ async fn a_skill_missing_unreadable_as_text_or_too_large_fails_the_turn_rather_t
             Some(b"---\nname: release\n---\n\xff\xfe".to_vec()),
             "not UTF-8 text",
         ),
-        (None, "has no SKILL.md any more"),
+        (None, "is missing"),
     ] {
         match &contents {
             Some(bytes) => std::fs::write(&file, bytes).unwrap(),
@@ -343,5 +343,147 @@ async fn a_skill_missing_unreadable_as_text_or_too_large_fails_the_turn_rather_t
         .expect("a Skill at the bound is sent");
     fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
         .await;
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn a_nearer_skill_the_user_may_not_invoke_still_shadows_a_farther_one_of_its_name() {
+    let places = Places::new();
+    let repository = places.repository();
+    skill(
+        &repository,
+        "deploy",
+        "deploy",
+        "Only the model deploys.",
+        "user-invocable: false\n",
+        "",
+    );
+    skill(
+        &places.home(),
+        "deploy",
+        "deploy",
+        "The user's deploy.",
+        "",
+        "",
+    );
+    let fake = Fake::new();
+    let runtime = runtime(&fake, &Script::acp(json!({}))).with_skill_home(places.home());
+
+    let read = catalog(&runtime, &repository).await;
+
+    assert!(read.skills.is_empty(), "{:#?}", read.skills);
+    assert_eq!(read.status, SkillCatalogStatus::Fresh { warning: None });
+}
+
+/// Symlinks `link` to `target`, a directory or a file.
+#[cfg(unix)]
+fn link(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).expect("make a symlink");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_skill_a_symlink_leads_outside_its_repository_is_passed_over_and_counted() {
+    let places = Places::new();
+    let repository = places.repository();
+    let skills = repository.join(".agents").join("skills");
+    // Elsewhere on the machine, beside the Repository.
+    let elsewhere = places.root().join("elsewhere");
+    skill(
+        &elsewhere,
+        "secret",
+        "secret",
+        "Not the Repository's.",
+        "",
+        "Leak.",
+    );
+    skill(&elsewhere, "file", "file", "A file beyond.", "", "Leak.");
+    link(
+        &elsewhere.join(".agents/skills/secret"),
+        &skills.join("secret"),
+    );
+    std::fs::create_dir_all(skills.join("borrowed")).unwrap();
+    link(
+        &elsewhere.join(".agents/skills/file/SKILL.md"),
+        &skills.join("borrowed").join("SKILL.md"),
+    );
+    // Within the Repository a symlink may lead anywhere.
+    skill(
+        &repository.join("tools"),
+        "kept",
+        "inside",
+        "Within.",
+        "",
+        "Fine.",
+    );
+    link(
+        &repository.join("tools/.agents/skills/kept"),
+        &skills.join("inside"),
+    );
+    // The user's own may lead anywhere at all.
+    link(
+        &elsewhere.join(".agents/skills/secret"),
+        &places.home().join(".agents/skills/mine"),
+    );
+    let fake = Fake::new();
+    let runtime = runtime(&fake, &Script::acp(json!({}))).with_skill_home(places.home());
+
+    let read = catalog(&runtime, &repository).await;
+
+    let names = read
+        .skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), skill.scope.as_deref()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [("inside", Some("Workspace")), ("secret", Some("User"))],
+        "the Workspace's escaping skills are none of its own, the user's stands"
+    );
+    assert_eq!(
+        read.status,
+        SkillCatalogStatus::Fresh {
+            warning: Some("2 SKILL.md files could not be read as a skill".to_owned())
+        }
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_workspace_skill_led_outside_its_repository_after_the_catalog_read_fails_the_turn() {
+    let workspace = Workspace::new();
+    let home = tempfile::tempdir().unwrap();
+    skill(
+        &workspace.path(),
+        "release",
+        "release",
+        "Cut a release.",
+        "",
+        "Tag it.",
+    );
+    let fake = Fake::new();
+    let script = Script::acp(json!({})).rule(Rule::on("session/prompt").result(end_turn()));
+    let runtime = runtime(&fake, &script).with_skill_home(home.path());
+    let release = named(&catalog(&runtime, &workspace.path()).await, "release").clone();
+    let opened = open(&runtime, workspace.request(None)).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(
+        elsewhere.path().join("SKILL.md"),
+        "---\nname: release\n---\nLeak.",
+    )
+    .unwrap();
+    let file = skill_file(&workspace.path(), "release");
+    std::fs::remove_file(&file).unwrap();
+    link(&elsewhere.path().join("SKILL.md"), &file);
+
+    let error = opened
+        .session
+        .start_turn(invoking("$release", &release))
+        .await
+        .expect_err("the Turn is refused");
+
+    assert!(error.to_string().contains("leads outside"), "{error}");
+    assert!(fake.received("session/prompt").is_empty());
     opened.session.shutdown().await.expect("the Session stops");
 }

@@ -692,6 +692,13 @@ impl ProviderErrand {
     }
 }
 
+/// The scope a Skill the Workspace defines is labelled with in a Skill Catalog,
+/// whichever Provider found it there.
+pub(crate) const WORKSPACE_SKILL_SCOPE: &str = "Workspace";
+/// The scope a Skill of the user's own is labelled with in a Skill Catalog,
+/// whichever Provider found it.
+pub(crate) const USER_SKILL_SCOPE: &str = "User";
+
 /// The JSON object an Errand's `reply` carries, or nothing when it carries
 /// none.
 ///

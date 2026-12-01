@@ -409,9 +409,11 @@ fn prevent_redundant_skill_invocation(expanded: String) -> String {
 
 fn safe_scope(source: SkillSource) -> &'static str {
     match source {
-        SkillSource::Project => "Workspace",
+        SkillSource::Project => crate::provider::WORKSPACE_SKILL_SCOPE,
         SkillSource::Inherited => "Inherited",
-        SkillSource::PersonalCopilot | SkillSource::PersonalAgents => "User",
+        SkillSource::PersonalCopilot | SkillSource::PersonalAgents => {
+            crate::provider::USER_SKILL_SCOPE
+        }
         SkillSource::Plugin => "Plugin",
         SkillSource::Custom => "Custom",
         SkillSource::Builtin => "Built-in",

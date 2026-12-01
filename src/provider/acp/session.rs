@@ -62,7 +62,6 @@ use crate::{
         ProviderPostureApplication, ProviderPrompt, ProviderResumeState, ProviderSession,
         ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderTurnInput,
         harness::{ProcessGuard, ProcessRegistry},
-        headed_text,
     },
 };
 
@@ -756,15 +755,13 @@ impl SessionCore {
 
 impl SessionCore {
     /// The text `prompt` is sent as, with `head` ahead of it and each Skill it invokes read again
-    /// from the disk ahead of its words ([`SkillPlaces::lower`]).
+    /// from the disk ahead of its words ([`SkillPlaces::lower`]), off the async runtime since it
+    /// may read files.
     async fn lower_prompt(
         &self,
         prompt: ProviderPrompt,
         head: Option<String>,
     ) -> Result<String, ProviderError> {
-        if prompt.skill_invocations.is_empty() {
-            return Ok(headed_text(head, prompt.text));
-        }
         let skills = self.skills.clone();
         let name = self.name.clone();
         let execution_directory = self.execution_directory.clone();

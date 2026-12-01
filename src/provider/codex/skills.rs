@@ -173,8 +173,8 @@ fn validate_native_skill(skill: &NativeSkillMetadata) -> Result<(), ProviderErro
 
 fn safe_scope(scope: NativeSkillScope) -> &'static str {
     match scope {
-        NativeSkillScope::User => "User",
-        NativeSkillScope::Repo => "Workspace",
+        NativeSkillScope::User => crate::provider::USER_SKILL_SCOPE,
+        NativeSkillScope::Repo => crate::provider::WORKSPACE_SKILL_SCOPE,
         NativeSkillScope::System => "System",
         NativeSkillScope::Admin => "Admin",
     }
