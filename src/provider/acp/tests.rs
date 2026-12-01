@@ -14,7 +14,7 @@ use super::{
     wire::{METHOD_NOT_FOUND, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionUpdate},
 };
 use crate::{
-    protocol::{ProviderId, ProviderSource, ProviderUnavailability, TurnId},
+    protocol::{ProviderId, ProviderSource, ProviderUnavailability, SessionId, TurnId},
     provider::{
         ProviderError, ProviderEvent, ProviderEventStream, ProviderInput, ProviderInterruption,
         ProviderPrompt, ProviderResumeState, ProviderRuntime, ProviderSession,
@@ -56,15 +56,23 @@ pub(super) fn runtime(fake: &Fake, script: &Script) -> AcpRuntime {
         .with_process_exit_grace(Duration::from_millis(500))
 }
 
-pub(super) struct Workspace(tempfile::TempDir);
+/// A Shaman Session's Execution Directory, and the Session every start a test makes of it is
+/// for.
+pub(super) struct Workspace {
+    directory: tempfile::TempDir,
+    pub(super) session_id: SessionId,
+}
 
 impl Workspace {
     pub(super) fn new() -> Self {
-        Self(tempfile::tempdir().expect("create a workspace"))
+        Self {
+            directory: tempfile::tempdir().expect("create a workspace"),
+            session_id: SessionId::new(),
+        }
     }
 
     pub(super) fn path(&self) -> std::path::PathBuf {
-        crate::paths::canonical(self.0.path()).expect("canonicalize the workspace")
+        crate::paths::canonical(self.directory.path()).expect("canonicalize the workspace")
     }
 
     pub(super) fn cwd(&self) -> String {
@@ -76,6 +84,7 @@ impl Workspace {
         resume_state: Option<ProviderResumeState>,
     ) -> ProviderSessionRequest {
         ProviderSessionRequest {
+            session_id: Some(self.session_id),
             execution_directory: self.path(),
             resume_state,
             approval_posture: None,
@@ -426,15 +435,7 @@ async fn an_interrupt_cancels_the_turn_and_answers_every_waiting_permission_canc
     let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
     let mut opened = open(&runtime, Workspace::new().request(None)).await;
     opened.session.start_turn(turn("Go.")).await.unwrap();
-    fake.wait_for("the prompt", |line| line["method"] == "session/prompt")
-        .await;
-
-    let interruption = timeout(DEADLINE, opened.session.interrupt_turn())
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(interruption, ProviderInterruption::Stopped);
+    // Both are waiting on the user before the interrupt.
     for _ in ["perm-1", "perm-2"] {
         assert!(
             matches!(
@@ -444,6 +445,13 @@ async fn an_interrupt_cancels_the_turn_and_answers_every_waiting_permission_canc
             "each request the posture asks about is raised"
         );
     }
+
+    let interruption = timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(interruption, ProviderInterruption::Stopped);
     assert_eq!(
         next_event(&mut opened.events).await.unwrap().unwrap(),
         ProviderEvent::TurnInterrupted

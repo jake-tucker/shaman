@@ -663,8 +663,13 @@ async fn each_stop_reason_settles_its_turn_as_it_says() {
 #[tokio::test]
 async fn a_prompt_needing_sign_in_fails_its_turn_and_the_provider_is_asked_after_again() {
     let fake = Fake::new();
+    // A Provider naming a Model, whose clean verdict stands.
     let script =
-        prompt(Rule::on("session/prompt").error(-32000, "Authentication required: sign in first"));
+        prompt(Rule::on("session/prompt").error(-32000, "Authentication required: sign in first"))
+            .rule(Rule::on("session/new").result(json!({
+                "sessionId": "acp-session",
+                "models": { "currentModelId": "pro", "availableModels": [{ "modelId": "pro" }] }
+            })));
     let runtime = runtime(&fake, &script);
     runtime.list_models().await.expect("the Provider starts");
     runtime.list_models().await.expect("the Provider starts");
@@ -678,7 +683,7 @@ async fn a_prompt_needing_sign_in_fails_its_turn_and_the_provider_is_asked_after
     opened.session.start_turn(turn("Go.")).await.unwrap();
     let events = settled(&mut opened).await;
 
-    let [ProviderEvent::TurnFailed { message }] = events.as_slice() else {
+    let Some(ProviderEvent::TurnFailed { message }) = events.last() else {
         panic!("the Turn fails: {events:?}");
     };
     assert!(

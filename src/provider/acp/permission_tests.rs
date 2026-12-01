@@ -517,3 +517,81 @@ async fn a_decision_reaching_a_request_an_interrupt_answered_is_withdrawn() {
     assert!(refused.is_decision_withdrawn(), "{refused}");
     opened.session.shutdown().await.expect("the Session stops");
 }
+
+/// A Provider every Turn of which asks to run `git status` under `perm-1`, answerable by
+/// `options`, and ends once Shaman answers.
+fn asking_every_turn(options: Value) -> Script {
+    let run = update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-1",
+        "kind": "execute",
+        "title": "Run git status",
+        "rawInput": { "command": "git status" },
+    }));
+    Script::acp(json!({ "loadSession": true }))
+        .rule(
+            Rule::on("session/prompt")
+                .send(run)
+                .send(asking("perm-1", json!({ "toolCallId": "call-1" }), options))
+                .hold(),
+        )
+        .rule(Rule::on_reply("perm-1").answer_held("session/prompt", end_turn()))
+}
+
+#[tokio::test]
+async fn what_was_accepted_for_the_session_goes_with_the_session() {
+    let fake = Fake::new();
+    let script = asking_every_turn(once_options());
+    let runtime = runtime(&fake, &script);
+    let workspace = Workspace::new();
+    let mut opened = open(&runtime, workspace.request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    decide(&opened, &approval, Decision::AcceptForSession).await;
+    settles_raising(&mut opened).await;
+    let stored = ProviderResumeState::new(opened.resume_state.clone());
+    opened.session.shutdown().await.expect("the Session stops");
+
+    crate::provider::ProviderRuntime::forget_session(&runtime, workspace.session_id);
+
+    let mut resumed = open(&runtime, workspace.request(Some(stored))).await;
+    resumed.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut resumed).await;
+    assert!(
+        matches!(approval.subject, ApprovalSubject::Command { .. }),
+        "a Session forgotten is allowed nothing it was"
+    );
+    decide(&resumed, &approval, Decision::Accept).await;
+    settles_raising(&mut resumed).await;
+    resumed.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn accepting_for_the_session_where_no_allow_once_is_offered_allows_nothing_more() {
+    let fake = Fake::new();
+    let script = asking_every_turn(json!([
+        { "optionId": "always", "name": "Always", "kind": "allow_always" },
+        { "optionId": "no", "name": "Reject", "kind": "reject_once" }
+    ]));
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    decide(&opened, &approval, Decision::AcceptForSession).await;
+    settles_raising(&mut opened).await;
+    assert_eq!(
+        answer_to(&fake, "perm-1").await,
+        json!({ "outcome": "cancelled" }),
+        "nothing to allow once with is answered cancelled"
+    );
+
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    assert!(
+        matches!(approval.subject, ApprovalSubject::Command { .. }),
+        "a request that was cancelled leaves the next one to ask"
+    );
+    decide(&opened, &approval, Decision::Decline).await;
+    settles_raising(&mut opened).await;
+    opened.session.shutdown().await.expect("the Session stops");
+}

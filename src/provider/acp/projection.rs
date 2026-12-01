@@ -62,6 +62,8 @@ pub(super) enum SessionMark {
     /// The running Turn runs under this selection, as the session now says, where it differs
     /// from what the Turn asked.
     Reselected(AgentSelection),
+    /// A Status row the Session writes in the running Turn.
+    Status(String),
     /// The running Turn was asked to stop, ahead of its `session/cancel`.
     TurnInterrupting,
     TurnEnded(TurnEnding),
@@ -286,6 +288,13 @@ impl Projection {
                 Vec::new()
             }
             SessionMark::Reselected(selection) => self.reselect(selection),
+            SessionMark::Status(text) => {
+                if matches!(self.work, Work::Turn { .. }) {
+                    vec![ProviderEvent::StatusMessage { text }]
+                } else {
+                    Vec::new()
+                }
+            }
             SessionMark::TurnEnded(ending) => self.turn_ended(ending),
             SessionMark::ContinuationInterrupted => self.continuation_interrupted(),
         }

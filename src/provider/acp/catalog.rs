@@ -90,7 +90,17 @@ pub(super) struct MappedOption {
     /// Whether it belongs to the Model it was read under rather than to the session.
     pub(super) model_scoped: bool,
     pub(super) setter: OptionSetter,
+    /// Its value now, or [`ModelOptionValue::Unknown`] where the session has not said.
     pub(super) current: ModelOptionValue,
+}
+
+/// What a session runs under, read against what a Turn asked of it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Effective {
+    /// What the session runs under, as far as it says: what was asked, where it does not.
+    pub(super) selection: AgentSelection,
+    /// What was asked that the session does not say it runs: `the model`, or an option's label.
+    pub(super) unconfirmed: Vec<String>,
 }
 
 /// The latest a session has said of its Models and their options.
@@ -103,6 +113,28 @@ pub(super) struct Surface {
 }
 
 impl Surface {
+    /// Whether the Provider has said anything at all of its Models and options.
+    pub(super) fn says_anything(&self) -> bool {
+        self.config_options.is_some() || self.models.is_some() || self.modes.is_some()
+    }
+
+    /// What an earlier process of the same session said, carried into a process whose Provider
+    /// says nothing of it: which Models and options there are, which a Provider keeps with its
+    /// session, but not what each is set to, which a fresh process may have reset. Every value
+    /// is then unknown until the Provider says it, so a Turn's Selection is applied whole.
+    pub(super) fn recalled(mut self) -> Self {
+        for option in self.config_options.iter_mut().flatten() {
+            option.current_value = Value::Null;
+        }
+        if let Some(models) = &mut self.models {
+            models.current_model_id.clear();
+        }
+        if let Some(modes) = &mut self.modes {
+            modes.current_mode_id.clear();
+        }
+        self
+    }
+
     /// What a session's setup said.
     pub(super) fn from_setup(setup: &SessionSetupResponse) -> Self {
         Self {
@@ -166,7 +198,7 @@ impl Surface {
 
     /// Every Model the session offers, in the order the Provider lists them.
     pub(super) fn models(&self) -> Vec<OfferedModel> {
-        let mut models = match self.model_option() {
+        let models = match self.model_option() {
             Some(option) => choices(option)
                 .into_iter()
                 .map(|choice| OfferedModel {
@@ -186,9 +218,7 @@ impl Surface {
                 })
                 .collect::<Vec<_>>(),
         };
-        let mut seen = std::collections::HashSet::new();
-        models.retain(|model| !model.id.trim().is_empty() && seen.insert(model.id.clone()));
-        models
+        once_each(models, |model| model.id.trim())
     }
 
     /// The Model the session runs now, where it names one it offers.
@@ -204,6 +234,13 @@ impl Surface {
             .iter()
             .any(|model| model.id == current)
             .then_some(current)
+    }
+
+    /// The Model the session runs now, or where it names none, the first it offers: the one a
+    /// catalog made of [`Self::catalog`] knows every option of.
+    fn running_or_first(&self) -> Option<String> {
+        self.current_model()
+            .or_else(|| self.models().into_iter().next().map(|model| model.id))
     }
 
     /// Whether the session offers the Model `model`.
@@ -241,8 +278,11 @@ impl Surface {
             if role != ModelOptionRole::Other
                 && mapped.iter().any(|taken| taken.descriptor.role == role)
             {
+                // A second `mode` is dropped rather than made an Other, as a second option of
+                // any other taken role is: an Other is an Agent's to choose, and a `mode` may
+                // relax what the Provider asks permission for, which only the user chooses
+                // (ADR 0093).
                 if role == ModelOptionRole::Mode {
-                    // An Other is an Agent's to choose, and a `mode` never is.
                     continue;
                 }
                 role = ModelOptionRole::Other;
@@ -282,24 +322,23 @@ impl Surface {
         }) {
             return None;
         }
-        let mut seen = std::collections::HashSet::new();
-        let choices: Vec<ModelOptionChoice> = modes
-            .available_modes
-            .iter()
-            .filter(|mode| !mode.id.is_empty() && seen.insert(mode.id.clone()))
-            .map(|mode| ModelOptionChoice {
-                id: ModelOptionChoiceId::new(&mode.id),
-                label: label(&mode.name, &mode.id),
-                description: mode.description.clone().filter(|text| !text.is_empty()),
-                availability: ModelAvailability::Available,
-            })
-            .collect();
-        let default = choices
+        let choices: Vec<ModelOptionChoice> =
+            once_each(modes.available_modes.iter(), |mode| mode.id.as_str())
+                .into_iter()
+                .map(|mode| ModelOptionChoice {
+                    id: ModelOptionChoiceId::new(&mode.id),
+                    label: label(&mode.name, &mode.id),
+                    description: mode.description.clone().filter(|text| !text.is_empty()),
+                    availability: ModelAvailability::Available,
+                })
+                .collect();
+        let current = choices
             .iter()
             .find(|choice| choice.id.as_str() == modes.current_mode_id)
-            .or_else(|| choices.first())?
-            .id
-            .clone();
+            .map(|choice| choice.id.clone());
+        let default = current
+            .clone()
+            .or_else(|| Some(choices.first()?.id.clone()))?;
         Some(MappedOption {
             descriptor: ModelOptionDescriptor {
                 id,
@@ -313,32 +352,30 @@ impl Surface {
             },
             model_scoped: false,
             setter: OptionSetter::LegacyMode,
-            current: ModelOptionValue::Select { choice: default },
+            current: current.map_or(ModelOptionValue::Unknown, |choice| {
+                ModelOptionValue::Select { choice }
+            }),
         })
     }
 
-    /// The Models the session teaches the catalog: each it offers, the current Model with every
-    /// option it offers and every other with those belonging to the session. Empty where it
-    /// offers none.
+    /// The Models the session teaches the catalog: each it offers, the one it runs with every
+    /// option it offers and every other with those belonging to the session. None is marked the
+    /// default, which is the probe's to say ([`Self::probed_catalog`]) and never one session's.
+    /// Empty where it offers none.
     pub(super) fn catalog(&self, provider: &ProviderId) -> Vec<ModelDescriptor> {
-        let models = self.models();
-        let current = self
-            .current_model()
-            .or_else(|| models.first().map(|model| model.id.clone()));
+        let fully_known = self.running_or_first();
         let options = self.options();
-        models
-            .into_iter()
+        self.models()
+            .iter()
             .map(|model| {
-                let is_current = current.as_deref() == Some(model.id.as_str());
+                let is_running = fully_known.as_deref() == Some(model.id.as_str());
                 descriptor(
                     provider,
-                    &model.id,
-                    &model.name,
-                    model.description,
-                    is_current,
+                    model,
+                    false,
                     options
                         .iter()
-                        .filter(|option| is_current || !option.model_scoped)
+                        .filter(|option| is_running || !option.model_scoped)
                         .map(|option| option.descriptor.clone())
                         .collect(),
                 )
@@ -346,21 +383,33 @@ impl Surface {
             .collect()
     }
 
-    /// The Model a catalog made of [`Self::catalog`] knows every option of: the current one.
+    /// What the catalog probe's session teaches: [`Self::catalog`], the Model it runs marked the
+    /// Provider's default.
+    pub(super) fn probed_catalog(&self, provider: &ProviderId) -> Vec<ModelDescriptor> {
+        let default = self.running_or_first();
+        let mut models = self.catalog(provider);
+        for model in &mut models {
+            model.is_default = default.as_deref() == Some(model.id.as_str());
+        }
+        models
+    }
+
+    /// The Model a catalog made of [`Self::catalog`] knows every option of: the one it runs.
     pub(super) fn fully_known_model(&self) -> Option<ModelId> {
-        self.current_model()
-            .or_else(|| self.models().first().map(|model| model.id.clone()))
-            .map(ModelId::new)
+        self.running_or_first().map(ModelId::new)
     }
 
     /// The one Model Shaman offers for a Provider naming none of its own, with every option the
     /// session offers.
     pub(super) fn stand_in(&self, provider: &ProviderId, id: &str) -> ModelDescriptor {
+        let model = OfferedModel {
+            id: id.to_owned(),
+            name: "Default".to_owned(),
+            description: None,
+        };
         descriptor(
             provider,
-            id,
-            "Default",
-            None,
+            &model,
             true,
             self.options()
                 .into_iter()
@@ -369,52 +418,81 @@ impl Surface {
         )
     }
 
-    /// What the session runs under, read against `requested`: the Model it runs now, where it
-    /// names one, and each option `requested` names at the value the session now has it at,
-    /// where it still offers it.
-    pub(super) fn effective(&self, requested: &AgentSelection) -> AgentSelection {
+    /// What the session runs under, read against `requested`: the Model it runs now, and each
+    /// option `requested` names at the value the session now has it at, where it still offers
+    /// it. What the session does not say it runs stays as asked and is named unconfirmed — but
+    /// for the Model of a session offering none, where there is nothing to choose.
+    pub(super) fn effective(&self, requested: &AgentSelection) -> Effective {
+        let mut unconfirmed = Vec::new();
+        let model = match self.current_model() {
+            Some(model) => ModelId::new(model),
+            None => {
+                if !self.models().is_empty() {
+                    unconfirmed.push("the model".to_owned());
+                }
+                requested.model.clone()
+            }
+        };
         let options = self.options();
-        AgentSelection {
-            provider: requested.provider.clone(),
-            model: self
-                .current_model()
-                .map(ModelId::new)
-                .unwrap_or_else(|| requested.model.clone()),
-            options: requested
-                .options
-                .iter()
-                .filter_map(|selected| {
-                    let offered = options
-                        .iter()
-                        .find(|option| option.descriptor.id == selected.id)?;
-                    Some(ModelOptionSelection {
-                        id: selected.id.clone(),
-                        value: offered.current.clone(),
-                    })
+        let options = requested
+            .options
+            .iter()
+            .filter_map(|selected| {
+                let offered = options
+                    .iter()
+                    .find(|option| option.descriptor.id == selected.id)?;
+                let value = match &offered.current {
+                    ModelOptionValue::Unknown => {
+                        unconfirmed.push(offered.descriptor.label.clone());
+                        selected.value.clone()
+                    }
+                    current => current.clone(),
+                };
+                Some(ModelOptionSelection {
+                    id: selected.id.clone(),
+                    value,
                 })
-                .collect(),
+            })
+            .collect();
+        Effective {
+            selection: AgentSelection {
+                provider: requested.provider.clone(),
+                model,
+                options,
+            },
+            unconfirmed,
         }
     }
 }
 
 fn descriptor(
     provider: &ProviderId,
-    id: &str,
-    name: &str,
-    description: Option<String>,
+    model: &OfferedModel,
     is_default: bool,
     options: Vec<ModelOptionDescriptor>,
 ) -> ModelDescriptor {
     ModelDescriptor {
         provider: provider.clone(),
-        id: ModelId::new(id),
-        display_name: label(name, id),
-        description: description.unwrap_or_default(),
+        id: ModelId::new(&model.id),
+        display_name: label(&model.name, &model.id),
+        description: model.description.clone().unwrap_or_default(),
         is_default,
         availability: ModelAvailability::Available,
         options,
         details: ModelDetails::default(),
     }
+}
+
+/// `items` without any whose key is blank or repeats an earlier one's, in order.
+fn once_each<T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            let key = key(item);
+            !key.is_empty() && seen.insert(key.to_owned())
+        })
+        .collect()
 }
 
 fn is_category(option: &SessionConfigOption, category: &str) -> bool {
@@ -441,16 +519,13 @@ struct Choice {
 /// A `select`'s choices, its groups flattened in the order the Provider lists them, each value
 /// once.
 fn choices(option: &SessionConfigOption) -> Vec<Choice> {
-    let mut seen = std::collections::HashSet::new();
-    option
-        .options
-        .iter()
-        .flat_map(|entry| match entry {
-            ConfigSelectEntry::Group { options, .. } => options.iter().collect::<Vec<_>>(),
-            ConfigSelectEntry::Option(option) => vec![option],
-            ConfigSelectEntry::Unknown(_) => Vec::new(),
-        })
-        .filter(|choice| !choice.value.is_empty() && seen.insert(choice.value.clone()))
+    let flattened = option.options.iter().flat_map(|entry| match entry {
+        ConfigSelectEntry::Group { options, .. } => options.iter().collect::<Vec<_>>(),
+        ConfigSelectEntry::Option(option) => vec![option],
+        ConfigSelectEntry::Unknown(_) => Vec::new(),
+    });
+    once_each(flattened, |choice| choice.value.as_str())
+        .into_iter()
         .map(|choice| Choice {
             value: choice.value.clone(),
             name: label(&choice.name, &choice.value),
@@ -473,26 +548,29 @@ fn option_kind(option: &SessionConfigOption) -> Option<(ModelOptionKind, ModelOp
                     availability: ModelAvailability::Available,
                 })
                 .collect();
-            let current = option.current_value.as_str();
-            let default = choices
+            let current = choices
                 .iter()
-                .find(|choice| Some(choice.id.as_str()) == current)
-                .or_else(|| choices.first())?
-                .id
-                .clone();
+                .find(|choice| Some(choice.id.as_str()) == option.current_value.as_str())
+                .map(|choice| choice.id.clone());
+            let default = current
+                .clone()
+                .or_else(|| Some(choices.first()?.id.clone()))?;
             Some((
-                ModelOptionKind::Select {
-                    choices,
-                    default: default.clone(),
-                },
-                ModelOptionValue::Select { choice: default },
+                ModelOptionKind::Select { choices, default },
+                current.map_or(ModelOptionValue::Unknown, |choice| {
+                    ModelOptionValue::Select { choice }
+                }),
             ))
         }
         ConfigOptionKind::Boolean => {
-            let enabled = matches!(option.current_value, Value::Bool(true));
+            let current = option.current_value.as_bool();
             Some((
-                ModelOptionKind::Toggle { default: enabled },
-                ModelOptionValue::Toggle { enabled },
+                ModelOptionKind::Toggle {
+                    default: current.unwrap_or(false),
+                },
+                current.map_or(ModelOptionValue::Unknown, |enabled| {
+                    ModelOptionValue::Toggle { enabled }
+                }),
             ))
         }
         ConfigOptionKind::Unknown => None,
@@ -576,12 +654,22 @@ mod tests {
 
     #[test]
     fn config_options_name_the_models_ahead_of_legacy_models_their_groups_flattened_in_order() {
-        let catalog = surface(agy()).catalog(&provider());
+        let catalog = surface(agy()).probed_catalog(&provider());
 
         assert_eq!(ids(&catalog), ["pro", "flash", "claude"]);
         assert_eq!(catalog[0].display_name, "Gemini Pro");
-        assert!(catalog[0].is_default, "the current Model is the default");
+        assert!(
+            catalog[0].is_default,
+            "the Model the probe runs is the default"
+        );
         assert!(!catalog[1].is_default);
+        assert!(
+            surface(agy())
+                .catalog(&provider())
+                .iter()
+                .all(|model| !model.is_default),
+            "what a session teaches marks no default"
+        );
     }
 
     #[test]
@@ -595,7 +683,7 @@ mod tests {
                 ]
             }
         }))
-        .catalog(&provider());
+        .probed_catalog(&provider());
 
         assert_eq!(ids(&catalog), ["pro", "flash"]);
         assert!(catalog[1].is_default);
@@ -812,8 +900,12 @@ mod tests {
             ],
         };
 
-        let effective = live.effective(&requested);
+        let Effective {
+            selection: effective,
+            unconfirmed,
+        } = live.effective(&requested);
 
+        assert!(unconfirmed.is_empty());
         assert_eq!(effective.model.as_str(), "flash");
         assert_eq!(
             effective.options,
@@ -825,5 +917,59 @@ mod tests {
             }],
             "an option the session no longer offers is dropped"
         );
+    }
+
+    #[test]
+    fn a_recalled_surface_knows_what_is_offered_and_not_what_any_of_it_is_set_to() {
+        let recalled = surface(agy()).recalled();
+        let requested = AgentSelection {
+            provider: provider(),
+            model: ModelId::new("flash"),
+            options: vec![ModelOptionSelection {
+                id: ModelOptionId::new("mode"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new("yolo"),
+                },
+            }],
+        };
+
+        assert!(
+            recalled.offers_model("flash"),
+            "which Models there are is kept"
+        );
+        assert_eq!(recalled.current_model(), None, "which one runs is not");
+        assert!(
+            recalled
+                .options()
+                .iter()
+                .all(|option| option.current == ModelOptionValue::Unknown),
+            "nor what any option is set to"
+        );
+        let effective = recalled.effective(&requested);
+        assert_eq!(
+            effective.selection, requested,
+            "what is unknown stays as asked"
+        );
+        assert_eq!(
+            effective.unconfirmed,
+            ["the model", "Mode"],
+            "and is named unconfirmed"
+        );
+        assert!(!Surface::default().says_anything());
+        assert!(recalled.says_anything());
+    }
+
+    #[test]
+    fn a_session_offering_no_model_leaves_nothing_of_its_model_unconfirmed() {
+        let requested = AgentSelection {
+            provider: provider(),
+            model: ModelId::new("default"),
+            options: Vec::new(),
+        };
+
+        let effective = Surface::default().effective(&requested);
+
+        assert_eq!(effective.selection, requested);
+        assert!(effective.unconfirmed.is_empty());
     }
 }

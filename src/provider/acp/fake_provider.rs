@@ -5,8 +5,9 @@
 //! arrives while it stands — or Shaman's answer to a request of the fake's own
 //! ([`Rule::on_reply`]) — writing lines to stdout first, then answering a request with a result
 //! or an error, or holding it unanswered, optionally answering a request it held earlier, and
-//! then writing lines after its answer, as a Provider reporting between Turns does. Everything the fake reads is appended to a log, beside one opening line saying what
-//! directory and environment it started in, which is how a test reads what Shaman sent.
+//! then writing lines after its answer, as a Provider reporting between Turns does. Everything
+//! the fake reads is appended to a log, beside one opening line saying what directory and
+//! environment it started in, which is how a test reads what Shaman sent.
 //!
 //! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
 //! client tolerating non-JSON stdout passes over as it would any Provider's stray output.

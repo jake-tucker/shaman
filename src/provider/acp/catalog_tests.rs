@@ -114,7 +114,8 @@ async fn the_probe_opens_a_session_in_its_own_directory_and_offers_what_it_offer
         ModelOptionRole::Mode,
         "a mode is the user's alone"
     );
-    let probe = crate::paths::canonical(directory.path().join("acp-probe")).unwrap();
+    let probe =
+        crate::paths::canonical(directory.path().join("acp-probe").join("fake-acp")).unwrap();
     assert_eq!(
         crate::paths::canonical(fake.launches()[0]["cwd"].as_str().unwrap()).unwrap(),
         probe,
@@ -344,6 +345,42 @@ async fn a_clean_verdict_stands_for_its_ttl_and_an_unusable_one_never() {
     discover(&runtime).await.unwrap_err();
     discover(&runtime).await.unwrap_err();
     assert_eq!(fake.launches().len(), 2, "an unusable verdict never stands");
+
+    let fake = Fake::new();
+    let runtime = probing(&fake, &Script::acp(json!({})), &directory);
+    assert!(discover(&runtime).await.unwrap().stand_in);
+    discover(&runtime).await.unwrap();
+    assert_eq!(
+        fake.launches().len(),
+        2,
+        "nor one that only stands in, so a Provider naming no Model for a moment is asked again"
+    );
+}
+
+#[tokio::test]
+async fn each_probe_runs_in_a_directory_emptied_for_it() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(Rule::on("session/new").result(opened_with(vec![model_option("pro")])));
+    let directory = tempfile::tempdir().unwrap();
+    let left = directory
+        .path()
+        .join("acp-probe")
+        .join("fake-acp")
+        .join("left-behind");
+    std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, "from an earlier probe").unwrap();
+
+    discover(&probing(&fake, &script, &directory))
+        .await
+        .unwrap();
+
+    assert!(!left.exists(), "what an earlier probe left is gone");
+    assert_eq!(
+        crate::paths::canonical(fake.launches()[0]["cwd"].as_str().unwrap()).unwrap(),
+        crate::paths::canonical(left.parent().unwrap()).unwrap(),
+        "each Provider is asked in a directory of its own"
+    );
 }
 
 // --- applying a Turn's Selection ----------------------------------------------------------------
@@ -757,4 +794,135 @@ async fn a_change_the_provider_makes_mid_turn_is_told_to_the_turn() {
         "{events:?}"
     );
     opened.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn an_interrupt_while_the_selection_is_applied_settles_the_turn_and_keeps_the_process() {
+    let fake = Fake::new();
+    let script = switching_models().rule(Rule::on("session/set_config_option").once().hold());
+    let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened
+        .session
+        .start_turn(turn_under(selecting("flash", Vec::new())))
+        .await
+        .unwrap();
+    fake.wait_for("the model's request", |line| {
+        line["method"] == "session/set_config_option"
+    })
+    .await;
+
+    let began = std::time::Instant::now();
+    let interruption = timeout(DEADLINE, opened.session.interrupt_turn())
+        .await
+        .expect("the interrupt ends in time")
+        .expect("the interrupt succeeds");
+
+    assert_eq!(interruption, crate::provider::ProviderInterruption::Stopped);
+    assert!(
+        began.elapsed() < DEADLINE / 2,
+        "the interrupt never waits out its bound for the request it found out"
+    );
+    assert_eq!(
+        settled(&mut opened).await.last(),
+        Some(&ProviderEvent::TurnInterrupted)
+    );
+    assert!(
+        fake.received("session/prompt").is_empty(),
+        "the Turn never reached the Provider"
+    );
+    opened
+        .session
+        .start_turn(turn_under(selecting("pro", Vec::new())))
+        .await
+        .expect("the process the Session runs in still runs");
+    assert_eq!(
+        settled(&mut opened).await.last(),
+        Some(&ProviderEvent::TurnCompleted)
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// A Provider whose session, resumed, says nothing of its Models and options.
+fn resuming_silently(set_config: Option<Value>) -> Script {
+    let mut script = Script::acp(json!({ "loadSession": true }))
+        .rule(Rule::on("session/prompt").result(end_turn()))
+        .rule(Rule::on("session/new").result(opened_with(vec![
+            model_option("pro"),
+            mode_option("default"),
+        ])));
+    if let Some(answer) = set_config {
+        script = script.rule(Rule::on("session/set_config_option").result(answer));
+    }
+    script
+}
+
+#[tokio::test]
+async fn a_session_resumed_saying_nothing_has_its_selection_applied_against_what_it_said_before() {
+    let fake = Fake::new();
+    let script = resuming_silently(Some(offering(vec![
+        model_option("flash"),
+        mode_option("yolo"),
+    ])));
+    let runtime = runtime(&fake, &script);
+    let workspace = Workspace::new();
+    let opened = open(&runtime, workspace.request(None)).await;
+    let stored = crate::provider::ProviderResumeState::new(opened.resume_state.clone());
+    opened.session.shutdown().await.expect("the Session stops");
+
+    let mut resumed = open(&runtime, workspace.request(Some(stored))).await;
+    resumed
+        .session
+        .start_turn(turn_under(selecting(
+            "pro",
+            vec![choose("mode", "default")],
+        )))
+        .await
+        .unwrap();
+    let events = settled(&mut resumed).await;
+
+    assert_eq!(
+        sets(&fake),
+        [set("model", json!("pro")), set("mode", json!("default"))],
+        "nothing it is set to is known in a fresh process, so all of it is applied"
+    );
+    assert!(
+        events.contains(&ProviderEvent::AgentSelectionChanged {
+            selection: selecting("flash", vec![choose("mode", "yolo")]),
+        }),
+        "the Turn is told what the Provider says it runs: {events:?}"
+    );
+    resumed.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn a_selection_the_session_cannot_confirm_is_said_so_in_the_turn() {
+    let fake = Fake::new();
+    let runtime = runtime(&fake, &resuming_silently(None));
+    let workspace = Workspace::new();
+    let opened = open(&runtime, workspace.request(None)).await;
+    let stored = crate::provider::ProviderResumeState::new(opened.resume_state.clone());
+    opened.session.shutdown().await.expect("the Session stops");
+
+    let mut resumed = open(&runtime, workspace.request(Some(stored))).await;
+    resumed
+        .session
+        .start_turn(turn_under(selecting("flash", Vec::new())))
+        .await
+        .unwrap();
+    let events = settled(&mut resumed).await;
+
+    assert!(
+        events.contains(&ProviderEvent::StatusMessage {
+            text: format!("{NAME} did not say it runs the model as this turn asked"),
+        }),
+        "a Provider refusing the model and saying nothing of it is never taken to run it: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProviderEvent::AgentSelectionChanged { .. })),
+        "{events:?}"
+    );
+    resumed.session.shutdown().await.expect("the Session stops");
 }

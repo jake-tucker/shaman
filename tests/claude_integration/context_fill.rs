@@ -606,6 +606,7 @@ async fn failed_new_model_setup_cannot_query_old_native_context_as_the_failed_tu
         .with_context_request_timeout(Duration::from_millis(100));
     let (identity, _, session, mut events) = runtime
         .start_session(ProviderSessionRequest {
+            session_id: None,
             execution_directory: workspace.path().to_owned(),
             resume_state: None,
             approval_posture: None,

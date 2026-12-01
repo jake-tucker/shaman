@@ -2748,6 +2748,11 @@ impl ProviderOrchestrator {
     /// Session, once the Session's deletion has left the actor nothing to
     /// serve. Every Session riding the actor was deleted with it.
     pub(crate) async fn close_session(&self, session_id: SessionId) {
+        // What any runtime kept for the Session across its processes goes
+        // with it, whichever runtime its actor ran on, retired or not.
+        for runtime in self.registry.hosted().iter() {
+            runtime.forget_session(session_id);
+        }
         self.checkout_guards
             .lock()
             .unwrap()
@@ -5348,6 +5353,7 @@ impl ProviderConnector<'_> {
             biased;
             _ = shutdown.wait() => return Err(ConnectionFailure::Stopping),
             connection = runtime.start_session(ProviderSessionRequest {
+                session_id: Some(session_id),
                 execution_directory: execution_directory.clone(),
                 resume_state: sessions.resume_state(session_id, provider_id),
                 approval_posture: session_posture.clone(),

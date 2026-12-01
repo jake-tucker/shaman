@@ -373,8 +373,8 @@ async fn a_provider_in_shaman_jsonc_is_discovered_learned_and_remembered_with_it
     let probe = &fake.launches()[0];
     assert_eq!(
         crate::paths::canonical(probe["cwd"].as_str().unwrap()).unwrap(),
-        crate::paths::canonical(running.data_dir.join("acp-probe")).unwrap(),
-        "the probe runs in acp-probe under the data directory"
+        crate::paths::canonical(running.data_dir.join("acp-probe").join(PROVIDER)).unwrap(),
+        "the probe runs in the Provider's own directory in acp-probe under the data directory"
     );
 
     // The user chooses flash and its mode; the Turn applies both, and flash is learned whole.

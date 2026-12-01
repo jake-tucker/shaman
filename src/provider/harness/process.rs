@@ -409,7 +409,14 @@ fn installed(spec: &HarnessSpec) -> bool {
     use super::windows_command::{Lookup, resolve};
 
     let lookup = Lookup::for_child(&spec.env, |name| std::env::var_os(name));
-    std::path::Path::new(&resolve(&spec.executable, &spec.args, &lookup)).is_file()
+    let resolved = resolve(&spec.executable, &spec.args, &lookup);
+    // A bare name nothing on `PATH` answers to comes back as it went; looked for as a file, it
+    // would be found in the Server's own working directory, which a launch never searches.
+    let bare = !spec.executable.to_string_lossy().contains(['/', '\\', ':']);
+    if bare && resolved == spec.executable {
+        return false;
+    }
+    std::path::Path::new(&resolved).is_file()
 }
 
 #[cfg(not(windows))]

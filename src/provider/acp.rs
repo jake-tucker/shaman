@@ -39,11 +39,12 @@ use crate::{
 };
 
 mod catalog;
+mod memory;
 mod permission;
 mod projection;
+mod selection;
 mod session;
 mod transport;
-mod tuning;
 mod wire;
 
 #[cfg(test)]
@@ -255,11 +256,6 @@ pub(crate) fn toolchain_install_fix(name: &str, command: &std::ffi::OsStr) -> Op
     }
 }
 
-/// The directory a runtime built outside a Server asks its Provider about itself in.
-fn default_probe_directory() -> PathBuf {
-    std::env::temp_dir().join("shaman-acp-probe")
-}
-
 /// How long an ACP Provider has to do each thing Shaman asks of it. Every bound is injectable,
 /// so a test runs at millisecond scale.
 #[derive(Clone, Copy, Debug)]
@@ -335,12 +331,14 @@ pub struct AcpRuntime {
     stopping: Arc<AtomicBool>,
     /// Every Session this runtime started that may still be running, told goodbye as it stops.
     live: Arc<StdMutex<Vec<Weak<session::SessionCore>>>>,
-    /// The empty directory the catalog probe launches the Provider in and opens its session in.
-    probe_directory: Arc<PathBuf>,
+    /// The directory of Shaman's own the catalog probe launches the Provider in, a Server's
+    /// `acp-probe`; none for a runtime built outside a Server, whose every probe runs in a fresh
+    /// temporary directory instead.
+    probe_directory: Option<Arc<PathBuf>>,
     /// What the last clean probe answered, served while its verdict stands.
     probed: Arc<StdMutex<Option<ProviderModelDiscovery>>>,
-    /// What each Session has been allowed for the rest of its life on this Server.
-    allowances: permission::Allowances,
+    /// What is kept of each Shaman Session across its processes, for its life on this Server.
+    memory: memory::SessionMemory,
     /// Where what a Session learns of its Models is announced.
     learned: broadcast::Sender<ProviderModelDiscovery>,
 }
@@ -356,17 +354,18 @@ impl AcpRuntime {
             image_attachments: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             live: Arc::new(StdMutex::new(Vec::new())),
-            probe_directory: Arc::new(default_probe_directory()),
+            probe_directory: None,
             probed: Arc::new(StdMutex::new(None)),
-            allowances: permission::Allowances::default(),
+            memory: memory::SessionMemory::default(),
             learned: broadcast::channel(LEARNED_BACKLOG).0,
         }
     }
 
-    /// Asks the Provider about itself in `directory`, an empty one of Shaman's own: a Server's
-    /// is `acp-probe` under its data directory.
+    /// Asks the Provider about itself under `directory`, one of Shaman's own: a Server's is
+    /// `acp-probe` under its data directory. Each Provider is asked in a directory of its own
+    /// there, emptied before every probe.
     pub fn with_probe_directory(mut self, directory: impl Into<PathBuf>) -> Self {
-        self.probe_directory = Arc::new(directory.into());
+        self.probe_directory = Some(Arc::new(directory.into()));
         self
     }
 
@@ -487,7 +486,7 @@ impl ProviderRuntime for AcpRuntime {
     /// verdict that it is usable still stands, launches it to open a session in an empty
     /// directory of Shaman's own, which says whether it starts, speaks Shaman's protocol and lets
     /// Shaman in, and what Models and options it offers. Only a clean verdict stands, for the
-    /// TTL: a Provider found unusable is asked again next time.
+    /// TTL: a Provider found unusable, or naming no Model, is asked again next time.
     ///
     /// The Models are those the session offers, every option on the one it runs and the
     /// session's own on the rest ([`catalog::Surface::catalog`]). A Provider offering none is
@@ -505,11 +504,13 @@ impl ProviderRuntime for AcpRuntime {
             {
                 return Ok(probed);
             }
+            let directory =
+                ProbeDirectory::empty(self.probe_directory.as_deref(), &self.provider.id)?;
             let probed = session::probe(
                 &self.provider,
                 self.processes.clone(),
                 self.timings,
-                &self.probe_directory,
+                directory.path(),
             )
             .await?;
             self.image_attachments.store(
@@ -517,16 +518,18 @@ impl ProviderRuntime for AcpRuntime {
                 Ordering::Release,
             );
             let surface = catalog::Surface::from_setup(&probed.setup);
-            let models = surface.catalog(&self.provider.id);
-            let discovery = if models.is_empty() {
-                ProviderModelDiscovery::new(vec![
+            let models = surface.probed_catalog(&self.provider.id);
+            if models.is_empty() {
+                // Only a stand-in: not a verdict to keep, since a Provider may name no Model only
+                // for a moment as it starts. The next catalog read asks again.
+                self.availability.forget();
+                return Ok(ProviderModelDiscovery::new(vec![
                     surface.stand_in(&self.provider.id, DEFAULT_MODEL_ID),
                 ])
-                .standing_in()
-            } else {
-                ProviderModelDiscovery::new(models)
-                    .knowing_fully(surface.fully_known_model().into_iter().collect())
-            };
+                .standing_in());
+            }
+            let discovery = ProviderModelDiscovery::new(models)
+                .knowing_fully(surface.fully_known_model().into_iter().collect());
             *self.probed.lock().expect("ACP probe lock is not poisoned") = Some(discovery.clone());
             self.availability.record_usable();
             Ok(discovery)
@@ -535,6 +538,10 @@ impl ProviderRuntime for AcpRuntime {
 
     fn subscribe_learned_models(&self) -> Option<broadcast::Receiver<ProviderModelDiscovery>> {
         Some(self.learned.subscribe())
+    }
+
+    fn forget_session(&self, session_id: crate::protocol::SessionId) {
+        self.memory.forget(session_id);
     }
 
     fn start_session(
@@ -550,7 +557,7 @@ impl ProviderRuntime for AcpRuntime {
                 stopping: self.stopping.clone(),
                 availability: self.availability.clone(),
                 image_attachments: self.image_attachments.clone(),
-                allowances: self.allowances.clone(),
+                memory: self.memory.clone(),
                 learned: self.learned.clone(),
                 request,
             })
@@ -587,6 +594,41 @@ impl ProviderRuntime for AcpRuntime {
             futures_util::future::join_all(live.iter().map(|core| core.say_goodbye())).await;
             self.processes.shutdown().await
         })
+    }
+}
+
+/// The empty directory one probe runs in: a Provider's own under the runtime's probe directory,
+/// emptied first, or a temporary one, removed as the probe ends.
+enum ProbeDirectory {
+    Kept(PathBuf),
+    Temporary(tempfile::TempDir),
+}
+
+impl ProbeDirectory {
+    fn empty(under: Option<&PathBuf>, provider: &ProviderId) -> Result<Self, ProviderError> {
+        let unusable = |error: std::io::Error| {
+            ProviderError::new(format!(
+                "could not make an empty directory to ask {provider} about itself in: {error}"
+            ))
+        };
+        let Some(under) = under else {
+            return tempfile::tempdir().map(Self::Temporary).map_err(unusable);
+        };
+        let directory = under.join(provider.as_str());
+        match std::fs::remove_dir_all(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unusable(error)),
+        }
+        std::fs::create_dir_all(&directory).map_err(unusable)?;
+        Ok(Self::Kept(directory))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Kept(directory) => directory,
+            Self::Temporary(directory) => directory.path(),
+        }
     }
 }
 

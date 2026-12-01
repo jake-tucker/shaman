@@ -988,6 +988,7 @@ async fn a_tier_refused_on_a_concrete_model_is_not_replaced_by_the_one_copilot_h
     runtime.apply_settings(&with_fusion_tiers(true));
     let connection = runtime
         .start_session(ProviderSessionRequest {
+            session_id: None,
             execution_directory: workspace.path().to_owned(),
             resume_state: None,
             approval_posture: None,

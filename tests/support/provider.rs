@@ -1644,6 +1644,7 @@ async fn run_errand_through_a_session(
     let connection = dispatch_start(
         starts,
         ProviderSessionRequest {
+            session_id: None,
             execution_directory: errand.execution_directory,
             resume_state: None,
             approval_posture: None,

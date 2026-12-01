@@ -630,6 +630,12 @@ macro_rules! session_updates {
                 decoded.unwrap_or(Self::Unknown { tag })
             }
 
+            /// Whether the update says what the session runs under has changed: its config
+            /// options, or its mode.
+            pub(super) fn changes_selection(&self) -> bool {
+                matches!(self, Self::ConfigOptionUpdate(_) | Self::CurrentModeUpdate(_))
+            }
+
             /// The update's `sessionUpdate` tag, the one thing a Log may name of it.
             pub(super) fn tag(&self) -> &str {
                 match self {

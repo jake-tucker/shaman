@@ -15,7 +15,9 @@
 //!
 //! Whatever the session says of its Models and options — as it opens, as an option is set, or in
 //! a `config_option_update` or `current_mode_update` — is taught to the Model Catalog: every
-//! option of the Model it runs now, and the session's own options for every other.
+//! option of the Model it runs now, and the session's own options for every other. It is kept,
+//! too, in the runtime's memory of the Shaman Session ([`SessionMemory`]), for a later process
+//! of the session whose Provider says nothing of it as it resumes.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -23,7 +25,8 @@ use serde_json::{Value, json};
 use tokio::{sync::broadcast, time::Duration};
 
 use super::{
-    catalog::{ModelSetter, OptionSetter, Surface},
+    catalog::{Effective, ModelSetter, OptionSetter, Surface},
+    memory::SessionMemory,
     transport::AcpTransport,
     wire::{
         SessionNotification, SessionUpdate, SetConfigOptionParams, SetConfigOptionResponse,
@@ -33,14 +36,14 @@ use super::{
 use crate::{
     protocol::{
         AgentSelection, ModelDescriptor, ModelId, ModelOptionSelection, ModelOptionValue,
-        ProviderId,
+        ProviderId, SessionId,
     },
     provider::ProviderModelDiscovery,
 };
 
 /// What one session runs under, as far as its Provider has said, and where what it learns is
 /// taught.
-pub(super) struct Tuning {
+pub(super) struct SelectionApplier {
     provider: ProviderId,
     name: Arc<str>,
     acp_session_id: String,
@@ -48,36 +51,66 @@ pub(super) struct Tuning {
     learned: broadcast::Sender<ProviderModelDiscovery>,
     /// What was last taught, so the same is not taught again each Turn.
     taught: StdMutex<Option<Vec<ModelDescriptor>>>,
+    /// Where the surface is kept for the Shaman Session, where the session is one's.
+    memory: SessionMemory,
+    session_id: Option<SessionId>,
 }
 
-impl Tuning {
-    pub(super) fn new(
-        provider: ProviderId,
-        name: Arc<str>,
-        acp_session_id: String,
-        surface: Surface,
-        learned: broadcast::Sender<ProviderModelDiscovery>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+/// Who a session's selection belongs to and where what it learns goes.
+pub(super) struct Belonging {
+    pub(super) provider: ProviderId,
+    pub(super) name: Arc<str>,
+    pub(super) acp_session_id: String,
+    pub(super) session_id: Option<SessionId>,
+    pub(super) memory: SessionMemory,
+    pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
+}
+
+impl SelectionApplier {
+    /// The selection of a session whose setup said `surface`. Where it said nothing of its Models
+    /// and options, as a Provider resuming a session may not, what an earlier process of the
+    /// same Shaman Session said stands in for it, every value unknown ([`Surface::recalled`]).
+    pub(super) fn new(belonging: Belonging, surface: Surface) -> Arc<Self> {
+        let Belonging {
+            provider,
+            name,
+            acp_session_id,
+            session_id,
+            memory,
+            learned,
+        } = belonging;
+        let surface = match session_id {
+            Some(session_id) if !surface.says_anything() => memory
+                .surface(session_id)
+                .map_or(surface, Surface::recalled),
+            _ => surface,
+        };
+        let applier = Arc::new(Self {
             provider,
             name,
             acp_session_id,
             surface: StdMutex::new(surface),
             learned,
             taught: StdMutex::new(None),
-        })
+            memory,
+            session_id,
+        });
+        applier.changed();
+        applier
     }
 
     fn surface(&self) -> std::sync::MutexGuard<'_, Surface> {
         self.surface
             .lock()
-            .expect("ACP tuning lock is not poisoned")
+            .expect("ACP selection lock is not poisoned")
     }
 
     /// Takes in a config or mode update the Provider sent of its session, and teaches what it
     /// says.
     pub(super) fn observe(&self, notification: &SessionNotification) {
-        if notification.session_id != self.acp_session_id {
+        if notification.session_id != self.acp_session_id
+            || !notification.update.changes_selection()
+        {
             return;
         }
         {
@@ -89,10 +122,10 @@ impl Tuning {
                 SessionUpdate::CurrentModeUpdate(update) => {
                     surface.set_current_mode(&update.current_mode_id);
                 }
-                _ => return,
+                _ => {}
             }
         }
-        self.teach();
+        self.changed();
     }
 
     /// The Model the session runs now, where it names one.
@@ -101,22 +134,38 @@ impl Tuning {
     }
 
     /// What the session runs under of what `requested` asks.
-    pub(super) fn effective(&self, requested: &AgentSelection) -> AgentSelection {
+    pub(super) fn effective(&self, requested: &AgentSelection) -> Effective {
         self.surface().effective(requested)
     }
 
-    /// Teaches the Model Catalog what the session says of its Models now, where it names any and
-    /// says something it has not already taught.
-    pub(super) fn teach(&self) {
-        let (models, fully_known) = {
-            let surface = self.surface();
-            (surface.catalog(&self.provider), surface.fully_known_model())
-        };
+    /// What the session says changed: it is kept for the Shaman Session, and taught.
+    fn changed(&self) {
+        let surface = self.surface().clone();
+        if let Some(session_id) = self.session_id
+            && surface.says_anything()
+        {
+            self.memory.keep_surface(session_id, &surface);
+        }
+        self.teach(&surface);
+    }
+
+    /// Teaches the Model Catalog what the session says of its Models now, where it names any,
+    /// says which it runs, and says something it has not already taught.
+    fn teach(&self, surface: &Surface) {
+        // A session that cannot say which Model it runs cannot say whose options are whose.
+        if surface.current_model().is_none() && !surface.models().is_empty() {
+            return;
+        }
+        let models = surface.catalog(&self.provider);
+        let fully_known = surface.fully_known_model();
         if models.is_empty() {
             return;
         }
         {
-            let mut taught = self.taught.lock().expect("ACP tuning lock is not poisoned");
+            let mut taught = self
+                .taught
+                .lock()
+                .expect("ACP selection lock is not poisoned");
             if taught.as_ref() == Some(&models) {
                 return;
             }
@@ -142,7 +191,7 @@ impl Tuning {
         for option in &selection.options {
             self.apply_option(transport, option, bound).await;
         }
-        self.teach();
+        self.changed();
     }
 
     async fn apply_model(&self, transport: &AcpTransport, model: &ModelId, bound: Duration) {

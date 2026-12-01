@@ -153,14 +153,14 @@ struct TransportState {
     incoming: mpsc::UnboundedSender<AcpIncoming>,
     /// Hears each `config_option_update` and `current_mode_update` as it is read, in line with
     /// the answers around it, so what the session runs under is never read stale.
-    tuning: OnceLock<TuningObserver>,
+    selection: OnceLock<SelectionObserver>,
     /// Shaman ended the connection, so its end is reported as closed rather than lost.
     closed: AtomicBool,
     ended: AtomicBool,
 }
 
 /// What hears a session's config and mode updates as they are read.
-pub(super) type TuningObserver = Box<dyn Fn(&SessionNotification) + Send + Sync>;
+pub(super) type SelectionObserver = Box<dyn Fn(&SessionNotification) + Send + Sync>;
 
 impl TransportState {
     /// Takes the request `key` out of those waiting for an answer, ending its suppression of
@@ -343,7 +343,7 @@ impl AcpTransport {
                 cancelling: AtomicBool::new(false),
                 restoring: AtomicUsize::new(0),
                 incoming: incoming_tx,
-                tuning: OnceLock::new(),
+                selection: OnceLock::new(),
                 closed: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
             }),
@@ -474,8 +474,8 @@ impl AcpTransport {
 
     /// Has `observer` hear each config and mode update as it is read, before it reaches the
     /// Session; set once.
-    pub(super) fn observe_tuning(&self, observer: TuningObserver) {
-        let _ = self.channel.state.tuning.set(observer);
+    pub(super) fn observe_selection(&self, observer: SelectionObserver) {
+        let _ = self.channel.state.selection.set(observer);
     }
 
     /// Answers every `session/request_permission` still waiting `cancelled`.
@@ -703,10 +703,8 @@ fn take_notification(method: &str, params: Option<Value>, state: &TransportState
         );
         return;
     }
-    if matches!(
-        notification.update,
-        SessionUpdate::ConfigOptionUpdate(_) | SessionUpdate::CurrentModeUpdate(_)
-    ) && let Some(observe) = state.tuning.get()
+    if notification.update.changes_selection()
+        && let Some(observe) = state.selection.get()
     {
         observe(&notification);
     }

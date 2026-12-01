@@ -627,12 +627,16 @@ impl fmt::Display for ProviderError {
 
 impl Error for ProviderError {}
 
-/// What a runtime needs to start one Provider-side session. It deliberately
-/// names no Shaman Session: a runtime fulfilling an Errand through the
-/// session-shaped fallback (ADR 0011) has no Shaman Session to name, and no
-/// harness ever read the identifier this used to carry.
+/// What a runtime needs to start one Provider-side session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderSessionRequest {
+    /// The Shaman Session this start is for, under which a runtime keeps what
+    /// outlasts one Provider process — what the user allowed for the rest of
+    /// the Session, say — until [`ProviderRuntime::forget_session`]. `None`
+    /// for a session an Errand opens through the session-shaped fallback
+    /// (ADR 0011), which belongs to no Shaman Session. Never sent to a
+    /// Provider.
+    pub session_id: Option<crate::protocol::SessionId>,
     pub execution_directory: PathBuf,
     pub resume_state: Option<ProviderResumeState>,
     pub approval_posture: Option<ApprovalPosture>,
@@ -1963,6 +1967,13 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     /// Execution Directory for this Provider instead of interpreting native details.
     fn subscribe_skill_catalog_invalidations(&self) -> Option<watch::Receiver<u64>> {
         None
+    }
+
+    /// Lets go of whatever this runtime keeps for the Shaman Session
+    /// `session_id` across its Provider processes: the Session is gone.
+    /// Runtimes that keep nothing so need not implement it.
+    fn forget_session(&self, session_id: crate::protocol::SessionId) {
+        let _ = session_id;
     }
 
     /// Hears what this Provider learns of its Models while its Sessions run,

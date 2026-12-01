@@ -5,12 +5,13 @@
 //! names, resumed by `session/resume` where the Provider offers it and loaded by `session/load`
 //! where it offers that instead. Replay of a restored conversation is suppressed by the
 //! transport, so the Transcript Shaman already holds is never told twice. A Turn is one
-//! `session/prompt`, ahead of which its Selection is applied to the session ([`Tuning`]), and
-//! which an interrupt asks to stop with `session/cancel` and ends the process under if it will
-//! not. What the Provider asks permission for is met as the Session's posture says, or raised as
-//! an Approval ([`Desk`]). A Session whose Provider can carry it into a fresh process may be
-//! stopped while idle; one whose Provider cannot keeps its process. What the Provider says of the
-//! session reaches the Transcript through its [`Projection`], in the order it said it.
+//! `session/prompt`, ahead of which its Selection is applied to the session
+//! ([`SelectionApplier`]), and which an interrupt asks to stop with `session/cancel` and ends the
+//! process under if it will not. What the Provider asks permission for is met as the Session's
+//! posture says, or raised as an Approval ([`PermissionRequests`]). A Session whose Provider can
+//! carry it into a fresh process may be stopped while idle; one whose Provider cannot keeps its
+//! process. What the Provider says of the session reaches the Transcript through its
+//! [`Projection`], in the order it said it.
 //!
 //! [`probe`] is the catalog's own short session: launched in an empty directory of Shaman's, it
 //! learns whether the Provider starts and lets Shaman in, and what it offers, then lets go.
@@ -35,16 +36,17 @@ use super::{
     AcpProvider, AcpTimings, Availability,
     catalog::Surface,
     default_selection,
-    permission::{Allowances, Desk, Handling, Reply},
+    memory::SessionMemory,
+    permission::{Handling, PermissionRequests, Reply},
     projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
+    selection::{Belonging, SelectionApplier},
     setup_failure, sign_in_fix,
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
-    tuning::Tuning,
     wire::{
         AUTH_REQUIRED, AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
-        NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PromptParams, PromptResponse,
-        RESOURCE_NOT_FOUND, RestoreSessionParams, SessionIdParams, SessionSetupResponse,
-        SessionUpdate,
+        NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PermissionOutcome, PromptParams,
+        PromptResponse, RESOURCE_NOT_FOUND, RestoreSessionParams, SessionIdParams,
+        SessionSetupResponse,
     },
 };
 use crate::{
@@ -103,12 +105,6 @@ pub(super) async fn probe(
             ))
         })?
         .to_owned();
-    std::fs::create_dir_all(directory).map_err(|error| {
-        ProviderError::new(format!(
-            "could not make the directory Shaman asks {} in: {error}",
-            provider.display_name
-        ))
-    })?;
     let AcpLaunch {
         transport,
         incoming: _incoming,
@@ -230,8 +226,8 @@ pub(super) struct SessionStart {
     pub(super) availability: Arc<Availability>,
     /// Where the runtime keeps whether the Provider takes images, as the handshake says.
     pub(super) image_attachments: Arc<AtomicBool>,
-    /// What every Session on the runtime has been allowed for the rest of its life.
-    pub(super) allowances: Allowances,
+    /// What the runtime keeps of each Shaman Session across its processes.
+    pub(super) memory: SessionMemory,
     /// Where what a session learns of its Models is taught.
     pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
     pub(super) request: ProviderSessionRequest,
@@ -247,7 +243,7 @@ pub(super) async fn start(
         stopping,
         availability,
         image_attachments,
-        allowances,
+        memory,
         learned,
         request,
     } = start;
@@ -314,30 +310,33 @@ pub(super) async fn start(
             (session_id, None, setup)
         }
     };
-    let tuning = Tuning::new(
-        provider.id.clone(),
-        name.clone(),
-        acp_session_id.clone(),
+    let applier = SelectionApplier::new(
+        Belonging {
+            provider: provider.id.clone(),
+            name: name.clone(),
+            acp_session_id: acp_session_id.clone(),
+            session_id: request.session_id,
+            memory: memory.clone(),
+            learned,
+        },
         Surface::from_setup(&setup),
-        learned,
     );
     {
-        let tuning = tuning.clone();
-        transport.observe_tuning(Box::new(move |notification| tuning.observe(notification)));
+        let applier = applier.clone();
+        transport.observe_selection(Box::new(move |notification| applier.observe(notification)));
     }
-    tuning.teach();
     let selection = AgentSelection {
-        model: tuning
+        model: applier
             .current_model()
             .unwrap_or_else(|| default_selection(&provider.id).model),
         ..default_selection(&provider.id)
     };
-    let desk = Arc::new(Desk::new(
+    let permissions = Arc::new(PermissionRequests::new(
         provider.id.clone(),
-        acp_session_id.clone(),
+        request.session_id,
         request.execution_directory.clone(),
         request.approval_posture.as_ref(),
-        allowances,
+        memory,
     ));
     let resumable = capabilities.can_resume();
     let resume = AcpResumeState {
@@ -359,10 +358,10 @@ pub(super) async fn start(
     )));
     let core = Arc::new(SessionCore {
         name,
-        sign_in,
+        sign_in_fix: sign_in.fix,
         acp_session_id,
-        tuning: tuning.clone(),
-        desk: desk.clone(),
+        selection: applier.clone(),
+        permissions: permissions.clone(),
         takes_images,
         availability,
         projection: projection.clone(),
@@ -391,8 +390,8 @@ pub(super) async fn start(
             _process: process,
             projection,
             transport: core.transport.clone(),
-            desk,
-            tuning,
+            permissions,
+            selection: applier,
         }),
     );
     Ok((core, connection))
@@ -499,12 +498,12 @@ struct TurnSlot {
 pub(super) struct SessionCore {
     name: Arc<str>,
     /// What fixes the Provider asking for sign-in mid-Turn.
-    sign_in: SignIn,
+    sign_in_fix: String,
     acp_session_id: String,
     /// What the session runs under, and how a Turn's Selection is applied to it.
-    tuning: Arc<Tuning>,
+    selection: Arc<SelectionApplier>,
     /// The session's permission requests, and the posture they are met with.
-    desk: Arc<Desk>,
+    permissions: Arc<PermissionRequests>,
     /// Whether the Provider takes a Prompt's images, as its handshake said.
     takes_images: bool,
     /// The runtime's standing verdict that the Provider is usable, which a Provider asking for
@@ -584,7 +583,7 @@ impl SessionCore {
         });
         if settled {
             self.transport.end_turn();
-            self.desk.forget_all();
+            self.permissions.forget_all();
             self.mark(SessionMark::TurnEnded(ending));
         }
         settled
@@ -618,7 +617,7 @@ impl SessionCore {
             )
             .await;
         self.transport.cancel_permissions().await;
-        self.desk.forget_all();
+        self.permissions.forget_all();
         Some((generation, self.settled_within(generation, bound).await))
     }
 
@@ -703,6 +702,64 @@ impl SessionCore {
     }
 }
 
+/// Runs Turn `generation`: applies its `selection` to the session, then sends its `prompt` and
+/// follows it to its answer. A Turn asked to stop while its Selection is applied stops waiting on
+/// the Provider at once and settles interrupted, never reaching it, so an interrupt finds it
+/// settled and has no process to end.
+async fn run_turn(
+    core: Arc<SessionCore>,
+    generation: u64,
+    selection: AgentSelection,
+    prompt: Vec<OutgoingContent>,
+) {
+    let applied = {
+        let mut slot = core.turn.subscribe();
+        tokio::select! {
+            biased;
+            _ = slot.wait_for(|slot| slot.active != Some(generation) || slot.interrupted) => false,
+            () = core.selection.apply(&core.transport, &selection, core.timings.control) => true,
+        }
+    };
+    if !applied || core.active_turn() != Some(generation) || core.is_interrupted(generation) {
+        core.settle_with(generation, TurnEnding::new(TurnOutcome::Interrupted));
+        return;
+    }
+    let effective = core.selection.effective(&selection);
+    core.mark(SessionMark::Reselected(effective.selection));
+    if !effective.unconfirmed.is_empty() {
+        core.mark(SessionMark::Status(format!(
+            "{} did not say it runs {} as this turn asked",
+            core.name,
+            effective.unconfirmed.join(" and ")
+        )));
+    }
+    let reply = core
+        .transport
+        .send_request(
+            "session/prompt",
+            &PromptParams {
+                session_id: &core.acp_session_id,
+                prompt,
+            },
+            RequestKind::Turn,
+        )
+        .await;
+    match reply {
+        // Followed holding the Session only weakly, so one let go of mid-Turn is not kept
+        // running for an answer that may never come.
+        Ok(reply) => {
+            let weak = Arc::downgrade(&core);
+            drop(core);
+            follow_prompt(weak, generation, reply).await;
+        }
+        // A connection that cannot be written to reports its own end.
+        Err(failure) => {
+            tracing::debug!(provider = %core.name, "ACP Provider was not sent the prompt: {failure}");
+            core.settle_with(generation, TurnEnding::new(TurnOutcome::Unreported));
+        }
+    }
+}
+
 /// Follows Turn `generation`'s `session/prompt` to its answer and settles the Turn as it says,
 /// unless something else settled it first; a Turn asked to stop settles interrupted, whatever
 /// the answer. It holds the Session only weakly, so a Session let go of mid-Turn is not kept
@@ -736,7 +793,7 @@ async fn follow_prompt(core: Weak<SessionCore>, generation: u64, reply: PendingR
             core.availability.forget();
             TurnEnding::new(TurnOutcome::Failed(format!(
                 "{} is not signed in: {}",
-                core.name, core.sign_in.fix
+                core.name, core.sign_in_fix
             )))
         }
         Err(failure) => TurnEnding::new(TurnOutcome::Failed(failure.to_string())),
@@ -765,7 +822,7 @@ impl ProviderSession for AcpSession {
         _has_active_work: bool,
     ) -> ProviderFuture<'_, ProviderPostureApplication> {
         Box::pin(async move {
-            self.core.desk.adopt(&posture)?;
+            self.core.permissions.adopt(&posture)?;
             Ok(ProviderPostureApplication::Applied)
         })
     }
@@ -780,7 +837,7 @@ impl ProviderSession for AcpSession {
     ) -> ProviderFuture<'_, ProviderDecisionDelivery> {
         Box::pin(async move {
             let core = &self.core;
-            let Some(held) = core.desk.take(id) else {
+            let Some(held) = core.permissions.take(id) else {
                 return Err(ProviderError::decision_withdrawn(format!(
                     "{} no longer waits on this approval",
                     core.name
@@ -793,9 +850,13 @@ impl ProviderSession for AcpSession {
                     Reply::Reject
                 }
             };
+            let outcome = reply.outcome(&held.options);
+            // An allowance stands only where the Provider was told to allow: one offered no
+            // option to allow once with is answered `cancelled`, and allows nothing more.
+            let allowed = reply == Reply::Allow && outcome != PermissionOutcome::Cancelled;
             let answered = core
                 .transport
-                .answer_permission(&held.request_id, reply.outcome(&held.options))
+                .answer_permission(&held.request_id, outcome)
                 .await?;
             if !answered {
                 return Err(ProviderError::decision_withdrawn(format!(
@@ -804,9 +865,10 @@ impl ProviderSession for AcpSession {
                 )));
             }
             if decision == Decision::AcceptForSession
+                && allowed
                 && let Some(scope) = held.scope
             {
-                core.desk.allow_for_session(scope);
+                core.permissions.allow_for_session(scope);
             }
             let core = core.clone();
             Ok(ProviderDecisionDelivery::with_follow_up(Box::pin(
@@ -859,7 +921,7 @@ impl ProviderSession for AcpSession {
                 )
                 .await?;
             if let Some(posture) = &input.approval_posture {
-                core.desk.adopt(posture)?;
+                core.permissions.adopt(posture)?;
             }
             let Some(generation) = core.claim_turn() else {
                 return Err(ProviderError::new(format!(
@@ -869,42 +931,10 @@ impl ProviderSession for AcpSession {
             };
             // Ahead of the prompt, so every update it brings falls in the Turn.
             core.mark(SessionMark::TurnBegan(input.selection.clone()));
-            core.tuning
-                .apply(&core.transport, &input.selection, core.timings.control)
-                .await;
-            // A Turn asked to stop while its Selection was applied never reaches the Provider,
-            // nor does one an interrupt that would wait no longer has settled already.
-            if core.active_turn() != Some(generation) {
-                return Ok(());
-            }
-            if core.is_interrupted(generation) {
-                core.settle_with(generation, TurnEnding::new(TurnOutcome::Interrupted));
-                return Ok(());
-            }
-            core.mark(SessionMark::Reselected(
-                core.tuning.effective(&input.selection),
-            ));
-            let reply = core
-                .transport
-                .send_request(
-                    "session/prompt",
-                    &PromptParams {
-                        session_id: &core.acp_session_id,
-                        prompt,
-                    },
-                    RequestKind::Turn,
-                )
-                .await;
-            match reply {
-                Ok(reply) => {
-                    tokio::spawn(follow_prompt(Arc::downgrade(core), generation, reply));
-                    Ok(())
-                }
-                Err(failure) => {
-                    core.settle_with(generation, TurnEnding::new(TurnOutcome::Unreported));
-                    Err(failure.into_error())
-                }
-            }
+            // The Turn runs on its own from here, its Selection applied and then its prompt
+            // sent, so an interrupt reaches it however long the Provider takes over either.
+            tokio::spawn(run_turn(core.clone(), generation, input.selection, prompt));
+            Ok(())
         })
     }
 
@@ -972,8 +1002,8 @@ struct EventSources {
     _process: Arc<ProcessGuard>,
     projection: Arc<StdMutex<Projection>>,
     transport: AcpTransport,
-    desk: Arc<Desk>,
-    tuning: Arc<Tuning>,
+    permissions: Arc<PermissionRequests>,
+    selection: Arc<SelectionApplier>,
 }
 
 /// The Session's events, in the order the Provider said what they come from, each projected as
@@ -1001,11 +1031,7 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                     AcpIncoming::Lost(error) => return Some((Err(error), None)),
                     AcpIncoming::Closed => return None,
                     AcpIncoming::Update(notification) => {
-                        let reselects = matches!(
-                            notification.update,
-                            SessionUpdate::ConfigOptionUpdate(_)
-                                | SessionUpdate::CurrentModeUpdate(_)
-                        );
+                        let reselects = notification.update.changes_selection();
                         let mut projection = sources
                             .projection
                             .lock()
@@ -1014,8 +1040,8 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                             projection.update(&notification.session_id, notification.update);
                         // What the session runs under changed: a Turn running is told.
                         if reselects {
-                            let effective = sources.tuning.effective(projection.selection());
-                            events.extend(projection.reselect(effective));
+                            let effective = sources.selection.effective(projection.selection());
+                            events.extend(projection.reselect(effective.selection));
                         }
                         events
                     }
@@ -1031,7 +1057,7 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                             .expect("ACP projection lock is not poisoned")
                             .tool_call_for(&params.tool_call);
                         match sources
-                            .desk
+                            .permissions
                             .handle(request_id.clone(), &call, params.options)
                         {
                             Handling::Answer(outcome) => {

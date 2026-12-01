@@ -11,18 +11,20 @@
 //! Accepting for the session allows once and remembers, for the rest of the Session's life on
 //! this Server, an allowance [`Scope`]d to what was asked: a command's executable, edits apart
 //! from deletions, reads apart from searches, a fetch's host, or one named tool. The allowance
-//! lives in the runtime's memory alone, so it outlasts the Provider's process stopping while the
-//! Session waits idle, and is never written anywhere.
+//! lives in the runtime's memory alone, under the Shaman Session it was given in
+//! ([`SessionMemory`]), so it outlasts the Provider's process stopping while the Session waits
+//! idle, goes with the Session, and is never written anywhere.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::Mutex as StdMutex,
 };
 
 use serde_json::Value;
 
 use super::{
+    memory::SessionMemory,
     projection::tool::{McpTool, command_argument, command_line},
     wire::{
         PermissionOption, PermissionOptionKind, PermissionOutcome, ToolCall, ToolCallContent,
@@ -32,6 +34,7 @@ use super::{
 use crate::{
     protocol::{
         AcpPermissions, Approval, ApprovalId, ApprovalPosture, ApprovalSubject, ProviderId,
+        SessionId,
     },
     provider::{ProviderActivityId, ProviderError},
 };
@@ -193,10 +196,12 @@ pub(super) enum Scope {
     },
 }
 
-/// Words that run whatever follows them, so an allowance of one would allow every command.
-const RUNS_ANOTHER: [&str; 22] = [
+/// Programs that run whatever follows them, by name without any extension, so an allowance of
+/// one would allow every command.
+const RUNS_ANOTHER: [&str; 24] = [
     "sudo",
     "doas",
+    "runas",
     "env",
     "command",
     "exec",
@@ -213,9 +218,10 @@ const RUNS_ANOTHER: [&str; 22] = [
     "dash",
     "ksh",
     "cmd",
-    "cmd.exe",
     "powershell",
     "pwsh",
+    "wsl",
+    "start",
     "busybox",
 ];
 
@@ -226,16 +232,17 @@ pub(super) fn scope(call: &ToolCall) -> Option<Scope> {
         ToolKind::Execute => {
             // The command exactly as it runs, never as it is presented to a reader, which may
             // lift a shell or a change of directory out of it.
-            let command =
-                command_argument(call.raw_input.as_ref()).unwrap_or_else(|| call.title.clone());
-            let command = command.trim();
-            if command.is_empty() {
-                return None;
+            if let Some(command) = command_argument(call.raw_input.as_ref()) {
+                let command = command.trim();
+                return Some(match executable(command) {
+                    Some(executable) => Scope::Executable(executable),
+                    None => Scope::Command(command.to_owned()),
+                });
             }
-            Some(match executable(command) {
-                Some(executable) => Scope::Executable(executable),
-                None => Scope::Command(command.to_owned()),
-            })
+            // A title only describes the command, so its first word stands for nothing: it is
+            // allowed exactly, as the reader saw it.
+            let title = call.title.trim();
+            (!title.is_empty()).then(|| Scope::Command(title.to_owned()))
         }
         ToolKind::Edit | ToolKind::Move => Some(Scope::FileEdits),
         ToolKind::Delete => Some(Scope::FileDeletes),
@@ -266,65 +273,50 @@ pub(super) fn scope(call: &ToolCall) -> Option<Scope> {
 }
 
 /// The executable a command runs, where its first word can safely stand for the whole: one
-/// command, no shell joining another to it or redirecting it, no variable set ahead of it, and
-/// no word that runs whatever follows.
+/// command of plain words — no shell joining another to it, redirecting it or expanding into
+/// it, no quoting or escape whose reading differs between shells, no variable set ahead of it —
+/// whose program does not run whatever follows it.
 fn executable(command: &str) -> Option<String> {
-    if command.contains([';', '&', '|', '<', '>', '`', '\n', '\r']) || command.contains("$(") {
+    if command.contains([
+        ';', '&', '|', '<', '>', '`', '$', '\\', '"', '\'', '\n', '\r',
+    ]) {
         return None;
     }
-    let words = shlex::split(command)?;
-    let first = words.first()?;
-    if first.contains('=') || first.is_empty() {
+    let first = command.split_whitespace().next()?;
+    if first.contains('=') {
         return None;
     }
-    let name = Path::new(first)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(first);
     if RUNS_ANOTHER
         .iter()
-        .any(|runs| name.eq_ignore_ascii_case(runs))
+        .any(|runs| program_name(first).eq_ignore_ascii_case(runs))
     {
         return None;
     }
-    Some(first.clone())
+    Some(first.to_owned())
 }
 
-/// Every Session's allowances on one runtime, by the Provider's session they were given in,
-/// held in memory for as long as the runtime runs and never written anywhere.
-#[derive(Clone, Default)]
-pub(super) struct Allowances(Arc<StdMutex<HashMap<String, HashSet<Scope>>>>);
-
-impl Allowances {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<Scope>>> {
-        self.0.lock().expect("ACP allowance lock is not poisoned")
-    }
-
-    /// Whether the Provider's session `session` has been allowed `scope`.
-    pub(super) fn allows(&self, session: &str, scope: &Scope) -> bool {
-        self.lock()
-            .get(session)
-            .is_some_and(|allowed| allowed.contains(scope))
-    }
-
-    /// Allows `scope` in the Provider's session `session` from now on.
-    pub(super) fn allow(&self, session: &str, scope: Scope) {
-        self.lock()
-            .entry(session.to_owned())
-            .or_default()
-            .insert(scope);
+/// A command's first word as the program it names, on any platform: the last part of a path
+/// split at either kind of separator, without its extension, so `C:/Windows/System32/cmd.exe`
+/// and `/bin/sh` are `cmd` and `sh` wherever the Server runs.
+fn program_name(word: &str) -> &str {
+    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    match file.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => file,
     }
 }
 
 /// One Session's permission requests: the posture they are met with, which changes as the user
 /// changes it, and every one raised as an Approval and not yet decided.
-pub(super) struct Desk {
+pub(super) struct PermissionRequests {
     provider: ProviderId,
-    acp_session_id: String,
+    /// The Shaman Session the requests are made in, whose allowances outlast this process;
+    /// none for a session an Errand opens, which keeps none.
+    session_id: Option<SessionId>,
     execution_directory: PathBuf,
     posture: StdMutex<AcpPermissions>,
     held: StdMutex<HashMap<ApprovalId, Held>>,
-    allowances: Allowances,
+    memory: SessionMemory,
 }
 
 /// A request raised as an Approval: what answers it, and what accepting it for the session would
@@ -346,27 +338,27 @@ pub(super) enum Handling {
     },
 }
 
-impl Desk {
+impl PermissionRequests {
     pub(super) fn new(
         provider: ProviderId,
-        acp_session_id: String,
+        session_id: Option<SessionId>,
         execution_directory: PathBuf,
         posture: Option<&ApprovalPosture>,
-        allowances: Allowances,
+        memory: SessionMemory,
     ) -> Self {
-        let desk = Self {
+        let requests = Self {
             provider,
-            acp_session_id,
+            session_id,
             execution_directory,
             posture: StdMutex::new(AcpPermissions::default()),
             held: StdMutex::new(HashMap::new()),
-            allowances,
+            memory,
         };
         if let Some(posture) = posture {
             // A posture of another Provider's governs nothing here; this one asks.
-            let _ = desk.adopt(posture);
+            let _ = requests.adopt(posture);
         }
-        desk
+        requests
     }
 
     fn held(&self) -> std::sync::MutexGuard<'_, HashMap<ApprovalId, Held>> {
@@ -408,9 +400,8 @@ impl Desk {
             return Handling::Answer(reply.outcome(&options));
         }
         let scope = scope(call);
-        if scope
-            .as_ref()
-            .is_some_and(|scope| self.allowances.allows(&self.acp_session_id, scope))
+        if let (Some(session_id), Some(scope)) = (self.session_id, &scope)
+            && self.memory.allows(session_id, scope)
         {
             return Handling::Answer(Reply::Allow.outcome(&options));
         }
@@ -445,9 +436,12 @@ impl Desk {
         self.held().clear();
     }
 
-    /// Allows `scope` for the rest of the Session's life on this Server.
+    /// Allows `scope` for the rest of the Session's life on this Server, where the requests are
+    /// a Session's at all.
     pub(super) fn allow_for_session(&self, scope: Scope) {
-        self.allowances.allow(&self.acp_session_id, scope);
+        if let Some(session_id) = self.session_id {
+            self.memory.allow(session_id, scope);
+        }
     }
 }
 
@@ -623,6 +617,49 @@ mod tests {
     }
 
     #[test]
+    fn a_command_known_only_by_its_title_is_allowed_exactly_never_by_its_first_word() {
+        assert_eq!(
+            scope_of(json!({ "toolCallId": "c", "kind": "execute", "title": "Run cargo test" })),
+            Some(Scope::Command("Run cargo test".to_owned())),
+            "a title's first word stands for nothing"
+        );
+    }
+
+    /// Every spelling of a program that runs whatever follows it, Windows' and Unix's alike, is
+    /// read the same wherever the Server runs.
+    #[test]
+    fn a_program_running_another_is_never_allowed_by_name_however_it_is_spelled() {
+        for command in [
+            "powershell.exe -Command Remove-Item x",
+            "PowerShell -Command x",
+            "pwsh.exe -c x",
+            "bash.exe -lc x",
+            "sh.exe x",
+            "CMD.EXE /c del x",
+            "C:/Windows/System32/cmd.exe /c del x",
+            "C:\\Windows\\System32\\cmd.exe /c del x",
+            "/usr/bin/env make",
+            "/bin/sh x",
+            "wsl rm -rf x",
+            "sudo.exe make",
+        ] {
+            assert_eq!(
+                scope_of(json!({ "toolCallId": "c", "kind": "execute",
+                                 "rawInput": { "command": command } })),
+                Some(Scope::Command(command.to_owned())),
+                "{command} is allowed exactly"
+            );
+        }
+        assert_eq!(program_name("C:\\Tools\\git.exe"), "git");
+        assert_eq!(program_name("/usr/bin/python3"), "python3");
+        assert_eq!(
+            scope_of(json!({ "toolCallId": "c", "kind": "execute",
+                             "rawInput": { "command": "git.exe status" } })),
+            Some(Scope::Executable("git.exe".to_owned()))
+        );
+    }
+
+    #[test]
     fn accepting_for_the_session_is_scoped_by_what_was_asked() {
         let of_kind = |kind: &str| scope_of(json!({ "toolCallId": "c", "kind": kind }));
         assert_eq!(of_kind("edit"), Some(Scope::FileEdits));
@@ -661,15 +698,5 @@ mod tests {
                 name: "lookup".to_owned()
             })
         );
-    }
-
-    #[test]
-    fn allowances_are_kept_for_each_session_apart() {
-        let allowances = Allowances::default();
-        allowances.allow("one", Scope::Reads);
-
-        assert!(allowances.allows("one", &Scope::Reads));
-        assert!(!allowances.allows("one", &Scope::Searches));
-        assert!(!allowances.allows("two", &Scope::Reads));
     }
 }
