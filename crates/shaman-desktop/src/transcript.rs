@@ -481,6 +481,7 @@ fn transcript(
             None,
             show_subagents,
             Some((session, indicator_selected, count)),
+            window.platform,
             &kit,
         ));
     }
@@ -498,7 +499,16 @@ pub(crate) fn working_indicator(
     interrupting: Option<String>,
     k: &Kit,
 ) -> El {
-    working_indicator_row(indicator, None, now, interrupting, false, None, k)
+    working_indicator_row(
+        indicator,
+        None,
+        now,
+        interrupting,
+        false,
+        None,
+        crate::platform::Platform::current(),
+        k,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,6 +519,7 @@ fn working_indicator_row(
     interrupting: Option<String>,
     show_subagents: bool,
     transcript_row: Option<(&SessionReference, bool, usize)>,
+    platform: crate::platform::Platform,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -537,6 +548,11 @@ fn working_indicator_row(
     } else {
         mark(WorkStanding::Running, k).0
     };
+    let label_color = if stilled {
+        c.text_muted
+    } else {
+        theme::role(k, StatusRole::Info)
+    };
     let mut line = row()
         .key(WORKING_INDICATOR)
         .w_full()
@@ -552,8 +568,8 @@ fn working_indicator_row(
         .child(
             text(label.into_owned())
                 .key(format!("{WORKING_INDICATOR}-label"))
-                .font(k.ty.small_medium)
-                .color(c.text_base),
+                .font(k.ty.ui_medium)
+                .color(label_color),
         );
     line = if let Some((session, is_selected, row_count)) = transcript_row {
         focusable_row(
@@ -571,19 +587,31 @@ fn working_indicator_row(
         line = line.child(
             text(said.join(" · "))
                 .key(format!("{WORKING_INDICATOR}-detail"))
-                .font(k.ty.small)
+                .font(k.ty.ui)
                 .color(c.text_muted)
                 .truncate()
                 .min_w(0.0),
         );
     }
     if show_subagents {
-        line = line.child(
+        let down_hint = crate::chords::format_chord(
+            platform,
+            crate::chords::bare_chord(shaman_client_model::chord::Key::Down),
+        );
+        line = line.child(el().grow(1.0)).child(
             Button::new(crate::subagent::SUBAGENTS_LABEL)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .label_with(crate::chords::button_label_with_key(
+                    crate::subagent::SUBAGENTS_LABEL,
+                    down_hint,
+                ))
                 .on_press(|window: &mut Window| {
-                    window.open_subagent_picker();
+                    if window.model.subagent_picker().is_open() {
+                        window.close_subagent_picker();
+                    } else {
+                        window.open_subagent_picker();
+                    }
                 })
                 .build(k)
                 .key(WORKING_INDICATOR_SUBAGENTS)

@@ -12,7 +12,7 @@
 //!   its row or `X` without asking first.
 
 use rune::{Chord, El, Key, KeyEvent, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
 use shaman_client_model::status::{StatusRole, WorkStanding};
@@ -49,8 +49,7 @@ pub(crate) const SUBAGENT_BAR_BACK_KEY: &str = "subagent-bar-back";
 /// Element keys for the docked Subagent Picker.
 pub(crate) const SUBAGENT_PICKER_KEY: &str = "subagent-picker";
 pub(crate) const SUBAGENT_PICKER_HEADER_KEY: &str = "subagent-picker-header";
-pub(crate) const SUBAGENT_PICKER_CLOSE_KEY: &str = "subagent-picker-close";
-pub(crate) const SUBAGENT_PICKER_FOOTER_KEY: &str = "subagent-picker-footer";
+pub(crate) const SUBAGENT_PICKER_HINTS_KEY: &str = "subagent-picker-hints";
 
 /// Shared user-visible words.
 pub(crate) const NEEDS_INTERVENTION: &str = "Needs intervention";
@@ -183,11 +182,15 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         let down_hint = format_chord(window.platform, bare_chord(ModelKey::Down));
         actions = actions.child(
             Button::new(SUBAGENTS_LABEL)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .label_with(button_label_with_key(SUBAGENTS_LABEL, down_hint))
                 .on_press(|window: &mut Window| {
-                    window.open_subagent_picker();
+                    if window.model.subagent_picker().is_open() {
+                        window.close_subagent_picker();
+                    } else {
+                        window.open_subagent_picker();
+                    }
                 })
                 .build(kit)
                 .key(SUBAGENT_BAR_SUBAGENTS_KEY),
@@ -210,7 +213,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     actions = actions.child(
         Button::new(BACK_LABEL)
-            .variant(ButtonVariant::Outline)
+            .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .label_with(button_label_with_key(BACK_LABEL, esc_hint))
             .on_press(|window: &mut Window| {
@@ -227,11 +230,11 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         .focusable(true)
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(10.0)
+        .h(48.0)
+        .px(14.0)
         .gap(12.0)
         .center_y()
-        .radius(10.0)
+        .radius(kit.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .on_focus_within_change(|window: &mut Window, within: bool, _| {
@@ -305,37 +308,31 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         SUBAGENTS_LABEL
     };
 
+    let selected_stoppable = selected
+        .and_then(|sel| rows.iter().find(|r| r.session == *sel))
+        .is_some_and(SubagentPickerRow::stoppable);
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
     let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
-    let close_btn = IconButton::new(kit.glyph.close)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .label("Close")
-        .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-            window.close_subagent_picker();
-            window.focus_main_foot(tx);
-        })
-        .build(kit)
-        .key(SUBAGENT_PICKER_CLOSE_KEY)
-        .help(tooltip_with_chord("Close", &esc_hint))
-        .shortcut_hint(esc_hint.clone());
+    let hints_text = if selected_stoppable {
+        format!("{enter_hint} open · x stop · {esc_hint} close")
+    } else {
+        format!("{enter_hint} open · {esc_hint} close")
+    };
     let header = row()
         .key(SUBAGENT_PICKER_HEADER_KEY)
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
+        .px(4.0)
+        .pb(2.0)
+        .justify_between()
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_muted)
-        .child(text(heading).font(kit.ty.small_medium).color(c.text_base))
+        .child(text(heading).font(kit.ty.small_medium).color(c.text_muted))
         .child(
-            text(rows.len().to_string())
+            text(hints_text)
+                .key(SUBAGENT_PICKER_HINTS_KEY)
                 .font(kit.ty.small)
                 .color(c.text_faint),
-        )
-        .child(el().grow(1.0))
-        .child(close_btn);
+        );
 
     let mut list = col()
         .key("subagent-picker-list")
@@ -343,31 +340,11 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         .min_w(0.0)
         .max_h(260.0)
         .scroll(ScrollSpec::default())
-        .padding(4.0)
         .gap(2.0);
     for entry in &rows {
         let is_selected = selected == Some(&entry.session);
         list = list.child(picker_row(entry, is_selected, window, kit));
     }
-
-    let selected_stoppable = selected
-        .and_then(|sel| rows.iter().find(|r| r.session == *sel))
-        .is_some_and(SubagentPickerRow::stoppable);
-    let up_hint = format_chord(window.platform, bare_chord(ModelKey::Up));
-    let down_hint = format_chord(window.platform, bare_chord(ModelKey::Down));
-    let footer_text = if selected_stoppable {
-        format!("{up_hint}{down_hint} move · {enter_hint} open · X stop · {esc_hint} close")
-    } else {
-        format!("{up_hint}{down_hint} move · {enter_hint} open · {esc_hint} close")
-    };
-    let footer = row()
-        .key(SUBAGENT_PICKER_FOOTER_KEY)
-        .w_full()
-        .min_w(0.0)
-        .px(10.0)
-        .py(5.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(text(footer_text).font(kit.ty.small).color(c.text_faint));
 
     Some(
         col()
@@ -377,26 +354,27 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
             .focusable(true)
             .w_full()
             .min_w(0.0)
-            .radius(10.0)
+            .padding(8.0)
+            .gap(2.0)
+            .radius(kit.radius.lg)
             .fill(c.layer_01)
             .border(1.0, c.border_base)
             .on_key_preview(handle_picker_key)
             .on_key(|_: &mut Window, _, _| false)
             .child(header)
-            .child(list)
-            .child(footer),
+            .child(list),
     )
 }
 
-/// One row of the Subagent Picker: tree guides, working Marker, details, and a
-/// sibling Stop button where stoppable.
+/// One row of the Subagent Picker: depth indent, working Marker, dimmed
+/// metadata, bright title, and a Stop button where stoppable.
 fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit: &Kit) -> El {
     let c = &kit.c;
     let row_key = picker_row_key(&entry.session);
-    let guides = entry.guides();
     let (spinner, _) = mark(WorkStanding::Running, kit);
+    let indent = 6.0 + entry.depth() as f32 * 16.0;
 
-    let (accessible_label, mut details) = match &entry.kind {
+    let (accessible_label, details) = match &entry.kind {
         SubagentPickerRowKind::Subagent {
             name,
             title,
@@ -404,36 +382,34 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             needs_intervention,
             ..
         } => {
-            let mut line = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
-                text(name.clone())
-                    .font(kit.ty.small_medium)
-                    .color(c.text_base),
-            );
-            if let Some(model) = model {
-                line = line
-                    .child(
-                        text("·")
-                            .font(kit.ty.small)
-                            .color(c.text_faint)
-                            .a11y_hidden(),
-                    )
-                    .child(text(model.clone()).font(kit.ty.small).color(c.text_muted));
-            }
+            let meta = match model {
+                Some(model) => format!("{name} · {model}"),
+                None => name.clone(),
+            };
+            let mut line = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(spinner)
+                .child(text(meta).font(kit.ty.small).color(c.text_faint));
             if !title.is_empty() {
                 line = line.child(
-                    text(title.clone())
-                        .font(kit.ty.small)
-                        .color(c.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
+                    row().grow(1.0).min_w(0.0).child(
+                        text(title.clone())
+                            .font(kit.ty.ui)
+                            .color(c.text_base)
+                            .truncate(),
+                    ),
                 );
+            } else {
+                line = line.child(el().grow(1.0));
             }
             if *needs_intervention {
                 line = line.child(
                     text(NEEDS_INTERVENTION)
                         .key(picker_intervention_key(&entry.session))
-                        .font(kit.ty.small_medium)
+                        .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning)),
                 );
             }
@@ -455,53 +431,55 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             needs_intervention,
             ..
         } => {
-            let mut line = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
+            let mut line = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(spinner);
+            let mut meta = row().gap(5.0).center_y();
             if let Some(remote) = remote {
                 let remote_glyph = crate::sessions::remote_icon(window, remote);
-                line = line
-                    .child(icons::glyph(remote_glyph, 11.0, c.icon_muted))
-                    .child(text(remote.clone()).font(kit.ty.small).color(c.text_muted))
+                meta = meta
+                    .child(icons::glyph(remote_glyph, 11.0, c.text_faint))
                     .child(
-                        text("·")
+                        text(format!("{remote} ·"))
                             .font(kit.ty.small)
-                            .color(c.text_faint)
-                            .a11y_hidden(),
+                            .color(c.text_faint),
                     );
             }
             if !workspace_name.is_empty() {
-                line = line
-                    .child(icons::glyph(*workspace_icon, 11.0, c.icon_muted))
+                meta = meta
+                    .child(icons::glyph(*workspace_icon, 11.0, c.text_faint))
                     .child(
-                        text(workspace_name.clone())
-                            .font(kit.ty.small)
-                            .color(c.text_muted),
+                        text(match model {
+                            Some(model) => format!("{workspace_name} · {model}"),
+                            None => workspace_name.clone(),
+                        })
+                        .font(kit.ty.small)
+                        .color(c.text_faint),
                     );
+            } else if let Some(model) = model {
+                meta = meta.child(text(model.clone()).font(kit.ty.small).color(c.text_faint));
             }
-            if let Some(model) = model {
-                line = line
-                    .child(
-                        text("·")
-                            .font(kit.ty.small)
-                            .color(c.text_faint)
-                            .a11y_hidden(),
-                    )
-                    .child(text(model.clone()).font(kit.ty.small).color(c.text_muted));
-            }
+            line = line.child(meta);
             if !title.is_empty() {
                 line = line.child(
-                    text(title.clone())
-                        .font(kit.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
+                    row().grow(1.0).min_w(0.0).child(
+                        text(title.clone())
+                            .font(kit.ty.ui)
+                            .color(c.text_base)
+                            .truncate(),
+                    ),
                 );
+            } else {
+                line = line.child(el().grow(1.0));
             }
             if *needs_intervention {
                 line = line.child(
                     text(NEEDS_INTERVENTION)
                         .key(picker_intervention_key(&entry.session))
-                        .font(kit.ty.small_medium)
+                        .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning)),
                 );
             }
@@ -514,31 +492,16 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
         }
     };
 
-    details = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(guides)
-                .font(kit.ty.mono)
-                .color(c.text_faint)
-                .nowrap()
-                .a11y_hidden(),
-        )
-        .child(spinner)
-        .child(details);
-
     let open_target = entry.session.clone();
     let hover_target = entry.session.clone();
-    let mut main_area = kit
+    let main_area = kit
         .interactive(
             row()
                 .grow(1.0)
                 .min_w(0.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(kit.radius.sm)
+                .h(30.0)
+                .pl(indent)
+                .pr(4.0)
                 .center_y()
                 .child(details),
         )
@@ -558,24 +521,27 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
                     .select(hover_target.clone());
             }
         });
-    if is_selected {
-        main_area = main_area.fill(c.layer_03);
-    }
 
     let mut container = row()
         .w_full()
         .min_w(0.0)
+        .h(30.0)
+        .pr(4.0)
         .gap(4.0)
         .center_y()
+        .radius(kit.radius.sm)
         .child(main_area);
+    if is_selected {
+        container = container.fill(c.layer_03);
+    }
 
     if entry.offers_stop() {
         let stop_target = entry.session.clone();
         let stop_btn = Button::new(format!("{STOP_LABEL} {accessible_label}"))
-            .variant(ButtonVariant::GhostMuted)
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(entry.stop_disabled())
-            .label_with(|font, ink| text(STOP_LABEL).font(font).color(ink))
+            .label_with(button_label_with_key(STOP_LABEL, "X"))
             .on_press(move |window: &mut Window| {
                 window.stop_subagent(stop_target.clone());
             })

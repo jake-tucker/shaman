@@ -26,8 +26,8 @@ use crate::notice_strip::{NoticeAction, StripNotice, StripNoticeId, StripNoticeK
 use crate::os::Recorded;
 use crate::sessions::key_of;
 use crate::subagent::{
-    SUBAGENT_BAR_BACK_KEY, SUBAGENT_BAR_KEY, SUBAGENT_BAR_SUBAGENTS_KEY, SUBAGENT_PICKER_CLOSE_KEY,
-    SUBAGENT_PICKER_FOOTER_KEY, SUBAGENT_PICKER_KEY,
+    SUBAGENT_BAR_BACK_KEY, SUBAGENT_BAR_KEY, SUBAGENT_BAR_SUBAGENTS_KEY, SUBAGENT_PICKER_HINTS_KEY,
+    SUBAGENT_PICKER_KEY,
 };
 use crate::testing::{
     Opened, Opening, answered, asked, element, find, hand, land, pose, press, running, server,
@@ -1266,18 +1266,14 @@ fn tooltips_and_buttons_print_each_platforms_formatted_key_from_one_formatter() 
         assert_eq!(text_of(&rt, SUBAGENT_BAR_BACK_KEY), "Back\nEsc");
         send_key(&mut rt, RuneKey::Down, BARE);
         assert!(find(&rt, SUBAGENT_PICKER_KEY).is_some());
-        assert_eq!(
-            element(&rt, SUBAGENT_PICKER_CLOSE_KEY).help.as_deref(),
-            Some("Close  Esc")
-        );
         let expected_enter = match platform {
             Platform::Mac => "↩",
             Platform::Windows | Platform::Linux => "Enter",
         };
         assert_eq!(
-            text_of(&rt, SUBAGENT_PICKER_FOOTER_KEY),
-            format!("↑↓ move · {expected_enter} open · X stop · Esc close"),
-            "{platform:?}: Subagent Picker footer uses unified key formatter"
+            text_of(&rt, SUBAGENT_PICKER_HINTS_KEY),
+            format!("{expected_enter} open · x stop · Esc close"),
+            "{platform:?}: Subagent Picker inline hints use unified key formatter"
         );
         send_key(&mut rt, RuneKey::Escape, BARE);
 
