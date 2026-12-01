@@ -1313,6 +1313,174 @@ pub(crate) const SCENES: &[Scene] = &[
         w.settings.narrow_preview = true;
         w.settings.pose_open();
     }),
+    // ---- Throwaway prototype scenes for #916 (Map #904: desktop ACP Providers Settings) ----
+    ("proto-acp-a-providers", |w| {
+        working(w, Platform::current());
+        let _ = w.model.apply(fixtures::settings_event(|settings| {
+            settings.sidebar.row_density = SidebarRowDensity::Balanced;
+            settings.sidekick.hide_subsessions = false;
+        }));
+        w.prototype_acp = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+    }),
+    ("proto-acp-a-shadowed", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.selected_provider_id = "goose".to_owned();
+        p.drain_notice =
+            Some("Saved. 1 active turn is draining on the previous configuration.".to_owned());
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-a-unavailable", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.selected_provider_id = "gemini".to_owned();
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-a-registry", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::Registry;
+        p.registry.stale_offline = true;
+        if let Some(aug) = p.registry.entries.iter_mut().find(|e| e.id == "augment") {
+            aug.installing = true;
+        }
+        p.registry.selected_id = "qwen-code".to_owned();
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-a-quarantine", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::Registry;
+        p.registry.selected_id = "sketchy-acp".to_owned();
+        p.registry.quarantine_confirming = true;
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-a-manual", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        let goose = p
+            .providers
+            .iter()
+            .find(|pr| pr.id == "goose")
+            .cloned()
+            .expect("goose fixture");
+        let mut form = crate::prototype_acp_providers::ProtoManualFormState::for_provider(&goose);
+        if let Some(first) = form.env.first_mut() {
+            first.revealed = true;
+        }
+        form.conflict_error = Some(
+            "409 Conflict — an install or update is already running for this provider ID."
+                .to_owned(),
+        );
+        p.manual_form = form;
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::ManualForm;
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-a-confirm", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.confirm_dialog = Some(crate::prototype_acp_providers::ProtoConfirmDialog {
+            provider_id: "opencode".to_owned(),
+            provider_name: "OpenCode".to_owned(),
+            is_uninstall: true,
+            reverts_to: None,
+            conflict_409: Some(
+                "409 Conflict — stop the working session using OpenCode before uninstalling it."
+                    .to_owned(),
+            ),
+        });
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-b-providers", |w| {
+        working(w, Platform::current());
+        w.prototype_acp = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::B,
+        );
+    }),
+    ("proto-acp-b-registry", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::B,
+        );
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::Registry;
+        p.registry.stale_offline = true;
+        p.registry.selected_id = "augment".to_owned();
+        if let Some(aug) = p.registry.entries.iter_mut().find(|e| e.id == "augment") {
+            aug.installing = true;
+        }
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-b-manual", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::B,
+        );
+        let goose = p
+            .providers
+            .iter()
+            .find(|pr| pr.id == "goose")
+            .cloned()
+            .expect("goose fixture");
+        p.manual_form = crate::prototype_acp_providers::ProtoManualFormState::for_provider(&goose);
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::ManualForm;
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-c-providers", |w| {
+        working(w, Platform::current());
+        w.prototype_acp = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::C,
+        );
+    }),
+    ("proto-acp-c-registry", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::C,
+        );
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::Registry;
+        p.registry.selected_id = "augment".to_owned();
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-c-manual", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::C,
+        );
+        let mut form = crate::prototype_acp_providers::ProtoManualFormState::for_create();
+        form.id = rune::TextEdit::new("codex");
+        form.command = rune::TextEdit::new("./relative/agent");
+        form.env.push(crate::prototype_acp_providers::ProtoEnvRow {
+            key: rune::TextEdit::new("LD_PRELOAD"),
+            value: rune::TextEdit::new("/tmp/hook.so"),
+            revealed: false,
+        });
+        form.validation_shown = true;
+        p.manual_form = form;
+        p.subview = crate::prototype_acp_providers::ProvidersSubview::ManualForm;
+        w.prototype_acp = p;
+    }),
+    ("proto-acp-narrow", |w| {
+        working(w, Platform::current());
+        let mut p = crate::prototype_acp_providers::ProtoAcpState::pose(
+            crate::prototype_acp_providers::ProtoVariant::A,
+        );
+        p.narrow_preview = true;
+        p.selected_provider_id = "goose".to_owned();
+        w.prototype_acp = p;
+    }),
     // Rename dialog open over the open Session, with character count and "Derive a title" offered.
     ("rename-dialog", |w| {
         working(w, Platform::current());

@@ -724,6 +724,54 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Builds the General Client Settings rows list so debug prototypes can embed the real General tab.
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn general_rows_el(window: &Window, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
+    let groups = grouped_rows(window.settings.schema);
+    let total_rows: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
+    let selected = if total_rows == 0 {
+        0
+    } else {
+        window.settings.selected.min(total_rows - 1)
+    };
+    let mut rows_col = col()
+        .key("proto-general-rows")
+        .role("listbox")
+        .label("Settings")
+        .focus_group()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(2.0)
+        .on_key(list_key);
+
+    for (group_idx, (group, entries)) in groups.into_iter().enumerate() {
+        let heading = text(group_heading(group))
+            .key(format!("proto-{}", group_key(group)))
+            .role("heading")
+            .level(2)
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .px(8.0)
+            .pt(if group_idx == 0 { 4.0 } else { 14.0 })
+            .pb(4.0);
+        rows_col = rows_col.child(heading);
+        for (row_idx, descriptor) in entries {
+            rows_col = rows_col.child(setting_row(
+                window,
+                descriptor,
+                row_idx,
+                total_rows,
+                row_idx == selected,
+                stacked,
+                kit,
+            ));
+        }
+    }
+    rows_col
+}
+
 /// Draws the settings modal sheet over a scrim into `layer` when open.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if !window.settings.open {

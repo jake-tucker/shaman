@@ -132,6 +132,9 @@ pub(crate) struct Window {
     /// What the window holds of the desktop app's settings view: whether the sheet is open, which row holds focus, and
     /// any optimistic in-flight edits or save failures.
     pub(crate) settings: crate::settings::SettingsView,
+    /// Throwaway prototype state for #916 (desktop ACP Providers Settings, Registry browser, and manual ACP form).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) prototype_acp: crate::prototype_acp_providers::ProtoAcpState,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
@@ -266,6 +269,8 @@ impl Window {
             dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
+            #[cfg(any(debug_assertions, test))]
+            prototype_acp: crate::prototype_acp_providers::ProtoAcpState::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
@@ -312,12 +317,17 @@ impl Window {
     /// Session/Icon dialog, the settings view, the picture viewer, or the Command Palette) currently stands over the
     /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        let proto_open = self.prototype_acp.open;
+        #[cfg(not(any(debug_assertions, test)))]
+        let proto_open = false;
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
             || self.dialogs.is_open()
             || self.settings.is_open()
+            || proto_open
             || self.viewer_open()
             || self.model.command_palette().is_open()
     }
@@ -697,6 +707,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pickers::view(window, kit, &mut layer);
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
+            #[cfg(any(debug_assertions, test))]
+            crate::prototype_acp_providers::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
