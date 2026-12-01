@@ -28,7 +28,7 @@ use tokio::{
 
 use super::{
     AcpProvider, AcpTimings, Availability, default_selection,
-    projection::{Projection, SessionMark, TurnEnding, TurnOutcome},
+    projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
     setup_failure, sign_in_fix,
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
     wire::{
@@ -49,15 +49,18 @@ use crate::{
 };
 
 /// What Shaman keeps to carry a Session's conversation into the Provider's next process: the
-/// Provider's own session, the directory it was opened in, and whether the Provider could carry
-/// it at all, which decides what that next process is asked.
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Provider's own session, the directory it was opened in, whether the Provider could carry it
+/// at all, which decides what that next process is asked, and the running total of its cost.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct AcpResumeState {
     pub(super) acp_session_id: String,
     /// Kept, not yet read: ACP fixes a session's `cwd` when it opens, and the Move gate an ACP
     /// Provider's `supports_move` will close is what compares it.
     pub(super) cwd: String,
     pub(super) resumable: bool,
+    /// The cost the Provider has reported over its session, where it has reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) cost: Option<CarriedCost>,
 }
 
 /// Launches the Provider and agrees protocol 1 with it, without opening a session, to learn that
@@ -186,8 +189,12 @@ pub(super) async fn start(
     .await?;
     let capabilities = handshake(&transport, &name, timings).await?;
     let takes_images = capabilities.prompt_capabilities.image;
+    // What the runtime declares follows the latest handshake. A Client reads it with the
+    // catalog, which no runtime can ask to be published again, so one whose handshake differs
+    // from the probe's is told at the next catalog read; until then this Session still refuses
+    // a Prompt carrying an image it does not take, and sends one it does.
     image_attachments.store(takes_images, Ordering::Release);
-    let acp_session_id = match stored {
+    let (acp_session_id, cost) = match stored {
         Some(stored) => {
             restore(
                 &transport,
@@ -198,25 +205,26 @@ pub(super) async fn start(
                 timings,
             )
             .await?;
-            stored.acp_session_id
+            (stored.acp_session_id, stored.cost)
         }
-        None => open(&transport, &name, &cwd, timings).await?,
+        None => (open(&transport, &name, &cwd, timings).await?, None),
     };
     let resumable = capabilities.can_resume();
+    let resume = AcpResumeState {
+        acp_session_id: acp_session_id.clone(),
+        cwd,
+        resumable,
+        cost,
+    };
     let resume_state = ProviderResumeState::new(
-        serde_json::to_value(AcpResumeState {
-            acp_session_id: acp_session_id.clone(),
-            cwd,
-            resumable,
-        })
-        .expect("ACP Resume State serializes"),
+        serde_json::to_value(&resume).expect("ACP Resume State serializes"),
     );
 
     let (turn, _) = watch::channel(TurnSlot::default());
     let projection = Arc::new(StdMutex::new(Projection::new(
         name.clone(),
         provider.id.as_str(),
-        acp_session_id.clone(),
+        resume,
         default_selection(&provider.id),
     )));
     let core = Arc::new(SessionCore {
@@ -662,17 +670,21 @@ impl ProviderSession for AcpSession {
             let core = &self.core;
             let Some((generation, settled)) = core.cancel_turn(core.timings.interrupt).await else {
                 // A Continuation the Provider began compacting runs no `session/prompt` to cancel:
-                // it settles interrupted, and the compaction goes on unrecorded.
-                if core
+                // it settles interrupted, and the compaction goes on unrecorded. The mark goes in
+                // line whatever the projection has read so far, so one whose start the Provider
+                // sent before this interrupt is interrupted as it is published, even where the
+                // projection has yet to read that start.
+                core.mark(SessionMark::ContinuationInterrupted);
+                let continuing = core
                     .projection
                     .lock()
                     .expect("ACP projection lock is not poisoned")
-                    .is_continuing()
-                {
-                    core.mark(SessionMark::ContinuationInterrupted);
-                    return Ok(ProviderInterruption::Stopped);
-                }
-                return Ok(ProviderInterruption::AlreadyEnded);
+                    .is_continuing();
+                return Ok(if continuing {
+                    ProviderInterruption::Stopped
+                } else {
+                    ProviderInterruption::AlreadyEnded
+                });
             };
             // A Turn that settled after all, between the wait ending and this, has nothing left
             // to end its process for.

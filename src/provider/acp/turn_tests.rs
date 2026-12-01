@@ -17,8 +17,8 @@ use crate::{
     provider::{
         ContextFillReport, MeteredCost, ProviderActivityId, ProviderAttachment,
         ProviderCommandStatus, ProviderEvent, ProviderFileChangeStatus, ProviderInterruption,
-        ProviderRuntime, ProviderToolCallStatus, ReportedDiffBody, ReportedFileDiff, ToolCallInput,
-        ToolCallPictures,
+        ProviderResumeState, ProviderRuntime, ProviderToolCallStatus, ReportedDiffBody,
+        ReportedFileDiff, ToolCallInput, ToolCallPictures,
     },
 };
 
@@ -710,13 +710,39 @@ fn fill(sequence: u64, occupied_tokens: u64, capacity_tokens: Option<u64>) -> Pr
 }
 
 fn costing(usage: Usage, usd: f64) -> ProviderEvent {
+    costing_in(usage, usd, "acp:fake-acp:acp-session")
+}
+
+fn costing_in(usage: Usage, usd: f64, lifetime: &str) -> ProviderEvent {
     ProviderEvent::Usage {
         usage,
         cost: Some(MeteredCost::reported_subtree(
             Cost::from_usd(usd).unwrap(),
-            "acp:fake-acp:acp-session",
+            lifetime,
         )),
         model_shares: Vec::new(),
+    }
+}
+
+/// The Resume State a Session of the fake in `workspace` keeps, with `cost` its running total.
+fn resume_state(workspace: &Workspace, resumable: bool, cost: Option<(u32, f64)>) -> Value {
+    let mut state = json!({
+        "acp_session_id": "acp-session",
+        "cwd": workspace.cwd(),
+        "resumable": resumable,
+    });
+    if let Some((restarts, usd)) = cost {
+        state["cost"] = json!({
+            "restarts": restarts,
+            "nano_usd": Cost::from_usd(usd).unwrap().nano_usd(),
+        });
+    }
+    state
+}
+
+fn resumed(state: Value) -> ProviderEvent {
+    ProviderEvent::ResumeStateChanged {
+        resume_state: ProviderResumeState::new(state),
     }
 }
 
@@ -741,11 +767,15 @@ async fn usage_updates_fill_the_context_and_report_a_running_usd_cost_a_later_tu
                 .then_send(usage_update(1_200, 200_000, Some((0.75, "usd")))),
         );
     let runtime = runtime(&fake, &script);
-    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    let workspace = Workspace::new();
+    let mut opened = open(&runtime, workspace.request(None)).await;
 
     opened.session.start_turn(turn("Go.")).await.unwrap();
     let first = settled(&mut opened).await;
-    let between = next_event(&mut opened.events).await.unwrap().unwrap();
+    let between = [
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+    ];
     opened.session.start_turn(turn("Again.")).await.unwrap();
     let second = settled(&mut opened).await;
 
@@ -753,6 +783,7 @@ async fn usage_updates_fill_the_context_and_report_a_running_usd_cost_a_later_tu
         first,
         vec![
             fill(1, 1_000, Some(200_000)),
+            resumed(resume_state(&workspace, false, Some((0, 0.5)))),
             costing(Usage::default(), 0.5),
             fill(2, 1_100, None),
             fill(3, 1_150, Some(200_000)),
@@ -773,7 +804,10 @@ async fn usage_updates_fill_the_context_and_report_a_running_usd_cost_a_later_tu
     );
     assert_eq!(
         between,
-        fill(4, 1_200, Some(200_000)),
+        [
+            fill(4, 1_200, Some(200_000)),
+            resumed(resume_state(&workspace, false, Some((0, 0.75)))),
+        ],
         "a cost reported between Turns opens nothing"
     );
     assert_eq!(
@@ -978,6 +1012,357 @@ async fn a_compaction_cancelled_settles_with_its_interrupted_turn_and_fails_wher
             },
             ProviderEvent::TurnCompleted,
         ]
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+// --- Output between Turns -----------------------------------------------------------------------
+
+/// Runs a Turn, after which the Provider writes `stray` and then a Context Fill reading, and
+/// another Turn that writes a message: what was written between them opens nothing in either.
+async fn stray_between_turns(stray: Value) {
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(
+            Rule::on("session/prompt")
+                .send(message_chunk("Next."))
+                .result(end_turn()),
+        )
+        .rule(
+            Rule::on("session/prompt")
+                .once()
+                .result(end_turn())
+                .then_send(stray)
+                .then_send(usage_update(10, 100, None)),
+        );
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    assert_eq!(
+        settled(&mut opened).await,
+        vec![ProviderEvent::TurnCompleted]
+    );
+    assert_eq!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        fill(1, 10, Some(100)),
+        "what was written between Turns is passed over"
+    );
+
+    opened.session.start_turn(turn("Again.")).await.unwrap();
+
+    assert_eq!(
+        settled(&mut opened).await,
+        vec![
+            ProviderEvent::AgentMessageStarted,
+            delta("Next."),
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::TurnCompleted,
+        ],
+        "and nothing of it is closed in the next Turn"
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn a_message_chunk_between_turns_is_passed_over() {
+    stray_between_turns(message_chunk("Late words.")).await;
+}
+
+#[tokio::test]
+async fn a_thought_chunk_between_turns_is_passed_over() {
+    stray_between_turns(thought("Late thought.")).await;
+}
+
+#[tokio::test]
+async fn a_tool_call_between_turns_is_passed_over() {
+    stray_between_turns(tool_call(json!({
+        "toolCallId": "late-1", "kind": "other", "title": "Late", "status": "in_progress"
+    })))
+    .await;
+}
+
+// --- Commands, File Changes and interrupts ------------------------------------------------------
+
+#[tokio::test]
+async fn a_command_opened_before_its_arguments_stands_once_they_name_its_command() {
+    let events = one_turn(prompt(
+        Rule::on("session/prompt")
+            .send(message_chunk("Running "))
+            .send(tool_call(json!({
+                "toolCallId": "run-1", "kind": "execute", "title": "Terminal", "status": "pending"
+            })))
+            .send(message_chunk("it."))
+            .send(tool_call_update(json!({
+                "toolCallId": "run-1", "rawInput": { "command": "ls -la" }
+            })))
+            .send(tool_call_update(
+                json!({ "toolCallId": "run-1", "status": "completed" }),
+            ))
+            .result(end_turn()),
+    ))
+    .await;
+
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::AgentMessageStarted,
+            delta("Running "),
+            delta("it."),
+            ProviderEvent::AgentMessageCompleted,
+            ProviderEvent::CommandStarted {
+                activity_id: activity("run-1"),
+                command: "ls -la".to_owned(),
+                cwd: None,
+                read: None,
+            },
+            ProviderEvent::CommandCompleted {
+                activity_id: activity("run-1"),
+                status: ProviderCommandStatus::Completed,
+                exit_status: None,
+            },
+            ProviderEvent::TurnCompleted,
+        ],
+        "a command waiting for its arguments stands nowhere until they come"
+    );
+}
+
+#[tokio::test]
+async fn a_move_naming_two_locations_and_a_diff_creating_a_file_are_the_changes_they_say() {
+    let from = rooted("w/old.rs");
+    let to = rooted("w/new.rs");
+    let created = rooted("w/fresh.rs");
+    let events = one_turn(prompt(
+        Rule::on("session/prompt")
+            .send(tool_call(json!({
+                "toolCallId": "move-1", "kind": "move", "title": "Move old.rs",
+                "status": "completed",
+                "locations": [{ "path": from }, { "path": to }]
+            })))
+            .send(tool_call(json!({
+                "toolCallId": "create-1", "kind": "edit", "title": "Create fresh.rs",
+                "status": "in_progress",
+                "content": [{ "type": "diff", "path": created, "newText": "fn fresh() {}\n" }]
+            })))
+            .send(tool_call_update(
+                json!({ "toolCallId": "create-1", "status": "completed" }),
+            ))
+            .result(end_turn()),
+    ))
+    .await;
+
+    let added = FileChange::Add {
+        path: PathBuf::from(&created),
+    };
+    let whole = vec![ReportedFileDiff {
+        change: added.clone(),
+        body: ReportedDiffBody::WholeText("fn fresh() {}\n".to_owned()),
+    }];
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::FileChangeStarted {
+                activity_id: activity("move-1"),
+                changes: vec![FileChange::Update {
+                    path: PathBuf::from(&from),
+                    moved_to: Some(PathBuf::from(&to)),
+                }],
+            },
+            ProviderEvent::FileChangeCompleted {
+                activity_id: activity("move-1"),
+                status: ProviderFileChangeStatus::Completed,
+                diffs: None,
+            },
+            ProviderEvent::FileChangeStarted {
+                activity_id: activity("create-1"),
+                changes: vec![added],
+            },
+            ProviderEvent::FileChangeProposed {
+                activity_id: activity("create-1"),
+                diffs: whole.clone(),
+            },
+            ProviderEvent::FileChangeCompleted {
+                activity_id: activity("create-1"),
+                status: ProviderFileChangeStatus::Completed,
+                diffs: Some(whole),
+            },
+            ProviderEvent::TurnCompleted,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_interrupt_settles_a_file_change_still_open_keeping_the_diff_it_proposed() {
+    let path = rooted("w/a.rs");
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(
+            Rule::on("session/prompt")
+                .send(tool_call(json!({
+                    "toolCallId": "edit-1", "kind": "edit", "title": "Edit a.rs",
+                    "status": "in_progress",
+                    "content": [{ "type": "diff", "path": path, "oldText": "a\n", "newText": "b\n" }]
+                })))
+                .hold(),
+        )
+        .rule(
+            Rule::on("session/cancel")
+                .answer_held("session/prompt", json!({ "stopReason": "cancelled" })),
+        );
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    let proposed = [
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+    ];
+    assert!(matches!(
+        proposed,
+        [
+            ProviderEvent::FileChangeStarted { .. },
+            ProviderEvent::FileChangeProposed { .. }
+        ]
+    ));
+
+    opened.session.interrupt_turn().await.unwrap();
+
+    assert_eq!(
+        settled(&mut opened).await,
+        vec![
+            ProviderEvent::FileChangeCompleted {
+                activity_id: activity("edit-1"),
+                status: ProviderFileChangeStatus::Interrupted,
+                diffs: None,
+            },
+            ProviderEvent::TurnInterrupted,
+        ],
+        "a change cut off keeps the diff it proposed (ADR-0085)"
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+// --- Cost across processes ----------------------------------------------------------------------
+
+/// Runs one Turn reporting `usd` on a resumable Session begun from `stored`, answering its
+/// events.
+async fn costed_turn(workspace: &Workspace, stored: Option<Value>, usd: f64) -> Vec<ProviderEvent> {
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true })).rule(
+        Rule::on("session/prompt")
+            .send(usage_update(10, 100, Some((usd, "USD"))))
+            .result(end_turn()),
+    );
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(
+        &runtime,
+        workspace.request(stored.map(ProviderResumeState::new)),
+    )
+    .await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    let events = settled(&mut opened).await;
+    opened.session.shutdown().await.expect("the Session stops");
+    events
+}
+
+#[tokio::test]
+async fn a_running_cost_carries_into_the_next_process_and_one_counted_afresh_begins_a_new_lifetime()
+{
+    let workspace = Workspace::new();
+    let first = costed_turn(&workspace, None, 2.0).await;
+    let carried = resume_state(&workspace, true, Some((0, 2.0)));
+    assert_eq!(
+        first,
+        vec![
+            fill(1, 10, Some(100)),
+            resumed(carried.clone()),
+            costing(Usage::default(), 2.0),
+            costing(Usage::default(), 2.0),
+            ProviderEvent::TurnCompleted,
+        ]
+    );
+
+    let going_on = costed_turn(&workspace, Some(carried.clone()), 2.5).await;
+    assert_eq!(
+        going_on[1..3],
+        [
+            resumed(resume_state(&workspace, true, Some((0, 2.5)))),
+            costing(Usage::default(), 2.5),
+        ],
+        "a total going on from the one carried in stays in its lifetime"
+    );
+
+    let afresh = costed_turn(&workspace, Some(carried), 0.5).await;
+    assert_eq!(
+        afresh[1..3],
+        [
+            resumed(resume_state(&workspace, true, Some((1, 0.5)))),
+            costing_in(Usage::default(), 0.5, "acp:fake-acp:acp-session#1"),
+        ],
+        "a first report lower than the total carried in counts afresh, in a lifetime of its own"
+    );
+}
+
+// --- Compactions outlasting their Turn ----------------------------------------------------------
+
+#[tokio::test]
+async fn a_compaction_outlasting_its_turn_settles_with_it_and_its_later_end_is_passed_over() {
+    let fake = Fake::new();
+    let script = prompt(
+        Rule::on("session/prompt")
+            .send(compaction("c1", "in_progress"))
+            .result(end_turn())
+            .then_send(compaction("c1", "completed"))
+            .then_send(usage_update(10, 100, None)),
+    );
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+
+    assert_eq!(
+        settled(&mut opened).await,
+        vec![
+            ProviderEvent::CompactionStarted,
+            ProviderEvent::TurnCompleted
+        ]
+    );
+    assert_eq!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        fill(1, 10, Some(100)),
+        "its end opens no Continuation to record it a second time"
+    );
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+#[tokio::test]
+async fn a_compaction_begun_while_another_runs_is_passed_over_whole() {
+    let fake = Fake::new();
+    let script = prompt(
+        Rule::on("session/prompt")
+            .result(end_turn())
+            .then_send(compaction("c1", "in_progress"))
+            .then_send(compaction("c2", "in_progress"))
+            .then_send(compaction("c2", "completed"))
+            .then_send(compaction("c1", "completed")),
+    );
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn("Go.")).await.unwrap();
+    settled(&mut opened).await;
+
+    assert_eq!(
+        settled(&mut opened).await,
+        vec![
+            ProviderEvent::ContinuationStarted {
+                selection: turn("Go.").selection,
+            },
+            ProviderEvent::CompactionStarted,
+            ProviderEvent::CompactionCompleted {
+                before_tokens: None,
+                after_tokens: None,
+                summary: None,
+            },
+            ProviderEvent::TurnCompleted,
+        ],
+        "the second's end does not settle the first's Continuation"
     );
     opened.session.shutdown().await.expect("the Session stops");
 }

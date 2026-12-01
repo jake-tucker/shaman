@@ -62,7 +62,7 @@ impl Workspace {
         crate::paths::canonical(self.0.path()).expect("canonicalize the workspace")
     }
 
-    fn cwd(&self) -> String {
+    pub(super) fn cwd(&self) -> String {
         self.path().to_str().expect("a UTF-8 workspace").to_owned()
     }
 

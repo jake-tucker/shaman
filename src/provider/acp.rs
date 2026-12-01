@@ -37,7 +37,7 @@ mod transport;
 mod wire;
 
 #[cfg(test)]
-mod fake_provider;
+pub(super) mod fake_provider;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -944,7 +944,6 @@ pub(super) struct ToolCallUpdate {
     pub(super) meta: Option<Value>,
 }
 
-/// One entry of a Tool Call's `content`, by its `type`.
 impl ToolCallUpdate {
     /// A `tool_call` sent again for a call already open, read as an update restating it whole.
     pub(super) fn restating(call: ToolCall) -> Self {
@@ -963,6 +962,7 @@ impl ToolCallUpdate {
     }
 }
 
+/// One entry of a Tool Call's `content`, by its `type`.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ToolCallContent {
     Content {

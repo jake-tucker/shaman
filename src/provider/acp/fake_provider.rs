@@ -4,7 +4,8 @@
 //! The script is a list of [`Rule`]s, each answering the first message of its method that
 //! arrives while it stands: writing lines to stdout first, then answering a request with a
 //! result or an error, or holding it unanswered, optionally answering a request it held
-//! earlier, and then writing lines after its answer, as a Provider reporting between Turns does. Everything the fake reads is appended to a log, beside one opening line saying what
+//! earlier, and then writing lines after its answer, as a Provider reporting between Turns
+//! does. Everything the fake reads is appended to a log, beside one opening line saying what
 //! directory and environment it started in, which is how a test reads what Shaman sent.
 //!
 //! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
@@ -23,14 +24,14 @@ use serde_json::{Value, json};
 const SCRIPT_VAR: &str = "SHAMAN_ACP_FAKE_SCRIPT";
 const LOG_VAR: &str = "SHAMAN_ACP_FAKE_LOG";
 /// A variable a test sets through the Provider's own environment, which the fake reports.
-pub(super) const PROBE_VAR: &str = "SHAMAN_ACP_FAKE_PROBE";
+pub(in crate::provider) const PROBE_VAR: &str = "SHAMAN_ACP_FAKE_PROBE";
 /// The longest a fake lingers after its stdin closes, so one a failing test never ends is gone.
 const LINGER_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a fake ACP Provider does.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub(super) struct Script {
+pub(in crate::provider) struct Script {
     rules: Vec<Rule>,
     /// Lines written as the fake starts, before it reads anything.
     preamble: Vec<Value>,
@@ -40,7 +41,7 @@ pub(super) struct Script {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub(super) struct Rule {
+pub(in crate::provider) struct Rule {
     method: String,
     once: bool,
     send: Vec<Value>,
@@ -54,8 +55,9 @@ pub(super) struct Rule {
 
 impl Script {
     /// A Provider speaking protocol 1 that advertises `capabilities`, opens session
-    /// `acp-session`, and resumes or loads whatever session it is asked to, ahead of whatever `rules` the test adds.
-    pub(super) fn acp(capabilities: Value) -> Self {
+    /// `acp-session`, and resumes or loads whatever session it is asked to, ahead of whatever
+    /// rules the test adds.
+    pub(in crate::provider) fn acp(capabilities: Value) -> Self {
         Self::default()
             .rule(Rule::on("initialize").result(json!({
                 "protocolVersion": 1,
@@ -68,17 +70,17 @@ impl Script {
     }
 
     /// The script with `rule` matched ahead of every rule already in it.
-    pub(super) fn rule(mut self, rule: Rule) -> Self {
+    pub(in crate::provider) fn rule(mut self, rule: Rule) -> Self {
         self.rules.insert(0, rule);
         self
     }
 
-    pub(super) fn preamble(mut self, line: Value) -> Self {
+    pub(in crate::provider) fn preamble(mut self, line: Value) -> Self {
         self.preamble.push(line);
         self
     }
 
-    pub(super) fn linger_after_eof(mut self) -> Self {
+    pub(in crate::provider) fn linger_after_eof(mut self) -> Self {
         self.linger_after_eof = true;
         self
     }
@@ -86,7 +88,7 @@ impl Script {
 
 impl Rule {
     /// Answers `method` with an empty result, as long as the script stands.
-    pub(super) fn on(method: &str) -> Self {
+    pub(in crate::provider) fn on(method: &str) -> Self {
         Self {
             method: method.to_owned(),
             ..Self::default()
@@ -94,59 +96,59 @@ impl Rule {
     }
 
     /// Answers only the first `method` it meets.
-    pub(super) fn once(mut self) -> Self {
+    pub(in crate::provider) fn once(mut self) -> Self {
         self.once = true;
         self
     }
 
     /// Writes `line` before answering: a JSON value as one line, a string as it is.
-    pub(super) fn send(mut self, line: Value) -> Self {
+    pub(in crate::provider) fn send(mut self, line: Value) -> Self {
         self.send.push(line);
         self
     }
 
-    pub(super) fn result(mut self, result: Value) -> Self {
+    pub(in crate::provider) fn result(mut self, result: Value) -> Self {
         self.result = Some(result);
         self
     }
 
-    pub(super) fn error(mut self, code: i64, message: &str) -> Self {
+    pub(in crate::provider) fn error(mut self, code: i64, message: &str) -> Self {
         self.error = Some((code, message.to_owned()));
         self
     }
 
     /// Leaves the request unanswered, for a later rule to answer with [`Self::answer_held`].
-    pub(super) fn hold(mut self) -> Self {
+    pub(in crate::provider) fn hold(mut self) -> Self {
         self.hold = true;
         self
     }
 
     /// Answers the earliest request of `method` held unanswered with `result`.
-    pub(super) fn answer_held(mut self, method: &str, result: Value) -> Self {
+    pub(in crate::provider) fn answer_held(mut self, method: &str, result: Value) -> Self {
         self.answer_held = Some((method.to_owned(), result));
         self
     }
 
     /// Writes `line` after answering, as [`Self::send`] writes one before.
-    pub(super) fn then_send(mut self, line: Value) -> Self {
+    pub(in crate::provider) fn then_send(mut self, line: Value) -> Self {
         self.then_send.push(line);
         self
     }
 
     /// Exits once the rule is done, as a Provider crashing would.
-    pub(super) fn exit(mut self) -> Self {
+    pub(in crate::provider) fn exit(mut self) -> Self {
         self.exit = true;
         self
     }
 }
 
 /// A fake ACP Provider's directory: where its log goes.
-pub(super) struct Fake {
+pub(in crate::provider) struct Fake {
     directory: tempfile::TempDir,
 }
 
 impl Fake {
-    pub(super) fn new() -> Self {
+    pub(in crate::provider) fn new() -> Self {
         Self {
             directory: tempfile::tempdir().expect("create a fake ACP Provider directory"),
         }
@@ -157,7 +159,7 @@ impl Fake {
     }
 
     /// The program, arguments and environment that run `script` as a fake ACP Provider.
-    pub(super) fn invocation(
+    pub(in crate::provider) fn invocation(
         &self,
         script: &Script,
     ) -> (OsString, Vec<OsString>, Vec<(OsString, OsString)>) {
@@ -187,7 +189,7 @@ impl Fake {
     }
 
     /// Everything the fake has logged so far, each line one JSON value.
-    pub(super) fn logged(&self) -> Vec<Value> {
+    pub(in crate::provider) fn logged(&self) -> Vec<Value> {
         std::fs::read_to_string(self.log_path())
             .unwrap_or_default()
             .lines()
@@ -196,7 +198,7 @@ impl Fake {
     }
 
     /// Every message of `method` the fake has read so far.
-    pub(super) fn received(&self, method: &str) -> Vec<Value> {
+    pub(in crate::provider) fn received(&self, method: &str) -> Vec<Value> {
         self.logged()
             .into_iter()
             .filter(|message| message["method"] == method)
@@ -204,7 +206,11 @@ impl Fake {
     }
 
     /// Waits until the fake has logged something `found` matches, answering it.
-    pub(super) async fn wait_for(&self, what: &str, found: impl Fn(&Value) -> bool) -> Value {
+    pub(in crate::provider) async fn wait_for(
+        &self,
+        what: &str,
+        found: impl Fn(&Value) -> bool,
+    ) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(line) = self.logged().into_iter().find(|line| found(line)) {
@@ -220,7 +226,7 @@ impl Fake {
     }
 
     /// The opening line each fake process logged, one for each launch.
-    pub(super) fn launches(&self) -> Vec<Value> {
+    pub(in crate::provider) fn launches(&self) -> Vec<Value> {
         self.logged()
             .into_iter()
             .filter(|line| line.get("started").is_some())
