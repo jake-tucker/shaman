@@ -124,6 +124,7 @@ pub const ACP_PROVIDERS_SINCE: u32 = 128;
 /// (ADR-0093).
 pub const ACP_APPROVAL_POSTURE_SINCE: u32 = 129;
 mod acp_providers;
+mod acp_registry;
 mod attachment;
 mod divided_usage;
 mod pair_back;
@@ -140,6 +141,7 @@ pub use crate::questionnaire::{
     QuestionnaireSubmission,
 };
 pub use acp_providers::*;
+pub use acp_registry::*;
 pub use attachment::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;

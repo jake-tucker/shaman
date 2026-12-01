@@ -185,8 +185,7 @@ impl AcpProvider {
     }
 
     /// The program that launches it.
-    #[cfg(test)]
-    pub(crate) fn command(&self) -> &std::ffi::OsStr {
+    pub fn command(&self) -> &std::ffi::OsStr {
         &self.command
     }
 

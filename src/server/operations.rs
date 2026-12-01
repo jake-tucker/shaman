@@ -63,7 +63,7 @@ use crate::protocol::{
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
     TurnStatus, Workspace,
 };
-use crate::provider::{ProviderOrchestrator, ProviderRegistry, SessionInterruption};
+use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, SessionInterruption};
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
@@ -82,6 +82,7 @@ mod memories;
 mod origins;
 mod provider_detection;
 mod provider_removals;
+mod registry_installs;
 mod remote_entries;
 mod session_moves;
 mod settings;
@@ -97,6 +98,11 @@ pub(crate) use origins::{
 };
 pub(crate) use provider_detection::ProviderDetection;
 pub(crate) use provider_removals::ProviderRemovals;
+#[allow(
+    unused_imports,
+    reason = "the loopback provider routes (#930) answer an uninstall's refusal through this"
+)]
+pub(crate) use registry_installs::UninstallRefusal;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
@@ -451,6 +457,9 @@ pub(crate) struct SessionOperations {
     remotes: RemoteReach,
     /// Where a change of a Setting is written, and everything that adopts it.
     settings_adoption: SettingsAdoption,
+    /// What this machine installed from the ACP Registry, and the Registry
+    /// itself.
+    acp_installs: AcpInstalls,
     /// What discovers the Repositories within the Workspace Roots into the
     /// Workspace Registry behind each listing of it.
     root_discovery: RootDiscovery,
@@ -487,6 +496,7 @@ impl SessionOperations {
         home: Option<PathBuf>,
         remotes: RemoteReach,
         settings_adoption: SettingsAdoption,
+        acp_installs: AcpInstalls,
         root_discovery: RootDiscovery,
         registry_standing: RegistryStanding,
         memories: MemoryStore,
@@ -514,6 +524,7 @@ impl SessionOperations {
             home,
             remotes,
             settings_adoption,
+            acp_installs,
             root_discovery,
             registry_standing,
             workspace_listings: workspace_listings::WorkspaceListings::new(),

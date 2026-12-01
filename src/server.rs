@@ -430,6 +430,10 @@ pub struct ServerTimings {
     /// interval are measured by, and the moment a Sidekick's listing of
     /// Sessions reads auto-settle against.
     pub clock: ServerClock,
+    /// Where the ACP Registry is read from and how long its reads and
+    /// downloads may take; injectable so a test stands a fixture server in
+    /// for it at millisecond scale.
+    pub acp_registry: crate::provider::AcpRegistryAccess,
 }
 
 impl Default for ServerTimings {
@@ -505,6 +509,7 @@ impl Default for ServerTimings {
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
             clock: ServerClock::default(),
+            acp_registry: crate::provider::AcpRegistryAccess::default(),
         }
     }
 }
@@ -722,6 +727,12 @@ impl ServerTimings {
     /// waiting out the default.
     pub fn with_direct_retry_interval(mut self, interval: Duration) -> Self {
         self.direct_retry_interval = interval;
+        self
+    }
+
+    /// Reads the ACP Registry, and downloads from it, as `access` says.
+    pub fn with_acp_registry(mut self, access: crate::provider::AcpRegistryAccess) -> Self {
+        self.acp_registry = access;
         self
     }
 
@@ -1020,6 +1031,10 @@ pub struct RunningServer {
     /// How many outlines of its Session trees this Server has served.
     outlines_served: Arc<std::sync::atomic::AtomicU64>,
     task: JoinHandle<Result<()>>,
+    /// The Server's operations, which a test in the crate performs directly
+    /// where no route yet reaches one.
+    #[cfg(test)]
+    operations: SessionOperations,
 }
 
 /// What a Workspace listing has read behind its answer (ADR 0052).
@@ -1091,6 +1106,11 @@ impl RunningServer {
     }
     pub fn descriptor(&self) -> &RuntimeDescriptor {
         &self.descriptor
+    }
+
+    #[cfg(test)]
+    pub(crate) fn operations(&self) -> &SessionOperations {
+        &self.operations
     }
 
     pub fn session_event_sink(&self) -> SessionEventSink {
@@ -1902,6 +1922,15 @@ async fn start(
         election: Arc::downgrade(&holding),
         stop_record: watch::channel(StopRecordState::Unrecorded).0,
     };
+    // What this machine installed from the ACP Registry is offered before
+    // any Session resumes, and what no install needs any longer is swept now
+    // and as each retired runtime is let go. The Registry itself is read only
+    // when asked for, never here.
+    let acp_installs = crate::provider::AcpInstalls::builder(config.data_dir(), registry.clone())
+        .with_access(timings.acp_registry.clone())
+        .build();
+    acp_installs.adopt_installed();
+    acp_installs.sweep_as_runtimes_are_let_go(provider_shutdown_rx.clone());
     let attachment_store = crate::attachments::AttachmentStore::new(repository.clone());
     // Memories are read and written where a Sidekick asks for them, never
     // loaded here: they are no Session's, so nothing about one is hydrated.
@@ -2167,6 +2196,7 @@ async fn start(
             timings.remote_worktree_timeout,
         ),
         settings_adoption,
+        acp_installs,
         root_discovery.clone(),
         registry_standing.clone(),
         memories,
@@ -2231,6 +2261,8 @@ async fn start(
         .with_clock(timings.clock.clone()),
         provider_shutdown_rx,
     );
+    #[cfg(test)]
+    let tested_operations = operations.clone();
     let state = AppState {
         preparations,
         orphan_checks,
@@ -2449,6 +2481,8 @@ async fn start(
         },
         outlines_served,
         task,
+        #[cfg(test)]
+        operations: tested_operations,
     })
 }
 
