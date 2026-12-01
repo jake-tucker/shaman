@@ -13,7 +13,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
 };
@@ -49,9 +49,7 @@ pub(super) enum AcpIncoming {
     /// A `session/request_permission`, which Shaman holds until it answers it, and which an
     /// interrupt answers `cancelled`.
     PermissionRequested {
-        #[expect(dead_code, reason = "Approvals answer the request it names")]
         request_id: Value,
-        #[expect(dead_code, reason = "Approvals read what it asks")]
         params: RequestPermissionParams,
     },
     /// The Session's own word, placed in line behind what the Provider said before it: where a
@@ -153,10 +151,16 @@ struct TransportState {
     /// replay of a conversation the Transcript already holds.
     restoring: AtomicUsize,
     incoming: mpsc::UnboundedSender<AcpIncoming>,
+    /// Hears each `config_option_update` and `current_mode_update` as it is read, in line with
+    /// the answers around it, so what the session runs under is never read stale.
+    tuning: OnceLock<TuningObserver>,
     /// Shaman ended the connection, so its end is reported as closed rather than lost.
     closed: AtomicBool,
     ended: AtomicBool,
 }
+
+/// What hears a session's config and mode updates as they are read.
+pub(super) type TuningObserver = Box<dyn Fn(&SessionNotification) + Send + Sync>;
 
 impl TransportState {
     /// Takes the request `key` out of those waiting for an answer, ending its suppression of
@@ -339,6 +343,7 @@ impl AcpTransport {
                 cancelling: AtomicBool::new(false),
                 restoring: AtomicUsize::new(0),
                 incoming: incoming_tx,
+                tuning: OnceLock::new(),
                 closed: AtomicBool::new(false),
                 ended: AtomicBool::new(false),
             }),
@@ -435,6 +440,42 @@ impl AcpTransport {
     /// `cancelled` as it arrives, as ACP v1 requires of a client that has sent `session/cancel`.
     pub(super) fn begin_cancel(&self) {
         self.channel.state.cancelling.store(true, Ordering::Release);
+    }
+
+    /// Answers the `session/request_permission` `request_id` names with `outcome`, where it is
+    /// still waiting, answering whether it was: one an interrupt has answered `cancelled`, or
+    /// whose Turn has settled, is answered no more.
+    pub(super) async fn answer_permission(
+        &self,
+        request_id: &Value,
+        outcome: PermissionOutcome,
+    ) -> Result<bool, ProviderError> {
+        let waiting = {
+            let mut permissions = self
+                .channel
+                .state
+                .permissions
+                .lock()
+                .expect("ACP permission lock is not poisoned");
+            let position = permissions.iter().position(|waiting| waiting == request_id);
+            position.map(|position| permissions.remove(position))
+        };
+        let Some(request_id) = waiting else {
+            return Ok(false);
+        };
+        self.channel
+            .write(
+                &OutgoingResponse::new(&request_id, &RequestPermissionResponse { outcome }),
+                "session/request_permission",
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Has `observer` hear each config and mode update as it is read, before it reaches the
+    /// Session; set once.
+    pub(super) fn observe_tuning(&self, observer: TuningObserver) {
+        let _ = self.channel.state.tuning.set(observer);
     }
 
     /// Answers every `session/request_permission` still waiting `cancelled`.
@@ -661,6 +702,13 @@ fn take_notification(method: &str, params: Option<Value>, state: &TransportState
             "passed over a session update replayed while the session was restored"
         );
         return;
+    }
+    if matches!(
+        notification.update,
+        SessionUpdate::ConfigOptionUpdate(_) | SessionUpdate::CurrentModeUpdate(_)
+    ) && let Some(observe) = state.tuning.get()
+    {
+        observe(&notification);
     }
     if let SessionUpdate::Unknown { tag } = &notification.update {
         tracing::warn!(

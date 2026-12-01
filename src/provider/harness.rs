@@ -17,7 +17,7 @@ mod windows_command;
 
 pub(crate) use process::{
     EnvNames, HarnessLink, HarnessSpec, ProcessGuard, ProcessRegistry, ProcessStdio,
-    exit_after_output_ended, run_harness_to_completion, spawn_harness_process,
+    exit_after_output_ended, find_installed, run_harness_to_completion, spawn_harness_process,
     supervise_harness_process,
 };
 pub(crate) use shared::{HarnessConnector, HarnessInvalidator, SharedHarness, SharedHarnessHandle};

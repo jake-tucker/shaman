@@ -34,6 +34,9 @@ use crate::protocol::{AcpLaunch, EffectiveSettings, ProviderId, ProviderSource};
 
 use super::{AcpProvider, AcpRuntime, ProviderRuntime};
 
+/// The directory under a Server's data directory where an ACP Provider is asked about itself.
+pub const ACP_PROBE_DIRECTORY: &str = "acp-probe";
+
 /// Builds the runtime an ACP Provider runs on. Production builds an [`AcpRuntime`]; a test
 /// injects its own, to run at millisecond scale or to stand a double in for the Provider.
 pub type AcpRuntimeFactory = Arc<dyn Fn(AcpProvider) -> Arc<dyn ProviderRuntime> + Send + Sync>;
@@ -179,6 +182,19 @@ impl ProviderRegistry {
         Self::launching_acp_with(
             fixed,
             Arc::new(|provider| Arc::new(AcpRuntime::new(provider))),
+        )
+    }
+
+    /// A registry hosting `fixed`, in that order, which runs each ACP Provider it comes to host
+    /// on an [`AcpRuntime`] asking its Provider about itself in `acp-probe` under `data_dir`, a
+    /// directory that is Shaman's own and holds nothing.
+    pub fn probing_under(fixed: Vec<Arc<dyn ProviderRuntime>>, data_dir: &Path) -> Self {
+        let directory = data_dir.join(ACP_PROBE_DIRECTORY);
+        Self::launching_acp_with(
+            fixed,
+            Arc::new(move |provider| {
+                Arc::new(AcpRuntime::new(provider).with_probe_directory(directory.clone()))
+            }),
         )
     }
 
@@ -580,6 +596,12 @@ fn defined_by_hand(
         );
         return None;
     };
+    let install_fix = super::acp::toolchain_install_fix(id.as_str(), command.as_os_str())
+        .unwrap_or_else(|| {
+            format!(
+                "install it, or correct the command provider.{id}.acp names in Shaman's settings"
+            )
+        });
     Some(
         AcpProvider::new(id.clone(), ProviderSource::Manual, id.as_str(), command)
             .with_args(launch.args.iter().cloned())
@@ -589,9 +611,7 @@ fn defined_by_hand(
                     .variables()
                     .map(|(name, value)| (name.to_owned(), value.to_owned())),
             )
-            .with_install_fix(format!(
-                "install it, or correct the command provider.{id}.acp names in Shaman's settings"
-            )),
+            .with_install_fix(install_fix),
     )
 }
 

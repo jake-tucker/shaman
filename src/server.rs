@@ -1652,12 +1652,9 @@ pub fn spawn_with_source_control(
     timings: ServerTimings,
     source_control: Arc<dyn crate::source_control::SourceControl>,
 ) -> impl ServerLaunch {
-    start(
-        election::follow_last_stop(config),
-        ProviderRegistry::new(runtimes),
-        timings,
-        source_control,
-    )
+    let config = election::follow_last_stop(config);
+    let registry = ProviderRegistry::probing_under(runtimes, config.data_dir());
+    start(config, registry, timings, source_control)
 }
 
 /// Hosts whatever `registry` hosts, which changes while the Server runs: the

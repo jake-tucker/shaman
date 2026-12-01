@@ -157,6 +157,11 @@ impl Tool {
         self.settled
     }
 
+    /// The call as every update of it so far says it stands.
+    pub(super) fn call(&self) -> &ToolCall {
+        &self.call
+    }
+
     pub(super) fn merge(&mut self, update: ToolCallUpdate) {
         self.call.merge(update);
     }
@@ -373,13 +378,13 @@ impl Tool {
 /// The MCP server hosting a call and the tool's name there, as a Provider's `_meta` names them:
 /// under `mcp` at its top, or under one key of its own, as Gemini CLI's `gemini-cli` does.
 #[derive(Debug, Default, Eq, PartialEq)]
-struct McpTool {
-    server: Option<String>,
-    tool: Option<String>,
+pub(in crate::provider::acp) struct McpTool {
+    pub(in crate::provider::acp) server: Option<String>,
+    pub(in crate::provider::acp) tool: Option<String>,
 }
 
 impl McpTool {
-    fn of(meta: Option<&Value>) -> Self {
+    pub(in crate::provider::acp) fn of(meta: Option<&Value>) -> Self {
         let Some(Value::Object(meta)) = meta else {
             return Self::default();
         };
@@ -401,7 +406,7 @@ impl McpTool {
 }
 
 /// The command an `execute` call's arguments name, in `command` or `cmd`, a string or an argv.
-fn command_argument(arguments: Option<&Value>) -> Option<String> {
+pub(in crate::provider::acp) fn command_argument(arguments: Option<&Value>) -> Option<String> {
     ["command", "cmd"]
         .iter()
         .find_map(|field| match arguments?.get(field)? {
@@ -420,7 +425,7 @@ fn command_argument(arguments: Option<&Value>) -> Option<String> {
 /// from its arguments' command and `cwd`; a command reported with no directory has any leading
 /// change of directory lifted out as one. A call whose arguments name no command stands as its
 /// title.
-fn command_line(call: &ToolCall) -> (String, Option<PathBuf>) {
+pub(in crate::provider::acp) fn command_line(call: &ToolCall) -> (String, Option<PathBuf>) {
     let arguments = call.raw_input.as_ref();
     let cwd = arguments
         .and_then(|arguments| arguments.get("cwd")?.as_str())

@@ -2,10 +2,10 @@
 //! binary itself, re-entered at [`fake_acp_provider`] with a [`Script`] in its environment.
 //!
 //! The script is a list of [`Rule`]s, each answering the first message of its method that
-//! arrives while it stands: writing lines to stdout first, then answering a request with a
-//! result or an error, or holding it unanswered, optionally answering a request it held
-//! earlier, and then writing lines after its answer, as a Provider reporting between Turns
-//! does. Everything the fake reads is appended to a log, beside one opening line saying what
+//! arrives while it stands — or Shaman's answer to a request of the fake's own
+//! ([`Rule::on_reply`]) — writing lines to stdout first, then answering a request with a result
+//! or an error, or holding it unanswered, optionally answering a request it held earlier, and
+//! then writing lines after its answer, as a Provider reporting between Turns does. Everything the fake reads is appended to a log, beside one opening line saying what
 //! directory and environment it started in, which is how a test reads what Shaman sent.
 //!
 //! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const SCRIPT_VAR: &str = "SHAMAN_ACP_FAKE_SCRIPT";
+/// What a rule firing on Shaman's answer to one of the fake's own requests is keyed by, ahead of
+/// that request's ID.
+const REPLY: &str = "reply:";
 const LOG_VAR: &str = "SHAMAN_ACP_FAKE_LOG";
 /// A variable a test sets through the Provider's own environment, which the fake reports.
 pub(in crate::provider) const PROBE_VAR: &str = "SHAMAN_ACP_FAKE_PROBE";
@@ -93,6 +96,12 @@ impl Rule {
             method: method.to_owned(),
             ..Self::default()
         }
+    }
+
+    /// Fires as Shaman answers the request the fake sent under `id`, such as a permission
+    /// request, as a Provider carrying on once it is answered does.
+    pub(in crate::provider) fn on_reply(id: &str) -> Self {
+        Self::on(&format!("{REPLY}{id}"))
     }
 
     /// Answers only the first `method` it meets.
@@ -288,10 +297,21 @@ fn serve(mut script: Script, log: &Path) {
             continue;
         };
         append(&message);
-        let Some(method) = message["method"].as_str() else {
-            continue;
+        let reply_to;
+        let method = match (message["method"].as_str(), message.get("id")) {
+            (Some(method), _) => method,
+            (None, Some(id)) => {
+                reply_to = format!(
+                    "{REPLY}{}",
+                    id.as_str().map_or_else(|| id.to_string(), str::to_owned)
+                );
+                reply_to.as_str()
+            }
+            (None, None) => continue,
         };
-        let id = message.get("id").cloned();
+        let replying = message["method"].is_null();
+        // An answer of Shaman's is answered nothing in turn.
+        let id = message.get("id").cloned().filter(|_| !replying);
         let Some(index) = script.rules.iter().position(|rule| rule.method == method) else {
             if let Some(id) = id {
                 write(&json!({

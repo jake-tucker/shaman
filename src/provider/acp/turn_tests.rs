@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Every event up to and including the one that settles the Turn or Continuation running.
-async fn settled(opened: &mut Opened) -> Vec<ProviderEvent> {
+pub(super) async fn settled(opened: &mut Opened) -> Vec<ProviderEvent> {
     let mut events = Vec::new();
     loop {
         let event = next_event(&mut opened.events)

@@ -49,7 +49,7 @@ use crate::{
     },
 };
 
-mod tool;
+pub(super) mod tool;
 
 use tool::Tool;
 
@@ -59,6 +59,9 @@ use tool::Tool;
 pub(super) enum SessionMark {
     /// A Turn began under this selection, ahead of its `session/prompt`.
     TurnBegan(AgentSelection),
+    /// The running Turn runs under this selection, as the session now says, where it differs
+    /// from what the Turn asked.
+    Reselected(AgentSelection),
     /// The running Turn was asked to stop, ahead of its `session/cancel`.
     TurnInterrupting,
     TurnEnded(TurnEnding),
@@ -282,8 +285,40 @@ impl Projection {
                 }
                 Vec::new()
             }
+            SessionMark::Reselected(selection) => self.reselect(selection),
             SessionMark::TurnEnded(ending) => self.turn_ended(ending),
             SessionMark::ContinuationInterrupted => self.continuation_interrupted(),
+        }
+    }
+
+    /// What the session runs under now is `selection`: a Turn running is told, where it differs
+    /// from what it ran under, and a Continuation the Provider begins runs under it.
+    pub(super) fn reselect(&mut self, selection: AgentSelection) -> Vec<ProviderEvent> {
+        if selection == self.selection {
+            return Vec::new();
+        }
+        self.selection = selection.clone();
+        if matches!(self.work, Work::Turn { .. }) {
+            vec![ProviderEvent::AgentSelectionChanged { selection }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// What the session runs under, as the projection last heard.
+    pub(super) fn selection(&self) -> &AgentSelection {
+        &self.selection
+    }
+
+    /// The tool call `update` names, as every update of it so far, `update` last, says it stands.
+    pub(super) fn tool_call_for(&self, update: &ToolCallUpdate) -> ToolCall {
+        match self.tools.get(&update.tool_call_id) {
+            Some(tool) => {
+                let mut call = tool.call().clone();
+                call.merge(update.clone());
+                call
+            }
+            None => ToolCall::from_update(update.clone()),
         }
     }
 

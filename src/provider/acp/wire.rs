@@ -240,6 +240,17 @@ pub(super) struct InitializeResponse {
     pub(super) agent_capabilities: AgentCapabilities,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) agent_info: Option<AgentInfo>,
+    /// How the Provider is signed in to, which Shaman never does itself but reads to tell the
+    /// user how to.
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) auth_methods: Vec<AuthMethod>,
+}
+
+/// One way the Provider is signed in to, as far as Shaman reads it: what it says of itself.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct AuthMethod {
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) description: Option<String>,
 }
 
 #[expect(
@@ -305,9 +316,9 @@ pub(super) struct McpCapabilities {
     pub(super) sse: bool,
 }
 
-#[expect(
-    dead_code,
-    reason = "list and delete are for the catalog probe's cleanup"
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Shaman lists no Provider's sessions yet")
 )]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,13 +360,6 @@ pub(super) struct SessionIdParams<'a> {
 
 /// What `session/new` answers. `session/load` and `session/resume` answer the same, without
 /// the identifier.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-    )
-)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionSetupResponse {
@@ -373,10 +377,6 @@ pub(super) struct SessionSetupResponse {
     pub(super) models: Option<SessionModelState>,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModeState {
@@ -386,10 +386,6 @@ pub(super) struct SessionModeState {
     pub(super) available_modes: Vec<SessionMode>,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct SessionMode {
     pub(super) id: String,
@@ -399,13 +395,6 @@ pub(super) struct SessionMode {
     pub(super) description: Option<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-    )
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModelState {
@@ -415,10 +404,6 @@ pub(super) struct SessionModelState {
     pub(super) available_models: Vec<SessionModel>,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModel {
@@ -431,10 +416,6 @@ pub(super) struct SessionModel {
 
 /// One `configOptions` entry. Its kind and category are open strings, and its value whatever the
 /// Provider sent, since only the kind says how to read it.
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionConfigOption {
@@ -483,10 +464,6 @@ pub(super) enum ConfigSelectEntry {
     Unknown(Value),
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct ConfigSelectOption {
     pub(super) value: String,
@@ -498,10 +475,6 @@ pub(super) struct ConfigSelectOption {
 
 /// `session/set_config_option`: `value` is a choice's `value` for a `select`, and a bool for a
 /// `boolean`, which must also say `type: "boolean"`.
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetConfigOptionParams<'a> {
@@ -512,11 +485,15 @@ pub(super) struct SetConfigOptionParams<'a> {
     pub(super) value: Value,
 }
 
+/// What `session/set_config_option` answers: every config option as it now stands.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SetConfigOptionResponse {
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) config_options: Option<Vec<SessionConfigOption>>,
+}
+
 /// The deprecated `session/set_mode`.
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetModeParams<'a> {
@@ -525,13 +502,6 @@ pub(super) struct SetModeParams<'a> {
 }
 
 /// The legacy `session/set_model`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-    )
-)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SetModelParams<'a> {
@@ -1038,20 +1008,12 @@ pub(super) struct ToolCallLocation {
     pub(super) line: Option<u32>,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CurrentModeUpdate {
     pub(super) current_mode_id: String,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ConfigOptionUpdate {
@@ -1182,8 +1144,7 @@ pub(super) struct RequestPermissionResponse {
     pub(super) outcome: PermissionOutcome,
 }
 
-#[expect(dead_code, reason = "read and answered by Approvals")]
-#[derive(Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(super) enum PermissionOutcome {
     Cancelled,

@@ -87,7 +87,7 @@ impl Workspace {
 pub(super) struct Opened {
     pub(super) session: std::sync::Arc<dyn ProviderSession>,
     pub(super) events: ProviderEventStream,
-    resume_state: Value,
+    pub(super) resume_state: Value,
 }
 
 pub(super) async fn open(runtime: &AcpRuntime, request: ProviderSessionRequest) -> Opened {
@@ -107,7 +107,10 @@ fn opened(connection: ProviderSessionConnection) -> Opened {
     }
 }
 
-async fn start_failure(runtime: &AcpRuntime, request: ProviderSessionRequest) -> ProviderError {
+pub(super) async fn start_failure(
+    runtime: &AcpRuntime,
+    request: ProviderSessionRequest,
+) -> ProviderError {
     match timeout(DEADLINE, runtime.start_session(request))
         .await
         .expect("the start ends in time")
@@ -154,7 +157,7 @@ pub(super) fn end_turn() -> Value {
     json!({ "stopReason": "end_turn" })
 }
 
-fn resumable() -> ProviderResumeState {
+pub(super) fn resumable() -> ProviderResumeState {
     ProviderResumeState::new(json!({
         "acp_session_id": "stored-session",
         "cwd": "/wherever",
@@ -288,23 +291,6 @@ async fn a_provider_that_never_answers_the_handshake_fails_within_its_bound() {
     );
 }
 
-#[tokio::test]
-async fn model_discovery_checks_the_provider_starts_and_offers_its_default_model() {
-    let fake = Fake::new();
-    let script = Script::acp(json!({}));
-
-    let discovery = timeout(DEADLINE, runtime(&fake, &script).list_models())
-        .await
-        .expect("discovery ends in time")
-        .expect("discovery succeeds");
-
-    assert_eq!(discovery.models.len(), 1);
-    assert_eq!(discovery.models[0].id.as_str(), "default");
-    assert!(discovery.models[0].is_default);
-    assert_eq!(fake.received("initialize").len(), 1);
-    assert!(fake.received("session/new").is_empty());
-}
-
 // --- transport tolerance ------------------------------------------------------------------------
 
 #[tokio::test]
@@ -407,7 +393,7 @@ async fn a_provider_that_exits_mid_turn_loses_the_session() {
 
 // --- interrupt ----------------------------------------------------------------------------------
 
-fn permission_request(id: &str) -> Value {
+pub(super) fn permission_request(id: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -449,6 +435,15 @@ async fn an_interrupt_cancels_the_turn_and_answers_every_waiting_permission_canc
         .unwrap();
 
     assert_eq!(interruption, ProviderInterruption::Stopped);
+    for _ in ["perm-1", "perm-2"] {
+        assert!(
+            matches!(
+                next_event(&mut opened.events).await.unwrap().unwrap(),
+                ProviderEvent::ApprovalRequested { .. }
+            ),
+            "each request the posture asks about is raised"
+        );
+    }
     assert_eq!(
         next_event(&mut opened.events).await.unwrap().unwrap(),
         ProviderEvent::TurnInterrupted

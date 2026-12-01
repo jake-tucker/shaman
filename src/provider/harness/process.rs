@@ -386,6 +386,55 @@ fn launched_executable(spec: &HarnessSpec) -> Result<OsString, &'static str> {
     Ok(spec.executable.clone())
 }
 
+/// Finds the executable a launch of `spec` would run without launching anything, as the child's
+/// environment would find it: a path is looked for as it is, and a bare name in each directory of
+/// the child's `PATH` (through `PATHEXT`, on Windows). Answers the launch's failure where nothing
+/// is there to run, marked [`ProviderUnavailability::NotInstalled`] with the fix `spec` gives,
+/// so a check of a Provider that is not installed spawns nothing.
+pub(crate) fn find_installed(spec: &HarnessSpec) -> Result<(), ProviderError> {
+    if installed(spec) {
+        return Ok(());
+    }
+    Err(
+        ProviderError::new(could_not_launch(spec, "nothing by that name is installed"))
+            .mark_unavailable(
+                ProviderUnavailability::NotInstalled,
+                spec.install_fix.clone(),
+            ),
+    )
+}
+
+#[cfg(windows)]
+fn installed(spec: &HarnessSpec) -> bool {
+    use super::windows_command::{Lookup, resolve};
+
+    let lookup = Lookup::for_child(&spec.env, |name| std::env::var_os(name));
+    std::path::Path::new(&resolve(&spec.executable, &spec.args, &lookup)).is_file()
+}
+
+#[cfg(not(windows))]
+fn installed(spec: &HarnessSpec) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runnable = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    let executable = std::path::Path::new(&spec.executable);
+    if executable.components().count() != 1 || executable.is_absolute() {
+        return runnable(executable);
+    }
+    let path = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    std::env::split_paths(&path).any(|directory| runnable(&directory.join(executable)))
+}
+
 /// Launches `command` as the root of a process tree bound to the handle Shaman holds on it: a
 /// harness's tool shells and MCP servers are its own, so they end with it however it ends.
 async fn spawn_harness_tree(command: &mut Command) -> std::io::Result<(ProcessTree, ProcessPipes)> {

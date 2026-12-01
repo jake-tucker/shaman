@@ -11,18 +11,22 @@
 use std::{
     borrow::Cow,
     ffi::OsString,
+    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use tokio::time::{Duration, Instant};
+use tokio::{
+    sync::broadcast,
+    time::{Duration, Instant},
+};
 
 use crate::{
     protocol::{
-        AgentSelection, ManualCompaction, ModelAvailability, ModelDescriptor, ModelDetails,
-        ModelId, ProviderId, ProviderKind, ProviderSource, ProviderUnavailability,
+        AgentSelection, ManualCompaction, ModelId, ProviderId, ProviderKind, ProviderSource,
+        ProviderUnavailability,
     },
     provider::{
         CacheLifetime, ErrandFuture, ProviderErrand, ProviderError, ProviderFuture,
@@ -31,13 +35,20 @@ use crate::{
     },
 };
 
+mod catalog;
+mod permission;
 mod projection;
 mod session;
 mod transport;
+mod tuning;
 mod wire;
 
 #[cfg(test)]
+mod catalog_tests;
+#[cfg(test)]
 pub(super) mod fake_provider;
+#[cfg(test)]
+mod permission_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -76,6 +87,9 @@ pub struct AcpProvider {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     install_fix: Cow<'static, str>,
+    /// What signs the user in to it outside Shaman, where a curated word on it is known: told
+    /// ahead of whatever the Provider itself says of signing in.
+    sign_in_fix: Option<Cow<'static, str>>,
 }
 
 /// Names the environment's variables and never their values, which may be secrets that must
@@ -91,6 +105,7 @@ impl std::fmt::Debug for AcpProvider {
             .field("args", &self.args)
             .field("env", &harness::EnvNames(&self.env))
             .field("install_fix", &self.install_fix)
+            .field("sign_in_fix", &self.sign_in_fix)
             .finish()
     }
 }
@@ -103,17 +118,17 @@ impl AcpProvider {
         command: impl Into<OsString>,
     ) -> Self {
         let display_name = display_name.into();
-        let install_fix = Cow::Owned(format!(
-            "install {display_name}, or correct the command Shaman launches it with"
-        ));
+        let command = command.into();
+        let install_fix = Cow::Owned(install_fix(&display_name, &command));
         Self {
             id,
             source,
             display_name,
-            command: command.into(),
+            command,
             args: Vec::new(),
             env: Vec::new(),
             install_fix,
+            sign_in_fix: None,
         }
     }
 
@@ -145,6 +160,7 @@ impl AcpProvider {
             && self.args == other.args
             && self.env == other.env
             && self.install_fix == other.install_fix
+            && self.sign_in_fix == other.sign_in_fix
     }
 
     pub fn id(&self) -> &ProviderId {
@@ -166,6 +182,33 @@ impl AcpProvider {
         self
     }
 
+    /// What signs the user in to the Provider outside Shaman, told ahead of whatever the Provider
+    /// itself says of signing in.
+    pub fn with_sign_in_fix(mut self, sign_in_fix: impl Into<Cow<'static, str>>) -> Self {
+        self.sign_in_fix = Some(sign_in_fix.into());
+        self
+    }
+
+    /// What the user reads to sign in to the Provider, which Shaman never does itself: the
+    /// curated word on it where there is one, else what the Provider says of a way to sign in,
+    /// else a plain direction to.
+    fn sign_in_guidance(&self, methods: &[wire::AuthMethod]) -> String {
+        if let Some(fix) = &self.sign_in_fix {
+            return fix.clone().into_owned();
+        }
+        let name = &self.display_name;
+        methods
+            .iter()
+            .find_map(|method| {
+                let description = method.description.as_deref()?.trim();
+                (!description.is_empty()).then(|| {
+                    let description = description.trim_end_matches('.');
+                    format!("sign in to {name} outside Shaman ({description}), then try again")
+                })
+            })
+            .unwrap_or_else(|| sign_in_fix(name))
+    }
+
     /// The process launching this Provider in `cwd` runs.
     fn harness(&self, cwd: Option<std::path::PathBuf>) -> HarnessSpec {
         HarnessSpec {
@@ -177,6 +220,39 @@ impl AcpProvider {
             install_fix: self.install_fix.clone(),
         }
     }
+}
+
+/// What the user does where the command launching `name` is not there to launch: install the
+/// toolchain an `npx` or `uvx` launch runs through, or else the Provider itself. Plain text, which
+/// every Client shows as it is.
+fn install_fix(name: &str, command: &OsString) -> String {
+    toolchain_install_fix(name, command).unwrap_or_else(|| {
+        format!("install {name}, or correct the command Shaman launches it with")
+    })
+}
+
+/// What installs the toolchain `command` launches `name` through, where it is `npx` or `uvx`,
+/// which Shaman never installs itself.
+pub(crate) fn toolchain_install_fix(name: &str, command: &std::ffi::OsStr) -> Option<String> {
+    let program = std::path::Path::new(command)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match program.as_str() {
+        "npx" => Some(format!(
+            "install Node.js, which provides npx, so Shaman can launch {name}"
+        )),
+        "uvx" => Some(format!(
+            "install uv, which provides uvx, so Shaman can launch {name}"
+        )),
+        _ => None,
+    }
+}
+
+/// The directory a runtime built outside a Server asks its Provider about itself in.
+fn default_probe_directory() -> PathBuf {
+    std::env::temp_dir().join("shaman-acp-probe")
 }
 
 /// How long an ACP Provider has to do each thing Shaman asks of it. Every bound is injectable,
@@ -254,6 +330,14 @@ pub struct AcpRuntime {
     stopping: Arc<AtomicBool>,
     /// Every Session this runtime started that may still be running, told goodbye as it stops.
     live: Arc<StdMutex<Vec<Weak<session::SessionCore>>>>,
+    /// The empty directory the catalog probe launches the Provider in and opens its session in.
+    probe_directory: Arc<PathBuf>,
+    /// What the last clean probe answered, served while its verdict stands.
+    probed: Arc<StdMutex<Option<ProviderModelDiscovery>>>,
+    /// What each Session has been allowed for the rest of its life on this Server.
+    allowances: permission::Allowances,
+    /// Where what a Session learns of its Models is announced.
+    learned: broadcast::Sender<ProviderModelDiscovery>,
 }
 
 impl AcpRuntime {
@@ -267,7 +351,18 @@ impl AcpRuntime {
             image_attachments: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             live: Arc::new(StdMutex::new(Vec::new())),
+            probe_directory: Arc::new(default_probe_directory()),
+            probed: Arc::new(StdMutex::new(None)),
+            allowances: permission::Allowances::default(),
+            learned: broadcast::channel(LEARNED_BACKLOG).0,
         }
+    }
+
+    /// Asks the Provider about itself in `directory`, an empty one of Shaman's own: a Server's
+    /// is `acp-probe` under its data directory.
+    pub fn with_probe_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.probe_directory = Arc::new(directory.into());
+        self
     }
 
     /// Bounds how long the Provider has to answer `initialize`.
@@ -321,20 +416,6 @@ impl AcpRuntime {
             .expect("ACP live Session lock is not poisoned");
         live.retain(|core| core.strong_count() > 0);
         live.push(Arc::downgrade(core));
-    }
-}
-
-/// The one Model an ACP Provider is offered under until it names its own.
-fn default_model(provider: &ProviderId) -> ModelDescriptor {
-    ModelDescriptor {
-        provider: provider.clone(),
-        id: ModelId::new(DEFAULT_MODEL_ID),
-        display_name: "Default".to_owned(),
-        description: String::new(),
-        is_default: true,
-        availability: ModelAvailability::Available,
-        options: Vec::new(),
-        details: ModelDetails::default(),
     }
 }
 
@@ -397,21 +478,58 @@ impl ProviderRuntime for AcpRuntime {
         true
     }
 
-    /// Checks the Provider launches and speaks Shaman's protocol, where no verdict that it does
-    /// still stands, and offers the one Model it runs as it chooses.
+    /// Finds the command launching the Provider without launching anything, then, where no
+    /// verdict that it is usable still stands, launches it to open a session in an empty
+    /// directory of Shaman's own, which says whether it starts, speaks Shaman's protocol and lets
+    /// Shaman in, and what Models and options it offers. Only a clean verdict stands, for the
+    /// TTL: a Provider found unusable is asked again next time.
+    ///
+    /// The Models are those the session offers, every option on the one it runs and the
+    /// session's own on the rest ([`catalog::Surface::catalog`]). A Provider offering none is
+    /// offered under one stand-in Model carrying every option, which the catalog never lets
+    /// replace real Models it holds.
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
         Box::pin(async move {
-            if !self.availability.stands() {
-                let capabilities =
-                    session::probe(&self.provider, self.processes.clone(), self.timings).await?;
-                self.image_attachments
-                    .store(capabilities.prompt_capabilities.image, Ordering::Release);
-                self.availability.record_usable();
+            harness::find_installed(&self.provider.harness(None))?;
+            if self.availability.stands()
+                && let Some(probed) = self
+                    .probed
+                    .lock()
+                    .expect("ACP probe lock is not poisoned")
+                    .clone()
+            {
+                return Ok(probed);
             }
-            Ok(ProviderModelDiscovery::new(vec![default_model(
-                &self.provider.id,
-            )]))
+            let probed = session::probe(
+                &self.provider,
+                self.processes.clone(),
+                self.timings,
+                &self.probe_directory,
+            )
+            .await?;
+            self.image_attachments.store(
+                probed.capabilities.prompt_capabilities.image,
+                Ordering::Release,
+            );
+            let surface = catalog::Surface::from_setup(&probed.setup);
+            let models = surface.catalog(&self.provider.id);
+            let discovery = if models.is_empty() {
+                ProviderModelDiscovery::new(vec![
+                    surface.stand_in(&self.provider.id, DEFAULT_MODEL_ID),
+                ])
+                .standing_in()
+            } else {
+                ProviderModelDiscovery::new(models)
+                    .knowing_fully(surface.fully_known_model().into_iter().collect())
+            };
+            *self.probed.lock().expect("ACP probe lock is not poisoned") = Some(discovery.clone());
+            self.availability.record_usable();
+            Ok(discovery)
         })
+    }
+
+    fn subscribe_learned_models(&self) -> Option<broadcast::Receiver<ProviderModelDiscovery>> {
+        Some(self.learned.subscribe())
     }
 
     fn start_session(
@@ -427,6 +545,8 @@ impl ProviderRuntime for AcpRuntime {
                 stopping: self.stopping.clone(),
                 availability: self.availability.clone(),
                 image_attachments: self.image_attachments.clone(),
+                allowances: self.allowances.clone(),
+                learned: self.learned.clone(),
                 request,
             })
             .await?;
@@ -465,19 +585,28 @@ impl ProviderRuntime for AcpRuntime {
     }
 }
 
+/// How many things Sessions learned of their Models may wait on the catalog taking them in.
+const LEARNED_BACKLOG: usize = 64;
+
 /// What fixes a Provider that would not let Shaman in.
 fn sign_in_fix(name: &str) -> String {
     format!("sign in to {name} outside Shaman, then try again")
 }
 
-/// A failure the Provider answered a setup request with, classified where its code says more.
-fn setup_failure(name: &str, doing: &str, failure: transport::RpcFailure) -> ProviderError {
+/// A failure the Provider answered a setup request with, classified where its code says more:
+/// one asking for sign-in leaves the Provider unusable until the user signs in as `sign_in`
+/// says, and any other is the Provider's own failure, carried as it said it.
+fn setup_failure(
+    sign_in: &session::SignIn,
+    doing: &str,
+    failure: transport::RpcFailure,
+) -> ProviderError {
     let code = failure.code();
     let error = failure.into_error();
-    let message = format!("{name} could not {doing}: {error}");
+    let message = format!("{} could not {doing}: {error}", sign_in.name);
     let error = error.reworded(message);
     if code == Some(wire::AUTH_REQUIRED) {
-        return error.mark_unavailable(ProviderUnavailability::NotSignedIn, sign_in_fix(name));
+        return error.mark_unavailable(ProviderUnavailability::NotSignedIn, sign_in.fix.clone());
     }
     error
 }
