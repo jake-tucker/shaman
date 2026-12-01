@@ -285,7 +285,7 @@ async fn main() -> Result<ExitCode> {
             // its cutoff, whatever becomes of the runtime.
             let cutoff = server::ProcessCutoff::start(&timings)
                 .context("start keeping the server's cutoff")?;
-            let server = server::spawn_with_timings(config, timings).await?;
+            let server = server::spawn_on_this_machine(config, timings).await?;
             server.on_stopping({
                 let cutoff = cutoff.clone();
                 move |began| cutoff.stop_began(began)

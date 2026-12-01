@@ -530,12 +530,13 @@ impl SessionOperations {
     }
 
     /// Looks at this machine again for the ACP Providers installed on it,
-    /// starting none of them: as the Server starts, and before each read of
-    /// the Providers it could host, so one installed or removed since is
-    /// known without a restart.
+    /// starting none of them, as the Server does once it starts. The loopback
+    /// read of the Providers a Server could host (#930) is to call this before
+    /// it answers, so one installed or removed since is known without a
+    /// restart; nothing else does.
     pub(crate) async fn rescan_detected_providers(&self) {
         if let Some(detection) = &self.provider_detection {
-            detection.rescan(&self.provider_removals).await;
+            detection.rescan().await;
         }
     }
 
