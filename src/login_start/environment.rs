@@ -8,13 +8,21 @@ use anyhow::Result;
 use crate::provider::ProviderEnvironment;
 
 /// What of the environment a Login start carries for every Provider alike: the
-/// `PATH` each is found by, and where any of them may read its configuration
-/// from. Each Provider declares the rest of what it needs carried
-/// ([`ProviderEnvironment`](crate::provider::ProviderEnvironment)). All of it
-/// names a place and holds no secret, and it is all a registration captures: a
-/// file under the user's home is no place for the rest of a shell's
-/// environment.
-const CARRIED_FOR_EVERY_PROVIDER: [&str; 2] = ["PATH", "XDG_CONFIG_HOME"];
+/// `PATH` each is found by, and where any of them may read its configuration,
+/// data and caches from, `GEMINI_HOME` among them since more than one ACP
+/// Provider reads it. Each Native Provider declares the rest of what it needs
+/// carried ([`ProviderEnvironment`](crate::provider::ProviderEnvironment)). All
+/// of it names a place and holds no secret, and it is all a registration
+/// captures: a file under the user's home is no place for the rest of a shell's
+/// environment, nor for an ACP Provider's `acp.env`, which is read from the
+/// Config Document each time the Provider starts (ADR-0091).
+const CARRIED_FOR_EVERY_PROVIDER: [&str; 5] = [
+    "PATH",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "GEMINI_HOME",
+];
 
 /// What of the variables `variable` reads a registration carries, of those every
 /// Provider needs and those each of `providers` declares.
@@ -39,7 +47,18 @@ pub(super) fn carried_environment(
 /// would use and that any Provider or Relay may read, beyond what each Provider
 /// declares of its own.
 const UNCARRIED_SUFFIXES: [&str; 4] = ["_API_KEY", "_TOKEN", "_SECRET", "_PROXY"];
-const UNCARRIED_PREFIXES: [&str; 1] = ["SSL_CERT_"];
+/// `SSL_CERT_`, and the prefixes of what the ACP Providers Shaman knows by
+/// name read of their own, which may sign one in or change what it runs.
+const UNCARRIED_PREFIXES: [&str; 8] = [
+    "SSL_CERT_",
+    "AGY_",
+    "ANTIGRAVITY_",
+    "GEMINI_",
+    "GOOGLE_",
+    "OPENCODE_",
+    "GOOSE_",
+    "QWEN_",
+];
 const UNCARRIED_NAMES: [&str; 3] = [
     "NODE_EXTRA_CA_CERTS",
     "REQUESTS_CA_BUNDLE",
@@ -164,6 +183,64 @@ mod tests {
                 "SSL_CERT_FILE",
                 "https_proxy",
                 "some_token",
+            ]
+        );
+    }
+
+    /// An ACP Provider is found by the places every Provider is, and these
+    /// name places too, so a Server started at login finds what one started
+    /// from a shell would; what an ACP Provider reads by its own prefix may
+    /// sign it in, so it is named and left behind. No ACP Provider's `acp.env`
+    /// reaches a registration at all: it is read from the Config Document as
+    /// the Provider starts, and a registration carries what this list names
+    /// and nothing else.
+    #[test]
+    fn the_places_acp_providers_read_are_carried_and_their_own_prefixes_named() {
+        let shell = |name: &str| {
+            let value = match name {
+                "XDG_DATA_HOME" => "/home/me/.local/share",
+                "XDG_CACHE_HOME" => "/home/me/.cache",
+                "GEMINI_HOME" => "/home/me/.gemini",
+                "GEMINI_API_KEY" => "secret",
+                _ => return None,
+            };
+            Some(OsString::from(value))
+        };
+        assert_eq!(
+            carried_environment(&[], shell).unwrap(),
+            [
+                (
+                    "XDG_DATA_HOME".to_owned(),
+                    "/home/me/.local/share".to_owned()
+                ),
+                ("XDG_CACHE_HOME".to_owned(), "/home/me/.cache".to_owned()),
+                ("GEMINI_HOME".to_owned(), "/home/me/.gemini".to_owned()),
+            ],
+        );
+        let names = [
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "GEMINI_HOME",
+            "AGY_CLI_DISABLE_AUTO_UPDATE",
+            "ANTIGRAVITY_ENDPOINT",
+            "GEMINI_MODEL",
+            "GOOGLE_CLOUD_PROJECT",
+            "OPENCODE_CONFIG",
+            "GOOSE_PROVIDER",
+            "QWEN_MODEL",
+            "goose_model",
+        ];
+        assert_eq!(
+            uncarried_variables(&[], names.into_iter().map(OsString::from)),
+            [
+                "AGY_CLI_DISABLE_AUTO_UPDATE",
+                "ANTIGRAVITY_ENDPOINT",
+                "GEMINI_MODEL",
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOSE_PROVIDER",
+                "OPENCODE_CONFIG",
+                "QWEN_MODEL",
+                "goose_model",
             ]
         );
     }

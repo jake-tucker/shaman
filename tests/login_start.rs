@@ -886,6 +886,67 @@ async fn a_server_started_by_its_registration_finds_the_providers_a_shells_does(
     );
 }
 
+/// A registration carries where every Provider keeps its data and caches, as
+/// it carries `PATH`, and nothing of an ACP Provider's `acp.env`: that is read
+/// from the Config Document as the Provider starts, so a secret pinned there
+/// never reaches a file under the user's home (ADR-0091). Those ACP Providers'
+/// own prefixes are named as left behind, by name alone.
+#[tokio::test]
+async fn a_registration_carries_where_providers_keep_data_and_never_an_acp_env() {
+    let machine = Machine::new();
+    let channel = "login-start-acp-environment";
+    std::fs::write(
+        machine.servers.state_dir().join("shaman.jsonc"),
+        r#"{
+          "provider": {
+            "my-agent": {
+              "acp": {
+                "command": "my-agent",
+                "env": { "MY_AGENT_TOKEN": "an-acp-env-secret" }
+              }
+            }
+          }
+        }"#,
+    )
+    .expect("write the Config Document");
+    let data_home = machine.home.path().join("data home");
+    let cache_home = machine.home.path().join("cache home");
+    let gemini_home = machine.home.path().join("gemini home");
+    let mut installed = machine.server_cli(channel, &["install"]);
+    installed
+        .env("XDG_DATA_HOME", &data_home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env("GEMINI_HOME", &gemini_home)
+        .env("GEMINI_API_KEY", "a-gemini-secret-of-the-shells")
+        .env("QWEN_MODEL", "a-qwen-value-of-the-shells");
+    let output = installed.output().await.expect("install from the shell");
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        report.contains("GEMINI_API_KEY")
+            && report.contains("QWEN_MODEL")
+            && !report.contains("of-the-shells"),
+        "{report}"
+    );
+
+    let words = registered_words(machine.home.path(), channel);
+    assert!(
+        !words
+            .iter()
+            .any(|word| word.contains("secret") || word.contains("of-the-shells")),
+        "something of the shell's or of acp.env reached the registration: {words:?}"
+    );
+    for (name, place) in [
+        ("XDG_DATA_HOME", &data_home),
+        ("XDG_CACHE_HOME", &cache_home),
+        ("GEMINI_HOME", &gemini_home),
+    ] {
+        let carried = format!("{name}={}", place.display());
+        assert!(words.contains(&carried), "{name} is not carried: {words:?}");
+    }
+    machine.succeed(channel, &["uninstall"]).await;
+}
+
 /// `kill -9`, then `shaman server stop` at once: the Server is gone but its
 /// descriptor is not, and the stop is still the user's word. It leaves a record,
 /// with the stale descriptor gone, and exits as a stop that took.
