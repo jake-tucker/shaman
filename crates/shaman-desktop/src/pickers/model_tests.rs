@@ -1412,6 +1412,8 @@ fn routing_tier_reroute_actual_model_and_catalog_loading_or_failed_match_tui_wor
                         message: "auth token expired".to_owned(),
                     },
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         },

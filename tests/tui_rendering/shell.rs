@@ -178,6 +178,8 @@ fn connected_application_uses_the_persisted_landing_agent_selection() {
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

@@ -633,6 +633,8 @@ fn catalog(providers: &[(&str, ProviderCatalogStatus)]) -> ModelCatalog {
                 models: Vec::new(),
                 status: status.clone(),
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             })
             .collect(),
     }
@@ -1202,6 +1204,8 @@ fn the_recheck_reads_the_clients_own_server_over_a_remote_and_its_listing_still_
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -1931,6 +1935,8 @@ fn pushed_catalog() -> ModelCatalog {
                 ],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("copilot"),
@@ -1944,6 +1950,8 @@ fn pushed_catalog() -> ModelCatalog {
                 )],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             unavailable_claude(),
         ],
@@ -1967,6 +1975,8 @@ fn unavailable_claude() -> ProviderModelCatalog {
             fix: "install Claude Code".to_owned(),
         },
         approval_posture: None,
+        kind: None,
+        capabilities: None,
     }
 }
 
@@ -2403,6 +2413,8 @@ fn retrying_on_the_derivation_step_viewing_studio(workspace: &Path) -> Applicati
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             }),
         })
@@ -2549,6 +2561,8 @@ fn applying_options_opened_elsewhere_does_not_answer_the_derivation_step() {
                     models: vec![cheap_by_default],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -2666,6 +2680,8 @@ fn codex_listing(before: usize) -> ModelCatalog {
             models,
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     }
 }
@@ -2800,6 +2816,8 @@ fn the_agents_options_asked_for_earlier_do_not_replace_the_derivation_steps() {
                     models: vec![cheap_by_default],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -2885,6 +2903,8 @@ fn a_retry_from_the_derivation_step_leaves_a_remote_listing_in_flight_to_settle(
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

@@ -1253,6 +1253,8 @@ pub(crate) fn sample_model_catalog() -> shaman_protocol::ModelCatalog {
                 models: vec![sonnet, opus],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("codex"),
@@ -1264,6 +1266,8 @@ pub(crate) fn sample_model_catalog() -> shaman_protocol::ModelCatalog {
                     fix: "Run `codex login` in a terminal.".to_owned(),
                 },
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("copilot"),
@@ -1271,6 +1275,8 @@ pub(crate) fn sample_model_catalog() -> shaman_protocol::ModelCatalog {
                 models: vec![copilot_auto],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
         ],
     }

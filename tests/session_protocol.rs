@@ -4492,6 +4492,8 @@ fn provider_model_catalog_approval_posture_is_optional_on_the_wire() {
         models: Vec::new(),
         status: ProviderCatalogStatus::Fresh,
         approval_posture: None,
+        kind: None,
+        capabilities: None,
     };
     let encoded = serde_json::to_value(&without_posture).expect("encode catalog without posture");
     assert!(encoded.get("approval_posture").is_none());
@@ -4513,5 +4515,175 @@ fn provider_model_catalog_approval_posture_is_optional_on_the_wire() {
         serde_json::from_value::<ProviderModelCatalog>(encoded_with)
             .expect("decode catalog with posture"),
         with_posture
+    );
+}
+
+/// A catalog from a Server older than ACP Providers says nothing of a Provider's kind or what it
+/// can do, and reads as saying nothing; one that says either keeps what it says.
+#[test]
+fn provider_model_catalog_kind_and_capabilities_are_optional_on_the_wire() {
+    use shaman::protocol::{
+        ManualCompaction, ProviderCapabilities, ProviderCatalogStatus, ProviderKind,
+        ProviderModelCatalog,
+    };
+
+    let older = json!({
+        "provider": "codex",
+        "display_name": "Codex",
+        "models": [],
+        "status": { "state": "fresh" },
+    });
+    let read: ProviderModelCatalog =
+        serde_json::from_value(older).expect("decode a catalog from before ACP Providers");
+    assert!(read.kind.is_none() && read.capabilities.is_none());
+    let written = serde_json::to_value(&read).expect("encode a catalog naming neither");
+    assert!(written.get("kind").is_none() && written.get("capabilities").is_none());
+
+    let acp = ProviderModelCatalog {
+        provider: ProviderId::new("gemini"),
+        display_name: "Gemini".to_owned(),
+        models: Vec::new(),
+        status: ProviderCatalogStatus::Fresh,
+        approval_posture: None,
+        kind: Some(ProviderKind::Acp),
+        capabilities: Some(ProviderCapabilities {
+            supports_steer: false,
+            supports_image_attachments: false,
+            ..ProviderCapabilities::default()
+        }),
+    };
+    let written = serde_json::to_value(&acp).expect("encode an ACP catalog");
+    assert_eq!(written["kind"], json!("acp"));
+    assert_eq!(
+        written["capabilities"],
+        json!({
+            "supports_subagent_stop": false,
+            "manual_compaction": "unsupported",
+            "offers_context_breakdown": false,
+            "supports_steer": false,
+            "supports_move": true,
+            "supports_image_attachments": false,
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ProviderModelCatalog>(written).expect("decode an ACP catalog"),
+        acp
+    );
+    assert_eq!(
+        serde_json::from_value::<ProviderCapabilities>(json!({})).expect("decode no capability"),
+        ProviderCapabilities {
+            supports_subagent_stop: false,
+            manual_compaction: ManualCompaction::Unsupported,
+            offers_context_breakdown: false,
+            supports_steer: true,
+            supports_move: true,
+            supports_image_attachments: true,
+        },
+        "a capability a side names nothing of is what every Native Provider has"
+    );
+}
+
+/// A kind of Provider, or a level of Manual Compaction, from a side newer than this build reads
+/// as one it does not know, which refuses nothing a Server would answer for itself.
+#[test]
+fn provider_kinds_and_manual_compaction_levels_a_newer_side_adds_are_read_as_unknown() {
+    use shaman::protocol::{ManualCompaction, ProviderCapabilities, ProviderKind};
+
+    assert_eq!(
+        serde_json::from_value::<ProviderKind>(json!("a_kind_added_since")).expect("decode kind"),
+        ProviderKind::Unknown
+    );
+    for (wire, kind) in [("native", ProviderKind::Native), ("acp", ProviderKind::Acp)] {
+        assert_eq!(
+            serde_json::to_value(kind).expect("encode kind"),
+            json!(wire)
+        );
+    }
+    let capabilities: ProviderCapabilities = serde_json::from_value(json!({
+        "manual_compaction": "a_level_added_since",
+        "a_capability_added_since": true,
+    }))
+    .expect("decode capabilities from a newer side");
+    assert_eq!(capabilities.manual_compaction, ManualCompaction::Unknown);
+    assert_eq!(ManualCompaction::Unknown.refusal(true), None);
+    for (wire, level) in [
+        ("unsupported", ManualCompaction::Unsupported),
+        ("supported", ManualCompaction::Supported),
+        ("with_instructions", ManualCompaction::WithInstructions),
+    ] {
+        assert_eq!(
+            serde_json::to_value(level).expect("encode level"),
+            json!(wire)
+        );
+    }
+}
+
+/// An ACP Provider's `mode` is the user's alone, as a Routing Tier is: a Selection beginning from
+/// a Model names none, one an Agent submits has it struck by the role the catalog lists it
+/// under, and one a user or Peer submits may name it or leave it out (ADR-0093).
+#[test]
+fn a_mode_is_the_users_alone_to_choose_and_may_go_unchosen() {
+    assert_eq!(
+        serde_json::to_value(ModelOptionRole::Mode).expect("encode role"),
+        json!("mode")
+    );
+    assert!(ModelOptionRole::Mode.is_the_users_alone());
+
+    let choice = |id: &str| ModelOptionChoice {
+        id: ModelOptionChoiceId::new(id),
+        label: id.to_owned(),
+        description: None,
+        availability: ModelAvailability::Available,
+    };
+    let model = ModelDescriptor {
+        provider: ProviderId::new("gemini"),
+        id: ModelId::new("default"),
+        display_name: "Default".to_owned(),
+        description: String::new(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: vec![ModelOptionDescriptor {
+            id: ModelOptionId::new("approval_mode"),
+            label: "Mode".to_owned(),
+            description: None,
+            role: ModelOptionRole::Mode,
+            kind: ModelOptionKind::Select {
+                choices: vec![choice("default"), choice("yolo")],
+                default: ModelOptionChoiceId::new("default"),
+            },
+        }],
+        details: Default::default(),
+    };
+    let unchosen = model.default_agent_selection();
+    assert!(unchosen.options.is_empty(), "{unchosen:?}");
+    assert_eq!(
+        model.materialize_agent_selection(Some(&unchosen)),
+        Ok(unchosen.clone()),
+        "a Selection leaving the mode to the agent's default"
+    );
+    let chosen = AgentSelection {
+        options: vec![ModelOptionSelection {
+            id: ModelOptionId::new("approval_mode"),
+            value: ModelOptionValue::Select {
+                choice: ModelOptionChoiceId::new("yolo"),
+            },
+        }],
+        ..unchosen.clone()
+    };
+    assert_eq!(
+        model.materialize_agent_selection(Some(&chosen)),
+        Ok(chosen.clone()),
+        "a Selection the user chose a mode in"
+    );
+    assert_eq!(chosen.without_the_users_own_options(&model), unchosen);
+}
+
+#[test]
+fn a_refusal_of_a_client_too_old_for_what_it_asked_travels_under_its_own_code() {
+    assert_eq!(SessionErrorCode::ClientTooOld.wire_name(), "client_too_old");
+    assert_eq!(
+        serde_json::from_value::<SessionErrorCode>(json!("client_too_old"))
+            .expect("decode the code"),
+        SessionErrorCode::ClientTooOld
     );
 }

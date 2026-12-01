@@ -1925,6 +1925,8 @@ fn auto_catalog(first: &str, second: &str) -> ModelCatalog {
             ],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     }
 }
@@ -13130,6 +13132,8 @@ fn resolving_catalog() -> ModelCatalog {
             ],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     }
 }

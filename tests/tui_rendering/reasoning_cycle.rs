@@ -104,6 +104,8 @@ fn warm_model_catalog(application: &mut Application, model: ModelDescriptor) {
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

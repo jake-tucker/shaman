@@ -392,6 +392,8 @@ async fn a_model_under_two_providers_is_two_keys_and_a_turn_of_no_known_agent_is
             }],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     };
 
@@ -497,6 +499,8 @@ async fn models_that_would_read_alike_are_told_apart_in_the_keys_and_the_top_ses
         models,
         status: ProviderCatalogStatus::Fresh,
         approval_posture: None,
+        kind: None,
+        capabilities: None,
     };
     let catalog = ModelCatalog {
         providers: vec![
@@ -574,6 +578,8 @@ async fn one_name_under_two_providers_is_told_apart_whichever_provider_s_name_it
             models,
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         };
     let catalog = ModelCatalog {
         providers: vec![
@@ -716,6 +722,8 @@ async fn the_provider_breakdown_groups_every_model_under_its_provider_by_its_dis
         models: Vec::new(),
         status: ProviderCatalogStatus::Fresh,
         approval_posture: None,
+        kind: None,
+        capabilities: None,
     };
     let catalog = ModelCatalog {
         providers: vec![catalog("codex", "Codex"), catalog("copilot", "Copilot")],

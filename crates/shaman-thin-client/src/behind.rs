@@ -127,6 +127,11 @@ mod tests {
             Some(Behind::Server)
         );
         assert_eq!(Behind::of_code(SessionErrorCode::ServerTooOld), None);
+        assert_eq!(
+            Behind::of_code(SessionErrorCode::ClientTooOld),
+            None,
+            "a command the app is too old for refuses that command alone, never the pairing"
+        );
         assert_eq!(Behind::of_status(RemoteStatus::Ahead), Some(Behind::App));
         assert_eq!(
             Behind::of_status(RemoteStatus::Behind),

@@ -489,6 +489,8 @@ impl ProviderCatalog {
             models: Vec::new(),
             status: ProviderCatalogStatus::Disabled,
             approval_posture: self.approval_posture(),
+            kind: Some(self.runtime.kind()),
+            capabilities: Some(self.runtime.capabilities()),
         }
     }
 
@@ -740,6 +742,8 @@ impl ProviderCatalog {
             models: state.models.clone().unwrap_or_default(),
             status,
             approval_posture: self.approval_posture(),
+            kind: Some(self.runtime.kind()),
+            capabilities: Some(self.runtime.capabilities()),
         }
     }
 }
@@ -807,7 +811,11 @@ fn admitted_selection(
     if model.availability != ModelAvailability::Available {
         return None;
     }
-    let mut options = declared.options.clone();
+    // An Errand never runs under an option only the user chooses, whatever the declaration names.
+    let mut options = declared
+        .clone()
+        .without_the_users_own_options(model)
+        .options;
     for default in model.default_agent_selection().options {
         if !options.iter().any(|option| option.id == default.id) {
             options.push(default);
@@ -1332,6 +1340,39 @@ mod tests {
             ),
             Some(plain),
             "a pin naming a tier on a Model no longer offering one is the same Model"
+        );
+    }
+
+    /// An Errand never runs under an ACP Provider's `mode` either, which only the user chooses,
+    /// whatever ID the agent gives it: a pin naming one runs under the agent's own default.
+    #[test]
+    fn an_errand_never_runs_under_a_mode() {
+        let mode = ModelOptionDescriptor {
+            role: ModelOptionRole::Mode,
+            ..select_option(
+                "approval_mode",
+                vec![
+                    choice("default", ModelAvailability::Available),
+                    choice("yolo", ModelAvailability::Available),
+                ],
+                "default",
+            )
+        };
+        let plain = AgentSelection {
+            provider: ProviderId::new("stub"),
+            model: ModelId::new("conversing"),
+            options: Vec::new(),
+        };
+        assert_eq!(
+            errand_selection_in(
+                &[tiered_model(vec![mode])],
+                Some(AgentSelection {
+                    options: vec![chosen("approval_mode", "yolo")],
+                    ..plain.clone()
+                })
+            ),
+            Some(plain),
+            "a pin naming a mode on a Model that offers one"
         );
     }
 

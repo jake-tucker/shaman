@@ -318,6 +318,8 @@ fn a_pushed_catalog_names_the_landing_model_without_opening_the_picker() {
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         )))
@@ -369,6 +371,8 @@ fn a_model_is_called_what_the_latest_catalog_calls_it_across_outlook_turns() {
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

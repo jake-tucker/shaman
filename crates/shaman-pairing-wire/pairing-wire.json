@@ -1,5 +1,5 @@
 {
-  "protocol_version": 127,
+  "protocol_version": 128,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -4286,6 +4286,27 @@
         }
       }
     },
+    "ManualCompaction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "unsupported"
+        },
+        {
+          "type": "string",
+          "const": "supported"
+        },
+        {
+          "type": "string",
+          "const": "with_instructions"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "Message": {
       "type": "object",
       "properties": {
@@ -4785,6 +4806,10 @@
         {
           "type": "string",
           "const": "routing_tier"
+        },
+        {
+          "type": "string",
+          "const": "mode"
         },
         {
           "type": "string",
@@ -5868,6 +5893,43 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "ProviderCapabilities": {
+      "type": "object",
+      "properties": {
+        "supports_subagent_stop": {
+          "type": "boolean",
+          "default": false
+        },
+        "manual_compaction": {
+          "$ref": "#/$defs/ManualCompaction",
+          "default": "unsupported"
+        },
+        "offers_context_breakdown": {
+          "type": "boolean",
+          "default": false
+        },
+        "supports_steer": {
+          "type": "boolean",
+          "default": true
+        },
+        "supports_move": {
+          "type": "boolean",
+          "default": true
+        },
+        "supports_image_attachments": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "x-always-written": [
+        "supports_subagent_stop",
+        "manual_compaction",
+        "offers_context_breakdown",
+        "supports_steer",
+        "supports_move",
+        "supports_image_attachments"
+      ]
+    },
     "ProviderCatalogStatus": {
       "oneOf": [
         {
@@ -5993,6 +6055,23 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "ProviderKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "type": "string",
+          "const": "acp"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "ProviderModelCatalog": {
       "type": "object",
       "properties": {
@@ -6015,6 +6094,26 @@
           "anyOf": [
             {
               "$ref": "#/$defs/ApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "capabilities": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderCapabilities"
             },
             {
               "type": "null"
@@ -9646,6 +9745,10 @@
         {
           "type": "string",
           "const": "server_too_old"
+        },
+        {
+          "type": "string",
+          "const": "client_too_old"
         },
         {
           "type": "string",

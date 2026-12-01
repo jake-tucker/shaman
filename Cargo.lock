@@ -5734,6 +5734,7 @@ name = "shaman-icons"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "shaman-protocol",
  "ttf-parser",
 ]
 

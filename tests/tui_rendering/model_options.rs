@@ -67,6 +67,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
                     models: vec![configurable],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -139,6 +141,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
                     )],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -237,6 +241,8 @@ fn options_command_resolves_provider_default_and_explains_unavailable_configurat
             models: vec![model],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }
     };
     ambiguous
@@ -303,6 +309,8 @@ fn stale_catalog_failure_does_not_end_newer_options_resolution() {
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -341,6 +349,8 @@ fn refreshed_descriptors_replace_a_cached_no_options_status() {
                     models: vec![plain.clone()],
                     status: ProviderCatalogStatus::Refreshing,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -384,6 +394,8 @@ fn refreshed_descriptors_replace_a_cached_no_options_status() {
                     models: vec![configurable],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -478,6 +490,8 @@ fn session_options_preserve_other_dimensions_and_roll_back_one_atomic_update() {
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -659,6 +673,8 @@ fn refreshed_options_keep_invalidated_choice_visible_and_disable_apply() {
                     models: vec![initial.clone()],
                     status: ProviderCatalogStatus::Refreshing,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -701,6 +717,8 @@ fn refreshed_options_keep_invalidated_choice_visible_and_disable_apply() {
                     models: vec![refreshed],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -877,6 +895,8 @@ fn landing_on_the_tiered_model() -> Application {
                     models: vec![tiered_model()],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -1069,6 +1089,8 @@ fn selection_summary_orders_unlabelled_provider_model_and_supported_options() {
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -1157,6 +1179,8 @@ fn confirm_stays_pinned_and_focused_across_navigation_and_catalog_refresh() {
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -1291,6 +1315,8 @@ fn landing_on_model_with_options(model: shaman::protocol::ModelDescriptor) -> Ap
                     models: vec![model],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })
@@ -1555,6 +1581,8 @@ fn a_selection_naming_a_routing_tier_no_longer_on_offer_reads_as_its_model() {
                     models: vec![plain],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             }),
         ))

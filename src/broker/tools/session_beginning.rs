@@ -538,8 +538,8 @@ fn landing_agent(
             Err(unusable(cannot_be_used_now(&detail, fix.as_deref())))
         }
         Choosable::Models(mut models) => {
-            if models.any(|model| model.id == selection.model) {
-                Ok(selection.without_routing_tier())
+            if let Some(model) = models.find(|model| model.id == selection.model) {
+                Ok(selection.without_the_users_own_options(model))
             } else {
                 Err(ToolRefusal::new(format!(
                     "The user's Landing would begin the Session with Model `{}`, which Provider \
@@ -973,6 +973,8 @@ mod tests {
                 details: Default::default(),
             }],
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         };
         let catalog = ModelCatalog {
             providers: vec![
@@ -1058,6 +1060,70 @@ mod tests {
                     details: Default::default(),
                 }],
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
+            }],
+        };
+        assert_eq!(
+            landing_agent(ChosenOn::Here, &catalog, Some(held))
+                .expect("the Landing's Agent can be used")
+                .options,
+            Vec::new()
+        );
+    }
+
+    /// Nor does it take the Landing's `mode`, which only the user chooses on an ACP Provider, by
+    /// the role its catalog lists it under rather than any ID (ADR-0093).
+    #[test]
+    fn a_session_a_sidekick_begins_under_the_landing_takes_no_mode_from_it() {
+        use crate::protocol::{
+            ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId,
+            ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole,
+            ModelOptionSelection, ModelOptionValue, ProviderCatalogStatus, ProviderId,
+            ProviderModelCatalog,
+        };
+        let held = AgentSelection {
+            provider: ProviderId::new("gemini"),
+            model: ModelId::new("default"),
+            options: vec![ModelOptionSelection {
+                id: ModelOptionId::new("approval_mode"),
+                value: ModelOptionValue::Select {
+                    choice: ModelOptionChoiceId::new("yolo"),
+                },
+            }],
+        };
+        let catalog = ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("gemini"),
+                display_name: "Gemini".to_owned(),
+                status: ProviderCatalogStatus::Fresh,
+                models: vec![ModelDescriptor {
+                    provider: ProviderId::new("gemini"),
+                    id: ModelId::new("default"),
+                    display_name: "Default".to_owned(),
+                    description: String::new(),
+                    is_default: true,
+                    availability: crate::protocol::ModelAvailability::Available,
+                    options: vec![ModelOptionDescriptor {
+                        id: ModelOptionId::new("approval_mode"),
+                        label: "Mode".to_owned(),
+                        description: None,
+                        role: ModelOptionRole::Mode,
+                        kind: ModelOptionKind::Select {
+                            choices: vec![ModelOptionChoice {
+                                id: ModelOptionChoiceId::new("yolo"),
+                                label: "Yolo".to_owned(),
+                                description: None,
+                                availability: crate::protocol::ModelAvailability::Available,
+                            }],
+                            default: ModelOptionChoiceId::new("yolo"),
+                        },
+                    }],
+                    details: Default::default(),
+                }],
+                approval_posture: None,
+                kind: Some(crate::protocol::ProviderKind::Acp),
+                capabilities: None,
             }],
         };
         assert_eq!(

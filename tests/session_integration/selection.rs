@@ -512,6 +512,8 @@ fn opaque_cycling_catalog() -> ModelCatalog {
             }],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     }
 }

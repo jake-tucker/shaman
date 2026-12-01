@@ -19,9 +19,9 @@ use crate::pricing::{
 use crate::protocol::{
     AgentIdentity, AgentSelection, ApprovalPosture, Cost, CostBasis, CostCoverage,
     EffectiveSettings, FileChange, ModelDescriptor, ModelId, ModelOptionKind, ModelOptionRole,
-    ModelOptionSelection, ModelShare, ProviderId, ProviderUnavailability, SkillCatalog,
-    SkillCatalogCapabilities, SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery,
-    TextSpan, Usage,
+    ModelOptionSelection, ModelShare, ProviderCapabilities, ProviderId, ProviderKind,
+    ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, SkillId,
+    SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
 };
 
 mod actual_model;
@@ -100,52 +100,11 @@ pub struct BuiltInProvider {
     pub manual_compaction: ManualCompaction,
 }
 
-/// How far a Provider compacts a Session's context when the user asks, which
-/// `/compact` needs of it. Every Provider compacts when it chooses to; this
-/// says whether it also does so on request, and whether it then takes the
-/// user's instructions on what the summary should keep. A Provider declares
-/// nothing unless it implements [`ProviderSession::compact`], so one added
-/// later works without it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ManualCompaction {
-    /// It compacts only when it chooses, so a request is refused rather than
-    /// left waiting on nothing.
-    #[default]
-    Unsupported,
-    /// It compacts when asked, though it takes no instructions on what the
-    /// summary should keep, so a request carrying any is refused rather than
-    /// having them dropped.
-    Supported,
-    /// It compacts when asked, and keeps what the user's instructions say
-    /// the summary should.
-    WithInstructions,
-}
-
-impl ManualCompaction {
-    pub const fn is_supported(self) -> bool {
-        matches!(self, Self::Supported | Self::WithInstructions)
-    }
-
-    /// Whether a request may carry instructions for the summary, which
-    /// [`ProviderCompactionInput::instructions`] then hands the Provider.
-    pub const fn takes_instructions(self) -> bool {
-        matches!(self, Self::WithInstructions)
-    }
-
-    /// What this capability alone refuses a Compaction request for, carrying
-    /// instructions or not: the one question the server answers before it
-    /// begins a Turn and a client before it sends anything, so the two never
-    /// disagree.
-    pub const fn refusal(self, with_instructions: bool) -> Option<ManualCompactionRefusal> {
-        if !self.is_supported() {
-            Some(ManualCompactionRefusal::Unsupported)
-        } else if with_instructions && !self.takes_instructions() {
-            Some(ManualCompactionRefusal::InstructionsUnsupported)
-        } else {
-            None
-        }
-    }
-}
+/// How far a Provider compacts a Session's context on request: the one
+/// declaration the Server and every Client read it by, which rides each
+/// Provider's catalog. A Provider declares nothing unless it implements
+/// [`ProviderSession::compact`], so one added later works without it.
+pub use crate::protocol::{ManualCompaction, ManualCompactionRefusal};
 
 /// How long a Provider keeps a Session's Prompt Cache while the Session sits
 /// idle, which tells Shaman when the cache lapses and the Session goes cold. It
@@ -219,16 +178,6 @@ pub struct CacheWritten {
     /// [`crate::protocol::CacheWritePrice::Default`] unless the Provider says
     /// the write paid another price.
     pub price: crate::protocol::CacheWritePrice,
-}
-
-/// Why a Provider's declared [`ManualCompaction`] refuses a request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManualCompactionRefusal {
-    /// The Provider compacts only when it chooses to.
-    Unsupported,
-    /// The request carries instructions for the summary, and the Provider
-    /// takes none.
-    InstructionsUnsupported,
 }
 
 /// The Provider runtimes a production server hosts, in the fixed built-in
@@ -2165,6 +2114,45 @@ pub trait ProviderRuntime: Send + Sync + 'static {
         false
     }
 
+    /// Which kind of Provider this is. Defaulted to
+    /// [`ProviderKind::Native`], which every runtime but an ACP agent's is.
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Native
+    }
+
+    /// Whether a Prompt may steer one of this Provider's Turns already
+    /// running. Defaulted to `true`, which every Native Provider does.
+    fn supports_steer(&self) -> bool {
+        true
+    }
+
+    /// Whether one of this Provider's Sessions may Move to another Execution
+    /// Directory. Defaulted to `true`, which every Native Provider does.
+    fn supports_move(&self) -> bool {
+        true
+    }
+
+    /// Whether a Prompt to this Provider may carry image Attachments.
+    /// Defaulted to `true`, which every Native Provider takes.
+    fn supports_image_attachments(&self) -> bool {
+        true
+    }
+
+    /// What this Provider can do, as its catalog tells every Client: read
+    /// off the declarations above, so the Server honoring each and the
+    /// Client offering it can never disagree. Not for a runtime to
+    /// override; it declares each part instead.
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_subagent_stop: self.supports_subagent_stop(),
+            manual_compaction: self.manual_compaction(),
+            offers_context_breakdown: self.offers_context_breakdown(),
+            supports_steer: self.supports_steer(),
+            supports_move: self.supports_move(),
+            supports_image_attachments: self.supports_image_attachments(),
+        }
+    }
+
     /// Whether this Provider runs a process of its own for each Session,
     /// rather than one every Session shares. A Session whose Provider does
     /// has that process stopped once it has waited idle for the Server's
@@ -2655,6 +2643,53 @@ mod tests {
                 ("codex".to_owned(), ManualCompaction::Supported),
                 ("copilot".to_owned(), ManualCompaction::WithInstructions),
                 ("claude".to_owned(), ManualCompaction::WithInstructions),
+            ]
+        );
+    }
+
+    /// Each built-in Provider is Native, and the capabilities its catalog tells every Client are
+    /// read off the declarations the Server honors: Codex and Claude stop a Subagent alone,
+    /// Copilot and Claude say what occupies a context, and every one steers, moves and takes
+    /// images.
+    #[test]
+    fn each_built_in_runtime_tells_clients_its_kind_and_the_capabilities_it_declares() {
+        use crate::protocol::{ProviderCapabilities, ProviderKind};
+        let capable = |stop, manual_compaction, breakdown| ProviderCapabilities {
+            supports_subagent_stop: stop,
+            manual_compaction,
+            offers_context_breakdown: breakdown,
+            supports_steer: true,
+            supports_move: true,
+            supports_image_attachments: true,
+        };
+        let declared = runtimes(None)
+            .iter()
+            .map(|runtime| {
+                (
+                    runtime.provider_id().as_str().to_owned(),
+                    runtime.kind(),
+                    runtime.capabilities(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            declared,
+            [
+                (
+                    "codex".to_owned(),
+                    ProviderKind::Native,
+                    capable(true, ManualCompaction::Supported, false)
+                ),
+                (
+                    "copilot".to_owned(),
+                    ProviderKind::Native,
+                    capable(false, ManualCompaction::WithInstructions, true)
+                ),
+                (
+                    "claude".to_owned(),
+                    ProviderKind::Native,
+                    capable(true, ManualCompaction::WithInstructions, true)
+                ),
             ]
         );
     }

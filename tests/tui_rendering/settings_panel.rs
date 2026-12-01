@@ -252,6 +252,8 @@ fn catalog(providers: &[(&str, ProviderCatalogStatus)]) -> ModelCatalog {
                 models: Vec::new(),
                 status: status.clone(),
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             })
             .collect(),
     }
@@ -4424,6 +4426,8 @@ fn two_model_catalog() -> ModelCatalog {
             ],
             status: ProviderCatalogStatus::Fresh,
             approval_posture: None,
+            kind: None,
+            capabilities: None,
         }],
     }
 }
@@ -4536,6 +4540,8 @@ fn pinning_title_derivation_offers_no_routing_tier() {
                     models: vec![auto],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

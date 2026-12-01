@@ -159,6 +159,8 @@ fn sample_catalog() -> ModelCatalog {
                 models: vec![claude_opus(), claude_sonnet()],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("codex"),
@@ -179,6 +181,8 @@ fn sample_catalog() -> ModelCatalog {
                     fix: "Run `codex login` in a terminal.".to_owned(),
                 },
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("copilot"),
@@ -195,6 +199,8 @@ fn sample_catalog() -> ModelCatalog {
                 }],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: None,
+                kind: None,
+                capabilities: None,
             },
         ],
     }
@@ -896,6 +902,8 @@ fn fresh_all_providers_catalog(
                 models: vec![claude_sonnet(), claude_opus()],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: claude_posture,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("codex"),
@@ -903,6 +911,8 @@ fn fresh_all_providers_catalog(
                 models: vec![codex_model()],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: codex_posture,
+                kind: None,
+                capabilities: None,
             },
             ProviderModelCatalog {
                 provider: ProviderId::new("copilot"),
@@ -910,6 +920,8 @@ fn fresh_all_providers_catalog(
                 models: vec![copilot_auto()],
                 status: ProviderCatalogStatus::Fresh,
                 approval_posture: copilot_posture,
+                kind: None,
+                capabilities: None,
             },
         ],
     }

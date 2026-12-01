@@ -4,14 +4,17 @@
 //! glyphs a Checkout State is led by ([`GIT_BRANCH`], [`WORKTREE`],
 //! [`GIT_COMMIT`]), the glyphs a phone leads each kind of Activity's row with
 //! ([`activity`]), the Icon the Sidekick Workspace stands beside
-//! ([`SIDEKICK_ICON`]), and a Provider's glyph ([`provider_glyph`]).
+//! ([`SIDEKICK_ICON`]), and a Provider's glyph ([`provider_glyph`],
+//! [`provider_glyph_for`], [`ACP_PROVIDER`]).
 //!
-//! It holds no I/O and no Shaman type, so the Server, the TUI and a thin
-//! Client's core link it alike. Every glyph it resolves is a Nerd Fonts 3.5.1
+//! It holds no I/O, and reads no Shaman type but the kind of a Provider, so
+//! the Server, the TUI and a thin Client's core link it alike. Every glyph it resolves is a Nerd Fonts 3.5.1
 //! codepoint, and the tests read the Symbols Nerd Font the iOS app bundles to
 //! see the font draws each one.
 
 mod catalog;
+
+use shaman_protocol::{ProviderId, ProviderKind};
 
 pub use catalog::{IconEntry, IconGroup, entries, glyph, names, search};
 
@@ -118,6 +121,21 @@ pub fn provider_glyph(provider: &str) -> Option<char> {
         .map(|known| known.glyph)
 }
 
+/// Nerd Fonts `nf-cod-plug` (Codicons plug): the glyph drawn beside an ACP
+/// Provider, every one alike, since no agent spoken with over the Agent
+/// Client Protocol has a glyph of its own.
+pub const ACP_PROVIDER: char = '\u{eb2d}';
+
+/// The glyph drawn beside `provider`, a Provider of `kind` where its catalog
+/// says which: its own where this build knows one, which a Native Provider's
+/// identifier always wins, else [`ACP_PROVIDER`] for an ACP Provider, else
+/// `None`, keeping its text alone — as for a bare identifier no catalog
+/// says the kind of.
+pub fn provider_glyph_for(provider: &ProviderId, kind: Option<ProviderKind>) -> Option<char> {
+    provider_glyph(provider.as_str())
+        .or_else(|| (kind == Some(ProviderKind::Acp)).then_some(ACP_PROVIDER))
+}
+
 /// What Nerd Fonts says of a glyph, read from copies Shaman keeps rather than
 /// the network: the names it publishes, in this crate's
 /// `tests/fixtures/glyphnames.json`, and the Symbols Nerd Font the iOS app
@@ -212,6 +230,7 @@ mod tests {
             ("cod-move", activity::MOVE),
             ("cod-lightbulb", activity::REASONING),
             ("cod-circle_slash", activity::UNKNOWN),
+            ("cod-plug", ACP_PROVIDER),
         ]
         .into_iter()
         .chain(
@@ -232,6 +251,49 @@ mod tests {
     fn a_provider_this_build_does_not_know_resolves_to_nothing() {
         assert_eq!(provider_glyph("controlled"), None);
         assert_eq!(provider_glyph(""), None);
+    }
+
+    #[test]
+    fn a_native_providers_own_glyph_wins_whatever_its_kind_is_said_to_be() {
+        for kind in [
+            None,
+            Some(ProviderKind::Native),
+            Some(ProviderKind::Acp),
+            Some(ProviderKind::Unknown),
+        ] {
+            assert_eq!(
+                provider_glyph_for(&ProviderId::new("claude"), kind),
+                Some('\u{ec82}')
+            );
+            assert_eq!(
+                provider_glyph_for(&ProviderId::new("codex"), kind),
+                Some('\u{ec81}')
+            );
+            assert_eq!(
+                provider_glyph_for(&ProviderId::new("copilot"), kind),
+                Some('\u{ec1e}')
+            );
+        }
+    }
+
+    #[test]
+    fn an_acp_provider_is_drawn_beside_the_plug() {
+        assert_eq!(
+            provider_glyph_for(&ProviderId::new("gemini"), Some(ProviderKind::Acp)),
+            Some(ACP_PROVIDER)
+        );
+        assert_eq!(ACP_PROVIDER, '\u{eb2d}');
+    }
+
+    #[test]
+    fn a_provider_of_no_kind_this_build_knows_a_glyph_for_keeps_its_text_alone() {
+        for kind in [
+            None,
+            Some(ProviderKind::Native),
+            Some(ProviderKind::Unknown),
+        ] {
+            assert_eq!(provider_glyph_for(&ProviderId::new("gemini"), kind), None);
+        }
     }
 
     #[test]

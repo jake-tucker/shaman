@@ -2971,6 +2971,8 @@ fn application_awaiting_agent_selection(workspace: &Path) -> Application {
                     ],
                     status: ProviderCatalogStatus::Fresh,
                     approval_posture: None,
+                    kind: None,
+                    capabilities: None,
                 }],
             },
         })

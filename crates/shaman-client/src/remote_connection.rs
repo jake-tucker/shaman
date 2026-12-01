@@ -84,6 +84,10 @@ fn failure_of(error: SessionError, server_error: bool) -> RemoteConnectionFailur
         // failure came back — a local Server's proxy refusing it, or a
         // Pairing transport failing to reach it.
         SessionErrorCode::RemoteNotFound => RemoteConnectionFailure::Removed(error.message),
+        // The Server refused this one command as asked by a Client too old to have meant it, in
+        // words naming the side to update; the Pairing stands, and everything else is still
+        // asked, unlike a refusal of the side behind.
+        SessionErrorCode::ClientTooOld => RemoteConnectionFailure::Rejected(error.message),
         _ if server_error => RemoteConnectionFailure::Transient(error.unreachable),
         SessionErrorCode::SessionNotFound => RemoteConnectionFailure::Missing(error.message),
         _ => RemoteConnectionFailure::Rejected(error.message),
@@ -181,6 +185,26 @@ mod tests {
                 "{way}, the Remote's absence is its removal, not a failure to reach"
             );
         }
+    }
+
+    /// A Client too old for one command it sent is refused that command alone, in the Server's
+    /// own words, and reads on: it is no refusal of the side behind.
+    #[tokio::test]
+    async fn a_client_too_old_for_one_command_is_refused_it_alone_in_the_servers_words() {
+        let message = "Update Shaman on this client to change this provider's approval posture.";
+        let refused = classify(answered(
+            400,
+            serde_json::json!({ "code": "client_too_old", "message": message }),
+        ))
+        .await;
+
+        assert!(
+            matches!(
+                refused,
+                Err(RemoteConnectionFailure::Rejected(ref said)) if said == message
+            ),
+            "the command is refused in the Server's words, and nothing more"
+        );
     }
 
     /// A refusal that says which side of the Pairing is behind ends the

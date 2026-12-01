@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 127;
+pub const PROTOCOL_VERSION: u32 = 128;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -110,6 +110,12 @@ pub const NEW_SESSION_AGENT_SELECTION_SINCE: u32 = 118;
 /// [`CreateSessionRequest`] and reports each Provider's Setting posture on
 /// [`ProviderModelCatalog`].
 pub const NEW_SESSION_APPROVAL_POSTURE_SINCE: u32 = 127;
+
+/// The protocol version since which a Server may host ACP Providers beside
+/// its Native ones, and says of each Provider on its [`ProviderModelCatalog`]
+/// which [`ProviderKind`] it is and what [`ProviderCapabilities`] it has. A
+/// Peer stating less knows no ACP Provider (ADR-0091).
+pub const ACP_PROVIDERS_SINCE: u32 = 128;
 mod attachment;
 mod divided_usage;
 mod pair_back;
@@ -286,6 +292,11 @@ pub enum ModelOptionRole {
     /// reads a Selection can tell one with no catalog at hand.
     RoutingTier,
     Other,
+    /// An ACP Provider's `mode`, whatever its values mean to that agent: a
+    /// persona to one, how far it asks before acting to another. Since some
+    /// of its values relax what an agent asks permission for, only the user
+    /// chooses one (ADR-0093).
+    Mode,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,
@@ -296,7 +307,7 @@ impl ModelOptionRole {
     /// offered it nor able to name it, whatever else it may choose, and an
     /// Errand never runs under it.
     pub fn is_the_users_alone(self) -> bool {
-        matches!(self, Self::RoutingTier)
+        matches!(self, Self::RoutingTier | Self::Mode)
     }
 }
 
@@ -756,6 +767,142 @@ pub struct ProviderModelCatalog {
     /// than this field, or for a Provider with no Approval Posture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_posture: Option<ApprovalPosture>,
+    /// Which kind of Provider this is. Absent from a Server older than
+    /// [`ACP_PROVIDERS_SINCE`], every Provider of which is Native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ProviderKind>,
+    /// What this Provider can do, as its runtime declares it, so a Client
+    /// offers only what the Server would honor. Absent from a Server older
+    /// than [`ACP_PROVIDERS_SINCE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ProviderCapabilities>,
+}
+
+/// Which kind of Provider one is: one of the three Shaman builds in, or an
+/// agent it speaks the Agent Client Protocol with (ADR-0091).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Codex, Copilot, or Claude, each with a runtime of its own.
+    Native,
+    /// An agent spoken with over the Agent Client Protocol.
+    Acp,
+    /// A kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a Provider can do beyond running Turns, as its runtime declares it.
+/// Each field defaults to what a side that names none would take, so a
+/// newer side adding one leaves an older reader's answer standing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProviderCapabilities {
+    /// Whether one of its working Subagents can be stopped on its own,
+    /// leaving the rest of the Session running.
+    #[serde(default)]
+    pub supports_subagent_stop: bool,
+    /// How far it compacts a Session's context on request.
+    #[serde(default)]
+    pub manual_compaction: ManualCompaction,
+    /// Whether it says, when asked, what occupies a Session's context.
+    #[serde(default)]
+    pub offers_context_breakdown: bool,
+    /// Whether a Prompt may steer one of its Turns already running.
+    #[serde(default = "capable")]
+    pub supports_steer: bool,
+    /// Whether one of its Sessions may Move to another Execution Directory.
+    #[serde(default = "capable")]
+    pub supports_move: bool,
+    /// Whether a Prompt to it may carry image Attachments.
+    #[serde(default = "capable")]
+    pub supports_image_attachments: bool,
+}
+
+/// What a capability every Native Provider has defaults to where a side
+/// names none of it.
+fn capable() -> bool {
+    true
+}
+
+impl Default for ProviderCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_subagent_stop: false,
+            manual_compaction: ManualCompaction::Unsupported,
+            offers_context_breakdown: false,
+            supports_steer: true,
+            supports_move: true,
+            supports_image_attachments: true,
+        }
+    }
+}
+
+/// How far a Provider compacts a Session's context when the user asks, which
+/// `/compact` needs of it. Every Provider compacts when it chooses to; this
+/// says whether it also does so on request, and whether it then takes the
+/// user's instructions on what the summary should keep.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "snake_case")]
+pub enum ManualCompaction {
+    /// It compacts only when it chooses, so a request is refused rather than
+    /// left waiting on nothing.
+    #[default]
+    Unsupported,
+    /// It compacts when asked, though it takes no instructions on what the
+    /// summary should keep, so a request carrying any is refused rather than
+    /// having them dropped.
+    Supported,
+    /// It compacts when asked, and keeps what the user's instructions say
+    /// the summary should.
+    WithInstructions,
+    /// A level this build does not know, from a side newer than it. A reader
+    /// refuses nothing for it, leaving the Server that declared it to say.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ManualCompaction {
+    /// Whether it compacts when asked, where this build can say: a level it
+    /// does not know is taken to, so the Server that declared it answers.
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    /// Whether a request may carry instructions for the summary, where this
+    /// build can say: a level it does not know is taken to, so the Server
+    /// that declared it answers.
+    pub const fn takes_instructions(self) -> bool {
+        matches!(self, Self::WithInstructions | Self::Unknown)
+    }
+
+    /// What this capability alone refuses a Compaction request for, carrying
+    /// instructions or not: the one question the server answers before it
+    /// begins a Turn and a client before it sends anything, so the two never
+    /// disagree.
+    pub const fn refusal(self, with_instructions: bool) -> Option<ManualCompactionRefusal> {
+        if !self.is_supported() {
+            Some(ManualCompactionRefusal::Unsupported)
+        } else if with_instructions && !self.takes_instructions() {
+            Some(ManualCompactionRefusal::InstructionsUnsupported)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a Provider's declared [`ManualCompaction`] refuses a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManualCompactionRefusal {
+    /// The Provider compacts only when it chooses to.
+    Unsupported,
+    /// The request carries instructions for the summary, and the Provider
+    /// takes none.
+    InstructionsUnsupported,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1506,6 +1653,21 @@ impl AgentSelection {
     pub fn without_routing_tier(mut self) -> Self {
         self.options.retain(|option| !option.is_routing_tier());
         self
+    }
+
+    /// This Selection naming no option only the user may choose, as `model`
+    /// lists its options by role, and no Routing Tier, which its ID alone
+    /// says: what anyone but the user asking for an Agent runs under, where
+    /// the catalog lists the Model it names.
+    pub fn without_the_users_own_options(self, model: &ModelDescriptor) -> Self {
+        let mut selection = self.without_routing_tier();
+        selection.options.retain(|selected| {
+            !model
+                .options
+                .iter()
+                .any(|option| option.id == selected.id && option.role.is_the_users_alone())
+        });
+        selection
     }
 }
 
@@ -8461,6 +8623,12 @@ pub enum SessionErrorCode {
     /// what was asked, and updating Shaman there lets it be asked
     /// (ADR-0078). No Server sends it; a Client reads such a not-found so.
     ServerTooOld,
+    /// What was asked came from a Client too old to have meant it: one that
+    /// read something a newer Server said as a kind it does not know, and
+    /// sent that back. Only this command is refused, and its message names
+    /// the side to update; the Pairing stands, and everything else the
+    /// Client asks is answered (ADR-0091).
+    ClientTooOld,
     /// A code this reader does not know, from a Server newer than it: what
     /// went wrong is whatever the message beside it says (ADR-0078). No
     /// Server sends it; a reader reads every code it was built without as
