@@ -24,6 +24,7 @@ use crate::protocol::{
     SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
 };
 
+mod acp;
 mod actual_model;
 mod claude;
 mod codex;
@@ -40,6 +41,7 @@ mod version;
 pub use crate::broker::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 pub use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
 pub use crate::pictures::ToolCallPictures;
+pub use acp::{AcpProvider, AcpRuntime};
 pub use claude::{ClaudeCacheLifetimes, ClaudeRuntime};
 pub use codex::CodexRuntime;
 pub use copilot::CopilotRuntime;

@@ -157,6 +157,22 @@ impl ProcessRegistry {
     /// with its whole process tree before the wait is let go of: a harness that ignores the
     /// request and its stdin closing, still inside its grace when the wait is abandoned, would
     /// otherwise outlive the runtime that launched it, along with everything it started.
+    /// Takes every live process this registry's runtime launched down at once, with everything
+    /// each started, skipping their exit grace. Each one's supervisor still reaps it.
+    pub(crate) fn terminate_all(&self) {
+        let processes = self
+            .state
+            .lock()
+            .expect("harness process registry lock is not poisoned")
+            .processes
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for process in processes {
+            process.terminate();
+        }
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<(), ProviderError> {
         let processes = {
             let mut state = self
@@ -254,6 +270,13 @@ impl ProcessGuard {
 
     pub(crate) async fn wait_until_stopped(&self) -> Result<(), ProviderError> {
         self.control.wait_until_stopped().await
+    }
+
+    /// Takes the process down at once, with everything it started, skipping its exit grace:
+    /// for a harness that will not do as it was asked. Its supervisor still reaps it and reports
+    /// it ended.
+    pub(crate) fn terminate(&self) {
+        self.control.terminate();
     }
 
     /// The longest a stop of this process may take — its exit grace, the forced kill after it,

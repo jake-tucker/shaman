@@ -1,0 +1,327 @@
+//! A scripted ACP Provider for tests, run as a real subprocess on every platform: this test
+//! binary itself, re-entered at [`fake_acp_provider`] with a [`Script`] in its environment.
+//!
+//! The script is a list of [`Rule`]s, each answering the first message of its method that
+//! arrives while it stands: writing lines to stdout first, then answering a request with a
+//! result or an error, or holding it unanswered, and optionally answering a request it held
+//! earlier. Everything the fake reads is appended to a log, beside one opening line saying what
+//! directory and environment it started in, which is how a test reads what Shaman sent.
+//!
+//! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
+//! client tolerating non-JSON stdout passes over as it would any Provider's stray output.
+
+use std::{
+    ffi::OsString,
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const SCRIPT_VAR: &str = "SHAMAN_ACP_FAKE_SCRIPT";
+const LOG_VAR: &str = "SHAMAN_ACP_FAKE_LOG";
+/// A variable a test sets through the Provider's own environment, which the fake reports.
+pub(super) const PROBE_VAR: &str = "SHAMAN_ACP_FAKE_PROBE";
+/// The longest a fake lingers after its stdin closes, so one a failing test never ends is gone.
+const LINGER_LIMIT: Duration = Duration::from_secs(30);
+
+/// What a fake ACP Provider does.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Script {
+    rules: Vec<Rule>,
+    /// Lines written as the fake starts, before it reads anything.
+    preamble: Vec<Value>,
+    /// Runs on after its stdin closes, as a Provider ignoring the close would.
+    linger_after_eof: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Rule {
+    method: String,
+    once: bool,
+    send: Vec<Value>,
+    result: Option<Value>,
+    error: Option<(i64, String)>,
+    hold: bool,
+    answer_held: Option<(String, Value)>,
+    exit: bool,
+}
+
+impl Script {
+    /// A Provider speaking protocol 1 that advertises `capabilities`, opens session
+    /// `acp-session`, and resumes or loads whatever session it is asked to, ahead of whatever `rules` the test adds.
+    pub(super) fn acp(capabilities: Value) -> Self {
+        Self::default()
+            .rule(Rule::on("initialize").result(json!({
+                "protocolVersion": 1,
+                "agentCapabilities": capabilities,
+                "agentInfo": { "name": "fake", "version": "0.0.0" }
+            })))
+            .rule(Rule::on("session/new").result(json!({ "sessionId": "acp-session" })))
+            .rule(Rule::on("session/resume"))
+            .rule(Rule::on("session/load"))
+    }
+
+    /// The script with `rule` matched ahead of every rule already in it.
+    pub(super) fn rule(mut self, rule: Rule) -> Self {
+        self.rules.insert(0, rule);
+        self
+    }
+
+    pub(super) fn preamble(mut self, line: Value) -> Self {
+        self.preamble.push(line);
+        self
+    }
+
+    pub(super) fn linger_after_eof(mut self) -> Self {
+        self.linger_after_eof = true;
+        self
+    }
+}
+
+impl Rule {
+    /// Answers `method` with an empty result, as long as the script stands.
+    pub(super) fn on(method: &str) -> Self {
+        Self {
+            method: method.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Answers only the first `method` it meets.
+    pub(super) fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// Writes `line` before answering: a JSON value as one line, a string as it is.
+    pub(super) fn send(mut self, line: Value) -> Self {
+        self.send.push(line);
+        self
+    }
+
+    pub(super) fn result(mut self, result: Value) -> Self {
+        self.result = Some(result);
+        self
+    }
+
+    pub(super) fn error(mut self, code: i64, message: &str) -> Self {
+        self.error = Some((code, message.to_owned()));
+        self
+    }
+
+    /// Leaves the request unanswered, for a later rule to answer with [`Self::answer_held`].
+    pub(super) fn hold(mut self) -> Self {
+        self.hold = true;
+        self
+    }
+
+    /// Answers the earliest request of `method` held unanswered with `result`.
+    pub(super) fn answer_held(mut self, method: &str, result: Value) -> Self {
+        self.answer_held = Some((method.to_owned(), result));
+        self
+    }
+
+    /// Exits once the rule is done, as a Provider crashing would.
+    pub(super) fn exit(mut self) -> Self {
+        self.exit = true;
+        self
+    }
+}
+
+/// A fake ACP Provider's directory: where its log goes.
+pub(super) struct Fake {
+    directory: tempfile::TempDir,
+}
+
+impl Fake {
+    pub(super) fn new() -> Self {
+        Self {
+            directory: tempfile::tempdir().expect("create a fake ACP Provider directory"),
+        }
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.directory.path().join("received.jsonl")
+    }
+
+    /// The program, arguments and environment that run `script` as a fake ACP Provider.
+    pub(super) fn invocation(
+        &self,
+        script: &Script,
+    ) -> (OsString, Vec<OsString>, Vec<(OsString, OsString)>) {
+        let program = std::env::current_exe()
+            .expect("the test binary has a path")
+            .into_os_string();
+        let args = [
+            "provider::acp::fake_agent::fake_acp_provider",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+            "-q",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        let env = vec![
+            (
+                SCRIPT_VAR.into(),
+                serde_json::to_string(script)
+                    .expect("a script serializes")
+                    .into(),
+            ),
+            (LOG_VAR.into(), self.log_path().into_os_string()),
+        ];
+        (program, args, env)
+    }
+
+    /// Everything the fake has logged so far, each line one JSON value.
+    pub(super) fn logged(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.log_path())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// Every message of `method` the fake has read so far.
+    pub(super) fn received(&self, method: &str) -> Vec<Value> {
+        self.logged()
+            .into_iter()
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    /// Waits until the fake has logged something `found` matches, answering it.
+    pub(super) async fn wait_for(&self, what: &str, found: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(line) = self.logged().into_iter().find(|line| found(line)) {
+                return line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake ACP Provider never logged {what}: {:#?}",
+                self.logged()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The opening line each fake process logged, one for each launch.
+    pub(super) fn launches(&self) -> Vec<Value> {
+        self.logged()
+            .into_iter()
+            .filter(|line| line.get("started").is_some())
+            .collect()
+    }
+}
+
+/// The fake ACP Provider's entry point, which does nothing unless this binary was re-entered
+/// as one.
+#[test]
+#[ignore = "run only as a fake ACP Provider's process"]
+fn fake_acp_provider() {
+    let (Some(script), Some(log)) = (std::env::var_os(SCRIPT_VAR), std::env::var_os(LOG_VAR))
+    else {
+        return;
+    };
+    let script: Script = serde_json::from_str(&script.to_string_lossy()).expect("a fake's script");
+    serve(script, Path::new(&log));
+    std::process::exit(0);
+}
+
+fn serve(mut script: Script, log: &Path) {
+    let append = |line: &Value| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+            .expect("open the fake's log");
+        // One write a line, so fakes sharing a log never splice their lines together.
+        file.write_all(format!("{line}\n").as_bytes())
+            .expect("write the fake's log");
+    };
+    append(&json!({
+        "started": true,
+        "pid": std::process::id(),
+        "cwd": std::env::current_dir().ok(),
+        "probe": std::env::var(PROBE_VAR).ok(),
+        "inherited": std::env::var("CARGO_MANIFEST_DIR").ok(),
+    }));
+    let stdout = std::io::stdout();
+    let write = |line: &Value| {
+        let mut stdout = stdout.lock();
+        match line {
+            Value::String(raw) => writeln!(stdout, "{raw}"),
+            line => writeln!(stdout, "{line}"),
+        }
+        .and_then(|()| stdout.flush())
+        .expect("write to the fake's stdout");
+    };
+    for line in std::mem::take(&mut script.preamble) {
+        write(&line);
+    }
+    let mut held: Vec<(String, Value)> = Vec::new();
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            append(&json!({ "unreadable": line }));
+            continue;
+        };
+        append(&message);
+        let Some(method) = message["method"].as_str() else {
+            continue;
+        };
+        let id = message.get("id").cloned();
+        let Some(index) = script.rules.iter().position(|rule| rule.method == method) else {
+            if let Some(id) = id {
+                write(&json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                }));
+            }
+            continue;
+        };
+        let rule = if script.rules[index].once {
+            script.rules.remove(index)
+        } else {
+            script.rules[index].clone()
+        };
+        for line in &rule.send {
+            write(line);
+        }
+        if let Some((method, result)) = &rule.answer_held
+            && let Some(position) = held.iter().position(|(held, _)| held == method)
+        {
+            let (_, id) = held.remove(position);
+            write(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        }
+        if let Some(id) = id {
+            if rule.hold {
+                held.push((method.to_owned(), id));
+            } else if let Some((code, message)) = &rule.error {
+                write(&json!({
+                    "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message }
+                }));
+            } else {
+                write(&json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": rule.result.clone().unwrap_or_else(|| json!({}))
+                }));
+            }
+        }
+        if rule.exit {
+            std::process::exit(3);
+        }
+    }
+    append(&json!({ "stdin_closed": true }));
+    if script.linger_after_eof {
+        std::thread::sleep(LINGER_LIMIT);
+    }
+}
