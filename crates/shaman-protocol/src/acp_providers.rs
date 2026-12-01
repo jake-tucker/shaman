@@ -90,8 +90,9 @@ impl ProviderId {
 /// goes: the user's own act enables one, and Shaman merely finding one on
 /// `PATH` does not, so Shaman never starts a program the user did not choose
 /// (CONTEXT.md: Provider Enablement). A Manual definition wins over a Registry
-/// install, which wins over one detected.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// install, which wins over one detected, and the variants are ordered so:
+/// the least source offering an ID is the one it runs from.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ProviderSource {
     /// Built into Shaman.
     Native,

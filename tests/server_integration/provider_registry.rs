@@ -24,7 +24,10 @@ use shaman::{
 };
 use tokio::time::{Duration, timeout};
 
-use crate::support::{PROGRESS_DEADLINE, provider::ControlledProvider};
+use crate::support::{
+    PROGRESS_DEADLINE,
+    provider::{ControlledProvider, ControlledProviderRuntime},
+};
 
 const MODEL: &str = "agent-model";
 
@@ -42,8 +45,16 @@ fn model(provider: &ProviderId) -> ModelDescriptor {
 }
 
 /// Every runtime the registry launched for an ACP Provider, in order: what it
-/// was launched as, and the controller driving it.
-type Launches = Arc<Mutex<Vec<(AcpProvider, Option<ControlledProvider>)>>>;
+/// was launched as, the runtime, and the controller driving it.
+type Launches = Arc<
+    Mutex<
+        Vec<(
+            AcpProvider,
+            Arc<ControlledProviderRuntime>,
+            Option<ControlledProvider>,
+        )>,
+    >,
+>;
 
 /// A registry hosting one fixed Provider, whose ACP Providers each run on a
 /// controlled runtime the test drives.
@@ -56,7 +67,10 @@ fn registry() -> (ProviderRegistry, Launches) {
             let (runtime, controller) =
                 ControlledProvider::with_provider(id.clone(), vec![model(&id)]);
             runtime.declare_acp(provider.source(), provider.display_name());
-            launches.lock().unwrap().push((provider, Some(controller)));
+            launches
+                .lock()
+                .unwrap()
+                .push((provider, runtime.clone(), Some(controller)));
             runtime as Arc<dyn ProviderRuntime>
         })
     };
@@ -70,9 +84,14 @@ fn registry() -> (ProviderRegistry, Launches) {
 /// The controller of the `index`th runtime launched.
 fn controller(launches: &Launches, index: usize) -> ControlledProvider {
     launches.lock().unwrap()[index]
-        .1
+        .2
         .take()
         .expect("each controller is taken once")
+}
+
+/// The `index`th runtime launched.
+fn runtime(launches: &Launches, index: usize) -> Arc<ControlledProviderRuntime> {
+    launches.lock().unwrap()[index].1.clone()
 }
 
 fn launched(launches: &Launches) -> Vec<(String, ProviderSource, String)> {
@@ -80,7 +99,7 @@ fn launched(launches: &Launches) -> Vec<(String, ProviderSource, String)> {
         .lock()
         .unwrap()
         .iter()
-        .map(|(provider, _)| {
+        .map(|(provider, _, _)| {
             (
                 provider.id().to_string(),
                 provider.source(),
@@ -170,6 +189,17 @@ async fn catalogued(client: &ManagedClient) -> Vec<String> {
         .providers
         .into_iter()
         .map(|provider| provider.provider.to_string())
+        .collect()
+}
+
+async fn catalog_names(client: &ManagedClient) -> HashMap<String, String> {
+    client
+        .list_models()
+        .await
+        .expect("list the Model Catalog")
+        .providers
+        .into_iter()
+        .map(|provider| (provider.provider.to_string(), provider.display_name))
         .collect()
 }
 
@@ -276,15 +306,7 @@ async fn a_provider_defined_by_hand_attaches_live_and_detaches_when_its_definiti
         })
         .await
         .expect("name the provider");
-    let names = running
-        .client
-        .list_models()
-        .await
-        .expect("list the Model Catalog")
-        .providers
-        .into_iter()
-        .map(|provider| (provider.provider.to_string(), provider.display_name))
-        .collect::<HashMap<_, _>>();
+    let names = catalog_names(&running.client).await;
     assert_eq!(names["my-agent"], "My Agent");
     assert_eq!(
         names["zeta"], "zeta",
@@ -304,9 +326,8 @@ async fn a_provider_defined_by_hand_attaches_live_and_detaches_when_its_definiti
         [
             ("zeta".to_owned(), ProviderSource::Manual),
             ("my-agent".to_owned(), ProviderSource::Manual),
-            ("my-agent".to_owned(), ProviderSource::Manual),
         ],
-        "renaming relaunched my-agent, and removing zeta launched nothing"
+        "renaming my-agent relaunched nothing, nor did removing zeta"
     );
 
     drop(running.client);
@@ -346,6 +367,11 @@ async fn a_definition_by_hand_shadows_an_install_and_one_merely_found_is_listed_
         "gemini",
     ));
     define(&running.client, "gemini", Some(defined("gemini"))).await;
+    assert_eq!(
+        catalog_names(&running.client).await["gemini"],
+        "Gemini CLI",
+        "a definition by hand names nothing, so it goes by the install's name"
+    );
     define(&running.client, "gemini", None).await;
     assert_eq!(
         launched(&launches)
@@ -372,6 +398,7 @@ async fn a_definition_by_hand_shadows_an_install_and_one_merely_found_is_listed_
 #[tokio::test]
 async fn an_edit_drains_the_working_turn_then_the_next_turn_starts_on_the_edited_provider() {
     let (registry, launches) = registry();
+    let mut let_go = registry.subscribe_let_go();
     let running = spawn(registry, "registry-live-edit").await;
     define(&running.client, "my-agent", Some(defined("my-agent"))).await;
 
@@ -402,6 +429,10 @@ async fn an_edit_drains_the_working_turn_then_the_next_turn_starts_on_the_edited
     timeout(PROGRESS_DEADLINE, first.next_shutdown())
         .await
         .expect("the drained Session lets its process go");
+    timeout(PROGRESS_DEADLINE, let_go.changed())
+        .await
+        .expect("and with nothing left on it, the retired runtime is stopped")
+        .expect("the registry stands");
     read_until(&running.client, session, |snapshot| {
         turns_settled(snapshot, 1)
     })
@@ -425,17 +456,111 @@ async fn an_edit_drains_the_working_turn_then_the_next_turn_starts_on_the_edited
 }
 
 #[tokio::test]
+async fn an_edit_stops_an_idle_process_at_once_and_lists_models_on_the_edited_provider() {
+    let (registry, launches) = registry();
+    let running = spawn(registry, "registry-idle-edit").await;
+    define(&running.client, "my-agent", Some(defined("my-agent"))).await;
+
+    let session = begin(&running, "my-agent").await;
+    let mut first = controller(&launches, 0)
+        .next_start()
+        .await
+        .succeed(identity("my-agent"));
+    first.next_turn().await.succeed();
+    first.emit(ProviderEvent::TurnCompleted);
+    read_until(&running.client, session, |snapshot| {
+        turns_settled(snapshot, 1)
+    })
+    .await;
+    assert!(!first.was_shut_down(), "an idle Session keeps its process");
+
+    define(&running.client, "my-agent", Some(defined("my-agent-v2"))).await;
+
+    timeout(PROGRESS_DEADLINE, first.next_shutdown())
+        .await
+        .expect("the edit stops the idle process at once");
+    let edited = runtime(&launches, 1);
+    timeout(PROGRESS_DEADLINE, async {
+        while edited.model_discoveries() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the edited provider is asked for its Models");
+    assert!(
+        catalogued(&running.client)
+            .await
+            .contains(&"my-agent".to_owned()),
+        "and listed still"
+    );
+
+    drop(running.client);
+    running.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
+async fn a_prompt_queued_behind_a_draining_turn_runs_on_the_runtime_it_drains_on() {
+    let (registry, launches) = registry();
+    let running = spawn(registry, "registry-queued-drain").await;
+    define(&running.client, "my-agent", Some(defined("my-agent"))).await;
+
+    let session = begin(&running, "my-agent").await;
+    let mut first = controller(&launches, 0)
+        .next_start()
+        .await
+        .succeed(identity("my-agent"));
+    first.next_turn().await.succeed();
+    read_until(&running.client, session, |snapshot| {
+        snapshot.session.working_since.is_some()
+    })
+    .await;
+
+    define(&running.client, "my-agent", Some(defined("my-agent-v2"))).await;
+    admit(&running.client, session, "Queued behind the drain").await;
+    first.emit(ProviderEvent::TurnCompleted);
+
+    let queued = timeout(PROGRESS_DEADLINE, first.next_turn())
+        .await
+        .expect("the queued Prompt runs on the process the Turn drained on");
+    queued.succeed();
+    first.emit(ProviderEvent::TurnCompleted);
+    timeout(PROGRESS_DEADLINE, first.next_shutdown())
+        .await
+        .expect("then that process goes");
+    read_until(&running.client, session, |snapshot| {
+        turns_settled(snapshot, 2)
+    })
+    .await;
+
+    admit(&running.client, session, "After the drain").await;
+    let mut edited = controller(&launches, 1);
+    let mut second = timeout(PROGRESS_DEADLINE, edited.next_start())
+        .await
+        .expect("the Turn after it starts on the edited provider")
+        .succeed(identity("my-agent"));
+    second.next_turn().await.succeed();
+    second.emit(ProviderEvent::TurnCompleted);
+    read_until(&running.client, session, |snapshot| {
+        turns_settled(snapshot, 3)
+    })
+    .await;
+
+    drop(running.client);
+    running.server.shutdown().await.expect("shut down server");
+}
+
+#[tokio::test]
 async fn a_removal_waits_for_working_sessions_and_leaves_its_sessions_to_read_and_delete() {
     let (registry, launches) = registry();
     let running = spawn(registry, "registry-removal").await;
     define(&running.client, "my-agent", Some(defined("my-agent"))).await;
 
     let session = begin(&running, "my-agent").await;
-    let mut agent = controller(&launches, 0)
+    let mut provider_session = controller(&launches, 0)
         .next_start()
         .await
         .succeed(identity("my-agent"));
-    agent.next_turn().await.succeed();
+    provider_session.next_turn().await.succeed();
     read_until(&running.client, session, |snapshot| {
         snapshot.session.working_since.is_some()
     })
@@ -459,13 +584,13 @@ async fn a_removal_waits_for_working_sessions_and_leaves_its_sessions_to_read_an
         "nothing was removed"
     );
 
-    agent.emit(ProviderEvent::TurnCompleted);
+    provider_session.emit(ProviderEvent::TurnCompleted);
     read_until(&running.client, session, |snapshot| {
         turns_settled(snapshot, 1)
     })
     .await;
     define(&running.client, "my-agent", None).await;
-    timeout(PROGRESS_DEADLINE, agent.next_shutdown())
+    timeout(PROGRESS_DEADLINE, provider_session.next_shutdown())
         .await
         .expect("the idle Session lets its process go at once");
     assert_eq!(catalogued(&running.client).await, ["controlled"]);

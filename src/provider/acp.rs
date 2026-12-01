@@ -65,10 +65,8 @@ const AVAILABILITY_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_MODEL_ID: &str = "default";
 
 /// One ACP Provider as Shaman launches it: its Provider ID, the name the user reads, and the
-/// program, arguments and environment that start it speaking ACP over its stdio. Two are equal
-/// when they launch the same program the same way under the same name, which is how a
-/// [`ProviderRegistry`](super::ProviderRegistry) tells an edit from a Provider left as it was.
-#[derive(Clone, Eq, PartialEq)]
+/// program, arguments and environment that start it speaking ACP over its stdio.
+#[derive(Clone)]
 pub struct AcpProvider {
     id: ProviderId,
     /// Where it comes from, which says whether it is on where nothing pins it.
@@ -136,11 +134,17 @@ impl AcpProvider {
         self
     }
 
-    /// The same Provider under the name `display_name`, whatever its source called it: what a
-    /// `provider.<id>.displayName` pin does.
-    pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
-        self.display_name = display_name.into();
-        self
+    /// Whether this launches as `other` does: the same Provider from the same source, started
+    /// by the same program with the same arguments and environment and told the same fix. The
+    /// name a reader knows it by is no part of that, so a
+    /// [`ProviderRegistry`](super::ProviderRegistry) renames a Provider without relaunching it.
+    pub fn launches_as(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.source == other.source
+            && self.command == other.command
+            && self.args == other.args
+            && self.env == other.env
+            && self.install_fix == other.install_fix
     }
 
     pub fn id(&self) -> &ProviderId {

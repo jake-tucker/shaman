@@ -113,16 +113,31 @@ impl SkillCatalogService {
     }
 
     /// Hears each invalidation `runtime` announces of its Provider's
-    /// catalogs, for as long as it announces any.
+    /// catalogs, for as long as it announces any and its Provider runs on it:
+    /// a runtime retired says nothing of the catalogs its successor holds.
     fn follow_invalidations(&self, runtime: &Arc<dyn ProviderRuntime>) {
         let Some(mut invalidations) = runtime.subscribe_skill_catalog_invalidations() else {
             return;
         };
         let service = self.clone();
-        let provider = runtime.provider_id();
+        let runtime = runtime.clone();
+        let mut hosted = self.inner.registry.subscribe();
         tokio::spawn(async move {
-            while invalidations.changed().await.is_ok() {
-                service.invalidate_provider(&provider);
+            let provider = runtime.provider_id();
+            loop {
+                tokio::select! {
+                    invalidated = invalidations.changed() => {
+                        if invalidated.is_err() || !hosted.borrow().runs_on(&runtime) {
+                            break;
+                        }
+                        service.invalidate_provider(&provider);
+                    }
+                    changed = hosted.changed() => {
+                        if changed.is_err() || !hosted.borrow_and_update().runs_on(&runtime) {
+                            break;
+                        }
+                    }
+                }
             }
         });
     }
@@ -667,3 +682,6 @@ fn validate_catalog(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

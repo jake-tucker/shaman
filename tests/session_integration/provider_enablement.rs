@@ -685,7 +685,7 @@ async fn every_provider_disabled_leaves_nothing_selectable_and_no_startup_failur
     );
     let error = failed_turn_error(&descriptor, created.session.id).await;
     assert!(
-        error.contains("every Provider is disabled"),
+        error.contains("every provider is disabled"),
         "the state is recoverable from inside the app rather than fatal, got {error:?}"
     );
 

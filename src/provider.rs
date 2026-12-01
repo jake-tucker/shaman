@@ -56,7 +56,7 @@ pub(crate) use orchestration::{
     SessionInterruption, skill_delivery_failure_message,
 };
 pub(crate) use registry::same_runtime;
-pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry};
+pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, RuntimeLease};
 pub use report::{
     FinalMessage, MoveNote, Report, SettledMessage, SidekickIntervention, SidekickOriginLoss,
     SidekickOriginLost, SidekickReport, SidekickReportOccasion, SidekickReportSubject,

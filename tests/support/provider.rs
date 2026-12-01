@@ -447,8 +447,6 @@ impl ControlledProvider {
 }
 
 impl ControlledProviderRuntime {
-    /// Stands in for a Provider — an ACP Provider — that takes no steer into
-    /// a Turn already working.
     /// Makes this an ACP Provider from `source`, which says whether it is on
     /// where nothing pins it, going by `name`, as a Provider registry hosting
     /// it launches it.
@@ -457,6 +455,8 @@ impl ControlledProviderRuntime {
         let _ = self.acp_name.set(name.to_owned());
     }
 
+    /// Stands in for a Provider — an ACP Provider — that takes no steer into
+    /// a Turn already working.
     pub fn withdraw_steer(&self) {
         self.steer_offered.store(false, Ordering::SeqCst);
     }

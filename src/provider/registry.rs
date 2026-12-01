@@ -5,20 +5,26 @@
 //! as the Server runs. Every other Provider is an ACP Provider, offered from one or more
 //! sources: defined by hand as `provider.<id>.acp` in a Config Document, installed from the ACP
 //! Registry, or found on this machine. Where several sources offer one ID the first of
-//! **Manual > Registry > Auto-detected** wins and shadows the rest, and the name a reader knows
-//! it by is its `provider.<id>.displayName` pin, else the name its source gives it, else its
-//! raw ID. The hosted set lists the fixed runtimes first, in the order they were given (the
-//! Native ones as `codex`, `copilot`, `claude`), then every ACP Provider by ID.
+//! **Manual > Registry > Auto-detected** wins and shadows the rest. The name a reader knows it
+//! by is its `provider.<id>.displayName` pin, else the name the Registry or this machine gives
+//! it, whichever offers it first, else its raw ID: a definition by hand names nothing, so one
+//! shadowing an install keeps the install's name. The hosted set lists the fixed runtimes
+//! first, in the order they were given (the Native ones as `codex`, `copilot`, `claude`), then
+//! every ACP Provider by ID.
 //!
 //! Each change publishes a fresh [`HostedProviders`]. An ACP Provider whose launch is unchanged
-//! keeps the very runtime it had, so what a service holds of it stays; one that changed gets a
-//! new runtime, and the old one is retired: no new Session starts on it, a Session at work on it
-//! drains its Turn there, and every Session idle on it lets its process go. A Provider no
-//! source offers any more is retired the same way and hosted no longer.
+//! keeps the very runtime it had, renamed or not, so what a service holds of it stays; one that
+//! changed gets a new runtime, and the old one is retired: no new Session starts on it, a
+//! Session at work on it drains its Turn there, and every Session idle on it lets its process
+//! go. A Provider no source offers any more is retired the same way and hosted no longer.
+//!
+//! What runs on a runtime holds a [`RuntimeLease`] on it while it does. A retired runtime is
+//! stopped the moment its last lease goes, and [`ProviderRegistry::subscribe_let_go`] hears it,
+//! for whatever cleans up after a launch nothing runs on any longer.
 
 use std::{
-    collections::BTreeMap,
-    path::PathBuf,
+    collections::{BTreeMap, HashMap},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -40,94 +46,116 @@ pub struct ProviderRegistry {
 
 struct RegistryInner {
     hosted: watch::Sender<HostedProviders>,
-    offers: Mutex<Offers>,
+    state: Mutex<State>,
     launch: AcpRuntimeFactory,
+    /// Counts each retired runtime let go of, once it has stopped.
+    let_go: watch::Sender<u64>,
+}
+
+/// One hosted Provider: the runtime it runs on and the name a reader knows it by.
+#[derive(Clone)]
+struct Hosted {
+    runtime: Arc<dyn ProviderRuntime>,
+    display_name: Arc<str>,
 }
 
 /// The Providers hosted at one moment, in listing order. Cheap to clone, and never changed in
-/// place: a change of the hosted set is a new one.
+/// place: a change of the hosted set, a rename included, is a new one.
 #[derive(Clone)]
 pub struct HostedProviders {
-    runtimes: Arc<[Arc<dyn ProviderRuntime>]>,
+    entries: Arc<[Hosted]>,
 }
 
 impl HostedProviders {
     /// Every hosted Provider's runtime, the fixed ones first and then every ACP Provider by ID.
-    pub fn iter(&self) -> std::slice::Iter<'_, Arc<dyn ProviderRuntime>> {
-        self.runtimes.iter()
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn ProviderRuntime>> {
+        self.entries.iter().map(|hosted| &hosted.runtime)
+    }
+
+    /// Every hosted Provider's runtime beside the name a reader knows it by, which for an ACP
+    /// Provider is the registry's to say rather than its runtime's.
+    pub fn iter_named(&self) -> impl Iterator<Item = (&Arc<dyn ProviderRuntime>, &str)> {
+        self.entries
+            .iter()
+            .map(|hosted| (&hosted.runtime, &*hosted.display_name))
     }
 
     /// The runtime `provider` runs on, where it is hosted.
     pub fn get(&self, provider: &ProviderId) -> Option<&Arc<dyn ProviderRuntime>> {
-        self.runtimes
-            .iter()
+        self.iter()
             .find(|runtime| runtime.provider_id() == *provider)
+    }
+
+    /// The first hosted Provider the user has left on under `settings`: where a Session no
+    /// Agent Selection names begins.
+    pub fn first_enabled(&self, settings: &EffectiveSettings) -> Option<&Arc<dyn ProviderRuntime>> {
+        self.iter().find(|runtime| runtime.is_enabled(settings))
     }
 
     /// Whether `runtime` is still the one its Provider runs on: false once it has been retired,
     /// for an edit or a removal.
     pub fn runs_on(&self, runtime: &Arc<dyn ProviderRuntime>) -> bool {
-        self.runtimes
-            .iter()
-            .any(|hosted| same_runtime(hosted, runtime))
+        self.iter().any(|hosted| same_runtime(hosted, runtime))
     }
 
     /// Whether this is the very set `other` is, published by the same change.
     pub fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.runtimes, &other.runtimes)
+        Arc::ptr_eq(&self.entries, &other.entries)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.runtimes.is_empty()
+        self.entries.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.runtimes.len()
+        self.entries.len()
     }
 }
 
 /// Whether `a` and `b` are one runtime. Compared by address alone, since one runtime's vtable
 /// may differ between codegen units.
 pub(crate) fn same_runtime(a: &Arc<dyn ProviderRuntime>, b: &Arc<dyn ProviderRuntime>) -> bool {
-    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+    address(a) == address(b)
 }
 
-/// Where an ACP Provider is offered from, in the order one wins over another.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Precedence {
-    Manual,
-    Registry,
-    AutoDetected,
+fn address(runtime: &Arc<dyn ProviderRuntime>) -> usize {
+    Arc::as_ptr(runtime).cast::<()>() as usize
 }
 
-impl Precedence {
-    fn of(source: ProviderSource) -> Option<Self> {
-        match source {
-            ProviderSource::Manual => Some(Self::Manual),
-            ProviderSource::Registry => Some(Self::Registry),
-            ProviderSource::AutoDetected => Some(Self::AutoDetected),
-            ProviderSource::Native => None,
-        }
+/// Something running on a runtime: a Session's actor, or an Errand. While one is held its
+/// runtime is not stopped, retired or not; a retired runtime is stopped as its last one goes.
+pub struct RuntimeLease {
+    registry: ProviderRegistry,
+    runtime: usize,
+}
+
+impl Drop for RuntimeLease {
+    fn drop(&mut self) {
+        self.registry.release(self.runtime);
     }
 }
 
+/// An ACP Provider as it was launched, beside the runtime it runs on.
+struct Launched {
+    provider: AcpProvider,
+    runtime: Arc<dyn ProviderRuntime>,
+}
+
 /// What each source offers, what the user pins over it, and what runs as a result.
-struct Offers {
+struct State {
     /// Hosted for as long as the Server runs, in the order given.
     fixed: Vec<Arc<dyn ProviderRuntime>>,
-    /// What each source offers of each ACP Provider.
-    offered: BTreeMap<ProviderId, BTreeMap<Precedence, AcpProvider>>,
+    /// What each source offers of each ACP Provider, the winning source first.
+    offered: BTreeMap<ProviderId, BTreeMap<ProviderSource, AcpProvider>>,
     /// The `provider.<id>.displayName` pins in force.
     display_names: BTreeMap<ProviderId, String>,
-    /// Each ACP Provider hosted, as it was launched, beside the runtime it runs on.
-    running: BTreeMap<ProviderId, (AcpProvider, Arc<dyn ProviderRuntime>)>,
-    /// Runtimes retired that something may still run a Session on, kept so a Server stopping
-    /// stops them too.
-    retired: Vec<Arc<dyn ProviderRuntime>>,
-    /// Where a definition's command beginning with `~` is read beneath.
-    home: Option<PathBuf>,
-    /// The Settings last put in force, handed to each runtime as it is
-    /// launched, as every hosted runtime is handed them as they change.
+    /// Each ACP Provider hosted.
+    running: BTreeMap<ProviderId, Launched>,
+    /// Runtimes retired that something still runs on, kept so a Server stopping stops them too.
+    retired: Vec<Launched>,
+    /// How many leases each runtime has, by its address.
+    leases: HashMap<usize, usize>,
+    /// The Settings last put in force, handed to each runtime as it is launched.
     settings: Option<EffectiveSettings>,
 }
 
@@ -148,28 +176,30 @@ impl ProviderRegistry {
         launch: AcpRuntimeFactory,
     ) -> Self {
         let hosted = HostedProviders {
-            runtimes: fixed.clone().into(),
+            entries: fixed
+                .iter()
+                .map(|runtime| Hosted {
+                    runtime: runtime.clone(),
+                    display_name: runtime.display_name().into(),
+                })
+                .collect(),
         };
         Self {
             inner: Arc::new(RegistryInner {
                 hosted: watch::channel(hosted).0,
-                offers: Mutex::new(Offers {
+                state: Mutex::new(State {
                     fixed,
                     offered: BTreeMap::new(),
                     display_names: BTreeMap::new(),
                     running: BTreeMap::new(),
                     retired: Vec::new(),
-                    home: None,
+                    leases: HashMap::new(),
                     settings: None,
                 }),
                 launch,
+                let_go: watch::channel(0).0,
             }),
         }
-    }
-
-    /// Reads a definition's command beginning with `~` beneath `home`.
-    pub(crate) fn set_home(&self, home: Option<PathBuf>) {
-        self.lock().home = home;
     }
 
     /// The Providers hosted now.
@@ -187,12 +217,60 @@ impl ProviderRegistry {
         self.inner.hosted.subscribe()
     }
 
+    /// Hears each retired runtime let go of: nothing runs on it any longer, and it has stopped.
+    /// What it was launched from may then be cleaned up, where no launch still in use
+    /// ([`Self::launches_in_use`]) names it.
+    pub fn subscribe_let_go(&self) -> watch::Receiver<u64> {
+        self.inner.let_go.subscribe()
+    }
+
+    /// Every ACP launch something may still run on: each hosted, and each retired that still
+    /// has a lease.
+    pub fn launches_in_use(&self) -> Vec<AcpProvider> {
+        let state = self.lock();
+        state
+            .running
+            .values()
+            .chain(&state.retired)
+            .map(|launched| launched.provider.clone())
+            .collect()
+    }
+
+    /// Holds the runtime to run on for as long as the lease lives, so it is not stopped under
+    /// what runs on it, retired or not. That is `runtime`, unless it was retired since it was
+    /// read and its Provider runs on another now, which is held and answered instead: what is
+    /// about to begin never begins on a runtime already let go.
+    pub fn lease(
+        &self,
+        runtime: &Arc<dyn ProviderRuntime>,
+    ) -> (Arc<dyn ProviderRuntime>, RuntimeLease) {
+        let mut state = self.lock();
+        let hosted = self.hosted();
+        let runtime = if hosted.runs_on(runtime) {
+            runtime.clone()
+        } else {
+            hosted
+                .get(&runtime.provider_id())
+                .cloned()
+                .unwrap_or_else(|| runtime.clone())
+        };
+        let held = address(&runtime);
+        *state.leases.entry(held).or_default() += 1;
+        (
+            runtime,
+            RuntimeLease {
+                registry: self.clone(),
+                runtime: held,
+            },
+        )
+    }
+
     /// Every runtime a Session may still run on: those hosted, and those retired that something
     /// still holds. A Server stopping stops them all.
     pub(crate) fn every_runtime(&self) -> Vec<Arc<dyn ProviderRuntime>> {
-        let offers = self.lock();
+        let state = self.lock();
         let mut runtimes = self.hosted().iter().cloned().collect::<Vec<_>>();
-        runtimes.extend(offers.retired.iter().cloned());
+        runtimes.extend(state.retired.iter().map(|retired| retired.runtime.clone()));
         runtimes
     }
 
@@ -201,51 +279,71 @@ impl ProviderRegistry {
     /// by the Settings alone ([`Self::adopt_settings`]), and one under an ID no ACP Provider may
     /// take is passed over, as is one under the ID of a fixed runtime, which keeps it.
     pub fn offer(&self, provider: AcpProvider) {
-        let precedence = match Precedence::of(provider.source()) {
-            Some(Precedence::Manual) | None => {
-                tracing::warn!(
-                    provider = %provider.id(),
-                    "only the Settings offer a provider defined by hand, and none offers a Native one"
-                );
-                return;
-            }
-            Some(precedence) => precedence,
-        };
+        if !offered_outside_the_settings(provider.source(), provider.id()) {
+            return;
+        }
         if !provider.id().may_name_an_acp_provider() {
             tracing::warn!(provider = %provider.id(), "no ACP Provider may take this ID");
             return;
         }
-        let mut offers = self.lock();
-        offers
+        let mut state = self.lock();
+        state
             .offered
             .entry(provider.id().clone())
             .or_default()
-            .insert(precedence, provider);
-        self.republish(&mut offers);
+            .insert(provider.source(), provider);
+        self.republish(&mut state);
     }
 
-    /// Withdraws what `source` offered of `provider`, leaving whatever another source offers of
-    /// it to run.
+    /// Withdraws what `source`, the ACP Registry or this machine, offered of `provider`, leaving
+    /// whatever another source offers of it to run. A Provider defined by hand is withdrawn by
+    /// the Settings alone, as it is offered. Where a Session on it may be Working, withdraw it
+    /// through the Server's `ProviderRemovals`, which waits for that Session.
     pub fn withdraw(&self, source: ProviderSource, provider: &ProviderId) {
-        let Some(precedence) = Precedence::of(source) else {
+        if !offered_outside_the_settings(source, provider) {
             return;
-        };
-        let mut offers = self.lock();
-        let Some(by_source) = offers.offered.get_mut(provider) else {
-            return;
-        };
-        by_source.remove(&precedence);
-        if by_source.is_empty() {
-            offers.offered.remove(provider);
         }
-        self.republish(&mut offers);
+        let mut state = self.lock();
+        self.withdraw_locked(&mut state, source, provider);
+    }
+
+    fn withdraw_locked(&self, state: &mut State, source: ProviderSource, provider: &ProviderId) {
+        let Some(by_source) = state.offered.get_mut(provider) else {
+            return;
+        };
+        by_source.remove(&source);
+        if by_source.is_empty() {
+            state.offered.remove(provider);
+        }
+        self.republish(state);
+    }
+
+    /// Whether taking away what `source` offers of `provider` would retire the runtime it runs
+    /// on: whether that offer is the one it runs from.
+    pub fn withdrawal_retires(&self, source: ProviderSource, provider: &ProviderId) -> bool {
+        self.lock().runs_from(source, provider)
+    }
+
+    /// Withdraws what `source` offers of `provider` where that retires nothing, another
+    /// source's offer shadowing it, answering whether it did.
+    pub fn withdraw_retiring_nothing(&self, source: ProviderSource, provider: &ProviderId) -> bool {
+        if !offered_outside_the_settings(source, provider) {
+            return false;
+        }
+        let mut state = self.lock();
+        if state.runs_from(source, provider) {
+            return false;
+        }
+        self.withdraw_locked(&mut state, source, provider);
+        true
     }
 
     /// Takes what `settings` define by hand and pin as names: every `provider.<id>.acp` is the
-    /// Manual offer of its ID, and no other Manual offer stands.
-    pub(crate) fn adopt_settings(&self, settings: &EffectiveSettings) {
-        let mut offers = self.lock();
-        let home = offers.home.clone();
+    /// Manual offer of its ID, a command beginning with `~` read beneath `home`, and no other
+    /// Manual offer stands. Each runtime launched from here on is handed `settings`, as every
+    /// one already hosted is by whatever puts them in force.
+    pub(crate) fn adopt_settings(&self, settings: &EffectiveSettings, home: Option<&Path>) {
+        let mut state = self.lock();
         let mut manual = BTreeMap::new();
         let mut display_names = BTreeMap::new();
         for (id, pinned) in &settings.provider.acp {
@@ -256,122 +354,207 @@ impl ProviderRegistry {
                 display_names.insert(id.clone(), name.clone());
             }
             if let Some(launch) = &pinned.launch
-                && let Some(provider) = defined_by_hand(id, launch, home.as_deref())
+                && let Some(provider) = defined_by_hand(id, launch, home)
             {
                 manual.insert(id.clone(), provider);
             }
         }
-        offers.display_names = display_names;
-        offers.settings = Some(settings.clone());
-        for by_source in offers.offered.values_mut() {
-            by_source.remove(&Precedence::Manual);
+        state.display_names = display_names;
+        state.settings = Some(settings.clone());
+        for by_source in state.offered.values_mut() {
+            by_source.remove(&ProviderSource::Manual);
         }
-        offers.offered.retain(|_, by_source| !by_source.is_empty());
+        state.offered.retain(|_, by_source| !by_source.is_empty());
         for (id, provider) in manual {
-            offers
+            state
                 .offered
                 .entry(id)
                 .or_default()
-                .insert(Precedence::Manual, provider);
+                .insert(ProviderSource::Manual, provider);
         }
-        self.republish(&mut offers);
+        self.republish(&mut state);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Offers> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.inner
-            .offers
+            .state
             .lock()
             .expect("Provider registry lock is not poisoned")
     }
 
-    /// Settles what runs on what is offered and pinned now, publishing the hosted set where it
-    /// changed.
-    fn republish(&self, offers: &mut Offers) {
-        let mut wanted = BTreeMap::new();
-        for (id, by_source) in &offers.offered {
-            if offers.fixed.iter().any(|fixed| fixed.provider_id() == *id) {
+    /// Settles what runs on what is offered and pinned now, publishing the hosted set where it,
+    /// or a name in it, changed. A runtime is launched under the lock, which keeps one change
+    /// whole against another; building one starts nothing.
+    fn republish(&self, state: &mut State) {
+        let mut previous = std::mem::take(&mut state.running);
+        let mut retiring = Vec::new();
+        for (id, by_source) in &state.offered {
+            if state.fixed.iter().any(|fixed| fixed.provider_id() == *id) {
                 continue;
             }
             let Some(winner) = by_source.values().next() else {
                 continue;
             };
-            let named = match offers.display_names.get(id) {
-                Some(name) => winner.clone().with_display_name(name.clone()),
-                None => winner.clone(),
-            };
-            wanted.insert(id.clone(), named);
-        }
-        let mut changed = false;
-        let mut running = BTreeMap::new();
-        let mut previous = std::mem::take(&mut offers.running);
-        for (id, provider) in wanted {
-            match previous.remove(&id) {
-                Some((launched, runtime)) if launched == provider => {
-                    running.insert(id, (launched, runtime));
+            match previous.remove(id) {
+                Some(launched) if launched.provider.launches_as(winner) => {
+                    state.running.insert(id.clone(), launched);
                 }
                 stale => {
-                    if let Some((_, runtime)) = stale {
-                        offers.retired.push(runtime);
-                    }
-                    let runtime = (self.inner.launch)(provider.clone());
-                    if let Some(settings) = &offers.settings {
+                    retiring.extend(stale);
+                    let runtime = (self.inner.launch)(winner.clone());
+                    if let Some(settings) = &state.settings {
                         runtime.apply_settings(settings);
                     }
-                    running.insert(id, (provider, runtime));
-                    changed = true;
+                    state.running.insert(
+                        id.clone(),
+                        Launched {
+                            provider: winner.clone(),
+                            runtime,
+                        },
+                    );
                 }
             }
         }
-        for (_, (_, runtime)) in previous {
-            offers.retired.push(runtime);
-            changed = true;
-        }
-        offers.running = running;
-        if changed {
-            let runtimes = offers
+        retiring.extend(previous.into_values());
+        let hosted = HostedProviders {
+            entries: state
                 .fixed
                 .iter()
-                .cloned()
-                .chain(offers.running.values().map(|(_, runtime)| runtime.clone()))
-                .collect::<Vec<_>>();
-            self.inner.hosted.send_replace(HostedProviders {
-                runtimes: runtimes.into(),
-            });
+                .map(|runtime| Hosted {
+                    runtime: runtime.clone(),
+                    display_name: runtime.display_name().into(),
+                })
+                .chain(state.running.iter().map(|(id, launched)| Hosted {
+                    runtime: launched.runtime.clone(),
+                    display_name: state.display_name(id).into(),
+                }))
+                .collect(),
+        };
+        self.inner.hosted.send_if_modified(|published| {
+            let unchanged = published.len() == hosted.len()
+                && published
+                    .entries
+                    .iter()
+                    .zip(hosted.entries.iter())
+                    .all(|(was, is)| {
+                        same_runtime(&was.runtime, &is.runtime)
+                            && was.display_name == is.display_name
+                    });
+            if !unchanged {
+                *published = hosted;
+            }
+            !unchanged
+        });
+        for launched in retiring {
+            self.retire(state, launched);
         }
-        offers.let_go_of_retired();
     }
-}
 
-impl Offers {
-    /// Lets go of each retired runtime nothing else holds, stopping whatever it still runs.
-    fn let_go_of_retired(&mut self) {
-        let (held, unheld): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retired)
-            .into_iter()
-            .partition(|runtime| Arc::strong_count(runtime) > 1);
-        self.retired = held;
-        if unheld.is_empty() {
+    /// Retires `launched`: let go of at once where nothing holds a lease on it, and kept until
+    /// its last lease goes where something does.
+    fn retire(&self, state: &mut State, launched: Launched) {
+        if state.leases.contains_key(&address(&launched.runtime)) {
+            state.retired.push(launched);
+        } else {
+            self.let_go(launched);
+        }
+    }
+
+    /// Gives back one lease on the runtime at `runtime`, letting it go where it was retired
+    /// and this was its last.
+    fn release(&self, runtime: usize) {
+        let mut state = self.lock();
+        let Some(leases) = state.leases.get_mut(&runtime) else {
+            return;
+        };
+        *leases -= 1;
+        if *leases > 0 {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                for runtime in unheld {
-                    if let Err(error) = runtime.shutdown().await {
-                        tracing::debug!(
-                            provider = %runtime.provider_id(),
-                            "a retired Provider runtime stopped uncleanly: {error}"
-                        );
-                    }
-                }
-            });
+        state.leases.remove(&runtime);
+        if let Some(place) = state
+            .retired
+            .iter()
+            .position(|retired| address(&retired.runtime) == runtime)
+        {
+            let launched = state.retired.swap_remove(place);
+            self.let_go(launched);
+        }
+    }
+
+    /// Stops a retired runtime nothing runs on, then tells whoever hears it.
+    fn let_go(&self, launched: Launched) {
+        let let_go = self.inner.let_go.clone();
+        let told = move || let_go.send_modify(|count| *count = count.wrapping_add(1));
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            told();
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) = launched.runtime.shutdown().await {
+                tracing::debug!(
+                    provider = %launched.provider.id(),
+                    "a retired Provider runtime stopped uncleanly: {error}"
+                );
+            }
+            drop(launched);
+            told();
+        });
+    }
+}
+
+impl State {
+    /// Whether `provider` runs from what `source` offers of it.
+    fn runs_from(&self, source: ProviderSource, provider: &ProviderId) -> bool {
+        self.running.contains_key(provider)
+            && self
+                .offered
+                .get(provider)
+                .and_then(|by_source| by_source.keys().next())
+                == Some(&source)
+    }
+
+    /// The name a reader knows the ACP Provider `id` by: its pin, else the name the first
+    /// source but a definition by hand gives it, else its ID.
+    fn display_name(&self, id: &ProviderId) -> String {
+        self.display_names
+            .get(id)
+            .cloned()
+            .or_else(|| {
+                self.offered.get(id).and_then(|by_source| {
+                    by_source
+                        .iter()
+                        .find(|(source, _)| **source != ProviderSource::Manual)
+                        .map(|(_, provider)| provider.display_name().to_owned())
+                })
+            })
+            .unwrap_or_else(|| id.to_string())
+    }
+}
+
+/// Whether `source` offers and withdraws `provider` through the registry itself: the ACP
+/// Registry and this machine do, while the Settings offer a definition by hand and nothing
+/// offers a Native Provider.
+fn offered_outside_the_settings(source: ProviderSource, provider: &ProviderId) -> bool {
+    match source {
+        ProviderSource::Registry | ProviderSource::AutoDetected => true,
+        ProviderSource::Manual | ProviderSource::Native => {
+            tracing::warn!(
+                %provider,
+                "only the Settings offer or withdraw a provider defined by hand, and nothing a \
+                 Native one"
+            );
+            false
         }
     }
 }
 
-/// The Manual offer `launch` makes of `id`, or nothing where it may not start a Provider.
+/// The Manual offer `launch` makes of `id`, or nothing where it may not start a Provider. It
+/// names nothing of its own, so it goes by its ID unless something else names it.
 fn defined_by_hand(
     id: &ProviderId,
     launch: &AcpLaunch,
-    home: Option<&std::path::Path>,
+    home: Option<&Path>,
 ) -> Option<AcpProvider> {
     if let Some(refusal) = launch.refusal() {
         tracing::warn!(provider = %id, "a provider defined by hand cannot start: {refusal}");

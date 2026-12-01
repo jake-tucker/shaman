@@ -1692,7 +1692,6 @@ async fn start(
             );
         }
     }
-    registry.set_home(config.home_dir());
     config.create_private_runtime_dir()?;
     let sidekick_workspace = crate::sidekick::SidekickWorkspace::beside(config.data_dir())
         .context("locate the Sidekick Workspace")?;
@@ -1839,6 +1838,7 @@ async fn start(
         config_documents,
         settings.clone(),
         registry.clone(),
+        config.home_dir(),
         serving.clone(),
         relays.clone(),
     );

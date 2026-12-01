@@ -175,8 +175,8 @@ impl ModelCatalogService {
         {
             let mut catalogs = service.lock();
             let built = hosted
-                .iter()
-                .map(|runtime| service.catalog_for(runtime, &mut catalogs.remembered))
+                .iter_named()
+                .map(|(runtime, name)| service.catalog_for(runtime, name, &mut catalogs.remembered))
                 .collect();
             catalogs.catalogs = Arc::new(built);
         }
@@ -191,13 +191,15 @@ impl ModelCatalogService {
             .expect("Model catalog lock is not poisoned")
     }
 
-    /// The catalog of `runtime`'s Provider, seeded with what an earlier
-    /// process remembered of it where that passes the checks a live catalog
-    /// must; a remembered catalog is taken by the first runtime of its
-    /// Provider, and is not served by one replacing it.
+    /// The catalog of `runtime`'s Provider, which a reader knows as
+    /// `display_name`, seeded with what an earlier process remembered of it
+    /// where that passes the checks a live catalog must; a remembered catalog
+    /// is taken by the first runtime of its Provider, and is not served by one
+    /// replacing it.
     fn catalog_for(
         &self,
         runtime: &Arc<dyn ProviderRuntime>,
+        display_name: &str,
         remembered: &mut Vec<RememberedProviderCatalog>,
     ) -> ProviderCatalog {
         let provider = runtime.provider_id();
@@ -232,7 +234,7 @@ impl ModelCatalogService {
         drop(in_force);
         ProviderCatalog {
             provider,
-            display_name: runtime.display_name().to_owned(),
+            display_name: display_name.to_owned(),
             runtime: runtime.clone(),
             state: Arc::new(Mutex::new(state)),
             generation: watch::channel(0).0,
@@ -243,14 +245,17 @@ impl ModelCatalogService {
         }
     }
 
-    /// One catalog for each Provider hosted now, brought in step with the
-    /// registry where it has changed since they were last read: a Provider
-    /// newly hosted is given a catalog, one whose runtime was replaced is
-    /// given a fresh one and asked for its Models where it is on, and one
-    /// hosted no longer is let go.
-    fn providers(&self) -> Arc<Vec<ProviderCatalog>> {
-        let hosted = self.registry.hosted();
+    /// One catalog for each Provider hosted now, reconciled with the registry
+    /// where it has changed since they were last read, and discovery begun of
+    /// what that leaves fresh: a Provider newly hosted is given a catalog, and
+    /// one whose runtime was replaced a fresh one, each asked for its Models
+    /// at once where it is on; one renamed keeps its catalog under its new
+    /// name; and one hosted no longer is let go, its runtime with it. The
+    /// hosted set is read under the catalogs' lock, so a reader that read an
+    /// older one never puts it back over a newer.
+    fn reconcile_and_begin_discovery(&self) -> Arc<Vec<ProviderCatalog>> {
         let mut catalogs = self.lock();
+        let hosted = self.registry.hosted();
         if catalogs.hosted.is(&hosted) {
             return catalogs.catalogs.clone();
         }
@@ -261,14 +266,17 @@ impl ModelCatalogService {
             remembered,
             ..
         } = &mut *catalogs;
-        for runtime in hosted.iter() {
+        for (runtime, name) in hosted.iter_named() {
             match before
                 .iter()
                 .find(|catalog| crate::provider::same_runtime(&catalog.runtime, runtime))
             {
-                Some(same) => built.push(same.clone()),
+                Some(same) => built.push(ProviderCatalog {
+                    display_name: name.to_owned(),
+                    ..same.clone()
+                }),
                 None => {
-                    let catalog = self.catalog_for(runtime, remembered);
+                    let catalog = self.catalog_for(runtime, name, remembered);
                     fresh.push(catalog.clone());
                     built.push(catalog);
                 }
@@ -297,7 +305,7 @@ impl ModelCatalogService {
         tokio::spawn(async move {
             while hosted.changed().await.is_ok() {
                 hosted.borrow_and_update();
-                service.providers();
+                service.reconcile_and_begin_discovery();
             }
         });
     }
@@ -308,7 +316,7 @@ impl ModelCatalogService {
     /// user turns it on, so nothing they never chose clutters a Remote's,
     /// a thin Client's, or a Sidekick's list (ADR-0091).
     fn published(&self) -> Vec<ProviderCatalog> {
-        self.providers()
+        self.reconcile_and_begin_discovery()
             .iter()
             .filter(|catalog| catalog.is_published())
             .cloned()
@@ -338,7 +346,7 @@ impl ModelCatalogService {
     /// only what it remembered is what calls this; a Provider already
     /// discovered live is left alone, so reconnecting clients cost nothing.
     pub(crate) fn warm(&self) {
-        for catalog in self.providers().iter() {
+        for catalog in self.reconcile_and_begin_discovery().iter() {
             if !catalog.is_enabled() {
                 continue;
             }
@@ -368,7 +376,7 @@ impl ModelCatalogService {
         tokio::spawn(async move {
             while settings.changed().await.is_ok() {
                 let mut turned = false;
-                for catalog in service.providers().iter() {
+                for catalog in service.reconcile_and_begin_discovery().iter() {
                     turned |= catalog.follow_settings();
                 }
                 if turned {
@@ -410,7 +418,7 @@ impl ModelCatalogService {
     /// user cannot use yet — or has turned off — is passed over, so a first
     /// Prompt never lands on a Provider that will not work.
     pub(crate) fn default_selection(&self) -> Option<AgentSelection> {
-        self.providers()
+        self.reconcile_and_begin_discovery()
             .iter()
             .find_map(ProviderCatalog::default_selection)
     }
@@ -437,7 +445,7 @@ impl ModelCatalogService {
         pinned: Option<&AgentSelection>,
     ) -> Option<AgentSelection> {
         let catalog = self
-            .providers()
+            .reconcile_and_begin_discovery()
             .iter()
             .find(|catalog| &catalog.provider == provider)?
             .clone();
@@ -508,14 +516,14 @@ impl ModelCatalogService {
     }
 
     fn takes_routing_tier(&self, selection: &AgentSelection) -> bool {
-        self.providers()
+        self.reconcile_and_begin_discovery()
             .iter()
             .find(|catalog| catalog.provider == selection.provider)
             .is_some_and(|catalog| catalog.runtime.takes_routing_tier(&selection.model))
     }
 
     fn cached_models(&self, provider: &ProviderId) -> Option<Vec<ModelDescriptor>> {
-        self.providers()
+        self.reconcile_and_begin_discovery()
             .iter()
             .find(|catalog| &catalog.provider == provider)?
             .state

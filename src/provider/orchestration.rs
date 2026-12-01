@@ -625,6 +625,8 @@ struct ProviderSessionContext {
     hosted: watch::Receiver<HostedProviders>,
     /// Where this actor asks to be let go of once its runtime is retired.
     retirements: mpsc::UnboundedSender<Retirement>,
+    /// Holds its runtime while the actor runs.
+    lease: crate::provider::RuntimeLease,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2045,17 +2047,16 @@ impl ProviderOrchestrator {
         let Some(provider) = self.sessions.provider(session_id) else {
             let hosted = self.registry.hosted();
             if hosted.is_empty() {
-                return Err("Provider startup failed: this server hosts no Provider. \
-                     Add one in Settings to start a Turn."
+                return Err("Provider startup failed: this server hosts no provider; \
+                     add one in settings to start a turn."
                     .to_owned());
             }
             return hosted
-                .iter()
-                .find(|runtime| runtime.is_enabled(&self.settings.borrow().settings))
+                .first_enabled(&self.settings.borrow().settings)
                 .cloned()
                 .ok_or_else(|| {
-                    "Provider startup failed: every Provider is disabled. \
-                     Turn one back on in Settings to start a Turn."
+                    "Provider startup failed: every provider is disabled; \
+                     turn one back on in settings to start a turn."
                         .to_owned()
                 });
         };
@@ -2118,6 +2119,9 @@ impl ProviderOrchestrator {
         if actors.shutting_down || *self.shutdown.borrow() {
             return Err(anyhow::anyhow!("Provider orchestrator is shutting down"));
         }
+        // Held for as long as the actor runs, so its runtime is stopped only
+        // once nothing runs on it, however long after it was retired.
+        let (runtime, lease) = self.registry.lease(&runtime);
         let sessions = self.sessions.clone();
         let (session_shutdown, session_shutdown_rx) = watch::channel(false);
         let predecessor = actors
@@ -2149,6 +2153,7 @@ impl ProviderOrchestrator {
                 released: released.clone(),
                 hosted: self.registry.subscribe(),
                 retirements: self.retirements.clone(),
+                lease,
             },
             commands_rx,
             ProviderShutdown {
@@ -2921,7 +2926,7 @@ impl ProviderOrchestrator {
 
 /// Why a Turn on `provider` cannot begin where this Server does not host it.
 fn not_hosted(provider: &ProviderId) -> String {
-    format!("Provider startup failed: Provider `{provider}` is not hosted by this server.")
+    format!("Provider startup failed: provider `{provider}` is not hosted by this server.")
 }
 
 /// Lets go of each actor that asks to be, now its runtime is retired, where
@@ -3029,6 +3034,7 @@ async fn run_provider_session(
         released,
         mut hosted,
         retirements,
+        lease: _lease,
     } = context;
     // An actor released for this Session's tree going unused may still be on
     // its way out; this one does nothing — not even arm its own cleanup —

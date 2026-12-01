@@ -210,6 +210,9 @@ impl ErrandRunner {
         let Some(runtime) = self.registry.runtime(&errand.selection.provider) else {
             return Err(ErrandFailure::ProviderNotHosted);
         };
+        // Held while the Errand runs, so a runtime retired meanwhile is not
+        // stopped under it.
+        let (runtime, _lease) = self.registry.lease(&runtime);
         if !runtime.is_enabled(&self.settings.borrow().settings) {
             return Err(ErrandFailure::ProviderDisabled);
         }

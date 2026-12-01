@@ -18,6 +18,7 @@ use crate::{
         ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
     },
 };
+use tokio::time::{Duration, timeout};
 
 /// A runtime standing in for one an ACP Provider runs on, which says what it was launched as.
 struct Launched {
@@ -189,12 +190,23 @@ fn listed(registry: &ProviderRegistry) -> Vec<String> {
         .collect()
 }
 
+/// The names the registry publishes, by ID.
+fn names(registry: &ProviderRegistry) -> BTreeMap<String, String> {
+    registry
+        .hosted()
+        .iter_named()
+        .map(|(runtime, name)| (runtime.provider_id().to_string(), name.to_owned()))
+        .collect()
+}
+
+const PATIENCE: Duration = Duration::from_secs(10);
+
 #[test]
 fn fixed_providers_list_first_in_their_order_and_acp_providers_after_by_id() {
     let (registry, _, _) = registry(&["codex", "copilot", "claude"]);
     registry.offer(from(ProviderSource::Registry, "zeta", "Zeta"));
     registry.offer(from(ProviderSource::AutoDetected, "alpha", "Alpha"));
-    registry.adopt_settings(&settings(&["mid"], &[]));
+    registry.adopt_settings(&settings(&["mid"], &[]), None);
 
     assert_eq!(
         listed(&registry),
@@ -216,12 +228,12 @@ fn a_definition_by_hand_shadows_a_registry_install_which_shadows_one_detected() 
     registry.offer(from(ProviderSource::Registry, "gemini", "Gemini CLI"));
     assert_eq!(source(&registry), ProviderSource::Registry);
 
-    registry.adopt_settings(&settings(&["gemini"], &[]));
+    registry.adopt_settings(&settings(&["gemini"], &[]), None);
     assert_eq!(source(&registry), ProviderSource::Manual);
     assert_eq!(listed(&registry), ["gemini"], "one ID is one Provider");
 
     // Taking each away lets the one it shadowed run again.
-    registry.adopt_settings(&EffectiveSettings::default());
+    registry.adopt_settings(&EffectiveSettings::default(), None);
     assert_eq!(source(&registry), ProviderSource::Registry);
     registry.withdraw(ProviderSource::Registry, &id("gemini"));
     assert_eq!(source(&registry), ProviderSource::AutoDetected);
@@ -233,23 +245,63 @@ fn a_definition_by_hand_shadows_a_registry_install_which_shadows_one_detected() 
 fn a_display_name_pin_outranks_the_sources_name_which_outranks_the_raw_id() {
     let (registry, _, _) = registry(&[]);
     registry.offer(from(ProviderSource::Registry, "gemini", "Gemini CLI"));
-    registry.adopt_settings(&settings(&["my-agent"], &[]));
-    let name = |registry: &ProviderRegistry, provider: &str| {
-        registry
-            .runtime(&id(provider))
-            .unwrap()
-            .display_name()
-            .to_owned()
-    };
-    assert_eq!(name(&registry, "gemini"), "Gemini CLI");
-    assert_eq!(name(&registry, "my-agent"), "my-agent");
+    registry.adopt_settings(&settings(&["my-agent"], &[]), None);
+    assert_eq!(names(&registry)["gemini"], "Gemini CLI");
+    assert_eq!(names(&registry)["my-agent"], "my-agent");
 
-    registry.adopt_settings(&settings(
-        &["my-agent"],
-        &[("gemini", "Gemini"), ("my-agent", "My Agent")],
+    registry.adopt_settings(
+        &settings(
+            &["my-agent"],
+            &[("gemini", "Gemini"), ("my-agent", "My Agent")],
+        ),
+        None,
+    );
+    assert_eq!(names(&registry)["gemini"], "Gemini");
+    assert_eq!(names(&registry)["my-agent"], "My Agent");
+}
+
+#[test]
+fn a_definition_by_hand_shadowing_an_install_keeps_the_installs_name() {
+    let (registry, _, _) = registry(&[]);
+    registry.offer(from(
+        ProviderSource::AutoDetected,
+        "gemini",
+        "Gemini (found)",
     ));
-    assert_eq!(name(&registry, "gemini"), "Gemini");
-    assert_eq!(name(&registry, "my-agent"), "My Agent");
+    registry.offer(from(ProviderSource::Registry, "gemini", "Gemini CLI"));
+    registry.adopt_settings(&settings(&["gemini"], &[]), None);
+    assert_eq!(
+        registry.runtime(&id("gemini")).unwrap().source(),
+        ProviderSource::Manual
+    );
+    assert_eq!(names(&registry)["gemini"], "Gemini CLI");
+
+    registry.withdraw(ProviderSource::Registry, &id("gemini"));
+    assert_eq!(
+        names(&registry)["gemini"],
+        "Gemini (found)",
+        "and the name of one found where nothing installed names it"
+    );
+}
+
+#[test]
+fn a_rename_keeps_the_runtime_and_publishes_the_new_name() {
+    let (registry, launches, _) = registry(&[]);
+    registry.adopt_settings(&settings(&["my-agent"], &[]), None);
+    let before = registry.runtime(&id("my-agent")).unwrap();
+    let mut changes = registry.subscribe();
+    changes.borrow_and_update();
+
+    registry.adopt_settings(&settings(&["my-agent"], &[("my-agent", "Renamed")]), None);
+
+    assert!(changes.has_changed().unwrap(), "the new name is published");
+    assert!(same_runtime(
+        &registry.runtime(&id("my-agent")).unwrap(),
+        &before
+    ));
+    assert!(registry.hosted().runs_on(&before), "nothing was retired");
+    assert_eq!(names(&registry)["my-agent"], "Renamed");
+    assert_eq!(launches.lock().unwrap().len(), 1, "nothing was relaunched");
 }
 
 #[test]
@@ -260,7 +312,6 @@ fn a_definition_by_hand_launches_as_it_says_with_its_command_beneath_home() {
     } else {
         PathBuf::from("/home/someone")
     };
-    registry.set_home(Some(home.clone()));
     let mut defined = settings(&["my-agent"], &[]);
     let launch = defined
         .provider
@@ -271,7 +322,7 @@ fn a_definition_by_hand_launches_as_it_says_with_its_command_beneath_home() {
         .as_mut()
         .unwrap();
     launch.command = "~/bin/my-agent".to_owned();
-    registry.adopt_settings(&defined);
+    registry.adopt_settings(&defined, Some(&home));
 
     let launched = launches.lock().unwrap().pop().expect("a launch");
     let expected = AcpProvider::new(
@@ -285,11 +336,15 @@ fn a_definition_by_hand_launches_as_it_says_with_its_command_beneath_home() {
     .with_install_fix(
         "install it, or correct the command provider.my-agent.acp names in Shaman's settings",
     );
-    assert!(launched == expected, "launched as defined: {launched:?}");
+    assert!(
+        launched.launches_as(&expected),
+        "launched as defined: {launched:?}"
+    );
+    assert_eq!(launched.display_name(), "my-agent");
 }
 
 #[test]
-fn a_definition_that_may_not_start_a_provider_and_an_id_none_may_take_are_passed_over() {
+fn what_may_not_start_a_provider_and_what_only_the_settings_offer_are_passed_over() {
     let (registry, launches, _) = registry(&["claude"]);
     let mut defined = settings(&["relative"], &[]);
     defined
@@ -301,7 +356,7 @@ fn a_definition_that_may_not_start_a_provider_and_an_id_none_may_take_are_passed
         .as_mut()
         .unwrap()
         .command = "./my-agent".to_owned();
-    registry.adopt_settings(&defined);
+    registry.adopt_settings(&defined, None);
     registry.offer(from(ProviderSource::Registry, "codex", "Codex over ACP"));
     registry.offer(from(ProviderSource::Registry, "Not.An.Id", "Bad"));
     registry.offer(from(ProviderSource::Native, "native", "Native"));
@@ -313,6 +368,11 @@ fn a_definition_that_may_not_start_a_provider_and_an_id_none_may_take_are_passed
 
     assert_eq!(listed(&registry), ["claude"]);
     assert!(launches.lock().unwrap().is_empty());
+
+    // Nor is a definition by hand withdrawn but by the Settings.
+    registry.adopt_settings(&settings(&["my-agent"], &[]), None);
+    registry.withdraw(ProviderSource::Manual, &id("my-agent"));
+    assert_eq!(listed(&registry), ["claude", "my-agent"]);
 }
 
 #[test]
@@ -331,12 +391,14 @@ fn an_offer_under_a_fixed_runtimes_id_leaves_the_fixed_runtime_hosted() {
 #[test]
 fn an_unchanged_provider_keeps_its_runtime_and_publishes_nothing() {
     let (registry, launches, _) = registry(&[]);
-    registry.adopt_settings(&settings(&["my-agent"], &[]));
+    let pinned = settings(&["my-agent"], &[("my-agent", "Mine")]);
+    registry.adopt_settings(&pinned, None);
     let first = registry.runtime(&id("my-agent")).unwrap();
     let mut changes = registry.subscribe();
     changes.borrow_and_update();
 
-    registry.adopt_settings(&settings(&["my-agent"], &[]));
+    registry.adopt_settings(&pinned, None);
+    // Shadowed, and named by the pin over its own name.
     registry.offer(from(ProviderSource::AutoDetected, "my-agent", "Shadowed"));
 
     assert!(same_runtime(
@@ -348,41 +410,85 @@ fn an_unchanged_provider_keeps_its_runtime_and_publishes_nothing() {
 }
 
 #[tokio::test]
-async fn an_edit_retires_the_runtime_which_is_stopped_once_nothing_holds_it() {
+async fn an_edit_retires_the_runtime_which_is_stopped_as_its_last_lease_goes() {
     let (registry, _, shutdowns) = registry(&[]);
-    registry.adopt_settings(&settings(&["my-agent"], &[]));
-    let before = registry.hosted();
-    let held = registry.runtime(&id("my-agent")).unwrap();
-    let mut changes = registry.subscribe();
-    changes.borrow_and_update();
+    registry.adopt_settings(&settings(&["my-agent"], &[]), None);
+    let before = registry.runtime(&id("my-agent")).unwrap();
+    let (held, lease) = registry.lease(&before);
+    assert!(same_runtime(&held, &before));
+    let (_, second_lease) = registry.lease(&before);
+    let mut let_go = registry.subscribe_let_go();
 
-    registry.adopt_settings(&settings(&["my-agent"], &[("my-agent", "Renamed")]));
+    registry.offer(from(ProviderSource::Registry, "other", "Other"));
+    let mut edited = settings(&["my-agent"], &[]);
+    edited
+        .provider
+        .acp
+        .get_mut(&id("my-agent"))
+        .unwrap()
+        .launch
+        .as_mut()
+        .unwrap()
+        .args = vec!["--acp".to_owned(), "--edited".to_owned()];
+    registry.adopt_settings(&edited, None);
 
-    assert!(changes.has_changed().unwrap());
-    let now = registry.hosted();
-    assert!(!now.is(&before));
-    assert!(!now.runs_on(&held), "the old runtime is retired");
-    assert!(before.runs_on(&held));
-    assert_eq!(now.get(&id("my-agent")).unwrap().display_name(), "Renamed");
-    // A Session still on it may run there yet, so a stopping Server stops it too.
-    assert_eq!(registry.every_runtime().len(), 2);
+    assert!(
+        !registry.hosted().runs_on(&before),
+        "the old runtime is retired"
+    );
+    // Something still runs on it, so a stopping Server stops it too.
+    assert_eq!(registry.every_runtime().len(), 3);
+    assert_eq!(registry.launches_in_use().len(), 3);
     assert_eq!(shutdowns.load(Ordering::SeqCst), 0);
 
-    drop((held, before));
-    // The next change lets go of a retired runtime nothing holds.
-    registry.offer(from(ProviderSource::Registry, "other", "Other"));
-    tokio::task::yield_now().await;
+    // A lease taken of it now is of what replaced it.
+    let (replacement, replacement_lease) = registry.lease(&before);
+    assert!(same_runtime(
+        &replacement,
+        &registry.runtime(&id("my-agent")).unwrap()
+    ));
+    drop(replacement_lease);
+
+    drop(lease);
+    assert_eq!(
+        shutdowns.load(Ordering::SeqCst),
+        0,
+        "one lease still holds it"
+    );
+    drop(second_lease);
+    timeout(PATIENCE, let_go.changed())
+        .await
+        .expect("the last lease lets it go")
+        .expect("the registry stands");
     assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
     assert_eq!(registry.every_runtime().len(), 2);
+    assert_eq!(registry.launches_in_use().len(), 2);
+}
+
+#[tokio::test]
+async fn a_runtime_nothing_runs_on_is_stopped_as_it_is_retired() {
+    let (registry, _, shutdowns) = registry(&[]);
+    registry.offer(from(ProviderSource::Registry, "gemini", "Gemini CLI"));
+    let mut let_go = registry.subscribe_let_go();
+
+    registry.withdraw(ProviderSource::Registry, &id("gemini"));
+
+    timeout(PATIENCE, let_go.changed())
+        .await
+        .expect("it is let go at once")
+        .expect("the registry stands");
+    assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
+    assert!(registry.every_runtime().is_empty());
 }
 
 #[test]
 fn a_removed_provider_is_hosted_no_longer() {
     let (registry, _, _) = registry(&["claude"]);
-    registry.adopt_settings(&settings(&["my-agent"], &[]));
+    registry.adopt_settings(&settings(&["my-agent"], &[]), None);
     let held = registry.runtime(&id("my-agent")).unwrap();
+    let (_, _lease) = registry.lease(&held);
 
-    registry.adopt_settings(&EffectiveSettings::default());
+    registry.adopt_settings(&EffectiveSettings::default(), None);
 
     assert_eq!(listed(&registry), ["claude"]);
     assert!(!registry.hosted().runs_on(&held));
@@ -391,5 +497,32 @@ fn a_removed_provider_is_hosted_no_longer() {
             .every_runtime()
             .iter()
             .any(|runtime| same_runtime(runtime, &held))
+    );
+}
+
+#[test]
+fn only_withdrawing_the_offer_a_provider_runs_from_retires_it() {
+    let (registry, _, _) = registry(&[]);
+    registry.offer(from(
+        ProviderSource::AutoDetected,
+        "gemini",
+        "Gemini (found)",
+    ));
+    registry.offer(from(ProviderSource::Registry, "gemini", "Gemini CLI"));
+
+    assert!(registry.withdrawal_retires(ProviderSource::Registry, &id("gemini")));
+    assert!(!registry.withdrawal_retires(ProviderSource::AutoDetected, &id("gemini")));
+    assert!(!registry.withdrawal_retires(ProviderSource::Registry, &id("absent")));
+
+    assert!(!registry.withdraw_retiring_nothing(ProviderSource::Registry, &id("gemini")));
+    assert_eq!(
+        registry.runtime(&id("gemini")).unwrap().source(),
+        ProviderSource::Registry
+    );
+    assert!(registry.withdraw_retiring_nothing(ProviderSource::AutoDetected, &id("gemini")));
+    registry.withdraw(ProviderSource::Registry, &id("gemini"));
+    assert!(
+        registry.runtime(&id("gemini")).is_none(),
+        "nothing found is left"
     );
 }

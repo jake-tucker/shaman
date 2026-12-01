@@ -813,17 +813,22 @@ impl SessionStore {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .sessions
-            .values()
-            .any(|record| {
-                record.summary.session.working_since.is_some()
-                    && record
-                        .snapshot
-                        .session
-                        .agent_selection
-                        .as_ref()
-                        .is_some_and(|selection| selection.provider == *provider)
-            })
+            .works_on_provider(provider)
+    }
+
+    /// Runs `act` where no Session held on `provider` is Working, under the
+    /// store's lock, so no Prompt is admitted to one until it has: nothing,
+    /// where one is. `act` must not call back into the store.
+    pub(crate) fn while_none_works_on<T>(
+        &self,
+        provider: &ProviderId,
+        act: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        (!state.works_on_provider(provider)).then(act)
     }
 
     pub(crate) fn resume_state(
@@ -1097,6 +1102,21 @@ impl SessionStore {
             .collect::<Vec<_>>();
         summaries.sort_unstable_by_key(|summary| Reverse(summary.updated_at()));
         summaries
+    }
+}
+
+impl SessionStoreState {
+    /// Whether any Session held on `provider` is Working.
+    fn works_on_provider(&self, provider: &ProviderId) -> bool {
+        self.sessions.values().any(|record| {
+            record.summary.session.working_since.is_some()
+                && record
+                    .snapshot
+                    .session
+                    .agent_selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.provider == *provider)
+        })
     }
 }
 

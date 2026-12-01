@@ -80,6 +80,7 @@ mod beginnings;
 mod clones;
 mod memories;
 mod origins;
+mod provider_removals;
 mod remote_entries;
 mod session_moves;
 mod settings;
@@ -93,6 +94,7 @@ pub(crate) use origins::{
     Gathered, OriginRefusal, Origins, Refusal, RemoteActRefusal, RemoteReach, SessionReadRefusal,
     SilentRemote, WorkspaceListingChanges,
 };
+pub(crate) use provider_removals::ProviderRemovals;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
@@ -429,6 +431,8 @@ pub(crate) struct SessionOperations {
     /// identity, and each runtime says where it comes from, which says
     /// whether it is on where nothing pins it.
     registry: ProviderRegistry,
+    /// Where taking a Provider away is judged against the Sessions on it.
+    provider_removals: ProviderRemovals,
     checkout_skill_timeout: Duration,
     /// The home and the timeout a Sidekick's Clone of a Repository URL
     /// takes.
@@ -483,6 +487,7 @@ impl SessionOperations {
         memories: MemoryStore,
         remote_watches: RemoteWatches,
     ) -> Self {
+        let provider_removals = ProviderRemovals::new(registry.clone(), sessions.clone());
         Self {
             sessions,
             providers,
@@ -495,6 +500,7 @@ impl SessionOperations {
             landing_agent_selection,
             derivation,
             settings,
+            provider_removals,
             registry,
             checkout_skill_timeout,
             cloning,
@@ -1658,11 +1664,9 @@ impl SessionOperations {
         selection
             .map(|selection| selection.provider.clone())
             .or_else(|| {
-                let settings = self.settings.borrow();
                 self.registry
                     .hosted()
-                    .iter()
-                    .find(|runtime| runtime.is_enabled(&settings.settings))
+                    .first_enabled(&self.settings.borrow().settings)
                     .map(|runtime| runtime.provider_id())
             })
     }

@@ -28,6 +28,7 @@
 
 use std::{
     future::Future,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -37,7 +38,7 @@ use tokio::sync::{Mutex, watch};
 use super::{RegistryStanding, RootDiscovery, SessionOperations};
 use crate::server::root_discovery::Ticket;
 use crate::{
-    protocol::{AcpProviderPin, SettingMutation, SettingsSnapshot},
+    protocol::{AcpProviderPin, ProviderSource, SettingMutation, SettingsSnapshot},
     provider::{ProviderOrchestrator, ProviderRegistry},
     relays::RelayController,
     serving::ServingController,
@@ -56,6 +57,8 @@ pub(crate) struct SettingsAdoption {
     /// define by hand and the names they pin, and every hosted runtime is
     /// handed the Server Settings it now runs under.
     registry: ProviderRegistry,
+    /// Where a definition's command beginning with `~` is read beneath.
+    home: Option<PathBuf>,
     /// Moved to whatever the Serving Settings now say.
     serving: ServingController,
     /// Holds an entry for each Relay the Settings now pin.
@@ -85,10 +88,13 @@ impl SettingsAdoption {
                 .collect::<Vec<_>>()
         };
         crate::settings::log_diagnostics(&fresh);
-        self.registry.adopt_settings(&snapshot.settings);
+        // Each runtime hosted already takes them here, and each the registry
+        // launches as it adopts them takes them as it is launched.
         for runtime in self.registry.hosted().iter() {
             runtime.apply_settings(&snapshot.settings);
         }
+        self.registry
+            .adopt_settings(&snapshot.settings, self.home.as_deref());
         let (pinned_relays, pinned_in) = crate::settings::relay_pins(snapshot);
         self.relays.adopt_pins(pinned_relays, pinned_in);
         let serving = self.serving.adopt(snapshot.settings.serving.clone()).await;
@@ -100,6 +106,7 @@ impl SettingsAdoption {
         documents: ConfigDocuments,
         snapshot: Arc<watch::Sender<SettingsSnapshot>>,
         registry: ProviderRegistry,
+        home: Option<PathBuf>,
         serving: ServingController,
         relays: RelayController,
     ) -> Self {
@@ -107,6 +114,7 @@ impl SettingsAdoption {
             documents,
             snapshot,
             registry,
+            home,
             serving,
             relays,
             changes: OneChangeAtATime::default(),
@@ -172,15 +180,15 @@ impl SessionOperations {
         &self,
         mutation: SettingMutation,
     ) -> Result<SettingChanged, SettingsMutationError> {
-        let sessions = self.sessions.clone();
+        let removals = self.provider_removals.clone();
         let changed = self
             .put_settings_in_force(move |documents, in_force| {
-                if let Some(provider) = removed_provider(&mutation, &in_force)
-                    && sessions.works_on_provider(provider)
-                {
-                    return Err(SettingsMutationError::ProviderWorking {
-                        provider: provider.clone(),
-                    });
+                if let Some(provider) = removed_definition(&mutation, &in_force) {
+                    removals
+                        .refusal(ProviderSource::Manual, provider)
+                        .map_err(|working| SettingsMutationError::ProviderWorking {
+                            provider: working.provider,
+                        })?;
                 }
                 documents.mutate(&mutation, &in_force).map(Some)
             })
@@ -291,10 +299,9 @@ impl SessionOperations {
 
 /// The Provider `mutation` takes away the definition of, where the settings
 /// `in_force` define it by hand: the one way a change of a Setting removes a
-/// Provider, which is refused while a Session on it is Working. Whatever
-/// another source offers under its ID then runs in its place, which a Session
-/// at work on it would be cut short by all the same.
-fn removed_provider<'a>(
+/// Provider, or puts what another source offers under its ID in its place,
+/// which [`super::ProviderRemovals`] judges.
+fn removed_definition<'a>(
     mutation: &'a SettingMutation,
     in_force: &SettingsSnapshot,
 ) -> Option<&'a crate::protocol::ProviderId> {
