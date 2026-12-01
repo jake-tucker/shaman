@@ -676,6 +676,41 @@ pub struct ProviderErrand {
     pub execution_directory: PathBuf,
 }
 
+impl ProviderErrand {
+    /// The Prompt to deliver where the Provider cannot be handed the schema:
+    /// what was asked, and the shape it must be answered in, written into it.
+    /// That makes the shape advice rather than a constraint, which is why the
+    /// caller validates what comes back regardless; this only gives a Model
+    /// that means to comply something to comply with.
+    pub(crate) fn prompt_with_schema(&self) -> String {
+        format!(
+            "{}\n\nAnswer with one JSON object and nothing else — no prose around it, no code \
+             fence, and no field the schema does not name. The object must match this JSON \
+             Schema:\n{}",
+            self.prompt, self.schema
+        )
+    }
+}
+
+/// The JSON object an Errand's `reply` carries, or nothing when it carries
+/// none.
+///
+/// A reply that is JSON alone is read as it stands. One that wrapped its
+/// object in a code fence or a sentence is read from the span between its
+/// outermost braces, because a Model that answered the question and then
+/// explained itself has still answered the question — and because a Prompt is
+/// the only place a Provider that cannot be handed a schema could be told the
+/// shape at all.
+pub(crate) fn errand_reply_json(reply: &str) -> Option<Value> {
+    let reply = reply.trim();
+    if let Ok(value) = serde_json::from_str(reply) {
+        return Some(value);
+    }
+    let opening = reply.find('{')?;
+    let closing = reply.rfind('}')?;
+    serde_json::from_str(reply.get(opening..=closing)?).ok()
+}
+
 /// What running an Errand consumed, as far as its Provider can tell: its
 /// Usage, and its Cost where it knows one. A Provider that cannot tell states
 /// neither, which is never the same as having consumed nothing.
@@ -2502,6 +2537,44 @@ pub(crate) async fn wait_for_shutdown(signal: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use std::{ffi::OsString, sync::Mutex};
+
+    /// A Provider that cannot be handed a schema may surround its answer with the
+    /// things a Model surrounds answers with, and it is still an answer. What
+    /// matters is that the object survives — whether it is judged the right
+    /// shape is the caller's question, not this one.
+    #[test]
+    fn a_json_object_is_read_out_of_whatever_a_model_wrapped_it_in() {
+        for wrapped in [
+            r#"{"title":"Explain the seam","icon":"md-bug"}"#,
+            "  {\"title\":\"Explain the seam\",\"icon\":\"md-bug\"}\n",
+            "```json\n{\"title\":\"Explain the seam\",\"icon\":\"md-bug\"}\n```",
+            "Sure! {\"title\":\"Explain the seam\",\"icon\":\"md-bug\"} — hope that helps.",
+        ] {
+            assert_eq!(
+                super::errand_reply_json(wrapped),
+                Some(serde_json::json!({ "title": "Explain the seam", "icon": "md-bug" })),
+                "{wrapped} carries an answer"
+            );
+        }
+    }
+
+    /// A reply carrying no object at all is nothing the caller could validate,
+    /// so it is reported as the failure it is rather than passed on as an
+    /// answer of some other shape.
+    #[test]
+    fn a_reply_carrying_no_json_object_is_no_answer() {
+        for unusable in [
+            "I'd be happy to help with that!",
+            "",
+            "{\"title\": unquoted}",
+        ] {
+            assert_eq!(
+                super::errand_reply_json(unusable),
+                None,
+                "{unusable} answers nothing"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn every_harness_lowers_its_input_reports_first_whatever_it_carries() {

@@ -29,7 +29,6 @@ use copilot_sdk::{
     subscription::{EventSubscription, Lagged},
 };
 use futures_util::{FutureExt, StreamExt};
-use serde_json::Value;
 
 use super::{
     COPILOT_CLIENT_NAME,
@@ -42,7 +41,7 @@ use super::{
 };
 use crate::provider::{
     ErrandAnswer, ErrandConsumption, ErrandFailed, ProviderErrand, ProviderError, ReportedMetering,
-    harness::SharedHarnessHandle,
+    errand_reply_json, harness::SharedHarnessHandle,
 };
 
 /// What a failure running an Errand is reported under: the work Shaman asked for rather than the
@@ -76,13 +75,13 @@ pub(super) async fn run_copilot_errand(
             ERRAND_CONTEXT,
             session
                 .native()
-                .send_and_wait(MessageOptions::new(errand_prompt(&errand))),
+                .send_and_wait(MessageOptions::new(errand.prompt_with_schema())),
         ))
         .await;
     let consumption = metering.consumption();
     session.discard().await;
     let reply = answered.and_then(replied_text).and_then(|text| {
-        replied_json(&text).ok_or_else(|| {
+        errand_reply_json(&text).ok_or_else(|| {
             copilot_error(format!("{ERRAND_CONTEXT}: Copilot answered with no JSON"))
         })
     });
@@ -209,19 +208,6 @@ fn least_capable_session_config() -> CreateSessionOptions {
         .with_events(|events| events.with_streaming(false))
 }
 
-/// The Prompt one Errand delivers: what was asked, and the shape it must be answered in.
-///
-/// The schema is written into the Prompt because Copilot has no way to be handed one. That makes it
-/// advice rather than a constraint, which is why the caller validates what comes back regardless —
-/// this only gives a Model that means to comply something to comply with.
-fn errand_prompt(errand: &ProviderErrand) -> String {
-    format!(
-        "{}\n\nAnswer with one JSON object and nothing else — no prose around it, no code fence, \
-         and no field the schema does not name. The object must match this JSON Schema:\n{}",
-        errand.prompt, errand.schema
-    )
-}
-
 /// The text of the agent Message an answered Errand settled on. A Session that went idle without
 /// ever producing one has answered nothing, which is a failure rather than an empty answer.
 fn replied_text(answered: Option<SessionEvent>) -> Result<String, ProviderError> {
@@ -233,22 +219,6 @@ fn replied_text(answered: Option<SessionEvent>) -> Result<String, ProviderError>
                 "{ERRAND_CONTEXT}: Copilot answered with no message"
             ))
         })
-}
-
-/// The JSON object `reply` carries, or nothing when it carries none.
-///
-/// A reply that is JSON alone is read as it stands. One that wrapped its object in a code fence or
-/// a sentence is read from the span between its outermost braces, because a Model that answered the
-/// question and then explained itself has still answered the question — and because a Prompt is the
-/// only place Copilot could be told the shape at all.
-fn replied_json(reply: &str) -> Option<Value> {
-    let reply = reply.trim();
-    if let Ok(value) = serde_json::from_str(reply) {
-        return Some(value);
-    }
-    let opening = reply.find('{')?;
-    let closing = reply.rfind('}')?;
-    serde_json::from_str(reply.get(opening..=closing)?).ok()
 }
 
 /// A Copilot Session Shaman opened for its own purposes, discarded however that work ends.
@@ -320,43 +290,5 @@ async fn discard_session(native: NativeSession) {
     }
     if let Err(error) = client.delete_session(&session_id).await {
         tracing::debug!("a Copilot Session opened for an Errand outlived it: {error}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::replied_json;
-    use serde_json::json;
-
-    /// Copilot cannot be handed a schema, so a reply that surrounds its answer with the things a
-    /// Model surrounds answers with is still an answer. What matters is that the object survives —
-    /// whether it is judged the right shape is the caller's question, not this one.
-    #[test]
-    fn a_json_object_is_read_out_of_whatever_a_model_wrapped_it_in() {
-        for wrapped in [
-            r#"{"title":"Explain the seam","icon":"md-bug"}"#,
-            "  {\"title\":\"Explain the seam\",\"icon\":\"md-bug\"}\n",
-            "```json\n{\"title\":\"Explain the seam\",\"icon\":\"md-bug\"}\n```",
-            "Sure! {\"title\":\"Explain the seam\",\"icon\":\"md-bug\"} — hope that helps.",
-        ] {
-            assert_eq!(
-                replied_json(wrapped),
-                Some(json!({ "title": "Explain the seam", "icon": "md-bug" })),
-                "{wrapped} carries an answer"
-            );
-        }
-    }
-
-    /// A reply carrying no object at all is nothing the caller could validate, so it is reported as
-    /// the failure it is rather than passed on as an answer of some other shape.
-    #[test]
-    fn a_reply_carrying_no_json_object_is_no_answer() {
-        for unusable in [
-            "I'd be happy to help with that!",
-            "",
-            "{\"title\": unquoted}",
-        ] {
-            assert_eq!(replied_json(unusable), None, "{unusable} answers nothing");
-        }
     }
 }
