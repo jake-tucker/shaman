@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{SessionStore, SessionStoreState};
 use crate::storage::StorageSink;
-use table::PostureLevel;
+use table::{PostureColumn, PostureLevel};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ApprovalPostureMutationError {
@@ -334,7 +334,9 @@ fn derived_posture(
             let value = if spawner.value.governs(provider) {
                 Some(spawner.value.clone())
             } else {
-                PostureLevel::of(&spawner.value).canonical(own.as_ref()?)
+                own.as_ref()
+                    .and_then(PostureColumn::of)
+                    .map(|column| PostureLevel::of(&spawner.value).canonical(column))
             }?;
             Some(HeldPosture {
                 value,

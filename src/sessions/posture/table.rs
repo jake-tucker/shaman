@@ -11,7 +11,7 @@
 
 use crate::protocol::{
     AcpPermissions, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-    CopilotPermissions,
+    CopilotPermissions, ProviderId,
 };
 
 /// How much an Agent may do unasked, the one scale ADR 0036 reads every
@@ -84,18 +84,15 @@ impl PostureLevel {
         }
     }
 
-    /// The one value at this level of the Provider whose posture `own` is —
-    /// the column is read off the kind of posture it is, so every ACP
-    /// Provider shares one — or `None` for a posture the table has no column
-    /// for, one only a newer Server knows.
-    pub(super) fn canonical(self, own: &ApprovalPosture) -> Option<ApprovalPosture> {
+    /// The one value at this level in `column`.
+    pub(super) fn canonical(self, column: PostureColumn<'_>) -> ApprovalPosture {
         use AcpPermissions as Acp;
         use ClaudePermissionMode as Claude;
         use CodexApprovalPolicy as Policy;
         use CodexSandboxMode as Sandbox;
         use CopilotPermissions as Copilot;
-        Some(match own {
-            ApprovalPosture::Claude { .. } => ApprovalPosture::Claude {
+        match column {
+            PostureColumn::Claude => ApprovalPosture::Claude {
                 permission_mode: match self {
                     Self::AsksForConsent => Claude::Default,
                     Self::RunsRoutineWork => Claude::AcceptEdits,
@@ -103,7 +100,7 @@ impl PostureLevel {
                     Self::RunsUnrestricted => Claude::BypassPermissions,
                 },
             },
-            ApprovalPosture::Codex { .. } => {
+            PostureColumn::Codex => {
                 let (approval_policy, sandbox_mode) = match self {
                     Self::AsksForConsent => (Policy::Untrusted, Sandbox::WorkspaceWrite),
                     Self::RunsRoutineWork => (Policy::OnRequest, Sandbox::WorkspaceWrite),
@@ -117,7 +114,7 @@ impl PostureLevel {
             }
             // Copilot has no value that runs unasked yet stays contained, so
             // that level falls back to the judge, which still asks.
-            ApprovalPosture::Copilot { .. } => ApprovalPosture::Copilot {
+            PostureColumn::Copilot => ApprovalPosture::Copilot {
                 permissions: match self {
                     Self::AsksForConsent => Copilot::Ask,
                     Self::RunsRoutineWork | Self::RunsContained => Copilot::Auto,
@@ -126,7 +123,7 @@ impl PostureLevel {
             },
             // ACP has no judge that lets routine work run and asks about the
             // rest, so that level asks (ADR-0093).
-            ApprovalPosture::Acp { provider_id, .. } => ApprovalPosture::Acp {
+            PostureColumn::Acp(provider_id) => ApprovalPosture::Acp {
                 provider_id: provider_id.clone(),
                 permissions: match self {
                     Self::AsksForConsent | Self::RunsRoutineWork => Acp::Ask,
@@ -134,14 +131,40 @@ impl PostureLevel {
                     Self::RunsUnrestricted => Acp::AllowAll,
                 },
             },
-            ApprovalPosture::Unknown => return None,
-        })
+        }
+    }
+}
+
+/// Which of the table's columns a Provider reads its values from: a Native
+/// Provider's own, or the one every ACP Provider shares, under its own ID.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PostureColumn<'a> {
+    Claude,
+    Codex,
+    Copilot,
+    Acp(&'a ProviderId),
+}
+
+impl<'a> PostureColumn<'a> {
+    /// The column of the Provider whose posture `own` is, read off the kind
+    /// of posture it is, or none for a posture only a newer Server knows.
+    pub(super) const fn of(own: &'a ApprovalPosture) -> Option<Self> {
+        match own {
+            ApprovalPosture::Claude { .. } => Some(Self::Claude),
+            ApprovalPosture::Codex { .. } => Some(Self::Codex),
+            ApprovalPosture::Copilot { .. } => Some(Self::Copilot),
+            ApprovalPosture::Acp { provider_id, .. } => Some(Self::Acp(provider_id)),
+            ApprovalPosture::Unknown => None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PostureLevel::{self, *};
+    use super::{
+        PostureColumn,
+        PostureLevel::{self, *},
+    };
     use crate::protocol::{
         AcpPermissions, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
         CodexSandboxMode, CopilotPermissions, ProviderId,
@@ -173,6 +196,11 @@ mod tests {
                 permissions: AcpPermissions::Ask,
             },
         }
+    }
+
+    /// The value `level` gives `provider`.
+    fn at(level: PostureLevel, provider: &str) -> ApprovalPosture {
+        level.canonical(PostureColumn::of(&column(provider)).expect("a column"))
     }
 
     fn acp(permissions: AcpPermissions) -> ApprovalPosture {
@@ -373,9 +401,7 @@ mod tests {
     fn every_level_is_one_value_of_each_provider() {
         for level in LEVELS {
             for provider in PROVIDERS {
-                let value = level
-                    .canonical(&column(provider))
-                    .unwrap_or_else(|| panic!("{level:?} has a value on {provider}"));
+                let value = at(level, provider);
                 assert_eq!(
                     value,
                     adr_canonical(level, provider),
@@ -387,16 +413,12 @@ mod tests {
     }
 
     #[test]
-    fn every_native_value_has_an_equivalent_on_every_provider() {
-        for value in every_native_value() {
-            for provider in PROVIDERS {
-                assert!(
-                    PostureLevel::of(&value)
-                        .canonical(&column(provider))
-                        .is_some(),
-                    "{value:?} reads as some value of {provider}"
-                );
-            }
+    fn every_provider_the_table_names_has_a_column() {
+        for provider in PROVIDERS {
+            assert!(
+                PostureColumn::of(&column(provider)).is_some(),
+                "{provider} has a column"
+            );
         }
     }
 
@@ -404,12 +426,10 @@ mod tests {
     fn canonical_values_are_fixed_points() {
         for level in LEVELS {
             for provider in PROVIDERS {
-                let value = level.canonical(&column(provider)).unwrap();
+                let value = at(level, provider);
                 assert_eq!(
-                    PostureLevel::of(&value)
-                        .canonical(&column(provider))
-                        .as_ref(),
-                    Some(&value),
+                    at(PostureLevel::of(&value), provider),
+                    value,
                     "{level:?} on {provider} reads back as itself"
                 );
             }
@@ -422,9 +442,7 @@ mod tests {
     fn an_equivalent_never_allows_more_than_the_value_it_was_read_from() {
         for value in every_native_value() {
             for provider in PROVIDERS {
-                let equivalent = PostureLevel::of(&value)
-                    .canonical(&column(provider))
-                    .unwrap();
+                let equivalent = at(PostureLevel::of(&value), provider);
                 assert!(
                     PostureLevel::of(&equivalent) <= PostureLevel::of(&value),
                     "{value:?} reads on {provider} as {equivalent:?}"
@@ -435,20 +453,17 @@ mod tests {
 
     #[test]
     fn a_posture_the_table_has_no_column_for_has_no_value_at_any_level() {
-        for level in LEVELS {
-            assert_eq!(level.canonical(&ApprovalPosture::Unknown), None);
-        }
+        assert!(PostureColumn::of(&ApprovalPosture::Unknown).is_none());
     }
 
     /// Every ACP Provider shares the one column, each reading its values
     /// under its own ID.
     #[test]
     fn an_acp_providers_value_is_its_own() {
-        let own = column("my-agent");
         for level in LEVELS {
             assert_eq!(
-                level.canonical(&own).map(|value| value.provider()),
-                Some(ProviderId::new("my-agent")),
+                at(level, "my-acp").provider(),
+                ProviderId::new("my-acp"),
                 "{level:?}"
             );
         }
