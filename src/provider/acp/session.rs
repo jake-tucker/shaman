@@ -7,13 +7,18 @@
 //! transport, so the Transcript Shaman already holds is never told twice. A Turn is one
 //! `session/prompt`, which an interrupt asks to stop with `session/cancel` and ends the process
 //! under if it will not. A Session whose Provider can carry it into a fresh process may be
-//! stopped while idle; one whose Provider cannot keeps its process.
+//! stopped while idle; one whose Provider cannot keeps its process. What the Provider says of the
+//! session reaches the Transcript through its [`Projection`], in the order it said it.
 
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -22,20 +27,21 @@ use tokio::{
 };
 
 use super::{
-    AcpProvider, AcpTimings, default_selection, setup_failure,
+    AcpProvider, AcpTimings, Availability, default_selection,
+    projection::{Projection, SessionMark, TurnEnding, TurnOutcome},
+    setup_failure, sign_in_fix,
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
     wire::{
-        AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
+        AUTH_REQUIRED, AgentCapabilities, InitializeParams, InitializeResponse, METHOD_NOT_FOUND,
         NewSessionParams, OutgoingContent, PROTOCOL_VERSION, PromptParams, PromptResponse,
         RESOURCE_NOT_FOUND, RestoreSessionParams, SessionIdParams, SessionSetupResponse,
-        StopReason,
     },
 };
 use crate::{
     protocol::{AgentId, AgentIdentity, ProviderUnavailability},
     provider::{
-        ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture, ProviderInterruption,
-        ProviderPostureApplication, ProviderResumeState, ProviderSession,
+        ProviderAttachment, ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture,
+        ProviderInterruption, ProviderPostureApplication, ProviderResumeState, ProviderSession,
         ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderTurnInput,
         harness::{ProcessGuard, ProcessRegistry},
         headed_text,
@@ -55,12 +61,12 @@ pub(super) struct AcpResumeState {
 }
 
 /// Launches the Provider and agrees protocol 1 with it, without opening a session, to learn that
-/// it can be started at all.
+/// it can be started at all, answering what it advertised.
 pub(super) async fn probe(
     provider: &AcpProvider,
     processes: ProcessRegistry,
     timings: AcpTimings,
-) -> Result<(), ProviderError> {
+) -> Result<AgentCapabilities, ProviderError> {
     let AcpLaunch {
         transport,
         incoming: _incoming,
@@ -69,7 +75,7 @@ pub(super) async fn probe(
     let agreed = handshake(&transport, &provider.display_name, timings).await;
     process.begin_shutdown();
     transport.close().await;
-    agreed.map(|_| ())
+    agreed
 }
 
 /// Agrees protocol 1 with a launched Provider, answering what it advertised.
@@ -126,6 +132,9 @@ pub(super) struct SessionStart {
     pub(super) processes: ProcessRegistry,
     pub(super) timings: AcpTimings,
     pub(super) stopping: Arc<AtomicBool>,
+    pub(super) availability: Arc<Availability>,
+    /// Where the runtime keeps whether the Provider takes images, as the handshake says.
+    pub(super) image_attachments: Arc<AtomicBool>,
     pub(super) request: ProviderSessionRequest,
 }
 
@@ -137,6 +146,8 @@ pub(super) async fn start(
         processes,
         timings,
         stopping,
+        availability,
+        image_attachments,
         request,
     } = start;
     let name: Arc<str> = Arc::from(provider.display_name.as_str());
@@ -174,6 +185,8 @@ pub(super) async fn start(
     )
     .await?;
     let capabilities = handshake(&transport, &name, timings).await?;
+    let takes_images = capabilities.prompt_capabilities.image;
+    image_attachments.store(takes_images, Ordering::Release);
     let acp_session_id = match stored {
         Some(stored) => {
             restore(
@@ -200,9 +213,18 @@ pub(super) async fn start(
     );
 
     let (turn, _) = watch::channel(TurnSlot::default());
+    let projection = Arc::new(StdMutex::new(Projection::new(
+        name.clone(),
+        provider.id.as_str(),
+        acp_session_id.clone(),
+        default_selection(&provider.id),
+    )));
     let core = Arc::new(SessionCore {
         name,
         acp_session_id,
+        takes_images,
+        availability,
+        projection: projection.clone(),
         incoming: transport.incoming(),
         transport,
         process: process.clone(),
@@ -223,7 +245,7 @@ pub(super) async fn start(
         identity,
         Some(resume_state),
         Arc::new(AcpSession { core: core.clone() }),
-        provider_events(incoming, process),
+        provider_events(incoming, process, projection),
     );
     Ok((core, connection))
 }
@@ -322,6 +344,14 @@ struct TurnSlot {
 pub(super) struct SessionCore {
     name: Arc<str>,
     acp_session_id: String,
+    /// Whether the Provider takes a Prompt's images, as its handshake said.
+    takes_images: bool,
+    /// The runtime's standing verdict that the Provider is usable, which a Provider asking for
+    /// sign-in overturns.
+    availability: Arc<Availability>,
+    /// What the Provider has said so far, which an interrupt asks whether a Continuation of the
+    /// Provider's own is running.
+    projection: Arc<StdMutex<Projection>>,
     transport: AcpTransport,
     /// Where a Turn's settling goes: in line behind everything the Provider said before it.
     incoming: mpsc::UnboundedSender<AcpIncoming>,
@@ -358,6 +388,11 @@ impl SessionCore {
         });
     }
 
+    /// Puts `mark` in line behind everything the Provider has said so far.
+    fn mark(&self, mark: SessionMark) {
+        let _ = self.incoming.send(AcpIncoming::Session(mark));
+    }
+
     /// Claims the Session's one Turn slot for a new Turn.
     fn claim_turn(&self) -> Option<u64> {
         let generation = self.next_turn.fetch_add(1, Ordering::Relaxed);
@@ -375,10 +410,10 @@ impl SessionCore {
             .then_some(generation)
     }
 
-    /// Settles Turn `generation`, answering whether this was what settled it. A cancel it was
-    /// asked no longer stands, and a permission it asked and never had answered is no longer
-    /// waited on.
-    fn settle(&self, generation: u64) -> bool {
+    /// Settles Turn `generation` as `ending` says, answering whether this was what settled it. A
+    /// cancel it was asked no longer stands, and a permission it asked and never had answered is
+    /// no longer waited on.
+    fn settle_with(&self, generation: u64, ending: TurnEnding) -> bool {
         let settled = self.turn.send_if_modified(|slot| {
             if slot.active != Some(generation) {
                 return false;
@@ -388,6 +423,7 @@ impl SessionCore {
         });
         if settled {
             self.transport.end_turn();
+            self.mark(SessionMark::TurnEnded(ending));
         }
         settled
     }
@@ -400,15 +436,6 @@ impl SessionCore {
             .is_ok()
     }
 
-    /// Settles Turn `generation` as `event` says, answering whether this was what settled it.
-    fn settle_with(&self, generation: u64, event: ProviderEvent) -> bool {
-        let settled = self.settle(generation);
-        if settled {
-            let _ = self.incoming.send(AcpIncoming::Settled(event));
-        }
-        settled
-    }
-
     /// Asks the running Turn, if there is one, to stop, and waits at most `bound` for it to.
     /// Every permission the Provider is still waiting on is answered `cancelled` as the request
     /// goes, and every one it asks from here until the Turn settles as it arrives, as ACP v1
@@ -416,6 +443,7 @@ impl SessionCore {
     async fn cancel_turn(&self, bound: Duration) -> Option<(u64, bool)> {
         let generation = self.active_turn()?;
         self.mark_interrupted(generation);
+        self.mark(SessionMark::TurnInterrupting);
         self.transport.begin_cancel();
         // A Provider that is gone already has its end reported by the connection.
         let _ = self
@@ -481,46 +509,48 @@ impl SessionCore {
 /// the answer. It holds the Session only weakly, so a Session let go of mid-Turn is not kept
 /// running, process and all, for an answer that may never come.
 async fn follow_prompt(core: Weak<SessionCore>, generation: u64, reply: PendingReply) {
-    let answer = reply.wait(None).await;
+    // Held until the Turn's end is in line, so nothing the Provider says after its answer lands
+    // in the Turn.
+    let (answer, _in_line) = reply.wait_in_line().await;
     let Some(core) = core.upgrade() else {
         return;
     };
     let interrupted = core.is_interrupted(generation);
-    let event = match answer {
+    let ending = match answer {
         // A connection that ended reports its own end, and a Session stopping reports nothing.
-        Err(failure) if failure.code().is_none() => None,
-        _ if interrupted => Some(ProviderEvent::TurnInterrupted),
+        Err(failure) if failure.code().is_none() => TurnEnding::new(TurnOutcome::Unreported),
         Ok(answer) => {
             let response: PromptResponse = serde_json::from_value(answer).unwrap_or_default();
-            Some(settling(&core.name, response.stop_reason))
+            TurnEnding {
+                outcome: if interrupted {
+                    TurnOutcome::Interrupted
+                } else {
+                    TurnOutcome::Stopped(response.stop_reason)
+                },
+                usage: response.usage,
+            }
         }
-        Err(failure) => Some(ProviderEvent::TurnFailed {
-            message: failure.to_string(),
-        }),
+        Err(_) if interrupted => TurnEnding::new(TurnOutcome::Interrupted),
+        // A Provider that lets a session open signed out may ask for sign-in only now, so the
+        // verdict that it was usable no longer stands.
+        Err(failure) if failure.code() == Some(AUTH_REQUIRED) => {
+            core.availability.forget();
+            let name = &core.name;
+            TurnEnding::new(TurnOutcome::Failed(format!(
+                "{name} is not signed in: {}",
+                sign_in_fix(name)
+            )))
+        }
+        Err(failure) => TurnEnding::new(TurnOutcome::Failed(failure.to_string())),
     };
-    match event {
-        Some(event) => core.settle_with(generation, event),
-        None => core.settle(generation),
-    };
+    core.settle_with(generation, ending);
 }
 
-/// How a Turn settles on the reason its `session/prompt` gave for stopping.
-fn settling(name: &str, stop_reason: StopReason) -> ProviderEvent {
-    match stop_reason {
-        StopReason::EndTurn | StopReason::MaxTokens | StopReason::MaxTurnRequests => {
-            ProviderEvent::TurnCompleted
-        }
-        StopReason::Cancelled => ProviderEvent::TurnInterrupted,
-        StopReason::Refusal => ProviderEvent::TurnFailed {
-            message: format!("{name} refused to continue"),
-        },
-        StopReason::Unknown => {
-            tracing::warn!(
-                provider = %name,
-                "ACP Provider ended a turn for a reason Shaman does not know; taken as completed"
-            );
-            ProviderEvent::TurnCompleted
-        }
+/// A Prompt's Attachment as the image block ACP takes, its bytes in base64.
+fn image_block(attachment: &ProviderAttachment) -> OutgoingContent {
+    OutgoingContent::Image {
+        data: STANDARD.encode(&attachment.bytes),
+        mime_type: attachment.mime_type.clone(),
     }
 }
 
@@ -551,23 +581,33 @@ impl ProviderSession for AcpSession {
                     core.name
                 )));
             }
-            if input
-                .input
-                .prompt
-                .as_ref()
-                .is_some_and(|prompt| !prompt.attachments.is_empty())
+            // An image is never dropped from a Prompt to a Provider that takes none: the Prompt
+            // is refused whole.
+            if !core.takes_images
+                && input
+                    .input
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|prompt| !prompt.attachments.is_empty())
             {
                 return Err(ProviderError::new(format!(
                     "{} cannot take a prompt's attachments, so Shaman did not send it",
                     core.name
                 )));
             }
-            let text = input
+            let prompt = input
                 .input
                 .lower(
                     &core.name,
-                    |reports| reports,
-                    async |prompt, head| Ok(headed_text(head, prompt.text)),
+                    |reports| vec![OutgoingContent::Text { text: reports }],
+                    async |mut prompt, head| {
+                        let attachments = std::mem::take(&mut prompt.attachments);
+                        let mut blocks = vec![OutgoingContent::Text {
+                            text: headed_text(head, prompt.text),
+                        }];
+                        blocks.extend(attachments.iter().map(image_block));
+                        Ok(blocks)
+                    },
                 )
                 .await?;
             let Some(generation) = core.claim_turn() else {
@@ -576,15 +616,17 @@ impl ProviderSession for AcpSession {
                     core.name
                 )));
             };
+            // Ahead of the prompt, so every update it brings falls in the Turn.
+            core.mark(SessionMark::TurnBegan(input.selection));
             let reply = core
                 .transport
                 .send_request(
                     "session/prompt",
                     &PromptParams {
                         session_id: &core.acp_session_id,
-                        prompt: vec![OutgoingContent::Text { text }],
+                        prompt,
                     },
-                    RequestKind::Ordinary,
+                    RequestKind::Turn,
                 )
                 .await;
             match reply {
@@ -593,7 +635,7 @@ impl ProviderSession for AcpSession {
                     Ok(())
                 }
                 Err(failure) => {
-                    core.settle(generation);
+                    core.settle_with(generation, TurnEnding::new(TurnOutcome::Unreported));
                     Err(failure.into_error())
                 }
             }
@@ -619,11 +661,22 @@ impl ProviderSession for AcpSession {
         Box::pin(async move {
             let core = &self.core;
             let Some((generation, settled)) = core.cancel_turn(core.timings.interrupt).await else {
+                // A Continuation the Provider began compacting runs no `session/prompt` to cancel:
+                // it settles interrupted, and the compaction goes on unrecorded.
+                if core
+                    .projection
+                    .lock()
+                    .expect("ACP projection lock is not poisoned")
+                    .is_continuing()
+                {
+                    core.mark(SessionMark::ContinuationInterrupted);
+                    return Ok(ProviderInterruption::Stopped);
+                }
                 return Ok(ProviderInterruption::AlreadyEnded);
             };
             // A Turn that settled after all, between the wait ending and this, has nothing left
             // to end its process for.
-            if !settled && core.settle_with(generation, ProviderEvent::TurnInterrupted) {
+            if !settled && core.settle_with(generation, TurnEnding::new(TurnOutcome::Interrupted)) {
                 tracing::warn!(
                     provider = %core.name,
                     "ACP Provider did not stop its turn when asked; its process was ended"
@@ -675,39 +728,56 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
-/// The Session's events, in the order the Provider said what they come from. Holding the
-/// stream holds the Provider's process.
+/// The Session's events, in the order the Provider said what they come from, each projected as
+/// it is read. Holding the stream holds the Provider's process.
 fn provider_events(
     incoming: mpsc::UnboundedReceiver<AcpIncoming>,
     process: Arc<ProcessGuard>,
+    projection: Arc<StdMutex<Projection>>,
 ) -> ProviderEventStream {
     struct Pump {
         incoming: mpsc::UnboundedReceiver<AcpIncoming>,
+        projection: Arc<StdMutex<Projection>>,
+        /// What the projection made of the last thing read, not yet handed on.
+        projected: VecDeque<ProviderEvent>,
         _process: Arc<ProcessGuard>,
     }
     Box::pin(stream::unfold(
         Some(Pump {
             incoming,
+            projection,
+            projected: VecDeque::new(),
             _process: process,
         }),
         |pump| async move {
             let mut pump = pump?;
             loop {
-                match pump.incoming.recv().await? {
-                    AcpIncoming::Settled(event) => return Some((Ok(event.into()), Some(pump))),
+                if let Some(event) = pump.projected.pop_front() {
+                    return Some((Ok(event.into()), Some(pump)));
+                }
+                let projected = match pump.incoming.recv().await? {
                     AcpIncoming::Lost(error) => return Some((Err(error), None)),
                     AcpIncoming::Closed => return None,
-                    // What the Provider streams of a Turn reaches the Transcript through its
-                    // projection, and what it asks permission for through Approvals; until
-                    // each reads them, they are passed over.
-                    AcpIncoming::Update(notification) => tracing::debug!(
-                        update = notification.update.tag(),
-                        "passed over a session update"
-                    ),
-                    AcpIncoming::PermissionRequested { .. } => tracing::debug!(
-                        "holding a permission request until an interrupt answers it or its turn settles"
-                    ),
-                }
+                    AcpIncoming::Update(notification) => pump
+                        .projection
+                        .lock()
+                        .expect("ACP projection lock is not poisoned")
+                        .update(&notification.session_id, notification.update),
+                    AcpIncoming::Session(mark) => pump
+                        .projection
+                        .lock()
+                        .expect("ACP projection lock is not poisoned")
+                        .mark(mark),
+                    // What the Provider asks permission for reaches Approvals; until they read
+                    // it, it is held until an interrupt answers it or its Turn settles.
+                    AcpIncoming::PermissionRequested { .. } => {
+                        tracing::debug!(
+                            "holding a permission request until an interrupt answers it or its turn settles"
+                        );
+                        Vec::new()
+                    }
+                };
+                pump.projected.extend(projected);
             }
         },
     ))

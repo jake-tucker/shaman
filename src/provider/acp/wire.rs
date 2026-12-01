@@ -8,8 +8,7 @@
 //! its tag alone rather than ending the Session.
 //!
 //! Much of what is decoded here is read by the Transcript projection, the Model Catalog, and
-//! Approvals, which each build on this client; until each does, parts of it are decoded and not
-//! yet read.
+//! Approvals; until the last two build on this client, parts of it are decoded and not yet read.
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -282,7 +281,10 @@ impl AgentCapabilities {
     }
 }
 
-#[expect(dead_code, reason = "decides which attachments a prompt may carry")]
+#[expect(
+    dead_code,
+    reason = "Shaman lowers no audio or embedded context to a Provider yet"
+)]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptCapabilities {
@@ -547,10 +549,6 @@ pub(super) struct PromptParams<'a> {
 }
 
 /// A content block Shaman sends in a Prompt.
-#[expect(
-    dead_code,
-    reason = "an image is lowered once a prompt's attachments are"
-)]
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum OutgoingContent {
@@ -564,15 +562,32 @@ pub(super) enum OutgoingContent {
     },
 }
 
-#[expect(dead_code, reason = "per-turn usage is read by metering")]
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptResponse {
     #[serde(default, deserialize_with = "lenient")]
     pub(super) stop_reason: StopReason,
-    /// Five-part Usage, unstable in ACP and read opportunistically where it is sent.
-    #[serde(default)]
-    pub(super) usage: Option<Value>,
+    /// The Turn's Usage, unstable in ACP and read opportunistically where it is sent.
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) usage: Option<PromptUsage>,
+}
+
+/// The Usage a `session/prompt` answer gives its Turn: cache reads and writes part of its input,
+/// and thought tokens part of its output. Each count is read where it is a number and is absent
+/// otherwise, so one oddly spelled count never loses the rest.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PromptUsage {
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) input_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) output_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) thought_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) cached_read_tokens: Option<i64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) cached_write_tokens: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -591,10 +606,6 @@ pub(super) enum StopReason {
 // --- session/update -----------------------------------------------------------------------------
 
 /// A `session/update` notification: an update to one of the Provider's sessions.
-#[expect(
-    dead_code,
-    reason = "the Transcript projection checks the session an update names"
-)]
 #[derive(Debug)]
 pub(super) struct SessionNotification {
     pub(super) session_id: String,
@@ -624,7 +635,10 @@ macro_rules! session_updates {
         /// this build does not know, or whose payload does not read as its tag says, is kept as
         /// its tag alone, which is all a Log may say of it: the payload may hold the
         /// conversation.
-        #[expect(dead_code, reason = "read by the Transcript projection")]
+        #[expect(
+            dead_code,
+            reason = "what the Model Catalog reads of config options and modes is read by it"
+        )]
         #[derive(Debug)]
         pub(super) enum SessionUpdate {
             $($(#[$attribute])* $variant($payload),)*
@@ -674,7 +688,6 @@ session_updates! {
     CompactionSummaryChunk(CompactionSummaryChunk) = "compaction_summary_chunk",
 }
 
-#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ContentChunk {
@@ -713,6 +726,21 @@ pub(super) enum ContentBlock {
     Unknown {
         kind: String,
     },
+}
+
+impl ContentBlock {
+    /// The block's `type`, the one thing a Log may name of it.
+    pub(super) fn kind(&self) -> &str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Image { .. } => "image",
+            Self::Audio { .. } => "audio",
+            Self::ResourceLink { .. } => "resource_link",
+            Self::Resource { .. } => "resource",
+            Self::Missing => "",
+            Self::Unknown { kind } => kind,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ContentBlock {
@@ -814,7 +842,6 @@ pub(super) enum ToolCallStatus {
 }
 
 /// A `tool_call`: a Tool Call the Provider opened.
-#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ToolCall {
@@ -839,10 +866,59 @@ pub(super) struct ToolCall {
     pub(super) meta: Option<Value>,
 }
 
+impl ToolCall {
+    /// A call the Provider updated before it opened it, opened with what the update says.
+    pub(super) fn from_update(update: ToolCallUpdate) -> Self {
+        let mut call = Self {
+            tool_call_id: update.tool_call_id.clone(),
+            ..Self::default()
+        };
+        call.merge(update);
+        call
+    }
+
+    /// Takes in what `update` says, each field it names replacing the one before, whole.
+    pub(super) fn merge(&mut self, update: ToolCallUpdate) {
+        let ToolCallUpdate {
+            tool_call_id: _,
+            title,
+            name,
+            kind,
+            status,
+            content,
+            locations,
+            raw_input,
+            raw_output,
+            meta,
+        } = update;
+        fn replace<T>(field: &mut T, update: Option<T>) {
+            if let Some(update) = update {
+                *field = update;
+            }
+        }
+        replace(&mut self.title, title);
+        replace(&mut self.kind, kind);
+        replace(&mut self.status, status);
+        replace(&mut self.content, content);
+        replace(&mut self.locations, locations);
+        if name.is_some() {
+            self.name = name;
+        }
+        if raw_input.is_some() {
+            self.raw_input = raw_input;
+        }
+        if raw_output.is_some() {
+            self.raw_output = raw_output;
+        }
+        if meta.is_some() {
+            self.meta = meta;
+        }
+    }
+}
+
 /// A `tool_call_update`, and the `toolCall` a `session/request_permission` carries: a partial
 /// update, every field but the identifier optional, and `content` and `locations` replacing the
 /// arrays they name whole.
-#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ToolCallUpdate {
@@ -869,6 +945,24 @@ pub(super) struct ToolCallUpdate {
 }
 
 /// One entry of a Tool Call's `content`, by its `type`.
+impl ToolCallUpdate {
+    /// A `tool_call` sent again for a call already open, read as an update restating it whole.
+    pub(super) fn restating(call: ToolCall) -> Self {
+        Self {
+            tool_call_id: call.tool_call_id,
+            title: Some(call.title),
+            name: call.name,
+            kind: Some(call.kind),
+            status: Some(call.status),
+            content: Some(call.content),
+            locations: Some(call.locations),
+            raw_input: call.raw_input,
+            raw_output: call.raw_output,
+            meta: call.meta,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ToolCallContent {
     Content {
@@ -965,7 +1059,6 @@ pub(super) struct ConfigOptionUpdate {
     pub(super) config_options: Vec<SessionConfigOption>,
 }
 
-#[expect(dead_code, reason = "read by metering")]
 #[derive(Debug, Deserialize)]
 pub(super) struct UsageUpdate {
     #[serde(default, deserialize_with = "lenient")]
@@ -976,7 +1069,6 @@ pub(super) struct UsageUpdate {
     pub(super) cost: Option<UsageCost>,
 }
 
-#[expect(dead_code, reason = "read by metering")]
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct UsageCost {
     pub(super) amount: f64,
@@ -984,7 +1076,17 @@ pub(super) struct UsageCost {
     pub(super) currency: String,
 }
 
-#[expect(dead_code, reason = "read by the Transcript projection")]
+impl UsageCost {
+    /// The cost in US dollars, the one currency Shaman records; one in any other, credits
+    /// among them, is not read as one.
+    pub(super) fn usd(&self) -> Option<crate::protocol::Cost> {
+        self.currency
+            .eq_ignore_ascii_case("USD")
+            .then(|| crate::protocol::Cost::from_usd(self.amount))
+            .flatten()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct Notice {
     #[serde(default, deserialize_with = "lenient")]
@@ -1006,7 +1108,6 @@ pub(super) enum NoticeSeverity {
     Unknown,
 }
 
-#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CompactionUpdate {
@@ -1031,7 +1132,6 @@ pub(super) enum CompactionStatus {
     Unknown,
 }
 
-#[expect(dead_code, reason = "read by the Transcript projection")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct CompactionSummaryChunk {

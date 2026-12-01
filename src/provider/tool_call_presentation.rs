@@ -50,6 +50,13 @@ impl ToolCallInput {
         Self(redact(&self.0))
     }
 
+    /// An input its Provider gave only as a line of display text and no
+    /// arguments, as an ACP Provider's `title` describes a call whose
+    /// `rawInput` it never sent: recorded as the Provider wrote it.
+    pub(super) fn described(text: &str) -> Self {
+        Self(text.to_owned())
+    }
+
     /// The rendering, as orchestration stores it.
     pub fn as_str(&self) -> &str {
         &self.0

@@ -27,6 +27,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 
+use super::projection::SessionMark;
 use super::wire::{
     INVALID_PARAMS, IncomingMessage, METHOD_NOT_FOUND, OutgoingError, OutgoingNotification,
     OutgoingRequest, OutgoingResponse, PermissionOutcome, RequestPermissionParams,
@@ -53,9 +54,9 @@ pub(super) enum AcpIncoming {
         #[expect(dead_code, reason = "Approvals read what it asks")]
         params: RequestPermissionParams,
     },
-    /// The Session's own word, placed in line behind what the Provider said before it: how a Turn
-    /// settles after every update the Provider sent ahead of its answer.
-    Settled(crate::provider::ProviderEvent),
+    /// The Session's own word, placed in line behind what the Provider said before it: where a
+    /// Turn begins, and how it settles after every update the Provider sent ahead of its answer.
+    Session(SessionMark),
     /// The connection ended without Shaman ending it: the Provider exited, or its output did.
     Lost(ProviderError),
     /// The connection ended because Shaman ended it.
@@ -105,9 +106,34 @@ pub(super) enum RequestKind {
     /// `session/load` or `session/resume`: they replay a conversation the Transcript already
     /// holds, and are passed over until the request is answered.
     Restore,
+    /// `session/prompt`, whose answer ends a Turn: nothing the Provider writes after it is read
+    /// until whoever waits on it has put the Turn's end in line, so what the Provider says
+    /// between Turns never lands in the Turn before.
+    Turn,
 }
 
-type Reply = oneshot::Sender<Result<Value, RpcFailure>>;
+/// The answer to a request, and for a Turn's, the hold on what the Provider writes after it.
+struct Answer {
+    result: Result<Value, RpcFailure>,
+    in_line: Option<InLine>,
+}
+
+impl Answer {
+    fn of(result: Result<Value, RpcFailure>) -> Self {
+        Self {
+            result,
+            in_line: None,
+        }
+    }
+}
+
+/// Holds the reading of everything the Provider wrote after a Turn's answer until it is let go
+/// of, which is once that Turn's end is in line.
+pub(super) struct InLine {
+    _held: oneshot::Sender<()>,
+}
+
+type Reply = oneshot::Sender<Answer>;
 
 struct Pending {
     reply: Reply,
@@ -135,13 +161,14 @@ struct TransportState {
 impl TransportState {
     /// Takes the request `key` out of those waiting for an answer, ending its suppression of
     /// replay where it restores a session.
-    fn take_pending(&self, key: &str) -> Option<Reply> {
+    fn take_pending(&self, key: &str) -> Option<(Reply, RequestKind)> {
         let pending = self
             .pending
             .lock()
             .expect("ACP pending request lock is not poisoned")
             .remove(key)?;
-        Some(self.forget(pending))
+        let kind = pending.kind;
+        Some((self.forget(pending), kind))
     }
 
     fn forget(&self, pending: Pending) -> Reply {
@@ -252,13 +279,22 @@ pub(super) struct AcpLaunch {
 pub(super) struct PendingReply {
     method: String,
     key: String,
-    receiver: oneshot::Receiver<Result<Value, RpcFailure>>,
+    receiver: oneshot::Receiver<Answer>,
     state: Arc<TransportState>,
 }
 
 impl PendingReply {
-    /// Waits for the answer, for at most `bound` where there is one: `session/prompt` waits as
-    /// long as its Turn runs.
+    /// Waits for a Turn's answer as long as the Turn runs, and holds what the Provider wrote
+    /// after it until the [`InLine`] it answers is let go of.
+    pub(super) async fn wait_in_line(self) -> (Result<Value, RpcFailure>, Option<InLine>) {
+        let name = self.state.name.clone();
+        match self.receiver.await {
+            Ok(answer) => (answer.result, answer.in_line),
+            Err(_) => (Err(RpcFailure::local(ended_error(&name))), None),
+        }
+    }
+
+    /// Waits for the answer, for at most `bound` where there is one.
     pub(super) async fn wait(self, bound: Option<Duration>) -> Result<Value, RpcFailure> {
         let Self {
             method,
@@ -279,7 +315,10 @@ impl PendingReply {
             },
             None => receiver.await,
         };
-        answer.unwrap_or_else(|_| Err(RpcFailure::local(ended_error(&state.name))))
+        answer.map_or_else(
+            |_| Err(RpcFailure::local(ended_error(&state.name))),
+            |answer| answer.result,
+        )
     }
 }
 
@@ -437,7 +476,7 @@ fn fail_pending(state: &TransportState, error: &ProviderError) {
     for (_, pending) in pending {
         let _ = state
             .forget(pending)
-            .send(Err(RpcFailure::local(error.clone())));
+            .send(Answer::of(Err(RpcFailure::local(error.clone()))));
     }
     state.take_permissions();
 }
@@ -532,7 +571,10 @@ async fn route(message: IncomingMessage, channel: &Channel) -> Result<(), Provid
             Ok(())
         }
         (None, Some(id)) => {
-            answer_pending(&id, message.result, message.error, state);
+            if let Some(in_line) = answer_pending(&id, message.result, message.error, state) {
+                // Read on only once the Turn this answer ends is in line.
+                let _ = in_line.await;
+            }
             Ok(())
         }
         (None, None) => {
@@ -631,21 +673,21 @@ fn take_notification(method: &str, params: Option<Value>, state: &TransportState
     let _ = state.incoming.send(AcpIncoming::Update(notification));
 }
 
+/// Answers the request `id` names, answering for a Turn's what is let go of once its end is in
+/// line.
 fn answer_pending(
     id: &Value,
     result: Option<Value>,
     error: Option<RpcError>,
     state: &TransportState,
-) {
+) -> Option<oneshot::Receiver<()>> {
     let key = match id {
         Value::String(id) => id.clone(),
         id => id.to_string(),
     };
     // Taken, ending any suppression of replay it holds, before the answer is handed on, so
     // whatever the Provider sends after it is never taken for part of the replay.
-    let Some(reply) = state.take_pending(&key) else {
-        return;
-    };
+    let (reply, kind) = state.take_pending(&key)?;
     let answer = match error {
         Some(error) => Err(RpcFailure {
             code: Some(error.code),
@@ -657,5 +699,16 @@ fn answer_pending(
         }),
         None => Ok(result.unwrap_or(Value::Null)),
     };
-    let _ = reply.send(answer);
+    if kind != RequestKind::Turn {
+        let _ = reply.send(Answer::of(answer));
+        return None;
+    }
+    let (held, released) = oneshot::channel();
+    reply
+        .send(Answer {
+            result: answer,
+            in_line: Some(InLine { _held: held }),
+        })
+        .ok()?;
+    Some(released)
 }

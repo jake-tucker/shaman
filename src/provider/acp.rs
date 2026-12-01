@@ -5,7 +5,8 @@
 //! runs one process for each Session, in a process tree of its own whose working directory is
 //! the Session's Execution Directory ([`session`]). Nothing here is particular to one ACP
 //! Provider: what launches it, what it is called and what fixes a missing install are handed in
-//! as an [`AcpProvider`], so every one runs on the same [`AcpRuntime`].
+//! as an [`AcpProvider`], so every one runs on the same [`AcpRuntime`]. What a Provider says of
+//! a session reaches the Transcript, Metering and Compaction through its [`projection`].
 
 use std::{
     borrow::Cow,
@@ -16,20 +17,21 @@ use std::{
     },
 };
 
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use crate::{
     protocol::{
-        AgentSelection, ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ProviderId,
-        ProviderKind, ProviderUnavailability,
+        AgentSelection, ManualCompaction, ModelAvailability, ModelDescriptor, ModelDetails,
+        ModelId, ProviderId, ProviderKind, ProviderUnavailability,
     },
     provider::{
-        ErrandFuture, ProviderErrand, ProviderError, ProviderFuture, ProviderModelDiscovery,
-        ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+        CacheLifetime, ErrandFuture, ProviderErrand, ProviderError, ProviderFuture,
+        ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
         harness::{self, HarnessSpec, ProcessRegistry},
     },
 };
 
+mod projection;
 mod session;
 mod transport;
 mod wire;
@@ -38,6 +40,8 @@ mod wire;
 mod fake_provider;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turn_tests;
 
 /// How long a Provider has to answer `initialize`: long, since an `npx` or `uvx` launch may
 /// fetch the Provider before it can answer at all.
@@ -54,6 +58,8 @@ const SHUTDOWN_CANCEL_TIMEOUT: Duration = Duration::from_millis(250);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a Session's Provider has to answer `session/close` as the Server stops.
 const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long a verdict that the Provider is usable stands before it is asked of it again.
+const AVAILABILITY_TTL: Duration = Duration::from_secs(300);
 
 /// The Model Shaman offers for an ACP Provider that names none of its own.
 const DEFAULT_MODEL_ID: &str = "default";
@@ -168,12 +174,52 @@ impl Default for AcpTimings {
     }
 }
 
+/// The standing verdict that a Provider is usable: a clean one keeps for a TTL, so catalog reads in
+/// quick succession launch it once between them, and stops standing the moment the Provider asks
+/// for sign-in. A Provider found unusable is never kept so: the user is expected to be fixing it.
+struct Availability {
+    ttl: Duration,
+    usable_until: StdMutex<Option<Instant>>,
+}
+
+impl Availability {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            usable_until: StdMutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.usable_until
+            .lock()
+            .expect("ACP availability lock is not poisoned")
+    }
+
+    fn stands(&self) -> bool {
+        self.lock().is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_usable(&self) {
+        *self.lock() = Some(Instant::now() + self.ttl);
+    }
+
+    /// The verdict no longer stands: the next catalog read asks the Provider again.
+    fn forget(&self) {
+        *self.lock() = None;
+    }
+}
+
 /// The runtime one ACP Provider runs on, launching one process for each of its Sessions.
 #[derive(Clone)]
 pub struct AcpRuntime {
     provider: Arc<AcpProvider>,
     processes: ProcessRegistry,
     timings: AcpTimings,
+    availability: Arc<Availability>,
+    /// Whether the Provider takes a Prompt's images, as its last handshake said: until one
+    /// says so, it is taken to take none.
+    image_attachments: Arc<AtomicBool>,
     /// Set as the runtime stops, so a Session stopping with it says goodbye in a hurry.
     stopping: Arc<AtomicBool>,
     /// Every Session this runtime started that may still be running, told goodbye as it stops.
@@ -187,6 +233,8 @@ impl AcpRuntime {
             provider: Arc::new(provider),
             processes,
             timings: AcpTimings::default(),
+            availability: Arc::new(Availability::new(AVAILABILITY_TTL)),
+            image_attachments: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             live: Arc::new(StdMutex::new(Vec::new())),
         }
@@ -221,6 +269,12 @@ impl AcpRuntime {
     pub fn with_close_timeouts(mut self, close: Duration, shutdown_close: Duration) -> Self {
         self.timings.close = close;
         self.timings.shutdown_close = shutdown_close;
+        self
+    }
+
+    /// Bounds how long a verdict that the Provider is usable stands.
+    pub fn with_availability_ttl(mut self, ttl: Duration) -> Self {
+        self.availability = Arc::new(Availability::new(ttl));
         self
     }
 
@@ -289,21 +343,37 @@ impl ProviderRuntime for AcpRuntime {
         false
     }
 
-    // Shaman lowers no image to an ACP Provider yet, and refuses a Prompt carrying one rather
-    // than drop it.
+    // As the Provider's `promptCapabilities.image` says. A Prompt carrying an image to one that
+    // takes none is refused rather than sent without it.
     fn supports_image_attachments(&self) -> bool {
-        false
+        self.image_attachments.load(Ordering::Acquire)
+    }
+
+    // ACP v1 offers no way to ask for a compaction: a Provider's own is only observed.
+    fn manual_compaction(&self) -> ManualCompaction {
+        ManualCompaction::Unsupported
+    }
+
+    // Nor does it say anything of a Prompt Cache's lifetime.
+    fn cache_lifetime(&self) -> CacheLifetime {
+        CacheLifetime::None
     }
 
     fn launches_a_process_per_session(&self) -> bool {
         true
     }
 
-    /// Checks the Provider launches and speaks Shaman's protocol, and offers the one Model it
-    /// runs as it chooses.
+    /// Checks the Provider launches and speaks Shaman's protocol, where no verdict that it does
+    /// still stands, and offers the one Model it runs as it chooses.
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
         Box::pin(async move {
-            session::probe(&self.provider, self.processes.clone(), self.timings).await?;
+            if !self.availability.stands() {
+                let capabilities =
+                    session::probe(&self.provider, self.processes.clone(), self.timings).await?;
+                self.image_attachments
+                    .store(capabilities.prompt_capabilities.image, Ordering::Release);
+                self.availability.record_usable();
+            }
             Ok(ProviderModelDiscovery::new(vec![default_model(
                 &self.provider.id,
             )]))
@@ -321,6 +391,8 @@ impl ProviderRuntime for AcpRuntime {
                 processes: self.processes.clone(),
                 timings: self.timings,
                 stopping: self.stopping.clone(),
+                availability: self.availability.clone(),
+                image_attachments: self.image_attachments.clone(),
                 request,
             })
             .await?;

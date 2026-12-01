@@ -3,8 +3,8 @@
 //!
 //! The script is a list of [`Rule`]s, each answering the first message of its method that
 //! arrives while it stands: writing lines to stdout first, then answering a request with a
-//! result or an error, or holding it unanswered, and optionally answering a request it held
-//! earlier. Everything the fake reads is appended to a log, beside one opening line saying what
+//! result or an error, or holding it unanswered, optionally answering a request it held
+//! earlier, and then writing lines after its answer, as a Provider reporting between Turns does. Everything the fake reads is appended to a log, beside one opening line saying what
 //! directory and environment it started in, which is how a test reads what Shaman sent.
 //!
 //! The libtest harness the fake runs under writes a line or two of its own to stdout, which a
@@ -48,6 +48,7 @@ pub(super) struct Rule {
     error: Option<(i64, String)>,
     hold: bool,
     answer_held: Option<(String, Value)>,
+    then_send: Vec<Value>,
     exit: bool,
 }
 
@@ -123,6 +124,12 @@ impl Rule {
     /// Answers the earliest request of `method` held unanswered with `result`.
     pub(super) fn answer_held(mut self, method: &str, result: Value) -> Self {
         self.answer_held = Some((method.to_owned(), result));
+        self
+    }
+
+    /// Writes `line` after answering, as [`Self::send`] writes one before.
+    pub(super) fn then_send(mut self, line: Value) -> Self {
+        self.then_send.push(line);
         self
     }
 
@@ -315,6 +322,9 @@ fn serve(mut script: Script, log: &Path) {
                     "result": rule.result.clone().unwrap_or_else(|| json!({}))
                 }));
             }
+        }
+        for line in &rule.then_send {
+            write(line);
         }
         if rule.exit {
             std::process::exit(3);

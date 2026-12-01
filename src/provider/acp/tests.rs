@@ -24,13 +24,13 @@ use crate::{
 };
 
 /// Longer than any step a passing test waits on; bounds only a failure.
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 /// The bound injected for each RPC timeout a test exercises.
-const SHORT: Duration = Duration::from_millis(100);
+pub(super) const SHORT: Duration = Duration::from_millis(100);
 
-const NAME: &str = "Fake ACP";
+pub(super) const NAME: &str = "Fake ACP";
 
-fn provider(fake: &Fake, script: &Script) -> AcpProvider {
+pub(super) fn provider(fake: &Fake, script: &Script) -> AcpProvider {
     let (program, args, env) = fake.invocation(script);
     AcpProvider::new(ProviderId::new("fake-acp"), NAME, program)
         .with_args(args)
@@ -41,7 +41,7 @@ fn provider(fake: &Fake, script: &Script) -> AcpProvider {
         )]))
 }
 
-fn runtime(fake: &Fake, script: &Script) -> AcpRuntime {
+pub(super) fn runtime(fake: &Fake, script: &Script) -> AcpRuntime {
     AcpRuntime::new(provider(fake, script))
         .with_initialize_timeout(DEADLINE)
         .with_control_timeout(DEADLINE)
@@ -51,14 +51,14 @@ fn runtime(fake: &Fake, script: &Script) -> AcpRuntime {
         .with_process_exit_grace(Duration::from_millis(500))
 }
 
-struct Workspace(tempfile::TempDir);
+pub(super) struct Workspace(tempfile::TempDir);
 
 impl Workspace {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(tempfile::tempdir().expect("create a workspace"))
     }
 
-    fn path(&self) -> std::path::PathBuf {
+    pub(super) fn path(&self) -> std::path::PathBuf {
         crate::paths::canonical(self.0.path()).expect("canonicalize the workspace")
     }
 
@@ -66,7 +66,10 @@ impl Workspace {
         self.path().to_str().expect("a UTF-8 workspace").to_owned()
     }
 
-    fn request(&self, resume_state: Option<ProviderResumeState>) -> ProviderSessionRequest {
+    pub(super) fn request(
+        &self,
+        resume_state: Option<ProviderResumeState>,
+    ) -> ProviderSessionRequest {
         ProviderSessionRequest {
             execution_directory: self.path(),
             resume_state,
@@ -76,13 +79,13 @@ impl Workspace {
     }
 }
 
-struct Opened {
-    session: std::sync::Arc<dyn ProviderSession>,
-    events: ProviderEventStream,
+pub(super) struct Opened {
+    pub(super) session: std::sync::Arc<dyn ProviderSession>,
+    pub(super) events: ProviderEventStream,
     resume_state: Value,
 }
 
-async fn open(runtime: &AcpRuntime, request: ProviderSessionRequest) -> Opened {
+pub(super) async fn open(runtime: &AcpRuntime, request: ProviderSessionRequest) -> Opened {
     let connection = timeout(DEADLINE, runtime.start_session(request))
         .await
         .expect("the Session starts in time")
@@ -109,7 +112,7 @@ async fn start_failure(runtime: &AcpRuntime, request: ProviderSessionRequest) ->
     }
 }
 
-fn turn(text: &str) -> ProviderTurnInput {
+pub(super) fn turn(text: &str) -> ProviderTurnInput {
     ProviderTurnInput {
         turn_id: TurnId::new(),
         input: ProviderInput::from_prompt(ProviderPrompt::plain(text)),
@@ -118,7 +121,7 @@ fn turn(text: &str) -> ProviderTurnInput {
     }
 }
 
-async fn next_event(
+pub(super) async fn next_event(
     events: &mut ProviderEventStream,
 ) -> Option<Result<ProviderEvent, ProviderError>> {
     timeout(DEADLINE, events.next())
@@ -127,7 +130,7 @@ async fn next_event(
         .map(|event| event.map(|event| event.event))
 }
 
-fn update(update: Value) -> Value {
+pub(super) fn update(update: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -135,14 +138,14 @@ fn update(update: Value) -> Value {
     })
 }
 
-fn message_chunk(text: &str) -> Value {
+pub(super) fn message_chunk(text: &str) -> Value {
     update(json!({
         "sessionUpdate": "agent_message_chunk",
         "content": { "type": "text", "text": text }
     }))
 }
 
-fn end_turn() -> Value {
+pub(super) fn end_turn() -> Value {
     json!({ "stopReason": "end_turn" })
 }
 
@@ -553,7 +556,7 @@ async fn a_turn_cannot_be_steered() {
 #[tokio::test]
 async fn a_prompt_carrying_attachments_is_refused_rather_than_sent_without_them() {
     let fake = Fake::new();
-    let script = Script::acp(json!({ "promptCapabilities": { "image": true } }));
+    let script = Script::acp(json!({ "promptCapabilities": { "image": false } }));
     let runtime = runtime(&fake, &script);
     let opened = open(&runtime, Workspace::new().request(None)).await;
     let mut input = turn("Look at [Image 1].");
@@ -573,6 +576,10 @@ async fn a_prompt_carrying_attachments_is_refused_rather_than_sent_without_them(
 
     assert!(refusal.to_string().contains(NAME), "{refusal}");
     assert!(fake.received("session/prompt").is_empty());
+    assert!(
+        !runtime.supports_image_attachments(),
+        "a Provider that takes no images is offered none"
+    );
     opened.session.shutdown().await.expect("the Session stops");
 }
 
