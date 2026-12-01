@@ -863,6 +863,83 @@ async fn a_relay_a_config_document_pins_is_told_to_no_sidekick_and_set_by_none()
     server.shutdown().await.expect("shut down server");
 }
 
+/// An ACP Provider's Settings a Config Document pins reach a Sidekick as the
+/// Provider's own: listed and described, each read-only, and an `acp`
+/// definition's `env` told by its variables' names and never their values,
+/// in any answer of any Tool (ADR-0043). Setting one is refused and leaves
+/// the document as the user wrote it.
+#[tokio::test]
+async fn an_acp_providers_settings_are_read_only_and_their_env_values_told_no_sidekick() {
+    const SECRET: &str = "an-acp-env-secret";
+    let document = format!(
+        r#"{{
+  "provider": {{
+    "my-acp": {{
+      "permissions": "dontAsk",
+      "acp": {{ "command": "my-acp", "args": ["--acp"], "env": {{ "MY_ACP_TOKEN": "{SECRET}" }} }}
+    }}
+  }}
+}}
+"#
+    );
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    write_config_document(config_dir.path(), &document);
+    let channel = "sidekick-acp-provider-settings";
+    let (server, mut claude) = host_claude(state_dir.path(), config_dir.path(), channel).await;
+    let descriptor = server.descriptor().clone();
+    let (_sidekick, mut sidekick, _provider) = start_sidekick(&descriptor, &mut claude).await;
+
+    for arguments in [json!({}), json!({ "group": "providers" })] {
+        let rows = list_settings(&mut sidekick, arguments).await;
+        let listed = keys(&rows);
+        assert!(
+            listed.contains(&"provider.my-acp.permissions")
+                && listed.contains(&"provider.my-acp.acp"),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed_value(&rows, "provider.my-acp.acp"),
+            &json!({ "command": "my-acp", "args": ["--acp"], "env": ["MY_ACP_TOKEN"] })
+        );
+        let told = serde_json::to_string(&rows).expect("rows serialize");
+        assert!(!told.contains(SECRET), "{told}");
+    }
+    let described = describe(&mut sidekick, "provider.my-acp.acp").await;
+    assert_eq!(
+        described["value"],
+        json!({ "command": "my-acp", "args": ["--acp"], "env": ["MY_ACP_TOKEN"] })
+    );
+    assert_eq!(described["settable"], json!(false));
+    assert_eq!(described["pinned"], json!(true));
+    assert!(!described.to_string().contains(SECRET), "{described}");
+    let permissions = describe(&mut sidekick, "provider.my-acp.permissions").await;
+    assert_eq!(
+        (&permissions["value"], &permissions["settable"]),
+        (&json!("dontAsk"), &json!(false))
+    );
+
+    for arguments in [
+        json!({ "key": "provider.my-acp.acp", "value": { "command": "my-acp" } }),
+        json!({ "key": "provider.my-acp.acp" }),
+        json!({ "key": "provider.my-acp.permissions", "value": "allowAll" }),
+        json!({ "key": "provider.gemini.enabled", "value": true }),
+    ] {
+        let refusal = refused(&mut sidekick, "set_setting", arguments.clone()).await;
+        assert!(
+            refusal.contains("may read but not change") && !refusal.contains(SECRET),
+            "{arguments}: {refusal}"
+        );
+    }
+    assert_eq!(
+        config_document(config_dir.path()).as_deref(),
+        Some(document.as_str()),
+        "the Config Document is left as the user wrote it"
+    );
+
+    server.shutdown().await.expect("shut down server");
+}
+
 /// Whatever an Agent writes to the Config Document, only the Relays pinned come
 /// into force: no live Session's posture moves, no listener opens, and nothing
 /// else in force changes, however long it is left. Each of those keys is told of
