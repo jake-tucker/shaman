@@ -185,26 +185,33 @@ fn rows(current: &ApprovalPosture) -> Vec<ApprovalPostureChoice> {
         ],
         ApprovalPosture::Acp {
             ref provider_id, ..
-        } => [
-            ("Permissions: ask", AcpPermissions::Ask),
-            ("Permissions: dontAsk", AcpPermissions::DontAsk),
-            ("Permissions: allowAll", AcpPermissions::AllowAll),
-        ]
-        .into_iter()
-        .map(|(label, permissions)| {
-            choice(
-                label,
-                ApprovalPosture::Acp {
-                    provider_id: provider_id.clone(),
-                    permissions,
-                },
-            )
-        })
-        .collect(),
+        } => AcpPermissions::ALL
+            .into_iter()
+            .map(|permissions| {
+                choice(
+                    acp_label(permissions),
+                    ApprovalPosture::Acp {
+                        provider_id: provider_id.clone(),
+                        permissions,
+                    },
+                )
+            })
+            .collect(),
         ApprovalPosture::Unknown => Vec::new(),
     };
     rows.push(ApprovalPostureChoice::Reset);
     rows
+}
+
+/// How the picker names an ACP Provider's `permissions`, spelled as its
+/// Setting spells them, as every other row is.
+const fn acp_label(permissions: AcpPermissions) -> &'static str {
+    match permissions {
+        AcpPermissions::Ask => "Permissions: ask",
+        AcpPermissions::DontAsk => "Permissions: dontAsk",
+        AcpPermissions::AllowAll => "Permissions: allowAll",
+        AcpPermissions::Unknown => "Permissions: unknown",
+    }
 }
 
 const fn choice(label: &'static str, value: ApprovalPosture) -> ApprovalPostureChoice {

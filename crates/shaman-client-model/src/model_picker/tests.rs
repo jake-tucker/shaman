@@ -1846,6 +1846,7 @@ fn an_acp_posture_reads_in_plain_words() {
 #[test]
 fn whether_a_provider_has_a_posture_is_read_off_its_catalog() {
     use shaman_protocol::{AcpPermissions, ProviderKind};
+    let has = |catalog| normalize_provider(catalog).has_approval_posture();
     let native = |provider: &str, kind, approval_posture| ProviderModelCatalog {
         provider: ProviderId::new(provider),
         display_name: provider.to_owned(),
@@ -1856,34 +1857,65 @@ fn whether_a_provider_has_a_posture_is_read_off_its_catalog() {
         capabilities: None,
     };
     // An ACP Provider has one whether or not its Server reports it.
-    assert!(provider_has_approval_posture(&acp_catalog(None)));
-    assert!(provider_has_approval_posture(&acp_catalog(Some(
-        acp_posture(AcpPermissions::Ask)
-    ))));
+    assert!(has(acp_catalog(None)));
+    assert!(has(acp_catalog(Some(acp_posture(AcpPermissions::Ask)))));
     // A Native Provider has one where its Server reports it.
     let copilot = ApprovalPosture::Copilot {
         permissions: CopilotPermissions::Ask,
     };
-    assert!(provider_has_approval_posture(&native(
+    assert!(has(native(
         "copilot",
         Some(ProviderKind::Native),
         Some(copilot)
     )));
-    assert!(!provider_has_approval_posture(&native(
-        "copilot",
-        Some(ProviderKind::Native),
-        None
-    )));
+    assert!(!has(native("copilot", Some(ProviderKind::Native), None)));
     // A Server older than ACP Providers names no kind: its Native Providers
     // have one by their IDs, and nothing else does.
-    assert!(provider_has_approval_posture(&native("codex", None, None)));
-    assert!(provider_has_approval_posture(&native("claude", None, None)));
-    assert!(provider_has_approval_posture(&native(
-        "copilot", None, None
-    )));
-    assert!(!provider_has_approval_posture(&native(
-        "gemini", None, None
-    )));
+    assert!(has(native("codex", None, None)));
+    assert!(has(native("claude", None, None)));
+    assert!(has(native("copilot", None, None)));
+    assert!(!has(native("gemini", None, None)));
+}
+
+/// An ACP Provider's catalog without a posture says nothing of the Remote's
+/// age, since a Remote new enough to host it may not report one; a Native
+/// Provider's says the Remote is too old to take one on a new Session.
+#[test]
+fn only_a_native_providers_missing_posture_says_a_remote_is_too_old() {
+    let studio = Outlook::Remote("studio".to_owned());
+    let native_without = ProviderModelCatalog {
+        provider: ProviderId::new("claude"),
+        display_name: "Claude".to_owned(),
+        models: vec![claude_sonnet()],
+        status: ProviderCatalogStatus::Fresh,
+        approval_posture: None,
+        kind: Some(shaman_protocol::ProviderKind::Native),
+        capabilities: None,
+    };
+    let legacy_without = ProviderModelCatalog {
+        kind: None,
+        ..native_without.clone()
+    };
+    for (catalog, too_old) in [
+        (acp_catalog(None), false),
+        (native_without, true),
+        (legacy_without, true),
+    ] {
+        let provider = catalog.provider.clone();
+        let mut picker = ModelPicker::default();
+        picker.adopt_outlook(studio.clone());
+        picker.adopt_catalog(
+            studio.clone(),
+            ModelCatalog {
+                providers: vec![catalog],
+            },
+        );
+        assert_eq!(
+            picker.remote_lacks_new_session_posture(&provider),
+            too_old,
+            "{provider}"
+        );
+    }
 }
 
 #[test]

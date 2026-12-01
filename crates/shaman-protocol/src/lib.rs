@@ -2569,6 +2569,9 @@ pub enum AcpPermissions {
 }
 
 impl AcpPermissions {
+    /// Every value this build knows, in the order a reader cycles them.
+    pub const ALL: [Self; 3] = [Self::Ask, Self::DontAsk, Self::AllowAll];
+
     /// The value as a Config Document spells it.
     pub const fn as_wire_value(self) -> &'static str {
         match self {
@@ -2601,12 +2604,11 @@ impl AcpPermissions {
 
     /// The value after this one, in the order a reader cycles them:
     /// `ask`, `dontAsk`, `allowAll`, and round to `ask` again.
-    pub const fn cycled(self) -> Self {
-        match self {
-            Self::Ask => Self::DontAsk,
-            Self::DontAsk => Self::AllowAll,
-            Self::AllowAll | Self::Unknown => Self::Ask,
-        }
+    pub fn cycled(self) -> Self {
+        Self::ALL
+            .iter()
+            .position(|known| *known == self)
+            .map_or(Self::ALL[0], |at| Self::ALL[(at + 1) % Self::ALL.len()])
     }
 }
 
