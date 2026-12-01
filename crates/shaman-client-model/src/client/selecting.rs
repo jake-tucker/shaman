@@ -1,6 +1,8 @@
 //! The Agent Selection, as the model sequences it over what the Client holds.
 
-use shaman_protocol::{AgentSelection, AgentSelectionOperationId, Outlook, ProviderId};
+use shaman_protocol::{
+    AgentSelection, AgentSelectionOperationId, Outlook, ProviderCapabilities, ProviderId,
+};
 
 use super::ClientModel;
 use crate::agent_selection::{SelectionAsk, SelectionTaken};
@@ -30,6 +32,48 @@ impl ClientModel {
             .or_else(|| self.selections.server_worktree_provider(&self.outlook))
     }
 
+    /// The open Session's Provider, as its Server runs it, beside the Origin
+    /// whose catalog speaks for it.
+    pub(crate) fn open_session_provider(&self) -> Option<(&Outlook, &ProviderId)> {
+        let reference = self.open.reference()?;
+        let selection = self.open.snapshot()?.session.agent_selection.as_ref()?;
+        Some((&reference.origin, &selection.provider))
+    }
+
+    /// What the open Session's Provider can do, as its Origin's catalog
+    /// declares it; `None` where no Session with a Provider is open.
+    pub fn open_session_capabilities(&self) -> Option<ProviderCapabilities> {
+        let (origin, provider) = self.open_session_provider()?;
+        Some(self.model_picker.capabilities_on(origin, provider))
+    }
+
+    /// What the open Session's Provider is called, as its Origin's catalog
+    /// names it.
+    pub fn open_session_provider_name(&self) -> Option<String> {
+        let (origin, provider) = self.open_session_provider()?;
+        Some(self.model_picker.display_name_on(origin, provider))
+    }
+
+    /// The Provider the composer in view writes to, beside the Origin whose
+    /// catalog speaks for it: the open Session's, or the one a Session begun
+    /// on the Landing would begin with.
+    pub(crate) fn provider_in_view(&self) -> Option<(Outlook, ProviderId)> {
+        if self.open.reference().is_some() {
+            return self
+                .open_session_provider()
+                .map(|(origin, provider)| (origin.clone(), provider.clone()));
+        }
+        self.worktree_provider()
+            .map(|provider| (self.outlook.clone(), provider))
+    }
+
+    /// What the Provider the composer in view writes to can do, as
+    /// [`Self::provider_in_view`] finds it.
+    pub fn capabilities_in_view(&self) -> Option<ProviderCapabilities> {
+        let (origin, provider) = self.provider_in_view()?;
+        Some(self.model_picker.capabilities_on(&origin, &provider))
+    }
+
     /// Whether an Agent Selection the reader chose for the open Session is
     /// on its way, or waiting to be: what a reader does next waits on it.
     pub fn selection_update_pending(&self) -> bool {
@@ -52,7 +96,19 @@ impl ClientModel {
         let Some(session) = self.open.reference().cloned() else {
             let outlook = self.outlook.clone();
             self.clear_mismatched_landing_posture(&outlook, Some(&selection));
-            return self.selections.choose_for_landing(selection);
+            let held_before = self.held_images_warning();
+            let ask = self.selections.choose_for_landing(selection);
+            // Turning to a Provider that takes no images leaves the draft's
+            // images where they are, saying why it will not send; turning
+            // back takes the warning away.
+            match self.held_images_warning() {
+                Some(warning) => self.say(warning),
+                None if held_before.is_some() && self.composer_line() == held_before.as_deref() => {
+                    self.clear_composer_line();
+                }
+                None => {}
+            }
+            return ask;
         };
         self.submissions.clear_line();
         self.selections.choose_for_session(session, selection)

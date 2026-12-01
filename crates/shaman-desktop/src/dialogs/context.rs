@@ -10,7 +10,7 @@ use shaman_client_model::context::{
     ContextBreakdownRefusal, ContextBreakdownView, ContextRow, READING_TEXT, unsupported_sentence,
 };
 use shaman_client_runtime::RuntimeRequest;
-use shaman_protocol::{ContextBreakdown, ProviderId};
+use shaman_protocol::ContextBreakdown;
 
 use crate::chords::{bare_chord, button_label_with_key, format_chord, tooltip_with_chord};
 use crate::composer::bare;
@@ -375,19 +375,6 @@ fn dialog_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn provider_display_name(window: &Window, provider: &ProviderId) -> String {
-    let name = window.model.model_picker().provider_display_name(provider);
-    if name != provider.as_str() {
-        return name.to_owned();
-    }
-    match provider.as_str() {
-        "claude" => "Claude".to_owned(),
-        "codex" => "Codex".to_owned(),
-        "copilot" => "Copilot".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 impl Window {
     /// Opens the Context Breakdown dialog on the open Session and asks its Provider once for what fills its context.
     pub(crate) fn open_context_dialog(&mut self) -> bool {
@@ -398,9 +385,7 @@ impl Window {
         self.prepare_for_session_dialog();
         let snapshot = self.model.open().snapshot();
         let fill = snapshot.and_then(|snapshot| snapshot.session.context_fill);
-        let provider = snapshot
-            .and_then(|snapshot| snapshot.session.agent_selection.as_ref())
-            .map(|selection| provider_display_name(self, &selection.provider));
+        let provider = self.model.open_session_provider_name();
         let request_id = uuid::Uuid::new_v4();
         self.dialogs
             .context

@@ -53,7 +53,10 @@ use crate::{
 };
 
 mod approvals;
+mod attaching;
 mod availability;
+#[cfg(test)]
+mod capability_tests;
 mod composing;
 mod disclosing;
 mod file_diffs;
@@ -70,7 +73,8 @@ mod tests;
 mod transcribing;
 mod working;
 
-pub use availability::{AvailabilityContext, CommandAvailability, PaneVisibility};
+pub use attaching::{images_held, images_refused};
+pub use availability::{AvailabilityContext, CANNOT_MOVE, CommandAvailability, PaneVisibility};
 pub use working::SubagentInterventionCounts;
 
 /// The Remote the Outlook is turned toward while the reader is shown its
@@ -610,6 +614,13 @@ impl ClientModel {
     pub fn composer_agent_reading(&self) -> ComposerAgentReading {
         let selection = self.agent_selection();
         let provider = selection.map(|sel| sel.provider.clone());
+        let origin = self
+            .open
+            .route()
+            .map_or(&self.outlook, |route| &route.origin);
+        let provider_glyph = provider
+            .as_ref()
+            .and_then(|provider| self.model_picker.glyph_on(origin, provider));
         let selection_parts = match selection {
             Some(sel) => self
                 .model_picker
@@ -653,6 +664,7 @@ impl ClientModel {
             };
             return ComposerAgentReading {
                 provider,
+                provider_glyph,
                 selection_parts,
                 from_next_turn: false,
                 posture_words,
@@ -665,6 +677,7 @@ impl ClientModel {
         let Some((reference, snapshot)) = self.open.reference().zip(self.open.snapshot()) else {
             return ComposerAgentReading {
                 provider,
+                provider_glyph,
                 selection_parts,
                 from_next_turn: false,
                 posture_words: None,
@@ -711,6 +724,7 @@ impl ClientModel {
         let interactive = !snapshot.session.is_subagent() && !unreachable;
         ComposerAgentReading {
             provider,
+            provider_glyph,
             selection_parts,
             from_next_turn,
             posture_words,

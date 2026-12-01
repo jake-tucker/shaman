@@ -77,9 +77,11 @@ pub(crate) use queue::QueueView;
 /// What the composer says while it is empty.
 pub(crate) const PLACEHOLDER: &str = "Write a prompt";
 
-/// What the composer's button says: what Return does, sending or steering the Turn at work, or stopping what works.
+/// What the composer's button says: what Return does, sending, steering the Turn at work or queueing for it where its
+/// Provider takes no steer, or stopping what works.
 pub(crate) const SEND: &str = "Send";
 pub(crate) const STEER: &str = "Steer";
+pub(crate) const QUEUE: &str = "Queue";
 pub(crate) const STOP: &str = "Stop";
 
 /// The key Stop is pressed by, printed on it and said by the composer line, and what Stop reads once one press has
@@ -470,9 +472,7 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
         inner = inner.fill(c.layer_03);
     }
 
-    if let Some(provider) = &reading.provider
-        && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
-    {
+    if let Some(glyph) = reading.provider_glyph {
         inner = inner.child(icons::glyph(
             glyph,
             12.0,
@@ -635,6 +635,12 @@ fn button(window: &Window, kit: &Kit) -> El {
             .on_press_tx(|window: &mut Window, tx: &mut Tx| {
                 window.submit_tx(PromptDelivery::Steer, tx)
             }),
+        // The Provider takes no steer, so what Return sends waits for the Turn at work to end.
+        ComposerAct::Queue => Button::new(QUEUE)
+            .variant(ButtonVariant::Contrast)
+            .on_press_tx(|window: &mut Window, tx: &mut Tx| {
+                window.submit_tx(PromptDelivery::Queue, tx)
+            }),
         ComposerAct::Send => Button::new(SEND)
             .variant(ButtonVariant::Contrast)
             .on_press_tx(|window: &mut Window, tx: &mut Tx| {
@@ -665,7 +671,10 @@ fn button(window: &Window, kit: &Kit) -> El {
             .on_press(Window::try_again),
     };
     let uploading = window.has_uploading_attachments_in_view()
-        && matches!(reading.act, ComposerAct::Send | ComposerAct::Steer);
+        && matches!(
+            reading.act,
+            ComposerAct::Send | ComposerAct::Steer | ComposerAct::Queue
+        );
     button
         .control_size(ControlSize::Small)
         .disabled(!reading.enabled || uploading)

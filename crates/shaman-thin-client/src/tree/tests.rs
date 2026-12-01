@@ -386,11 +386,15 @@ fn a_subagent_is_stopped_alone_where_brokered_or_where_its_provider_can() {
     );
 }
 
+/// The floor every Client falls back on where a catalog names no
+/// capabilities is held to each runtime's declarations by Shaman's own tests.
 #[test]
-fn the_providers_that_stop_a_subagent_alone_are_those_whose_runtimes_say_so() {
+fn the_providers_that_stop_a_subagent_alone_are_those_the_shared_floor_says() {
     let mut declared = shaman::provider::built_in_providers()
         .iter()
-        .filter(|provider| provider.supports_subagent_stop)
+        .filter(|provider| {
+            shaman_client_model::providers::floor_capabilities(&provider.id).supports_subagent_stop
+        })
         .map(|provider| provider.id.as_str().to_owned())
         .collect::<Vec<_>>();
     declared.sort();

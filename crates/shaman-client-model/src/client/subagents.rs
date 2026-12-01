@@ -4,7 +4,8 @@
 use std::time::Instant;
 
 use shaman_protocol::{
-    Activity, ActivityStatus, Author, Outlook, SessionReference, SessionSnapshot, TurnStatus,
+    Activity, ActivityStatus, Author, Outlook, ProviderId, SessionReference, SessionSnapshot,
+    TurnStatus,
 };
 
 use super::ClientModel;
@@ -284,9 +285,12 @@ impl ClientModel {
         };
 
         let offers_stop = working
-            && self
-                .subagent_tree
-                .can_stop_entry(open, Some(open), Some(snapshot));
+            && self.subagent_tree.can_stop_entry(
+                open,
+                Some(open),
+                Some(snapshot),
+                self.stops_alone(),
+            );
         let can_stop = offers_stop && !unreachable;
         let stop_disabled = offers_stop && unreachable;
 
@@ -331,6 +335,7 @@ impl ClientModel {
                             &item.reference,
                             Some(open),
                             snapshot,
+                            self.stops_alone(),
                         );
                         let stoppable = offers_stop && !unreachable;
                         let stop_disabled = offers_stop && unreachable;
@@ -419,9 +424,12 @@ impl ClientModel {
             .map(|(index, entry)| {
                 let reference = SessionReference::new(open.origin.clone(), entry.session_id);
                 let offers_stop = entry.brokered
-                    || self
-                        .subagent_tree
-                        .can_stop_entry(&reference, Some(open), Some(snapshot));
+                    || self.subagent_tree.can_stop_entry(
+                        &reference,
+                        Some(open),
+                        Some(snapshot),
+                        self.stops_alone(),
+                    );
                 let stoppable = offers_stop && !unreachable;
                 let stop_disabled = offers_stop && unreachable;
                 SubagentPickerRow {
@@ -502,8 +510,22 @@ impl ClientModel {
     /// Remote is currently Unreachable, so the button can stand disabled where
     /// it stands while Unreachable).
     pub fn entry_offers_stop(&self, target: &SessionReference) -> bool {
-        self.subagent_tree
-            .can_stop_entry(target, self.open.reference(), self.open.snapshot())
+        self.subagent_tree.can_stop_entry(
+            target,
+            self.open.reference(),
+            self.open.snapshot(),
+            self.stops_alone(),
+        )
+    }
+
+    /// Whether a Provider on an Origin stops one of its Subagents on its own,
+    /// as that Origin's catalog declares.
+    fn stops_alone(&self) -> impl Fn(&Outlook, &ProviderId) -> bool + '_ {
+        |origin, provider| {
+            self.model_picker
+                .capabilities_on(origin, provider)
+                .supports_subagent_stop
+        }
     }
 
     /// Whether `target` is a Subagent entry in the currently followed tree or

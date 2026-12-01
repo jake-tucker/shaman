@@ -8077,7 +8077,12 @@ fn agent_selection_readings(
             // The Provider's glyph leads the detailed summary, as part of the
             // Provider it stands for.
             SelectionPart::Provider => (
-                provider_label(show_icons, &selection.provider, &reading.text),
+                provider_label(
+                    show_icons,
+                    &selection.provider,
+                    state.model_picker.provider_kind(&selection.provider),
+                    &reading.text,
+                ),
                 SemanticCommandId::ModelList,
             ),
             SelectionPart::Model => (reading.text, SemanticCommandId::ModelList),
@@ -8282,6 +8287,13 @@ fn render_pending_prompts(
     );
     let title = if !detail.shows_secondary() {
         " Pending ".to_owned()
+    } else if managing && !state.model.open_session_steers() {
+        // A Provider taking no steer is offered none: its Prompts wait for
+        // the Turn at work to end.
+        format!(
+            " Pending · {} cancel ",
+            binding_label(&CommandId::CancelSelectedPrompt)
+        )
     } else if managing {
         format!(
             " Pending · {} steer · {} cancel ",

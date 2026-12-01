@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, CommandAutoExpand, CompactSessionRequest,
-    EffectiveSettings, MoveDestination, Outlook, PromptDelivery, PromptStatus,
-    SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted, SessionId, SessionReference,
-    SessionSnapshot, SettingsSnapshot, TranscriptItem, TurnStatus, WorkspacePaths,
+    EffectiveSettings, ManualCompaction, MoveDestination, Outlook, PromptDelivery, PromptStatus,
+    ProviderCapabilities, SessionCatalogRevision, SessionCatalogSnapshot, SessionDeleted,
+    SessionId, SessionReference, SessionSnapshot, SettingsSnapshot, TranscriptItem, TurnStatus,
+    WorkspacePaths,
 };
 
 use super::*;
@@ -19,8 +20,8 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        act, apply, command, holding, land, model, moment, moment_at, open_on, root, snapshot,
-        submit, turn, write,
+        acp, act, apply, command, hear_catalog, holding, land, listed, model, moment, moment_at,
+        on_provider, open_on, root, snapshot, submit, turn, write,
     },
     keys::ComposerMode,
     transcript::FoldStep,
@@ -374,18 +375,16 @@ fn a_remote_left_brings_the_open_sessions_draft_home_and_gives_back_what_was_on_
 }
 
 #[test]
-fn a_compaction_is_refused_before_anything_is_sent_where_the_client_knows_it_must_be() {
+fn a_compaction_is_refused_before_anything_is_sent_where_the_catalog_says_it_must_be() {
     let mut model = model();
-    let compact = |model: &mut ClientModel, refusal| {
+    let compact = |model: &mut ClientModel, instructions: Option<&str>| {
         command(
             model,
             SemanticCommandId::SessionCompact,
-            CommandSubject::View,
-            CommandContext {
-                compaction_refusal: refusal,
-                provider_name: Some("Codex".to_owned()),
-                in_sidekick_workspace: false,
-            },
+            instructions.map_or(CommandSubject::View, |text| {
+                CommandSubject::Text(text.to_owned())
+            }),
+            CommandContext::default(),
         )
         .transition
     };
@@ -396,18 +395,47 @@ fn a_compaction_is_refused_before_anything_is_sent_where_the_client_knows_it_mus
         Some("Open a session to compact its context")
     );
 
-    let session = snapshot();
+    // An ACP Provider whose catalog declares no manual Compaction is refused
+    // by the name its catalog gives it.
+    let session = on_provider(snapshot(), "gemini");
     let mut model = open_on(&session);
+    let declaring = |manual_compaction| ProviderCapabilities {
+        manual_compaction,
+        ..ProviderCapabilities::default()
+    };
+    hear_catalog(
+        &mut model,
+        &Outlook::Local,
+        vec![acp(
+            "gemini",
+            "Gemini",
+            declaring(ManualCompaction::Unsupported),
+        )],
+    );
+    assert_eq!(compact(&mut model, None), ClientTransition::Continue);
     assert_eq!(
-        compact(
-            &mut model,
-            Some(crate::compaction::CompactionRefusal::Unsupported)
-        ),
+        model.composer_line(),
+        Some("Gemini compacts only when it chooses to, so it can't be asked to compact now")
+    );
+
+    // Once it compacts on request, a bare `/compact` goes and one carrying
+    // instructions it takes none of is refused.
+    hear_catalog(
+        &mut model,
+        &Outlook::Local,
+        vec![acp(
+            "gemini",
+            "Gemini",
+            declaring(ManualCompaction::Supported),
+        )],
+    );
+    assert_eq!(
+        compact(&mut model, Some("keep the plan")),
         ClientTransition::Continue
     );
     assert_eq!(
         model.composer_line(),
-        Some("Codex compacts only when it chooses to, so it can't be asked to compact now")
+        Some("Gemini takes no instructions for a compaction; send /compact on its own")
     );
     assert_eq!(
         compact(&mut model, None),
@@ -417,6 +445,30 @@ fn a_compaction_is_refused_before_anything_is_sent_where_the_client_knows_it_mus
         }
     );
     assert_eq!(model.composer_line(), None);
+}
+
+/// A Native Provider from a Server too old to name capabilities keeps what
+/// it declared then: Codex compacts on request but takes no instructions.
+#[test]
+fn a_native_provider_whose_catalog_names_no_capabilities_compacts_as_it_always_has() {
+    let session = on_provider(snapshot(), "codex");
+    let mut model = open_on(&session);
+    hear_catalog(
+        &mut model,
+        &Outlook::Local,
+        vec![listed("codex", "Codex", None, None)],
+    );
+    let applied = command(
+        &mut model,
+        SemanticCommandId::SessionCompact,
+        CommandSubject::Text("keep the plan".to_owned()),
+        CommandContext::default(),
+    );
+    assert_eq!(applied.transition, ClientTransition::Continue);
+    assert_eq!(
+        model.composer_line(),
+        Some("Codex takes no instructions for a compaction; send /compact on its own")
+    );
 }
 
 #[test]
@@ -431,7 +483,6 @@ fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer(
         CommandSubject::Text(root().join("elsewhere").display().to_string()),
         CommandContext {
             in_sidekick_workspace: true,
-            ..CommandContext::default()
         },
     );
     assert_eq!(refused.transition, ClientTransition::Continue);
@@ -446,7 +497,6 @@ fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer(
         CommandSubject::View,
         CommandContext {
             in_sidekick_workspace: false,
-            ..CommandContext::default()
         },
     );
     assert_eq!(picker.opens_move_picker, Some(reference.clone()));
@@ -457,7 +507,6 @@ fn a_move_is_asked_of_the_open_session_and_its_answer_said_beneath_its_composer(
         CommandSubject::Text(root().join("elsewhere").display().to_string()),
         CommandContext {
             in_sidekick_workspace: false,
-            ..CommandContext::default()
         },
     );
     assert!(matches!(

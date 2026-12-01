@@ -145,6 +145,9 @@ pub enum ComposerAct {
     Send,
     /// The draft steers the Turn at work.
     Steer,
+    /// The draft waits in the queue for the Turn at work to end, its
+    /// Provider taking no steer.
+    Queue,
     /// Nothing is typed and there is something to interrupt; `armed` once the
     /// interrupt's first press stands.
     Stop { armed: bool },

@@ -542,6 +542,17 @@ impl Window {
             }
         }
 
+        // Pictures alone, for a Provider taking none, are refused before they drop.
+        if images > 0
+            && others == 0
+            && let Some(refusal) = self.model.image_attachment_refusal()
+        {
+            return DropVeil {
+                message: refusal,
+                refused: true,
+            };
+        }
+
         if let Some(remote) = remote {
             return match (images, others) {
                 (0, _) => DropVeil {
@@ -712,11 +723,16 @@ impl Window {
     }
 
     /// Attaches raw image bytes (PNG, JPEG, GIF, or WebP) into the active
-    /// draft: refuses toward an Unreachable Remote or beyond the Server's
-    /// limits (10 per Prompt, 5 MiB each), inserts the uploading pill and
+    /// draft: refuses toward an Unreachable Remote, for a Provider taking no
+    /// images, or beyond the Server's limits (10 per Prompt, 5 MiB each), inserts the uploading pill and
     /// local preview immediately, and dispatches `RuntimeRequest::UploadAttachment`.
     pub(crate) fn attach_picture_bytes(&mut self, bytes: Vec<u8>) {
         if self.refuse_picture_if_unreachable().is_some() {
+            return;
+        }
+        // A Provider whose catalog says it takes no images is never sent one.
+        if let Some(refusal) = self.model.image_attachment_refusal() {
+            self.model.say(refusal);
             return;
         }
         let key = self.model.draft_in_view();

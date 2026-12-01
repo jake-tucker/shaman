@@ -435,7 +435,10 @@ fn session_lines(
     let provider = parts.provider.map(|provider| ProviderPart {
         glyph: context
             .show_icons
-            .then(|| provider_icon(provider))
+            .then(|| {
+                let kind = origin.and_then(|origin| context.catalog_names.kind(origin, provider));
+                provider_icon(provider, kind)
+            })
             .flatten(),
         name: origin
             .and_then(|origin| context.catalog_names.provider(origin, provider))

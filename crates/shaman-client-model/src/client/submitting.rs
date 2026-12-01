@@ -166,6 +166,12 @@ impl ClientModel {
             self.say("Prompt must contain non-whitespace text");
             return nothing;
         }
+        // A draft holding an image its Provider takes none of keeps it, and
+        // waits for the reader to remove it or choose another Provider.
+        if let Some(warning) = self.held_images_warning() {
+            self.say(warning);
+            return nothing;
+        }
         // New-Worktree preparation has the Server rebind what the Landing's
         // draft binds. A Session's draft takes no preparation.
         if let Some(error) = self.drafts.get(&key).and_then(|draft| draft.skill_issue())
@@ -196,6 +202,16 @@ impl ClientModel {
         let prompt = self.drafts.begin_submission(key.clone());
         self.clear_composer_line();
         if let DraftKey::Session(session) = &key {
+            // A Provider taking no steer has its working Turn's Prompts wait
+            // in the queue, however the reader sent them.
+            let delivery = if delivery == PromptDelivery::Steer
+                && self.active_turn_id().is_some()
+                && !self.open_session_steers()
+            {
+                PromptDelivery::Queue
+            } else {
+                delivery
+            };
             self.submissions.send(
                 key.clone(),
                 SubmissionTarget::AdmitPrompt(session.clone(), delivery),
@@ -1047,6 +1063,7 @@ impl ClientModel {
     /// not seen admitted.
     pub fn queued_prompts(&self, session_id: SessionId) -> Vec<QueuedPrompt<'_>> {
         let session_reference = self.in_outlook(session_id);
+        let provider_steers = self.open_session_steers();
         let mut queued = self
             .open
             .projection()
@@ -1073,6 +1090,7 @@ impl ClientModel {
                         author: prompt.author.as_ref(),
                         refused: refused.iter().any(|steer| steer.id == prompt.id),
                         admitted: true,
+                        provider_steers,
                     })
                     .collect::<Vec<_>>()
             })
@@ -1088,6 +1106,7 @@ impl ClientModel {
                 author: None,
                 refused: false,
                 admitted: false,
+                provider_steers,
             });
         }
         queued
@@ -1104,8 +1123,9 @@ impl ClientModel {
         let can_promote = self
             .queued_prompts(session.session_id)
             .iter()
-            .any(|prompt| prompt.id == prompt_id && prompt.admitted && !prompt.refused);
+            .any(|prompt| prompt.id == prompt_id && prompt.steerable());
         if !can_promote {
+            self.say_no_steer();
             return None;
         }
         self.keys.close();

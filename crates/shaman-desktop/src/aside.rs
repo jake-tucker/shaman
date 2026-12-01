@@ -22,6 +22,7 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::changes::{ChangedFile, ChangesReading, FileChangeMark};
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
+use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
@@ -925,6 +926,7 @@ fn top_level_row(
     }
 
     let detail = session_detail_line(
+        window.model.model_picker(),
         top.provider.as_ref(),
         top.model.as_ref(),
         top.status,
@@ -1211,6 +1213,7 @@ fn session_row(
             )
     } else {
         session_detail_line(
+            window.model.model_picker(),
             session.provider.as_ref(),
             session.model.as_ref(),
             session.status,
@@ -1251,6 +1254,7 @@ fn session_row(
 /// top-level Session entry and Sidekick-tracked Session entries.
 #[allow(clippy::too_many_arguments)]
 fn session_detail_line(
+    picker: &ModelPicker,
     provider: Option<&ProviderId>,
     model: Option<&ModelId>,
     status: Option<ActivityStatus>,
@@ -1262,14 +1266,16 @@ fn session_detail_line(
 ) -> El {
     let c = &kit.c;
     let mut line = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
+    // The Provider is drawn and named as the catalog of the Server the Session lives on says, a paired Remote's ACP
+    // Provider by the plug like a local one.
     if let Some(provider) = provider
-        && let Some(glyph) = shaman_icons::provider_glyph(provider.as_str())
+        && let Some(glyph) = picker.glyph_on(&reference.origin, provider)
     {
         line = line.child(icons::glyph(glyph, 11.0, c.text_faint));
     }
     let mut parts = Vec::new();
     if let Some(provider) = provider {
-        parts.push(provider_display_name(provider));
+        parts.push(picker.display_name_on(&reference.origin, provider));
     }
     if let Some(model) = model {
         parts.push(model_named(model).to_owned());
@@ -1421,15 +1427,6 @@ fn entry_spoken(title: &str, needs_intervention: bool, silent: Option<&str>) -> 
         format!("{title}, {NEEDS_INTERVENTION}")
     } else {
         title.to_owned()
-    }
-}
-
-fn provider_display_name(provider: &ProviderId) -> String {
-    match provider.as_str() {
-        "claude" => "Claude".to_owned(),
-        "codex" => "Codex".to_owned(),
-        "copilot" => "Copilot".to_owned(),
-        other => other.to_owned(),
     }
 }
 

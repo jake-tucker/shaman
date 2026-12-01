@@ -723,11 +723,11 @@ impl Window {
     // ---- Move session picker & flow (spec E17 / E2) ----
 
     /// Runs `SemanticCommandId::SessionMove`, either opening the Move Picker (no path) or moving the open Session
-    /// directly to `path` (`/move <path>`). Refuses a Sidekick's Session or when no Session is open.
+    /// directly to `path` (`/move <path>`). Refuses a Sidekick's Session, one whose Provider cannot Move one, or when no
+    /// Session is open.
     pub(crate) fn invoke_session_move(&mut self, path: Option<String>) -> bool {
         let context = CommandContext {
             in_sidekick_workspace: self.open_session_in_sidekick_workspace(),
-            ..CommandContext::default()
         };
         let applied = self.apply(ClientEvent::Reader(ReaderAct::Command(
             SemanticSessionCommand {

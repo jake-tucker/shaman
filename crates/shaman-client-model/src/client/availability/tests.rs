@@ -5,18 +5,20 @@ use shaman_protocol::{
     ApprovalSubject, ClaudePermissionMode, ClientKind, EffectiveSettings, FoldPosture,
     GroupPosture, ModelAvailability, ModelDescriptor, ModelDetails, ModelId, ModelOptionChoice,
     ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind, ModelOptionRole,
-    Outlook, PromptDelivery, ProviderId, Questionnaire, QuestionnaireId, QuestionnaireOutcome,
-    SessionApprovalPosture, SessionId, SessionListItem, SessionStatus, SessionSummary,
-    SessionTimestamp, SettingsSnapshot, TurnId, TurnStatus, UnreachableReason,
+    Outlook, PromptDelivery, ProviderCapabilities, ProviderId, Questionnaire, QuestionnaireId,
+    QuestionnaireOutcome, SessionApprovalPosture, SessionId, SessionListItem, SessionStatus,
+    SessionSummary, SessionTimestamp, SettingsSnapshot, TurnId, TurnStatus, UnreachableReason,
 };
 
 use super::*;
 use crate::{
     commands::{SemanticCommandId, SemanticReach, listed_commands, tui_slash_commands},
-    compaction::CompactionRefusal,
     entrance::{ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand},
     events::{ManagedEvent, RecoveryStatus},
-    fixtures::{act, apply, model, moment, open_on, snapshot, submit, turn, write},
+    fixtures::{
+        acp, act, apply, hear_catalog, model, moment, on_provider, open_on, snapshot, submit, turn,
+        write,
+    },
 };
 
 fn provisional_model() -> ClientModel {
@@ -260,28 +262,26 @@ fn move_compact_and_context_keep_the_tuis_exact_sentences() {
             "A subagent's context is compacted only when its provider chooses to".to_owned()
         )
     );
-    let unsupported_ctx = AvailabilityContext {
-        compaction_refusal: Some(CompactionRefusal::Unsupported),
-        provider_name: Some("Copilot"),
-        ..AvailabilityContext::for_desktop()
-    };
+    // A Provider its catalog says compacts only when it chooses to is
+    // refused by name; one taking a Compaction without instructions is
+    // offered `/compact`, which is asked with none.
+    let mut unsupported = open_on(&on_provider(snapshot(), "gemini"));
+    hear_catalog(
+        &mut unsupported,
+        &Outlook::Local,
+        vec![acp("gemini", "Gemini", ProviderCapabilities::default())],
+    );
     assert_eq!(
-        open.command_availability(SemanticCommandId::SessionCompact, &unsupported_ctx),
+        unsupported.command_availability(SemanticCommandId::SessionCompact, &ctx),
         CommandAvailability::Unavailable(
-            "Copilot compacts only when it chooses to, so it can't be asked to compact now"
+            "Gemini compacts only when it chooses to, so it can't be asked to compact now"
                 .to_owned()
         )
     );
-    let no_instructions_ctx = AvailabilityContext {
-        compaction_refusal: Some(CompactionRefusal::InstructionsUnsupported),
-        provider_name: Some("Codex"),
-        ..AvailabilityContext::for_desktop()
-    };
+    let codex = open_on(&on_provider(snapshot(), "codex"));
     assert_eq!(
-        open.command_availability(SemanticCommandId::SessionCompact, &no_instructions_ctx),
-        CommandAvailability::Unavailable(
-            "Codex takes no instructions for a compaction; send /compact on its own".to_owned()
-        )
+        codex.command_availability(SemanticCommandId::SessionCompact, &ctx),
+        CommandAvailability::Available
     );
     assert_eq!(
         open.command_availability(SemanticCommandId::SessionCompact, &ctx),

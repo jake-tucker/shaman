@@ -122,10 +122,10 @@ impl ClientModel {
                 enabled: true,
             };
         }
-        let act = if self.active_turn_id().is_some() {
-            ComposerAct::Steer
-        } else {
-            ComposerAct::Send
+        let act = match self.active_turn_id() {
+            Some(_) if self.open_session_steers() => ComposerAct::Steer,
+            Some(_) => ComposerAct::Queue,
+            None => ComposerAct::Send,
         };
         let subagents = self
             .open
@@ -211,11 +211,12 @@ impl ClientModel {
         let can_promote = self
             .queued_prompts(session.session_id)
             .iter()
-            .any(|prompt| prompt.id == selected && prompt.admitted && !prompt.refused);
+            .any(|prompt| prompt.id == selected && prompt.steerable());
         if can_promote {
             self.clear_composer_line();
             Some((session, selected))
         } else {
+            self.say_no_steer();
             None
         }
     }
@@ -241,7 +242,29 @@ impl ClientModel {
             })
     }
 
-    fn active_turn_id(&self) -> Option<TurnId> {
+    /// Says why nothing steers, where the open Session's Provider takes no
+    /// steer at all.
+    pub(crate) fn say_no_steer(&mut self) {
+        if self.open_session_steers() {
+            return;
+        }
+        let provider = self
+            .open_session_provider_name()
+            .unwrap_or_else(|| "This session's provider".to_owned());
+        self.say(format!(
+            "{provider} takes no steer, so queued prompts wait for the turn to end"
+        ));
+    }
+
+    /// Whether a Prompt may steer one of the open Session's Turns already
+    /// running, as its Provider's catalog declares; where none says, it may,
+    /// leaving its Server to answer.
+    pub fn open_session_steers(&self) -> bool {
+        self.open_session_capabilities()
+            .is_none_or(|capabilities| capabilities.supports_steer)
+    }
+
+    pub(crate) fn active_turn_id(&self) -> Option<TurnId> {
         self.open
             .snapshot()?
             .turns

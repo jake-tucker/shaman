@@ -13,7 +13,6 @@ use shaman_protocol::{
 use super::{AvailabilityContext, ClientModel, CommandAvailability};
 use crate::{
     commands::SemanticCommandId,
-    compaction::CompactionRefusal,
     draft::{DraftKey, LeftBehind},
     entrance::{Applied, ClientTransition},
     moves::move_pending_acknowledgement,
@@ -159,23 +158,19 @@ impl ClientModel {
     /// client already knows refuses it before anything is sent, each refusal
     /// explained where the reader looks for one: no Session open yet — the
     /// Landing, or a Provisional Session the server has yet to answer — a
-    /// Subagent's Session, and a Provider whose declared capability, as the
-    /// Client hands it in with the Provider's name, says no. Everything
-    /// else, the Session being idle above all, is the server's to judge.
-    pub(crate) fn compact(
-        &mut self,
-        instructions: Option<String>,
-        refusal: Option<CompactionRefusal>,
-        provider: Option<&str>,
-    ) -> ClientTransition {
-        let context = AvailabilityContext {
-            compaction_refusal: refusal,
-            provider_name: provider,
-            ..AvailabilityContext::for_desktop()
-        };
-        if let CommandAvailability::Unavailable(reason) =
-            self.command_availability(SemanticCommandId::SessionCompact, &context)
-        {
+    /// Subagent's Session, and a Provider whose capability, as its Origin's
+    /// catalog declares it, says no to a Compaction with or without
+    /// instructions. Everything else, the Session being idle above all, is
+    /// the server's to judge.
+    pub(crate) fn compact(&mut self, instructions: Option<String>) -> ClientTransition {
+        if let CommandAvailability::Unavailable(reason) = self.command_availability(
+            SemanticCommandId::SessionCompact,
+            &AvailabilityContext::for_desktop(),
+        ) {
+            self.say(reason);
+            return ClientTransition::Continue;
+        }
+        if let Some(reason) = self.compaction_refusal(instructions.is_some()) {
             self.say(reason);
             return ClientTransition::Continue;
         }

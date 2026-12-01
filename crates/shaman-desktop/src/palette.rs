@@ -533,15 +533,8 @@ impl Window {
 
     /// Client-side facts passed to `ClientModel::command_availability` for both the Command Palette and window chords.
     pub(crate) fn availability_context(&self) -> AvailabilityContext<'_> {
-        let provider_name = self.model.agent_selection().map(|selection| {
-            self.model
-                .model_picker()
-                .provider_display_name(&selection.provider)
-        });
         AvailabilityContext {
             client: ClientKind::Desktop,
-            compaction_refusal: None,
-            provider_name,
             in_sidekick_workspace: self.open_session_in_sidekick_workspace(),
             sessions_beneath_working: self.model.sessions_beneath_working()
                 || !self.model.subagent_picker_rows().is_empty(),

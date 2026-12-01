@@ -5922,6 +5922,7 @@ dependencies = [
  "shaman",
  "shaman-build-id",
  "shaman-client",
+ "shaman-client-model",
  "shaman-icons",
  "shaman-pairing",
  "shaman-protocol",

@@ -22,7 +22,6 @@ use ratatui::{Frame, layout::Position, style::Style};
 
 use shaman_client_model::{
     client::{AvailabilityContext, ClientModel, CommandAvailability},
-    compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
     entrance::{
@@ -49,7 +48,6 @@ use crate::{
         UpdateAgentSelectionRequest, UsageMetricsBreakdown, UsageMetricsModelView, Workspace,
         WorkspaceId, one_line_title, settings::SettingChoiceSurface,
     },
-    provider::built_in_providers,
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
     theme::{Theme, ThemeCatalog},
 };
@@ -2841,15 +2839,10 @@ impl TuiState {
             .iter()
             .any(|working| working.session_id == subagent && working.brokered);
         brokered
-            || snapshot
-                .session
-                .agent_selection
-                .as_ref()
-                .is_some_and(|selection| {
-                    built_in_providers().iter().any(|provider| {
-                        provider.id == selection.provider && provider.supports_subagent_stop
-                    })
-                })
+            || self
+                .model
+                .open_session_capabilities()
+                .is_some_and(|capabilities| capabilities.supports_subagent_stop)
     }
 
     fn composer_down_is_inert(&self) -> bool {
@@ -8680,24 +8673,6 @@ impl Application {
         let mut context = CommandContext::default();
         let leaves_route = id == SemanticCommandId::SessionNew;
         match id {
-            SemanticCommandId::SessionCompact => {
-                let provider = self
-                    .state
-                    .model
-                    .open()
-                    .projection()
-                    .and_then(|session| session.snapshot().session.agent_selection.as_ref())
-                    .and_then(|selection| {
-                        built_in_providers()
-                            .iter()
-                            .find(|provider| provider.id == selection.provider)
-                    });
-                let instructions = matches!(subject, CommandSubject::Text(_));
-                context.compaction_refusal = provider
-                    .and_then(|provider| provider.manual_compaction.refusal(instructions))
-                    .map(compaction_refusal);
-                context.provider_name = provider.map(|provider| provider.display_name.to_string());
-            }
             SemanticCommandId::SessionMove => {
                 context.in_sidekick_workspace = self.state.open_session_is_sidekicks();
             }
@@ -8797,14 +8772,7 @@ impl Application {
             .open()
             .projection()
             .map(|session| session.snapshot());
-        let provider = snapshot
-            .and_then(|snapshot| snapshot.session.agent_selection.as_ref())
-            .and_then(|selection| {
-                built_in_providers()
-                    .iter()
-                    .find(|provider| provider.id == selection.provider)
-            })
-            .map(|provider| provider.display_name.clone());
+        let provider = self.state.model.open_session_provider_name();
         let request_id = uuid::Uuid::new_v4();
         self.state.context_overlay.open(
             request_id,
@@ -9110,6 +9078,12 @@ impl Application {
                 return ApplicationTransition::Continue;
             }
         };
+        // A Provider whose catalog says it takes no images is never sent one.
+        if let Some(refusal) = self.state.model.image_attachment_refusal() {
+            self.state.clipboard_pastes.finish(paste);
+            self.paste_failed(paste, (PasteFailure::ImagesRefused, refusal));
+            return ApplicationTransition::Continue;
+        }
         if let Some(refusal) = super::clipboard_paste::refuse_image(
             &png,
             self.state.composers().attachment_count(draft.clone()),
@@ -13434,16 +13408,5 @@ impl TuiState {
                 } if questionnaire.id == id && outcome.is_live() => Some(questionnaire),
                 _ => None,
             })
-    }
-}
-
-/// The model's word for what a Provider declares against a Compaction.
-fn compaction_refusal(refusal: crate::protocol::ManualCompactionRefusal) -> CompactionRefusal {
-    use crate::protocol::ManualCompactionRefusal;
-    match refusal {
-        ManualCompactionRefusal::Unsupported => CompactionRefusal::Unsupported,
-        ManualCompactionRefusal::InstructionsUnsupported => {
-            CompactionRefusal::InstructionsUnsupported
-        }
     }
 }

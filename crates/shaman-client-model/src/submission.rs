@@ -474,6 +474,17 @@ pub struct QueuedPrompt<'a> {
     /// Whether the Server has reported this Prompt admitted in the Session
     /// snapshot (`false` while it is still on its way to be queued).
     pub admitted: bool,
+    /// Whether the Session's Provider takes a steer at all, as its catalog
+    /// declares.
+    pub provider_steers: bool,
+}
+
+impl QueuedPrompt<'_> {
+    /// Whether it may be promoted to steer the working Turn: admitted, not a
+    /// steer already, and bound for a Provider that takes one.
+    pub const fn steerable(&self) -> bool {
+        self.admitted && !self.refused && self.provider_steers
+    }
 }
 
 /// A followed Prompt settled and handed back to the composer it was written in,

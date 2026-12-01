@@ -417,3 +417,62 @@ pub(crate) fn replace_own_server(
     lose_own_server(model);
     own_server_answers(model, shaman_protocol::SessionId::new())
 }
+
+/// `session` conversing with one of `provider`'s Models.
+pub(crate) fn on_provider(mut session: SessionSnapshot, provider: &str) -> SessionSnapshot {
+    session.session.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new(provider),
+        model: shaman_protocol::ModelId::new("model"),
+        options: Vec::new(),
+    });
+    session
+}
+
+/// `provider`'s entry in a catalog naming it `name`, of `kind`, declaring
+/// `capabilities`, with no Models.
+pub(crate) fn listed(
+    provider: &str,
+    name: &str,
+    kind: Option<shaman_protocol::ProviderKind>,
+    capabilities: Option<shaman_protocol::ProviderCapabilities>,
+) -> shaman_protocol::ProviderModelCatalog {
+    shaman_protocol::ProviderModelCatalog {
+        provider: shaman_protocol::ProviderId::new(provider),
+        display_name: name.to_owned(),
+        models: Vec::new(),
+        status: shaman_protocol::ProviderCatalogStatus::Fresh,
+        approval_posture: None,
+        kind,
+        capabilities,
+    }
+}
+
+/// An ACP Provider's entry in a catalog naming it `name` and declaring
+/// `capabilities`.
+pub(crate) fn acp(
+    provider: &str,
+    name: &str,
+    capabilities: shaman_protocol::ProviderCapabilities,
+) -> shaman_protocol::ProviderModelCatalog {
+    listed(
+        provider,
+        name,
+        Some(shaman_protocol::ProviderKind::Acp),
+        Some(capabilities),
+    )
+}
+
+/// The model hears `origin`'s Server push a catalog listing `providers`.
+pub(crate) fn hear_catalog(
+    model: &mut crate::client::ClientModel,
+    origin: &shaman_protocol::Outlook,
+    providers: Vec<shaman_protocol::ProviderModelCatalog>,
+) {
+    let event =
+        crate::events::ManagedEvent::ModelCatalog(shaman_protocol::ModelCatalog { providers });
+    if *origin == shaman_protocol::Outlook::Local {
+        own_lifecycle(model, event);
+    } else {
+        catalog(model, origin, event);
+    }
+}

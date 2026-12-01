@@ -84,7 +84,8 @@ impl ProviderModelDiscovery {
 }
 
 /// One built-in Provider as client surfaces present it: its identity, name,
-/// optional icon, and interaction capabilities.
+/// and optional icon. What it can do a Client reads off its Origin's Model
+/// Catalog, as it does for every Provider.
 pub struct BuiltInProvider {
     pub id: ProviderId,
     pub display_name: String,
@@ -93,14 +94,6 @@ pub struct BuiltInProvider {
     /// Optional at the generic boundary so a Provider without a suitable
     /// glyph still has a complete text presentation.
     pub nerd_font_icon: Option<char>,
-    /// Whether one of this Provider's working Subagents can be stopped on its
-    /// own. Read off the runtime's own declaration, so the surface offering
-    /// the stop and the server honoring it can never disagree.
-    pub supports_subagent_stop: bool,
-    /// How far this Provider compacts a Session's context on request, read
-    /// off the runtime's own declaration for the same reason, so `/compact`
-    /// is explained before it is sent wherever the answer is already known.
-    pub manual_compaction: ManualCompaction,
 }
 
 /// How long a Provider keeps a Session's Prompt Cache while the Session sits
@@ -278,8 +271,6 @@ pub fn built_in_providers() -> &'static [BuiltInProvider] {
                 id: runtime.provider_id(),
                 display_name: runtime.display_name().to_owned(),
                 nerd_font_icon: shaman_icons::provider_glyph(runtime.provider_id().as_str()),
-                supports_subagent_stop: runtime.supports_subagent_stop(),
-                manual_compaction: runtime.manual_compaction(),
             })
             .collect()
     })
@@ -2589,24 +2580,26 @@ mod tests {
         }
     }
 
-    /// `/compact` is explained before it is sent from what clients read here,
-    /// so the list must say what each runtime declares: every built-in
-    /// Provider compacts on request, and all but Codex — which takes nothing
-    /// per call — take instructions for the summary.
+    /// A Client reads what a Native Provider can do off the floor
+    /// `shaman-client-model` keeps where a catalog names no capabilities, from
+    /// a Server older than ACP Providers or none in hand yet; so the floor
+    /// must say what each runtime declares, and call it what it is called.
     #[test]
-    fn clients_read_each_providers_manual_compaction_as_its_runtime_declares_it() {
-        let declared = built_in_providers()
-            .iter()
-            .map(|provider| (provider.id.as_str().to_owned(), provider.manual_compaction))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            declared,
-            [
-                ("codex".to_owned(), ManualCompaction::Supported),
-                ("copilot".to_owned(), ManualCompaction::WithInstructions),
-                ("claude".to_owned(), ManualCompaction::WithInstructions),
-            ]
-        );
+    fn the_floor_clients_fall_back_on_is_what_each_runtime_declares() {
+        use shaman_client_model::providers::{floor_capabilities, floor_display_name};
+        for runtime in runtimes(None) {
+            let provider = runtime.provider_id();
+            assert_eq!(
+                floor_capabilities(&provider),
+                runtime.capabilities(),
+                "Provider `{provider}`'s floor capabilities"
+            );
+            assert_eq!(
+                floor_display_name(&provider),
+                Some(runtime.display_name()),
+                "Provider `{provider}`'s floor name"
+            );
+        }
     }
 
     /// Each built-in Provider is Native, and the capabilities its catalog tells every Client are

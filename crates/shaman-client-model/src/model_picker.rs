@@ -14,12 +14,17 @@ use shaman_protocol::{
     ModelCatalog, ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId,
     ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice,
     ModelPriceCategory, ModelPriceTier, NEW_SESSION_APPROVAL_POSTURE_SINCE, Outlook,
-    ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog, ProviderUnavailability,
-    SessionApprovalPosture, UpdateApprovalPostureRequest, actual_model_row,
+    ProviderCapabilities, ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
+    ProviderUnavailability, SessionApprovalPosture, UpdateApprovalPostureRequest, actual_model_row,
     settings::{SCHEMA, SettingChoice, keys as setting_keys},
 };
 
-use crate::{matching::fuzzy_matches, remotes::RemoteRenames, working::model_named};
+use crate::{
+    matching::fuzzy_matches,
+    providers::{floor_capabilities, floor_display_name},
+    remotes::RemoteRenames,
+    working::model_named,
+};
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +61,34 @@ pub const NO_MODELS_FOUND: &str = "No models found";
 
 /// Fallback words when no Agent Selection is available yet.
 pub const AGENT_UNAVAILABLE: &str = "Agent unavailable";
+
+/// The order an option picker lists a Model's Options in, by role: an ACP
+/// Provider's Mode first, as what it does most turns on it, then the rest
+/// as every Native Provider has listed them.
+pub const OPTION_ROLE_ORDER: [ModelOptionRole; 7] = [
+    ModelOptionRole::Mode,
+    ModelOptionRole::ReasoningEffort,
+    ModelOptionRole::Context,
+    ModelOptionRole::Speed,
+    ModelOptionRole::RoutingTier,
+    ModelOptionRole::Verbosity,
+    ModelOptionRole::Other,
+];
+
+/// `options` in the order an option picker lists them ([`OPTION_ROLE_ORDER`]),
+/// each role's in the order its Model declares them, and any of a role this
+/// build does not know last.
+pub fn in_picker_order(options: &[ModelOptionDescriptor]) -> Vec<&ModelOptionDescriptor> {
+    let rank = |role: ModelOptionRole| {
+        OPTION_ROLE_ORDER
+            .iter()
+            .position(|ordered| *ordered == role)
+            .unwrap_or(OPTION_ROLE_ORDER.len())
+    };
+    let mut ordered = options.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|option| rank(option.role));
+    ordered
+}
 
 /// Whether the Provider a catalog lists, as `provider` of `kind` whose
 /// Server gives it `approval_posture`, has an Approval Posture: one its Server
@@ -157,6 +190,10 @@ pub struct ProviderModels {
     /// Which kind of Provider this is; none from a Server older than ACP
     /// Providers, every Provider of which is Native.
     pub kind: Option<ProviderKind>,
+    /// What this Provider can do, as its runtime declares it; none from a
+    /// Server older than ACP Providers, whose Native Providers declared what
+    /// [`floor_capabilities`] says.
+    pub capabilities: Option<ProviderCapabilities>,
 }
 
 impl ProviderModels {
@@ -173,6 +210,8 @@ pub enum ModelPickerRow<'a> {
     Provider {
         provider: &'a ProviderId,
         name: &'a str,
+        /// The glyph naming it, as its catalog says which kind it is.
+        glyph: Option<char>,
         refreshing: bool,
     },
     Model {
@@ -245,6 +284,9 @@ impl PostureStatus {
 pub struct ComposerAgentReading {
     /// Provider for the leading glyph, when a selection is known.
     pub provider: Option<ProviderId>,
+    /// The leading glyph naming `provider`, as its Origin's catalog says
+    /// which kind of Provider it is.
+    pub provider_glyph: Option<char>,
     /// Provider display name, Model display name, and non-omitted Model Option
     /// labels (or `["Agent unavailable"]` when none is known).
     pub selection_parts: Vec<String>,
@@ -687,6 +729,7 @@ impl ModelPicker {
                 },
                 approval_posture: None,
                 kind: None,
+                capabilities: None,
             });
         }
         let target = current.cloned().or_else(|| self.opened_selection.clone());
@@ -796,6 +839,7 @@ impl ModelPicker {
             rows.push(ModelPickerRow::Provider {
                 provider: &provider.provider,
                 name: &provider.display_name,
+                glyph: shaman_icons::provider_glyph_for(&provider.provider, provider.kind),
                 refreshing: matches!(provider.status, ProviderCatalogStatus::Refreshing),
             });
             let provider_unavailable = is_unavailable(&provider.status);
@@ -864,9 +908,8 @@ impl ModelPicker {
                 &fallback
             }
         };
-        model
-            .options
-            .iter()
+        in_picker_order(&model.options)
+            .into_iter()
             .filter_map(|descriptor| {
                 let active = shown_option_value(staged, descriptor);
                 let choices = match &descriptor.kind {
@@ -1264,6 +1307,61 @@ impl ModelPicker {
                     .as_ref()
                     .map(|sel| sel.provider.clone())
             })
+    }
+
+    /// The catalog `origin`'s Server last gave for `provider`, if one is in
+    /// hand.
+    fn listed_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<&ProviderModels> {
+        let open = (self.open && &self.outlook == origin)
+            .then(|| {
+                self.providers
+                    .iter()
+                    .find(|candidate| &candidate.provider == provider)
+            })
+            .flatten();
+        open.or_else(|| {
+            self.cached_providers
+                .get(origin)?
+                .iter()
+                .find(|candidate| &candidate.provider == provider)
+        })
+    }
+
+    /// What `provider` on `origin` can do, as that Origin's catalog declares
+    /// it, or as [`floor_capabilities`] says where its catalog names none: one
+    /// from a Server older than ACP Providers, or none in hand yet.
+    pub fn capabilities_on(&self, origin: &Outlook, provider: &ProviderId) -> ProviderCapabilities {
+        self.listed_on(origin, provider)
+            .and_then(|catalog| catalog.capabilities.clone())
+            .unwrap_or_else(|| floor_capabilities(provider))
+    }
+
+    /// Which kind of Provider `provider` on `origin` is, where its catalog
+    /// says.
+    pub fn kind_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<ProviderKind> {
+        self.listed_on(origin, provider)
+            .and_then(|catalog| catalog.kind)
+    }
+
+    /// The Nerd Font glyph naming `provider` on `origin`: its own where it has
+    /// one, the ACP Provider glyph where its catalog says it is one.
+    pub fn glyph_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<char> {
+        shaman_icons::provider_glyph_for(provider, self.kind_on(origin, provider))
+    }
+
+    /// The Nerd Font glyph naming `provider` on the Outlook the picker looks
+    /// at, as [`Self::glyph_on`] resolves it.
+    pub fn provider_glyph(&self, provider: &ProviderId) -> Option<char> {
+        self.glyph_on(&self.outlook, provider)
+    }
+
+    /// What `provider` on `origin` is called: its catalog's name for it, else
+    /// a Native Provider's own name, else its identifier.
+    pub fn display_name_on(&self, origin: &Outlook, provider: &ProviderId) -> String {
+        self.listed_on(origin, provider).map_or_else(
+            || floor_display_name(provider).map_or_else(|| provider.to_string(), ToOwned::to_owned),
+            |catalog| catalog.display_name.clone(),
+        )
     }
 
     /// The Approval Posture reported on the current Outlook's cached catalog
@@ -2397,6 +2495,7 @@ fn merge_providers(existing_providers: &mut Vec<ProviderModels>, incoming: Vec<P
             .approval_posture
             .clone_from(&update.approval_posture);
         provider.kind = update.kind;
+        provider.capabilities.clone_from(&update.capabilities);
         for existing in &mut provider.models {
             if let Some(model) = update.models.iter().find(|model| model.id == existing.id) {
                 *existing = model.clone();
@@ -2446,6 +2545,7 @@ fn failed_listing(
             },
             approval_posture: None,
             kind: None,
+            capabilities: None,
         });
     } else {
         for provider in &mut providers {
@@ -2483,6 +2583,7 @@ fn normalize_provider(mut catalog: ProviderModelCatalog) -> ProviderModels {
         status: catalog.status,
         approval_posture: catalog.approval_posture,
         kind: catalog.kind,
+        capabilities: catalog.capabilities,
     }
 }
 

@@ -37,6 +37,7 @@ mod pairing_back;
 mod prompt_cache;
 mod prompts;
 mod prompts_at_a_stop;
+mod provider_capabilities;
 mod provisional_session;
 mod reading_presses;
 mod reasoning_cycle;

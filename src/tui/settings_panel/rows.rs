@@ -180,7 +180,8 @@ impl<'a> RowList<'a> {
     fn label(&self, row: &SettingRow) -> String {
         row.provider.map_or_else(
             || row.label.to_owned(),
-            |provider| provider_label(self.show_icons, provider, row.label),
+            // Its rows are the Native Providers', each with a glyph of its own.
+            |provider| provider_label(self.show_icons, provider, None, row.label),
         )
     }
 

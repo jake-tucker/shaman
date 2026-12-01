@@ -60,7 +60,6 @@ use crate::{
     announcements::Announcement,
     client::{AvailabilityContext, ClientModel, CommandAvailability},
     commands::SemanticCommandId,
-    compaction::CompactionRefusal,
     connection::Lifecycle,
     draft::LeftBehind,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
@@ -430,15 +429,9 @@ pub enum CommandSubject {
 }
 
 /// What a Client supplies beside a Semantic Command, read off what is still
-/// the Client's own: the Provider registry, and where the Session's Server
-/// keeps its Sidekick Workspace.
+/// the Client's own: where the Session's Server keeps its Sidekick Workspace.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CommandContext {
-    /// What the open Session's Provider declares against a Compaction asked
-    /// now, with the instructions the command carries.
-    pub compaction_refusal: Option<CompactionRefusal>,
-    /// The open Session's Provider's name, as a refusal names it.
-    pub provider_name: Option<String>,
     /// Whether the open Session stands in its Server's Sidekick Workspace,
     /// which makes it a Sidekick's, one that never Moves.
     pub in_sidekick_workspace: bool,
@@ -1528,11 +1521,7 @@ impl ClientModel {
             // summary; a bare `/compact` names none.
             SessionCommandKind::Compact => {
                 self.close_composer_mode();
-                Applied::asking(self.compact(
-                    subject.into_text(),
-                    context.compaction_refusal,
-                    context.provider_name.as_deref(),
-                ))
+                Applied::asking(self.compact(subject.into_text()))
             }
             // What was typed after `/move` is the destination, read by the
             // Session's Server; a bare `/move` names none, and opens the Move

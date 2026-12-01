@@ -462,6 +462,8 @@ pub(super) enum PasteFailure {
     UnsupportedFormat,
     /// The draft already binds as many Attachments as a Prompt may carry.
     TooMany,
+    /// The Provider the draft goes to takes no images.
+    ImagesRefused,
     /// The Server refused the upload, or could not be reached for it.
     Refused,
 }

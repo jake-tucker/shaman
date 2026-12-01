@@ -1998,3 +1998,63 @@ fn cycling_an_open_sessions_acp_posture_asks_for_the_next_value() {
         );
     }
 }
+
+/// An ACP Provider's Mode leads every option picker, the rest standing in
+/// the order every Native Provider has listed them, whatever order the Model
+/// declares them in.
+#[test]
+fn an_acp_providers_mode_leads_the_options_the_picker_lists() {
+    let mode = ModelOptionDescriptor {
+        id: ModelOptionId::new("mode"),
+        label: "Mode".to_owned(),
+        description: None,
+        role: ModelOptionRole::Mode,
+        kind: ModelOptionKind::Toggle { default: false },
+    };
+    let other = ModelOptionDescriptor {
+        id: ModelOptionId::new("other"),
+        label: "Other".to_owned(),
+        description: None,
+        role: ModelOptionRole::Other,
+        kind: ModelOptionKind::Toggle { default: false },
+    };
+    let mut model = claude_sonnet();
+    model.options = vec![
+        other,
+        reasoning_option("medium"),
+        routing_tier_option(),
+        mode,
+    ];
+    let ids = |options: Vec<&ModelOptionDescriptor>| {
+        options
+            .into_iter()
+            .map(|option| option.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    let ordered = ["mode", "reasoning_effort", "routing_tier", "other"];
+    assert_eq!(ids(super::in_picker_order(&model.options)), ordered);
+
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(
+        Outlook::Local,
+        ModelCatalog {
+            providers: vec![ProviderModelCatalog {
+                provider: ProviderId::new("claude"),
+                display_name: "Claude".to_owned(),
+                models: vec![model.clone()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: None,
+                capabilities: None,
+            }],
+        },
+    );
+    let current = model.default_agent_selection();
+    let _ = picker.open(Some(&current), None, None, false);
+    let rows = picker
+        .option_rows()
+        .into_iter()
+        .map(|row| row.id.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(rows, ordered);
+}

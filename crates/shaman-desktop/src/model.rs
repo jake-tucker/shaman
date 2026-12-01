@@ -1435,8 +1435,6 @@ impl Window {
         let ran = match target {
             SemanticCommandId::SessionCompact => {
                 let context = CommandContext {
-                    compaction_refusal: ctx.compaction_refusal,
-                    provider_name: ctx.provider_name.map(str::to_owned),
                     in_sidekick_workspace: ctx.in_sidekick_workspace,
                 };
                 self.apply_and_reply(ClientEvent::Reader(ReaderAct::Command(

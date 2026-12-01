@@ -4,13 +4,14 @@
 //! Each queued Prompt stands as a card showing its text; hovering a card (or selecting it from the keyboard) reveals
 //! "Steer now", "Edit", and a cancel cross. A steer its Provider refused leaves the Transcript's foot to stand first
 //! among the cards, reading "Waiting for this turn to end", offering "Edit" and the cancel cross, and never "Steer
-//! now".
+//! now"; nor does any card of a Session whose Provider takes no steer.
 //!
 //! The cards are one list (`"queued-prompts"`), a single Tab stop immediately before the composer's field (even on
 //! macOS with Full Keyboard Access off, since the list owns its keyboard via `on_key`). `Shift+Tab` from the draft
 //! lands on the list, as the "Queued prompts" command (`SemanticCommandId::QueuedPromptsOpen`) does. Inside the list:
-//! `↑` / `↓` (and `⌃N` / `⌃P` on macOS alone) move selection, `Return` promotes to steer (inert on a refused steer),
-//! `E` edits, `⌘D` / `Ctrl+D` cancels, and `Esc` returns focus to the draft (or standing Approval panel).
+//! `↑` / `↓` (and `⌃N` / `⌃P` on macOS alone) move selection, `Return` promotes to steer (inert on a refused steer and
+//! wherever the Provider takes no steer), `E` edits, `⌘D` / `Ctrl+D` cancels, and `Esc` returns focus to the draft (or
+//! standing Approval panel).
 
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
@@ -151,7 +152,8 @@ pub(crate) fn queued_prompts(window: &Window, kit: &Kit) -> Option<El> {
 
         let actions = show_actions.then(|| {
             let mut bar = row().gap(4.0).center_y();
-            if !prompt.refused {
+            // A refused steer steers already, and a Provider taking no steer is offered none.
+            if !prompt.refused && prompt.provider_steers {
                 let enter_hint = format_chord(window.platform, bare_chord(ModelKey::Enter));
                 let steer = Button::new(STEER_NOW)
                     .variant(ButtonVariant::Outline)
@@ -249,7 +251,8 @@ fn handle_focus_change(window: &mut Window, focused: bool, _tx: &mut Tx) {
     window.synced_surface = Some(window.model.key_surface());
 }
 
-/// Keys while the queued Prompts list holds focus: list keys move, `Return` steers now, `E` edits, `⌘D` / `Ctrl+D`
+/// Keys while the queued Prompts list holds focus: list keys move, `Return` steers now (where the Provider takes a
+/// steer), `E` edits, `⌘D` / `Ctrl+D`
 /// cancels, and `Esc` returns to the draft (or standing Approval panel).
 fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if window.overlay_open() || window.model.key_surface() != KeySurface::QueuedPrompts {
@@ -274,14 +277,16 @@ fn handle_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if window.refuse_open_session_if_unreachable() {
                 return true;
             }
-            let refused = window.model.open().reference().is_some_and(|session| {
+            let unsteerable = window.model.open().reference().is_some_and(|session| {
                 window
                     .model
                     .queued_prompts(session.session_id)
                     .iter()
-                    .any(|prompt| prompt.id == selected && prompt.refused)
+                    .any(|prompt| {
+                        prompt.id == selected && (prompt.refused || !prompt.provider_steers)
+                    })
             });
-            if !refused {
+            if !unsteerable {
                 let applied = window.apply(ClientEvent::Reader(ReaderAct::PromoteSelectedPrompt));
                 window.reply(owed::owed(applied));
                 window.return_focus_from_queue(tx);

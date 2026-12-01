@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use crate::{
     protocol::{
         AgentSelection, ModelCatalog, ModelDescriptor, ModelId, ModelOptionKind, ModelOptionRole,
-        ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId, SettingMutation,
+        ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId, ProviderKind,
+        SettingMutation,
     },
     theme::Theme,
 };
@@ -86,6 +87,19 @@ pub(super) struct ModelPicker {
 pub(in crate::tui) struct CatalogNames<'a>(&'a HashMap<Outlook, Vec<ProviderModels>>);
 
 impl<'a> CatalogNames<'a> {
+    /// Which kind of Provider `outlook`'s catalog says `provider` is.
+    pub(in crate::tui) fn kind(
+        &self,
+        outlook: &Outlook,
+        provider: &ProviderId,
+    ) -> Option<ProviderKind> {
+        self.0
+            .get(outlook)?
+            .iter()
+            .find(|candidate| &candidate.provider == provider)?
+            .kind
+    }
+
     /// What `outlook`'s catalog calls `provider`.
     pub(in crate::tui) fn provider(
         &self,
@@ -320,6 +334,13 @@ impl ModelPicker {
     /// The Provider's name as the user reads it, from whichever catalog the
     /// picker has heard — the live list first, then the cache. A Provider no
     /// catalog has named yet goes by its wire identifier, the only name known.
+    /// Which kind of Provider the current Outlook's catalog says `provider`
+    /// is.
+    pub(super) fn provider_kind(&self, provider: &ProviderId) -> Option<ProviderKind> {
+        self.listed_provider(provider)
+            .and_then(|candidate| candidate.kind)
+    }
+
     pub(super) fn provider_display_name<'a>(&'a self, provider: &'a ProviderId) -> &'a str {
         self.listed_provider(provider)
             .map_or(provider.as_str(), |candidate| &candidate.display_name)
@@ -600,5 +621,43 @@ impl ModelPicker {
         } else {
             self.selection_presentations.push(presentation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::{ProviderCapabilities, ProviderModelCatalog};
+
+    use super::*;
+
+    /// Each Origin's catalog says which kind its Providers are, so an ACP
+    /// Provider a paired Remote hosts is named by the plug wherever the TUI
+    /// names a Session of that Remote's, and by nothing on an Origin whose
+    /// catalog does not list it.
+    #[test]
+    fn a_paired_remotes_acp_provider_is_named_by_the_plug_from_that_remotes_catalog() {
+        let studio = Outlook::Remote("studio".to_owned());
+        let gemini = ProviderId::new("gemini");
+        let mut picker = ModelPicker::default();
+        picker.adopt_catalog(
+            studio.clone(),
+            ModelCatalog {
+                providers: vec![ProviderModelCatalog {
+                    provider: gemini.clone(),
+                    display_name: "Gemini".to_owned(),
+                    models: Vec::new(),
+                    status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
+                    kind: Some(ProviderKind::Acp),
+                    capabilities: Some(ProviderCapabilities::default()),
+                }],
+            },
+        );
+        let names = picker.catalog_names();
+        let glyph = |outlook: &Outlook| {
+            super::super::provider_icons::provider_icon(&gemini, names.kind(outlook, &gemini))
+        };
+        assert_eq!(glyph(&studio), Some(shaman_icons::ACP_PROVIDER));
+        assert_eq!(glyph(&Outlook::Local), None);
     }
 }

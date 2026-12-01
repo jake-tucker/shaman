@@ -18,7 +18,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     protocol::{
         AgentSelection, ModelAvailability, ModelDescriptor, ModelDetails, ModelId,
-        ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderUnavailability,
+        ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
+        ProviderUnavailability,
     },
     theme::Theme,
 };
@@ -94,6 +95,8 @@ pub(super) struct ProviderModels {
     pub(super) display_name: String,
     pub(super) models: Vec<ModelDescriptor>,
     pub(super) status: ProviderCatalogStatus,
+    /// Which kind of Provider this is, where its catalog says.
+    pub(super) kind: Option<ProviderKind>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -320,6 +323,7 @@ impl AgentSelectionList {
                 status: ProviderCatalogStatus::Failed {
                     message: "Provider catalog is unavailable".to_owned(),
                 },
+                kind: None,
             });
         }
         self.focus(current, self.cursor_moved);
@@ -609,6 +613,7 @@ impl AgentSelectionList {
             };
             provider.status = update.status.clone();
             provider.display_name.clone_from(&update.display_name);
+            provider.kind = update.kind;
             for existing in &mut provider.models {
                 if let Some(model) = update.models.iter().find(|model| model.id == existing.id) {
                     *existing = model.clone();
@@ -851,6 +856,7 @@ pub(super) fn failed_listing(
             status: ProviderCatalogStatus::Failed {
                 message: error.to_owned(),
             },
+            kind: None,
         });
     } else {
         for provider in &mut providers {
@@ -894,6 +900,7 @@ fn normalize_provider(mut catalog: ProviderModelCatalog) -> ProviderModels {
         display_name: catalog.display_name,
         models: catalog.models,
         status: catalog.status,
+        kind: catalog.kind,
     }
 }
 

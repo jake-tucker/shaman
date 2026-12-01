@@ -442,6 +442,7 @@ fn model_list_row(item: ModelPickerRow<'_>, kit: &Kit) -> El {
         ModelPickerRow::Provider {
             provider,
             name,
+            glyph,
             refreshing,
         } => {
             let label = if refreshing {
@@ -457,7 +458,7 @@ fn model_list_row(item: ModelPickerRow<'_>, kit: &Kit) -> El {
                 .pb(3.0)
                 .gap(6.0)
                 .center_y();
-            if let Some(glyph) = shaman_icons::provider_glyph(provider.as_str()) {
+            if let Some(glyph) = glyph {
                 header = header.child(icons::glyph(glyph, 12.0, c.text_accent));
             }
             header.child(
@@ -631,7 +632,8 @@ fn build_detail_pane(window: &Window, kit: &Kit, _narrow: bool, target_unreachab
     let mut has_above = false;
 
     if let Some(model) = picker.focused_model() {
-        inner = inner.child(model_details_section(model, kit));
+        let glyph = picker.provider_glyph(&model.provider);
+        inner = inner.child(model_details_section(model, glyph, kit));
         has_above = true;
         let options = picker.option_rows();
         if !options.is_empty() {
@@ -689,7 +691,7 @@ fn fact_row(label: impl Into<String>, value: El, kit: &Kit) -> El {
         .child(row().grow(1.0).min_w(0.0).child(value))
 }
 
-fn model_details_section(model: &ModelDescriptor, kit: &Kit) -> El {
+fn model_details_section(model: &ModelDescriptor, glyph: Option<char>, kit: &Kit) -> El {
     let c = &kit.c;
     let mut section = col()
         .key("model-picker-details")
@@ -699,7 +701,7 @@ fn model_details_section(model: &ModelDescriptor, kit: &Kit) -> El {
 
     // Provider glyph + Model name + Model id on ONE horizontal line, description right below.
     let mut title_row = row().w_full().gap(8.0).center_y().min_w(0.0);
-    if let Some(glyph) = shaman_icons::provider_glyph(model.provider.as_str()) {
+    if let Some(glyph) = glyph {
         title_row = title_row.child(icons::glyph(glyph, 14.0, c.icon_base));
     }
     title_row = title_row

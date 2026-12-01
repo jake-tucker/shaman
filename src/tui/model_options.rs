@@ -6,6 +6,7 @@ use crate::protocol::{
 };
 
 use ratatui::layout::Position;
+use shaman_client_model::model_picker::in_picker_order;
 
 use super::{
     list_window::ListWindow, model_picker::ModelPickerPurpose, pointer_targets::PointerTargets,
@@ -528,12 +529,18 @@ impl ChoiceValue {
 }
 
 /// `model` as a reader choosing for `purpose` is offered it: a Setting pins an Errand's Selection,
-/// which runs under no option only the user may choose for a Turn of their own.
+/// which runs under no option only the user may choose for a Turn of their own. Its options stand
+/// in the order every option picker lists them, an ACP Provider's Mode first.
 pub(super) fn on_offer(model: ModelDescriptor, purpose: ModelPickerPurpose) -> ModelDescriptor {
-    match purpose {
+    let mut model = match purpose {
         ModelPickerPurpose::Setting(_) => model.without_the_users_own_options(),
         ModelPickerPurpose::AgentSelection => model,
-    }
+    };
+    model.options = in_picker_order(&model.options)
+        .into_iter()
+        .cloned()
+        .collect();
+    model
 }
 
 /// Settings retain only explicit overrides; ordinary Agent Selections remain complete.
@@ -706,5 +713,50 @@ fn choice_matches_value(choice: &ChoiceValue, value: &ModelOptionValue) -> bool 
         (ChoiceValue::Select(left), ModelOptionValue::Select { choice: right }) => left == right,
         (ChoiceValue::Toggle(left), ModelOptionValue::Toggle { enabled: right }) => left == right,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::{ModelDetails, ModelId, ProviderId};
+
+    use super::*;
+
+    fn toggle(id: &str, role: ModelOptionRole) -> ModelOptionDescriptor {
+        ModelOptionDescriptor {
+            id: ModelOptionId::new(id),
+            label: id.to_owned(),
+            description: None,
+            role,
+            kind: ModelOptionKind::Toggle { default: false },
+        }
+    }
+
+    /// An ACP Provider's Mode leads the options screen, whatever order its
+    /// Model declares its options in.
+    #[test]
+    fn the_options_screen_lists_an_acp_providers_mode_first() {
+        let model = ModelDescriptor {
+            id: ModelId::new("gemini-pro"),
+            provider: ProviderId::new("gemini"),
+            display_name: "Gemini Pro".to_owned(),
+            description: String::new(),
+            is_default: true,
+            availability: ModelAvailability::Available,
+            options: vec![
+                toggle("verbosity", ModelOptionRole::Verbosity),
+                toggle("speed", ModelOptionRole::Speed),
+                toggle("mode", ModelOptionRole::Mode),
+            ],
+            details: ModelDetails::default(),
+        };
+        let mut options = ModelOptions::default();
+        options.open(model, None);
+        let labels = options
+            .rows()
+            .into_iter()
+            .map(|row| row.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["mode", "speed", "verbosity"]);
     }
 }

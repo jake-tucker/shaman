@@ -8,8 +8,9 @@
 //! sentence.
 
 use shaman_protocol::{
-    Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ModelAvailability,
-    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, SessionStatus, TurnStatus,
+    Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ManualCompactionRefusal,
+    ModelAvailability, ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue,
+    SessionStatus, TurnStatus,
 };
 
 use super::ClientModel;
@@ -49,22 +50,21 @@ impl CommandAvailability {
     }
 }
 
+/// Why `/move` is refused on a Session whose Provider, as its Origin's
+/// catalog declares it, cannot Move one of its Sessions.
+pub const CANNOT_MOVE: &str =
+    "This provider does not support moving a session to another directory";
+
 /// What a Client supplies beside [`ClientModel`] when asking whether a listed
 /// Semantic Command can act: the few facts that live in the Client's own half
 /// (which Client is asking, the cached Model descriptor for reasoning effort,
-/// the Provider registry's Compaction capability, whether the open Session
+/// whether the open Session
 /// stands in its Server's Sidekick Workspace, and whether a Sidekick's Session
 /// lists working Sessions beneath it).
 #[derive(Clone, Debug)]
 pub struct AvailabilityContext<'a> {
     /// Which kind of Client is asking.
     pub client: ClientKind,
-    /// What the open Session's Provider declares against a Compaction asked
-    /// now.
-    pub compaction_refusal: Option<CompactionRefusal>,
-    /// The open Session's Provider's display name, as a Compaction refusal
-    /// names it.
-    pub provider_name: Option<&'a str>,
     /// Whether the open Session stands in its Server's Sidekick Workspace,
     /// which makes it a Sidekick's (one that never Moves).
     pub in_sidekick_workspace: bool,
@@ -87,8 +87,6 @@ impl<'a> AvailabilityContext<'a> {
     pub const fn for_client(client: ClientKind) -> Self {
         Self {
             client,
-            compaction_refusal: None,
-            provider_name: None,
             in_sidekick_workspace: false,
             sessions_beneath_working: false,
             current_model: None,
@@ -150,6 +148,25 @@ impl ClientModel {
     /// Session, any working Session listed beneath it).
     pub fn has_working_subagents(&self, sessions_beneath_working: bool) -> bool {
         self.subagents_working(sessions_beneath_working)
+    }
+
+    /// Why the open Session's Provider, as its Origin's catalog declares it,
+    /// refuses a Compaction asked now, carrying instructions or not, in the
+    /// words the reader is shown; `None` where it would take one, or no
+    /// Session with a Provider is open.
+    pub(crate) fn compaction_refusal(&self, with_instructions: bool) -> Option<String> {
+        let refusal = self
+            .open_session_capabilities()?
+            .manual_compaction
+            .refusal(with_instructions)?;
+        let refusal = match refusal {
+            ManualCompactionRefusal::Unsupported => CompactionRefusal::Unsupported,
+            ManualCompactionRefusal::InstructionsUnsupported => {
+                CompactionRefusal::InstructionsUnsupported
+            }
+        };
+        let provider = self.open_session_provider_name();
+        Some(compaction_refusal_text(refusal, provider.as_deref()))
     }
 
     /// Whether the open Session is currently Working (an active Turn or an
@@ -356,6 +373,12 @@ impl ClientModel {
                             .to_owned(),
                     );
                 }
+                if self
+                    .open_session_capabilities()
+                    .is_some_and(|capabilities| !capabilities.supports_move)
+                {
+                    return CommandAvailability::Unavailable(CANNOT_MOVE.to_owned());
+                }
                 CommandAvailability::Available
             }
             SemanticCommandId::SessionDelete => {
@@ -390,11 +413,8 @@ impl ClientModel {
                             .to_owned(),
                     );
                 }
-                if let Some(refusal) = ctx.compaction_refusal {
-                    return CommandAvailability::Unavailable(compaction_refusal_text(
-                        refusal,
-                        ctx.provider_name,
-                    ));
+                if let Some(refusal) = self.compaction_refusal(false) {
+                    return CommandAvailability::Unavailable(refusal);
                 }
                 CommandAvailability::Available
             }

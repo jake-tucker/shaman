@@ -26,6 +26,8 @@ mod app_icon;
 mod approval;
 mod aside;
 mod band;
+#[cfg(test)]
+mod capability_tests;
 mod carried;
 mod chords;
 mod composer;

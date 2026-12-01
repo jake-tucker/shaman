@@ -27,18 +27,6 @@ use crate::remotes::RemoteRenames;
 /// flashes.
 pub const TREE_LOADING_DELAY: Duration = Duration::from_millis(300);
 
-/// The Providers Shaman ships that can stop one working native Subagent on its
-/// own, leaving the rest of the Session running. A brokered Subagent can always
-/// be stopped regardless of its Provider.
-pub const STOPS_A_SUBAGENT_ALONE: [&str; 2] = ["claude", "codex"];
-
-/// Whether `provider` can stop one of its native Subagents on its own.
-pub fn provider_supports_subagent_stop(provider: &ProviderId) -> bool {
-    STOPS_A_SUBAGENT_ALONE
-        .iter()
-        .any(|stops| *stops == provider.as_str())
-}
-
 /// An entry of a tree as its Server knows it: the Remote it lives on, by that
 /// Server's name for it — none for that Server's own — and its identity there.
 /// Two entries are one only where both agree.
@@ -1115,13 +1103,14 @@ impl SubagentTreeFollow {
     /// - A top-level Session a Sidekick has a hand in may always be interrupted
     ///   (provided it is reachable and neither unanswered nor unconfirmed).
     /// - A brokered Subagent may always be stopped.
-    /// - A native Subagent may be stopped where its Provider supports stopping
-    ///   one Subagent on its own (`claude`, `codex`).
+    /// - A native Subagent may be stopped where `stops_alone` says its
+    ///   Provider, on the Origin named, stops one Subagent on its own.
     pub fn can_stop_entry(
         &self,
         target: &SessionReference,
         open_reference: Option<&SessionReference>,
         open_snapshot: Option<&SessionSnapshot>,
+        stops_alone: impl Fn(&Outlook, &ProviderId) -> bool,
     ) -> bool {
         if let Some(reading) = &self.reading {
             if let Some(session) = reading.session_entry(target) {
@@ -1180,11 +1169,11 @@ impl SubagentTreeFollow {
                 .clone()
                 .or_else(|| reading.provider_of(target, &self.known_providers))
             {
-                return provider_supports_subagent_stop(&provider);
+                return stops_alone(&target.origin, &provider);
             }
         }
         if let Some(provider) = own_provider.or_else(|| open_snapshot.and_then(snapshot_provider)) {
-            return provider_supports_subagent_stop(&provider);
+            return stops_alone(&target.origin, &provider);
         }
         false
     }
@@ -1541,7 +1530,55 @@ mod tests {
         );
         follow.note_brokered(r(brokered_child));
 
-        assert!(!follow.can_stop_entry(&r(native_child), None, None));
-        assert!(follow.can_stop_entry(&r(brokered_child), None, None));
+        let floor = |_: &Outlook, provider: &ProviderId| {
+            crate::providers::floor_capabilities(provider).supports_subagent_stop
+        };
+        assert!(!follow.can_stop_entry(&r(native_child), None, None, floor));
+        assert!(follow.can_stop_entry(&r(brokered_child), None, None, floor));
+    }
+
+    /// Whether a native Subagent stops alone is what its Provider, on the
+    /// Origin the Subagent lives on, declares, an ACP Provider's included.
+    #[test]
+    fn a_native_subagent_stops_alone_where_its_origins_catalog_says_its_provider_can() {
+        let root = SessionId::new();
+        let child = SessionId::new();
+        let studio = Outlook::Remote("studio".to_owned());
+        let r = |id| SessionReference::new(studio.clone(), id);
+
+        let mut gemini_top = top(root, "Work", false);
+        gemini_top.provider = Some(ProviderId::new("gemini"));
+        let mut follow = SubagentTreeFollow::default();
+        let now = Instant::now();
+        follow.note_opened(&r(root), now);
+        follow.receive(
+            r(root),
+            crate::events::SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: gemini_top,
+                subagents: vec![subagent(
+                    child,
+                    root,
+                    0,
+                    "Explore",
+                    "Native",
+                    ActivityStatus::Active,
+                )],
+                sessions: Vec::new(),
+            }),
+            Some(&r(root)),
+        );
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let stops = |origin: &Outlook, provider: &ProviderId| {
+            asked.borrow_mut().push((origin.clone(), provider.clone()));
+            provider.as_str() == "gemini"
+        };
+        assert!(follow.can_stop_entry(&r(child), None, None, stops));
+        assert_eq!(
+            asked.into_inner(),
+            [(studio.clone(), ProviderId::new("gemini"))]
+        );
+        assert!(!follow.can_stop_entry(&r(child), None, None, |_: &Outlook, _: &ProviderId| false));
     }
 }
