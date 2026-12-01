@@ -913,7 +913,7 @@ fn text_of<'a>(blocks: impl IntoIterator<Item = &'a ContentBlock>) -> String {
 impl PromptUsage {
     /// The five parts of Usage the answer states, each counted once: cache reads and writes taken
     /// out of the input they are part of, and thought tokens out of the output.
-    fn usage(&self) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         Usage {
             fresh_input_tokens: exclusive_count(
                 self.input_tokens,

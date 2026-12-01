@@ -45,8 +45,20 @@ impl Home {
         }
     }
 
-    /// Defines the fake by hand in `shaman.jsonc`, launched as `script` runs, beside `pins`.
+    /// Defines the fake by hand in `shaman.jsonc`, launched as `script` runs, beside `pins`, with
+    /// no Title derived, so no Errand of the fake's runs beside the Sessions a test reads.
     pub(super) fn define(&self, fake: &Fake, script: &Script, pins: Value) {
+        self.define_with(
+            fake,
+            script,
+            pins,
+            json!({ "derivation": { "errand": "off" } }),
+        );
+    }
+
+    /// [`Self::define`] with `settings` beside it in the Config Document, in place of turning
+    /// Title derivation off.
+    pub(super) fn define_with(&self, fake: &Fake, script: &Script, pins: Value, settings: Value) {
         let (program, args, env) = fake.invocation(script);
         let mut provider = json!({
             "acp": {
@@ -63,12 +75,15 @@ impl Home {
         if let (Value::Object(provider), Value::Object(pins)) = (&mut provider, pins) {
             provider.extend(pins);
         }
+        let mut document = json!({ "provider": { PROVIDER: provider } });
+        if let (Value::Object(document), Value::Object(settings)) = (&mut document, settings) {
+            document.extend(settings);
+        }
         std::fs::write(
             self.config
                 .path()
                 .join(crate::settings::PRIMARY_CONFIG_FILE),
-            serde_json::to_string_pretty(&json!({ "provider": { PROVIDER: provider } }))
-                .expect("a Config Document serializes"),
+            serde_json::to_string_pretty(&document).expect("a Config Document serializes"),
         )
         .expect("write shaman.jsonc");
     }
@@ -666,5 +681,55 @@ async fn each_posture_meets_permission_requests_as_it_says_and_a_change_applies_
         selected("yes"),
         "ask asks"
     );
+    running.stop().await;
+}
+
+/// A Session's Title follows its Provider: an ACP Provider names no Model of its own for
+/// Errands, so its Title Errand runs at the Model it defaults to, on a process and session of
+/// its own that the Session's Provider never shares.
+#[tokio::test]
+async fn a_sessions_title_is_derived_by_an_errand_on_its_acp_provider() {
+    let home = Home::new("acp-title-errand-end-to-end");
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "sessionCapabilities": { "delete": {} } })).rule(
+        Rule::on("session/prompt")
+            .send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "acp-session", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "{\"title\": \"Fix the flaky seam\", \"icon\": \"md-bug\"}"
+                    }
+                } }
+            }))
+            .result(json!({ "stopReason": "end_turn" })),
+    );
+    home.define_with(&fake, &script, json!({}), json!({}));
+    let running = home.run().await;
+
+    let session = running
+        .begin(&home, selecting("default", Vec::new()), None)
+        .await;
+    let snapshot = running
+        .read_until(session, |snapshot| snapshot.title == "Fix the flaky seam")
+        .await;
+
+    assert_eq!(snapshot.icon.as_deref(), Some("md-bug"));
+    let prompts = fake.received("session/prompt");
+    assert!(
+        prompts.iter().any(|prompt| {
+            prompt["params"]["prompt"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("JSON Schema"))
+        }),
+        "the Errand was sent its shape: {prompts:#?}"
+    );
+    assert!(
+        fake.launches().len() >= 2,
+        "the Errand ran on a process of its own"
+    );
+    assert!(!fake.received("session/delete").is_empty());
     running.stop().await;
 }

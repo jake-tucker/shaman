@@ -40,6 +40,7 @@ use crate::{
 
 mod broker;
 mod catalog;
+mod errand;
 mod memory;
 mod permission;
 mod projection;
@@ -53,6 +54,8 @@ mod wire;
 mod broker_tests;
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod errand_tests;
 #[cfg(test)]
 pub(super) mod fake_provider;
 #[cfg(test)]
@@ -642,14 +645,26 @@ impl ProviderRuntime for AcpRuntime {
         })
     }
 
+    /// Runs the Errand on a process and session of its own, discarded as it ends, with no Broker
+    /// and everything it asks permission for declined ([`errand`]).
     fn run_errand(&self, errand: ProviderErrand) -> ErrandFuture<'_> {
-        let _ = errand;
-        let name = self.provider.display_name.clone();
-        Box::pin(
-            async move { Err(ProviderError::new(format!("{name} runs no errands yet")).into()) },
-        )
+        Box::pin(async move {
+            self.processes.refuse_if_shutting_down()?;
+            errand::run(
+                errand::ErrandStart {
+                    provider: &self.provider,
+                    processes: self.processes.clone(),
+                    timings: self.timings,
+                    learned: self.learned.clone(),
+                },
+                errand,
+            )
+            .await
+        })
     }
 
+    // An ACP Provider names no Model cheaper than its default, so its Errands run at that,
+    // as `derivation.errand` following the Session's Provider takes it.
     fn errand_selection(&self) -> Option<AgentSelection> {
         None
     }

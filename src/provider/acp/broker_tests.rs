@@ -560,7 +560,8 @@ async fn run_relaunching(home: &Home) -> Running {
     .await
 }
 
-/// Waits until `count` of the fake's processes have closed their stdin.
+/// Waits until `count` of the fake's processes have closed their stdin. With no Title derived,
+/// nothing but its Sessions launches the fake: no Errand, and no catalog read resolving one.
 async fn stopped(fake: &Fake, count: usize) {
     timeout(DEADLINE, async {
         while fake
@@ -601,7 +602,7 @@ async fn a_sidekick_on_an_acp_provider_is_told_what_it_is_and_afresh_what_change
     );
 
     // The probe's process and the Session's.
-    stopped(&fake, 2).await;
+    stopped(&fake, 1).await;
     running.admit(session).await;
     running.settled_turns(session, 2).await;
     let setups = setups_handed_the_broker(&fake);
@@ -654,7 +655,7 @@ async fn an_ordinary_agent_carried_into_a_fresh_process_is_told_nothing_again() 
     let running = run_relaunching(&home).await;
     let session = begin_in(&running, home.workspace(), "FIRST-TASK", None).await;
     running.settled_turns(session, 1).await;
-    stopped(&fake, 2).await;
+    stopped(&fake, 1).await;
     running.admit(session).await;
     running.settled_turns(session, 2).await;
     assert_eq!(
@@ -693,7 +694,7 @@ async fn a_session_loaded_into_a_fresh_process_hands_broker_stdio_a_token_of_its
     let running = run_relaunching(&home).await;
     let session = begin_in(&running, home.workspace(), "FIRST-TASK", None).await;
     running.settled_turns(session, 1).await;
-    stopped(&fake, 2).await;
+    stopped(&fake, 1).await;
     running.admit(session).await;
     running.settled_turns(session, 2).await;
 

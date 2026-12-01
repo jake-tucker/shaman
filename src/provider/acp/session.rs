@@ -117,24 +117,7 @@ pub(super) async fn probe(
         let agreed = handshake(&transport, provider, timings).await?;
         let setup = open(&transport, &agreed.sign_in, &cwd, &[], None, timings).await?;
         if let Some(session_id) = &setup.session_id {
-            let capabilities = &agreed.capabilities.session_capabilities;
-            let method = if capabilities.delete.0 {
-                Some("session/delete")
-            } else if capabilities.close.0 {
-                Some("session/close")
-            } else {
-                None
-            };
-            if let Some(method) = method
-                && let Err(failure) = transport
-                    .request(method, &SessionIdParams { session_id }, Some(timings.close))
-                    .await
-            {
-                tracing::debug!(
-                    provider = %provider.display_name,
-                    "ACP Provider did not let go of the catalog probe's session: {failure}"
-                );
-            }
+            discard(&transport, &agreed.capabilities, session_id, timings.close).await;
         }
         Ok(Probed {
             capabilities: agreed.capabilities,
@@ -147,11 +130,36 @@ pub(super) async fn probe(
     probed
 }
 
+/// Asks the Provider to let go of a session of Shaman's own it has no further use for, by deleting
+/// it where the Provider offers that, else closing it, answering within `bound` or not at all. A
+/// Provider that does neither keeps the session, which is its own business.
+pub(super) async fn discard(
+    transport: &AcpTransport,
+    capabilities: &AgentCapabilities,
+    session_id: &str,
+    bound: Duration,
+) {
+    let capabilities = &capabilities.session_capabilities;
+    let method = if capabilities.delete.0 {
+        "session/delete"
+    } else if capabilities.close.0 {
+        "session/close"
+    } else {
+        return;
+    };
+    if let Err(failure) = transport
+        .request(method, &SessionIdParams { session_id }, Some(bound))
+        .await
+    {
+        tracing::debug!("ACP Provider did not let go of a session of Shaman's own: {failure}");
+    }
+}
+
 /// What a Provider agreed at the handshake: what it advertised, and what the user does to sign
 /// in to it, should it ask.
-struct Agreed {
-    capabilities: AgentCapabilities,
-    sign_in: SignIn,
+pub(super) struct Agreed {
+    pub(super) capabilities: AgentCapabilities,
+    pub(super) sign_in: SignIn,
 }
 
 /// The Provider as a failure to open a session names it, and what fixes one it would not let
@@ -162,7 +170,7 @@ pub(super) struct SignIn {
 }
 
 /// Agrees protocol 1 with a launched Provider, answering what it advertised.
-async fn handshake(
+pub(super) async fn handshake(
     transport: &AcpTransport,
     provider: &AcpProvider,
     timings: AcpTimings,
@@ -459,7 +467,7 @@ pub(super) async fn start(
 
 /// Opens a new session of the Provider's in `cwd`, handed `servers` and told `system_prompt`
 /// where there is one, answering what it says of it, its identifier among it.
-async fn open(
+pub(super) async fn open(
     transport: &AcpTransport,
     sign_in: &SignIn,
     cwd: &str,
