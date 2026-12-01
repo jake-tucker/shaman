@@ -216,7 +216,7 @@ impl SessionStore {
                 .approval_posture
                 .clone(),
             &spawn.selection.provider,
-            &settings,
+            state.setting_posture(&spawn.selection.provider, &settings),
         );
         let spawned = state.open_child_session(
             &self.storage,

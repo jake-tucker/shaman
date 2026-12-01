@@ -229,7 +229,11 @@ impl ModelCatalogService {
         let followed = FollowedSettings {
             enabled: runtime.is_enabled(&in_force.settings),
             catalog_settings: runtime.catalog_settings_fingerprint(&in_force.settings),
-            approval_posture: ApprovalPosture::for_provider(&provider, &in_force.settings),
+            approval_posture: ApprovalPosture::for_provider(
+                &provider,
+                Some(runtime.kind()),
+                &in_force.settings,
+            ),
         };
         drop(in_force);
         ProviderCatalog {
@@ -583,7 +587,11 @@ impl ProviderCatalog {
     /// The Approval Posture this Server's Settings currently give for this
     /// Provider, where the Provider has one.
     fn approval_posture(&self) -> Option<ApprovalPosture> {
-        ApprovalPosture::for_provider(&self.provider, &self.settings.borrow().settings)
+        ApprovalPosture::for_provider(
+            &self.provider,
+            Some(self.runtime.kind()),
+            &self.settings.borrow().settings,
+        )
     }
 
     /// `models` as the Settings in force let this Provider offer them.

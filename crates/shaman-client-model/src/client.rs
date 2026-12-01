@@ -421,7 +421,11 @@ impl ClientModel {
     /// or the Remote's cached Model Catalog entry on a Remote.
     pub fn landing_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
         if self.outlook == Outlook::Local {
-            ApprovalPosture::for_provider(provider, &self.settings)
+            ApprovalPosture::for_provider(
+                provider,
+                self.model_picker.kind_on(&Outlook::Local, provider),
+                &self.settings,
+            )
         } else {
             self.model_picker.catalog_setting_posture(provider)
         }

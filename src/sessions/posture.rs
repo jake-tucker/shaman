@@ -1,7 +1,7 @@
 //! Session Approval Posture overrides and live Server Setting reconciliation.
 
 use crate::protocol::{
-    ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ProviderId,
+    ApprovalPosture, ApprovalPostureApplication, EffectiveSettings, ProviderId, ProviderKind,
     SessionApprovalPosture, SessionChange, SessionId, UpdateApprovalPostureRequest,
 };
 
@@ -70,7 +70,8 @@ impl SessionStore {
                 (posture, true)
             }
             None => (
-                ApprovalPosture::for_provider(&selection.provider, settings)
+                state
+                    .setting_posture(&selection.provider, settings)
                     .ok_or(ApprovalPostureMutationError::ProviderUnavailable)?,
                 false,
             ),
@@ -298,16 +299,25 @@ impl SessionStore {
     }
 }
 
+/// What kind each Provider the Server hosts declares itself, as it hosts it
+/// at the moment of asking: Providers are attached, edited and removed while
+/// the Server runs, so nothing here is recorded once. Asked under the store's
+/// lock, which [`SessionStore`] says what may run under.
+pub(crate) trait ProviderKinds: Send + Sync {
+    /// The kind `provider` is hosted as, where it is hosted.
+    fn kind(&self, provider: &ProviderId) -> Option<ProviderKind>;
+}
+
 /// The Approval Posture a brokered Subagent on `provider` acts under from its
-/// spawn: [`derived_posture`] read from its spawner's, recorded as applied,
-/// since no Provider runs for the child yet and whatever Provider starts for
-/// it starts under it.
+/// spawn: [`derived_posture`] read from its spawner's, where `own` is what its
+/// Provider's Setting gives it, recorded as applied, since no Provider runs
+/// for the child yet and whatever Provider starts for it starts under it.
 pub(super) fn brokered_subagent_posture(
     spawner: Option<SessionApprovalPosture>,
     provider: &ProviderId,
-    settings: &EffectiveSettings,
+    own: Option<ApprovalPosture>,
 ) -> Option<SessionApprovalPosture> {
-    derived_posture(spawner.as_ref(), provider, settings)
+    derived_posture(spawner.as_ref(), provider, own)
         .map(|held| held.reading(None, PostureDelivery::Settled))
 }
 
@@ -322,13 +332,13 @@ pub(super) fn brokered_subagent_posture(
 /// gives it a posture in, so every ACP Provider reads from the one ACP
 /// column. A spawner with no posture Shaman can name — its Provider has none
 /// — or a child whose Provider has no posture Setting leaves the child its
-/// own Provider's Setting, as a top-level Session on that Provider reads it.
+/// own Provider's Setting, `own`, as a top-level Session on that Provider
+/// reads it.
 fn derived_posture(
     spawner: Option<&SessionApprovalPosture>,
     provider: &ProviderId,
-    settings: &EffectiveSettings,
+    own: Option<ApprovalPosture>,
 ) -> Option<HeldPosture> {
-    let own = ApprovalPosture::for_provider(provider, settings);
     spawner
         .and_then(|spawner| {
             let value = if spawner.value.governs(provider) {
@@ -437,6 +447,28 @@ enum PostureDelivery {
 }
 
 impl SessionStoreState {
+    /// The posture `settings` give `provider`, as the kind the Server hosts
+    /// it as at this moment: a Provider hosted as Native under an ID an ACP
+    /// Provider could take has none, rather than an ACP Provider's. Of a
+    /// Provider the Server does not host now, only a Native ID says its kind,
+    /// since Native IDs are reserved (ADR-0091); any other has none, since
+    /// whether it is an ACP Provider is a question of what hosts it. A store
+    /// given no [`ProviderKinds`] — a test hosting no Provider — reads the
+    /// kind from the ID.
+    pub(super) fn setting_posture(
+        &self,
+        provider: &ProviderId,
+        settings: &EffectiveSettings,
+    ) -> Option<ApprovalPosture> {
+        match &self.provider_kinds {
+            Some(kinds) => kinds
+                .kind(provider)
+                .or_else(|| provider.is_native().then_some(ProviderKind::Native))
+                .and_then(|kind| ApprovalPosture::for_provider(provider, Some(kind), settings)),
+            None => ApprovalPosture::for_provider(provider, None, settings),
+        }
+    }
+
     /// Brings every Session in `hydrated` up to `settings`. A Session
     /// hydrated just now had no Provider actor, since every path that starts
     /// one hydrates first, so nothing is owed to a live Provider: a value
@@ -482,7 +514,7 @@ impl SessionStoreState {
                 return None;
             }
             let provider = &session.agent_selection.as_ref()?.provider;
-            let value = ApprovalPosture::for_provider(provider, settings)?;
+            let value = self.setting_posture(provider, settings)?;
             Some(
                 HeldPosture {
                     value,
@@ -546,7 +578,8 @@ impl SessionStoreState {
             else {
                 continue;
             };
-            landed &= match derived_posture(spawners_posture.as_ref(), &provider, settings) {
+            let own = self.setting_posture(&provider, settings);
+            landed &= match derived_posture(spawners_posture.as_ref(), &provider, own) {
                 Some(held) => {
                     let next = held.reading(current.as_ref(), delivery);
                     self.hold_posture(storage, child, next)

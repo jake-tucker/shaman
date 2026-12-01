@@ -475,7 +475,9 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
     let mut settings = EffectiveSettings::default();
     settings.provider.codex.approval_policy = CodexApprovalPolicy::Untrusted;
     let spawned = |spawner, provider: &str| {
-        super::posture::brokered_subagent_posture(spawner, &ProviderId::new(provider), &settings)
+        let provider = ProviderId::new(provider);
+        let own = ApprovalPosture::for_provider(&provider, None, &settings);
+        super::posture::brokered_subagent_posture(spawner, &provider, own)
     };
 
     assert_eq!(
@@ -500,7 +502,7 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
     );
     assert_eq!(
         spawned(None, "claude").map(|posture| posture.value),
-        ApprovalPosture::for_provider(&ProviderId::new("claude"), &settings),
+        ApprovalPosture::for_provider(&ProviderId::new("claude"), None, &settings),
         "a spawner with no posture leaves the child its own Provider's Setting"
     );
     assert_eq!(
@@ -539,7 +541,11 @@ fn an_acp_posture_naming_a_native_provider_is_not_inherited_verbatim() {
         super::posture::brokered_subagent_posture(
             Some(spawner),
             &ProviderId::new("claude"),
-            &EffectiveSettings::default(),
+            ApprovalPosture::for_provider(
+                &ProviderId::new("claude"),
+                None,
+                &EffectiveSettings::default(),
+            ),
         ),
         Some(SessionApprovalPosture {
             value: ApprovalPosture::Claude {

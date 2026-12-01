@@ -1884,6 +1884,7 @@ async fn start(
         ))),
     )
     .with_settings(settings.subscribe())
+    .with_provider_kinds(Arc::new(registry.clone()))
     .with_sidekicks(sidekick_workspace.clone(), sidekick_acts);
     // Every file read for a picture, a Message's or a Tool Call's, is read
     // on the same few threads.

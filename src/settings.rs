@@ -2915,7 +2915,9 @@ mod tests {
         let postures = |settings: &EffectiveSettings| {
             providers
                 .iter()
-                .map(|provider| crate::protocol::ApprovalPosture::for_provider(provider, settings))
+                .map(|provider| {
+                    crate::protocol::ApprovalPosture::for_provider(provider, None, settings)
+                })
                 .collect::<Vec<_>>()
         };
         let defaults = EffectiveSettings::default();

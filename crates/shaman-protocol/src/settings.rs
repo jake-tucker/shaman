@@ -2531,7 +2531,7 @@ mod tests {
         let gemini = ProviderId::new("gemini");
         let mut settings = EffectiveSettings::default();
         assert_eq!(
-            ApprovalPosture::for_provider(&gemini, &settings),
+            ApprovalPosture::for_provider(&gemini, Some(crate::ProviderKind::Acp), &settings),
             Some(ApprovalPosture::Acp {
                 provider_id: gemini.clone(),
                 permissions: AcpPermissions::Ask,
@@ -2550,7 +2550,7 @@ mod tests {
             },
         );
         assert_eq!(
-            ApprovalPosture::for_provider(&gemini, &settings),
+            ApprovalPosture::for_provider(&gemini, Some(crate::ProviderKind::Acp), &settings),
             Some(ApprovalPosture::Acp {
                 provider_id: gemini.clone(),
                 permissions: AcpPermissions::DontAsk,
@@ -2560,10 +2560,42 @@ mod tests {
         settings.provider.acp.get_mut(&gemini).unwrap().enabled = Some(false);
         assert!(!settings.provider_enabled(&gemini, crate::ProviderSource::Manual));
         assert_eq!(
-            ApprovalPosture::for_provider(&ProviderId::new("Not An Id"), &settings),
+            ApprovalPosture::for_provider(
+                &ProviderId::new("Not An Id"),
+                Some(crate::ProviderKind::Acp),
+                &settings
+            ),
             None,
             "no ACP Provider takes an ID like that"
         );
+    }
+
+    /// A Provider's posture follows the kind it is, where a side knows it,
+    /// rather than the shape of its ID: a Provider hosted as Native under an
+    /// ID an ACP Provider could take has no posture Shaman can name, and an
+    /// ACP Provider is never handed a Native ID's. Only where the kind is
+    /// not known is it read from the ID.
+    #[test]
+    fn a_providers_posture_follows_its_kind_and_its_id_only_where_the_kind_is_unknown() {
+        use crate::ProviderKind::{Acp, Native, Unknown};
+        let settings = EffectiveSettings::default();
+        let posture =
+            |id: &str, kind| ApprovalPosture::for_provider(&ProviderId::new(id), kind, &settings);
+        assert_eq!(posture("controlled", Some(Native)), None);
+        assert_eq!(posture("controlled", Some(Unknown)), None);
+        assert_eq!(posture("claude", Some(Acp)), None);
+        assert_eq!(
+            posture("controlled", None),
+            posture("controlled", Some(Acp))
+        );
+        assert!(matches!(
+            posture("controlled", Some(Acp)),
+            Some(ApprovalPosture::Acp { .. })
+        ));
+        for native in crate::NATIVE_PROVIDER_IDS {
+            assert_eq!(posture(native, None), posture(native, Some(Native)));
+            assert!(posture(native, None).is_some(), "{native}");
+        }
     }
 
     /// The Server declares what it adds to a Setting by the mutation that
@@ -2837,7 +2869,7 @@ mod tests {
         providers
             .into_iter()
             .filter_map(|provider| {
-                ApprovalPosture::for_provider(&ProviderId::new(provider), &defaults)
+                ApprovalPosture::for_provider(&ProviderId::new(provider), None, &defaults)
             })
             .flat_map(|posture| match posture {
                 ApprovalPosture::Claude { permission_mode: _ } => vec![PostureSetting {

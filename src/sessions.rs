@@ -46,6 +46,7 @@ mod outline;
 mod output;
 mod owed_output;
 mod posture;
+pub(crate) use posture::ProviderKinds;
 #[cfg(test)]
 mod posture_tests;
 mod projection;
@@ -223,6 +224,12 @@ struct SessionStoreState {
     /// in the public snapshot. Provider actors do not survive restoration, so
     /// restored Sessions begin a fresh local generation sequence.
     posture_generations: HashMap<SessionId, u64>,
+    /// What kind each Provider the Server hosts now declares itself, which
+    /// says what posture its Settings give it (see
+    /// [`SessionStoreState::setting_posture`]). Asked afresh each time, so
+    /// a Provider attached or edited while the Server runs is read as the
+    /// kind it is now. A store given none reads the kind from the ID.
+    provider_kinds: Option<Arc<dyn posture::ProviderKinds>>,
     /// How many times each Session has been renamed since this process began,
     /// so a derivation answering after a rename stands down even where the
     /// user wrote the very Title it was derived from. Held in memory alone: a
@@ -596,6 +603,7 @@ impl SessionStore {
             deferred,
             resumable_preparations: resumable_preparations.into_iter().collect(),
             posture_generations: HashMap::new(),
+            provider_kinds: None,
             title_renames: HashMap::new(),
             workspaces,
             sightings: Default::default(),
@@ -660,6 +668,32 @@ impl SessionStore {
     pub(crate) fn with_settings(mut self, settings: watch::Receiver<SettingsSnapshot>) -> Self {
         self.settings = settings;
         self
+    }
+
+    /// Reads each Provider's kind from `kinds`, so a Provider is given the
+    /// posture of the kind it is hosted as rather than the one its ID may
+    /// name: a Provider hosted as Native under an ID an ACP Provider could
+    /// take is no ACP Provider (ADR-0091). The server always chains this,
+    /// over its Provider registry; a test that hosts no Provider omits it.
+    pub(crate) fn with_provider_kinds(self, kinds: Arc<dyn posture::ProviderKinds>) -> Self {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .provider_kinds = Some(kinds);
+        self
+    }
+
+    /// The posture `settings` give `provider`, as the kind the Server hosts
+    /// it as now (see [`SessionStoreState::setting_posture`]).
+    pub(crate) fn setting_posture(
+        &self,
+        provider: &crate::protocol::ProviderId,
+        settings: &crate::protocol::EffectiveSettings,
+    ) -> Option<crate::protocol::ApprovalPosture> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .setting_posture(provider, settings)
     }
 
     pub(crate) fn subscribe(&self, session_id: SessionId) -> Option<SessionFeed> {

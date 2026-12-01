@@ -620,3 +620,55 @@ async fn a_removal_waits_for_working_sessions_and_leaves_its_sessions_to_read_an
     drop(running.client);
     running.server.shutdown().await.expect("shut down server");
 }
+
+/// A Provider attached while the Server runs takes the posture of the kind
+/// it is hosted as, though nothing hosted it as the Server started: an ACP
+/// Provider defined by hand starts, runs and records its
+/// `provider.<id>.permissions`, `ask` where nothing pins it, and the Model
+/// Catalog lists that posture for it.
+#[tokio::test]
+async fn a_provider_attached_live_takes_the_posture_of_the_kind_it_is_hosted_as() {
+    use shaman::protocol::{AcpPermissions, ApprovalPosture};
+    let (registry, launches) = registry();
+    let running = spawn(registry, "registry-live-posture").await;
+    define(&running.client, "my-agent", Some(defined("my-agent"))).await;
+    let posture = ApprovalPosture::Acp {
+        provider_id: ProviderId::new("my-agent"),
+        permissions: AcpPermissions::Ask,
+    };
+    let listed = running
+        .client
+        .list_models()
+        .await
+        .expect("list the Model Catalog")
+        .providers
+        .into_iter()
+        .find(|provider| provider.provider == ProviderId::new("my-agent"))
+        .expect("the attached provider is listed");
+    assert_eq!(listed.approval_posture, Some(posture.clone()));
+
+    let session = begin(&running, "my-agent").await;
+    let start = controller(&launches, 0).next_start().await;
+    assert_eq!(
+        start.approval_posture(),
+        Some(&posture),
+        "it starts under its ACP posture"
+    );
+    let mut connected = start.succeed(identity("my-agent"));
+    let turn = connected.next_turn().await;
+    assert_eq!(turn.approval_posture(), Some(&posture));
+    turn.succeed();
+    connected.emit(ProviderEvent::TurnCompleted);
+    let settled = read_until(&running.client, session, |snapshot| {
+        turns_settled(snapshot, 1)
+    })
+    .await;
+    assert_eq!(
+        settled.session.approval_posture.map(|held| held.value),
+        Some(posture),
+        "and its Session records it"
+    );
+
+    drop(running.client);
+    running.server.shutdown().await.expect("shut down server");
+}

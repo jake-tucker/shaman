@@ -159,6 +159,19 @@ struct State {
     settings: Option<EffectiveSettings>,
 }
 
+/// A Session's posture reads its Provider as the kind the registry hosts it as
+/// now, so a Provider attached or edited while the Server runs takes the
+/// posture of the kind it has become.
+impl crate::sessions::ProviderKinds for ProviderRegistry {
+    fn kind(&self, provider: &ProviderId) -> Option<crate::protocol::ProviderKind> {
+        self.inner
+            .hosted
+            .borrow()
+            .get(provider)
+            .map(|runtime| runtime.kind())
+    }
+}
+
 impl ProviderRegistry {
     /// A registry hosting `fixed`, in that order, and offered no ACP Provider yet, which runs
     /// each it comes to host on an [`AcpRuntime`].

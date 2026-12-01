@@ -110,7 +110,12 @@ fn has_approval_posture(
 /// build's Settings schema.
 fn native_provider_has_approval_posture(provider: &ProviderId) -> bool {
     provider.is_native()
-        && ApprovalPosture::for_provider(provider, &EffectiveSettings::default()).is_some()
+        && ApprovalPosture::for_provider(
+            provider,
+            Some(ProviderKind::Native),
+            &EffectiveSettings::default(),
+        )
+        .is_some()
 }
 
 /// Reading shown when a Remote is too old to report its Provider's Setting
@@ -1418,9 +1423,13 @@ impl ModelPicker {
         if acp {
             return Some(PostureShape::Acp(provider.clone()));
         }
-        ApprovalPosture::for_provider(provider, &EffectiveSettings::default())
-            .as_ref()
-            .and_then(PostureShape::of)
+        ApprovalPosture::for_provider(
+            provider,
+            Some(ProviderKind::Native),
+            &EffectiveSettings::default(),
+        )
+        .as_ref()
+        .and_then(PostureShape::of)
     }
 
     /// Whether the current Outlook is a Remote known not to support choosing an
@@ -1780,7 +1789,11 @@ impl ModelPicker {
             return Some(opened.value.clone());
         }
         if self.outlook == Outlook::Local {
-            ApprovalPosture::for_provider(provider, settings)
+            ApprovalPosture::for_provider(
+                provider,
+                self.kind_on(&Outlook::Local, provider),
+                settings,
+            )
         } else {
             None
         }

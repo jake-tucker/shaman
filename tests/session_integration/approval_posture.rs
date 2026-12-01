@@ -1779,3 +1779,94 @@ async fn an_acp_posture_naming_a_native_provider_is_refused_as_another_providers
     );
     server.shutdown().await.unwrap();
 }
+
+/// Whether a Provider takes an ACP Provider's posture is what kind the
+/// Server hosts it as, not the shape of its ID (ADR-0091): a Provider hosted
+/// as Native under an ID an ACP Provider could take starts and runs under no
+/// posture, and records none, while one hosted as an ACP Provider takes its
+/// `provider.<id>.permissions`, `ask` where nothing pins it.
+#[tokio::test]
+async fn a_provider_takes_the_posture_of_the_kind_it_is_hosted_as_not_of_its_id() {
+    use shaman::protocol::AcpPermissions;
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (acp_runtime, mut acp) =
+        ControlledProvider::with_provider(ProviderId::new("gemini"), Vec::new());
+    acp_runtime.declare_acp(shaman::protocol::ProviderSource::Manual, "Gemini");
+    let (native_runtime, mut native) =
+        ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
+    let server = server::spawn_with_providers(
+        ServerConfig::new(state.path(), "posture-by-kind").unwrap(),
+        vec![acp_runtime, native_runtime],
+    )
+    .await
+    .unwrap();
+    let mut client =
+        ManagedClient::connect(ManagedClientConfig::new(state.path(), "posture-by-kind").unwrap())
+            .await
+            .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+    let begin = |provider: &str| CreateSessionRequest {
+        session_id: None,
+        preparation_id: None,
+        agent_selection: Some(hosted_selection(provider, "model")),
+        execution_directory: shaman::protocol::ExecutionDirectory {
+            path: workspace.path().into(),
+        },
+        prompt: InitialPrompt {
+            id: PromptId::new(),
+            text: "work".into(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: None,
+    };
+
+    let on_native = client.create_session(begin("alpha")).await.unwrap();
+    let start = native.next_start().await;
+    assert_eq!(
+        start.approval_posture(),
+        None,
+        "a Provider hosted as Native under a non-Native ID starts under no posture"
+    );
+    let mut connected = start.succeed(AgentIdentity {
+        agent: AgentId::new("alpha"),
+        selection: hosted_selection("alpha", "model"),
+    });
+    let turn = connected.next_turn().await;
+    assert_eq!(turn.approval_posture(), None);
+    turn.succeed();
+    assert_eq!(
+        crate::session_integration::support::read_session(
+            server.descriptor(),
+            on_native.session.id
+        )
+        .await
+        .session
+        .approval_posture,
+        None,
+        "and its Session records none"
+    );
+
+    let on_acp = client.create_session(begin("gemini")).await.unwrap();
+    let acp_posture = ApprovalPosture::Acp {
+        provider_id: ProviderId::new("gemini"),
+        permissions: AcpPermissions::Ask,
+    };
+    let start = acp.next_start().await;
+    assert_eq!(start.approval_posture(), Some(&acp_posture));
+    let mut connected = start.succeed(AgentIdentity {
+        agent: AgentId::new("gemini"),
+        selection: hosted_selection("gemini", "model"),
+    });
+    connected.next_turn().await.succeed();
+    assert_eq!(
+        crate::session_integration::support::read_session(server.descriptor(), on_acp.session.id)
+            .await
+            .session
+            .approval_posture
+            .map(|posture| posture.value),
+        Some(acp_posture),
+        "a Provider hosted as an ACP Provider holds its ACP posture"
+    );
+}

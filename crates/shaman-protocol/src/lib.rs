@@ -3525,25 +3525,42 @@ pub enum ApprovalPosture {
 }
 
 impl ApprovalPosture {
-    pub fn for_provider(provider: &ProviderId, settings: &EffectiveSettings) -> Option<Self> {
-        match provider.as_str() {
-            "codex" => Some(Self::Codex {
-                approval_policy: settings.provider.codex.approval_policy,
-                sandbox_mode: settings.provider.codex.sandbox_mode,
-            }),
-            "claude" => Some(Self::Claude {
-                permission_mode: settings.provider.claude.permission_mode,
-            }),
-            "copilot" => Some(Self::Copilot {
-                permissions: settings.provider.copilot.permissions,
-            }),
-            // Any other ID an ACP Provider may take is one's, whose posture is
-            // its `provider.<id>.permissions`, `ask` where nothing pins it.
-            _ if provider.may_name_an_acp_provider() => Some(Self::Acp {
+    /// The posture `settings` give `provider`, a Provider of `kind`: a
+    /// Native Provider's own Setting, or an ACP Provider's
+    /// `provider.<id>.permissions`, `ask` where nothing pins it. Whether a
+    /// Provider is an ACP one is what hosts it, which its ID cannot say
+    /// (ADR-0091), so a side that knows the kind gives it. Where it is not
+    /// known, it is read from the ID: a Native ID is the Native Provider's,
+    /// and any other an ACP Provider may take is an ACP Provider's.
+    pub fn for_provider(
+        provider: &ProviderId,
+        kind: Option<ProviderKind>,
+        settings: &EffectiveSettings,
+    ) -> Option<Self> {
+        let kind = kind.unwrap_or(if provider.is_native() {
+            ProviderKind::Native
+        } else {
+            ProviderKind::Acp
+        });
+        match kind {
+            ProviderKind::Native => match provider.as_str() {
+                "codex" => Some(Self::Codex {
+                    approval_policy: settings.provider.codex.approval_policy,
+                    sandbox_mode: settings.provider.codex.sandbox_mode,
+                }),
+                "claude" => Some(Self::Claude {
+                    permission_mode: settings.provider.claude.permission_mode,
+                }),
+                "copilot" => Some(Self::Copilot {
+                    permissions: settings.provider.copilot.permissions,
+                }),
+                _ => None,
+            },
+            ProviderKind::Acp => provider.may_name_an_acp_provider().then(|| Self::Acp {
                 provider_id: provider.clone(),
                 permissions: settings.acp_permissions(provider),
             }),
-            _ => None,
+            ProviderKind::Unknown => None,
         }
     }
 
