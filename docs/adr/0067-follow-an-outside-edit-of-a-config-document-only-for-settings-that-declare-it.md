@@ -79,6 +79,7 @@ What stands in the way of the write itself is the Provider's gate, under the Set
 | Codex | `sandboxMode: workspace-write`, `approvalPolicy: on-request` | Shaman sends `workspace-write` with no extra writable roots, so a config directory outside the Workspace is outside the sandbox and escaping it asks. Unless a Workspace contains the config directory: a user's home as a Workspace, or their dotfiles repository where the document is linked from, is in reach. |
 | Claude | `permissionMode: auto` | Claude's own classifier decides. Shaman adds no rule about this path. What the classifier does with it was not verified and may change. |
 | Copilot | `permissions: auto` | Copilot's safety judge reviews each request, and Shaman approves what it recommends. Shaman adds no rule about this path. What the judge does with it was not verified and may change. |
+| ACP | `permissions: ask` | Every `session/request_permission` asks the user (ADR-0093); whether an agent asks before writing outside the Workspace depends on the external harness. Dynamic Provider keys (`enabled`, `displayName`, `acp`, `permissions`) all declare `OutsideEdit::AtNextStart` (ADR-0091). |
 | Any | `danger-full-access`, `bypassPermissions`, `allowAll` | Nothing stands in the way. |
 
 A protection that held would have to be enforced by the operating system against the user's own processes, which Shaman has no means to do from where it runs.

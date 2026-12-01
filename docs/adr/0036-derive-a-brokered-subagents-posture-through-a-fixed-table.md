@@ -22,13 +22,16 @@ A brokered Subagent on a Provider other than its spawner's takes its Approval Po
 | Copilot | ask | 1 |
 | Copilot | auto | 2 |
 | Copilot | allowAll | 4 |
+| ACP | ask | 1 |
+| ACP | dontAsk | 3 |
+| ACP | allowAll | 4 |
 
-| Level | Claude | Codex | Copilot |
-|---|---|---|---|
-| 1 | default | untrusted, workspace-write | ask |
-| 2 | acceptEdits | on-request, workspace-write | auto |
-| 3 | dontAsk | never, workspace-write | auto |
-| 4 | bypassPermissions | never, danger-full-access | allowAll |
+| Level | Claude | Codex | Copilot | ACP |
+|---|---|---|---|---|
+| 1 | default | untrusted, workspace-write | ask | ask |
+| 2 | acceptEdits | on-request, workspace-write | auto | ask |
+| 3 | dontAsk | never, workspace-write | auto | dontAsk |
+| 4 | bypassPermissions | never, danger-full-access | allowAll | allowAll |
 
 ## Considered Options
 
@@ -40,3 +43,4 @@ A brokered Subagent on a Provider other than its spawner's takes its Approval Po
 - Copilot has no unattended-contained value, so a Copilot child under a dontAsk or never/workspace-write parent runs under its safety judge and raises Interventions where the judge does not recommend approving, rather than running free.
 - Claude's auto and Copilot's auto sit at level 2 because their classifier and judge still ask; Codex's read-only sandboxes collapse into levels 1 and 3 because neither other Provider can say read-only.
 - The table is a constant, not a Setting; changing a cell is a code change recorded here.
+- ACP Providers have no Level 2 safety-judge posture (ADR-0093), so Level 2 errs toward asking (`ask`), while Level 3 maps cleanly to `dontAsk` (auto-declining permission requests).
