@@ -33,13 +33,17 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     AgentSelection, CheckoutKind, CheckoutRevision, CheckoutSummary, CreateSessionRequest,
-    ExecutionDirectory, ExecutionDirectoryStatus, Health, InitialPrompt, ModelCatalog,
-    ModelOptionKind, ModelOptionValue, NewSessionAgent, PreparationId, PreparationPrompt,
-    PrepareCheckoutRequest, ProviderId, RepositoryLocation, ResolvedWorkspace, SessionId,
-    SessionSnapshot, SourceControlAvailability, SourceControlCapability, Workspace,
+    ExecutionDirectory, ExecutionDirectoryStatus, Health, InitialPrompt, ModelOptionKind,
+    ModelOptionValue, NewSessionAgent, PreparationId, PreparationPrompt, PrepareCheckoutRequest,
+    ProviderId, RepositoryLocation, ResolvedWorkspace, SessionId, SessionSnapshot,
+    SourceControlAvailability, SourceControlCapability, Workspace,
 };
 
-use crate::{behind::Behind, device::RememberedWorkspace, providers::Providers};
+use crate::{
+    behind::Behind,
+    device::RememberedWorkspace,
+    providers::{Named, Providers},
+};
 
 /// The key the Landing's own draft is kept under, which no Session's
 /// reference can be.
@@ -144,12 +148,18 @@ pub(crate) struct Known {
     pub behind: Option<Behind>,
     /// Whether the phone holds more than one Remote, and so names Origins.
     pub origin_named: bool,
-    /// The Agent a Session begun there would get, in words.
-    pub agent: Option<String>,
-    /// The glyph of that Agent's Provider, where it has one.
-    pub provider_glyph: Option<String>,
+    /// The Agent a Session begun there would get, as the Landing shows it.
+    pub agent: Option<AgentShown>,
     /// What it may begin on there.
     pub worktrees: Worktrees,
+}
+
+/// The Agent a Session begun somewhere would get, as the Landing shows it:
+/// in words, led by its Provider's glyph where it has one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentShown {
+    pub words: String,
+    pub glyph: Option<String>,
 }
 
 /// What a Session begun in a Workspace may begin on, as its Server says.
@@ -317,8 +327,8 @@ pub(crate) fn landing(
             .is_none()
             .then(|| asks(known.origin_named.then_some(remote))),
         elsewhere: Some(ELSEWHERE.to_owned()),
-        agent: known.agent.clone(),
-        provider_glyph: known.provider_glyph.clone(),
+        agent: known.agent.as_ref().map(|agent| agent.words.clone()),
+        provider_glyph: known.agent.as_ref().and_then(|agent| agent.glyph.clone()),
         can_send: workspace.is_some() && unreachable.is_none() && working_copy.is_none(),
         worktree,
         working_copy,
@@ -344,26 +354,29 @@ pub(crate) fn asks(named: Option<&str>) -> String {
 /// the rest.
 pub(crate) const AGENT_UNAVAILABLE: &str = "Agent unavailable";
 
-/// The Agent `agent` says a new Session would get, in words, named as
-/// `models` names its Provider, its Model and each choice made of its
-/// Options: none where its Server has yet to say, or is too old to.
-pub(crate) fn agent_words(
-    agent: &NewSessionAgent,
-    models: Option<&ModelCatalog>,
-) -> Option<String> {
+/// The Agent `agent` says a new Session would get, in words, named as the
+/// catalog `providers` holds names its Provider, its Model and each choice
+/// made of its Options, and led by its Provider's glyph: none where its
+/// Server has yet to say, or is too old to.
+pub(crate) fn agent_words(agent: &NewSessionAgent, providers: &Providers) -> Option<AgentShown> {
     match agent {
         NewSessionAgent::NotSaid => None,
-        NewSessionAgent::NoAgent => Some(AGENT_UNAVAILABLE.to_owned()),
-        NewSessionAgent::Agent(selection) => Some(selection_words(selection, models)),
+        NewSessionAgent::NoAgent => Some(AgentShown {
+            words: AGENT_UNAVAILABLE.to_owned(),
+            glyph: None,
+        }),
+        NewSessionAgent::Agent(selection) => Some(selection_words(selection, providers)),
     }
 }
 
-/// `selection` as "Claude · Fable 5.2 · high", by the names `models` gives,
-/// each choice of an Option by its label and each Option turned on by its
-/// own, and by its identities where it gives none, a Native Provider by its
-/// own name.
-fn selection_words(selection: &AgentSelection, models: Option<&ModelCatalog>) -> String {
-    let model = models.and_then(|models| models.model(&selection.provider, &selection.model));
+/// `selection` as "Claude · Fable 5.2 · high", by the names the catalog
+/// `providers` holds gives, each choice of an Option by its label and each
+/// Option turned on by its own, and by its identities where it gives none, a
+/// Native Provider by its own name; led by its Provider's glyph.
+fn selection_words(selection: &AgentSelection, providers: &Providers) -> AgentShown {
+    let model = providers
+        .catalog()
+        .and_then(|models| models.model(&selection.provider, &selection.model));
     let choices = selection.options.iter().filter_map(|chosen| {
         let option = model?
             .options
@@ -382,8 +395,9 @@ fn selection_words(selection: &AgentSelection, models: Option<&ModelCatalog>) ->
             _ => None,
         }
     });
-    [
-        Providers::of(models).name(&selection.provider),
+    let Named { name, glyph } = providers.named(&selection.provider);
+    let words = [
+        name,
         model.map_or_else(
             || selection.model.as_str().to_owned(),
             |model| model.display_name.clone(),
@@ -392,7 +406,8 @@ fn selection_words(selection: &AgentSelection, models: Option<&ModelCatalog>) ->
     .into_iter()
     .chain(choices)
     .collect::<Vec<_>>()
-    .join(" · ")
+    .join(" · ");
+    AgentShown { words, glyph }
 }
 
 /// How a Session being begun stands, until its Server is seen holding it.
@@ -648,6 +663,9 @@ pub(crate) const BEGUN_WITH_THE_FIRST: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shaman_protocol::ModelCatalog;
+
+    use crate::providers::UNCATALOGUED;
 
     fn remembered(name: &str) -> RememberedWorkspace {
         RememberedWorkspace {
@@ -666,7 +684,6 @@ mod tests {
             behind: None,
             origin_named: true,
             agent: None,
-            provider_glyph: None,
             worktrees: Worktrees::Directory,
         };
         let landing = landing(Some(("desk", Some(&workspace))), &known, None);
@@ -805,48 +822,72 @@ mod tests {
         assert_eq!(
             agent_words(
                 &NewSessionAgent::Agent(selection.clone()),
-                Some(&acp_catalog())
-            )
-            .as_deref(),
-            Some("Gemini CLI · Gemini 3 Pro · YOLO · Sandbox")
+                &Providers::of(acp_catalog())
+            ),
+            Some(AgentShown {
+                words: "Gemini CLI · Gemini 3 Pro · YOLO · Sandbox".to_owned(),
+                glyph: Some(shaman_icons::ACP_PROVIDER.to_string()),
+            })
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(selection), None).as_deref(),
-            Some("gemini · gemini-3-pro"),
-            "an ACP Provider by its identifier before the catalog names it"
+            agent_words(&NewSessionAgent::Agent(selection), &UNCATALOGUED),
+            Some(AgentShown {
+                words: "gemini · gemini-3-pro".to_owned(),
+                glyph: None,
+            }),
+            "an ACP Provider by its identifier before the catalog names it, text alone"
         );
     }
 
     #[test]
     fn the_agent_is_named_as_the_model_catalog_names_it_and_unavailable_where_there_is_none() {
-        let models = catalog();
+        let models = Providers::of(catalog());
+        let words = |agent: &NewSessionAgent, providers: &Providers| {
+            agent_words(agent, providers).map(|agent| agent.words)
+        };
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(fable("high")), Some(&models)).as_deref(),
+            words(&NewSessionAgent::Agent(fable("high")), &models).as_deref(),
             Some("Claude · Fable 5.2 · high")
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(fable("high")), None).as_deref(),
+            agent_words(&NewSessionAgent::Agent(fable("high")), &models)
+                .and_then(|agent| agent.glyph),
+            shaman_icons::provider_glyph("claude").map(String::from),
+            "led by its Provider's glyph"
+        );
+        assert_eq!(
+            words(&NewSessionAgent::Agent(fable("high")), &UNCATALOGUED).as_deref(),
             Some("Claude · claude-fable-5-2"),
             "by its identities before the catalog names it, a Native Provider by its own name"
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::NoAgent, Some(&models)).as_deref(),
-            Some("Agent unavailable")
+            agent_words(&NewSessionAgent::NoAgent, &models),
+            Some(AgentShown {
+                words: "Agent unavailable".to_owned(),
+                glyph: None,
+            })
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::NotSaid, Some(&models)),
+            agent_words(&NewSessionAgent::NotSaid, &models),
             None,
             "a Server too old to say shows no line"
         );
         let landing = landing(
             Some(("desk", Some(&remembered("shaman")))),
             &Known {
-                agent: Some("Agent unavailable".to_owned()),
+                agent: Some(AgentShown {
+                    words: "Gemini CLI · Gemini 3 Pro".to_owned(),
+                    glyph: Some(shaman_icons::ACP_PROVIDER.to_string()),
+                }),
                 ..Known::default()
             },
             None,
         );
-        assert_eq!(landing.agent.as_deref(), Some("Agent unavailable"));
+        assert_eq!(landing.agent.as_deref(), Some("Gemini CLI · Gemini 3 Pro"));
+        assert_eq!(
+            landing.provider_glyph,
+            Some(shaman_icons::ACP_PROVIDER.to_string())
+        );
     }
 
     #[test]

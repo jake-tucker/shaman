@@ -19,6 +19,7 @@ fn listed(origin: Option<&str>) -> Listed {
         title: Some("Tidy the build".to_owned()),
         workspace: None,
         branch: None,
+        providers: crate::providers::UNCATALOGUED.clone(),
     }
 }
 
@@ -87,24 +88,67 @@ fn a_working_session_has_a_bar_saying_so_since_it_began_with_stop_and_a_composer
     );
 }
 
+/// `snapshot`, its Agent on the ACP Provider "gemini".
+fn on_gemini(mut snapshot: SessionSnapshot) -> SessionSnapshot {
+    snapshot.session.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new("gemini"),
+        model: shaman_protocol::ModelId::new("gemini-3-pro"),
+        options: Vec::new(),
+    });
+    snapshot
+}
+
+/// What the listing knows of a Session on a Remote whose catalog says
+/// "gemini" takes no steer.
+fn listed_on_gemini() -> Listed {
+    Listed {
+        providers: crate::providers::Providers::acp(
+            "gemini",
+            "Gemini CLI",
+            shaman_protocol::ProviderCapabilities {
+                supports_steer: false,
+                ..shaman_protocol::ProviderCapabilities::default()
+            },
+        ),
+        ..listed(None)
+    }
+}
+
+fn framed_on_gemini(snapshot: &SessionSnapshot) -> SessionFrame {
+    frame_of(
+        "desk-key",
+        Some(&listed_on_gemini()),
+        Some(snapshot),
+        None,
+        &Local::default(),
+        None,
+        &InTree::default(),
+    )
+}
+
 #[test]
 fn a_turn_working_on_a_provider_that_takes_no_steer_queues_what_is_sent_and_offers_no_steer() {
-    assert!(queues(Some(&working()), false));
-    assert!(!queues(Some(&working()), true), "one that steers steers");
-    assert!(
-        !queues(Some(&snapshot()), false),
+    let listed = listed_on_gemini();
+    assert_eq!(
+        delivery(&listed, Some(&on_gemini(working()))),
+        PromptDelivery::Queue
+    );
+    assert_eq!(
+        delivery(&listed, Some(&on_gemini(snapshot()))),
+        PromptDelivery::Steer,
         "with no Turn working a send begins one"
     );
-    assert!(!queues(None, false));
+    assert_eq!(
+        delivery(&listed, Some(&working())),
+        PromptDelivery::Steer,
+        "a Provider its catalog says nothing of steers, as its Server answers for itself"
+    );
+    assert_eq!(delivery(&listed, None), PromptDelivery::Steer);
 
-    let mut snapshot = working();
+    let mut snapshot = on_gemini(working());
     let queued = prompt("Then tidy the docs", PromptDelivery::Queue, 1);
     snapshot.prompts = vec![queued.clone()];
-    let local = Local {
-        queues: true,
-        ..Local::default()
-    };
-    let frame = framed(&snapshot, &local, false);
+    let frame = framed_on_gemini(&snapshot);
     assert_eq!(
         frame.composer,
         Some(Composer {
@@ -132,6 +176,26 @@ fn a_turn_working_on_a_provider_that_takes_no_steer_queues_what_is_sent_and_offe
         Some("Stop"),
         "it stops as any Turn does"
     );
+}
+
+#[test]
+fn a_prompt_queued_on_a_provider_that_takes_no_steer_offers_no_steer_with_no_turn_working() {
+    let mut snapshot = on_gemini(snapshot());
+    let queued = prompt("Then tidy the docs", PromptDelivery::Queue, 1);
+    snapshot.prompts = vec![queued];
+    let frame = framed_on_gemini(&snapshot);
+    assert_eq!(
+        frame
+            .composer
+            .map(|composer| composer.placeholder)
+            .as_deref(),
+        Some("Message")
+    );
+    let [queued] = frame.queued.as_slice() else {
+        panic!("one queued: {:?}", frame.queued);
+    };
+    assert_eq!(queued.steer_now, None);
+    assert_eq!(queued.cancel.as_deref(), Some("Cancel"));
 }
 
 #[test]

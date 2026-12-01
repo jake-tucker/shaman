@@ -42,7 +42,7 @@ use crate::{
     conversation::{Tone, humanized_duration},
     intervention::{self, Owed},
     notices::Notices,
-    providers::{Providers, UNCATALOGUED},
+    providers::{Named, Providers, UNCATALOGUED},
 };
 
 /// The button an open Session's navigation bar offers its tree by, where the
@@ -1247,6 +1247,13 @@ pub(crate) fn sheet(
             )
         })
         .flatten();
+    let selection = selection_line(
+        pairings.providers(remote),
+        top.provider.as_ref(),
+        top.model.as_ref(),
+        false,
+        top.status,
+    );
     let mut rows = vec![TreeRow {
         id: top_reference.clone(),
         session: Some(top_reference),
@@ -1254,17 +1261,8 @@ pub(crate) fn sheet(
         marker: top.status.map(Tone::from),
         title: top.title.clone(),
         place,
-        line: selection_line(
-            pairings.providers(remote),
-            top.provider.as_ref(),
-            top.model.as_ref(),
-            false,
-            top.status,
-        ),
-        provider_glyph: top
-            .provider
-            .as_ref()
-            .and_then(|provider| pairings.providers(remote).glyph(provider)),
+        line: selection.line,
+        provider_glyph: selection.glyph,
         open: top.session_id == open,
         ..slot(Slot {
             waits_on: top
@@ -1479,19 +1477,17 @@ fn session_row(
         working_since: session.working_since,
         monitoring: session.monitoring_since.is_some(),
     });
+    let selection = selection_line(
+        providers,
+        session.provider.as_ref(),
+        session.model.as_ref(),
+        session.subagents_unshown,
+        session.status,
+    );
     TreeRow {
         marker: session.status.map(Tone::from),
-        line: selection_line(
-            providers,
-            session.provider.as_ref(),
-            session.model.as_ref(),
-            session.subagents_unshown,
-            session.status,
-        ),
-        provider_glyph: session
-            .provider
-            .as_ref()
-            .and_then(|provider| providers.glyph(provider)),
+        line: selection.line,
+        provider_glyph: selection.glyph,
         trailing: slotted.trailing,
         needs_you: slotted.needs_you,
         since: slotted.since,
@@ -1499,28 +1495,39 @@ fn session_row(
     }
 }
 
+/// The line beneath a Session's Title, and the glyph leading it.
+struct SelectionLine {
+    line: Option<String>,
+    glyph: Option<String>,
+}
+
 /// The line beneath a Session's Title: the Provider and Model its Agent
-/// Selection names, the Provider by the name `providers` gives it, that
-/// opening it shows Subagents not shown here, and its outcome where the
-/// Marker would not tell it.
+/// Selection names, the Provider as `providers` names it and led by its
+/// glyph, that opening it shows Subagents not shown here, and its outcome
+/// where the Marker would not tell it.
 fn selection_line(
     providers: &Providers,
     provider: Option<&ProviderId>,
     model: Option<&shaman_protocol::ModelId>,
     subagents_unshown: bool,
     status: Option<ActivityStatus>,
-) -> Option<String> {
-    Some(
-        provider
-            .map(|provider| providers.name(provider))
-            .into_iter()
+) -> SelectionLine {
+    let (name, glyph) = provider
+        .map(|provider| {
+            let Named { name, glyph } = providers.named(provider);
+            (Some(name), glyph)
+        })
+        .unwrap_or_default();
+    let line = Some(
+        name.into_iter()
             .chain(model.map(ToString::to_string))
             .chain(subagents_unshown.then(|| NOT_ALL_SHOWN.to_owned()))
             .chain(status.and_then(outcome_word).map(str::to_owned))
             .collect::<Vec<_>>()
             .join(" · "),
     )
-    .filter(|line| !line.is_empty())
+    .filter(|line| !line.is_empty());
+    SelectionLine { line, glyph }
 }
 
 /// Where a Session works, as its entry says it: the Remote `on`, where it

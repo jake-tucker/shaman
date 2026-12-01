@@ -179,10 +179,6 @@ pub(crate) struct Local {
     /// The Session being begun, until its Server answers with the one it
     /// made: what the screen is drawn from in the meantime.
     pub provisional: Option<Provisional>,
-    /// Whether a Prompt sent now is queued for after the working Turn
-    /// rather than steering it, its Provider taking no steer, as the
-    /// Session last read: what [`queues`] said of it.
-    pub queues: bool,
     /// Whether the screen has gone.
     pub closed: bool,
 }
@@ -284,12 +280,32 @@ pub(crate) fn prompt_referenced(reference: &str) -> Option<PromptId> {
     serde_json::from_value(serde_json::Value::String(reference.to_owned())).ok()
 }
 
+/// Whether the Provider the Agent of the Session `snapshot` holds runs on
+/// takes a steer, as its Remote's catalog, which `listed` carries, says; one
+/// not yet read is taken to, as its Server answers for itself.
+pub(crate) fn steers(listed: &Listed, snapshot: Option<&SessionSnapshot>) -> bool {
+    snapshot
+        .and_then(crate::tree::provider)
+        .is_none_or(|provider| listed.providers.capabilities(&provider).supports_steer)
+}
+
 /// Whether a Prompt sent to the Session `snapshot` holds is queued for after
 /// its working Turn rather than steering it: where a Turn works on a
 /// Provider that, as `steers` says, takes no steer. Where none works it
 /// begins a Turn either way.
 pub(crate) fn queues(snapshot: Option<&SessionSnapshot>, steers: bool) -> bool {
     !steers && snapshot.is_some_and(|snapshot| snapshot.working_since().is_some())
+}
+
+/// How a Prompt sent now to the Session `snapshot` holds, which `listed`
+/// says what the listing knows of, is delivered: queued where [`queues`]
+/// says, else as a steer, which begins a Turn where none works.
+pub(crate) fn delivery(listed: &Listed, snapshot: Option<&SessionSnapshot>) -> PromptDelivery {
+    if queues(snapshot, steers(listed, snapshot)) {
+        PromptDelivery::Queue
+    } else {
+        PromptDelivery::Steer
+    }
 }
 
 /// What frames a Session on the Remote `remote` names: its Title and place
@@ -374,10 +390,12 @@ pub(crate) fn frame_of(
         };
     }
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
+    let steers = steers(listed, snapshot);
     // Where the working Turn's Provider takes no steer, send queues, so
     // nothing is offered on holding it.
+    let queues = queues(snapshot, steers);
     let composer = (!subagent).then(|| Composer {
-        placeholder: if local.queues {
+        placeholder: if queues {
             QUEUE_FOR_AFTER
         } else if working {
             "Steer, or hold send to queue"
@@ -385,7 +403,7 @@ pub(crate) fn frame_of(
             "Message"
         }
         .to_owned(),
-        queue: (working && !local.queues).then(|| QUEUE_FOR_AFTER.to_owned()),
+        queue: (working && !queues).then(|| QUEUE_FOR_AFTER.to_owned()),
         unreachable: cut.map(|cut| cut_line(cut, listed)),
         note: local.note.clone(),
         can_send: cut.is_none(),
@@ -424,7 +442,7 @@ pub(crate) fn frame_of(
         gone,
         bar,
         composer,
-        queued: queued(snapshot, local),
+        queued: queued(snapshot, local, steers),
         intervention,
         tree: tree.button.clone(),
         waiting: snapshot.map_or_else(Vec::new, |snapshot| {
@@ -693,8 +711,9 @@ fn watching(watches: &[WatchSummary]) -> Option<String> {
 }
 
 /// The Prompts queued for after the working Turn, oldest first, and then
-/// those this screen is sending to be queued.
-fn queued(snapshot: Option<&SessionSnapshot>, local: &Local) -> Vec<QueuedPrompt> {
+/// those this screen is sending to be queued, offered to steer with now
+/// where the Provider, as `steers` says, takes a steer.
+fn queued(snapshot: Option<&SessionSnapshot>, local: &Local, steers: bool) -> Vec<QueuedPrompt> {
     let mut held = snapshot
         .into_iter()
         .flat_map(|snapshot| &snapshot.prompts)
@@ -709,9 +728,9 @@ fn queued(snapshot: Option<&SessionSnapshot>, local: &Local) -> Vec<QueuedPrompt
             text: prompt.text.clone(),
             note: crate::conversation::carried(prompt.attachments.len(), &prompt.skill_invocations),
             label: "Queued".to_owned(),
-            // Steering the working Turn now is not offered where its
-            // Provider takes no steer.
-            steer_now: (!local.queues).then(|| "Steer now".to_owned()),
+            // Steering with it now is never offered where its Provider takes
+            // no steer, whether or not a Turn works.
+            steer_now: steers.then(|| "Steer now".to_owned()),
             cancel: Some("Cancel".to_owned()),
         })
         .chain(

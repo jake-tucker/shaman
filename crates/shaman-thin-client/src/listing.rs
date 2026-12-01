@@ -45,7 +45,7 @@ use shaman_client::{
 };
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
-    Author, CheckoutKind, CheckoutRevision, CheckoutSummary, ModelCatalog, NewSessionAgent,
+    Author, CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent,
     ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
     SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
     StandingReading, Workspace, WorkspaceId, WorkspaceListing, WorkspaceListingRevision,
@@ -59,7 +59,7 @@ use crate::{
     device::RememberedWorkspace,
     drafts::Drafts,
     notices::Notices,
-    providers::Providers,
+    providers::{Providers, UNCATALOGUED},
     reach::{self, Network, Reach, Reaching, Reading, Unreached},
     relays::{self, LoginOffer, RelayHint, Relays},
     tree::{Paired, Pairings},
@@ -512,9 +512,10 @@ pub(crate) struct Answered {
     /// The Agent a Session begun there with none would get, as its health
     /// last said, or none before it has been asked.
     pub agent: Option<NewSessionAgent>,
-    /// Its Model Catalog, which names that Agent, or none before its Session
-    /// catalog has first carried one.
-    pub models: Option<ModelCatalog>,
+    /// Its Model Catalog, which names that Agent and what each of its
+    /// Providers can do, or none before its Session catalog has first
+    /// carried one.
+    pub providers: Providers,
     /// The Workspaces at the paths the Landings up last asked to have
     /// resolved, as the Remote resolved them: their Worktrees and whether a
     /// Session may begin on the main one.
@@ -1837,13 +1838,7 @@ impl Listings {
             agent: remote
                 .agent
                 .as_ref()
-                .and_then(|agent| crate::beginning::agent_words(agent, remote.models.as_ref())),
-            provider_glyph: match &remote.agent {
-                Some(NewSessionAgent::Agent(selection)) => {
-                    Providers::of(remote.models.as_ref()).glyph(&selection.provider)
-                }
-                _ => None,
-            },
+                .and_then(|agent| crate::beginning::agent_words(agent, &remote.providers)),
             worktrees: crate::beginning::worktrees(
                 listed,
                 remote
@@ -1893,6 +1888,7 @@ impl Listings {
                     .and_then(|summary| summary.checkout_state.as_ref())
                     .and_then(checkout_state)
                     .map(|line| line.words),
+                providers: remote.providers.clone(),
             },
         })
     }
@@ -2049,6 +2045,8 @@ pub(crate) struct Listed {
     pub workspace: Option<(std::path::PathBuf, String)>,
     /// Its Worktree's Checkout State, where it has one.
     pub branch: Option<String>,
+    /// What its Remote's Model Catalog says of each Provider it hosts.
+    pub providers: Providers,
 }
 
 #[cfg(test)]
@@ -2354,7 +2352,7 @@ impl Shared {
                 local_only: false,
                 relay_hint: None,
                 agent: None,
-                models: None,
+                providers: UNCATALOGUED.clone(),
                 resolved: Vec::new(),
             },
             generation,
@@ -2433,7 +2431,7 @@ impl Shared {
                         fingerprint: remote.fingerprint.clone(),
                         name: remote.name.clone(),
                         paths: remote.paths_heard.then(|| remote.paths.clone()),
-                        providers: Providers::of(remote.models.as_ref()),
+                        providers: remote.providers.clone(),
                     })
                     .collect(),
             );
@@ -2576,7 +2574,7 @@ async fn follow_catalog(
                         return;
                     };
                     shared.change(&name, generation, |answered| {
-                        answered.models = Some(models);
+                        answered.providers = Providers::of(models);
                     });
                     agent_wanted.notify_one();
                     None

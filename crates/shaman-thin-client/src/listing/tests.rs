@@ -72,7 +72,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
         local_only: false,
         relay_hint: None,
         agent: None,
-        models: None,
+        providers: crate::providers::UNCATALOGUED.clone(),
         resolved: Vec::new(),
     }
 }

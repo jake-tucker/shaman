@@ -113,6 +113,10 @@ pub(crate) struct Acting {
     pub asking: Asking,
     pub local: Arc<watch::Sender<Local>>,
     pub landing_note: Arc<watch::Sender<Option<String>>>,
+    /// How a Prompt sent now is delivered, as the reader last worked it out
+    /// from the Session and what its Remote's catalog says of its Provider:
+    /// as a steer until then.
+    pub delivery: watch::Receiver<PromptDelivery>,
 }
 
 #[uniffi::export]
@@ -282,11 +286,7 @@ impl OpenSession {
     /// this one goes back to the composer, saying so.
     pub async fn send(&self, text: String) -> Result<(), ActError> {
         let acting = self.acting.clone();
-        let delivery = if acting.local.borrow().queues {
-            PromptDelivery::Queue
-        } else {
-            PromptDelivery::Steer
-        };
+        let delivery = *acting.delivery.borrow();
         self.act(async move { acting.prompt(text, delivery).await })
             .await
     }
@@ -753,13 +753,9 @@ fn opened(
         .map(|opening| (remote.clone(), opening.session_id));
     let in_tree = named
         .as_ref()
-        .map_or_else(InTree::default, |(remote, open)| {
-            tree::in_tree(
-                &tree_seen.borrow(),
-                *open,
-                None,
-                listings.pairings().borrow().providers(remote),
-            )
+        .zip(listed.as_ref())
+        .map_or_else(InTree::default, |((_, open), listed)| {
+            tree::in_tree(&tree_seen.borrow(), *open, None, &listed.providers)
         });
     let held = Local {
         provisional,
@@ -787,6 +783,7 @@ fn opened(
             .map_or_else(conversation::loading, frame::provisional_items),
     ));
     let local = Arc::new(watch::Sender::new(held));
+    let (delivering, delivery) = watch::channel(PromptDelivery::Steer);
     let reading = Arc::new(AtomicBool::new(true));
     let attached = Arc::new(if opening.is_some() {
         Attachments::default()
@@ -819,6 +816,7 @@ fn opened(
             behind: opening.behind,
             frame,
             conversation,
+            delivering,
             pacing,
         };
         runtime.spawn(reader.read())
@@ -837,6 +835,7 @@ fn opened(
             asking: asked.asking,
             local,
             landing_note: asked.landing_note,
+            delivery,
         },
         attached,
         tree: tree_seen,
@@ -1541,6 +1540,8 @@ struct Reader {
     behind: watch::Receiver<Option<Behind>>,
     frame: watch::Sender<SessionFrame>,
     conversation: watch::Sender<Shown>,
+    /// How a Prompt sent now is delivered, which its acts read.
+    delivering: watch::Sender<PromptDelivery>,
     pacing: Pacing,
 }
 
@@ -2033,13 +2034,10 @@ impl Reader {
         }
     }
 
-    /// Takes what the phone's Pairings say now: its Remote's paths and what
-    /// its catalog says of each Provider, and which Sessions on other
-    /// Servers the rows attached open.
+    /// Takes what the phone's Pairings say now: its Remote's paths, and which
+    /// Sessions on other Servers the rows attached open.
     fn take_pairings(&self) {
         self.tell_tree();
-        // What its Remote's catalog says of its Provider frames it too.
-        self.show_frame();
         self.fill_attached();
     }
 
@@ -2088,28 +2086,15 @@ impl Reader {
     }
 
     fn show_frame(&self) {
-        let providers = self.pairings.borrow().providers(&self.remote).clone();
         let in_tree = tree::in_tree(
             &self.tree_seen.borrow(),
             self.session_id,
             self.snapshot.as_ref(),
-            &providers,
+            &self.listed.providers,
         );
-        // Whether a Prompt sent now queues, as the Provider its Agent runs
-        // on says, which the acts read too; written without telling, as it
-        // changes nothing the screen holds of its own.
-        let steers = self
-            .snapshot
-            .as_ref()
-            .and_then(tree::provider)
-            .is_none_or(|provider| providers.capabilities(&provider).supports_steer);
-        if let Some(local) = self.local.upgrade() {
-            let queues = frame::queues(self.snapshot.as_ref(), steers);
-            local.send_if_modified(|local| {
-                local.queues = queues;
-                false
-            });
-        }
+        let delivery = frame::delivery(&self.listed, self.snapshot.as_ref());
+        self.delivering
+            .send_if_modified(|current| std::mem::replace(current, delivery) != delivery);
         let frame = frame_of(
             &self.remote,
             Some(&self.listed),
@@ -2241,6 +2226,7 @@ mod tests {
             behind: opening.behind,
             frame,
             conversation,
+            delivering: watch::channel(PromptDelivery::Steer).0,
             pacing: Pacing {
                 initial_backoff: backoff,
                 max_backoff: backoff,

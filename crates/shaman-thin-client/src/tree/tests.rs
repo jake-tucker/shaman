@@ -789,13 +789,13 @@ fn pairings() -> Pairings {
                 WorkspacePaths::default()
                     .with_sidekick_workspace(std::path::Path::new("/data/sidekick")),
             ),
-            providers: Providers::default(),
+            providers: UNCATALOGUED.clone(),
         },
         Paired {
             fingerprint: LAB.to_owned(),
             name: "lab".to_owned(),
             paths: Some(WorkspacePaths::default()),
-            providers: Providers::default(),
+            providers: UNCATALOGUED.clone(),
         },
     ])
 }

@@ -13,44 +13,44 @@
 //!
 //! [`ACP_PROVIDERS_SINCE`]: shaman_protocol::ACP_PROVIDERS_SINCE
 
+use std::sync::Arc;
+
 use shaman_client_model::providers::{floor_capabilities, name_without_catalog};
-use shaman_protocol::{ModelCatalog, ProviderCapabilities, ProviderId, ProviderKind};
+use shaman_protocol::{ModelCatalog, ProviderCapabilities, ProviderId, ProviderModelCatalog};
 
-/// Every Provider a Remote's Model Catalog names, by what it says of each.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Providers(Vec<Hosted>);
-
-/// One Provider as its Remote's catalog names it.
+/// A Remote's Model Catalog, as its Providers are read from it, or none
+/// before one is in hand. Shared, so every surface reading it reads the one
+/// catalog the Remote last carried.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Hosted {
-    provider: ProviderId,
-    display_name: String,
-    kind: Option<ProviderKind>,
-    capabilities: Option<ProviderCapabilities>,
-}
+pub(crate) struct Providers(Option<Arc<ModelCatalog>>);
 
 /// What a Remote whose catalog is not in hand says of its Providers: none.
-pub(crate) static UNCATALOGUED: Providers = Providers(Vec::new());
+pub(crate) static UNCATALOGUED: Providers = Providers(None);
+
+/// A Provider as a line names it: by its name, led by its glyph where it has
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub name: String,
+    pub glyph: Option<String>,
+}
 
 impl Providers {
-    /// What `catalog` says of each Provider, where a catalog is in hand.
-    pub fn of(catalog: Option<&ModelCatalog>) -> Self {
-        Self(
-            catalog
-                .into_iter()
-                .flat_map(|catalog| &catalog.providers)
-                .map(|provider| Hosted {
-                    provider: provider.provider.clone(),
-                    display_name: provider.display_name.clone(),
-                    kind: provider.kind,
-                    capabilities: provider.capabilities.clone(),
-                })
-                .collect(),
-        )
+    /// What `catalog` says of each Provider.
+    pub fn of(catalog: ModelCatalog) -> Self {
+        Self(Some(Arc::new(catalog)))
     }
 
-    fn hosted(&self, provider: &ProviderId) -> Option<&Hosted> {
-        self.0.iter().find(|hosted| hosted.provider == *provider)
+    /// The catalog, where one is in hand.
+    pub fn catalog(&self) -> Option<&ModelCatalog> {
+        self.0.as_deref()
+    }
+
+    fn hosted(&self, provider: &ProviderId) -> Option<&ProviderModelCatalog> {
+        self.catalog()?
+            .providers
+            .iter()
+            .find(|hosted| hosted.provider == *provider)
     }
 
     /// What `provider` is called: the name its catalog gives, else a Native
@@ -63,12 +63,14 @@ impl Providers {
             .to_owned()
     }
 
-    /// The glyph leading `provider`'s name, where it has one: a Native
-    /// Provider's own, whatever its catalog says, or the one every ACP
-    /// Provider shares.
-    pub fn glyph(&self, provider: &ProviderId) -> Option<String> {
+    /// `provider` by its name and the glyph leading it: a Native Provider's
+    /// own, whatever its catalog says, or the one every ACP Provider shares.
+    pub fn named(&self, provider: &ProviderId) -> Named {
         let kind = self.hosted(provider).and_then(|hosted| hosted.kind);
-        shaman_icons::provider_glyph_for(provider, kind).map(String::from)
+        Named {
+            name: self.name(provider),
+            glyph: shaman_icons::provider_glyph_for(provider, kind).map(String::from),
+        }
     }
 
     /// What `provider` can do: what its catalog says, and otherwise what it
@@ -89,22 +91,25 @@ impl Providers {
         display_name: &str,
         capabilities: ProviderCapabilities,
     ) -> Self {
-        Self(vec![Hosted {
-            provider: ProviderId::new(provider),
-            display_name: display_name.to_owned(),
-            kind: Some(ProviderKind::Acp),
-            capabilities: Some(capabilities),
-        }])
+        Self::of(ModelCatalog {
+            providers: vec![tests::catalogued(
+                provider,
+                display_name,
+                Some(shaman_protocol::ProviderKind::Acp),
+                Some(capabilities),
+            )],
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use shaman_protocol::{ManualCompaction, ProviderCatalogStatus, ProviderModelCatalog};
+pub(crate) mod tests {
+    use shaman_client_model::providers::floor_capabilities;
+    use shaman_protocol::{ProviderCatalogStatus, ProviderKind};
 
     use super::*;
 
-    fn catalogued(
+    pub(crate) fn catalogued(
         provider: &str,
         display_name: &str,
         kind: Option<ProviderKind>,
@@ -125,15 +130,17 @@ mod tests {
         ProviderId::new(provider)
     }
 
+    const NATIVE: [&str; 3] = ["codex", "copilot", "claude"];
+
     #[test]
     fn a_provider_is_named_as_its_catalog_names_it_else_as_a_native_one_else_by_its_identifier() {
-        let providers = Providers::of(Some(&ModelCatalog {
+        let providers = Providers::of(ModelCatalog {
             providers: vec![
                 catalogued("gemini", "Gemini CLI", Some(ProviderKind::Acp), None),
                 catalogued("claude", "Claude Code", None, None),
                 catalogued("goose", "  ", Some(ProviderKind::Acp), None),
             ],
-        }));
+        });
         assert_eq!(providers.name(&id("gemini")), "Gemini CLI");
         assert_eq!(providers.name(&id("claude")), "Claude Code");
         assert_eq!(
@@ -141,44 +148,58 @@ mod tests {
             "goose",
             "a blank name names nothing"
         );
-        for uncatalogued in [&providers, &UNCATALOGUED] {
-            assert_eq!(uncatalogued.name(&id("codex")), "Codex");
-            assert_eq!(uncatalogued.name(&id("copilot")), "Copilot");
-            assert_eq!(uncatalogued.name(&id("my-acp")), "my-acp");
+        for native in NATIVE {
+            assert_eq!(
+                UNCATALOGUED.name(&id(native)),
+                name_without_catalog(&id(native)),
+                "the floor every Client shares names {native}"
+            );
         }
+        assert_eq!(UNCATALOGUED.name(&id("my-acp")), "my-acp");
     }
 
     #[test]
     fn an_acp_provider_is_led_by_the_plug_and_one_of_no_known_kind_by_nothing() {
-        let providers = Providers::of(Some(&ModelCatalog {
+        let providers = Providers::of(ModelCatalog {
             providers: vec![
                 catalogued("gemini", "Gemini CLI", Some(ProviderKind::Acp), None),
                 catalogued("later", "Later", Some(ProviderKind::Unknown), None),
             ],
-        }));
-        let plug = shaman_icons::ACP_PROVIDER.to_string();
-        assert_eq!(providers.glyph(&id("gemini")), Some(plug));
-        assert_eq!(providers.glyph(&id("later")), None);
+        });
         assert_eq!(
-            UNCATALOGUED.glyph(&id("gemini")),
-            None,
+            providers.named(&id("gemini")),
+            Named {
+                name: "Gemini CLI".to_owned(),
+                glyph: Some(shaman_icons::ACP_PROVIDER.to_string()),
+            }
+        );
+        assert_eq!(providers.named(&id("later")).glyph, None);
+        assert_eq!(
+            UNCATALOGUED.named(&id("gemini")),
+            Named {
+                name: "gemini".to_owned(),
+                glyph: None,
+            },
             "no catalog says its kind"
         );
         // A Native Provider is led by its own on a Server too old to say its
         // kind.
         assert_eq!(
-            UNCATALOGUED.glyph(&id("claude")),
-            shaman_icons::provider_glyph("claude").map(String::from)
+            UNCATALOGUED.named(&id("claude")),
+            Named {
+                name: "Claude".to_owned(),
+                glyph: shaman_icons::provider_glyph("claude").map(String::from),
+            }
         );
     }
 
     #[test]
-    fn what_a_provider_can_do_is_its_catalogs_word_else_the_floors() {
+    fn what_a_provider_can_do_is_its_catalogs_word_else_the_shared_floors() {
         let declared = ProviderCapabilities {
             supports_steer: false,
             ..ProviderCapabilities::default()
         };
-        let providers = Providers::of(Some(&ModelCatalog {
+        let providers = Providers::of(ModelCatalog {
             providers: vec![
                 catalogued(
                     "gemini",
@@ -189,22 +210,20 @@ mod tests {
                 // As a Server older than ACP Providers lists one.
                 catalogued("codex", "Codex", None, None),
             ],
-        }));
+        });
         assert_eq!(providers.capabilities(&id("gemini")), declared);
-        let codex = providers.capabilities(&id("codex"));
-        assert!(codex.supports_steer && codex.supports_move && codex.supports_image_attachments);
-        assert!(codex.supports_subagent_stop);
-        assert_eq!(codex.manual_compaction, ManualCompaction::Supported);
-        assert!(!codex.offers_context_breakdown);
-        let claude = UNCATALOGUED.capabilities(&id("claude"));
-        assert!(claude.supports_subagent_stop && claude.offers_context_breakdown);
-        assert_eq!(claude.manual_compaction, ManualCompaction::WithInstructions);
-        let copilot = UNCATALOGUED.capabilities(&id("copilot"));
-        assert!(!copilot.supports_subagent_stop && copilot.offers_context_breakdown);
         assert_eq!(
-            copilot.manual_compaction,
-            ManualCompaction::WithInstructions
+            providers.capabilities(&id("codex")),
+            floor_capabilities(&id("codex")),
+            "a catalog naming no capabilities says nothing of them"
         );
+        for native in NATIVE {
+            assert_eq!(
+                UNCATALOGUED.capabilities(&id(native)),
+                floor_capabilities(&id(native)),
+                "{native}"
+            );
+        }
         assert_eq!(
             UNCATALOGUED.capabilities(&id("my-acp")),
             ProviderCapabilities::default(),
