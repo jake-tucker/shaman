@@ -287,9 +287,13 @@ pub(crate) struct ProcessStdio {
 ///
 /// On Windows a bare or extensionless executable is first found as a shell would find it, a
 /// `.cmd` shim included, and a batch file is refused an argument holding a line break; see
-/// `windows_command`.
+/// `windows_command`. That holds for every harness, Native ones too: a bare `claude`, `codex` or
+/// `copilot` an npm install left as a `.cmd` shim launches, and one in an earlier `PATH`
+/// directory is chosen over an `.exe` in a later one, as in a shell, unless the launch hands it
+/// a line break, when the `.exe` is chosen instead.
 fn harness_command(spec: &HarnessSpec) -> Result<Command, ProviderError> {
-    let executable = launched_executable(spec)?;
+    let executable = launched_executable(spec)
+        .map_err(|refused| ProviderError::new(could_not_launch(spec, refused)))?;
     let mut command = Command::new(&executable);
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
@@ -303,39 +307,21 @@ fn harness_command(spec: &HarnessSpec) -> Result<Command, ProviderError> {
     Ok(command)
 }
 
-/// The executable a launch of `spec` runs.
+/// The executable a launch of `spec` runs, as the child's own environment finds it, or why it is
+/// refused.
 #[cfg(windows)]
-fn launched_executable(spec: &HarnessSpec) -> Result<OsString, ProviderError> {
-    // What the child is launched with is what it would be found by: its own environment's
-    // variables, where `spec` sets them, else those it inherits.
-    let variable = |name: &str| {
-        spec.env
-            .iter()
-            .rev()
-            .find(|(variable, _)| variable.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var_os(name))
-    };
-    let executable = super::windows_command::resolve(
-        &spec.executable,
-        variable("PATH").as_deref(),
-        variable("PATHEXT").as_deref(),
-    );
-    super::windows_command::refuse_line_breaks_for_batch(&executable, &spec.args).map_err(
-        |refused| {
-            ProviderError::new(format!(
-                "could not launch {} `{}`: {refused}",
-                spec.name,
-                executable.to_string_lossy()
-            ))
-        },
-    )?;
+fn launched_executable(spec: &HarnessSpec) -> Result<OsString, &'static str> {
+    use super::windows_command::{Lookup, refuse_line_breaks_for_batch, resolve};
+
+    let lookup = Lookup::for_child(&spec.env, |name| std::env::var_os(name));
+    let executable = resolve(&spec.executable, &spec.args, &lookup);
+    refuse_line_breaks_for_batch(&executable, &spec.args)?;
     Ok(executable)
 }
 
 /// The executable a launch of `spec` runs: the one it names, for the OS to find.
 #[cfg(not(windows))]
-fn launched_executable(spec: &HarnessSpec) -> Result<OsString, ProviderError> {
+fn launched_executable(spec: &HarnessSpec) -> Result<OsString, &'static str> {
     Ok(spec.executable.clone())
 }
 
@@ -345,12 +331,18 @@ async fn spawn_harness_tree(command: &mut Command) -> std::io::Result<(ProcessTr
     ProcessTree::spawn(command, Descendants::EndWithRoot).await
 }
 
-/// What a harness that could not be launched at all reports.
-fn launch_failure(name: &str, spec: &HarnessSpec, error: &std::io::Error) -> ProviderError {
-    let failure = ProviderError::new(format!(
-        "could not launch {name} `{}`: {error}",
+/// What a failure to launch `spec` at all says, for `why`.
+fn could_not_launch(spec: &HarnessSpec, why: impl std::fmt::Display) -> String {
+    format!(
+        "could not launch {} `{}`: {why}",
+        spec.name,
         spec.executable.to_string_lossy()
-    ));
+    )
+}
+
+/// What a harness that could not be launched at all reports.
+fn launch_failure(spec: &HarnessSpec, error: &std::io::Error) -> ProviderError {
+    let failure = ProviderError::new(could_not_launch(spec, error));
     // A harness executable that isn't there is the user's to install, not a
     // fault of the run — every Provider launching a CLI reports it the same
     // typed way, so a client can say so instead of quoting an OS error.
@@ -372,7 +364,7 @@ pub(crate) async fn spawn_harness_process(
     let mut command = harness_command(spec)?;
     let (tree, pipes) = spawn_harness_tree(&mut command)
         .await
-        .map_err(|error| launch_failure(&name, spec, &error))?;
+        .map_err(|error| launch_failure(spec, &error))?;
 
     let stdin = pipes
         .stdin
@@ -429,7 +421,7 @@ pub(crate) async fn run_harness_to_completion(
     // nothing it started can hold its output open past the answer.
     let (tree, pipes) = spawn_harness_tree(&mut command)
         .await
-        .map_err(|error| launch_failure(name, spec, &error))?;
+        .map_err(|error| launch_failure(spec, &error))?;
     let missing = |stream| ProviderError::new(format!("{name} {stream} was unavailable"));
     let mut stdin = pipes.stdin.ok_or_else(|| missing("stdin"))?;
     let mut stdout = pipes.stdout.ok_or_else(|| missing("stdout"))?;

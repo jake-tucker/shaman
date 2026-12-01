@@ -4,7 +4,11 @@
 //! `.exe`. A CLI installed by a Node.js or Python package manager is often no `.exe` at all but a
 //! `.cmd` shim beside one — `npx.cmd`, `gemini.cmd` — which a shell finds through `PATHEXT` and a
 //! launch by bare name never does. So a bare or extensionless name is resolved here, against `PATH`
-//! and `PATHEXT` as a shell would, before it is launched.
+//! and `PATHEXT` as a shell would, before it is launched. Every harness is found this way, Native
+//! ones included, so a bare `claude` an npm install left as `claude.cmd` in an earlier `PATH`
+//! directory launches ahead of a `claude.exe` in a later one. An app execution alias is passed
+//! over for a file later on `PATH`, since the one sharing Copilot CLI's name cannot be launched,
+//! and so is a batch file for a launch whose arguments it could not be handed.
 //!
 //! A batch shim runs under `cmd.exe`, which ends its command line at a line break: whatever
 //! followed one would be read as another command. A launch handing a shim an argument holding one
@@ -16,7 +20,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// The extensions of files Windows launches directly or through `cmd.exe`, lowercase. Whatever
@@ -26,22 +30,78 @@ const LAUNCHABLE_EXTENSIONS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
 /// The extensions of the files `cmd.exe` runs, which cannot be handed a line break.
 const BATCH_EXTENSIONS: [&str; 2] = [".bat", ".cmd"];
 
-/// What `program` launches as, given the `PATH` and `PATHEXT` the child would see: a name
-/// already carrying a launchable extension is found on `PATH` as it is, any other is tried with
-/// each extension `PATHEXT` names in its order, and a name with a directory of its own is looked
-/// for there alone. A name nothing answers to is handed back as it came, so the launch fails as
-/// not found, as it would have.
-pub(super) fn resolve(program: &OsStr, path: Option<&OsStr>, pathext: Option<&OsStr>) -> OsString {
+/// What the child a launch starts would find a program by: the variables of its environment
+/// that a Windows lookup reads.
+pub(super) struct Lookup {
+    path: Option<OsString>,
+    pathext: Option<OsString>,
+    /// Where Windows keeps app execution aliases, which a lookup passes over for a launchable
+    /// file found later on `PATH`.
+    windows_apps: Option<PathBuf>,
+}
+
+impl Lookup {
+    /// The lookup a child launched with `env` over the environment it inherits — as `inherited`
+    /// reads it — would make; see [`child_variable`].
+    pub(super) fn for_child(
+        env: &[(OsString, OsString)],
+        inherited: impl Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let variable = |name: &str| child_variable(env, name, &inherited);
+        Self {
+            path: variable("PATH"),
+            pathext: variable("PATHEXT"),
+            windows_apps: variable("LOCALAPPDATA")
+                .map(|local| PathBuf::from(local).join("Microsoft").join("WindowsApps")),
+        }
+    }
+}
+
+/// The value the variable `name` takes in a child launched with `env` over the environment it
+/// inherits, which `inherited` reads: the last of `env`'s settings of it, named in any case as
+/// Windows names variables, and otherwise the inherited one.
+pub(super) fn child_variable(
+    env: &[(OsString, OsString)],
+    name: &str,
+    inherited: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    env.iter()
+        .rev()
+        .find(|(variable, _)| variable.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+        .or_else(|| inherited(name))
+}
+
+/// What `program` launches as when handed `args`, given what `lookup` holds of the child's
+/// environment: a name already carrying a launchable extension is found on `PATH` as it is, and
+/// any other is tried with each extension `PATHEXT` names in its order, in each `PATH` directory
+/// in turn, so a `.cmd` shim in an earlier directory is chosen over an `.exe` in a later one, as a
+/// shell would choose. A name with a directory of its own is looked for there alone.
+///
+/// Two kinds of file found are passed over for one found later, and launch only where nothing
+/// else answers:
+/// - one in the app execution alias directory: the Microsoft Store's consumer Copilot app
+///   publishes a `copilot.exe` alias there, under the same name as GitHub Copilot CLI, and
+///   launching that alias as a child fails with `APPMODEL_ERROR_NO_PACKAGE` even with a working
+///   CLI later on `PATH`;
+/// - a batch file, where `args` hold a line break it cannot be handed, so a Native CLI whose
+///   npm shim comes first still launches as the `.exe` installed after it, with its multi-line
+///   arguments whole. Found alone it is refused; see [`refuse_line_breaks_for_batch`].
+///
+/// A name nothing answers to is handed back as it came, so the launch fails as not found, as it
+/// would have.
+pub(super) fn resolve(program: &OsStr, args: &[OsString], lookup: &Lookup) -> OsString {
     let Some(name) = program.to_str() else {
         return program.to_owned();
     };
-    let names = candidate_names(name, pathext);
-    let found = if has_directory(name) {
-        names
-            .into_iter()
-            .find(|candidate| Path::new(candidate).is_file())
+    let names = candidate_names(name, lookup.pathext.as_deref());
+    let candidates: Vec<PathBuf> = if has_directory(name) {
+        names.into_iter().map(PathBuf::from).collect()
     } else {
-        path.and_then(OsStr::to_str)
+        lookup
+            .path
+            .as_deref()
+            .and_then(OsStr::to_str)
             .map(split_windows_path)
             .unwrap_or_default()
             .into_iter()
@@ -50,10 +110,42 @@ pub(super) fn resolve(program: &OsStr, path: Option<&OsStr>, pathext: Option<&Os
                     .iter()
                     .map(move |candidate| Path::new(&directory).join(candidate))
             })
-            .find(|candidate| candidate.is_file())
-            .map(|candidate| candidate.to_string_lossy().into_owned())
+            .collect()
     };
-    found.map_or_else(|| program.to_owned(), OsString::from)
+    let breaks_a_line = breaks_a_line(args);
+    let passed_over = |candidate: &Path| {
+        let aliased = lookup.windows_apps.as_deref().is_some_and(|windows_apps| {
+            candidate
+                .parent()
+                .is_some_and(|parent| same_windows_path(parent, windows_apps))
+        });
+        aliased || (breaks_a_line && is_batch(candidate.as_os_str()))
+    };
+    let mut found = candidates
+        .into_iter()
+        .filter(|candidate| candidate.is_file());
+    let Some(first) = found.next() else {
+        return program.to_owned();
+    };
+    let chosen = if passed_over(&first) {
+        found
+            .find(|candidate| !passed_over(candidate))
+            .unwrap_or(first)
+    } else {
+        first
+    };
+    chosen.into_os_string()
+}
+
+/// Whether `left` and `right` name one directory, as Windows compares names: whatever their case,
+/// and whatever separator ends them.
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    let trimmed = |path: &Path| {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_owned()
+    };
+    trimmed(left).eq_ignore_ascii_case(&trimmed(right))
 }
 
 /// Refuses `args` for `program` where `program` is a batch shim and an argument holds a line
@@ -62,19 +154,27 @@ pub(super) fn refuse_line_breaks_for_batch(
     program: &OsStr,
     args: &[OsString],
 ) -> Result<(), &'static str> {
-    let is_batch = program
-        .to_str()
-        .and_then(launchable_extension)
-        .is_some_and(|extension| BATCH_EXTENSIONS.contains(&extension.as_str()));
-    let breaks_a_line = args.iter().any(|arg| {
-        arg.as_encoded_bytes()
-            .iter()
-            .any(|byte| matches!(byte, b'\r' | b'\n'))
-    });
-    if is_batch && breaks_a_line {
+    if is_batch(program) && breaks_a_line(args) {
         return Err("an argument holds a line break, which a Windows batch file cannot be handed");
     }
     Ok(())
+}
+
+/// Whether `program` is a batch file, which `cmd.exe` runs.
+fn is_batch(program: &OsStr) -> bool {
+    program
+        .to_str()
+        .and_then(launchable_extension)
+        .is_some_and(|extension| BATCH_EXTENSIONS.contains(&extension.as_str()))
+}
+
+/// Whether any of `args` holds a line break.
+fn breaks_a_line(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        arg.as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n'))
+    })
 }
 
 /// Whether `name` names a directory of its own, rather than a file for `PATH` to find.
@@ -154,7 +254,9 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use super::{refuse_line_breaks_for_batch, resolve, split_windows_path};
+    use super::{
+        Lookup, child_variable, refuse_line_breaks_for_batch, resolve, split_windows_path,
+    };
 
     const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.JS";
 
@@ -173,8 +275,17 @@ mod tests {
         OsString::from(listed.join(";"))
     }
 
+    /// A lookup over `path` and `pathext`, with no app execution alias directory.
+    fn lookup(path: Option<&OsStr>, pathext: Option<&str>) -> Lookup {
+        Lookup {
+            path: path.map(OsStr::to_owned),
+            pathext: pathext.map(OsString::from),
+            windows_apps: None,
+        }
+    }
+
     fn resolved(program: &str, path: &OsStr) -> OsString {
-        resolve(OsStr::new(program), Some(path), Some(OsStr::new(PATHEXT)))
+        resolve(OsStr::new(program), &[], &lookup(Some(path), Some(PATHEXT)))
     }
 
     /// A Node.js CLI installs a `.cmd` shim, which a bare name finds through `PATHEXT` in the
@@ -192,6 +303,133 @@ mod tests {
         assert_eq!(resolved("npx", &path), shim.into_os_string());
     }
 
+    /// A Native Provider's bare name is resolved as any other: a `claude.cmd` an npm install left
+    /// in an earlier `PATH` directory is launched ahead of a `claude.exe` in a later one, as a
+    /// shell would launch it.
+    #[test]
+    fn a_native_providers_cmd_shim_earlier_on_path_beats_a_later_exe() {
+        let npm = tempfile::tempdir().expect("create a directory");
+        let native = tempfile::tempdir().expect("create a directory");
+        let shim = touch(npm.path(), "claude.cmd");
+        let exe = touch(native.path(), "claude.exe");
+
+        assert_eq!(
+            resolved("claude", &windows_path(&[npm.path(), native.path()])),
+            shim.into_os_string()
+        );
+        assert_eq!(
+            resolved("claude", &windows_path(&[native.path(), npm.path()])),
+            exe.into_os_string()
+        );
+    }
+
+    /// A shim that cannot be handed a line break is passed over for an `.exe` later on `PATH`, so
+    /// a Claude launched with a multi-line system prompt still runs; found alone it is chosen, for
+    /// its launch to be refused.
+    #[test]
+    fn a_shim_is_passed_over_for_a_later_exe_when_an_argument_breaks_a_line() {
+        let npm = tempfile::tempdir().expect("create a directory");
+        let native = tempfile::tempdir().expect("create a directory");
+        let shim = touch(npm.path(), "claude.cmd");
+        let exe = touch(native.path(), "claude.exe");
+        let breaking = [
+            OsString::from("--append-system-prompt"),
+            OsString::from("one\ntwo"),
+        ];
+        let both = lookup(
+            Some(&windows_path(&[npm.path(), native.path()])),
+            Some(PATHEXT),
+        );
+        let shim_alone = lookup(Some(&windows_path(&[npm.path()])), Some(PATHEXT));
+
+        assert_eq!(
+            resolve(OsStr::new("claude"), &breaking, &both),
+            exe.into_os_string()
+        );
+        assert_eq!(
+            resolve(OsStr::new("claude"), &breaking, &shim_alone),
+            shim.clone().into_os_string()
+        );
+        assert!(refuse_line_breaks_for_batch(shim.as_os_str(), &breaking).is_err());
+    }
+
+    /// The consumer Copilot app's alias in the app execution alias directory is passed over for
+    /// the CLI later on `PATH`, however the directory is spelt there; found alone it launches.
+    #[test]
+    fn an_app_execution_alias_is_passed_over_for_a_later_executable() {
+        let local = tempfile::tempdir().expect("create a directory");
+        let windows_apps = local.path().join("Microsoft").join("WindowsApps");
+        fs::create_dir_all(&windows_apps).expect("create the alias directory");
+        let cli_directory = tempfile::tempdir().expect("create a directory");
+        let alias = touch(&windows_apps, "copilot.exe");
+        let cli = touch(cli_directory.path(), "copilot.exe");
+        let alias_spelt = PathBuf::from(format!(
+            "{}{}",
+            windows_apps.to_str().expect("a UTF-8 path"),
+            std::path::MAIN_SEPARATOR
+        ));
+        let with_aliases = |path: &[&Path]| Lookup {
+            windows_apps: Some(windows_apps.clone()),
+            ..lookup(Some(&windows_path(path)), Some(PATHEXT))
+        };
+
+        assert_eq!(
+            resolve(
+                OsStr::new("copilot"),
+                &[],
+                &with_aliases(&[&alias_spelt, &windows_apps, cli_directory.path()])
+            ),
+            cli.clone().into_os_string(),
+            "an app execution alias never hides an installed command-line program"
+        );
+        assert_eq!(
+            resolve(
+                OsStr::new("copilot"),
+                &[],
+                &with_aliases(&[cli_directory.path(), &windows_apps])
+            ),
+            cli.into_os_string(),
+            "a first match elsewhere stands"
+        );
+        assert_eq!(
+            resolve(OsStr::new("copilot"), &[], &with_aliases(&[&windows_apps])),
+            alias.into_os_string(),
+            "an alias found alone is what launches"
+        );
+    }
+
+    /// A child finds its program by its own environment: the last setting `env` makes of a
+    /// variable, in whatever case it names it, and otherwise what it inherits.
+    #[test]
+    fn a_child_variable_is_the_last_env_setting_else_the_inherited_one() {
+        let env = [
+            (OsString::from("PATH"), OsString::from("first")),
+            (OsString::from("Other"), OsString::from("other")),
+            (OsString::from("Path"), OsString::from("last")),
+        ];
+        let inherited = |name: &str| (name == "PATHEXT").then(|| OsString::from(".EXE"));
+
+        assert_eq!(
+            child_variable(&env, "PATH", inherited),
+            Some(OsString::from("last"))
+        );
+        assert_eq!(
+            child_variable(&env, "PATHEXT", inherited),
+            Some(OsString::from(".EXE"))
+        );
+        assert_eq!(child_variable(&env, "LOCALAPPDATA", inherited), None);
+
+        let found = Lookup::for_child(&env, |name| {
+            (name == "LOCALAPPDATA").then(|| OsString::from("local"))
+        });
+        assert_eq!(found.path, Some(OsString::from("last")));
+        assert_eq!(found.pathext, None);
+        assert_eq!(
+            found.windows_apps,
+            Some(Path::new("local").join("Microsoft").join("WindowsApps"))
+        );
+    }
+
     /// Within one directory `PATHEXT`'s own order decides, whatever case it spells them in.
     #[test]
     fn pathext_order_decides_between_files_of_one_directory() {
@@ -204,8 +442,8 @@ mod tests {
         assert_eq!(
             resolve(
                 OsStr::new("gemini"),
-                Some(&path),
-                Some(OsStr::new(".Cmd;.Exe"))
+                &[],
+                &lookup(Some(&path), Some(".Cmd;.Exe"))
             ),
             tools.path().join("gemini.cmd").into_os_string()
         );
@@ -258,7 +496,7 @@ mod tests {
 
         assert_eq!(resolved("agent", &path), OsString::from("agent"));
         assert_eq!(
-            resolve(OsStr::new("agent"), None, None),
+            resolve(OsStr::new("agent"), &[], &lookup(None, None)),
             OsString::from("agent")
         );
     }
@@ -271,11 +509,11 @@ mod tests {
         let path = windows_path(&[tools.path()]);
 
         assert_eq!(
-            resolve(OsStr::new("npx"), Some(&path), None),
+            resolve(OsStr::new("npx"), &[], &lookup(Some(&path), None)),
             shim.clone().into_os_string()
         );
         assert_eq!(
-            resolve(OsStr::new("npx"), Some(&path), Some(OsStr::new(".PS1"))),
+            resolve(OsStr::new("npx"), &[], &lookup(Some(&path), Some(".PS1"))),
             shim.into_os_string()
         );
     }
