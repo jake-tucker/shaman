@@ -433,7 +433,7 @@ impl ClientModel {
     ) {
         if let Some(selection) = selection
             && let Some(posture) = self.landing.approval_posture(outlook)
-            && posture.provider() != selection.provider
+            && !posture.governs(&selection.provider)
         {
             self.landing.clear_approval_posture(outlook);
         }
@@ -490,7 +490,7 @@ impl ClientModel {
         }
         let Some(current) = self
             .landing_approval_posture()
-            .filter(|posture| posture.provider() == provider)
+            .filter(|posture| posture.governs(&provider))
             .or_else(|| self.landing_setting_posture(&provider))
         else {
             return PostureCycle::Unavailable(

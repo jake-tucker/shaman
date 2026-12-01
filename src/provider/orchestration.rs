@@ -6305,7 +6305,7 @@ fn effective_approval_posture(
         .as_ref()
         .filter(|posture| posture.pinned || snapshot.session.is_subagent())
         .map(|posture| posture.value.clone())
-        .filter(|posture| posture.provider() == *provider)
+        .filter(|posture| posture.governs(provider))
         .or_else(|| crate::protocol::ApprovalPosture::for_provider(provider, &settings.settings))
 }
 

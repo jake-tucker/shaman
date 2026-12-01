@@ -1652,7 +1652,7 @@ impl ModelPicker {
         if let Some(catalog_posture) = self
             .listed_provider(provider)
             .and_then(|catalog| catalog.approval_posture.as_ref())
-            .filter(|posture| posture.is_known() && posture.provider() == *provider)
+            .filter(|posture| posture.is_known() && posture.governs(provider))
         {
             return Some(catalog_posture.clone());
         }
@@ -1662,7 +1662,7 @@ impl ModelPicker {
         if let Some(opened) = &self.opened_posture
             && !opened.pinned
             && opened.value.is_known()
-            && opened.value.provider() == *provider
+            && opened.value.governs(provider)
         {
             return Some(opened.value.clone());
         }

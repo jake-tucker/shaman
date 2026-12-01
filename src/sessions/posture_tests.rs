@@ -509,3 +509,32 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
         "and a Provider with no native posture Shaman can name holds none"
     );
 }
+
+/// An ACP posture naming a Native Provider governs nothing, since Native IDs
+/// are reserved: a child on that Native Provider does not take it verbatim,
+/// but reads it through the table as its spawner's level on its own Provider.
+#[test]
+fn an_acp_posture_naming_a_native_provider_is_not_inherited_verbatim() {
+    let spawner = SessionApprovalPosture {
+        value: ApprovalPosture::Acp {
+            provider_id: ProviderId::new("claude"),
+            permissions: crate::protocol::AcpPermissions::AllowAll,
+        },
+        pinned: true,
+        application: ApprovalPostureApplication::Applied,
+    };
+    assert_eq!(
+        super::posture::brokered_subagent_posture(
+            Some(spawner),
+            &ProviderId::new("claude"),
+            &EffectiveSettings::default(),
+        ),
+        Some(SessionApprovalPosture {
+            value: ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::BypassPermissions,
+            },
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        }),
+    );
+}

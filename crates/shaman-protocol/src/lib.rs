@@ -266,6 +266,18 @@ macro_rules! named_identity {
 
 named_identity!(AgentId);
 named_identity!(ProviderId);
+
+/// The IDs of the Providers Shaman builds in, each reserved to it: no ACP
+/// Provider may take one (ADR-0091).
+pub const NATIVE_PROVIDER_IDS: [&str; 3] = ["codex", "copilot", "claude"];
+
+impl ProviderId {
+    /// Whether this is the ID of one of the Providers Shaman builds in,
+    /// which no ACP Provider may take.
+    pub fn is_native(&self) -> bool {
+        NATIVE_PROVIDER_IDS.contains(&self.as_str())
+    }
+}
 named_identity!(ModelId);
 named_identity!(ModelOptionId);
 
@@ -3524,6 +3536,18 @@ impl ApprovalPosture {
             Self::Copilot { permissions } => permissions != CopilotPermissions::Unknown,
             Self::Acp { permissions, .. } => permissions != AcpPermissions::Unknown,
             Self::Unknown => false,
+        }
+    }
+
+    /// Whether this is a posture `provider` can run under: a Native
+    /// Provider's own kind of posture for that Provider, or an ACP posture
+    /// naming an ACP Provider. Since Native IDs are reserved, an ACP posture
+    /// naming one governs nothing (ADR-0091).
+    pub fn governs(&self, provider: &ProviderId) -> bool {
+        match self {
+            Self::Acp { provider_id, .. } => provider_id == provider && !provider_id.is_native(),
+            Self::Unknown => false,
+            native => native.provider() == *provider,
         }
     }
 

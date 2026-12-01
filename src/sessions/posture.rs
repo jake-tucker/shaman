@@ -64,7 +64,7 @@ impl SessionStore {
             .ok_or(ApprovalPostureMutationError::ProviderUnavailable)?;
         let (desired, pinned) = match request.posture {
             Some(posture) => {
-                if posture.provider() != selection.provider {
+                if !posture.governs(&selection.provider) {
                     return Err(ApprovalPostureMutationError::ProviderConflict);
                 }
                 (posture, true)
@@ -331,7 +331,7 @@ fn derived_posture(
     let own = ApprovalPosture::for_provider(provider, settings);
     spawner
         .and_then(|spawner| {
-            let value = if spawner.value.provider() == *provider {
+            let value = if spawner.value.governs(provider) {
                 Some(spawner.value.clone())
             } else {
                 PostureLevel::of(&spawner.value).canonical(own.as_ref()?)

@@ -1683,3 +1683,99 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
         "no refused beginning makes a Session"
     );
 }
+
+/// An ACP posture naming a Native Provider is no posture that Provider runs
+/// under, Native IDs being reserved: it is refused on beginning a Session and
+/// on changing one's posture, and nothing is pinned.
+#[tokio::test]
+async fn an_acp_posture_naming_a_native_provider_is_refused_as_another_providers() {
+    use shaman::protocol::{AcpPermissions, SessionError, SessionErrorCode};
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (runtime, mut provider) = ControlledProvider::with_provider(
+        ProviderId::new("codex"),
+        vec![hosted_model("codex", "gpt-test")],
+    );
+    let server = server::spawn_with_provider(
+        ServerConfig::new(state.path(), "acp-posture-native-id").unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
+    let mut client = ManagedClient::connect(
+        ManagedClientConfig::new(state.path(), "acp-posture-native-id").unwrap(),
+    )
+    .await
+    .unwrap();
+    receive_managed_client_initial_state(&mut client).await;
+    let posing = ApprovalPosture::Acp {
+        provider_id: ProviderId::new("codex"),
+        permissions: AcpPermissions::AllowAll,
+    };
+    let beginning = |posture: Option<ApprovalPosture>| CreateSessionRequest {
+        session_id: None,
+        preparation_id: None,
+        agent_selection: Some(hosted_selection("codex", "gpt-test")),
+        execution_directory: shaman::protocol::ExecutionDirectory {
+            path: workspace.path().into(),
+        },
+        prompt: InitialPrompt {
+            id: PromptId::new(),
+            text: "work".into(),
+            skill_invocations: Vec::new(),
+            attachments: Vec::new(),
+        },
+        approval_posture: posture,
+    };
+    let descriptor = server.descriptor();
+    let http = crate::support::loopback_client();
+    let response = http
+        .post(format!("{}/v1/sessions", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&beginning(Some(posing.clone())))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::InvalidCommand
+    );
+    assert!(
+        client.list_sessions(None).await.unwrap().is_empty(),
+        "no Session is begun under it"
+    );
+
+    let created = client.create_session(beginning(None)).await.unwrap();
+    let _native = provider.next_start().await;
+    let session_id = created.session.id;
+    let response = http
+        .post(format!(
+            "{}/v1/sessions/{session_id}/approval-posture",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&UpdateApprovalPostureRequest {
+            posture: Some(posing),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<SessionError>().await.unwrap().code,
+        SessionErrorCode::InvalidCommand
+    );
+    let held = client
+        .read_session(session_id)
+        .await
+        .unwrap()
+        .session
+        .approval_posture
+        .map(|posture| (posture.value, posture.pinned));
+    assert!(
+        held.as_ref().is_none_or(|(_, pinned)| !pinned),
+        "nothing is pinned: {held:?}"
+    );
+    server.shutdown().await.unwrap();
+}

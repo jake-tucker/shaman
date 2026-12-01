@@ -4727,7 +4727,7 @@ fn an_acp_permission_a_newer_side_names_reads_as_unknown() {
 fn an_acp_posture_cycles_ask_dont_ask_allow_all_and_back() {
     use shaman::protocol::{AcpPermissions, ApprovalPosture, ProviderId};
     let acp = |permissions| ApprovalPosture::Acp {
-        provider_id: ProviderId::new("my-agent"),
+        provider_id: ProviderId::new("my-acp"),
         permissions,
     };
     for (from, to) in [
@@ -4739,4 +4739,27 @@ fn an_acp_posture_cycles_ask_dont_ask_allow_all_and_back() {
         assert_eq!(acp(from).cycle_primary(), acp(to), "{from:?}");
     }
     assert_eq!(AcpPermissions::default(), AcpPermissions::Ask);
+}
+
+#[test]
+fn a_posture_governs_only_the_provider_of_its_own_kind() {
+    use shaman::protocol::{AcpPermissions, ApprovalPosture, CopilotPermissions, ProviderId};
+    let acp = |provider: &str| ApprovalPosture::Acp {
+        provider_id: ProviderId::new(provider),
+        permissions: AcpPermissions::Ask,
+    };
+    assert!(acp("gemini").governs(&ProviderId::new("gemini")));
+    assert!(!acp("gemini").governs(&ProviderId::new("my-acp")));
+    for native in ["codex", "copilot", "claude"] {
+        assert!(
+            !acp(native).governs(&ProviderId::new(native)),
+            "{native} is reserved to its Native Provider"
+        );
+    }
+    let copilot = ApprovalPosture::Copilot {
+        permissions: CopilotPermissions::Ask,
+    };
+    assert!(copilot.governs(&ProviderId::new("copilot")));
+    assert!(!copilot.governs(&ProviderId::new("claude")));
+    assert!(!ApprovalPosture::Unknown.governs(&ProviderId::new("unknown")));
 }

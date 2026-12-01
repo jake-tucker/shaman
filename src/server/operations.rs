@@ -638,7 +638,7 @@ impl SessionOperations {
             let Some(provider) = self.beginning_provider(request.agent_selection.as_ref()) else {
                 return Err(PromptRefusal::ApprovalPostureProviderUnavailable);
             };
-            if posture.provider() != provider {
+            if !posture.governs(&provider) {
                 return Err(PromptRefusal::ApprovalPostureProviderConflict);
             }
         }
