@@ -91,8 +91,11 @@ impl ProviderId {
 /// `PATH` does not, so Shaman never starts a program the user did not choose
 /// (CONTEXT.md: Provider Enablement). A Manual definition wins over a Registry
 /// install, which wins over one detected, and the variants are ordered so:
-/// the least source offering an ID is the one it runs from.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// the least source offering an ID is the one it runs from. Told only on the
+/// loopback management API, so it carries no fallback for a kind it does not
+/// know: a machine's Client and Server are one release.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProviderSource {
     /// Built into Shaman.
     Native,
@@ -166,7 +169,7 @@ pub enum AcpProviderPin {
     DisplayName(Option<String>),
     Permissions(Option<AcpPermissions>),
     /// The Provider's definition by hand. This is the one way a definition
-    /// reaches a Config Document: #930's `PUT /v1/providers/manual/{id}`
+    /// reaches a Config Document: `PUT /v1/providers/manual/{id}`
     /// writes it through this pin and the Server's one writer, so the two
     /// can never disagree about what a definition may hold.
     #[serde(rename = "acp")]
@@ -260,9 +263,9 @@ impl AcpLaunch {
     }
 }
 
-/// An [`AcpLaunch`] as a Sidekick is told it: its `env` as the names of its
-/// variables, so no value of one is there to tell.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+/// An [`AcpLaunch`] as a Sidekick, or a read-only surface, is told it: its
+/// `env` as the names of its variables, so no value of one is there to tell.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AcpLaunchOutline {
     pub command: String,
     pub args: Vec<String>,

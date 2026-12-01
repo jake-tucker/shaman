@@ -195,6 +195,24 @@ impl AcpProvider {
         &self.command
     }
 
+    /// How it is launched, as a read-only surface tells it: the names of the variables set
+    /// over its environment, and never their values.
+    pub fn outline(&self) -> crate::protocol::AcpLaunchOutline {
+        crate::protocol::AcpLaunchOutline {
+            command: self.command.to_string_lossy().into_owned(),
+            args: self
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+            env: self
+                .env
+                .iter()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect(),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn args(&self) -> &[OsString] {
         &self.args

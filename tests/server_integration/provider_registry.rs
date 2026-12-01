@@ -15,9 +15,10 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
         AcpLaunch, AcpProviderPin, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection,
-        CreateSessionRequest, ExecutionDirectory, InitialPrompt, ModelAvailability,
-        ModelDescriptor, ModelId, PromptDelivery, PromptId, ProviderId, ProviderSource,
-        SessionError, SessionErrorCode, SessionId, SessionSnapshot, SettingMutation, TurnStatus,
+        CreateSessionRequest, ExecutionDirectory, InitialPrompt, ManualAcpProvider,
+        ModelAvailability, ModelDescriptor, ModelId, PromptDelivery, PromptId, ProviderId,
+        ProviderSource, SessionError, SessionErrorCode, SessionId, SessionSnapshot,
+        SettingMutation, TurnStatus,
     },
     provider::{AcpProvider, AcpRuntimeFactory, ProviderEvent, ProviderRegistry, ProviderRuntime},
     server::{ServerConfig, ServerTimings},
@@ -667,6 +668,88 @@ async fn a_provider_attached_live_takes_the_posture_of_the_kind_it_is_hosted_as(
         settled.session.approval_posture.map(|held| held.value),
         Some(posture),
         "and its Session records it"
+    );
+
+    drop(running.client);
+    running.server.shutdown().await.expect("shut down server");
+}
+
+/// A Client sets up the Providers of its own Server through the loopback
+/// management API: it reads every Provider hosted, the one merely found and
+/// never turned on included, defines one by hand over it, and takes that
+/// definition away again, leaving what it shadowed and every other pin.
+#[tokio::test]
+async fn a_client_defines_a_provider_by_hand_over_one_found_and_takes_it_away_again() {
+    let (registry, _launches) = registry();
+    let running = spawn(registry.clone(), "registry-management").await;
+    registry.offer(AcpProvider::new(
+        ProviderId::new("found"),
+        ProviderSource::AutoDetected,
+        "Found",
+        "found",
+    ));
+    let client = &running.client;
+
+    let inventory = client
+        .provider_inventory()
+        .await
+        .expect("read the inventory");
+    let listed = inventory
+        .providers
+        .iter()
+        .map(|entry| (entry.id.to_string(), entry.source, entry.enabled))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            ("controlled".to_owned(), ProviderSource::Native, true),
+            ("found".to_owned(), ProviderSource::AutoDetected, false),
+        ],
+        "one merely found is listed here, off, though no Model Catalog lists it"
+    );
+    assert_eq!(catalogued(client).await, ["controlled"]);
+
+    let found = ProviderId::new("found");
+    let entry = client
+        .define_manual_provider(
+            &found,
+            &ManualAcpProvider {
+                display_name: Some("My found".to_owned()),
+                acp: defined("found"),
+            },
+        )
+        .await
+        .expect("define a provider by hand");
+    assert_eq!(entry.source, ProviderSource::Manual);
+    assert_eq!(entry.shadowed, [ProviderSource::AutoDetected]);
+    assert_eq!(entry.display_name, "My found");
+    assert_eq!(catalogued(client).await, ["controlled", "found"]);
+
+    client
+        .remove_manual_provider(&found)
+        .await
+        .expect("take the definition away");
+    let entry = client
+        .provider_inventory()
+        .await
+        .expect("read the inventory")
+        .entry(&found)
+        .cloned()
+        .expect("what it shadowed is still found");
+    assert_eq!(entry.source, ProviderSource::AutoDetected);
+    assert!(entry.manual.is_none());
+    assert_eq!(
+        entry.display_name, "My found",
+        "only the definition goes: the name the user pinned stays"
+    );
+
+    let refused = client
+        .remove_manual_provider(&found)
+        .await
+        .expect_err("nothing is defined by hand any more");
+    assert!(
+        refused.downcast_ref::<SessionError>().is_some(),
+        "the refusal is typed: {refused:#}"
     );
 
     drop(running.client);

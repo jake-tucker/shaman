@@ -8,9 +8,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
 
 use crate::protocol::{
-    AddRelayRequest, InvitePreview, IssueInviteRequest, IssuedInvite, Peer, PreviewInviteRequest,
-    RedeemInviteRequest, Relay, RelayListing, RelayLogin, RelayMachines, RelayRemoval,
-    RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
+    AddRelayRequest, InvitePreview, IssueInviteRequest, IssuedInvite, ManualAcpProvider, Peer,
+    PreviewInviteRequest, ProviderId, ProviderInventory, ProviderInventoryEntry,
+    RedeemInviteRequest, RegistryCatalog, RegistryCatalogQuery, RegistryInstall,
+    RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
+    RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
     SetRemoteIconRequest, SettingMutation, SettingsSnapshot,
 };
 
@@ -321,6 +323,103 @@ impl Administration {
         decode_api_response(response, "Relay removal").await
     }
 
+    /// Every Provider the local Server hosts, those found on its machine and
+    /// never turned on included, as it finds them now.
+    pub async fn provider_inventory(&self) -> Result<ProviderInventory> {
+        self.get(&["providers"], "Provider inventory").await
+    }
+
+    /// The ACP Registry as the local Server may install from it, read
+    /// afresh where `refresh` asks or what it read last is too old.
+    pub async fn registry_catalog(&self, refresh: bool) -> Result<RegistryCatalog> {
+        let operation = "ACP registry catalog";
+        let response = self
+            .send_asking(
+                reqwest::Method::GET,
+                &["providers", "registry"],
+                Some(&RegistryCatalogQuery { refresh }),
+                None::<&()>,
+            )
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_api_response(response, operation).await
+    }
+
+    /// Installs `provider` from the ACP Registry, answering once it is
+    /// installed, however long its download takes.
+    pub async fn install_registry_provider(
+        &self,
+        provider: &ProviderId,
+        request: &RegistryInstallRequest,
+    ) -> Result<RegistryInstall> {
+        self.post(
+            &["providers", "registry", provider.as_str(), "install"],
+            request,
+            "ACP registry install command",
+        )
+        .await
+    }
+
+    /// Updates `provider`, installed from the ACP Registry, to what the
+    /// Registry offers now.
+    pub async fn update_registry_provider(
+        &self,
+        provider: &ProviderId,
+        request: &RegistryInstallRequest,
+    ) -> Result<RegistryUpdate> {
+        self.post(
+            &["providers", "registry", provider.as_str(), "update"],
+            request,
+            "ACP registry update command",
+        )
+        .await
+    }
+
+    pub async fn uninstall_registry_provider(&self, provider: &ProviderId) -> Result<()> {
+        let operation = "ACP registry uninstall";
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["providers", "registry", provider.as_str()],
+                None::<&()>,
+            )
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_empty_api_response(response, operation).await
+    }
+
+    /// Defines `provider` by hand, or edits the user's definition of it,
+    /// answering it as the local Server now hosts it.
+    pub async fn define_manual_provider(
+        &self,
+        provider: &ProviderId,
+        definition: &ManualAcpProvider,
+    ) -> Result<ProviderInventoryEntry> {
+        let operation = "Manual ACP provider definition";
+        let response = self
+            .send(
+                reqwest::Method::PUT,
+                &["providers", "manual", provider.as_str()],
+                Some(definition),
+            )
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_api_response(response, operation).await
+    }
+
+    pub async fn remove_manual_provider(&self, provider: &ProviderId) -> Result<()> {
+        let operation = "Manual ACP provider removal";
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["providers", "manual", provider.as_str()],
+                None::<&()>,
+            )
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        decode_empty_api_response(response, operation).await
+    }
+
     /// Sends `method` to the local Server's route beneath `/v1` that
     /// `segments` name, each encoded whole — a Remote's freely editable name
     /// or a Relay's address, slashes and all — carrying `body` as JSON where
@@ -331,12 +430,27 @@ impl Administration {
         segments: &[&str],
         body: Option<&(impl Serialize + ?Sized)>,
     ) -> Result<TransportResponse> {
+        self.send_asking(method, segments, None::<&()>, body).await
+    }
+
+    /// [`Self::send`], asking `query` of the route where there is one.
+    async fn send_asking(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        query: Option<&(impl Serialize + ?Sized)>,
+        body: Option<&(impl Serialize + ?Sized)>,
+    ) -> Result<TransportResponse> {
         let descriptor = self.descriptor.borrow().clone();
         let url = local_url(&descriptor.base_url, segments)?;
         let request = self
             .http
             .request(method, url)
             .bearer_auth(&descriptor.token);
+        let request = match query {
+            Some(query) => request.query(query),
+            None => request,
+        };
         let request = match body {
             Some(body) => request.json(body),
             None => request,

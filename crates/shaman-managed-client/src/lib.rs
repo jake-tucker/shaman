@@ -794,6 +794,74 @@ impl ManagedClient {
             .await
     }
 
+    /// Every Provider the Client's own Server hosts, whichever way the
+    /// Outlook is turned: those found on its machine and never turned on
+    /// included, as it finds them now.
+    pub async fn provider_inventory(&self) -> Result<crate::protocol::ProviderInventory> {
+        self.administration().provider_inventory().await
+    }
+
+    /// The ACP Registry as the Client's own Server may install from it, read
+    /// afresh where `refresh` asks or what it read last is too old.
+    pub async fn registry_catalog(
+        &self,
+        refresh: bool,
+    ) -> Result<crate::protocol::RegistryCatalog> {
+        self.administration().registry_catalog(refresh).await
+    }
+
+    /// Has the Client's own Server install `provider` from the ACP Registry,
+    /// answering once it is installed, however long its download takes.
+    pub async fn install_registry_provider(
+        &self,
+        provider: &crate::protocol::ProviderId,
+        request: &crate::protocol::RegistryInstallRequest,
+    ) -> Result<crate::protocol::RegistryInstall> {
+        self.administration()
+            .install_registry_provider(provider, request)
+            .await
+    }
+
+    /// Has the Client's own Server update `provider` to what the ACP
+    /// Registry offers now.
+    pub async fn update_registry_provider(
+        &self,
+        provider: &crate::protocol::ProviderId,
+        request: &crate::protocol::RegistryInstallRequest,
+    ) -> Result<crate::protocol::RegistryUpdate> {
+        self.administration()
+            .update_registry_provider(provider, request)
+            .await
+    }
+
+    pub async fn uninstall_registry_provider(
+        &self,
+        provider: &crate::protocol::ProviderId,
+    ) -> Result<()> {
+        self.administration()
+            .uninstall_registry_provider(provider)
+            .await
+    }
+
+    /// Defines `provider` by hand on the Client's own Server, or edits the
+    /// user's definition of it, answering it as that Server now hosts it.
+    pub async fn define_manual_provider(
+        &self,
+        provider: &crate::protocol::ProviderId,
+        definition: &crate::protocol::ManualAcpProvider,
+    ) -> Result<crate::protocol::ProviderInventoryEntry> {
+        self.administration()
+            .define_manual_provider(provider, definition)
+            .await
+    }
+
+    pub async fn remove_manual_provider(
+        &self,
+        provider: &crate::protocol::ProviderId,
+    ) -> Result<()> {
+        self.administration().remove_manual_provider(provider).await
+    }
+
     pub async fn subscribe_session(&self, session_id: SessionId) -> Result<SessionSubscription> {
         self.session_commands().subscribe_session(session_id).await
     }

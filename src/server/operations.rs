@@ -81,6 +81,7 @@ mod clones;
 mod memories;
 mod origins;
 mod provider_detection;
+mod provider_inventory;
 mod provider_removals;
 mod registry_installs;
 mod remote_entries;
@@ -98,11 +99,6 @@ pub(crate) use origins::{
 };
 pub(crate) use provider_detection::ProviderDetection;
 pub(crate) use provider_removals::ProviderRemovals;
-#[allow(
-    unused_imports,
-    reason = "the loopback provider routes (#930) answer an install's or uninstall's refusal \
-              through this"
-)]
 pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
@@ -534,6 +530,13 @@ impl SessionOperations {
         }
     }
 
+    /// The Session store, for a test standing a Session in that no Provider
+    /// runs.
+    #[cfg(test)]
+    pub(crate) fn session_store(&self) -> &SessionStore {
+        &self.sessions
+    }
+
     /// Finds the ACP Providers installed on the machine `detection` looks at,
     /// each time [`Self::rescan_detected_providers`] asks.
     pub(super) fn with_provider_detection(mut self, detection: ProviderDetection) -> Self {
@@ -542,9 +545,9 @@ impl SessionOperations {
     }
 
     /// Looks at this machine again for the ACP Providers installed on it,
-    /// starting none of them, as the Server does once it starts. The loopback
-    /// read of the Providers a Server could host (#930) is to call this before
-    /// it answers, so one installed or removed since is known without a
+    /// starting none of them, as the Server does once it starts. A read of
+    /// every Provider it hosts ([`Self::provider_inventory`]) calls this
+    /// before it answers, so one installed or removed since is known without a
     /// restart; nothing else does.
     pub(crate) async fn rescan_detected_providers(&self) {
         if let Some(detection) = &self.provider_detection {

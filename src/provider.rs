@@ -46,6 +46,9 @@ pub use crate::broker::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 pub use crate::file_diffs::{ReportedDiffBody, ReportedFileDiff};
 pub use crate::pictures::ToolCallPictures;
 pub use acp::{AcpProvider, AcpRuntime};
+/// The platform the ACP Registry keys this machine's builds by, for a test serving one.
+#[cfg(test)]
+pub(crate) use acp_registry::Platform as AcpRegistryPlatform;
 pub use acp_registry::{
     AcpInstalls, AcpRegistryAccess, InstallRefusal, RegistryUnreachable, ToolchainLookup,
     UnpackFailure, Updated,

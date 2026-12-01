@@ -138,6 +138,18 @@ impl Drop for RuntimeLease {
     }
 }
 
+/// One hosted Provider as [`ProviderRegistry::listing`] tells it.
+pub(crate) struct Listed {
+    pub(crate) runtime: Arc<dyn ProviderRuntime>,
+    pub(crate) display_name: String,
+    /// Every source offering it, the one it runs from first and then each it shadows, in the
+    /// order one would take its place: Native alone for a runtime hosted for as long as the
+    /// Server runs.
+    pub(crate) sources: Vec<ProviderSource>,
+    /// What it was launched as, for an ACP Provider.
+    pub(crate) launch: Option<AcpProvider>,
+}
+
 /// An ACP Provider as it was launched, beside the runtime it runs on.
 struct Launched {
     provider: AcpProvider,
@@ -292,6 +304,36 @@ impl ProviderRegistry {
                 runtime: held,
             },
         )
+    }
+
+    /// Every hosted Provider as one moment has it, in listing order: beside the name a reader
+    /// knows it by, every source offering it and what it was launched as.
+    pub(crate) fn listing(&self) -> Vec<Listed> {
+        let state = self.lock();
+        // Published under the lock, so it is the very set `state` settled on.
+        let hosted = self.hosted();
+        hosted
+            .entries
+            .iter()
+            .map(|hosted| {
+                let id = hosted.runtime.provider_id();
+                let launch = state
+                    .running
+                    .get(&id)
+                    .filter(|launched| same_runtime(&launched.runtime, &hosted.runtime))
+                    .map(|launched| launched.provider.clone());
+                let sources = match (&launch, state.offered.get(&id)) {
+                    (Some(_), Some(by_source)) => by_source.keys().copied().collect(),
+                    _ => vec![hosted.runtime.source()],
+                };
+                Listed {
+                    runtime: hosted.runtime.clone(),
+                    display_name: hosted.display_name.to_string(),
+                    sources,
+                    launch,
+                }
+            })
+            .collect()
     }
 
     /// Every runtime a Session may still run on: those hosted, and those retired that something

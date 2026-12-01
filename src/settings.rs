@@ -1029,6 +1029,17 @@ impl ConfigDocuments {
         next_in_force(in_force, self.load(), None)
     }
 
+    /// Why [`Self::mutate`] would refuse `mutation` whatever the document
+    /// says, where it would: it pins what the loader would not read back. So
+    /// a change of several Settings can refuse whole before it writes any.
+    pub fn refusal(mutation: &SettingMutation) -> Option<SettingsMutationError> {
+        let reason = acp_providers::refusal(mutation)?;
+        Some(SettingsMutationError::Refused {
+            key: pin_for(mutation).0.into_owned(),
+            reason,
+        })
+    }
+
     /// Applies one typed mutation to the winning Config Document — creating
     /// the document, and any intermediate objects, when they are missing — and
     /// returns what is then to be in force: what the mutation changed, as the
@@ -1044,13 +1055,10 @@ impl ConfigDocuments {
         let Some(root) = self.root.as_deref() else {
             return Err(SettingsMutationError::NoConfigRoot);
         };
-        let (key, value) = pin_for(mutation);
-        if let Some(reason) = acp_providers::refusal(mutation) {
-            return Err(SettingsMutationError::Refused {
-                key: key.into_owned(),
-                reason,
-            });
+        if let Some(refused) = Self::refusal(mutation) {
+            return Err(refused);
         }
+        let (key, value) = pin_for(mutation);
         let _writer = self
             .writer
             .lock()

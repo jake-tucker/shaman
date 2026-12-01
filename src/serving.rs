@@ -3801,6 +3801,33 @@ mod tests {
         );
     }
 
+    /// Which Providers a Server hosts is set up on that Server alone: every
+    /// route its API serves beneath `/v1/providers` is its administration,
+    /// refused to a Peer, and so none is on the Pairing wire (ADR-0091).
+    #[test]
+    fn every_provider_route_the_server_serves_is_administration_off_the_pairing_wire() {
+        let held = schema_routes("api");
+        let providers: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| {
+                route.path == "/v1/providers" || route.path.starts_with("/v1/providers/")
+            })
+            .collect();
+        assert_eq!(providers.len(), 7, "{providers:?}");
+        for route in providers {
+            let (method, path) = asked(route);
+            assert!(
+                peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                "{method} {path}"
+            );
+            assert!(!held.contains(&route.named()), "{route:?}");
+        }
+        assert!(
+            !held.iter().any(|route| route.contains("/v1/providers")),
+            "{held:?}"
+        );
+    }
+
     /// The schema names exactly the routes the Serving listener answers.
     #[test]
     fn the_pairing_wire_schema_holds_every_route_of_the_serving_listener() {

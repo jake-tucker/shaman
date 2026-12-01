@@ -17,11 +17,6 @@ use super::SessionOperations;
 
 /// Why an install or uninstall from the ACP Registry was refused, or did not
 /// finish.
-#[allow(
-    dead_code,
-    reason = "the loopback provider routes (#930) answer an install's or uninstall's refusal \
-              through this; until they land only tests do"
-)]
 #[derive(Debug)]
 pub(crate) enum RegistryRefusal {
     /// What is installed refused it.
@@ -49,11 +44,6 @@ impl std::fmt::Display for RegistryRefusal {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the loopback provider routes (#930) browse, install, update and uninstall through \
-              these; until they land only tests do"
-)]
 impl SessionOperations {
     /// The ACP Registry and what this machine installed from it.
     pub(crate) fn acp_installs(&self) -> &AcpInstalls {

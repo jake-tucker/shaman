@@ -116,3 +116,20 @@ pub struct RegistryInstallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<AcpChannel>,
 }
+
+/// What an update from the ACP Registry did: the install as it stands now,
+/// and whether anything changed, which nothing does where what is installed
+/// is what the Registry offers through the channel kept to.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RegistryUpdate {
+    pub install: RegistryInstall,
+    pub changed: bool,
+}
+
+/// What a look at the ACP Registry asks: whether to read it afresh rather
+/// than offer what was read of it within the last five minutes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RegistryCatalogQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}

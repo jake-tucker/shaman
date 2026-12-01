@@ -76,6 +76,7 @@ mod cutoff;
 mod election;
 mod older_peers;
 pub(crate) mod operations;
+mod providers;
 mod reads_apart;
 mod reclaim;
 mod registry_standing;
@@ -2916,33 +2917,32 @@ async fn mutate_setting(State(state): State<AppState>, request: Request) -> Resp
 
 /// Why a change of a Setting never landed, as every route making one answers.
 fn settings_mutation_response(error: &SettingsMutationError) -> Response {
+    let (status, code) = settings_mutation_status(error);
+    session_error_response(status, code, error.to_string())
+}
+
+/// The status and code every route answers `error` with.
+fn settings_mutation_status(error: &SettingsMutationError) -> (StatusCode, SessionErrorCode) {
     match error {
-        SettingsMutationError::NoConfigRoot => session_error_response(
+        SettingsMutationError::NoConfigRoot => (
             StatusCode::CONFLICT,
             SessionErrorCode::ConfigRootUnavailable,
-            error.to_string(),
         ),
-        SettingsMutationError::NotEditable { .. } => session_error_response(
+        SettingsMutationError::NotEditable { .. } => (
             StatusCode::CONFLICT,
             SessionErrorCode::ConfigDocumentNotEditable,
-            error.to_string(),
         ),
-        SettingsMutationError::Io { .. } => session_error_response(
+        SettingsMutationError::Io { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             SessionErrorCode::ConfigDocumentWriteFailed,
-            error.to_string(),
         ),
-        SettingsMutationError::Refused { .. } => session_error_response(
-            StatusCode::BAD_REQUEST,
-            SessionErrorCode::InvalidCommand,
-            error.to_string(),
-        ),
+        SettingsMutationError::Refused { .. } => {
+            (StatusCode::BAD_REQUEST, SessionErrorCode::InvalidCommand)
+        }
         // A Session on the Provider needs to be idle, as a deletion of it would.
-        SettingsMutationError::ProviderWorking { .. } => session_error_response(
-            StatusCode::CONFLICT,
-            SessionErrorCode::WorkingSession,
-            error.to_string(),
-        ),
+        SettingsMutationError::ProviderWorking { .. } => {
+            (StatusCode::CONFLICT, SessionErrorCode::WorkingSession)
+        }
     }
 }
 
@@ -3599,6 +3599,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         )
         .post("/v1/server/stop", stop_server)
         .merge(relays::routes())
+        .merge(providers::routes())
         .merge(serve::routes())
 }
 
