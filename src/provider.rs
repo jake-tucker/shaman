@@ -67,9 +67,20 @@ pub use report::{
 /// selectable inventory every Provider supplies; `warning` is a non-blocking
 /// compatibility condition the Provider wants surfaced alongside that
 /// inventory without making it unavailable.
+#[derive(Clone, Debug)]
 pub struct ProviderModelDiscovery {
     pub models: Vec<ModelDescriptor>,
     pub warning: Option<String>,
+    /// The Models stand in for none the Provider named: a catalog that offers
+    /// real ones already keeps them rather than be replaced by these, and
+    /// these are never remembered, so a Provider that names none only for a
+    /// moment does not cost the user the Models it named before.
+    pub stand_in: bool,
+    /// Where set, the Provider learns its Models' options lazily, one Model at
+    /// a time, and knows every option of these Models alone: every other Model
+    /// keeps the options it was taught before, beside those taught here. Where
+    /// unset, the discovery says everything of every Model.
+    pub fully_known: Option<Vec<ModelId>>,
 }
 
 impl ProviderModelDiscovery {
@@ -77,11 +88,25 @@ impl ProviderModelDiscovery {
         Self {
             models,
             warning: None,
+            stand_in: false,
+            fully_known: None,
         }
     }
 
     pub fn with_warning(mut self, warning: impl Into<String>) -> Self {
         self.warning = Some(warning.into());
+        self
+    }
+
+    /// Marks the Models stand-ins for none the Provider named.
+    pub fn standing_in(mut self) -> Self {
+        self.stand_in = true;
+        self
+    }
+
+    /// Marks the discovery one that knows every option of `models` alone.
+    pub fn knowing_fully(mut self, models: Vec<ModelId>) -> Self {
+        self.fully_known = Some(models);
         self
     }
 }
@@ -1937,6 +1962,16 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     /// value is deliberately opaque: the server refreshes every cached
     /// Execution Directory for this Provider instead of interpreting native details.
     fn subscribe_skill_catalog_invalidations(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    /// Hears what this Provider learns of its Models while its Sessions run,
+    /// outside any discovery: the Model Catalog takes each in as it would a
+    /// discovery's answer, and remembers it. Runtimes that learn nothing so
+    /// need not implement it.
+    fn subscribe_learned_models(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<ProviderModelDiscovery>> {
         None
     }
 

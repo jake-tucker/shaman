@@ -6,12 +6,14 @@ use tokio::sync::watch;
 use crate::{
     protocol::{
         AgentSelection, AgentSelectionMaterializationError, ApprovalPosture, ModelAvailability,
-        ModelCatalog, ModelDescriptor, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
+        ModelCatalog, ModelDescriptor, ModelId, ModelOptionDescriptor, ModelOptionKind,
+        ModelOptionRole, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
         ProviderModelCatalog, ProviderSource, ProviderUnavailability, SessionTimestamp,
         SettingsSnapshot,
     },
     provider::{
-        HostedProviders, ProviderError, ProviderRegistry, ProviderRuntime, validate_models,
+        HostedProviders, ProviderError, ProviderModelDiscovery, ProviderRegistry, ProviderRuntime,
+        validate_models,
     },
 };
 
@@ -99,6 +101,9 @@ struct FollowedSettings {
 #[derive(Default)]
 struct CatalogState {
     models: Option<Vec<ModelDescriptor>>,
+    /// Whether `models` stand in for none the Provider named
+    /// ([`crate::provider::ProviderModelDiscovery::stand_in`]).
+    stand_in: bool,
     warning: Option<String>,
     failure: Option<CatalogFailure>,
     refreshing: bool,
@@ -121,6 +126,21 @@ impl CatalogState {
             ..Self::default()
         }
     }
+
+    /// The Models held, where they are the Provider's own rather than
+    /// stand-ins.
+    fn real_models(&self) -> Option<Vec<ModelDescriptor>> {
+        self.models.clone().filter(|_| !self.stand_in)
+    }
+}
+
+/// What a catalog makes of a Provider's answer.
+enum Admitted {
+    /// The answer is served.
+    Models(ProviderModelDiscovery),
+    /// The answer only stands in for Models the catalog already serves, which
+    /// it keeps.
+    Kept,
 }
 
 /// How the last discovery failed: what it said, and — when it failed because
@@ -236,7 +256,7 @@ impl ModelCatalogService {
             ),
         };
         drop(in_force);
-        ProviderCatalog {
+        let catalog = ProviderCatalog {
             provider,
             display_name: display_name.to_owned(),
             runtime: runtime.clone(),
@@ -246,7 +266,47 @@ impl ModelCatalogService {
             remember: self.remember.clone(),
             settings: self.settings.clone(),
             followed: Arc::new(Mutex::new(followed)),
-        }
+        };
+        self.follow_learning(&catalog);
+        catalog
+    }
+
+    /// Takes in whatever `catalog`'s runtime learns of its Models while its
+    /// Sessions run, for as long as its Provider runs on it: a runtime retired
+    /// teaches nothing of the catalog its successor holds.
+    fn follow_learning(&self, catalog: &ProviderCatalog) {
+        let Some(mut learned) = catalog.runtime.subscribe_learned_models() else {
+            return;
+        };
+        let catalog = catalog.clone();
+        let mut hosted = self.registry.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    discovery = learned.recv() => match discovery {
+                        Ok(discovery) => {
+                            if !hosted.borrow().runs_on(&catalog.runtime) {
+                                break;
+                            }
+                            catalog.learn(discovery);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                            tracing::debug!(
+                                provider = %catalog.provider,
+                                missed,
+                                "passed over Models learned faster than they were taken in"
+                            );
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                    changed = hosted.changed() => {
+                        if changed.is_err() || !hosted.borrow_and_update().runs_on(&catalog.runtime) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     /// One catalog for each Provider hosted now, reconciled with the registry
@@ -790,21 +850,24 @@ impl ProviderCatalog {
     /// One discovery, answering whether a change of the Settings it ran under
     /// owes another.
     async fn discover_settling(&self) -> bool {
-        let result = self.runtime.list_models().await.and_then(|mut discovery| {
-            admissible_discovery(&self.provider, &discovery.models)?;
-            discovery.models = self.offered(discovery.models);
-            Ok(discovery)
-        });
+        let previous = self
+            .state
+            .lock()
+            .expect("Model catalog lock is not poisoned")
+            .real_models();
+        let result = self
+            .runtime
+            .list_models()
+            .await
+            .and_then(|discovery| self.admitted(previous.as_deref(), discovery));
         // What to remember is decided before the lock and written after it:
         // a memory is whatever the caller made it, and it must never run under
         // the catalog's own lock.
         let remembered = match (&self.remember, &result) {
-            (Some(_), Ok(discovery)) => Some(RememberedProviderCatalog {
-                provider: self.provider.clone(),
-                models: discovery.models.clone(),
-                warning: discovery.warning.clone(),
-                discovered_at: SessionTimestamp::now(),
-            }),
+            // A stand-in is never remembered: the next process asks again.
+            (Some(_), Ok(Admitted::Models(discovery))) if !discovery.stand_in => {
+                Some(self.remembered(discovery))
+            }
             _ => None,
         };
         let mut state = self
@@ -812,8 +875,12 @@ impl ProviderCatalog {
             .lock()
             .expect("Model catalog lock is not poisoned");
         match result {
-            Ok(discovery) => {
+            // A Provider naming no Model for the moment leaves the Models it
+            // named before where they are.
+            Ok(Admitted::Kept) => state.failure = None,
+            Ok(Admitted::Models(discovery)) => {
                 state.models = Some(discovery.models);
+                state.stand_in = discovery.stand_in;
                 state.warning = discovery.warning;
                 state.failure = None;
             }
@@ -856,6 +923,75 @@ impl ProviderCatalog {
         rediscover
     }
 
+    /// `discovery` as this catalog serves it after holding `previous`, the
+    /// real Models it held, where any: checked as every catalog is, learned
+    /// over them where the Provider learns lazily, and not served at all where
+    /// it only stands in for Models they name.
+    fn admitted(
+        &self,
+        previous: Option<&[ModelDescriptor]>,
+        mut discovery: ProviderModelDiscovery,
+    ) -> Result<Admitted, ProviderError> {
+        let previous = previous.filter(|models| !models.is_empty());
+        if discovery.stand_in && previous.is_some() {
+            return Ok(Admitted::Kept);
+        }
+        if let (Some(previous), Some(fully_known)) = (previous, &discovery.fully_known) {
+            discovery.models = learn(previous, discovery.models, fully_known);
+        }
+        admissible_discovery(&self.provider, &discovery.models)?;
+        discovery.models = self.offered(discovery.models);
+        Ok(Admitted::Models(discovery))
+    }
+
+    fn remembered(&self, discovery: &ProviderModelDiscovery) -> RememberedProviderCatalog {
+        RememberedProviderCatalog {
+            provider: self.provider.clone(),
+            models: discovery.models.clone(),
+            warning: discovery.warning.clone(),
+            discovered_at: SessionTimestamp::now(),
+        }
+    }
+
+    /// Takes in what the Provider learned of its Models while a Session ran,
+    /// as a discovery's answer is taken in, and remembers it. Asks the
+    /// Provider nothing.
+    fn learn(&self, discovery: ProviderModelDiscovery) {
+        let previous = self
+            .state
+            .lock()
+            .expect("Model catalog lock is not poisoned")
+            .real_models();
+        let discovery = match self.admitted(previous.as_deref(), discovery) {
+            Ok(Admitted::Models(discovery)) => discovery,
+            Ok(Admitted::Kept) => return,
+            Err(error) => {
+                tracing::warn!(
+                    provider = %self.provider,
+                    "passed over Models a Session learned: {error}"
+                );
+                return;
+            }
+        };
+        let remembered = self
+            .remember
+            .as_ref()
+            .filter(|_| !discovery.stand_in)
+            .map(|_| self.remembered(&discovery));
+        {
+            let mut state = self
+                .state
+                .lock()
+                .expect("Model catalog lock is not poisoned");
+            state.models = Some(discovery.models);
+            state.stand_in = discovery.stand_in;
+        }
+        if let (Some(remember), Some(remembered)) = (&self.remember, remembered) {
+            remember(remembered);
+        }
+        self.changes.send_modify(|changes| *changes += 1);
+    }
+
     /// What this Provider serves right now, or the disabled catalog while the
     /// user has it off. Asks nothing of the Provider either way.
     fn current_or_disabled(&self) -> ProviderModelCatalog {
@@ -888,6 +1024,76 @@ impl ProviderCatalog {
             kind: Some(self.runtime.kind()),
             capabilities: Some(self.runtime.capabilities()),
         }
+    }
+}
+
+/// `fresh`, the Models a Provider offers now, learned over `previous`, what the catalog held
+/// before: `fresh` says which Models there are and in what order, and every option of each Model
+/// in `fully_known`; every other Model keeps whatever options it was taught before that `fresh`
+/// does not teach it again, unless one would take a role `fresh` gives another. An option taught
+/// again keeps the default it had, where that is still one of its choices, so what one session
+/// chose never becomes every session's default.
+fn learn(
+    previous: &[ModelDescriptor],
+    fresh: Vec<ModelDescriptor>,
+    fully_known: &[ModelId],
+) -> Vec<ModelDescriptor> {
+    fresh
+        .into_iter()
+        .map(|mut model| {
+            let Some(before) = previous.iter().find(|before| before.id == model.id) else {
+                return model;
+            };
+            for option in &mut model.options {
+                if let Some(earlier) = before
+                    .options
+                    .iter()
+                    .find(|earlier| earlier.id == option.id)
+                {
+                    keep_default(option, earlier);
+                }
+            }
+            if !fully_known.contains(&model.id) {
+                let kept: Vec<ModelOptionDescriptor> = before
+                    .options
+                    .iter()
+                    .filter(|earlier| {
+                        !model.options.iter().any(|option| {
+                            option.id == earlier.id
+                                || (earlier.role != ModelOptionRole::Other
+                                    && option.role == earlier.role)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                // Taught earlier, so listed first, in the order it was taught.
+                let mut options = kept;
+                options.append(&mut model.options);
+                model.options = options;
+            }
+            model
+        })
+        .collect()
+}
+
+fn keep_default(option: &mut ModelOptionDescriptor, earlier: &ModelOptionDescriptor) {
+    match (&mut option.kind, &earlier.kind) {
+        (
+            ModelOptionKind::Select { choices, default },
+            ModelOptionKind::Select {
+                default: earlier_default,
+                ..
+            },
+        ) if choices.iter().any(|choice| choice.id == *earlier_default) => {
+            *default = earlier_default.clone();
+        }
+        (
+            ModelOptionKind::Toggle { default },
+            ModelOptionKind::Toggle {
+                default: earlier_default,
+            },
+        ) => *default = *earlier_default,
+        _ => {}
     }
 }
 
@@ -2276,6 +2482,357 @@ mod tests {
                 None,
             ),
             Some(conversing_model(ModelAvailability::Available).default_agent_selection())
+        );
+    }
+    fn learnt_select(
+        id: &str,
+        role: ModelOptionRole,
+        choices: &[&str],
+        default: &str,
+    ) -> ModelOptionDescriptor {
+        ModelOptionDescriptor {
+            id: ModelOptionId::new(id),
+            label: id.to_owned(),
+            description: None,
+            role,
+            kind: ModelOptionKind::Select {
+                choices: choices
+                    .iter()
+                    .map(|choice| ModelOptionChoice {
+                        id: ModelOptionChoiceId::new(*choice),
+                        label: (*choice).to_owned(),
+                        description: None,
+                        availability: ModelAvailability::Available,
+                    })
+                    .collect(),
+                default: ModelOptionChoiceId::new(default),
+            },
+        }
+    }
+
+    fn learnt_model(id: &str, options: Vec<ModelOptionDescriptor>) -> ModelDescriptor {
+        ModelDescriptor {
+            provider: ProviderId::new("stub"),
+            id: ModelId::new(id),
+            display_name: id.to_owned(),
+            description: String::new(),
+            is_default: id == "pro",
+            availability: ModelAvailability::Available,
+            options,
+            details: Default::default(),
+        }
+    }
+
+    fn learnt_ids(models: &[ModelDescriptor]) -> Vec<&str> {
+        models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    fn learnt_option_ids(model: &ModelDescriptor) -> Vec<&str> {
+        model
+            .options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn learning_keeps_what_each_model_was_taught_before_and_takes_the_fully_known_model_whole() {
+        let effort = |choices: &[&str], default| {
+            learnt_select("effort", ModelOptionRole::ReasoningEffort, choices, default)
+        };
+        let mode =
+            |default| learnt_select("mode", ModelOptionRole::Mode, &["plan", "code"], default);
+        let previous = vec![
+            learnt_model("pro", vec![effort(&["low", "high"], "high"), mode("plan")]),
+            learnt_model("flash", vec![effort(&["low"], "low"), mode("plan")]),
+        ];
+        let fresh = vec![
+            learnt_model("pro", vec![mode("code")]),
+            learnt_model("flash", vec![mode("code")]),
+            learnt_model("new", vec![mode("code")]),
+        ];
+
+        let learned = learn(&previous, fresh, &[ModelId::new("flash")]);
+
+        assert_eq!(learnt_ids(&learned), ["pro", "flash", "new"]);
+        assert_eq!(
+            learnt_option_ids(&learned[0]),
+            ["effort", "mode"],
+            "pro keeps the effort it was taught when it last ran"
+        );
+        assert_eq!(
+            learnt_option_ids(&learned[1]),
+            ["mode"],
+            "flash, run now, offers what it offers now"
+        );
+        assert!(
+            matches!(&learned[1].options[0].kind, ModelOptionKind::Select { default, .. } if default.as_str() == "plan"),
+            "what one session chose never becomes the default"
+        );
+        assert_eq!(learnt_option_ids(&learned[2]), ["mode"]);
+        crate::provider::validate_models(&learned).expect("the learned catalog is admissible");
+    }
+
+    #[test]
+    fn learning_drops_a_kept_option_whose_role_a_fresh_one_takes() {
+        let previous = vec![learnt_model(
+            "pro",
+            vec![learnt_select(
+                "effort",
+                ModelOptionRole::ReasoningEffort,
+                &["a"],
+                "a",
+            )],
+        )];
+        let fresh = vec![learnt_model(
+            "pro",
+            vec![learnt_select(
+                "budget",
+                ModelOptionRole::ReasoningEffort,
+                &["b"],
+                "b",
+            )],
+        )];
+
+        let learned = learn(&previous, fresh, &[]);
+
+        assert_eq!(learnt_option_ids(&learned[0]), ["budget"]);
+    }
+
+    /// Answers each discovery with the next of `answers`, the last for every one after, and
+    /// announces whatever a test teaches it as a Session would.
+    struct LearningRuntime {
+        answers: Mutex<std::collections::VecDeque<ProviderModelDiscovery>>,
+        learned: tokio::sync::broadcast::Sender<ProviderModelDiscovery>,
+    }
+
+    impl LearningRuntime {
+        fn answering(answers: Vec<ProviderModelDiscovery>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                learned: tokio::sync::broadcast::channel(8).0,
+            })
+        }
+    }
+
+    impl ProviderRuntime for LearningRuntime {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::new("stub")
+        }
+
+        fn display_name(&self) -> &str {
+            "Stub"
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
+            let mut answers = self.answers.lock().unwrap();
+            let answer = if answers.len() > 1 {
+                answers.pop_front()
+            } else {
+                answers.front().cloned()
+            }
+            .expect("an answer");
+            Box::pin(async move { Ok(answer) })
+        }
+
+        fn subscribe_learned_models(
+            &self,
+        ) -> Option<tokio::sync::broadcast::Receiver<ProviderModelDiscovery>> {
+            Some(self.learned.subscribe())
+        }
+
+        fn start_session(
+            &self,
+            _request: ProviderSessionRequest,
+        ) -> ProviderFuture<'_, ProviderSessionConnection> {
+            unimplemented!("catalog tests never start Sessions")
+        }
+
+        fn run_errand(
+            &self,
+            _errand: crate::provider::ProviderErrand,
+        ) -> crate::provider::ErrandFuture<'_> {
+            unimplemented!("catalog tests never run Errands")
+        }
+
+        fn errand_selection(&self) -> Option<AgentSelection> {
+            None
+        }
+
+        fn shutdown(&self) -> ProviderFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn effort(default: &str) -> ModelOptionDescriptor {
+        learnt_select(
+            "effort",
+            ModelOptionRole::ReasoningEffort,
+            &["low", "high"],
+            default,
+        )
+    }
+
+    fn mode() -> ModelOptionDescriptor {
+        learnt_select("mode", ModelOptionRole::Mode, &["plan", "code"], "plan")
+    }
+
+    fn stand_in() -> ProviderModelDiscovery {
+        ProviderModelDiscovery::new(vec![learnt_model("default", Vec::new())]).standing_in()
+    }
+
+    type Remembered = Arc<Mutex<Vec<RememberedProviderCatalog>>>;
+
+    fn learning_service(
+        runtime: &Arc<LearningRuntime>,
+        remembered: Vec<RememberedProviderCatalog>,
+    ) -> (ModelCatalogService, Remembered) {
+        let written: Remembered = Arc::default();
+        let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
+        let service = ModelCatalogService::new(
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
+            settings_rx,
+            CatalogMemory {
+                remembered,
+                remember: Some({
+                    let written = written.clone();
+                    Arc::new(move |catalog| written.lock().unwrap().push(catalog))
+                }),
+            },
+        );
+        (service, written)
+    }
+
+    fn remembering(models: Vec<ModelDescriptor>) -> RememberedProviderCatalog {
+        RememberedProviderCatalog {
+            provider: ProviderId::new("stub"),
+            models,
+            warning: None,
+            discovered_at: SessionTimestamp(1),
+        }
+    }
+
+    /// A Provider that names no Model for a moment, as agy may while it starts, costs nothing it
+    /// named before: its stand-in serves only where nothing real is held, and is never
+    /// remembered.
+    #[tokio::test]
+    async fn a_stand_in_never_replaces_real_models_and_is_never_remembered() {
+        let runtime = LearningRuntime::answering(vec![stand_in()]);
+        let (service, written) = learning_service(
+            &runtime,
+            vec![remembering(vec![learnt_model("pro", vec![effort("low")])])],
+        );
+
+        let catalog = service.refresh().await;
+
+        assert_eq!(learnt_ids(&catalog.providers[0].models), ["pro"]);
+        assert_eq!(catalog.providers[0].status, ProviderCatalogStatus::Fresh);
+        assert!(
+            written.lock().unwrap().is_empty(),
+            "a stand-in is never remembered"
+        );
+
+        let runtime = LearningRuntime::answering(vec![stand_in()]);
+        let (service, written) = learning_service(&runtime, Vec::new());
+        let catalog = service.refresh().await;
+        assert_eq!(
+            learnt_ids(&catalog.providers[0].models),
+            ["default"],
+            "with nothing real held, the stand-in serves"
+        );
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    /// A stand-in served gives way to the first real Models the Provider names.
+    #[tokio::test]
+    async fn real_models_replace_a_stand_in() {
+        let runtime = LearningRuntime::answering(vec![
+            stand_in(),
+            ProviderModelDiscovery::new(vec![learnt_model("pro", Vec::new())]),
+        ]);
+        let (service, _) = learning_service(&runtime, Vec::new());
+        service.refresh().await;
+
+        let catalog = service.refresh().await;
+
+        assert_eq!(learnt_ids(&catalog.providers[0].models), ["pro"]);
+    }
+
+    /// A Provider learning its Models' options one at a time keeps what each was taught before,
+    /// across restarts.
+    #[tokio::test]
+    async fn a_lazy_discovery_keeps_what_each_model_was_taught_before() {
+        let runtime = LearningRuntime::answering(vec![
+            ProviderModelDiscovery::new(vec![
+                learnt_model("pro", vec![mode()]),
+                learnt_model("flash", vec![effort("low"), mode()]),
+            ])
+            .knowing_fully(vec![ModelId::new("flash")]),
+        ]);
+        let (service, written) = learning_service(
+            &runtime,
+            vec![remembering(vec![learnt_model(
+                "pro",
+                vec![effort("high"), mode()],
+            )])],
+        );
+
+        let catalog = service.refresh().await;
+
+        let models = &catalog.providers[0].models;
+        assert_eq!(learnt_option_ids(&models[0]), ["effort", "mode"]);
+        assert_eq!(learnt_option_ids(&models[1]), ["effort", "mode"]);
+        assert_eq!(
+            written
+                .lock()
+                .unwrap()
+                .last()
+                .map(|remembered| remembered.models.clone()),
+            Some(models.clone()),
+            "what was learned is remembered"
+        );
+    }
+
+    /// What a Session learns of its Models reaches the catalog, and is remembered, without the
+    /// Provider being asked anything.
+    #[tokio::test]
+    async fn models_a_session_learns_are_taken_in_and_remembered() {
+        let runtime = LearningRuntime::answering(vec![
+            ProviderModelDiscovery::new(vec![
+                learnt_model("pro", vec![mode()]),
+                learnt_model("flash", vec![mode()]),
+            ])
+            .knowing_fully(vec![ModelId::new("pro")]),
+        ]);
+        let (service, written) = learning_service(&runtime, Vec::new());
+        service.refresh().await;
+        let mut changes = service.subscribe();
+        changes.borrow_and_update();
+
+        runtime
+            .learned
+            .send(
+                ProviderModelDiscovery::new(vec![
+                    learnt_model("pro", vec![mode()]),
+                    learnt_model("flash", vec![effort("high"), mode()]),
+                ])
+                .knowing_fully(vec![ModelId::new("flash")]),
+            )
+            .expect("the catalog follows what is learned");
+        tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the catalog takes it in")
+            .expect("the catalog lives on");
+
+        let models = service.current().providers[0].models.clone();
+        assert_eq!(learnt_option_ids(&models[1]), ["effort", "mode"]);
+        assert_eq!(
+            written
+                .lock()
+                .unwrap()
+                .last()
+                .map(|remembered| remembered.models.clone()),
+            Some(models)
         );
     }
 }
