@@ -810,3 +810,75 @@ async fn a_session_on_an_acp_provider_is_refused_a_move_hosted_or_not() {
     );
     running.stop().await;
 }
+
+/// A Title Errand pinned to a Selection naming the Provider's `mode` runs without it, the mode
+/// being the user's alone, while the rest of the pin applies.
+#[tokio::test]
+async fn a_pinned_errand_selection_runs_on_an_acp_provider_without_its_mode() {
+    let home = Home::new("acp-pinned-errand-mode");
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "sessionCapabilities": { "delete": {} } }))
+        .rule(
+            Rule::on("session/prompt")
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "acp-session", "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "{\"title\": \"Pinned and plain\", \"icon\": \"md-bug\"}"
+                        }
+                    } }
+                }))
+                .result(json!({ "stopReason": "end_turn" })),
+        )
+        .rule(Rule::on("session/set_config_option").result(json!({
+            "configOptions": offering("pro", Some(("low", &["low", "high"])), "default")
+        })))
+        .rule(Rule::on("session/new").result(json!({
+            "sessionId": "acp-session",
+            "configOptions": offering("pro", Some(("high", &["low", "high"])), "default"),
+        })));
+    home.define_with(
+        &fake,
+        &script,
+        json!({}),
+        json!({ "derivation": { "errand": {
+            "provider": PROVIDER,
+            "model": "pro",
+            "options": [
+                { "id": "thinking", "value": { "type": "select", "choice": "low" } },
+                { "id": "mode", "value": { "type": "select", "choice": "yolo" } },
+            ],
+        } } }),
+    );
+    let running = home.run().await;
+
+    let session = running
+        .begin(&home, selecting("pro", Vec::new()), None)
+        .await;
+    running
+        .read_until(session, |snapshot| snapshot.title == "Pinned and plain")
+        .await;
+
+    let sets = fake
+        .received("session/set_config_option")
+        .into_iter()
+        .map(|line| {
+            (
+                line["params"]["configId"].clone(),
+                line["params"]["value"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        sets.contains(&(json!("thinking"), json!("low"))),
+        "the pin's effort applies: {sets:?}"
+    );
+    assert!(
+        !sets.iter().any(|(id, _)| id == "mode"),
+        "no mode is set: {sets:?}"
+    );
+    running.stop().await;
+}

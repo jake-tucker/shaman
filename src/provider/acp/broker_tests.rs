@@ -601,7 +601,7 @@ async fn a_sidekick_on_an_acp_provider_is_told_what_it_is_and_afresh_what_change
         "named bare: {first:?}"
     );
 
-    // The probe's process and the Session's.
+    // The Session's process, stopped once idle.
     stopped(&fake, 1).await;
     running.admit(session).await;
     running.settled_turns(session, 2).await;

@@ -3,8 +3,8 @@
 //!
 //! ACP has no one-shot mode and no way to be handed a schema, so an Errand takes ADR 0011's escape
 //! hatch: a fresh process of the Provider, launched in the Errand's directory, opens a session
-//! with no MCP servers and so no Broker, takes the Errand's Selection but for any option choosing
-//! its mode, and is sent one Prompt with the shape written into it. The answer is read from the
+//! with no MCP servers and so no Broker, takes the Errand's Selection, which names no option only
+//! the user chooses, its mode among them, and is sent one Prompt with the shape written into it. The answer is read from the
 //! last agent message the Provider sends, from its outermost braces. Everything the Provider asks
 //! permission for meanwhile is declined, as `dontAsk` declines it, whatever posture the Provider
 //! runs under for the user's own Sessions.
@@ -102,8 +102,10 @@ pub(super) async fn run(
         let applier = applier.clone();
         transport.observe_selection(Box::new(move |notification| applier.observe(notification)));
     }
+    // Whoever asked has already left out any option only the user chooses, the mode among them
+    // (`ModelCatalogService::resolved_errand_selection`).
     applier
-        .apply_without_mode(&transport, &errand.selection, timings.control)
+        .apply(&transport, &errand.selection, timings.control)
         .await;
 
     let mut heard = Heard::new(&acp_session_id);
@@ -186,6 +188,9 @@ struct Heard {
     acp_session_id: String,
     message: String,
     message_id: Option<String>,
+    /// Whether the latest the Provider said was part of the message being read, so a chunk naming
+    /// no message carries it on.
+    message_open: bool,
     cost: Option<Cost>,
 }
 
@@ -195,6 +200,7 @@ impl Heard {
             acp_session_id: acp_session_id.to_owned(),
             message: String::new(),
             message_id: None,
+            message_open: false,
             cost: None,
         }
     }
@@ -210,16 +216,26 @@ impl Heard {
             AcpIncoming::Update(notification) if notification.session_id == self.acp_session_id => {
                 match notification.update {
                     SessionUpdate::AgentMessageChunk(chunk) => {
-                        // A message the Provider names anew replaces what came before it, so the
-                        // answer is read from its last.
-                        if chunk.message_id.is_some() && chunk.message_id != self.message_id {
+                        // A new message replaces what came before it, so the answer is read from
+                        // the last: one the Provider names anew, or, where it names none, one
+                        // following a tool call or a thought.
+                        let anew = match &chunk.message_id {
+                            Some(id) => self.message_id.as_ref() != Some(id),
+                            None => !self.message_open,
+                        };
+                        if anew {
                             self.message.clear();
                             self.message_id = chunk.message_id;
                         }
+                        self.message_open = true;
                         if let ContentBlock::Text { text } = chunk.content {
                             self.message.push_str(&text);
                         }
                     }
+                    SessionUpdate::ToolCall(_)
+                    | SessionUpdate::ToolCallUpdate(_)
+                    | SessionUpdate::AgentThoughtChunk(_)
+                    | SessionUpdate::UserMessageChunk(_) => self.message_open = false,
                     SessionUpdate::UsageUpdate(usage) => {
                         if let Some(cost) = usage.cost.as_ref().and_then(|cost| cost.usd()) {
                             self.cost = Some(cost);

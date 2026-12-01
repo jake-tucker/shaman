@@ -35,8 +35,8 @@ use super::{
 };
 use crate::{
     protocol::{
-        AgentSelection, ModelDescriptor, ModelId, ModelOptionRole, ModelOptionSelection,
-        ModelOptionValue, ProviderId, SessionId,
+        AgentSelection, ModelDescriptor, ModelId, ModelOptionSelection, ModelOptionValue,
+        ProviderId, SessionId,
     },
     provider::ProviderModelDiscovery,
 };
@@ -190,31 +190,6 @@ impl SelectionApplier {
         self.apply_model(transport, &selection.model, bound).await;
         for option in &selection.options {
             self.apply_option(transport, option, bound).await;
-        }
-        self.changed();
-    }
-
-    /// Applies `selection` as [`Self::apply`] does, but for any option choosing the session's
-    /// mode, which stays the Provider's own: an Errand's session runs as Shaman runs every
-    /// Errand, whatever mode a Selection would choose for a user's Turn (ADR 0093).
-    pub(super) async fn apply_without_mode(
-        &self,
-        transport: &AcpTransport,
-        selection: &AgentSelection,
-        bound: Duration,
-    ) {
-        self.apply_model(transport, &selection.model, bound).await;
-        let modes = self
-            .surface()
-            .options()
-            .into_iter()
-            .filter(|offered| offered.descriptor.role == ModelOptionRole::Mode)
-            .map(|offered| offered.descriptor.id)
-            .collect::<Vec<_>>();
-        for option in &selection.options {
-            if !modes.contains(&option.id) {
-                self.apply_option(transport, option, bound).await;
-            }
         }
         self.changed();
     }

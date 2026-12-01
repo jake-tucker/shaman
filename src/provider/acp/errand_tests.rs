@@ -65,7 +65,8 @@ fn errand(workspace: &Workspace) -> ProviderErrand {
         selection: AgentSelection {
             provider: ProviderId::new("fake-acp"),
             model: ModelId::new("pro"),
-            options: vec![choosing("thinking", "low"), choosing("mode", "yolo")],
+            // As the Errand runner hands it over, naming no option only the user chooses.
+            options: vec![choosing("thinking", "low")],
         },
         execution_directory: workspace.path(),
     }
@@ -158,7 +159,7 @@ async fn an_errand_runs_on_a_fresh_isolated_session_and_answers_the_json_its_las
     assert_eq!(
         sets,
         [(json!("thinking"), json!("low"))],
-        "the Selection applies but for its mode"
+        "the Selection applies"
     );
     let prompt = &fake.received("session/prompt")[0]["params"]["prompt"][0]["text"];
     let prompt = prompt.as_str().unwrap();
@@ -215,6 +216,31 @@ async fn an_errand_declines_what_it_asks_permission_for_and_closes_a_session_it_
     );
     assert_eq!(fake.received("session/close").len(), 1);
     assert!(fake.received("session/delete").is_empty());
+}
+
+#[tokio::test]
+async fn an_errand_naming_no_messages_is_answered_from_the_last_after_a_tool_call() {
+    let fake = Fake::new();
+    let script = provider_answering(
+        json!({}),
+        Rule::on("session/prompt")
+            .send(message_chunk("{\"title\": "))
+            .send(message_chunk("\"Draft\"}"))
+            .send(update(json!({
+                "sessionUpdate": "tool_call", "toolCallId": "look", "title": "Look around",
+                "kind": "read", "status": "completed"
+            })))
+            .send(message_chunk("{\"title\": \"Final\"}"))
+            .result(json!({ "stopReason": "end_turn" })),
+    );
+    let runtime = runtime(&fake, &script);
+    let workspace = Workspace::new();
+
+    let answer = run(&runtime, errand(&workspace))
+        .await
+        .expect("the Errand answers");
+
+    assert_eq!(answer.reply, json!({ "title": "Final" }));
 }
 
 #[tokio::test]
