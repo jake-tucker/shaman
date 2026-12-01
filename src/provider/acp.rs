@@ -361,9 +361,9 @@ pub struct AcpRuntime {
     memory: memory::SessionMemory,
     /// Where what a Session learns of its Models is announced.
     learned: broadcast::Sender<ProviderModelDiscovery>,
-    /// How a Provider reaching MCP servers only over stdio launches the Broker's relay: Shaman's
-    /// own executable, unless a test stands another in.
-    relay: Option<broker::BrokerRelay>,
+    /// How a Provider reaching MCP servers only over stdio launches `__broker-stdio`: Shaman's own
+    /// executable, unless a test stands another in.
+    broker_stdio: Option<broker::BrokerStdio>,
 }
 
 impl AcpRuntime {
@@ -381,19 +381,19 @@ impl AcpRuntime {
             probed: Arc::new(StdMutex::new(None)),
             memory: memory::SessionMemory::default(),
             learned: broadcast::channel(LEARNED_BACKLOG).0,
-            relay: broker::BrokerRelay::shaman(),
+            broker_stdio: broker::BrokerStdio::shaman(),
         }
     }
 
-    /// Has a Provider reaching MCP servers only over stdio launch the Broker's relay as `program`
+    /// Has a Provider reaching MCP servers only over stdio launch `__broker-stdio` as `program`
     /// run with `args` does, in place of Shaman's own executable: for a test, whose executable
     /// is no Shaman.
-    pub fn with_broker_relay(
+    pub fn with_broker_stdio(
         mut self,
         program: impl Into<OsString>,
         args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Self {
-        self.relay = Some(broker::BrokerRelay::new(
+        self.broker_stdio = Some(broker::BrokerStdio::new(
             program.into(),
             args.into_iter().map(Into::into).collect(),
         ));
@@ -598,7 +598,7 @@ impl ProviderRuntime for AcpRuntime {
                 image_attachments: self.image_attachments.clone(),
                 memory: self.memory.clone(),
                 learned: self.learned.clone(),
-                relay: self.relay.clone(),
+                broker_stdio: self.broker_stdio.clone(),
                 request,
             })
             .await?;

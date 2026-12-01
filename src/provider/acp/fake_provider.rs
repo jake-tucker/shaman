@@ -16,9 +16,9 @@
 //! send the Broker requests ([`Rule::broker`]) over whichever server the latest `session/new`,
 //! `session/resume` or `session/load` named — POSTing to its URL with its headers where it is an
 //! HTTP server, and otherwise launching its command with its environment and speaking to it over
-//! stdio, as a Provider does Shaman's `__broker-stdio` relay. Every message the Broker answers,
-//! progress included, is logged as `{"broker": message}` as it is read. The relay a test hands its
-//! fakes is this test binary too, re-entered at [`broker_stdio_relay`] ([`relay_invocation`]).
+//! stdio, as a Provider does Shaman's `__broker-stdio`. Every message the Broker answers, progress
+//! included, is logged as `{"broker": message}` as it is read. The `__broker-stdio` a test hands
+//! its fakes is this test binary too, re-entered at [`broker_stdio`] ([`broker_stdio_invocation`]).
 
 use std::{
     ffi::OsString,
@@ -299,14 +299,14 @@ impl Fake {
     }
 }
 
-/// The program and arguments that run Shaman's Broker relay from this test binary, re-entered at
-/// [`broker_stdio_relay`].
-pub(in crate::provider) fn relay_invocation() -> (OsString, Vec<OsString>) {
+/// The program and arguments that run Shaman's `__broker-stdio` from this test binary, re-entered
+/// at [`broker_stdio`].
+pub(in crate::provider) fn broker_stdio_invocation() -> (OsString, Vec<OsString>) {
     let program = std::env::current_exe()
         .expect("the test binary has a path")
         .into_os_string();
     let args = [
-        "provider::acp::fake_provider::broker_stdio_relay",
+        "provider::acp::fake_provider::broker_stdio",
         "--exact",
         "--ignored",
         "--nocapture",
@@ -318,19 +318,19 @@ pub(in crate::provider) fn relay_invocation() -> (OsString, Vec<OsString>) {
     (program, args)
 }
 
-/// Shaman's `__broker-stdio` relay, run from this test binary as a Provider launches it, which does
+/// Shaman's `__broker-stdio`, run from this test binary as a Provider launches it, which does
 /// nothing unless this binary was re-entered as one.
 #[test]
-#[ignore = "run only as the Broker's relay"]
-fn broker_stdio_relay() {
-    if std::env::var_os(crate::broker::stdio_relay::URL_VAR).is_none() {
+#[ignore = "run only as Shaman's `__broker-stdio`"]
+fn broker_stdio() {
+    if std::env::var_os(crate::broker_stdio::URL_VAR).is_none() {
         return;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("a runtime for the relay");
-    let code = runtime.block_on(crate::broker::stdio_relay::run());
+        .expect("a runtime for `__broker-stdio`");
+    let code = runtime.block_on(crate::broker_stdio::run());
     // Whatever the harness would write after the test is no line the Provider should read.
     std::process::exit(if code == std::process::ExitCode::SUCCESS {
         0
@@ -479,13 +479,13 @@ fn serve(mut script: Script, log: &Path) {
 struct BrokerClient {
     /// The `mcpServers` the latest session setup named.
     servers: Value,
-    /// The relay launched over stdio, once a request needs it.
-    relay: Option<Relay>,
+    /// The stdio server launched, once a request needs it.
+    stdio: Option<StdioServer>,
     /// The session_id the last `spawn_subagent` was answered with.
     spawned: Option<Value>,
 }
 
-struct Relay {
+struct StdioServer {
     _child: Child,
     stdin: ChildStdin,
     stdout: std::io::Lines<BufReader<ChildStdout>>,
@@ -494,8 +494,8 @@ struct Relay {
 impl BrokerClient {
     fn handed(&mut self, servers: Value) {
         self.servers = servers;
-        // A relay launched for an earlier session holds that session's token.
-        self.relay = None;
+        // A server launched for an earlier session holds that session's token.
+        self.stdio = None;
     }
 
     /// Sends the Broker `request` over the server the session was handed, logging every message
@@ -524,24 +524,26 @@ impl BrokerClient {
         if server["type"] == "http" {
             ask_over_http(&server, request, &append);
         } else {
-            self.ask_relay(&server, request, &append);
+            self.ask_over_stdio(&server, request, &append);
         }
         if let Some(id) = spawned.into_inner() {
             self.spawned = Some(id);
         }
     }
 
-    /// Sends `request` to the relay `server` names, launching it first where it is not yet
+    /// Sends `request` to the stdio server `server` names, launching it first where it is not yet
     /// running, and logs every message it answers until the answer to `request` itself.
-    fn ask_relay(&mut self, server: &Value, request: &Value, append: &impl Fn(&Value)) {
-        let relay = self.relay.get_or_insert_with(|| launch_relay(server));
-        writeln!(relay.stdin, "{request}").expect("write to the relay");
-        relay.stdin.flush().expect("flush the relay");
+    fn ask_over_stdio(&mut self, server: &Value, request: &Value, append: &impl Fn(&Value)) {
+        let stdio = self
+            .stdio
+            .get_or_insert_with(|| launch_stdio_server(server));
+        writeln!(stdio.stdin, "{request}").expect("write to the stdio server");
+        stdio.stdin.flush().expect("flush the stdio server");
         let Some(id) = request.get("id") else {
             return;
         };
-        for line in relay.stdout.by_ref() {
-            let line = line.expect("read the relay");
+        for line in stdio.stdout.by_ref() {
+            let line = line.expect("read the stdio server");
             let Ok(said) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -550,7 +552,7 @@ impl BrokerClient {
                 return;
             }
         }
-        panic!("the relay ended before it answered {request}");
+        panic!("the stdio server ended before it answered {request}");
     }
 }
 
@@ -569,7 +571,7 @@ fn replace_spawned(value: &mut Value, spawned: &Value) {
 }
 
 /// Launches the stdio server `server` names, with its arguments and environment.
-fn launch_relay(server: &Value) -> Relay {
+fn launch_stdio_server(server: &Value) -> StdioServer {
     let text = |value: &Value| value.as_str().expect("a string").to_owned();
     let mut command = Command::new(text(&server["command"]));
     command
@@ -580,10 +582,10 @@ fn launch_relay(server: &Value) -> Relay {
     for variable in server["env"].as_array().into_iter().flatten() {
         command.env(text(&variable["name"]), text(&variable["value"]));
     }
-    let mut child = command.spawn().expect("launch the relay");
-    let stdin = child.stdin.take().expect("the relay's stdin");
-    let stdout = BufReader::new(child.stdout.take().expect("the relay's stdout")).lines();
-    Relay {
+    let mut child = command.spawn().expect("launch the stdio server");
+    let stdin = child.stdin.take().expect("the stdio server's stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("the stdio server's stdout")).lines();
+    StdioServer {
         _child: child,
         stdin,
         stdout,

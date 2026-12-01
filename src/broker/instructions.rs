@@ -45,7 +45,7 @@
 //! handed the index afresh.
 
 use super::{
-    BrokerRole,
+    BrokerRole, OwnSession,
     tools::{BrokerTool, SIDEKICK_SETTINGS_RULE},
 };
 use serde::Serialize;
@@ -53,41 +53,30 @@ use serde::Serialize;
 use crate::memories::{self, INDEXED_TITLES, MAX_TITLE_CHARS, MemoryId, MemoryIndex};
 
 /// The note for an Agent that is `role` to the Broker, naming each of the Broker's Tools as
-/// `tool_name` spells the Tool the Broker serves under the given name, on a Provider that moves a
-/// Session of its own to another directory. A Sidekick's names `roots`, the Workspace Roots its
-/// Clones are bound to, and ends with the index of `memories`, where it holds any; no other Agent
-/// is told of either.
-#[cfg(test)]
-pub(crate) fn instruction_note(
-    role: BrokerRole,
-    memories: &MemoryIndex,
-    roots: &[String],
-    tool_name: impl Fn(&str) -> String,
-) -> String {
-    note_for(role, memories, roots, true, tool_name)
-}
-
-/// The note for an Agent that is `role` to the Broker, as [`instruction_note`] writes it, on a
-/// Provider that moves a Session of its own to another directory only where `moves_own_session`
-/// says it does: an Agent on one that does not is told `move_session` reaches only the Subagents
-/// it spawned on Providers that do.
+/// `tool_name` spells the Tool the Broker serves under the given name. A Sidekick's names `roots`,
+/// the Workspace Roots its Clones are bound to, and ends with the index of `memories`, where it
+/// holds any; no other Agent is told of either. An Agent whose Provider leaves its own Session
+/// where it is, as `own_session` says, is told `move_session` reaches only the Subagents it
+/// spawned on Providers that Move theirs.
 pub(crate) fn note_for(
     role: BrokerRole,
     memories: &MemoryIndex,
     roots: &[String],
-    moves_own_session: bool,
+    own_session: OwnSession,
     tool_name: impl Fn(&str) -> String,
 ) -> String {
     let note = agent_note(&tool_name);
-    match role {
-        BrokerRole::Agent if moves_own_session => {
+    match (role, own_session) {
+        (BrokerRole::Agent, OwnSession::Moves) => {
             format!("{note} {}", ordinary_move_note(&tool_name))
         }
-        BrokerRole::Agent => format!("{note} {}", unmoving_move_note(&tool_name)),
-        BrokerRole::Sidekick if memories.is_empty() => {
+        (BrokerRole::Agent, OwnSession::Stays) => {
+            format!("{note} {}", unmoving_move_note(&tool_name))
+        }
+        (BrokerRole::Sidekick, _) if memories.is_empty() => {
             format!("{note} {}", sidekick_note(roots, &tool_name))
         }
-        BrokerRole::Sidekick => format!(
+        (BrokerRole::Sidekick, _) => format!(
             "{note} {} {}",
             sidekick_note(roots, &tool_name),
             memory_note(memories, &tool_name)
@@ -332,10 +321,11 @@ mod tests {
 
     #[test]
     fn the_note_names_every_tool_the_broker_serves_as_the_harness_names_it() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Agent,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         for tool in BrokerTool::offered_to(BrokerRole::Agent) {
@@ -363,10 +353,11 @@ mod tests {
     /// and it is one line, as a launch argument or a system message carries it.
     #[test]
     fn the_note_is_one_short_paragraph() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Agent,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         let words = note.split_whitespace().count();
@@ -379,10 +370,11 @@ mod tests {
     /// Sidekick's Subagent is an Agent like any other here, whatever its Sidekick reaches.
     #[test]
     fn every_agent_is_told_in_one_sentence_what_move_session_reaches() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Agent,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         assert!(
@@ -401,10 +393,11 @@ mod tests {
     /// own Session.
     #[test]
     fn a_sidekick_is_told_in_one_sentence_what_its_move_session_reaches() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         let sentence = " Call mcp__shaman__move_session to Move any other Session you reach, here or \
@@ -431,7 +424,13 @@ mod tests {
     #[test]
     fn every_agent_is_told_in_one_sentence_what_list_workspaces_is_for() {
         for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
-            let note = instruction_note(role, &MemoryIndex::default(), &[], claude_named);
+            let note = note_for(
+                role,
+                &MemoryIndex::default(),
+                &[],
+                OwnSession::Moves,
+                claude_named,
+            );
             assert!(
                 note.contains(
                     " Call mcp__shaman__list_workspaces to learn where the user's other work lives: \
@@ -449,10 +448,11 @@ mod tests {
     #[test]
     fn a_sidekick_is_told_clone_workspace_and_the_roots_that_bound_it() {
         let roots = ["~/src".to_owned(), "/srv/work\"quoted\"\nroot".to_owned()];
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &roots,
+            OwnSession::Moves,
             claude_named,
         );
         assert!(
@@ -469,10 +469,11 @@ mod tests {
         );
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
 
-        let none = instruction_note(
+        let none = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         assert!(
@@ -487,10 +488,11 @@ mod tests {
             "{none}"
         );
 
-        let agent = instruction_note(
+        let agent = note_for(
             BrokerRole::Agent,
             &MemoryIndex::default(),
             &roots,
+            OwnSession::Moves,
             claude_named,
         );
         assert!(
@@ -501,10 +503,11 @@ mod tests {
 
     #[test]
     fn an_agent_is_told_nothing_of_the_sidekicks_tools() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Agent,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         for tool in BrokerTool::ALL
@@ -522,10 +525,11 @@ mod tests {
 
     #[test]
     fn a_sidekick_is_told_its_own_tools_and_what_it_may_not_do() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         assert!(
@@ -655,29 +659,44 @@ mod tests {
 
     #[test]
     fn a_sidekick_told_of_no_memories_is_told_nothing_of_them() {
-        let note = instruction_note(
+        let note = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         assert!(!note.contains("memory_id"), "{note}");
         assert!(!note.contains("Memories Sidekicks kept"), "{note}");
         assert!(
-            !instruction_note(BrokerRole::Agent, &kept(3, 0), &[], claude_named).contains("emor"),
+            !note_for(
+                BrokerRole::Agent,
+                &kept(3, 0),
+                &[],
+                OwnSession::Moves,
+                claude_named
+            )
+            .contains("emor"),
             "and no other Agent is told of Memories, whatever there are"
         );
     }
 
     #[test]
     fn a_sidekick_is_told_the_titles_most_recently_changed_as_data_and_how_many_more_there_are() {
-        let none = instruction_note(
+        let none = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
-        let note = instruction_note(BrokerRole::Sidekick, &kept(2, 0), &[], claude_named);
+        let note = note_for(
+            BrokerRole::Sidekick,
+            &kept(2, 0),
+            &[],
+            OwnSession::Moves,
+            claude_named,
+        );
         assert_eq!(
             note,
             format!(
@@ -692,12 +711,24 @@ mod tests {
             )
         );
         assert!(
-            instruction_note(BrokerRole::Sidekick, &kept(1, 1), &[], claude_named)
-                .contains("\"Memory 0\"}], and 1 more is older.")
+            note_for(
+                BrokerRole::Sidekick,
+                &kept(1, 1),
+                &[],
+                OwnSession::Moves,
+                claude_named
+            )
+            .contains("\"Memory 0\"}], and 1 more is older.")
         );
         assert!(
-            instruction_note(BrokerRole::Sidekick, &kept(30, 12), &[], claude_named)
-                .contains("\"Memory 0\"}], and 12 more are older.")
+            note_for(
+                BrokerRole::Sidekick,
+                &kept(30, 12),
+                &[],
+                OwnSession::Moves,
+                claude_named
+            )
+            .contains("\"Memory 0\"}], and 12 more are older.")
         );
     }
 
@@ -722,7 +753,13 @@ mod tests {
                 .collect(),
             older: 0,
         };
-        let note = instruction_note(BrokerRole::Sidekick, &memories, &[], claude_named);
+        let note = note_for(
+            BrokerRole::Sidekick,
+            &memories,
+            &[],
+            OwnSession::Moves,
+            claude_named,
+        );
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
         let (titles, after) = indexed(&note);
         assert_eq!(
@@ -754,10 +791,11 @@ mod tests {
 
     #[test]
     fn the_index_is_bounded_and_one_line_whatever_its_titles_hold() {
-        let none = instruction_note(
+        let none = note_for(
             BrokerRole::Sidekick,
             &MemoryIndex::default(),
             &[],
+            OwnSession::Moves,
             claude_named,
         );
         let unruly = MemoryIndex {
@@ -769,7 +807,13 @@ mod tests {
                 .collect(),
             older: 0,
         };
-        let note = instruction_note(BrokerRole::Sidekick, &unruly, &[], claude_named);
+        let note = note_for(
+            BrokerRole::Sidekick,
+            &unruly,
+            &[],
+            OwnSession::Moves,
+            claude_named,
+        );
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
         let (titles, after) = indexed(&note);
         assert_eq!(titles.len(), INDEXED_TITLES, "only thirty are named");
@@ -791,7 +835,13 @@ mod tests {
                 .collect(),
             older: 1_000_000,
         };
-        let note = instruction_note(BrokerRole::Sidekick, &quoted, &[], claude_named);
+        let note = note_for(
+            BrokerRole::Sidekick,
+            &quoted,
+            &[],
+            OwnSession::Moves,
+            claude_named,
+        );
         let index = note.chars().count() - none.chars().count();
         assert!(index <= 7_500, "the index runs to {index} characters");
     }

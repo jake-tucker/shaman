@@ -35,7 +35,6 @@
 mod access;
 mod instructions;
 mod mcp;
-pub mod stdio_relay;
 mod tools;
 mod wait;
 
@@ -44,7 +43,9 @@ use std::{borrow::Cow, time::Duration};
 use serde_json::Value;
 use tokio::sync::watch;
 
-pub(crate) use access::{BrokerAccess, BrokerCaller, BrokerGrant, BrokerRole};
+pub(crate) use access::{
+    BrokerAccess, BrokerCaller, BrokerGrant, BrokerRole, GrantTerms, McpInstructions, OwnSession,
+};
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 use instructions::{note_for, refresh_for};
 pub(crate) use tools::BrokerTools;
@@ -71,17 +72,31 @@ pub(crate) fn tool_named(name: &str) -> Option<&'static str> {
     tools::BrokerTool::named(name).map(tools::BrokerTool::name)
 }
 
+/// How Claude and Codex spell a Tool of the MCP server `shaman`: this, then
+/// the Tool's name.
+pub(crate) const MCP_SPELLING: &str = "mcp__shaman__";
+
+/// How Copilot spells a Tool of the MCP server `shaman`: this, then the Tool's
+/// name.
+pub(crate) const HYPHEN_SPELLING: &str = "shaman-";
+
 /// The ways a harness spells a Tool of the MCP server `shaman` it names in
-/// one string: Claude's and Codex's `mcp__shaman__`, and the separators other
+/// one string: Claude's and Codex's, Copilot's, and the other separators
 /// harnesses put between a server and its Tool.
 const PREFIXES: [&str; 6] = [
-    "mcp__shaman__",
+    MCP_SPELLING,
     "shaman__",
     "shaman_",
-    "shaman-",
+    HYPHEN_SPELLING,
     "shaman:",
     "shaman/",
 ];
+
+/// The Broker Tool `name` spells as Claude and Codex spell one, where it is
+/// one.
+pub(crate) fn mcp_spelled_tool(name: &str) -> Option<&'static str> {
+    tool_named(name.strip_prefix(MCP_SPELLING)?)
+}
 
 /// The Broker Tool `name` spells with the `shaman` server's name ahead of it,
 /// as a harness that names a server's Tools in one string spells it — the
@@ -143,6 +158,18 @@ pub(crate) fn router(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_spelling_names_the_brokers_own_server() {
+        for prefix in PREFIXES {
+            assert!(
+                prefix
+                    .trim_start_matches("mcp__")
+                    .starts_with(BROKER_SERVER_NAME),
+                "{prefix}"
+            );
+        }
+    }
 
     #[test]
     fn a_broker_tool_is_known_by_the_shaman_prefix_and_its_exact_name_alone() {

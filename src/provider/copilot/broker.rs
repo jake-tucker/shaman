@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use copilot_sdk::{IndexMap, McpHttpServerConfig, McpServerConfig, SystemMessageConfig};
 
 use crate::{
-    broker::{BROKER_CALL_TIMEOUT_MS, BROKER_SERVER_NAME},
+    broker::{BROKER_CALL_TIMEOUT_MS, BROKER_SERVER_NAME, HYPHEN_SPELLING},
     provider::BrokerHandoff,
 };
 
@@ -49,7 +49,7 @@ pub(super) fn broker_mcp_servers(handoff: &BrokerHandoff) -> IndexMap<String, Mc
 pub(super) fn broker_system_message(handoff: &BrokerHandoff) -> SystemMessageConfig {
     SystemMessageConfig::new()
         .with_mode("append")
-        .with_content(handoff.instruction_note(|tool| format!("{BROKER_SERVER_NAME}-{tool}")))
+        .with_content(handoff.instruction_note(|tool| format!("{HYPHEN_SPELLING}{tool}")))
 }
 
 #[cfg(test)]

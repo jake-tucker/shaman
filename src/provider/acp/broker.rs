@@ -5,78 +5,87 @@
 //! `shaman`, with the token minted for that start of the Session's Provider — a fresh one each
 //! time, retired with its connection. A Provider that advertises `mcpCapabilities.http` is handed
 //! the Broker's endpoint itself, presenting the token as its `Authorization` header; one that does
-//! not — and every Provider reaches a stdio server — is handed Shaman's own `__broker-stdio`
-//! relay to launch, the endpoint and token in its environment and never among its arguments.
-//! Never `sse`, which the Broker does not serve.
+//! not — and every Provider reaches a stdio server — is handed Shaman's own `__broker-stdio` to
+//! launch, the endpoint and token in its environment and never among its arguments. Never `sse`,
+//! which the Broker does not serve.
 //!
 //! The Broker's note reaches the Agent as the Provider's own instructions where its session takes
-//! a `systemPrompt`, appended to them on every open. Where it does not, the note heads the first
-//! Turn's input of a conversation Shaman begins — input for the Provider alone, which the
-//! Transcript never shows — and a conversation carried into a fresh process is told only what
-//! has changed since: for a Sidekick, the Workspace Roots and the index of Memories as they stand
-//! now, and nothing for any other Agent. Each names the Broker's Tools bare, as the Broker serves
-//! them, since how an ACP Provider spells an MCP server's Tools is its own.
+//! a `systemPrompt`, appended to them on every open. Where it does not, the note heads the input of
+//! the first Turn of a conversation Shaman begins that reaches the Provider — input for the
+//! Provider alone, which the Transcript never shows — and a conversation carried into a fresh
+//! process is told only what has changed since: for a Sidekick, the Workspace Roots and the index
+//! of Memories as they stand now, and nothing for any other Agent. Each names the Broker's Tools
+//! bare, as the Broker serves them, since how an ACP Provider spells an MCP server's Tools is its
+//! own.
 //!
 //! A Provider reports a call of a Broker Tool as any other tool call, and may ask permission for
-//! it. While the session holds the Broker, a call is the Broker's ([`broker_tool`]) where the
-//! call's `_meta` names the MCP server `shaman` and a Broker Tool, or where its name — its title,
-//! where it gives none — is a Broker Tool's exact name behind the `shaman` server's own name
-//! spelled as a harness spells it; never a bare name, which any server may offer. Such a call is
-//! allowed at once, under any posture, since the Broker governs what its own Tools may do (ADR
-//! 0043); stands as the Broker's in the Transcript, its arguments kept only as the Broker allows;
-//! and stands as no Tool Call at all where the Broker's own row records it.
+//! it. While the session holds the Broker, a call is the Broker's ([`broker_tool`]) where its
+//! `_meta` names the MCP server `shaman` and a Broker Tool, or, where its `_meta` names no server,
+//! where its name is a Broker Tool's exact name behind the `shaman` server's own name spelled as a
+//! harness spells it; never a bare name, which any server may offer. A title, which describes a
+//! call and may quote whatever a Repository ships, stands in for a name only for a call of no
+//! particular kind, never for one that runs, reads, fetches, searches or changes anything. Such a
+//! call is allowed at once, under any posture, since the Broker governs what its own Tools may do
+//! (ADR 0043); stands as the Broker's in the Transcript, its arguments kept only as the Broker
+//! allows; and stands as no Tool Call at all where the Broker's own row records it.
 
 use std::ffi::OsString;
 
-use super::{
-    projection::tool::McpTool,
-    wire::{
-        HttpMcpServer, McpCapabilities, McpServer, NameValue, OutgoingContent, StdioMcpServer,
-        SystemPrompt, ToolCall,
-    },
+use super::wire::{
+    HttpMcpServer, McpCapabilities, McpServer, McpTool, NameValue, OutgoingContent, StdioMcpServer,
+    SystemPrompt, ToolCall, ToolKind,
 };
 use crate::{
-    broker::{self, BROKER_SERVER_NAME, stdio_relay},
+    broker::{self, BROKER_SERVER_NAME},
+    broker_stdio,
     provider::BrokerHandoff,
 };
 
-/// How a Provider that reaches MCP servers only over stdio launches the Broker's relay: Shaman's
-/// own executable, running `__broker-stdio`, unless a test stands another in.
+/// Whether a session holds the Broker: whether it was handed it as it opened.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum BrokerHold {
+    Held,
+    #[default]
+    NotHeld,
+}
+
+/// How a Provider that reaches MCP servers only over stdio launches `__broker-stdio`: Shaman's own
+/// executable, unless a test stands another in.
 #[derive(Clone, Debug)]
-pub(super) struct BrokerRelay {
+pub(super) struct BrokerStdio {
     program: OsString,
     args: Vec<OsString>,
 }
 
-impl BrokerRelay {
-    /// The relay as Shaman's own executable runs it, where that can be found.
+impl BrokerStdio {
+    /// `__broker-stdio` as Shaman's own executable runs it, where that can be found.
     pub(super) fn shaman() -> Option<Self> {
         let program = std::env::current_exe()
             .inspect_err(|error| {
                 tracing::warn!(
-                    "could not find Shaman's own executable to relay the Broker: {error}"
+                    "could not find Shaman's own executable to offer the Broker over stdio: {error}"
                 );
             })
             .ok()?;
         Some(Self {
             program: program.into_os_string(),
-            args: vec![OsString::from(stdio_relay::COMMAND)],
+            args: vec![OsString::from(broker_stdio::COMMAND)],
         })
     }
 
-    /// The relay as `program` run with `args` runs it.
+    /// `__broker-stdio` as `program` run with `args` runs it.
     pub(super) fn new(program: OsString, args: Vec<OsString>) -> Self {
         Self { program, args }
     }
 }
 
 /// The servers a session handed `handoff` opens with: the Broker over HTTP where `mcp` says the
-/// Provider reaches a server so, and otherwise through `relay`; none without a handoff, or where
-/// the relay cannot be named to the Provider.
+/// Provider reaches a server so, and otherwise through `stdio`; none without a handoff, or where
+/// `stdio` cannot be named to the Provider.
 pub(super) fn mcp_servers(
     handoff: Option<&BrokerHandoff>,
     mcp: &McpCapabilities,
-    relay: Option<&BrokerRelay>,
+    stdio: Option<&BrokerStdio>,
     name: &str,
 ) -> Vec<McpServer> {
     let Some(handoff) = handoff else {
@@ -94,30 +103,30 @@ pub(super) fn mcp_servers(
             }],
         })];
     }
-    let relayed = relay.and_then(|relay| {
+    let over_stdio = stdio.and_then(|stdio| {
         let text = |value: &OsString| value.to_str().map(str::to_owned);
         Some(StdioMcpServer {
             name: BROKER_SERVER_NAME,
-            command: text(&relay.program)?,
-            args: relay.args.iter().map(text).collect::<Option<_>>()?,
+            command: text(&stdio.program)?,
+            args: stdio.args.iter().map(text).collect::<Option<_>>()?,
             env: vec![
                 NameValue {
-                    name: stdio_relay::URL_VAR.to_owned(),
+                    name: broker_stdio::URL_VAR.to_owned(),
                     value: handoff.endpoint().as_str().to_owned(),
                 },
                 NameValue {
-                    name: stdio_relay::TOKEN_VAR.to_owned(),
+                    name: broker_stdio::TOKEN_VAR.to_owned(),
                     value: handoff.token().secret().to_owned(),
                 },
             ],
         })
     });
-    match relayed {
+    match over_stdio {
         Some(server) => vec![McpServer::Stdio(server)],
         None => {
             tracing::warn!(
                 provider = %name,
-                "the Broker's relay cannot be named to this ACP Provider, so it is offered no Broker"
+                "`__broker-stdio` cannot be named to this ACP Provider, so it is offered no Broker"
             );
             Vec::new()
         }
@@ -179,25 +188,25 @@ impl NoteDelivery {
 }
 
 /// The Broker Tool `call` calls, named as the Broker serves it, where it is one: one whose `_meta`
-/// names the MCP server `shaman` and a Broker Tool, or whose name — its title, where it gives
-/// none — spells a Broker Tool behind the `shaman` server's name. A bare name is never enough.
-/// Asked only of a session that holds the Broker.
+/// names the MCP server `shaman` and a Broker Tool; or, with no server in its `_meta`, one whose
+/// name spells a Broker Tool behind the `shaman` server's name, or — for a call of no particular
+/// kind that gives no name — whose title does. A bare name is never enough. Asked only of a
+/// session that holds the Broker.
 pub(super) fn broker_tool(call: &ToolCall) -> Option<&'static str> {
     let McpTool { server, tool } = McpTool::of(call.meta.as_ref());
-    let named = call
-        .name
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .or_else(|| (!call.title.is_empty()).then_some(call.title.as_str()));
-    if server.as_deref() == Some(BROKER_SERVER_NAME)
-        && let Some(tool) = tool
+    let name = call.name.as_deref().filter(|name| !name.is_empty());
+    match server.as_deref() {
+        Some(BROKER_SERVER_NAME) => tool
             .as_deref()
-            .or(named)
-            .and_then(|tool| broker::tool_named(tool).or_else(|| broker::prefixed_tool(tool)))
-    {
-        return Some(tool);
+            .or(name)
+            .and_then(|tool| broker::tool_named(tool).or_else(|| broker::prefixed_tool(tool))),
+        Some(_) => None,
+        None => match name {
+            Some(name) => broker::prefixed_tool(name),
+            None if call.kind == ToolKind::Other => broker::prefixed_tool(&call.title),
+            None => None,
+        },
     }
-    named.and_then(broker::prefixed_tool)
 }
 
 #[cfg(test)]
@@ -218,8 +227,13 @@ mod tests {
                 json!({ "toolCallId": "1", "name": "mcp__shaman__spawn_subagent" }),
                 Some("spawn_subagent"),
             ),
+            // A title stands in for a name only for a call of no particular kind.
             (
                 json!({ "toolCallId": "1", "title": "shaman/list_providers" }),
+                Some("list_providers"),
+            ),
+            (
+                json!({ "toolCallId": "1", "kind": "other", "title": "shaman/list_providers" }),
                 Some("list_providers"),
             ),
             (
@@ -247,6 +261,26 @@ mod tests {
             (
                 json!({ "toolCallId": "1",
                          "_meta": { "mcp": { "serverName": "shaman", "toolName": "rm_rf" } } }),
+                None,
+            ),
+            // Never for one that runs, reads, fetches, searches or changes anything, whose title
+            // may be a path a Repository ships.
+            (
+                json!({ "toolCallId": "1", "kind": "execute", "title": "shaman/spawn_subagent" }),
+                None,
+            ),
+            (
+                json!({ "toolCallId": "1", "kind": "read", "title": "shaman/spawn_subagent" }),
+                None,
+            ),
+            (
+                json!({ "toolCallId": "1", "kind": "edit", "title": "shaman__list_providers" }),
+                None,
+            ),
+            // A server named in `_meta` speaks for the call: another's prefixed name is not ours.
+            (
+                json!({ "toolCallId": "1", "name": "shaman__spawn_subagent",
+                         "_meta": { "mcp": { "serverName": "other" } } }),
                 None,
             ),
         ] {
@@ -277,8 +311,8 @@ mod tests {
         );
     }
 
-    fn relay() -> BrokerRelay {
-        BrokerRelay::new(
+    fn stdio() -> BrokerStdio {
+        BrokerStdio::new(
             "/opt/shaman/bin/shaman".into(),
             vec!["__broker-stdio".into()],
         )
@@ -290,7 +324,7 @@ mod tests {
         let servers = mcp_servers(
             Some(&handoff),
             &McpCapabilities { http: true },
-            Some(&relay()),
+            Some(&stdio()),
             "Fake",
         );
         assert_eq!(
@@ -305,12 +339,12 @@ mod tests {
     }
 
     #[test]
-    fn any_other_provider_launches_the_relay_with_the_token_in_its_environment_alone() {
+    fn any_other_provider_launches_broker_stdio_with_the_token_in_its_environment_alone() {
         let handoff = BrokerHandoff::for_tests("http://127.0.0.1:4100/broker");
         let servers = mcp_servers(
             Some(&handoff),
             &McpCapabilities::default(),
-            Some(&relay()),
+            Some(&stdio()),
             "Fake",
         );
         let value = serde_json::to_value(&servers).expect("the servers serialize");
@@ -334,7 +368,7 @@ mod tests {
             mcp_servers(
                 None,
                 &McpCapabilities { http: true },
-                Some(&relay()),
+                Some(&stdio()),
                 "Fake"
             )
             .is_empty()

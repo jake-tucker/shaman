@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::tools::PresentedToolCall;
 use super::{DEFAULT_SERVICE_TIER_CHOICE_ID, REASONING_EFFORT_OPTION_ID, SERVICE_TIER_OPTION_ID};
 use crate::{
-    broker::{BROKER_CALL_TIMEOUT, BROKER_SERVER_NAME},
+    broker::{BROKER_CALL_TIMEOUT, BROKER_SERVER_NAME, MCP_SPELLING},
     protocol::{
         AgentSelection, CodexApprovalPolicy, CodexSandboxMode, FileChange, ModelAvailability,
         ModelDescriptor, ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor,
@@ -444,7 +444,7 @@ pub(super) fn broker_thread_config(handoff: &BrokerHandoff) -> ThreadConfig {
 /// other harness, an addition to the Agent's instructions; the Session reads `user` through
 /// [`ConfigReadParams`] first.
 pub(super) fn broker_developer_instructions(handoff: &BrokerHandoff, user: Option<&str>) -> String {
-    let note = handoff.instruction_note(|tool| format!("mcp__{BROKER_SERVER_NAME}__{tool}"));
+    let note = handoff.instruction_note(|tool| format!("{MCP_SPELLING}{tool}"));
     match user.filter(|user| !user.trim().is_empty()) {
         Some(user) => format!("{user}\n\n{note}"),
         None => note,

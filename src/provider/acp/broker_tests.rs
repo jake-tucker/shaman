@@ -1,6 +1,6 @@
 //! The Broker as an ACP Provider is handed it, end to end through a running Server, over scripted
 //! ACP Providers run as real subprocesses that call the Broker as a Provider does: over HTTP where
-//! they advertise it and through Shaman's `__broker-stdio` relay where they do not; how a call of
+//! they advertise it and through Shaman's `__broker-stdio` where they do not; how a call of
 //! a Broker Tool is allowed, recorded and withheld; what a Sidekick and an ordinary Agent are told,
 //! as a conversation begins and as it is carried into a fresh process; and how a brokered Subagent
 //! on a Provider that takes no steer is sent more work and reports.
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::time::{Duration, timeout};
 
 use super::{
-    fake_provider::{Fake, Rule, SPAWNED, Script, relay_invocation},
+    fake_provider::{Fake, Rule, SPAWNED, Script, broker_stdio_invocation},
     server_tests::{DEADLINE, Home, PROVIDER, Running, pending},
     tests::{end_turn, message_chunk, update},
 };
@@ -248,7 +248,8 @@ async fn a_session_taking_a_system_prompt_is_told_the_note_as_each_session_opens
 }
 
 #[tokio::test]
-async fn a_stdio_only_provider_reaches_the_broker_through_the_relay_progress_and_reports_alike() {
+async fn a_stdio_only_provider_reaches_the_broker_through_broker_stdio_progress_and_reports_alike()
+{
     let home = Home::new("acp-broker-stdio");
     let fake = Fake::new();
     let script = Script::acp(json!({}))
@@ -285,10 +286,10 @@ async fn a_stdio_only_provider_reaches_the_broker_through_the_relay_progress_and
     let parent = begin_in(&running, home.workspace(), "PARENT-TASK", None).await;
     let wait = fake.broker_answer("wait").await;
 
-    // The Provider launches the relay with the endpoint and token in its environment alone.
+    // The Provider launches `__broker-stdio` with the endpoint and token in its environment alone.
     let setups = setups_handed_the_broker(&fake);
     let server = &setups[0]["params"]["mcpServers"][0];
-    let (program, args) = relay_invocation();
+    let (program, args) = broker_stdio_invocation();
     assert!(server.get("type").is_none(), "{server}");
     assert_eq!(server["name"], "shaman");
     assert_eq!(server["command"], json!(program.to_string_lossy()));
@@ -299,7 +300,7 @@ async fn a_stdio_only_provider_reaches_the_broker_through_the_relay_progress_and
     assert_eq!(server["args"], json!(args));
     let env: Vec<&str> = server["env"]
         .as_array()
-        .expect("the relay's environment")
+        .expect("the stdio server's environment")
         .iter()
         .filter_map(|variable| variable["name"].as_str())
         .collect();
@@ -307,7 +308,7 @@ async fn a_stdio_only_provider_reaches_the_broker_through_the_relay_progress_and
     let token = server["env"][1]["value"].as_str().expect("the token");
     assert!(!server["args"].to_string().contains(token));
 
-    // The wait streams progress through the relay before it answers.
+    // The wait streams progress through `__broker-stdio` before it answers.
     answered(&wait);
     let said = fake.broker_said();
     let waited = said
@@ -653,5 +654,62 @@ async fn an_ordinary_agent_carried_into_a_fresh_process_is_told_nothing_again() 
     );
     let again = prompts(&fake).pop().expect("the Prompt after the relaunch");
     assert_eq!(again.len(), 1, "{again:?}");
+    running.stop().await;
+}
+
+/// The token a session setup handed `__broker-stdio` in its environment.
+fn stdio_token(setup: &Value) -> Value {
+    setup["params"]["mcpServers"][0]["env"]
+        .as_array()
+        .expect("the stdio server's environment")
+        .iter()
+        .find(|variable| variable["name"] == "SHAMAN_BROKER_TOKEN")
+        .expect("the token")["value"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_session_loaded_into_a_fresh_process_hands_broker_stdio_a_token_of_its_own() {
+    let home = Home::new("acp-broker-stdio-load");
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(Rule::on("session/prompt").result(end_turn()))
+        .rule(
+            Rule::on("session/prompt")
+                .matching("Again.")
+                .broker(initialize("again"))
+                .result(end_turn()),
+        );
+    home.define(&fake, &script, json!({}));
+    let running = run_relaunching(&home).await;
+    let session = begin_in(&running, home.workspace(), "FIRST-TASK", None).await;
+    running.settled_turns(session, 1).await;
+    stopped(&fake, 2).await;
+    running.admit(session).await;
+    running.settled_turns(session, 2).await;
+
+    let setups = setups_handed_the_broker(&fake);
+    assert_eq!(setups[1]["method"], "session/load");
+    let (first, second) = (stdio_token(&setups[0]), stdio_token(&setups[1]));
+    assert_ne!(first, second, "the load is handed a token of its own");
+    answered(&fake.broker_answer("again").await);
+    let retired = crate::runtime::loopback_http_client()
+        .post(
+            setups[0]["params"]["mcpServers"][0]["env"][0]["value"]
+                .as_str()
+                .expect("the Broker's URL"),
+        )
+        .bearer_auth(first.as_str().expect("a token"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(initialize("retired").to_string())
+        .send()
+        .await
+        .expect("reach the Broker");
+    assert_eq!(
+        retired.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the first process's token was retired with it"
+    );
     running.stop().await;
 }

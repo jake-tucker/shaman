@@ -24,11 +24,12 @@ use std::{
 use serde_json::Value;
 
 use super::{
+    broker::{BrokerHold, broker_tool},
     memory::SessionMemory,
-    projection::tool::{McpTool, command_argument, command_line},
+    projection::tool::{command_argument, command_line},
     wire::{
-        PermissionOption, PermissionOptionKind, PermissionOutcome, ToolCall, ToolCallContent,
-        ToolKind,
+        McpTool, PermissionOption, PermissionOptionKind, PermissionOutcome, ToolCall,
+        ToolCallContent, ToolKind,
     },
 };
 use crate::{
@@ -318,7 +319,7 @@ pub(super) struct PermissionRequests {
     held: StdMutex<HashMap<ApprovalId, Held>>,
     memory: SessionMemory,
     /// Whether the session holds the Broker, whose Tools are allowed whatever the posture.
-    holds_broker: bool,
+    broker: BrokerHold,
 }
 
 /// A request raised as an Approval: what answers it, and what accepting it for the session would
@@ -355,7 +356,7 @@ impl PermissionRequests {
             posture: StdMutex::new(AcpPermissions::default()),
             held: StdMutex::new(HashMap::new()),
             memory,
-            holds_broker: false,
+            broker: BrokerHold::NotHeld,
         };
         if let Some(posture) = posture {
             // A posture of another Provider's governs nothing here; this one asks.
@@ -364,11 +365,11 @@ impl PermissionRequests {
         requests
     }
 
-    /// The requests of a session holding the Broker where `holds_broker` says so: a request for a
-    /// call of one of its Tools is then allowed at once, raising nothing under any posture, since
-    /// the Broker governs what its own Tools may do (ADR 0043).
-    pub(super) fn holding_broker(mut self, holds_broker: bool) -> Self {
-        self.holds_broker = holds_broker;
+    /// The requests of a session holding the Broker where `broker` says so: a request for a call
+    /// of one of its Tools is then allowed at once, raising nothing under any posture, since the
+    /// Broker governs what its own Tools may do (ADR 0043).
+    pub(super) fn holding_broker(mut self, broker: BrokerHold) -> Self {
+        self.broker = broker;
         self
     }
 
@@ -403,7 +404,7 @@ impl PermissionRequests {
         call: &ToolCall,
         options: Vec<PermissionOption>,
     ) -> Handling {
-        if self.holds_broker && super::broker::broker_tool(call).is_some() {
+        if self.broker == BrokerHold::Held && broker_tool(call).is_some() {
             return Handling::Answer(Reply::Allow.outcome(&options));
         }
         let posture = *self

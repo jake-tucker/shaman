@@ -9,7 +9,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tokio::time::{Duration, timeout};
 
-use super::fake_provider::{Fake, Rule, Script, relay_invocation};
+use super::fake_provider::{Fake, Rule, Script, broker_stdio_invocation};
 use crate::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
@@ -85,7 +85,7 @@ impl Home {
     }
 
     /// Runs a Server keeping `timings`, hosting no Provider but what `shaman.jsonc` defines, each
-    /// launching the Broker's relay from this test binary, and a Client of it.
+    /// launching `__broker-stdio` from this test binary, and a Client of it.
     pub(super) async fn run_with(&self, timings: crate::server::ServerTimings) -> Running {
         let config = self.config();
         let data_dir = config.data_dir().to_owned();
@@ -93,11 +93,11 @@ impl Home {
         let registry = crate::provider::ProviderRegistry::launching_acp_with(
             Vec::new(),
             std::sync::Arc::new(move |provider| {
-                let (program, args) = relay_invocation();
+                let (program, args) = broker_stdio_invocation();
                 std::sync::Arc::new(
                     super::AcpRuntime::new(provider)
                         .with_probe_directory(probes.clone())
-                        .with_broker_relay(program, args),
+                        .with_broker_stdio(program, args),
                 )
             }),
         );

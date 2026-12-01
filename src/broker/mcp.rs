@@ -7,10 +7,12 @@
 //! only the Tools its caller is offered, and a call of a Tool its caller is not
 //! offered is answered as a call of a Tool the Broker does not have, so a
 //! Sidekick's Tools are neither shown to nor run for anyone else (ADR 0042).
-//! So does what `initialize` and `server/discover` give as the server's
-//! instructions: the note its caller's Agent is told, written for what that
-//! Agent is to the Broker and naming each Tool as the Broker serves it — all an
-//! Agent whose harness took no note of its own reads of the Broker.
+//! So may what `initialize` and `server/discover` give as the server's
+//! instructions: a few sentences on the Broker for a caller whose harness
+//! appends the Agent's whole note to its instructions, as every Native
+//! Provider's does, and otherwise — an ACP Provider's, which may have had no
+//! other way to be told it — the note itself, written for what that Agent is
+//! to the Broker and naming each Tool as the Broker serves it.
 //!
 //! The transport runs statelessly: every POST is answered on its own, with no
 //! MCP session for the Server to keep or expire when a Provider goes away, and
@@ -53,6 +55,24 @@ use super::{
     tools::{BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress},
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
+
+/// What the Broker tells an Agent about itself as the MCP session opens, where its harness
+/// already appends the Agent's whole note to its instructions, as every Native Provider's does.
+const INSTRUCTIONS: &str = "\
+Shaman's Broker offers Tools for working across every Provider Shaman hosts, \
+beside the Tools your own Provider gives you. Call list_providers to learn \
+which Providers, Models and Model Options may be chosen, and spawn_subagent to \
+delegate a piece of work to a Subagent on any of them. \
+Call read_subagent with the session_id spawn_subagent answered with to learn \
+how that Subagent is doing and read what it last wrote, send_to_subagent to \
+send it more work, and stop_subagent to stop one whose work you no longer need. \
+When a Subagent settles, Shaman reports it to you as a new message that wakes you \
+if your turn has ended, so once you have nothing left to do but wait on one, \
+end your turn. Call wait_subagents only when you must have a Subagent's result \
+before your turn ends. Call list_workspaces to learn where the user's other \
+work lives: the Workspaces they work in on this machine, each with what it is \
+for. Call move_session to change where a Session works; its description says \
+which Sessions and directories you reach.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;
 
@@ -115,9 +135,10 @@ async fn serve(State(route): State<BrokerRoute>, mut request: Request) -> Respon
 }
 
 /// The note the calling Agent is told of the Broker, written for what it is to the Broker and
-/// naming each Tool as the Broker serves it, as the gate in [`serve`] found it beside the caller.
+/// naming each Tool as the Broker serves it, where `initialize` answers it rather than the brief
+/// [`INSTRUCTIONS`], as the gate in [`serve`] found it beside the caller.
 #[derive(Clone)]
-struct CallerNote(Arc<str>);
+struct CallerNote(Option<Arc<str>>);
 
 /// One request's view of the Broker as an MCP server. rmcp builds one per
 /// request, so it holds nothing a request could leave behind for the next.
@@ -152,13 +173,16 @@ fn caller(context: &RequestContext<RoleServer>) -> Option<BrokerCaller> {
         .copied()
 }
 
-/// The note the calling Agent is told of the Broker, as the gate in [`serve`] carried it.
-fn caller_note(context: &RequestContext<RoleServer>) -> Option<String> {
+/// What `initialize` gives the caller as the server's instructions: its Agent's note, where the
+/// gate in [`serve`] carried one, and otherwise the brief [`INSTRUCTIONS`].
+fn caller_instructions(context: &RequestContext<RoleServer>) -> String {
     context
         .extensions
         .get::<Parts>()
         .and_then(|parts| parts.extensions.get::<CallerNote>())
-        .map(|note| note.0.to_string())
+        .and_then(|note| note.0.as_deref())
+        .unwrap_or(INSTRUCTIONS)
+        .to_owned()
 }
 
 /// The Provider's own identity for the Agent making a call, where the call's
@@ -184,10 +208,9 @@ impl ServerHandler for BrokerServer {
             )
     }
 
-    /// Answers as rmcp would, with the note the caller's own Agent is told as the server's
-    /// instructions — written for what that Agent is to the Broker and naming each Tool as the
-    /// Broker serves it — so a harness that reads them tells its Agent what its system prompt
-    /// already does, or what nothing else told it.
+    /// Answers as rmcp would, with the caller's instructions: the brief [`INSTRUCTIONS`] for a
+    /// harness that appends the Agent's whole note to its instructions already, and otherwise the
+    /// note itself, so an Agent nothing else told of the Broker is told by its Broker.
     async fn initialize(
         &self,
         request: InitializeRequestParams,
@@ -195,7 +218,7 @@ impl ServerHandler for BrokerServer {
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
         let mut answer = self.negotiate_initialize(&request)?;
-        answer.instructions = caller_note(&context);
+        answer.instructions = Some(caller_instructions(&context));
         Ok(answer)
     }
 
@@ -209,7 +232,7 @@ impl ServerHandler for BrokerServer {
             self.supported_protocol_versions().into_owned(),
             self.get_info(),
         );
-        answer.instructions = caller_note(&context);
+        answer.instructions = Some(caller_instructions(&context));
         Ok(answer)
     }
 

@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use super::claude_error;
 use crate::{
-    broker::{BROKER_CALL_TIMEOUT_MS, BROKER_SERVER_NAME},
+    broker::{BROKER_CALL_TIMEOUT_MS, BROKER_SERVER_NAME, MCP_SPELLING},
     provider::{BrokerHandoff, ProviderError},
 };
 
@@ -112,7 +112,7 @@ impl Drop for BrokerMcpConfig {
 
 /// What Claude calls the Broker's Tool `tool`, or — for `*` — every Tool the Broker serves.
 fn tool_name(tool: &str) -> String {
-    format!("mcp__{BROKER_SERVER_NAME}__{tool}")
+    format!("{MCP_SPELLING}{tool}")
 }
 
 /// The failure a launch reports when its MCP config could not be written.

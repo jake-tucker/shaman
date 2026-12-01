@@ -194,12 +194,8 @@ impl ToolDisposition {
             NOTEBOOK_EDIT_TOOL => Self::FileChange(EditTool::NotebookEdit),
             WRITE_TOOL => Self::FileChange(EditTool::Write),
             name if PLUMBING_TOOLS.contains(&name) => Self::Plumbing,
-            name => match mcp_tool(name) {
-                Some((crate::broker::BROKER_SERVER_NAME, tool))
-                    if crate::broker::tool_is_recorded_by_its_row(tool) =>
-                {
-                    Self::BrokerRow
-                }
+            name => match crate::broker::mcp_spelled_tool(name) {
+                Some(tool) if crate::broker::tool_is_recorded_by_its_row(tool) => Self::BrokerRow,
                 _ => Self::ToolCall,
             },
         }

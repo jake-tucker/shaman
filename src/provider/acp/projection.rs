@@ -32,6 +32,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
+    broker::BrokerHold,
     session::AcpResumeState,
     wire::{
         CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk,
@@ -227,7 +228,7 @@ pub(super) struct Projection {
     /// What a Continuation the Provider begins runs under: what the last Turn ran under.
     selection: AgentSelection,
     /// Whether the session holds the Broker, whose Tools' calls then stand as its own.
-    holds_broker: bool,
+    broker: BrokerHold,
     work: Work,
     message: Option<OpenMessage>,
     reasoning: Option<OpenReasoning>,
@@ -263,7 +264,7 @@ impl Projection {
             name,
             resume,
             selection,
-            holds_broker: false,
+            broker: BrokerHold::NotHeld,
             work: Work::Idle,
             message: None,
             reasoning: None,
@@ -277,10 +278,10 @@ impl Projection {
         }
     }
 
-    /// The projection of a session holding the Broker where `holds_broker` says so: a call of
-    /// one of its Tools then stands as the Broker's, and in no row where its own row records it.
-    pub(super) fn holding_broker(mut self, holds_broker: bool) -> Self {
-        self.holds_broker = holds_broker;
+    /// The projection of a session holding the Broker where `broker` says so: a call of one of
+    /// its Tools then stands as the Broker's, and in no row where its own row records it.
+    pub(super) fn holding_broker(mut self, broker: BrokerHold) -> Self {
+        self.broker = broker;
         self
     }
 
@@ -329,15 +330,29 @@ impl Projection {
         &self.selection
     }
 
-    /// The tool call `update` names, as every update of it so far, `update` last, says it stands.
-    pub(super) fn tool_call_for(&self, update: &ToolCallUpdate) -> ToolCall {
-        match self.tools.get(&update.tool_call_id) {
+    /// The tool call a permission request asks about, as every update of it so far, the
+    /// request's `toolCall` last, says it stands, and what that brings its row. In a session
+    /// holding the Broker the request's `toolCall` is taken into a call still running, which may
+    /// say only now that it is the Broker's, and the call's row may stand from then for the
+    /// Approval to gate; in any other the call is left as it stood.
+    pub(super) fn permission_requested(
+        &mut self,
+        update: &ToolCallUpdate,
+    ) -> (ToolCall, Vec<ProviderEvent>) {
+        match self.tools.get_mut(&update.tool_call_id) {
+            Some(tool) if self.broker == BrokerHold::Held && !tool.is_settled() => {
+                tool.merge(update.clone());
+                tool.asked();
+                let advance = tool.advance();
+                let call = tool.call().clone();
+                (call, self.advanced(advance))
+            }
             Some(tool) => {
                 let mut call = tool.call().clone();
                 call.merge(update.clone());
-                call
+                (call, Vec::new())
             }
-            None => ToolCall::from_update(update.clone()),
+            None => (ToolCall::from_update(update.clone()), Vec::new()),
         }
     }
 
@@ -560,10 +575,7 @@ impl Projection {
             return self.tool_call_update(ToolCallUpdate::restating(call));
         }
         let id = call.tool_call_id.clone();
-        let tool = self
-            .tools
-            .entry(id)
-            .or_insert(Tool::new(call, self.holds_broker));
+        let tool = self.tools.entry(id).or_insert(Tool::new(call, self.broker));
         let advance = tool.advance();
         self.advanced(advance)
     }
@@ -943,6 +955,140 @@ mod tests {
 
     fn update(projection: &mut Projection, update: Value) -> Vec<ProviderEvent> {
         projection.update("s", SessionUpdate::decode(update))
+    }
+
+    /// A projection holding the Broker, with a Turn running.
+    fn holding_the_broker() -> Projection {
+        let mut projection = projection().holding_broker(BrokerHold::Held);
+        let selection = projection.selection().clone();
+        projection.mark(SessionMark::TurnBegan(selection));
+        projection
+    }
+
+    fn tool_call(fields: Value) -> Value {
+        let mut call =
+            json!({ "sessionUpdate": "tool_call", "kind": "other", "status": "pending" });
+        if let (Value::Object(call), Value::Object(fields)) = (&mut call, fields) {
+            call.extend(fields);
+        }
+        call
+    }
+
+    fn tool_call_update(fields: Value) -> Value {
+        let mut call = json!({ "sessionUpdate": "tool_call_update" });
+        if let (Value::Object(call), Value::Object(fields)) = (&mut call, fields) {
+            call.extend(fields);
+        }
+        call
+    }
+
+    /// A call that says only later that it is the Broker's, and one whose own row records it,
+    /// stands in no row at all, as one that says so as it opens does.
+    #[test]
+    fn a_call_found_to_be_the_brokers_after_it_opened_stands_in_no_row() {
+        let mut projection = holding_the_broker();
+        let opened = update(
+            &mut projection,
+            tool_call(json!({ "toolCallId": "a", "title": "Working" })),
+        );
+        assert!(opened.is_empty(), "it waits to say what it is: {opened:?}");
+        for said in [
+            tool_call_update(json!({
+                "toolCallId": "a", "status": "in_progress",
+                "_meta": { "mcp": { "serverName": "shaman", "toolName": "spawn_subagent" } }
+            })),
+            tool_call_update(json!({ "toolCallId": "a", "status": "completed" })),
+        ] {
+            let events = update(&mut projection, said);
+            assert!(events.is_empty(), "{events:?}");
+        }
+    }
+
+    /// One found to be the Broker's as its arguments arrive keeps from them only what the Broker
+    /// allows, as one found to be so as it opens does.
+    #[test]
+    fn a_call_named_the_brokers_with_its_arguments_keeps_only_what_the_broker_allows() {
+        let mut projection = holding_the_broker();
+        assert!(
+            update(
+                &mut projection,
+                tool_call(json!({ "toolCallId": "b", "title": "Answering" }))
+            )
+            .is_empty()
+        );
+        let events = update(
+            &mut projection,
+            tool_call_update(json!({
+                "toolCallId": "b",
+                "name": "shaman__answer_questionnaire",
+                "rawInput": { "answers": [{ "text": "the secret answer" }] },
+            })),
+        );
+        let [
+            ProviderEvent::ToolCallStarted {
+                name,
+                server,
+                input,
+                ..
+            },
+        ] = events.as_slice()
+        else {
+            panic!("the row opens once: {events:?}");
+        };
+        assert_eq!(name, "answer_questionnaire");
+        assert_eq!(server.as_deref(), Some("shaman"));
+        assert!(
+            !format!("{input:?}").contains("the secret answer"),
+            "{input:?}"
+        );
+    }
+
+    /// A permission request's `toolCall` may be what names a call the Broker's: the call is read
+    /// as the request says, and its row stands as the Broker's.
+    #[test]
+    fn a_permission_request_may_name_a_call_the_brokers() {
+        let mut projection = holding_the_broker();
+        assert!(
+            update(
+                &mut projection,
+                tool_call(json!({ "toolCallId": "c", "title": "Listing" }))
+            )
+            .is_empty()
+        );
+        let asked: ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "c",
+            "_meta": { "mcp": { "serverName": "shaman", "toolName": "list_providers" } }
+        }))
+        .unwrap();
+        let (call, events) = projection.permission_requested(&asked);
+        assert_eq!(
+            super::super::broker::broker_tool(&call),
+            Some("list_providers")
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallStarted { name, server, .. }
+                    if name == "list_providers" && server.as_deref() == Some("shaman")
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// Without the Broker, a call stands at once, whatever it has yet to say of itself.
+    #[test]
+    fn a_session_without_the_broker_shows_a_call_at_once() {
+        let mut projection = projection();
+        let selection = projection.selection().clone();
+        projection.mark(SessionMark::TurnBegan(selection));
+        let events = update(
+            &mut projection,
+            tool_call(json!({ "toolCallId": "d", "title": "Working" })),
+        );
+        assert!(
+            matches!(events.as_slice(), [ProviderEvent::ToolCallStarted { .. }]),
+            "{events:?}"
+        );
     }
 
     #[test]

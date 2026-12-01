@@ -9,18 +9,23 @@
 //! streamable-HTTP clients POST it, presenting the token, and whatever the Broker answers is
 //! written back to stdout one message to a line — every progress notification a long call such as
 //! `wait_subagents` streams ahead of its answer included, as it arrives. Calls run side by side,
-//! so a long wait holds up nothing else the Provider asks. A `notifications/cancelled` naming a
-//! call still running drops its request, which is how the Broker hears that its client gave up on
-//! it. The relay ends, cleanly, as its stdin closes; a Provider that never closes it is torn down
-//! with the rest of its Session's process tree, the relay among it.
+//! so a long wait holds up nothing else the Provider asks, and each is bounded by the time every
+//! harness is told a Broker call may take, above the Broker's longest wait. A request reusing the
+//! ID of one still running is refused rather than let it go unanswered. A
+//! `notifications/cancelled` naming a call still running drops its request, which is how the
+//! Broker hears that its client gave up on it. The process ends, cleanly, as its stdin closes,
+//! dropping every call still running, since no one is left to answer; a Provider that never closes
+//! it is torn down with the rest of its Session's process tree, this process among it.
 //!
-//! Nothing but JSON-RPC goes to stdout. What goes wrong is told on stderr and, for a request,
-//! answered as a JSON-RPC error, so the Provider waits on nothing; the token is told nowhere.
+//! Nothing but JSON-RPC goes to stdout. What goes wrong is answered as a JSON-RPC error, for a
+//! request, so the Provider waits on nothing, and stderr is told only why the process could not
+//! start or had to end; the token is told nowhere.
 
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     process::ExitCode,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use eventsource_stream::Eventsource;
@@ -33,14 +38,14 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc,
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
 };
 
 /// The hidden subcommand an ACP Provider launches to reach the Broker over stdio.
 pub const COMMAND: &str = "__broker-stdio";
-/// The variable naming the Broker's endpoint in the relay's environment.
+/// The variable naming the Broker's endpoint in the process's environment.
 pub const URL_VAR: &str = "SHAMAN_BROKER_URL";
-/// The variable carrying the Broker token in the relay's environment.
+/// The variable carrying the Broker token in the process's environment.
 pub const TOKEN_VAR: &str = "SHAMAN_BROKER_TOKEN";
 
 /// The header naming the MCP revision a request speaks.
@@ -49,15 +54,16 @@ const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 /// JSON-RPC's code for a line that is not JSON.
 const PARSE_ERROR: i64 = -32700;
-/// JSON-RPC's code for a failure of the server's own, which the relay gives every request the
-/// Broker could not be asked or did not answer in MCP.
+/// JSON-RPC's code for a request that is no valid one, such as one reusing a running call's ID.
+const INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC's code for a failure of the server's own, which every request the Broker could not be
+/// asked or did not answer in MCP is given.
 const INTERNAL_ERROR: i64 = -32603;
 /// The most of a refusal's body told back to the Provider.
 const MAX_REFUSAL_CHARS: usize = 512;
 
-/// Runs the relay over this process's stdin and stdout, reaching the Broker its environment
-/// names, and answers how the process exits: cleanly once stdin closes, and otherwise with what
-/// went wrong on stderr.
+/// Forwards this process's stdin and stdout to the Broker its environment names, and answers how
+/// the process exits: cleanly once stdin closes, and otherwise with what went wrong on stderr.
 pub async fn run() -> ExitCode {
     let endpoint = match endpoint_from_env() {
         Ok(endpoint) => endpoint,
@@ -73,7 +79,12 @@ pub async fn run() -> ExitCode {
         eprintln!("shaman {COMMAND}: {TOKEN_VAR} is not set");
         return ExitCode::FAILURE;
     };
-    match relay(tokio::io::stdin(), tokio::io::stdout(), endpoint, token).await {
+    let broker = Broker {
+        endpoint,
+        token,
+        call_bound: crate::broker::BROKER_CALL_TIMEOUT,
+    };
+    match serve(tokio::io::stdin(), tokio::io::stdout(), broker).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("shaman {COMMAND}: {error}");
@@ -88,7 +99,7 @@ fn endpoint_from_env() -> Result<Url, String> {
     endpoint(&std::env::var(URL_VAR).map_err(|_| format!("{URL_VAR} is not set"))?)
 }
 
-/// `url` as the endpoint to relay to, where it is a plain HTTP URL on this machine's loopback.
+/// `url` as the endpoint to forward to, where it is a plain HTTP URL on this machine's loopback.
 fn endpoint(url: &str) -> Result<Url, String> {
     let url = Url::parse(url).map_err(|error| format!("{URL_VAR} is not a URL: {error}"))?;
     let loopback = url.host_str().is_some_and(|host| {
@@ -107,35 +118,54 @@ fn endpoint(url: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-/// What every call the relay is running shares: how to reach the Broker, the MCP revision the
-/// Provider agreed with it, and the calls still running, by their JSON-RPC ID.
-struct Relay {
+/// The Broker this process forwards to: where it is, the token presented to it, and how long one
+/// call may take before it is answered as failed.
+pub(crate) struct Broker {
+    pub(crate) endpoint: Url,
+    pub(crate) token: String,
+    pub(crate) call_bound: Duration,
+}
+
+/// What every call being forwarded shares: how to reach the Broker, the MCP revision the Provider
+/// agreed with it, and the IDs of the calls still running, each beside what drops it.
+struct Forwarding {
     client: reqwest::Client,
     endpoint: Url,
     bearer: String,
+    call_bound: Duration,
     negotiated: Mutex<Option<String>>,
-    running: Mutex<HashMap<String, AbortHandle>>,
+    running: Mutex<RunningCalls>,
 }
 
-/// Relays every line read from `input` to the Broker at `endpoint`, presenting `token`, writing
-/// what it answers to `output`, until `input` ends.
-pub(crate) async fn relay(
+/// The calls still running, by their JSON-RPC ID as JSON spells it.
+#[derive(Default)]
+struct RunningCalls {
+    ids: HashSet<String>,
+    dropping: Vec<(String, AbortHandle)>,
+}
+
+/// Forwards every line read from `input` to `broker`, writing what it answers to `output`, until
+/// `input` ends.
+pub(crate) async fn serve(
     input: impl AsyncRead + Unpin,
     output: impl AsyncWrite + Unpin + Send + 'static,
-    endpoint: Url,
-    token: String,
+    broker: Broker,
 ) -> std::io::Result<()> {
-    let relay = Arc::new(Relay {
+    let forwarding = Arc::new(Forwarding {
         client: crate::runtime::loopback_http_client(),
-        endpoint,
-        bearer: format!("Bearer {token}"),
+        endpoint: broker.endpoint,
+        bearer: format!("Bearer {}", broker.token),
+        call_bound: broker.call_bound,
         negotiated: Mutex::new(None),
-        running: Mutex::new(HashMap::new()),
+        running: Mutex::new(RunningCalls::default()),
     });
     let (lines, written) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(write_lines(output, written));
+    let mut calls = JoinSet::new();
     let mut input = BufReader::new(input).lines();
     while let Some(line) = input.next_line().await? {
+        // Every call that has ended is let go of, so the set holds only those running.
+        while calls.try_join_next().is_some() {}
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -149,29 +179,41 @@ pub(crate) async fn relay(
             continue;
         };
         if message["method"] == "notifications/cancelled" {
-            relay.cancel(&message["params"]["requestId"]);
+            forwarding.cancel(&message["params"]["requestId"]);
             continue;
         }
         let key = request_key(&message);
-        let task = tokio::spawn({
-            let relay = relay.clone();
+        // Held while the call is spawned and recorded, so a call that ends at once still finds
+        // itself recorded to forget.
+        let mut running = forwarding.running();
+        if let Some(key) = &key
+            && !running.ids.insert(key.clone())
+        {
+            let _ = lines.send(error_line(
+                &message["id"],
+                INVALID_REQUEST,
+                "a request with this id is still running",
+            ));
+            continue;
+        }
+        let call = calls.spawn({
+            let forwarding = forwarding.clone();
             let lines = lines.clone();
             let body = line.to_owned();
+            let key = key.clone();
             async move {
-                relay.forward(&message, body, &lines).await;
-                if let Some(key) = request_key(&message) {
-                    relay.running().remove(&key);
+                forwarding.forward(&message, body, &lines).await;
+                if let Some(key) = key {
+                    forwarding.running().forget(&key);
                 }
             }
         });
         if let Some(key) = key {
-            relay.running().insert(key, task.abort_handle());
+            running.dropping.push((key, call));
         }
     }
     // The Provider has gone: nothing still running has anyone to answer.
-    for (_, call) in relay.running().drain() {
-        call.abort();
-    }
+    calls.shutdown().await;
     drop(lines);
     writer.await.map_err(std::io::Error::other)?
 }
@@ -198,8 +240,15 @@ fn request_key(message: &Value) -> Option<String> {
         .map(Value::to_string)
 }
 
-impl Relay {
-    fn running(&self) -> std::sync::MutexGuard<'_, HashMap<String, AbortHandle>> {
+impl RunningCalls {
+    fn forget(&mut self, key: &str) {
+        self.ids.remove(key);
+        self.dropping.retain(|(running, _)| running != key);
+    }
+}
+
+impl Forwarding {
+    fn running(&self) -> std::sync::MutexGuard<'_, RunningCalls> {
         self.running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -208,9 +257,16 @@ impl Relay {
     /// Drops the request `id` names, where it is still running, which the Broker hears as its
     /// client going.
     fn cancel(&self, id: &Value) {
-        if let Some(call) = self.running().remove(&id.to_string()) {
+        let key = id.to_string();
+        let mut running = self.running();
+        for (_, call) in running
+            .dropping
+            .iter()
+            .filter(|(running, _)| *running == key)
+        {
             call.abort();
         }
+        running.forget(&key);
     }
 
     /// The MCP revision `message` is sent under: the one it names itself, else the one the
@@ -243,17 +299,33 @@ impl Relay {
     }
 
     /// POSTs `body`, the line `message` was read from, to the Broker and writes whatever it
-    /// answers to `lines`; a request the Broker answered nothing in MCP for is answered an error.
+    /// answers to `lines`; a request the Broker answered nothing in MCP for in time is answered an
+    /// error.
     async fn forward(&self, message: &Value, body: String, lines: &mpsc::UnboundedSender<String>) {
         let id = message
             .get("id")
             .filter(|_| message.get("method").is_some());
-        let fail = |reason: String| {
-            tracing::debug!("a Broker request relayed over stdio failed: {reason}");
-            if let Some(id) = id {
-                let _ = lines.send(error_line(id, INTERNAL_ERROR, &reason));
-            }
+        let answered = tokio::time::timeout(self.call_bound, self.ask(message, body, lines)).await;
+        let failure = match answered {
+            Ok(Ok(())) => return,
+            Ok(Err(failure)) => failure,
+            Err(_) => "Shaman's Broker did not answer in time".to_owned(),
         };
+        if let Some(id) = id {
+            let _ = lines.send(error_line(id, INTERNAL_ERROR, &failure));
+        }
+    }
+
+    /// Asks the Broker as [`Self::forward`] says, answering why where it did not answer in MCP.
+    async fn ask(
+        &self,
+        message: &Value,
+        body: String,
+        lines: &mpsc::UnboundedSender<String>,
+    ) -> Result<(), String> {
+        let id = message
+            .get("id")
+            .filter(|_| message.get("method").is_some());
         let mut request = self
             .client
             .post(self.endpoint.clone())
@@ -264,15 +336,12 @@ impl Relay {
         if let Some(version) = self.protocol_version(message) {
             request = request.header(PROTOCOL_VERSION_HEADER, version);
         }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                return fail(format!(
-                    "Shaman's Broker could not be reached: {}",
-                    error.without_url()
-                ));
-            }
-        };
+        let response = request.send().await.map_err(|error| {
+            format!(
+                "Shaman's Broker could not be reached: {}",
+                error.without_url()
+            )
+        })?;
         let status = response.status();
         let streamed = response
             .headers()
@@ -285,14 +354,12 @@ impl Relay {
             while let Some(event) = events.next().await {
                 let event = match event {
                     Ok(event) => event,
+                    Err(_) if answered => return Ok(()),
                     Err(error) => {
-                        if !answered {
-                            fail(format!("Shaman's Broker stopped answering: {error}"));
-                        }
-                        return;
+                        return Err(format!("Shaman's Broker stopped answering: {error}"));
                     }
                 };
-                // An event carrying nothing, such as a keep-alive, has nothing to relay.
+                // An event carrying nothing, such as a keep-alive, has nothing to forward.
                 let Ok(said) = serde_json::from_str::<Value>(&event.data) else {
                     continue;
                 };
@@ -300,36 +367,38 @@ impl Relay {
                 self.note_agreement(message, &said);
                 let _ = lines.send(said.to_string());
             }
-            if !answered {
-                fail("Shaman's Broker ended its answer without one".to_owned());
-            }
-            return;
+            return if answered || id.is_none() {
+                Ok(())
+            } else {
+                Err("Shaman's Broker ended its answer without one".to_owned())
+            };
         }
-        let text = match response.text().await {
-            Ok(text) => text,
-            Err(error) => return fail(format!("Shaman's Broker stopped answering: {error}")),
-        };
+        let text = response
+            .text()
+            .await
+            .map_err(|error| format!("Shaman's Broker stopped answering: {error}"))?;
         // A JSON-RPC message, a refusal among them, goes back as it is.
         if let Ok(said) = serde_json::from_str::<Value>(&text)
             && said.get("jsonrpc").is_some()
         {
             self.note_agreement(message, &said);
             let _ = lines.send(said.to_string());
-            return;
+            return Ok(());
         }
         if status.is_success() || status == StatusCode::ACCEPTED {
             // Accepted with nothing to say, as a notification is.
-            if id.is_some() && !text.trim().is_empty() {
-                fail("Shaman's Broker answered with what is not JSON-RPC".to_owned());
-            }
-            return;
+            return if id.is_some() && !text.trim().is_empty() {
+                Err("Shaman's Broker answered with what is not JSON-RPC".to_owned())
+            } else {
+                Ok(())
+            };
         }
         let said: String = text.trim().chars().take(MAX_REFUSAL_CHARS).collect();
-        fail(if said.is_empty() {
+        Err(if said.is_empty() {
             format!("Shaman's Broker refused the request ({status})")
         } else {
             format!("Shaman's Broker refused the request ({status}): {said}")
-        });
+        })
     }
 }
 
@@ -340,8 +409,6 @@ fn error_line(id: &Value, code: i64, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use axum::{
         Router,
         body::Body,
@@ -354,7 +421,7 @@ mod tests {
 
     use super::*;
 
-    const TOKEN: &str = "relay-test-token";
+    const TOKEN: &str = "stdio-test-token";
     const DEADLINE: Duration = Duration::from_secs(10);
 
     /// A stand-in Broker: answers `slow` with progress streamed ahead of a result once `release`
@@ -390,9 +457,7 @@ mod tests {
                                 "params": { "progressToken": "p", "progress": 1 }
                             });
                             let stream = futures_util::stream::once(async move {
-                                Ok::<_, std::convert::Infallible>(format!(
-                                    "data: {progress}\n\n"
-                                ))
+                                Ok::<_, std::convert::Infallible>(format!("data: {progress}\n\n"))
                             })
                             .chain(futures_util::stream::once(async move {
                                 release.notified().await;
@@ -426,18 +491,27 @@ mod tests {
     struct Running {
         stdin: tokio::io::DuplexStream,
         stdout: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
-        relay: tokio::task::JoinHandle<std::io::Result<()>>,
+        serving: tokio::task::JoinHandle<std::io::Result<()>>,
     }
 
     impl Running {
         fn start(endpoint: Url, token: &str) -> Self {
-            let (stdin, relay_in) = tokio::io::duplex(64 * 1024);
-            let (relay_out, stdout) = tokio::io::duplex(64 * 1024);
-            let relay = tokio::spawn(relay(relay_in, relay_out, endpoint, token.to_owned()));
+            Self::bounded(endpoint, token, DEADLINE)
+        }
+
+        fn bounded(endpoint: Url, token: &str, call_bound: Duration) -> Self {
+            let (stdin, served_in) = tokio::io::duplex(64 * 1024);
+            let (served_out, stdout) = tokio::io::duplex(64 * 1024);
+            let broker = Broker {
+                endpoint,
+                token: token.to_owned(),
+                call_bound,
+            };
+            let serving = tokio::spawn(serve(served_in, served_out, broker));
             Self {
                 stdin,
                 stdout: BufReader::new(stdout).lines(),
-                relay,
+                serving,
             }
         }
 
@@ -445,16 +519,16 @@ mod tests {
             self.stdin
                 .write_all(format!("{message}\n").as_bytes())
                 .await
-                .expect("write to the relay");
+                .expect("write to the process");
         }
 
         async fn read(&mut self) -> Value {
             let line = tokio::time::timeout(DEADLINE, self.stdout.next_line())
                 .await
-                .expect("the relay answers in time")
-                .expect("read the relay")
-                .expect("the relay is still writing");
-            serde_json::from_str(&line).expect("the relay writes JSON lines")
+                .expect("an answer in time")
+                .expect("read the answer")
+                .expect("still writing");
+            serde_json::from_str(&line).expect("JSON lines alone")
         }
     }
 
@@ -462,13 +536,13 @@ mod tests {
     async fn requests_go_to_the_broker_presenting_the_token_and_their_answers_come_back() {
         let (seen, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let endpoint = broker(seen, Arc::default()).await;
-        let mut relay = Running::start(endpoint, TOKEN);
+        let mut running = Running::start(endpoint, TOKEN);
 
-        relay
+        running
             .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
             .await;
         assert_eq!(
-            relay.read().await["result"]["protocolVersion"],
+            running.read().await["result"]["protocolVersion"],
             "2025-06-18"
         );
         let (headers, _) = heard.recv().await.expect("the Broker was asked");
@@ -481,13 +555,13 @@ mod tests {
             "initialize names no revision"
         );
 
-        relay
+        running
             .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await;
-        relay
+        running
             .send(json!({ "jsonrpc": "2.0", "id": "two", "method": "tools/list" }))
             .await;
-        let answer = relay.read().await;
+        let answer = running.read().await;
         assert_eq!(answer["id"], "two", "a notification is answered nothing");
         let _ = heard.recv().await;
         let (headers, message) = heard.recv().await.expect("the Broker was asked");
@@ -500,63 +574,91 @@ mod tests {
             "what initialize agreed is named on every request after it"
         );
 
-        drop(relay.stdin);
-        tokio::time::timeout(DEADLINE, relay.relay)
+        drop(running.stdin);
+        tokio::time::timeout(DEADLINE, running.serving)
             .await
-            .expect("the relay ends as its stdin closes")
-            .expect("the relay does not panic")
-            .expect("the relay ends cleanly");
+            .expect("it ends as its stdin closes")
+            .expect("it does not panic")
+            .expect("it ends cleanly");
     }
 
     /// A long call's progress reaches the Provider as it streams, and another call is answered
-    /// meanwhile.
+    /// meanwhile; one reusing the long call's ID is refused, and the long call still answered.
     #[tokio::test]
     async fn progress_streams_back_ahead_of_a_long_calls_answer_while_others_are_answered() {
         let (seen, _heard) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
         let endpoint = broker(seen, release.clone()).await;
-        let mut relay = Running::start(endpoint, TOKEN);
+        let mut running = Running::start(endpoint, TOKEN);
 
-        relay
+        running
             .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "slow" }))
             .await;
-        assert_eq!(relay.read().await["method"], "notifications/progress");
-        relay
+        assert_eq!(running.read().await["method"], "notifications/progress");
+        running
             .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "quick" }))
             .await;
-        assert_eq!(relay.read().await["id"], 2);
+        assert_eq!(running.read().await["id"], 2);
+        running
+            .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "quick" }))
+            .await;
+        let refused = running.read().await;
+        assert_eq!(
+            (refused["id"].clone(), refused["error"]["code"].clone()),
+            (json!(1), json!(INVALID_REQUEST))
+        );
         release.notify_one();
-        let answer = relay.read().await;
+        let answer = running.read().await;
         assert_eq!(
             (answer["id"].clone(), answer["result"]["done"].clone()),
             (json!(1), json!(true))
         );
+        // Its ID is free again once it has been answered.
+        running
+            .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "quick" }))
+            .await;
+        assert!(running.read().await["error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_call_the_broker_does_not_answer_within_its_bound_is_answered_an_error() {
+        let (seen, _heard) = tokio::sync::mpsc::unbounded_channel();
+        let endpoint = broker(seen, Arc::default()).await;
+        let mut running = Running::bounded(endpoint, TOKEN, Duration::from_millis(50));
+
+        running
+            .send(json!({ "jsonrpc": "2.0", "id": 5, "method": "slow" }))
+            .await;
+        assert_eq!(running.read().await["method"], "notifications/progress");
+        let answer = running.read().await;
+        assert_eq!(answer["id"], 5);
+        assert_eq!(answer["error"]["code"], INTERNAL_ERROR);
     }
 
     #[tokio::test]
     async fn a_refused_or_unreadable_request_is_answered_an_error_naming_no_token() {
         let (seen, _heard) = tokio::sync::mpsc::unbounded_channel();
         let endpoint = broker(seen, Arc::default()).await;
-        let mut relay = Running::start(endpoint, "a-retired-token");
+        let mut running = Running::start(endpoint, "a-retired-token");
 
-        relay
+        running
             .send(json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }))
             .await;
-        let answer = relay.read().await;
+        let answer = running.read().await;
         assert_eq!(answer["id"], 9);
         assert_eq!(answer["error"]["code"], INTERNAL_ERROR);
         let message = answer["error"]["message"].as_str().expect("a message");
         assert!(message.contains("401"), "{message}");
         assert!(!message.contains("a-retired-token"), "{message}");
 
-        relay.stdin.write_all(b"not json\n").await.expect("write");
-        let answer = relay.read().await;
+        running.stdin.write_all(b"not json\n").await.expect("write");
+        let answer = running.read().await;
         assert_eq!(answer["error"]["code"], PARSE_ERROR);
         assert!(answer["id"].is_null());
     }
 
     #[test]
-    fn only_a_loopback_http_endpoint_is_relayed_to() {
+    fn only_a_loopback_http_endpoint_is_forwarded_to() {
         for (url, allowed) in [
             ("http://127.0.0.1:4100/broker", true),
             ("http://[::1]:4100/broker", true),

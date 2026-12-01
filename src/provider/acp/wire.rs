@@ -950,6 +950,36 @@ impl ToolCall {
     }
 }
 
+/// The MCP server hosting a call and the tool's name there, as a Provider's `_meta` names them:
+/// under `mcp` at its top, or under one key of its own, as Gemini CLI's `gemini-cli` does.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct McpTool {
+    pub(super) server: Option<String>,
+    pub(super) tool: Option<String>,
+}
+
+impl McpTool {
+    pub(super) fn of(meta: Option<&Value>) -> Self {
+        let Some(Value::Object(meta)) = meta else {
+            return Self::default();
+        };
+        let mcp = meta
+            .get("mcp")
+            .or_else(|| meta.values().find_map(|value| value.get("mcp")));
+        let field = |names: [&str; 2]| {
+            names
+                .iter()
+                .find_map(|name| mcp?.get(name)?.as_str())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            server: field(["server_name", "serverName"]),
+            tool: field(["tool_name", "toolName"]),
+        }
+    }
+}
+
 /// A `tool_call_update`, and the `toolCall` a `session/request_permission` carries: a partial
 /// update, every field but the identifier optional, and `content` and `locations` replacing the
 /// arrays they name whole.

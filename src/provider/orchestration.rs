@@ -50,7 +50,7 @@ use super::{
 };
 use crate::ansi::{NormalizedText, ProviderTextNormalizer, normalize_provider_text};
 use crate::attachments::AttachmentStore;
-use crate::broker::{BrokerAccess, BrokerGrant};
+use crate::broker::{BrokerAccess, BrokerGrant, GrantTerms, McpInstructions, OwnSession};
 use crate::pictures::PictureKeeper;
 use crate::protocol::{
     Activity, ActivityId, ActivityStatus, AgentIdentity, AgentSelection, CompactionRequest,
@@ -68,6 +68,25 @@ use crate::sessions::{
 };
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
 use crate::storage::StoredSubagentIdentity;
+
+/// What the Broker is granted a Session's Provider on: whether that Provider
+/// Moves its own Session, and whether the Broker's MCP `initialize` tells its
+/// Agent the whole note — an ACP Provider's, which may have no other way to be
+/// told it — or the few sentences a Native Provider's, which appends the note
+/// to its instructions itself, is told.
+fn grant_terms(runtime: &dyn ProviderRuntime) -> GrantTerms {
+    GrantTerms {
+        own_session: if runtime.supports_move() {
+            OwnSession::Moves
+        } else {
+            OwnSession::Stays
+        },
+        instructions: match runtime.kind() {
+            crate::protocol::ProviderKind::Acp => McpInstructions::Note,
+            _ => McpInstructions::Brief,
+        },
+    }
+}
 
 /// Whether `runtime`'s Provider takes a steer into a Turn already working.
 fn steer_support(runtime: &dyn ProviderRuntime) -> SteerSupport {
@@ -5355,9 +5374,12 @@ impl ProviderConnector<'_> {
         // the Broker is read from the Session as it stands now, so a Session
         // restored after a stop is what it was before, and a Sidekick is told
         // of the Memories kept as it is started. Whether its Provider can
-        // Move it decides what its Agent is told `move_session` reaches.
+        // Move it decides what its Agent is told `move_session` reaches, and
+        // a Native Provider, which appends the Agent's whole note to its
+        // instructions, is told only a few sentences more by the Broker's MCP
+        // `initialize`.
         let broker_grant = broker
-            .grant(&snapshot.session, runtime.supports_move())
+            .grant(&snapshot.session, grant_terms(runtime.as_ref()))
             .await;
         let connection = tokio::select! {
             biased;

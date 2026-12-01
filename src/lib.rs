@@ -1,5 +1,6 @@
 mod attachments;
 mod broker;
+pub mod broker_stdio;
 mod change_count;
 pub mod cli;
 mod clock;
@@ -34,9 +35,6 @@ mod terminal;
 mod theme;
 pub mod tui;
 
-/// The hidden `shaman __broker-stdio`, through which a Provider reaching MCP servers only over
-/// stdio reaches the Broker.
-pub use broker::stdio_relay as broker_stdio;
 pub use runtime::{IdentityStoreChoice, LastStop, RuntimeConfig};
 pub use shaman_managed_client::{self as managed_client, build_identity};
 use shaman_pairing::{self as pairing, signer};

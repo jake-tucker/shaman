@@ -34,7 +34,7 @@ use tokio::{
 
 use super::{
     AcpProvider, AcpTimings, Availability,
-    broker::{BrokerRelay, NoteDelivery, mcp_servers},
+    broker::{BrokerHold, BrokerStdio, NoteDelivery, mcp_servers},
     catalog::Surface,
     default_selection,
     memory::SessionMemory,
@@ -231,9 +231,9 @@ pub(super) struct SessionStart {
     pub(super) memory: SessionMemory,
     /// Where what a session learns of its Models is taught.
     pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
-    /// How a Provider reaching MCP servers only over stdio launches the Broker's relay, where it
+    /// How a Provider reaching MCP servers only over stdio launches `__broker-stdio`, where it
     /// can be.
-    pub(super) relay: Option<BrokerRelay>,
+    pub(super) broker_stdio: Option<BrokerStdio>,
     pub(super) request: ProviderSessionRequest,
 }
 
@@ -249,7 +249,7 @@ pub(super) async fn start(
         image_attachments,
         memory,
         learned,
-        relay,
+        broker_stdio,
         request,
     } = start;
     let name: Arc<str> = Arc::from(provider.display_name.as_str());
@@ -300,12 +300,19 @@ pub(super) async fn start(
     let servers = mcp_servers(
         request.broker.as_ref(),
         &capabilities.mcp_capabilities,
-        relay.as_ref(),
+        broker_stdio.as_ref(),
         &name,
     );
-    let holds_broker = !servers.is_empty();
+    let broker = if servers.is_empty() {
+        BrokerHold::NotHeld
+    } else {
+        BrokerHold::Held
+    };
     let note = NoteDelivery::of(
-        request.broker.as_ref().filter(|_| holds_broker),
+        request
+            .broker
+            .as_ref()
+            .filter(|_| broker == BrokerHold::Held),
         capabilities.session_capabilities.system_prompt.0,
         stored.is_some(),
     );
@@ -315,10 +322,10 @@ pub(super) async fn start(
                 &transport,
                 &sign_in,
                 &capabilities,
-                Restoring {
+                &RestoreSessionParams {
                     session_id: &stored.acp_session_id,
                     cwd: &cwd,
-                    servers: &servers,
+                    mcp_servers: &servers,
                     system_prompt: note.system_prompt(),
                 },
                 timings,
@@ -369,7 +376,7 @@ pub(super) async fn start(
             request.approval_posture.as_ref(),
             memory,
         )
-        .holding_broker(holds_broker),
+        .holding_broker(broker),
     );
     let resumable = capabilities.can_resume();
     let resume = AcpResumeState {
@@ -390,7 +397,7 @@ pub(super) async fn start(
             resume,
             selection.clone(),
         )
-        .holding_broker(holds_broker),
+        .holding_broker(broker),
     ));
     let core = Arc::new(SessionCore {
         name,
@@ -468,35 +475,21 @@ async fn open(
         .ok_or_else(|| ProviderError::new(format!("{name} opened a session without naming it")))
 }
 
-/// What carrying a Provider's session into a fresh process names: the session, the directory it
-/// was opened in, and what it is handed and told afresh as it opens here.
-struct Restoring<'a> {
-    session_id: &'a str,
-    cwd: &'a str,
-    servers: &'a [McpServer],
-    system_prompt: Option<&'a SystemPrompt>,
-}
-
-/// Carries the Provider's session `restoring` names into this process: by `session/resume` where
-/// the Provider offers it, falling back to `session/load` only where it answers that it has no
-/// `session/resume` after all — never where it answers that it has no such session.
+/// Carries the Provider's session `params` names into this process, handed and told afresh what
+/// they say: by `session/resume` where the Provider offers it, falling back to `session/load` only
+/// where it answers that it has no `session/resume` after all — never where it answers that it
+/// has no such session.
 async fn restore(
     transport: &AcpTransport,
     sign_in: &SignIn,
     capabilities: &AgentCapabilities,
-    restoring: Restoring<'_>,
+    params: &RestoreSessionParams<'_>,
     timings: AcpTimings,
 ) -> Result<SessionSetupResponse, ProviderError> {
     let name = &sign_in.name;
-    let params = RestoreSessionParams {
-        session_id: restoring.session_id,
-        cwd: restoring.cwd,
-        mcp_servers: restoring.servers,
-        system_prompt: restoring.system_prompt,
-    };
     if capabilities.session_capabilities.resume.0 {
         match transport
-            .restore("session/resume", &params, timings.control)
+            .restore("session/resume", params, timings.control)
             .await
         {
             Ok(answer) => return Ok(read_setup(answer)),
@@ -508,7 +501,7 @@ async fn restore(
         return Err(lost_conversation(name));
     }
     transport
-        .restore("session/load", &params, timings.control)
+        .restore("session/load", params, timings.control)
         .await
         .map(read_setup)
         .map_err(|failure| restore_failure(sign_in, failure))
@@ -579,6 +572,22 @@ pub(super) struct SessionCore {
 }
 
 impl SessionCore {
+    fn first_turn_note(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.first_turn_note
+            .lock()
+            .expect("ACP first Turn note lock is not poisoned")
+    }
+
+    /// Takes the note heading the first Turn this process sends, where it is still owed.
+    fn take_first_turn_note(&self) -> Option<String> {
+        self.first_turn_note().take()
+    }
+
+    /// Owes `note` to the next Turn sent again, since the Turn it was taken for never sent it.
+    fn keep_first_turn_note(&self, note: String) {
+        self.first_turn_note().get_or_insert(note);
+    }
+
     fn active_turn(&self) -> Option<u64> {
         self.turn.borrow().active
     }
@@ -785,6 +794,13 @@ async fn run_turn(
             effective.unconfirmed.join(" and ")
         )));
     }
+    // The note heading the first Turn is spent only on a prompt sent: a Turn that settles before
+    // it reaches the Provider leaves it to the next.
+    let note = core.take_first_turn_note();
+    let mut prompt = prompt;
+    if let Some(note) = &note {
+        prompt.insert(0, OutgoingContent::Text { text: note.clone() });
+    }
     let reply = core
         .transport
         .send_request(
@@ -796,6 +812,11 @@ async fn run_turn(
             RequestKind::Turn,
         )
         .await;
+    if reply.is_err()
+        && let Some(note) = note
+    {
+        core.keep_first_turn_note(note);
+    }
     match reply {
         // Followed holding the Session only weakly, so one let go of mid-Turn is not kept
         // running for an answer that may never come.
@@ -981,15 +1002,7 @@ impl ProviderSession for AcpSession {
                     core.name
                 )));
             };
-            let mut prompt = prompt;
-            if let Some(note) = core
-                .first_turn_note
-                .lock()
-                .expect("ACP first Turn note lock is not poisoned")
-                .take()
-            {
-                prompt.insert(0, OutgoingContent::Text { text: note });
-            }
+
             // Ahead of the prompt, so every update it brings falls in the Turn.
             core.mark(SessionMark::TurnBegan(input.selection.clone()));
             // The Turn runs on its own from here, its Selection applied and then its prompt
@@ -1112,11 +1125,11 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                         .expect("ACP projection lock is not poisoned")
                         .mark(mark),
                     AcpIncoming::PermissionRequested { request_id, params } => {
-                        let call = sources
+                        let (call, mut events) = sources
                             .projection
                             .lock()
                             .expect("ACP projection lock is not poisoned")
-                            .tool_call_for(&params.tool_call);
+                            .permission_requested(&params.tool_call);
                         match sources
                             .permissions
                             .handle(request_id.clone(), &call, params.options)
@@ -1127,16 +1140,16 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                                     .transport
                                     .answer_permission(&request_id, outcome)
                                     .await;
-                                Vec::new()
                             }
                             Handling::Raise {
                                 approval,
                                 tool_activity_id,
-                            } => vec![ProviderEvent::ApprovalRequested {
+                            } => events.push(ProviderEvent::ApprovalRequested {
                                 approval,
                                 tool_activity_id: Some(tool_activity_id),
-                            }],
+                            }),
                         }
+                        events
                     }
                 };
                 pump.projected.extend(projected);
