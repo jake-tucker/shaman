@@ -6,7 +6,10 @@
 //! the Session's Execution Directory ([`session`]). Nothing here is particular to one ACP
 //! Provider: what launches it, what it is called and what fixes a missing install are handed in
 //! as an [`AcpProvider`], so every one runs on the same [`AcpRuntime`]. What a Provider says of
-//! a session reaches the Transcript, Metering and Compaction through its [`projection`].
+//! a session reaches the Transcript, Metering and Compaction through its [`projection`]; what it
+//! offers of Models and options reaches the Model Catalog through its [`catalog`] mapping; and
+//! what it asks permission for is governed by Shaman's own posture for it ([`permission`],
+//! ADR 0093).
 
 use std::{
     borrow::Cow,
@@ -49,6 +52,8 @@ mod catalog_tests;
 pub(super) mod fake_provider;
 #[cfg(test)]
 mod permission_tests;
+#[cfg(test)]
+mod server_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -5,10 +5,15 @@
 //! names, resumed by `session/resume` where the Provider offers it and loaded by `session/load`
 //! where it offers that instead. Replay of a restored conversation is suppressed by the
 //! transport, so the Transcript Shaman already holds is never told twice. A Turn is one
-//! `session/prompt`, which an interrupt asks to stop with `session/cancel` and ends the process
-//! under if it will not. A Session whose Provider can carry it into a fresh process may be
+//! `session/prompt`, ahead of which its Selection is applied to the session ([`Tuning`]), and
+//! which an interrupt asks to stop with `session/cancel` and ends the process under if it will
+//! not. What the Provider asks permission for is met as the Session's posture says, or raised as
+//! an Approval ([`Desk`]). A Session whose Provider can carry it into a fresh process may be
 //! stopped while idle; one whose Provider cannot keeps its process. What the Provider says of the
 //! session reaches the Transcript through its [`Projection`], in the order it said it.
+//!
+//! [`probe`] is the catalog's own short session: launched in an empty directory of Shaman's, it
+//! learns whether the Provider starts and lets Shaman in, and what it offers, then lets go.
 
 use std::{
     collections::VecDeque,
@@ -867,7 +872,11 @@ impl ProviderSession for AcpSession {
             core.tuning
                 .apply(&core.transport, &input.selection, core.timings.control)
                 .await;
-            // A Turn asked to stop while its Selection was applied never reaches the Provider.
+            // A Turn asked to stop while its Selection was applied never reaches the Provider,
+            // nor does one an interrupt that would wait no longer has settled already.
+            if core.active_turn() != Some(generation) {
+                return Ok(());
+            }
             if core.is_interrupted(generation) {
                 core.settle_with(generation, TurnEnding::new(TurnOutcome::Interrupted));
                 return Ok(());

@@ -7,8 +7,9 @@
 //! than failing the handshake, and a `session/update` whose payload does not decode is kept as
 //! its tag alone rather than ending the Session.
 //!
-//! Much of what is decoded here is read by the Transcript projection, the Model Catalog, and
-//! Approvals; until the last two build on this client, parts of it are decoded and not yet read.
+//! What is decoded here is read by the Transcript projection, the Model Catalog's mapping
+//! ([`super::catalog`]) and Approvals ([`super::permission`]); a little of it is decoded for what
+//! later cuts will read.
 
 use serde::{
     Deserialize, Deserializer, Serialize,
