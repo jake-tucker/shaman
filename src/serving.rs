@@ -2116,6 +2116,9 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     let stop = *method == Method::POST && path == "/v1/server/stop";
     let pairing_management = path == "/v1/pairing" || path.starts_with("/v1/pairing/");
     let relay_management = path == "/v1/relays" || path.starts_with("/v1/relays/");
+    // Which Providers a Server hosts, and how each is launched, is set up on
+    // that Server alone (ADR-0091): a Peer uses what it hosts.
+    let provider_management = path == "/v1/providers" || path.starts_with("/v1/providers/");
     // The Server's own event stream tells its Clients of its Settings and its
     // Relays, which are its administration.
     let own_events = path == "/v1/events";
@@ -2127,6 +2130,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || stop
         || pairing_management
         || relay_management
+        || provider_management
         || own_events
         || onboarding
     {
@@ -3696,6 +3700,13 @@ mod tests {
             (Method::GET, "/v1/sessions/../pairing/peers"),
             (Method::GET, "/V1/RELAYS"),
             (Method::GET, "/v1/%72elays/x"),
+            (Method::GET, "/v1/providers"),
+            (Method::GET, "/v1/providers/registry"),
+            (Method::POST, "/v1/providers/gemini/install"),
+            (Method::DELETE, "/v1/providers/my-agent"),
+            (Method::GET, "/V1/PROVIDERS"),
+            (Method::GET, "/v1/%70roviders/gemini"),
+            (Method::GET, "/v1/sessions/../providers"),
             (Method::GET, "/v1/EVENTS"),
             (Method::GET, "/v1/%6Fnboarded"),
             (Method::POST, "/V1/settings"),

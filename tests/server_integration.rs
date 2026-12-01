@@ -3226,6 +3226,16 @@ async fn refuses_server_administration_to_peers(
         (reqwest::Method::GET, "/v1/events", None),
         // Only a Client's own Server is onboarded, never a Remote.
         (reqwest::Method::PUT, "/v1/onboarded", None),
+        // Which Providers a Server hosts is set up there alone; a Peer uses
+        // what it hosts.
+        (reqwest::Method::GET, "/v1/providers", None),
+        (reqwest::Method::GET, "/v1/providers/registry", None),
+        (
+            reqwest::Method::POST,
+            "/v1/providers",
+            Some(serde_json::json!({ "id": "my-agent" })),
+        ),
+        (reqwest::Method::DELETE, "/v1/providers/my-agent", None),
     ] {
         let mut request = http
             .request(method.clone(), format!("{remote_api}{path}"))
