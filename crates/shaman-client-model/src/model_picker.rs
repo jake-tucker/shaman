@@ -109,7 +109,8 @@ fn has_approval_posture(
 /// Whether the Native Provider `provider` has an Approval Posture in this
 /// build's Settings schema.
 fn native_provider_has_approval_posture(provider: &ProviderId) -> bool {
-    ApprovalPosture::for_provider(provider, &EffectiveSettings::default()).is_some()
+    provider.is_native()
+        && ApprovalPosture::for_provider(provider, &EffectiveSettings::default()).is_some()
 }
 
 /// Reading shown when a Remote is too old to report its Provider's Setting

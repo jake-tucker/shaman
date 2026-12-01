@@ -2828,6 +2828,11 @@ fn settings_mutation_response(error: &SettingsMutationError) -> Response {
             SessionErrorCode::ConfigDocumentWriteFailed,
             error.to_string(),
         ),
+        SettingsMutationError::Refused { .. } => session_error_response(
+            StatusCode::BAD_REQUEST,
+            SessionErrorCode::InvalidCommand,
+            error.to_string(),
+        ),
     }
 }
 

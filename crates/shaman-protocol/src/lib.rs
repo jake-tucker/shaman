@@ -123,6 +123,7 @@ pub const ACP_PROVIDERS_SINCE: u32 = 128;
 /// one it could not have read, which a Server refuses as the Peer's to update
 /// (ADR-0093).
 pub const ACP_APPROVAL_POSTURE_SINCE: u32 = 129;
+mod acp_providers;
 mod attachment;
 mod divided_usage;
 mod pair_back;
@@ -138,6 +139,7 @@ pub use crate::questionnaire::{
     Answer, Question, QuestionAnswer, QuestionChoice, Questionnaire, QuestionnaireOutcome,
     QuestionnaireSubmission,
 };
+pub use acp_providers::*;
 pub use attachment::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
@@ -241,7 +243,7 @@ session_identity!(ActId);
 
 macro_rules! named_identity {
     ($name:ident) => {
-        #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+        #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(transparent)]
         pub struct $name(String);
@@ -2659,12 +2661,17 @@ impl ClaudePermissionMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProviderSettings {
     pub codex: CodexSettings,
     pub copilot: CopilotSettings,
     pub claude: ClaudeSettings,
+    /// What a Config Document pins under `provider.<id>` for each ID no
+    /// Native Provider has, by ID, whether or not anything on this machine
+    /// installs or detects that Provider (ADR-0091).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp: BTreeMap<ProviderId, AcpProviderSettings>,
 }
 
 /// Whether the Server is Serving, and how its opt-in second listener is
@@ -3516,9 +3523,12 @@ impl ApprovalPosture {
             "copilot" => Some(Self::Copilot {
                 permissions: settings.provider.copilot.permissions,
             }),
-            // An ACP Provider's posture is its `provider.<id>.permissions`,
-            // which these Settings do not hold yet: #922 brings the dynamic
-            // `provider.<id>` entries, and with them `Self::Acp` here.
+            // Any other ID an ACP Provider may take is one's, whose posture is
+            // its `provider.<id>.permissions`, `ask` where nothing pins it.
+            _ if provider.is_acp() => Some(Self::Acp {
+                provider_id: provider.clone(),
+                permissions: settings.acp_permissions(provider),
+            }),
             _ => None,
         }
     }
@@ -3678,22 +3688,47 @@ pub enum ApprovalPostureApplication {
 }
 
 impl EffectiveSettings {
-    /// Whether the user has left `provider` on. This is the one predicate every
-    /// site consults before asking a Provider for anything, and the only place
-    /// a Provider id is read back off the settings tree.
+    /// Whether the user has left `provider` on, where the user chose it: a
+    /// Native Provider, or one they installed or defined. This is the one
+    /// predicate every site consults before asking a Provider for anything,
+    /// and the only place a Provider id is read back off the settings tree.
     ///
-    /// A Provider this build hosts but the schema names no `enabled` Setting
-    /// for reads as enabled: it has nothing the user could have turned off. A
-    /// server-side test asserts every built-in Provider does have one, so that
-    /// fallback catches a test double rather than a shipped Provider that
-    /// silently lost its Setting.
+    /// A Native Provider reads its own `enabled` Setting, and a server-side
+    /// test asserts every one has one. Any other reads its
+    /// `provider.<id>.enabled` pin, and is on where nothing pins it, as a test
+    /// double is; [`Self::provider_enabled_from`] reads one Shaman merely
+    /// found, which is off until the user turns it on.
     pub fn provider_enabled(&self, provider: &ProviderId) -> bool {
+        self.provider_enabled_from(provider, ProviderSource::Manual)
+    }
+
+    /// Whether the user has left `provider` on, where it came from `source`:
+    /// its pin, or its source's default where nothing pins it. A Native
+    /// Provider is always on unless its own Setting says otherwise.
+    pub fn provider_enabled_from(&self, provider: &ProviderId, source: ProviderSource) -> bool {
         match provider.as_str() {
             "codex" => self.provider.codex.enabled,
             "copilot" => self.provider.copilot.enabled,
             "claude" => self.provider.claude.enabled,
-            _ => true,
+            _ => self
+                .acp_provider(provider)
+                .and_then(|pinned| pinned.enabled)
+                .unwrap_or(source.enabled_by_default()),
         }
+    }
+
+    /// What a Config Document pins of the ACP Provider `provider`, if
+    /// anything.
+    pub fn acp_provider(&self, provider: &ProviderId) -> Option<&AcpProviderSettings> {
+        self.provider.acp.get(provider)
+    }
+
+    /// The Approval Posture an ACP Provider's Sessions take unless one
+    /// overrides it: its `permissions` pin, or `ask`.
+    pub fn acp_permissions(&self, provider: &ProviderId) -> AcpPermissions {
+        self.acp_provider(provider)
+            .and_then(|pinned| pinned.permissions)
+            .unwrap_or_default()
     }
 }
 
@@ -3820,6 +3855,28 @@ pub enum SettingMutation {
     },
     ProviderClaudePermissionMode {
         value: Option<ClaudePermissionMode>,
+    },
+    /// Pins whether the ACP Provider `provider` is enabled; `null` leaves it
+    /// to its source's default.
+    ProviderAcpEnabled {
+        provider: ProviderId,
+        value: Option<bool>,
+    },
+    /// Pins the name the ACP Provider `provider` is shown by.
+    ProviderAcpDisplayName {
+        provider: ProviderId,
+        value: Option<String>,
+    },
+    /// Pins the Approval Posture of the ACP Provider `provider`.
+    ProviderAcpPermissions {
+        provider: ProviderId,
+        value: Option<AcpPermissions>,
+    },
+    /// Pins how the ACP Provider `provider` is started, defining it by hand;
+    /// `null` takes that definition away.
+    ProviderAcpLaunch {
+        provider: ProviderId,
+        value: Option<AcpLaunch>,
     },
     ServingEnabled {
         value: Option<bool>,

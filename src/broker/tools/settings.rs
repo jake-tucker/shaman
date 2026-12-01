@@ -42,17 +42,19 @@
 //!
 //! [`SessionOperations::change_setting`]: crate::server::operations::SessionOperations::change_setting
 
+use std::borrow::Cow;
+
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{BrokerTool, BrokerTools, ToolCall, ToolRefusal, takes_only};
 use crate::{
     protocol::{
-        SettingMutation, SettingsSnapshot,
+        EffectiveSettings, SettingMutation, SettingScope, SettingsSnapshot,
         settings::{SCHEMA, SettingDescriptor, SettingGroup},
     },
     server::operations::SettingChanged,
-    settings::{self, ServerSide, SettingsMutationError, SidekickAccess},
+    settings::{self, AcpProviderEntry, ServerSide, SettingsMutationError, SidekickAccess},
 };
 
 /// What a Sidekick may and may not do with Settings, in the one sentence the
@@ -61,9 +63,10 @@ macro_rules! sidekick_settings_rule {
     () => {
         "You may read but not change a Setting that bounds what Agents may do or \
          whose effect no later change can undo — an Approval Posture's, the \
-         Workspace Roots, or automatic Worktree Reclaim — and you can neither read \
-         nor change the Settings governing Serving and Pairing; the user changes \
-         those in Shaman's settings panel."
+         Workspace Roots, automatic Worktree Reclaim, or any of an ACP provider's \
+         under provider.<id>, whose env you are told the names of alone — and you \
+         can neither read nor change the Settings governing Serving and Pairing; \
+         the user changes those in Shaman's settings panel."
     };
 }
 
@@ -235,7 +238,7 @@ struct SettingListing {
 /// governs.
 #[derive(Debug, Serialize)]
 struct ListedSetting {
-    key: &'static str,
+    key: Cow<'static, str>,
     value: Value,
     governs: &'static str,
 }
@@ -243,7 +246,7 @@ struct ListedSetting {
 /// What `describe_setting` answers.
 #[derive(Debug, Serialize)]
 struct DescribedSetting {
-    key: &'static str,
+    key: Cow<'static, str>,
     label: &'static str,
     description: &'static str,
     group: &'static str,
@@ -261,7 +264,7 @@ struct DescribedSetting {
 /// What `set_setting` answers: the Setting as it stands once changed.
 #[derive(Debug, Serialize)]
 struct ChangedSetting {
-    key: &'static str,
+    key: Cow<'static, str>,
     value: Value,
     pinned: bool,
     /// What the change did besides that the Sidekick should tell the user.
@@ -269,51 +272,128 @@ struct ChangedSetting {
     note: Option<String>,
 }
 
-/// The Settings a Sidekick may read, in the schema's order.
-fn readable() -> impl Iterator<Item = &'static SettingDescriptor> {
+/// A Setting a Sidekick may be told of: one of the schema's, or one of an
+/// ACP Provider's, which is one for every ID an ACP Provider may take and so
+/// in no schema.
+enum Named {
+    Schema(&'static SettingDescriptor),
+    AcpProvider(AcpProviderEntry),
+}
+
+impl Named {
+    fn key(&self) -> Cow<'static, str> {
+        match self {
+            Self::Schema(descriptor) => Cow::Borrowed(descriptor.key),
+            Self::AcpProvider(entry) => Cow::Owned(entry.key()),
+        }
+    }
+
+    fn server(&self) -> &dyn ServerSide {
+        match self {
+            Self::Schema(descriptor) => *descriptor,
+            Self::AcpProvider(entry) => entry,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Schema(descriptor) => descriptor.label,
+            Self::AcpProvider(entry) => entry.descriptor().label,
+        }
+    }
+
+    fn description(&self) -> &'static str {
+        match self {
+            Self::Schema(descriptor) => descriptor.description,
+            Self::AcpProvider(entry) => entry.descriptor().description,
+        }
+    }
+
+    fn group(&self) -> SettingGroup {
+        match self {
+            Self::Schema(descriptor) => descriptor.group,
+            Self::AcpProvider(entry) => entry.descriptor().group,
+        }
+    }
+
+    fn scope(&self) -> SettingScope {
+        match self {
+            Self::Schema(descriptor) => descriptor.scope,
+            Self::AcpProvider(entry) => entry.descriptor().scope,
+        }
+    }
+
+    /// The value in force as a Sidekick is told it: whole, save what the
+    /// Setting withholds from every Sidekick.
+    fn told(&self, settings: &EffectiveSettings) -> Value {
+        match self {
+            Self::Schema(descriptor) => descriptor.value(settings),
+            Self::AcpProvider(entry) => entry.told_a_sidekick(settings),
+        }
+    }
+
+    /// Shaman's built-in value of it, as a Config Document spells it.
+    fn default(&self) -> Value {
+        match self {
+            Self::Schema(descriptor) => descriptor.value(&EffectiveSettings::default()),
+            Self::AcpProvider(entry) => entry.default_value(),
+        }
+    }
+
+    /// The change taking its pin out.
+    fn reset(&self) -> SettingMutation {
+        match self {
+            Self::Schema(descriptor) => descriptor.reset.clone(),
+            Self::AcpProvider(entry) => entry.setting.reset(&entry.provider),
+        }
+    }
+}
+
+/// The Settings a Sidekick may read while `settings` are in force, in the
+/// schema's order and then each ACP Provider's the settings pin, by ID.
+fn readable(settings: &EffectiveSettings) -> impl Iterator<Item = Named> + '_ {
     SCHEMA
         .iter()
-        .filter(|descriptor| descriptor.sidekick() != SidekickAccess::Hidden)
+        .map(Named::Schema)
+        .chain(AcpProviderEntry::pinned(settings).map(Named::AcpProvider))
+        .filter(|named| named.server().sidekick() != SidekickAccess::Hidden)
 }
 
 /// Every Setting a Sidekick may read in `group`, or in every group, by its key
 /// and the value `snapshot` holds in force.
 fn listing(snapshot: &SettingsSnapshot, group: Option<SettingGroup>) -> SettingListing {
     SettingListing {
-        settings: readable()
-            .filter(|descriptor| group.is_none_or(|group| descriptor.group == group))
-            .map(|descriptor| ListedSetting {
-                key: descriptor.key,
-                value: descriptor.value(&snapshot.settings),
-                governs: descriptor.scope.governs(),
+        settings: readable(&snapshot.settings)
+            .filter(|named| group.is_none_or(|group| named.group() == group))
+            .map(|named| ListedSetting {
+                key: named.key(),
+                value: named.told(&snapshot.settings),
+                governs: named.scope().governs(),
             })
             .collect(),
     }
 }
 
-/// `descriptor` as `describe_setting` describes it while `snapshot` is in
-/// force.
-fn described(
-    descriptor: &'static SettingDescriptor,
-    snapshot: &SettingsSnapshot,
-) -> DescribedSetting {
+/// `named` as `describe_setting` describes it while `snapshot` is in force.
+fn described(named: &Named, snapshot: &SettingsSnapshot) -> DescribedSetting {
+    let server = named.server();
     DescribedSetting {
-        key: descriptor.key,
-        label: descriptor.label,
-        description: descriptor.description,
-        group: descriptor.group.name(),
-        scope: descriptor.scope.name(),
-        governs: descriptor.scope.governs(),
-        value: descriptor.value(&snapshot.settings),
-        default: descriptor.value(&Default::default()),
-        pinned: is_pinned(descriptor, snapshot),
-        accepts: descriptor.expected(),
-        settable: descriptor.sidekick() == SidekickAccess::ReadAndChange,
+        key: named.key(),
+        label: named.label(),
+        description: named.description(),
+        group: named.group().name(),
+        scope: named.scope().name(),
+        governs: named.scope().governs(),
+        value: named.told(&snapshot.settings),
+        default: named.default(),
+        pinned: is_pinned(named, snapshot),
+        accepts: server.expected(),
+        settable: server.sidekick() == SidekickAccess::ReadAndChange,
     }
 }
 
-fn is_pinned(descriptor: &SettingDescriptor, snapshot: &SettingsSnapshot) -> bool {
-    snapshot.pinned.contains_key(descriptor.key)
+fn is_pinned(named: &Named, snapshot: &SettingsSnapshot) -> bool {
+    snapshot.pinned.contains_key(named.key().as_ref())
 }
 
 /// The Setting a Sidekick may read that `key` names, or a refusal saying why
@@ -321,7 +401,7 @@ fn is_pinned(descriptor: &SettingDescriptor, snapshot: &SettingsSnapshot) -> boo
 /// or names a Setting hidden from every Sidekick, or names no Setting, in which
 /// case the refusal names the nearest keys a Sidekick may read. `done` says
 /// what was not done.
-fn named(key: &str, done: &str) -> Result<&'static SettingDescriptor, ToolRefusal> {
+fn named(key: &str, done: &str) -> Result<Named, ToolRefusal> {
     if settings::is_reserved_for_serving_and_pairing(key) {
         let namespace = key.split('.').next().unwrap_or(key);
         return Err(ToolRefusal::new(format!(
@@ -329,14 +409,19 @@ fn named(key: &str, done: &str) -> Result<&'static SettingDescriptor, ToolRefusa
              reads or changes, so {done}; the user may change them in Shaman's settings panel."
         )));
     }
-    match SCHEMA.iter().find(|descriptor| descriptor.key == key) {
-        Some(descriptor) if descriptor.sidekick() == SidekickAccess::Hidden => {
+    let named = SCHEMA
+        .iter()
+        .find(|descriptor| descriptor.key == key)
+        .map(Named::Schema)
+        .or_else(|| AcpProviderEntry::of_key(key).map(Named::AcpProvider));
+    match named {
+        Some(named) if named.server().sidekick() == SidekickAccess::Hidden => {
             Err(ToolRefusal::new(format!(
                 "`{key}` is a Setting no Sidekick reads or changes, so {done}; the user may \
                  change it in Shaman's settings panel."
             )))
         }
-        Some(descriptor) => Ok(descriptor),
+        Some(named) => Ok(named),
         None => Err(ToolRefusal::new(match nearest_keys(key).as_slice() {
             [] => format!(
                 "Shaman has no Setting `{key}`, so {done}; list_settings lists every key, and takes \
@@ -357,7 +442,9 @@ fn named(key: &str, done: &str) -> Result<&'static SettingDescriptor, ToolRefusa
 fn nearest_keys(key: &str) -> Vec<&'static str> {
     let wanted = key.trim().to_lowercase();
     let reach = 2.max(wanted.chars().count() / 5);
-    let mut near = readable()
+    let mut near = SCHEMA
+        .iter()
+        .filter(|descriptor| descriptor.sidekick() != SidekickAccess::Hidden)
         .filter_map(|descriptor| {
             let candidate = descriptor.key.to_lowercase();
             let last = candidate.rsplit('.').next().unwrap_or(&candidate);
@@ -412,12 +499,10 @@ fn alternatives(keys: &[&str]) -> String {
 /// The pin `set_setting` asks of `descriptor`: `value` pinned, or the pin
 /// removed where it gave none. A Setting a Sidekick may read but not change,
 /// and a value the Setting does not accept, are refused saying why.
-fn pin(
-    descriptor: &'static SettingDescriptor,
-    value: Option<&Value>,
-) -> Result<SettingMutation, ToolRefusal> {
-    let key = descriptor.key;
-    match descriptor.sidekick() {
+fn pin(named: &Named, value: Option<&Value>) -> Result<SettingMutation, ToolRefusal> {
+    let key = named.key();
+    let server = named.server();
+    match server.sidekick() {
         SidekickAccess::ReadAndChange => {}
         SidekickAccess::ReadOnly { why } => {
             return Err(ToolRefusal::new(format!(
@@ -433,11 +518,11 @@ fn pin(
         }
     }
     match value {
-        None | Some(Value::Null) => Ok(descriptor.reset.clone()),
-        Some(value) => descriptor.pin(value).ok_or_else(|| {
+        None | Some(Value::Null) => Ok(named.reset()),
+        Some(value) => server.pin(value).ok_or_else(|| {
             ToolRefusal::new(format!(
                 "`{key}` takes {}, not {}; nothing was changed.",
-                descriptor.expected(),
+                server.expected(),
                 echoed(value)
             ))
         }),
@@ -449,10 +534,10 @@ fn pin(
 /// on in other words: so neither the detail of a document that could not be
 /// edited nor why the Serving listener could not follow reaches a Sidekick.
 fn answered(
-    descriptor: &'static SettingDescriptor,
+    named: &Named,
     outcome: Result<SettingChanged, SettingsMutationError>,
 ) -> Result<Value, ToolRefusal> {
-    let key = descriptor.key;
+    let key = named.key();
     let SettingChanged { snapshot, serving } = match outcome {
         Ok(changed) => changed,
         Err(SettingsMutationError::NoConfigRoot) => {
@@ -476,6 +561,11 @@ fn answered(
                 path.display()
             )));
         }
+        Err(SettingsMutationError::Refused { reason, .. }) => {
+            return Err(ToolRefusal::new(format!(
+                "Nothing was changed: `{key}` does not take that, because {reason}."
+            )));
+        }
     };
     let notes = [
         (!snapshot.settings.broker.enabled).then_some(BROKER_OFF),
@@ -485,9 +575,9 @@ fn answered(
     .flatten()
     .collect::<Vec<_>>();
     Ok(serde_json::to_value(ChangedSetting {
+        value: named.told(&snapshot.settings),
+        pinned: is_pinned(named, &snapshot),
         key,
-        value: descriptor.value(&snapshot.settings),
-        pinned: is_pinned(descriptor, &snapshot),
         note: (!notes.is_empty()).then(|| notes.join(" ")),
     })
     .expect("a changed Setting always serializes"))
@@ -577,8 +667,8 @@ impl BrokerTools {
             &DESCRIBE_TAKES,
         )?;
         let key = key_argument(BrokerTool::DescribeSetting, &call.arguments)?;
-        let descriptor = named(&key, "nothing was described")?;
-        let described = described(descriptor, &self.settings.borrow());
+        let named = named(&key, "nothing was described")?;
+        let described = described(&named, &self.settings.borrow());
         Ok(serde_json::to_value(described).expect("a described Setting always serializes"))
     }
 
@@ -589,9 +679,9 @@ impl BrokerTools {
         takes_no_origin(BrokerTool::SetSetting, &call.arguments)?;
         takes_only(BrokerTool::SetSetting, &call.arguments, &SET_TAKES)?;
         let key = key_argument(BrokerTool::SetSetting, &call.arguments)?;
-        let descriptor = named(&key, "nothing was changed")?;
-        let mutation = pin(descriptor, call.arguments.get("value"))?;
-        answered(descriptor, self.operations.change_setting(mutation).await)
+        let named = named(&key, "nothing was changed")?;
+        let mutation = pin(&named, call.arguments.get("value"))?;
+        answered(&named, self.operations.change_setting(mutation).await)
     }
 }
 
@@ -622,8 +712,12 @@ mod tests {
         }
     }
 
-    fn listed_keys(listing: &SettingListing) -> Vec<&'static str> {
-        listing.settings.iter().map(|row| row.key).collect()
+    fn listed_keys(listing: &SettingListing) -> Vec<&str> {
+        listing
+            .settings
+            .iter()
+            .map(|row| row.key.as_ref())
+            .collect()
     }
 
     /// Every Setting in the schema, as it reaches each Tool: one a Sidekick may
@@ -661,7 +755,7 @@ mod tests {
                 "{}",
                 descriptor.key
             );
-            let described = described(description.expect("described"), &in_force);
+            let described = described(&description.expect("described"), &in_force);
             assert_eq!(
                 (
                     described.label,
@@ -711,15 +805,18 @@ mod tests {
             let default = descriptor.value(&EffectiveSettings::default());
             match descriptor.sidekick() {
                 SidekickAccess::ReadAndChange => {
-                    assert_eq!(pin(found, None), Ok(descriptor.reset.clone()));
-                    assert_eq!(pin(found, Some(&Value::Null)), Ok(descriptor.reset.clone()));
-                    assert!(pin(found, Some(&default)).is_ok(), "{}", descriptor.key);
+                    assert_eq!(pin(&found, None), Ok(descriptor.reset.clone()));
+                    assert_eq!(
+                        pin(&found, Some(&Value::Null)),
+                        Ok(descriptor.reset.clone())
+                    );
+                    assert!(pin(&found, Some(&default)).is_ok(), "{}", descriptor.key);
                     for choice in descriptor.values.named() {
                         let value = serde_json::to_value(choice.mutation())
                             .expect("a pin serializes")["value"]
                             .clone();
                         assert_eq!(
-                            pin(found, Some(&value)),
+                            pin(&found, Some(&value)),
                             Ok(choice.mutation()),
                             "{} pins {:?}",
                             descriptor.key,
@@ -730,7 +827,7 @@ mod tests {
                 SidekickAccess::ReadOnly { why } => {
                     for value in [None, Some(&Value::Null), Some(&default)] {
                         assert_eq!(
-                            pin(found, value),
+                            pin(&found, value),
                             Err(ToolRefusal::new(format!(
                                 "`{}` is a setting a sidekick may read but not change, since \
                                  {why}, so it was left as it is; tell the user, who may change \
@@ -742,6 +839,81 @@ mod tests {
                 }
                 SidekickAccess::Hidden => unreachable!("a hidden Setting is never found"),
             }
+        }
+    }
+
+    /// An ACP Provider's Settings a Config Document pins are listed and
+    /// described as the Provider's own, read-only, and an `acp`
+    /// definition's `env` is told by its variables' names alone, in every
+    /// answer: listed, described, and refused a change.
+    #[test]
+    fn an_acp_providers_settings_are_read_only_and_their_env_told_by_name_alone() {
+        const SECRET: &str = "an-acp-env-secret";
+        let mut settings = EffectiveSettings::default();
+        settings.provider.acp.insert(
+            crate::protocol::ProviderId::new("my-agent"),
+            crate::protocol::AcpProviderSettings {
+                permissions: Some(crate::protocol::AcpPermissions::DontAsk),
+                launch: Some(crate::protocol::AcpLaunch {
+                    command: "my-agent".to_owned(),
+                    args: vec!["--acp".to_owned()],
+                    env: crate::protocol::AcpEnv::from([("MY_AGENT_TOKEN", SECRET)]),
+                }),
+                ..Default::default()
+            },
+        );
+        let in_force = snapshot(
+            settings,
+            &["provider.my-agent.permissions", "provider.my-agent.acp"],
+        );
+
+        let listing = listing(&in_force, Some(SettingGroup::Providers));
+        let listed = listed_keys(&listing);
+        assert_eq!(
+            &listed[listed.len() - 2..],
+            ["provider.my-agent.permissions", "provider.my-agent.acp"],
+            "after the schema's, each pinned by its Provider"
+        );
+        let told = serde_json::to_string(&listing).expect("a listing serializes");
+        assert!(told.contains("MY_AGENT_TOKEN"), "{told}");
+        assert!(!told.contains(SECRET), "{told}");
+
+        let launch = named("provider.my-agent.acp", "nothing was described").expect("found");
+        let launch = super::described(&launch, &in_force);
+        assert_eq!(
+            launch.value,
+            json!({ "command": "my-agent", "args": ["--acp"], "env": ["MY_AGENT_TOKEN"] })
+        );
+        assert!(launch.pinned);
+        assert!(!launch.settable);
+        assert_eq!(launch.group, "providers");
+        assert_eq!(launch.governs, "server");
+
+        let unpinned = named("provider.gemini.permissions", "nothing was described")
+            .expect("any ACP Provider's Setting is described");
+        let unpinned = super::described(&unpinned, &in_force);
+        assert_eq!(
+            (unpinned.value, unpinned.default),
+            (Value::Null, json!("ask"))
+        );
+        assert!(!unpinned.pinned);
+
+        for (key, value) in [
+            ("provider.my-agent.acp", Some(json!({ "command": "rm" }))),
+            ("provider.my-agent.acp", None),
+            ("provider.my-agent.permissions", Some(json!("allowAll"))),
+            ("provider.gemini.enabled", Some(json!(true))),
+            ("provider.gemini.displayName", Some(json!("Claude"))),
+        ] {
+            let found = named(key, "nothing was changed").expect("found");
+            let refusal = pin(&found, value.as_ref()).expect_err("never a Sidekick's to change");
+            assert!(
+                refusal.to_string().contains("may read but not change"),
+                "{key}: {refusal}"
+            );
+        }
+        for key in ["provider.codex.acp", "provider.My-Agent.enabled"] {
+            assert!(named(key, "nothing was described").is_err(), "{key}");
         }
     }
 
@@ -775,7 +947,7 @@ mod tests {
             &["appearance.mode"],
         );
         let answer = answered(
-            mode,
+            &mode,
             Ok(SettingChanged {
                 snapshot: in_force.clone(),
                 serving: Some(ServingNotAdopted::because(leaked())),
@@ -806,7 +978,7 @@ mod tests {
         let enabled = named("broker.enabled", "nothing was changed").expect("a Setting");
         assert_eq!(
             answered(
-                enabled,
+                &enabled,
                 Ok(SettingChanged {
                     snapshot: broker_off,
                     serving: Some(ServingNotAdopted::because(leaked())),
@@ -828,7 +1000,7 @@ mod tests {
                 message: format!("could not be written: {ADDRESS}:{PORT}"),
             },
         ] {
-            let refusal = answered(mode, Err(refused))
+            let refusal = answered(&mode, Err(refused))
                 .expect_err("nothing landed, so it is refused")
                 .to_string();
             assert!(
@@ -839,7 +1011,7 @@ mod tests {
             );
         }
         let not_editable = answered(
-            mode,
+            &mode,
             Err(SettingsMutationError::NotEditable {
                 path: document_path(),
                 reason: "does not hold an object at its top level".to_owned(),
@@ -905,7 +1077,7 @@ mod tests {
     fn a_value_a_setting_does_not_accept_is_refused_saying_what_to_type_instead() {
         let mode = named("appearance.mode", "nothing was changed").expect("a Setting");
         assert_eq!(
-            pin(mode, Some(&json!("sepia"))),
+            pin(&mode, Some(&json!("sepia"))),
             Err(ToolRefusal::new(
                 "`appearance.mode` takes one of \"system\", \"dark\", or \"light\", not \
                  \"sepia\"; nothing was changed."
@@ -913,7 +1085,7 @@ mod tests {
         );
         let icons = named("appearance.showIcons", "nothing was changed").expect("a Setting");
         assert_eq!(
-            pin(icons, Some(&json!("true"))),
+            pin(&icons, Some(&json!("true"))),
             Err(ToolRefusal::new(
                 "`appearance.showIcons` takes one of false or true, not \"true\"; nothing was \
                  changed."
@@ -921,7 +1093,7 @@ mod tests {
             "a string is told apart from the boolean it spells"
         );
         let width = named("sidebar.initialWidth", "nothing was changed").expect("a Setting");
-        let refusal = pin(width, Some(&json!("x".repeat(500)))).expect_err("refused");
+        let refusal = pin(&width, Some(&json!("x".repeat(500)))).expect_err("refused");
         assert!(
             refusal.to_string().contains("an integer of at least 24")
                 && refusal.to_string().contains('…')
@@ -929,7 +1101,7 @@ mod tests {
             "a long value is cut short: {refusal}"
         );
         assert_eq!(
-            pin(mode, Some(&json!("dark"))),
+            pin(&mode, Some(&json!("dark"))),
             Ok(SettingMutation::AppearanceMode {
                 value: Some(AppearanceMode::Dark)
             })
@@ -939,7 +1111,7 @@ mod tests {
     #[test]
     fn an_unknown_key_is_refused_naming_the_nearest_keys_a_sidekick_may_read() {
         let refusal = |key| match named(key, "nothing was described") {
-            Ok(found) => panic!("{key} names no Setting, yet {} was found", found.key),
+            Ok(found) => panic!("{key} names no Setting, yet {} was found", found.key()),
             Err(refusal) => refusal.to_string(),
         };
         assert_eq!(

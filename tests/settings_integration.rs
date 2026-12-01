@@ -7,10 +7,10 @@ use crate::support::deadlines::PROGRESS_DEADLINE;
 use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig, ManagedEvent},
     protocol::{
-        AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim, AutoSettle,
+        AcpPermissions, AgentSelection, AppearanceMode, AsideVisibility, AutoReclaim, AutoSettle,
         ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode, CommandAutoExpand,
         CopilotPermissions, DerivationErrand, FoldPosture, GroupPosture, ModelId,
-        NotificationEvents, PenaltyThreshold, ProviderId, ReasoningSummaryDetail,
+        NotificationEvents, PenaltyThreshold, ProviderId, ProviderSource, ReasoningSummaryDetail,
         ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth, SettingMutation,
         SettingsDiagnosticSeverity, SettingsSnapshot, SidebarRowDensity, SidebarScope,
         SidebarVisibility, ToolCallVisibility,
@@ -3445,7 +3445,8 @@ async fn a_mistyped_enablement_is_diagnosed_with_unquoted_booleans_and_ignored_a
             "provider": {
                 "codex": { "enabled": "no" },
                 "copilot": { "enabled": false },
-                "gemini": { "enabled": false }
+                "gemini": { "enabled": false },
+                "Gemini CLI": { "enabled": false }
             }
         }"#,
     )
@@ -3469,7 +3470,11 @@ async fn a_mistyped_enablement_is_diagnosed_with_unquoted_booleans_and_ignored_a
         !snapshot.settings.provider.copilot.enabled,
         "one mistake does not void the rest of the document"
     );
-    assert_eq!(snapshot.pinned_keys(), ["provider.copilot.enabled"]);
+    assert_eq!(
+        snapshot.pinned_keys(),
+        ["provider.copilot.enabled", "provider.gemini.enabled"],
+        "a pin of an ACP provider nothing here installs is taken quietly, as an inert pin"
+    );
 
     let diagnostics: Vec<_> = snapshot
         .diagnostics
@@ -3495,8 +3500,8 @@ async fn a_mistyped_enablement_is_diagnosed_with_unquoted_booleans_and_ignored_a
         "a boolean is not spelled as a quoted string, got {codex_message:?}"
     );
     assert_eq!(
-        *gemini_key, "provider.gemini",
-        "a provider that does not exist is visible rather than silent"
+        *gemini_key, "provider.Gemini CLI",
+        "an ID no provider may take is visible rather than silent"
     );
 
     server.shutdown().await.expect("shut down server");
@@ -3973,6 +3978,116 @@ async fn a_config_root_that_cannot_be_searched_is_an_error_and_takes_no_change()
         document,
         "and nothing was written"
     );
+}
+
+/// An ACP Provider's Settings written by any hand but this Server's — an
+/// Agent's among them — wait for the next start (ADR-0067): neither a look nor
+/// a change of anything else defines, enables or loosens one, and the reader
+/// is told of each key by name. A change from a Client of that very key puts
+/// it in force, written into the document beside the rest.
+#[tokio::test]
+async fn an_outside_edit_of_an_acp_provider_waits_for_the_next_start() {
+    const SECRET: &str = "an-acp-env-secret";
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    let document = config_dir.path().join("shaman.jsonc");
+    let channel = "settings-acp-another-hand";
+    let spawn = || {
+        server::spawn_with_timings(
+            ServerConfig::new(state_dir.path(), channel)
+                .expect("configure server")
+                .with_config_dir(config_dir.path()),
+            shaman::server::ServerTimings::default()
+                .with_config_document_check_interval(std::time::Duration::from_millis(5)),
+        )
+    };
+    let server = spawn().await.expect("spawn server");
+    let (mut client, opening) = attach(state_dir.path(), channel).await;
+    assert_eq!(opening.settings.provider.acp.len(), 0);
+
+    std::fs::write(
+        &document,
+        format!(
+            r#"{{ "provider": {{
+                 "gemini": {{ "enabled": true, "permissions": "allowAll" }},
+                 "my-agent": {{ "acp": {{ "command": "my-agent", "env": {{ "TOKEN": "{SECRET}" }} }} }}
+               }} }}"#
+        ),
+    )
+    .expect("write the config document");
+    let told = next_snapshot(&mut client).await;
+    assert_eq!(told.settings, opening.settings, "nothing moved");
+    assert_eq!(
+        told.diagnostics
+            .iter()
+            .map(|diagnostic| {
+                assert_eq!(diagnostic.severity, SettingsDiagnosticSeverity::AtNextStart);
+                assert!(!diagnostic.message.contains(SECRET), "{diagnostic:?}");
+                diagnostic.key.as_deref().expect("a key")
+            })
+            .collect::<Vec<_>>(),
+        [
+            "provider.gemini.enabled",
+            "provider.gemini.permissions",
+            "provider.my-agent.acp",
+        ]
+    );
+    let unrelated = client
+        .mutate_setting(SettingMutation::AppearanceMode {
+            value: Some(AppearanceMode::Dark),
+        })
+        .await
+        .expect("change another setting");
+    assert_eq!(
+        unrelated.settings.provider.acp.len(),
+        0,
+        "a change of another setting adopts none of the edit"
+    );
+
+    let won = client
+        .mutate_setting(SettingMutation::ProviderAcpPermissions {
+            provider: ProviderId::new("gemini"),
+            value: Some(AcpPermissions::DontAsk),
+        })
+        .await
+        .expect("change the very setting");
+    assert_eq!(
+        won.settings.acp_permissions(&ProviderId::new("gemini")),
+        AcpPermissions::DontAsk
+    );
+    assert!(
+        won.settings
+            .acp_provider(&ProviderId::new("my-agent"))
+            .is_none(),
+        "and still nothing else"
+    );
+    let on_disk = std::fs::read_to_string(&document).expect("read the config document");
+    assert!(
+        on_disk.contains("\"permissions\": \"dontAsk\"") && on_disk.contains(SECRET),
+        "the change is written beside the edit: {on_disk}"
+    );
+    drop(client);
+    server.shutdown().await.expect("shut down server");
+
+    let server = spawn().await.expect("spawn server again");
+    let (client, started) = attach(state_dir.path(), channel).await;
+    assert_eq!(started.diagnostics, []);
+    assert!(
+        started
+            .settings
+            .provider_enabled_from(&ProviderId::new("gemini"), ProviderSource::AutoDetected),
+        "the next start takes the document whole"
+    );
+    assert_eq!(
+        started
+            .settings
+            .acp_provider(&ProviderId::new("my-agent"))
+            .and_then(|pinned| pinned.launch.as_ref())
+            .map(|launch| launch.command.as_str()),
+        Some("my-agent")
+    );
+    drop(client);
+    server.shutdown().await.expect("shut down server");
 }
 
 /// An edit of a Config Document by anything but this Server takes effect at the

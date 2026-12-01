@@ -15,6 +15,12 @@
 //! stands, and every ignore becomes a diagnostic naming the file, the key path,
 //! and the reason.
 //!
+//! Beside the schema's Settings, the loader reads what a document pins under
+//! `provider.<id>` for any ID an ACP Provider may take (ADR-0091), whether or
+//! not this machine has that Provider: [`AcpProviderEntry`] declares what the
+//! Server needs of each of those Settings, as `server_declaration` does of the
+//! schema's.
+//!
 //! The Server also spells every value in force as a Config Document would,
 //! takes a value spelled so back as a typed pin, and has every Setting declare
 //! what a Sidekick may do with it, so the Broker's Settings Tools read all of
@@ -31,6 +37,7 @@
 //! key.
 
 use std::{
+    borrow::Cow,
     fmt, fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -41,7 +48,9 @@ use jsonc_parser::{
     ParseOptions,
     cst::{CstInputValue, CstNode, CstObject, CstRootNode},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+mod acp_providers;
 
 /// The table and the group every Setting keeps company with, as the TUI's
 /// rendering tests name them here.
@@ -49,13 +58,16 @@ pub use crate::protocol::settings::{SCHEMA, SettingGroup};
 use crate::protocol::{
     AgentSelection, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
     CopilotPermissions, DerivationErrand, EffectiveSettings, ModelId, ModelOptionChoiceId,
-    ModelOptionId, ModelOptionSelection, ModelOptionValue, ProviderId, SettingMutation,
-    SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot, holdable_relay_addresses,
+    ModelOptionId, ModelOptionSelection, ModelOptionValue, NATIVE_PROVIDER_IDS, ProviderId,
+    SettingMutation, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
+    holdable_relay_addresses,
     settings::{
-        MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST, SettingChoice,
-        SettingDescriptor, SettingValues, TextListSettingChoice, WORKSPACE_ROOTS_LIST, keys::*,
+        AcpProviderSetting, MINIMUM_BROKER_CAP, MINIMUM_SIDE_COLUMN_WIDTH, SERVING_RELAYS_LIST,
+        SettingChoice, SettingDescriptor, SettingValues, TextListSettingChoice,
+        WORKSPACE_ROOTS_LIST, keys::*,
     },
 };
+pub use acp_providers::AcpProviderEntry;
 
 /// The Config Document Shaman prefers when both accepted names exist.
 pub const PRIMARY_CONFIG_FILE: &str = "shaman.jsonc";
@@ -507,6 +519,14 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        // An ACP Provider's Settings are one for every ID an ACP Provider may
+        // take, so none is in the schema; `acp_providers` declares them.
+        SettingMutation::ProviderAcpEnabled { .. }
+        | SettingMutation::ProviderAcpDisplayName { .. }
+        | SettingMutation::ProviderAcpPermissions { .. }
+        | SettingMutation::ProviderAcpLaunch { .. } => {
+            unreachable!("no Setting of the schema resets through an ACP provider's")
+        }
         SettingMutation::ServingEnabled { .. } => ServerDeclaration {
             sidekick: SidekickAccess::Hidden,
             outside_edit: OutsideEdit::AtNextStart,
@@ -947,13 +967,19 @@ impl ConfigDocuments {
         let Some(root) = self.root.as_deref() else {
             return Err(SettingsMutationError::NoConfigRoot);
         };
+        let (key, value) = pin_for(mutation);
+        if let Some(reason) = acp_providers::refusal(mutation) {
+            return Err(SettingsMutationError::Refused {
+                key: key.into_owned(),
+                reason,
+            });
+        }
         let _writer = self
             .writer
             .lock()
             .expect("Config document writer lock is not poisoned");
-        let (key, value) = pin_for(mutation);
-        write_pin(root, key, value.as_ref())?;
-        Ok(next_in_force(in_force, load(Some(root)), Some(key)))
+        write_pin(root, &key, value.as_ref())?;
+        Ok(next_in_force(in_force, load(Some(root)), Some(&key)))
     }
 }
 
@@ -1044,7 +1070,7 @@ fn next_in_force(
         };
     }
     let mut next = SettingsSnapshot {
-        diagnostics: said.diagnostics,
+        diagnostics: said.diagnostics.clone(),
         ..in_force.clone()
     };
     for descriptor in SCHEMA {
@@ -1073,14 +1099,18 @@ fn next_in_force(
                 severity: SettingsDiagnosticSeverity::AtNextStart,
                 file: document.clone(),
                 key: Some(descriptor.key.to_owned()),
-                message: "says something other than the value in force, and takes effect at the \
-                          next start"
-                    .to_owned(),
+                message: AT_NEXT_START.to_owned(),
             });
         }
     }
+    acp_providers::next_in_force(in_force, &said, changed, &mut next);
     next
 }
+
+/// What a diagnostic says of a key a Config Document says something else of
+/// than what is in force, which never names either value.
+const AT_NEXT_START: &str =
+    "says something other than the value in force, and takes effect at the next start";
 
 /// Why a typed mutation could not reach the Config Document.
 #[derive(Debug)]
@@ -1093,6 +1123,10 @@ pub enum SettingsMutationError {
     NotEditable { path: PathBuf, reason: String },
     /// The filesystem refused the read or the write the edit needed.
     Io { path: PathBuf, message: String },
+    /// The change pins what the loader would not read back: an ACP
+    /// Provider's Setting for an ID no ACP Provider may take, or a value it
+    /// does not accept. `reason` follows "because" and names no value.
+    Refused { key: String, reason: String },
 }
 
 impl fmt::Display for SettingsMutationError {
@@ -1108,21 +1142,34 @@ impl fmt::Display for SettingsMutationError {
             Self::Io { path, message } => {
                 write!(formatter, "Config document {path:?} {message}")
             }
+            Self::Refused { key, reason } => {
+                write!(formatter, "{key} was not changed, because {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for SettingsMutationError {}
 
-/// The Setting a mutation targets, spelled as the schema's dotted key, and the
-/// JSON that pins it — `None` to remove the pin.
-fn pin_for(mutation: &SettingMutation) -> (&'static str, Option<Value>) {
+/// The Setting a mutation targets, spelled as its dotted key, and the JSON
+/// that pins it — `None` to remove the pin.
+fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
     fn pinned<T: serde::Serialize>(value: &Option<T>) -> Option<Value> {
         value
             .as_ref()
             .map(|value| serde_json::to_value(value).expect("Setting values always serialize"))
     }
-    match mutation {
+    if let Some((setting, provider)) = AcpProviderSetting::of_mutation(mutation) {
+        let value = match mutation {
+            SettingMutation::ProviderAcpEnabled { value, .. } => pinned(value),
+            SettingMutation::ProviderAcpDisplayName { value, .. } => pinned(value),
+            SettingMutation::ProviderAcpPermissions { value, .. } => pinned(value),
+            SettingMutation::ProviderAcpLaunch { value, .. } => pinned(value),
+            _ => unreachable!("an ACP provider's Setting pins through its own mutation"),
+        };
+        return (Cow::Owned(setting.key(provider)), value);
+    }
+    let (key, value) = match mutation {
         SettingMutation::TextSelectionCopy { value } => (TEXT_SELECTION_COPY, pinned(value)),
         SettingMutation::TextSelectionPlainText { value } => {
             (TEXT_SELECTION_PLAIN_TEXT, pinned(value))
@@ -1218,7 +1265,14 @@ fn pin_for(mutation: &SettingMutation) -> (&'static str, Option<Value>) {
         SettingMutation::CompactionScheduledSessions { value } => {
             (COMPACTION_SCHEDULED_SESSIONS, pinned(value))
         }
-    }
+        SettingMutation::ProviderAcpEnabled { .. }
+        | SettingMutation::ProviderAcpDisplayName { .. }
+        | SettingMutation::ProviderAcpPermissions { .. }
+        | SettingMutation::ProviderAcpLaunch { .. } => {
+            unreachable!("an ACP provider's Setting is keyed above")
+        }
+    };
+    (Cow::Borrowed(key), value)
 }
 
 /// Reads the winning Config Document, edits it, and writes it back. Parsing,
@@ -1321,12 +1375,7 @@ fn edited_document(
         groups.push((holder, group, object.clone()));
     }
     match value {
-        Some(value) => match object.get(name) {
-            Some(property) => property.set_value(input_value(value)),
-            None => {
-                object.append(name, input_value(value));
-            }
-        },
+        Some(value) => write_property(&object, name, value),
         None => {
             let Some(property) = object.get(name) else {
                 return Ok(text.to_owned());
@@ -1349,6 +1398,38 @@ fn edited_document(
         }
     }
     Ok(document.to_string())
+}
+
+/// Writes `value` as the property `name` of `object`. An object written over
+/// an object is written member by member, so whatever the author wrote
+/// within it that the value keeps — a comment beside an `env` variable, say —
+/// stays as they wrote it.
+fn write_property(object: &CstObject, name: &str, value: &Value) {
+    let Some(property) = object.get(name) else {
+        object.append(name, input_value(value));
+        return;
+    };
+    match (value, property.object_value()) {
+        (Value::Object(members), Some(written)) => write_members(&written, members),
+        _ => property.set_value(input_value(value)),
+    }
+}
+
+/// Makes `object` hold `members` and nothing else, as [`write_property`]
+/// writes each.
+fn write_members(object: &CstObject, members: &Map<String, Value>) {
+    for property in object.properties() {
+        if property
+            .name()
+            .and_then(|name| name.decoded_value().ok())
+            .is_none_or(|name| !members.contains_key(&name))
+        {
+            property.remove();
+        }
+    }
+    for (name, value) in members {
+        write_property(object, name, value);
+    }
 }
 
 fn input_value(value: &Value) -> CstInputValue {
@@ -1583,6 +1664,22 @@ fn apply_key(
             file: path.to_path_buf(),
             key: Some(key),
             message: "ignored because settings nest as objects, not dotted names".to_owned(),
+        });
+        return;
+    }
+    // Beneath `provider`, an ID no Native Provider has is an ACP Provider's,
+    // whatever it is, so the entry is told of as one; and a Native Provider's
+    // ID is reserved to it, so an ACP Provider defined under one is refused.
+    if prefix == PROVIDER && !NATIVE_PROVIDER_IDS.contains(&name) {
+        acp_providers::apply_entry(path, name, value, snapshot);
+        return;
+    }
+    if acp_providers::is_reserved_definition(&key) {
+        snapshot.diagnostics.push(SettingsDiagnostic {
+            severity: SettingsDiagnosticSeverity::Warning,
+            file: path.to_path_buf(),
+            key: Some(key),
+            message: acp_providers::RESERVED_DEFINITION.to_owned(),
         });
         return;
     }
@@ -2235,7 +2332,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} refuses its own default {value}", descriptor.key));
             assert_eq!(
                 pin_for(&pin),
-                (descriptor.key, Some(value.clone())),
+                (Cow::Borrowed(descriptor.key), Some(value.clone())),
                 "{} pins its default as it reads",
                 descriptor.key
             );

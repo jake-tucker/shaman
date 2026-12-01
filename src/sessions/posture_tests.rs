@@ -504,9 +504,21 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
         "a spawner with no posture leaves the child its own Provider's Setting"
     );
     assert_eq!(
-        spawned(Some(spawner), "gemini"),
+        spawned(Some(spawner.clone()), "gemini"),
+        Some(SessionApprovalPosture {
+            value: ApprovalPosture::Acp {
+                provider_id: ProviderId::new("gemini"),
+                permissions: crate::protocol::AcpPermissions::Ask,
+            },
+            pinned: true,
+            application: ApprovalPostureApplication::Applied,
+        }),
+        "on an ACP Provider it is the ACP column's value at auto's level"
+    );
+    assert_eq!(
+        spawned(Some(spawner), "Not A Provider"),
         None,
-        "and a Provider with no native posture Shaman can name holds none"
+        "and a Provider with no posture Shaman can name holds none"
     );
 }
 

@@ -85,6 +85,13 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
+    /// The group every Provider's Settings are keyed under, an ACP
+    /// Provider's as `provider.<id>.<name>`.
+    pub const PROVIDER: &str = "provider";
+    pub const ACP_PROVIDER_ENABLED: &str = "enabled";
+    pub const ACP_PROVIDER_DISPLAY_NAME: &str = "displayName";
+    pub const ACP_PROVIDER_PERMISSIONS: &str = "permissions";
+    pub const ACP_PROVIDER_LAUNCH: &str = "acp";
 }
 
 /// Which company a Setting keeps in the settings panel, which is the whole of
@@ -947,6 +954,18 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
             SettingMutation::ProviderClaudePermissionMode {
                 value: Some(settings.provider.claude.permission_mode),
             }
+        }
+        SettingMutation::ProviderAcpEnabled { provider, .. } => {
+            AcpProviderSetting::Enabled.in_force(provider, settings)
+        }
+        SettingMutation::ProviderAcpDisplayName { provider, .. } => {
+            AcpProviderSetting::DisplayName.in_force(provider, settings)
+        }
+        SettingMutation::ProviderAcpPermissions { provider, .. } => {
+            AcpProviderSetting::Permissions.in_force(provider, settings)
+        }
+        SettingMutation::ProviderAcpLaunch { provider, .. } => {
+            AcpProviderSetting::Launch.in_force(provider, settings)
         }
         SettingMutation::ServingEnabled { .. } => SettingMutation::ServingEnabled {
             value: Some(settings.serving.enabled),
@@ -2247,12 +2266,274 @@ pub fn provider_settings(provider: &ProviderId) -> Vec<&'static SettingDescripto
         .collect()
 }
 
+/// One of the Settings each ACP Provider takes under `provider.<id>`
+/// (ADR-0091). Unlike a Setting of [`SCHEMA`], it is one for every ID an ACP
+/// Provider may take, and what it holds is the pin alone: whether an ACP
+/// Provider is enabled where nothing pins it is its source's to say, so no
+/// built-in default stands in for one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcpProviderSetting {
+    /// Whether the Provider is on.
+    Enabled,
+    /// The name it is shown by.
+    DisplayName,
+    /// Its Approval Posture.
+    Permissions,
+    /// How it is started, for one the user defines by hand.
+    Launch,
+}
+
+/// What a Client reads of an [`AcpProviderSetting`], as a
+/// [`SettingDescriptor`] says it of a Setting of [`SCHEMA`]. The Server
+/// declares what else it needs of each beside it, by the Setting.
+pub struct AcpProviderSettingDescriptor {
+    pub setting: AcpProviderSetting,
+    /// What a Config Document calls it beneath `provider.<id>`.
+    pub name: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    /// Which tab of the settings panel presents it: every one of them is
+    /// a Provider's.
+    pub group: SettingGroup,
+    pub scope: SettingScope,
+}
+
+/// Every Setting an ACP Provider takes, in the order a surface lists them.
+pub const ACP_PROVIDER_SCHEMA: &[AcpProviderSettingDescriptor] = &[
+    AcpProviderSettingDescriptor {
+        setting: AcpProviderSetting::Enabled,
+        name: ACP_PROVIDER_ENABLED,
+        label: "Enabled",
+        description: "Whether Shaman starts this provider and offers its models; on for one you \
+                      installed or defined, off for one Shaman only found",
+        group: SettingGroup::Providers,
+        scope: SettingScope::Server,
+    },
+    AcpProviderSettingDescriptor {
+        setting: AcpProviderSetting::DisplayName,
+        name: ACP_PROVIDER_DISPLAY_NAME,
+        label: "Display name",
+        description: "The name this provider is shown by, over the one it comes with",
+        group: SettingGroup::Providers,
+        scope: SettingScope::Server,
+    },
+    AcpProviderSettingDescriptor {
+        setting: AcpProviderSetting::Permissions,
+        name: ACP_PROVIDER_PERMISSIONS,
+        label: "Permissions",
+        description: "What Shaman answers when this provider asks permission for a tool use",
+        group: SettingGroup::Providers,
+        scope: SettingScope::Server,
+    },
+    AcpProviderSettingDescriptor {
+        setting: AcpProviderSetting::Launch,
+        name: ACP_PROVIDER_LAUNCH,
+        label: "Command",
+        description: "How Shaman starts a provider you define by hand: a command, its arguments, \
+                      and variables laid over the server's environment",
+        group: SettingGroup::Providers,
+        scope: SettingScope::Server,
+    },
+];
+
+impl AcpProviderSetting {
+    /// Every one, in the order a surface lists them.
+    pub const ALL: [Self; 4] = [
+        Self::Enabled,
+        Self::DisplayName,
+        Self::Permissions,
+        Self::Launch,
+    ];
+
+    /// What a Client reads of this Setting.
+    pub fn descriptor(self) -> &'static AcpProviderSettingDescriptor {
+        ACP_PROVIDER_SCHEMA
+            .iter()
+            .find(|descriptor| descriptor.setting == self)
+            .expect("every ACP provider setting is declared")
+    }
+
+    /// What a Config Document calls it beneath `provider.<id>`.
+    pub fn name(self) -> &'static str {
+        self.descriptor().name
+    }
+
+    /// The Setting a Config Document calls `name` beneath `provider.<id>`.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|setting| setting.name() == name)
+    }
+
+    /// Its dotted key for the ACP Provider `provider`.
+    pub fn key(self, provider: &ProviderId) -> String {
+        format!("{PROVIDER}.{provider}.{}", self.name())
+    }
+
+    /// The Setting `key` names and the ACP Provider it is of, where it is
+    /// one: `provider.<id>.<name>`, with an ID an ACP Provider may take.
+    pub fn of_key(key: &str) -> Option<(Self, ProviderId)> {
+        let rest = key.strip_prefix(PROVIDER)?.strip_prefix('.')?;
+        let (id, name) = rest.split_once('.')?;
+        if ProviderId::acp_refusal(id).is_some() {
+            return None;
+        }
+        Some((Self::named(name)?, ProviderId::new(id)))
+    }
+
+    /// The change that takes its pin out for `provider`.
+    pub fn reset(self, provider: &ProviderId) -> SettingMutation {
+        let provider = provider.clone();
+        match self {
+            Self::Enabled => SettingMutation::ProviderAcpEnabled {
+                provider,
+                value: None,
+            },
+            Self::DisplayName => SettingMutation::ProviderAcpDisplayName {
+                provider,
+                value: None,
+            },
+            Self::Permissions => SettingMutation::ProviderAcpPermissions {
+                provider,
+                value: None,
+            },
+            Self::Launch => SettingMutation::ProviderAcpLaunch {
+                provider,
+                value: None,
+            },
+        }
+    }
+
+    /// The change pinning it for `provider` exactly where `settings` have
+    /// it, which is no pin where they hold none.
+    pub fn in_force(self, provider: &ProviderId, settings: &EffectiveSettings) -> SettingMutation {
+        let pinned = settings.acp_provider(provider);
+        let provider = provider.clone();
+        match self {
+            Self::Enabled => SettingMutation::ProviderAcpEnabled {
+                provider,
+                value: pinned.and_then(|pinned| pinned.enabled),
+            },
+            Self::DisplayName => SettingMutation::ProviderAcpDisplayName {
+                provider,
+                value: pinned.and_then(|pinned| pinned.display_name.clone()),
+            },
+            Self::Permissions => SettingMutation::ProviderAcpPermissions {
+                provider,
+                value: pinned.and_then(|pinned| pinned.permissions),
+            },
+            Self::Launch => SettingMutation::ProviderAcpLaunch {
+                provider,
+                value: pinned.and_then(|pinned| pinned.launch.clone()),
+            },
+        }
+    }
+
+    /// The Setting a change pins and the ACP Provider it is of, where the
+    /// change is of one.
+    pub fn of_mutation(mutation: &SettingMutation) -> Option<(Self, &ProviderId)> {
+        match mutation {
+            SettingMutation::ProviderAcpEnabled { provider, .. } => Some((Self::Enabled, provider)),
+            SettingMutation::ProviderAcpDisplayName { provider, .. } => {
+                Some((Self::DisplayName, provider))
+            }
+            SettingMutation::ProviderAcpPermissions { provider, .. } => {
+                Some((Self::Permissions, provider))
+            }
+            SettingMutation::ProviderAcpLaunch { provider, .. } => Some((Self::Launch, provider)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::mem::discriminant;
 
     use super::*;
-    use crate::{ApprovalPosture, ClientKind};
+    use crate::{AcpPermissions, ApprovalPosture, ClientKind};
+
+    /// An ACP Provider's Setting is named by its key alone, for any ID an
+    /// ACP Provider may take, and never for a Native Provider's.
+    #[test]
+    fn an_acp_provider_setting_is_named_by_its_key_for_an_acp_provider_alone() {
+        let gemini = ProviderId::new("gemini");
+        for setting in AcpProviderSetting::ALL {
+            let key = setting.key(&gemini);
+            assert_eq!(
+                AcpProviderSetting::of_key(&key),
+                Some((setting, gemini.clone()))
+            );
+            assert_eq!(
+                AcpProviderSetting::of_mutation(&setting.reset(&gemini)),
+                Some((setting, &gemini))
+            );
+            assert_eq!(
+                setting.in_force(&gemini, &EffectiveSettings::default()),
+                setting.reset(&gemini),
+                "nothing pinned is in force as no pin"
+            );
+        }
+        assert_eq!(
+            AcpProviderSetting::of_key("provider.gemini.permissions"),
+            Some((AcpProviderSetting::Permissions, gemini))
+        );
+        for key in [
+            "provider.codex.permissions",
+            "provider.claude.acp",
+            "provider.My-Agent.enabled",
+            "provider.gemini.permissionMode",
+            "provider.gemini",
+            "serving.gemini.enabled",
+        ] {
+            assert_eq!(AcpProviderSetting::of_key(key), None, "{key}");
+        }
+        for descriptor in ACP_PROVIDER_SCHEMA {
+            assert_eq!(descriptor.group, SettingGroup::Providers);
+            assert_eq!(descriptor.scope, SettingScope::Server);
+        }
+    }
+
+    /// An ACP Provider's Sessions take its `permissions` pin as their
+    /// posture, `ask` where nothing pins it, and its enablement is its pin
+    /// where there is one and its source's default where there is not.
+    #[test]
+    fn an_acp_provider_reads_its_posture_and_enablement_from_its_pins() {
+        let gemini = ProviderId::new("gemini");
+        let mut settings = EffectiveSettings::default();
+        assert_eq!(
+            ApprovalPosture::for_provider(&gemini, &settings),
+            Some(ApprovalPosture::Acp {
+                provider_id: gemini.clone(),
+                permissions: AcpPermissions::Ask,
+            })
+        );
+        assert!(settings.provider_enabled(&gemini));
+        assert!(settings.provider_enabled_from(&gemini, crate::ProviderSource::Registry));
+        assert!(!settings.provider_enabled_from(&gemini, crate::ProviderSource::AutoDetected));
+
+        settings.provider.acp.insert(
+            gemini.clone(),
+            crate::AcpProviderSettings {
+                enabled: Some(true),
+                permissions: Some(AcpPermissions::DontAsk),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            ApprovalPosture::for_provider(&gemini, &settings),
+            Some(ApprovalPosture::Acp {
+                provider_id: gemini.clone(),
+                permissions: AcpPermissions::DontAsk,
+            })
+        );
+        assert!(settings.provider_enabled_from(&gemini, crate::ProviderSource::AutoDetected));
+        settings.provider.acp.get_mut(&gemini).unwrap().enabled = Some(false);
+        assert!(!settings.provider_enabled(&gemini));
+        assert_eq!(
+            ApprovalPosture::for_provider(&ProviderId::new("Not An Id"), &settings),
+            None,
+            "no ACP Provider takes an ID like that"
+        );
+    }
 
     /// The Server declares what it adds to a Setting by the mutation that
     /// resets it, so no two Settings may share one.
