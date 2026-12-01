@@ -850,19 +850,17 @@ impl ProviderCatalog {
     /// One discovery, answering whether a change of the Settings it ran under
     /// owes another.
     async fn discover_settling(&self) -> bool {
-        let previous = self
+        let answer = self.runtime.list_models().await;
+        let mut state = self
             .state
             .lock()
-            .expect("Model catalog lock is not poisoned")
-            .real_models();
-        let result = self
-            .runtime
-            .list_models()
-            .await
-            .and_then(|discovery| self.admitted(previous.as_deref(), discovery));
-        // What to remember is decided before the lock and written after it:
-        // a memory is whatever the caller made it, and it must never run under
-        // the catalog's own lock.
+            .expect("Model catalog lock is not poisoned");
+        // Learned over what the catalog holds now, after the Provider answered: what a Session
+        // taught it while the discovery ran is learned over, never lost.
+        let previous = state.real_models();
+        let result = answer.and_then(|discovery| self.admitted(previous.as_deref(), discovery));
+        // What to remember is decided under the lock and written after it: a memory is whatever
+        // the caller made it, and it must never run under the catalog's own lock.
         let remembered = match (&self.remember, &result) {
             // A stand-in is never remembered: the next process asks again.
             (Some(_), Ok(Admitted::Models(discovery))) if !discovery.stand_in => {
@@ -870,10 +868,6 @@ impl ProviderCatalog {
             }
             _ => None,
         };
-        let mut state = self
-            .state
-            .lock()
-            .expect("Model catalog lock is not poisoned");
         match result {
             // A Provider naming no Model for the moment leaves the Models it
             // named before where they are.
@@ -936,8 +930,17 @@ impl ProviderCatalog {
         if discovery.stand_in && previous.is_some() {
             return Ok(Admitted::Kept);
         }
-        if let (Some(previous), Some(fully_known)) = (previous, &discovery.fully_known) {
-            discovery.models = learn(previous, discovery.models, fully_known);
+        if let Some(fully_known) = &discovery.fully_known {
+            if let Some(previous) = previous {
+                discovery.models = learn(previous, discovery.models, fully_known);
+            }
+            // A lazy learner whose answer names no default, as a Session's never does, and that
+            // had none to keep, defaults to the first Model it offers.
+            if !discovery.models.iter().any(|model| model.is_default)
+                && let Some(first) = discovery.models.first_mut()
+            {
+                first.is_default = true;
+            }
         }
         admissible_discovery(&self.provider, &discovery.models)?;
         discovery.models = self.offered(discovery.models);
@@ -1038,12 +1041,18 @@ fn learn(
     fresh: Vec<ModelDescriptor>,
     fully_known: &[ModelId],
 ) -> Vec<ModelDescriptor> {
+    // Only a discovery says which Model is the Provider's default; one naming none, as what a
+    // Session teaches never does, keeps the default the catalog held.
+    let names_default = fresh.iter().any(|model| model.is_default);
     fresh
         .into_iter()
         .map(|mut model| {
             let Some(before) = previous.iter().find(|before| before.id == model.id) else {
                 return model;
             };
+            if !names_default {
+                model.is_default = before.is_default;
+            }
             for option in &mut model.options {
                 if let Some(earlier) = before
                     .options
@@ -2565,8 +2574,12 @@ mod tests {
             ["mode"],
             "flash, run now, offers what it offers now"
         );
-        assert!(
-            matches!(&learned[1].options[0].kind, ModelOptionKind::Select { default, .. } if default.as_str() == "plan"),
+        let ModelOptionKind::Select { default, .. } = &learned[1].options[0].kind else {
+            panic!("a mode is a select");
+        };
+        assert_eq!(
+            default.as_str(),
+            "plan",
             "what one session chose never becomes the default"
         );
         assert_eq!(learnt_option_ids(&learned[2]), ["mode"]);
@@ -2833,6 +2846,93 @@ mod tests {
                 .last()
                 .map(|remembered| remembered.models.clone()),
             Some(models)
+        );
+    }
+
+    fn defaulting(mut models: Vec<ModelDescriptor>, default: Option<&str>) -> Vec<ModelDescriptor> {
+        for model in &mut models {
+            model.is_default = Some(model.id.as_str()) == default;
+        }
+        models
+    }
+
+    fn default_of(models: &[ModelDescriptor]) -> Vec<&str> {
+        models
+            .iter()
+            .filter(|model| model.is_default)
+            .map(|model| model.id.as_str())
+            .collect()
+    }
+
+    /// The Provider's default is the probe's to say: a Session running another Model teaches
+    /// its options, never that it is the default, here or in what is remembered.
+    #[tokio::test]
+    async fn what_a_session_teaches_never_moves_the_default() {
+        let runtime = LearningRuntime::answering(vec![
+            ProviderModelDiscovery::new(defaulting(
+                vec![
+                    learnt_model("pro", vec![mode()]),
+                    learnt_model("flash", vec![mode()]),
+                ],
+                Some("flash"),
+            ))
+            .knowing_fully(vec![ModelId::new("flash")]),
+        ]);
+        let (service, written) = learning_service(&runtime, Vec::new());
+        service.refresh().await;
+        let mut changes = service.subscribe();
+        changes.borrow_and_update();
+
+        runtime
+            .learned
+            .send(
+                ProviderModelDiscovery::new(defaulting(
+                    vec![
+                        learnt_model("pro", vec![effort("high"), mode()]),
+                        learnt_model("flash", vec![mode()]),
+                    ],
+                    None,
+                ))
+                .knowing_fully(vec![ModelId::new("pro")]),
+            )
+            .expect("the catalog follows what is learned");
+        tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed())
+            .await
+            .expect("the catalog takes it in")
+            .expect("the catalog lives on");
+
+        let models = service.current().providers[0].models.clone();
+        assert_eq!(learnt_option_ids(&models[0]), ["effort", "mode"]);
+        assert_eq!(default_of(&models), ["flash"], "the probe's default stands");
+        let remembered = written.lock().unwrap().last().cloned().expect("remembered");
+        assert_eq!(default_of(&remembered.models), ["flash"]);
+    }
+
+    /// Learning keeps the default the catalog held where the answer names none, and takes a
+    /// discovery's own where it names one.
+    #[test]
+    fn learning_keeps_the_default_held_where_the_answer_names_none() {
+        let previous = defaulting(
+            vec![
+                learnt_model("pro", Vec::new()),
+                learnt_model("flash", Vec::new()),
+            ],
+            Some("flash"),
+        );
+        let fresh = defaulting(
+            vec![
+                learnt_model("pro", Vec::new()),
+                learnt_model("flash", Vec::new()),
+            ],
+            None,
+        );
+
+        assert_eq!(default_of(&learn(&previous, fresh.clone(), &[])), ["flash"]);
+        let probed = defaulting(fresh, Some("pro"));
+        assert_eq!(
+            default_of(&learn(&previous, probed, &[])),
+            ["pro"],
+            "a discovery naming a default is taken at its word"
         );
     }
 }
