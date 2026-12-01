@@ -38,7 +38,7 @@ use crate::protocol::{
     InsightsQuery, InterruptOutcome, IssueInviteRequest, LifecycleState, ListDirectoryRequest,
     ListenerState, MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, MODEL_CATALOG_EVENT,
     Message, MessageId, MessageRole, MessageStatus, ModelCatalog, MoveSessionRequest,
-    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, ProviderId, RELAYS_EVENT,
+    ONBOARDED_EVENT, PROMPT_ADMISSION_HEADER, PROTOCOL_VERSION, Peer, RELAYS_EVENT,
     RedeemInviteRequest, RelayListing, Remote, ResolveWorkspaceRequest, RuntimeDescriptor,
     SERVER_SHUTDOWN_EVENT, SERVING_LISTENER_EVENT, SESSION_CATALOG_SNAPSHOT_EVENT,
     SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
@@ -54,8 +54,8 @@ use crate::protocol::{
     ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing, WorkspaceListingRevision,
 };
 use crate::provider::{
-    ContextBreakdownError, ProviderOrchestrator, ProviderRuntime, ProviderUpdateGate,
-    built_in_runtimes, wait_for_shutdown,
+    ContextBreakdownError, ProviderOrchestrator, ProviderRegistry, ProviderRuntime,
+    ProviderUpdateGate, built_in_runtimes, wait_for_shutdown,
 };
 use crate::route_table::Routes;
 use crate::runtime::{protect_current_user_file, publish_runtime_file};
@@ -1654,35 +1654,45 @@ pub fn spawn_with_source_control(
 ) -> impl ServerLaunch {
     start(
         election::follow_last_stop(config),
-        runtimes,
+        ProviderRegistry::new(runtimes),
         timings,
         source_control,
     )
 }
 
+/// Hosts whatever `registry` hosts, which changes while the Server runs: the
+/// Providers the Config Documents define by hand are offered it as they are
+/// put in force, beside whatever else is offered it.
+pub fn spawn_with_registry_and_timings(
+    config: ServerConfig,
+    registry: ProviderRegistry,
+    timings: ServerTimings,
+) -> impl ServerLaunch {
+    start(
+        election::follow_last_stop(config),
+        registry,
+        timings,
+        Arc::new(crate::source_control::GitSourceControl::default()),
+    )
+}
+
 async fn start(
     config: ServerConfig,
-    runtimes: Vec<Arc<dyn ProviderRuntime>>,
+    registry: ProviderRegistry,
     timings: ServerTimings,
     source_control: Arc<dyn crate::source_control::SourceControl>,
 ) -> Result<RunningServer> {
-    anyhow::ensure!(
-        !runtimes.is_empty(),
-        "server requires at least one Provider runtime"
-    );
-    let hosted_providers: Vec<ProviderId> = runtimes
-        .iter()
-        .map(|runtime| runtime.provider_id())
-        .collect();
     {
         let mut seen = std::collections::HashSet::new();
-        for provider in &hosted_providers {
+        for runtime in registry.hosted().iter() {
+            let provider = runtime.provider_id();
             anyhow::ensure!(
-                seen.insert(provider),
+                seen.insert(provider.clone()),
                 "server hosts Provider `{provider}` more than once"
             );
         }
     }
+    registry.set_home(config.home_dir());
     config.create_private_runtime_dir()?;
     let sidekick_workspace = crate::sidekick::SidekickWorkspace::beside(config.data_dir())
         .context("locate the Sidekick Workspace")?;
@@ -1825,11 +1835,10 @@ async fn start(
     // After all fallible local-server setup, so an error returning from spawn
     // can never leave a detached Serving listener behind; still before any
     // Session starts, so the first Turn runs under the pinned Server Settings.
-    let runtimes = Arc::new(runtimes);
     let settings_adoption = operations::SettingsAdoption::new(
         config_documents,
         settings.clone(),
-        runtimes.clone(),
+        registry.clone(),
         serving.clone(),
         relays.clone(),
     );
@@ -1864,7 +1873,7 @@ async fn start(
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
     let (storage_writer, storage) = StorageWriter::spawn(repository);
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
-    let declaring = runtimes.clone();
+    let declaring = registry.clone();
     let sessions = SessionStore::new_with_cache_declarations(
         persisted_sessions,
         storage.clone(),
@@ -1990,7 +1999,7 @@ async fn start(
         OnboardedStore::new(persisted_onboarded, storage.clone(), timings.clock.clone());
     let errand_ledger = Arc::new(storage.clone());
     let model_catalog = ModelCatalogService::new(
-        runtimes.iter().cloned(),
+        registry.clone(),
         settings.subscribe(),
         CatalogMemory {
             remembered: remembered_model_catalog,
@@ -2003,7 +2012,7 @@ async fn start(
     sessions.name_effective_selections_by(Arc::new(move |selection| {
         naming.without_default_routing_tier(selection)
     }));
-    let skill_catalog = SkillCatalogService::new(runtimes.clone(), settings.subscribe());
+    let skill_catalog = SkillCatalogService::new(registry.clone(), settings.subscribe());
     // The Workspace Roots a Clone may go in are told apart from Shaman's own
     // data directory, which is none, alike for a Clone and for what a
     // Sidekick is told of them.
@@ -2025,7 +2034,7 @@ async fn start(
     )
     .with_clone_roots(clone_roots.clone());
     let providers = ProviderOrchestrator::new(
-        runtimes.as_ref().clone(),
+        registry.clone(),
         sessions.clone(),
         provider_shutdown_rx.clone(),
         provider_updates,
@@ -2075,7 +2084,7 @@ async fn start(
     // by the Server's clock (ADR 0057).
     let derivation = Derivation::new(
         ErrandRunner::new(
-            runtimes.clone(),
+            registry.clone(),
             provider_shutdown_rx.clone(),
             settings.subscribe(),
             errand_ledger,
@@ -2103,12 +2112,7 @@ async fn start(
         landing_agent_selection.clone(),
         derivation,
         settings.subscribe(),
-        Arc::new(
-            runtimes
-                .iter()
-                .map(|runtime| (runtime.provider_id(), runtime.source()))
-                .collect(),
-        ),
+        registry.clone(),
         timings.checkout_skill_timeout,
         operations::WorkspaceCloning::new(
             clone_roots,
@@ -2195,7 +2199,7 @@ async fn start(
         attachments: attachment_store,
         sidekick_workspace,
         outlines_served: Arc::default(),
-        cache_rates: crate::provider::HostedCacheRates::new(runtimes.clone()),
+        cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
     };
     let outlines_served = state.outlines_served.clone();
     let (app, _) = served_routes(Some(&state)).into_parts();
@@ -2836,6 +2840,12 @@ fn settings_mutation_response(error: &SettingsMutationError) -> Response {
         SettingsMutationError::Refused { .. } => session_error_response(
             StatusCode::BAD_REQUEST,
             SessionErrorCode::InvalidCommand,
+            error.to_string(),
+        ),
+        // A Session on the Provider needs to be idle, as a deletion of it would.
+        SettingsMutationError::ProviderWorking { .. } => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::WorkingSession,
             error.to_string(),
         ),
     }
@@ -5927,8 +5937,11 @@ mod tests {
     async fn lifecycle_streams_receive_shutdown_intent_independently() {
         let (shutdown, _) = watch::channel(None);
         let (settings, _) = watch::channel(SettingsSnapshot::default());
-        let model_catalog =
-            ModelCatalogService::new([], settings.subscribe(), CatalogMemory::none());
+        let model_catalog = ModelCatalogService::new(
+            crate::provider::ProviderRegistry::new(Vec::new()),
+            settings.subscribe(),
+            CatalogMemory::none(),
+        );
         let (relays, _) = watch::channel(RelayListing {
             instance: Uuid::new_v4(),
             revision: 0,

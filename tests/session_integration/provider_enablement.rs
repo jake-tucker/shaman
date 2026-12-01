@@ -649,9 +649,8 @@ async fn a_disable_enable_round_trip_costs_a_provider_that_already_discovered_it
     server.shutdown().await.expect("shut down server");
 }
 
-/// The server's requirement of at least one Provider runtime is about what the
-/// build hosts, not what the user enabled, so disabling every one of them is
-/// permitted and leaves a Landing with nothing to select.
+/// Disabling every Provider the server hosts is permitted, and leaves a
+/// Landing with nothing to select.
 #[tokio::test]
 async fn every_provider_disabled_leaves_nothing_selectable_and_no_startup_failure() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");

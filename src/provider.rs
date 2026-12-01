@@ -33,6 +33,7 @@ mod copilot;
 pub(crate) mod harness;
 mod orchestration;
 mod reasoning;
+mod registry;
 mod report;
 mod tool_call_presentation;
 mod unified_hunks;
@@ -54,6 +55,8 @@ pub(crate) use orchestration::{
     SCHEDULED_COMPACTION_MARGIN, SCHEDULED_COMPACTION_WAKE_AHEAD, ScheduledCompactionTimings,
     SessionInterruption, skill_delivery_failure_message,
 };
+pub(crate) use registry::same_runtime;
+pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry};
 pub use report::{
     FinalMessage, MoveNote, Report, SettledMessage, SidekickIntervention, SidekickOriginLoss,
     SidekickOriginLost, SidekickReport, SidekickReportOccasion, SidekickReportSubject,
@@ -205,11 +208,11 @@ fn runtimes(pricing: Option<Arc<PricingSource>>) -> Vec<Arc<dyn ProviderRuntime>
 /// The rates of every Provider a Server hosts, each Model's asked of the
 /// runtime of the Provider that ran it.
 #[derive(Clone)]
-pub(crate) struct HostedCacheRates(Arc<Vec<Arc<dyn ProviderRuntime>>>);
+pub(crate) struct HostedCacheRates(ProviderRegistry);
 
 impl HostedCacheRates {
-    pub(crate) fn new(runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>) -> Self {
-        Self(runtimes)
+    pub(crate) fn new(registry: ProviderRegistry) -> Self {
+        Self(registry)
     }
 }
 
@@ -219,16 +222,16 @@ impl CacheRateLookup for HostedCacheRates {
         provider: &'a ProviderId,
         model: &'a ModelId,
     ) -> CacheRatesFuture<'a> {
-        match self
-            .0
-            .iter()
-            .find(|runtime| runtime.provider_id() == *provider)
-        {
+        match self.0.runtime(provider) {
             Some(runtime) => {
                 // A saving is estimated at the standard tier, which no
                 // option narrows.
-                let rates = runtime.prompt_rates(model, &[]);
-                Box::pin(async move { rates.await.map(|rates| rates.standard()) })
+                Box::pin(async move {
+                    runtime
+                        .prompt_rates(model, &[])
+                        .await
+                        .map(|rates| rates.standard())
+                })
             }
             None => Box::pin(async { None::<CacheRates> }),
         }

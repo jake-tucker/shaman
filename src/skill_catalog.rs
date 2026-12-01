@@ -14,7 +14,7 @@ use crate::{
         SkillCatalogRequest, SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery,
         match_skills_by_name, skill_marker_matches,
     },
-    provider::ProviderRuntime,
+    provider::{HostedProviders, ProviderRegistry, ProviderRuntime},
 };
 
 const UPDATE_BUFFER: usize = 64;
@@ -25,7 +25,7 @@ pub(crate) struct SkillCatalogService {
 }
 
 struct SkillCatalogInner {
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    registry: ProviderRegistry,
     settings: watch::Receiver<SettingsSnapshot>,
     cache: Mutex<HashMap<CatalogKey, CacheEntry>>,
     dirty_providers: Mutex<HashSet<ProviderId>>,
@@ -79,33 +79,81 @@ impl std::fmt::Display for SkillCatalogError {
 }
 
 impl SkillCatalogService {
+    /// Builds the catalog over whatever `registry` hosts, following it as a
+    /// Provider comes to be hosted, is replaced, or is hosted no longer.
     pub(crate) fn new(
-        runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+        registry: ProviderRegistry,
         settings: watch::Receiver<SettingsSnapshot>,
     ) -> Self {
         let (updates, _) = broadcast::channel(UPDATE_BUFFER);
+        let mut hosted = registry.subscribe();
         let service = Self {
             inner: Arc::new(SkillCatalogInner {
-                runtimes: runtimes.clone(),
+                registry,
                 settings,
                 cache: Mutex::new(HashMap::new()),
                 dirty_providers: Mutex::new(HashSet::new()),
                 updates,
             }),
         };
-        for runtime in runtimes.iter() {
-            let Some(mut invalidations) = runtime.subscribe_skill_catalog_invalidations() else {
-                continue;
-            };
-            let service = service.clone();
-            let provider = runtime.provider_id();
-            tokio::spawn(async move {
-                while invalidations.changed().await.is_ok() {
-                    service.invalidate_provider(&provider);
-                }
-            });
+        let opening = hosted.borrow_and_update().clone();
+        for runtime in opening.iter() {
+            service.follow_invalidations(runtime);
         }
+        let following = service.clone();
+        tokio::spawn(async move {
+            let mut known = opening;
+            while hosted.changed().await.is_ok() {
+                let now = hosted.borrow_and_update().clone();
+                following.follow_hosted(&known, &now);
+                known = now;
+            }
+        });
         service
+    }
+
+    /// Hears each invalidation `runtime` announces of its Provider's
+    /// catalogs, for as long as it announces any.
+    fn follow_invalidations(&self, runtime: &Arc<dyn ProviderRuntime>) {
+        let Some(mut invalidations) = runtime.subscribe_skill_catalog_invalidations() else {
+            return;
+        };
+        let service = self.clone();
+        let provider = runtime.provider_id();
+        tokio::spawn(async move {
+            while invalidations.changed().await.is_ok() {
+                service.invalidate_provider(&provider);
+            }
+        });
+    }
+
+    /// Follows the hosted set moving from `before` to `now`: a Provider newly
+    /// hosted has its invalidations heard, one whose runtime was replaced has
+    /// every catalog it holds discovered again on the new one, and one hosted
+    /// no longer has its catalogs let go.
+    fn follow_hosted(&self, before: &HostedProviders, now: &HostedProviders) {
+        for runtime in now.iter().filter(|runtime| !before.runs_on(runtime)) {
+            self.follow_invalidations(runtime);
+            if before.get(&runtime.provider_id()).is_some() {
+                self.invalidate_provider(&runtime.provider_id());
+            }
+        }
+        for gone in before
+            .iter()
+            .filter(|runtime| now.get(&runtime.provider_id()).is_none())
+        {
+            let provider = gone.provider_id();
+            self.inner
+                .cache
+                .lock()
+                .expect("Skill Catalog cache lock is not poisoned")
+                .retain(|key, _| key.provider != provider);
+            self.inner
+                .dirty_providers
+                .lock()
+                .expect("dirty Provider lock is not poisoned")
+                .remove(&provider);
+        }
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<SkillCatalog> {
@@ -361,10 +409,8 @@ impl SkillCatalogService {
         provider: &ProviderId,
     ) -> Result<Arc<dyn ProviderRuntime>, SkillCatalogError> {
         self.inner
-            .runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == *provider)
-            .cloned()
+            .registry
+            .runtime(provider)
             .ok_or_else(|| SkillCatalogError::ProviderNotHosted(provider.clone()))
     }
 
@@ -490,13 +536,16 @@ impl SkillCatalogService {
             return;
         }
         if entry.refresh_pending {
+            // A Provider hosted no longer has nothing to discover with, and
+            // its catalogs go with it.
+            let Ok(runtime) = self.runtime(&key.provider) else {
+                cache.remove(&key);
+                return;
+            };
             entry.refresh_pending = false;
             entry.generation = entry.generation.saturating_add(1);
             let next_generation = entry.generation;
             drop(cache);
-            let runtime = self
-                .runtime(&key.provider)
-                .expect("a cached Skill Catalog's Provider remains hosted");
             self.spawn_discovery(key, runtime, next_generation, DiscoveryMode::ForceRefresh);
             return;
         }

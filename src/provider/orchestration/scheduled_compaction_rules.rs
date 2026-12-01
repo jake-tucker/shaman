@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use crate::protocol::ManualCompaction;
 use crate::protocol::{ProviderId, SettingsSnapshot};
-use crate::provider::{CacheLifetime, ProviderRuntime};
+use crate::provider::{CacheLifetime, ProviderRegistry};
 use crate::sessions::{ScheduledCompactionRule, ScheduledCompactionRuleSource};
 
 use super::ProviderOrchestrator;
@@ -33,7 +33,7 @@ pub(crate) struct ScheduledCompactionTimings {
 /// Provider alone, as the Settings stand when asked.
 #[derive(Clone)]
 pub(crate) struct ScheduledCompactionRules {
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    registry: ProviderRegistry,
     settings: watch::Receiver<SettingsSnapshot>,
     timings: ScheduledCompactionTimings,
 }
@@ -43,15 +43,11 @@ impl ScheduledCompactionRules {
     /// Server does not host cannot be asked.
     fn for_provider(&self, provider: &ProviderId) -> ScheduledCompactionRule {
         let in_force = self.settings.borrow();
-        let provider_compacts = self
-            .runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == *provider)
-            .is_some_and(|runtime| {
-                runtime.cache_lifetime() != CacheLifetime::None
-                    && runtime.manual_compaction() != ManualCompaction::Unsupported
-                    && runtime.is_enabled(&in_force.settings)
-            });
+        let provider_compacts = self.registry.runtime(provider).is_some_and(|runtime| {
+            runtime.cache_lifetime() != CacheLifetime::None
+                && runtime.manual_compaction() != ManualCompaction::Unsupported
+                && runtime.is_enabled(&in_force.settings)
+        });
         ScheduledCompactionRule {
             settings: in_force.settings.compaction.scheduled,
             auto_settle: in_force.settings.sidebar.auto_settle,
@@ -89,7 +85,7 @@ impl ProviderOrchestrator {
     /// The rules this orchestrator's scheduled Compactions are judged by.
     fn scheduled_compaction_rules(&self) -> ScheduledCompactionRules {
         ScheduledCompactionRules {
-            runtimes: self.runtimes.clone(),
+            registry: self.registry.clone(),
             settings: self.settings.clone(),
             timings: self.scheduled_compaction,
         }

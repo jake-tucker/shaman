@@ -40,12 +40,13 @@ use tokio::{
 use crate::protocol::ManualCompaction;
 
 use super::{
-    AttributedProviderEvent, MeteredCost, ProviderCommandStatus, ProviderCompactionInput,
-    ProviderError, ProviderEvent, ProviderEventAttribution, ProviderEventStream,
-    ProviderFileChangeStatus, ProviderInput, ProviderInterruption, ProviderPostureApplication,
-    ProviderPrompt, ProviderResumeState, ProviderRuntime, ProviderSession, ProviderSessionRequest,
-    ProviderSteerInput, ProviderSubagentId, ProviderSubagentStatus, ProviderToolCallStatus,
-    ProviderTurnInput, ToolCallInput, first_line,
+    AttributedProviderEvent, HostedProviders, MeteredCost, ProviderCommandStatus,
+    ProviderCompactionInput, ProviderError, ProviderEvent, ProviderEventAttribution,
+    ProviderEventStream, ProviderFileChangeStatus, ProviderInput, ProviderInterruption,
+    ProviderPostureApplication, ProviderPrompt, ProviderRegistry, ProviderResumeState,
+    ProviderRuntime, ProviderSession, ProviderSessionRequest, ProviderSteerInput,
+    ProviderSubagentId, ProviderSubagentStatus, ProviderToolCallStatus, ProviderTurnInput,
+    ToolCallInput, first_line,
 };
 use crate::ansi::{NormalizedText, ProviderTextNormalizer, normalize_provider_text};
 use crate::attachments::AttachmentStore;
@@ -188,10 +189,15 @@ type CheckoutGuards = Arc<Mutex<HashMap<(SessionId, PromptId), tokio::sync::Owne
 
 #[derive(Clone)]
 pub(crate) struct ProviderOrchestrator {
-    /// Every Provider runtime this server hosts, in the fixed built-in order.
-    /// A Session routes to the runtime its Agent Selection names, and a
-    /// Session that has no selection yet routes to the first runtime.
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    /// Every Provider this server hosts, the fixed ones first. A Session
+    /// routes to the runtime its Agent Selection names, and a Session that
+    /// has no selection yet routes to the first enabled one. A Session whose
+    /// Provider's runtime is replaced or taken away drains what it is doing
+    /// on the runtime it has, then lets it go.
+    registry: ProviderRegistry,
+    /// Where an actor whose runtime was retired asks to be let go of once it
+    /// is idle.
+    retirements: mpsc::UnboundedSender<Retirement>,
     sessions: SessionStore,
     actors: Arc<Mutex<ProviderActors>>,
     shutdown: watch::Receiver<bool>,
@@ -233,6 +239,15 @@ pub(crate) struct ProviderOrchestrator {
     /// reads what this orchestrator does not reach; see
     /// [`Self::settle_moves_through`].
     move_settlements: MoveSettlements,
+}
+
+/// One ask, from the actor `owner` owns, to be let go of now that its
+/// Provider's runtime has been retired, answered with whether it was: it is
+/// not while any work runs or is owed on it, and asks again once that has
+/// moved on.
+struct Retirement {
+    owner: SessionId,
+    answer: oneshot::Sender<bool>,
 }
 
 /// One ask to settle the Move pending for a Session, answered once it has,
@@ -288,6 +303,8 @@ struct ProviderActors {
 
 struct ProviderActor {
     commands: mpsc::UnboundedSender<ProviderCommand>,
+    /// The runtime it runs its Session on, which may since have been retired.
+    runtime: Arc<dyn ProviderRuntime>,
     shutdown: watch::Sender<bool>,
     /// Set when the actor is released for its tree going unused, whose
     /// releaser clears what the actor published for its Session at once: the
@@ -604,6 +621,10 @@ struct ProviderSessionContext {
     predecessor: Option<watch::Receiver<bool>>,
     /// Set once this actor is released; see [`ProviderActor::released`].
     released: Arc<AtomicBool>,
+    /// The Providers hosted, which say once this actor's runtime is retired.
+    hosted: watch::Receiver<HostedProviders>,
+    /// Where this actor asks to be let go of once its runtime is retired.
+    retirements: mpsc::UnboundedSender<Retirement>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1654,6 +1675,9 @@ enum ActorInput {
     /// fallen due (ADR 0073). The actor's own wake, which no one sent: it
     /// restarts the idle wait only where it begins a Turn.
     CompactionDue(IdleStretch),
+    /// The Providers hosted changed, which may have retired this actor's
+    /// runtime. Restarts no idle wait.
+    HostedChanged,
 }
 
 enum ProviderEventProjection {
@@ -1672,7 +1696,7 @@ impl ProviderOrchestrator {
     // is shared with other owners, so none is built here.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        runtimes: Vec<Arc<dyn ProviderRuntime>>,
+        registry: ProviderRegistry,
         sessions: SessionStore,
         shutdown: watch::Receiver<bool>,
         updates: ProviderUpdateGate,
@@ -1688,10 +1712,6 @@ impl ProviderOrchestrator {
         attachments: AttachmentStore,
         pictures: PictureKeeper,
     ) -> Self {
-        assert!(
-            !runtimes.is_empty(),
-            "Provider orchestration requires at least one hosted runtime"
-        );
         // A margin at or past the lead leaves no moment it could begin at.
         debug_assert!(
             scheduled_compaction.margin < scheduled_compaction.lead,
@@ -1703,8 +1723,10 @@ impl ProviderOrchestrator {
         let (report_notices, held_reports) = mpsc::unbounded_channel();
         sessions.announce_held_reports_to(report_notices);
         let (lapse_rate_requests, lapse_rates_asked) = mpsc::unbounded_channel();
+        let (retirements, retirements_asked) = mpsc::unbounded_channel();
         let orchestrator = Self {
-            runtimes: Arc::new(runtimes),
+            registry,
+            retirements,
             sessions,
             actors: Arc::new(Mutex::new(ProviderActors {
                 shutting_down: false,
@@ -1735,7 +1757,7 @@ impl ProviderOrchestrator {
         tokio::spawn(forward_held_reports(orchestrator.clone(), held_reports));
         // A Lapse Penalty is forecast at prices only a Provider runtime knows.
         tokio::spawn(prompt_cache::answer_lapse_rate_requests(
-            orchestrator.runtimes.clone(),
+            orchestrator.registry.clone(),
             orchestrator.sessions.clone(),
             orchestrator.updates.clone(),
             orchestrator.shutdown.clone(),
@@ -1744,12 +1766,14 @@ impl ProviderOrchestrator {
         orchestrator
             .sessions
             .forecast_lapse_penalties_through(Arc::new(prompt_cache::RuntimeLapseRates {
-                runtimes: orchestrator.runtimes.clone(),
+                registry: orchestrator.registry.clone(),
                 requests: lapse_rate_requests,
             }));
         // What is pending of a scheduled Compaction is the store's to say,
         // by the same rules, and follows the Settings, which move no Session.
         orchestrator.install_scheduled_compaction_rules();
+        // An actor whose runtime was retired is let go of once it is idle.
+        tokio::spawn(answer_retirements(orchestrator.clone(), retirements_asked));
         tokio::spawn(
             orchestrator
                 .sessions
@@ -1863,9 +1887,8 @@ impl ProviderOrchestrator {
     /// more.
     fn is_enabled(&self, provider: &ProviderId) -> bool {
         let settings = self.settings.borrow();
-        self.runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == *provider)
+        self.registry
+            .runtime(provider)
             .is_none_or(|runtime| runtime.is_enabled(&settings.settings))
     }
 
@@ -1888,16 +1911,11 @@ impl ProviderOrchestrator {
         request: BrokeredSubagentRequest,
     ) -> Result<SessionId, BrokeredSpawnRefusal> {
         let provider = request.selection.provider.clone();
-        let runtime = self
-            .runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == provider)
-            .cloned()
-            .ok_or_else(|| {
-                BrokeredSpawnRefusal::Refused(format!(
-                    "Provider `{provider}` is not hosted by this Shaman server."
-                ))
-            })?;
+        let runtime = self.registry.runtime(&provider).ok_or_else(|| {
+            BrokeredSpawnRefusal::Refused(format!(
+                "Provider `{provider}` is not hosted by this Shaman server."
+            ))
+        })?;
         if !self.is_enabled(&provider) {
             return Err(BrokeredSpawnRefusal::Refused(format!(
                 "Provider `{provider}` is turned off in Shaman's Settings; ask the user to turn \
@@ -1999,6 +2017,17 @@ impl ProviderOrchestrator {
         ))
     }
 
+    /// Why the actor `runtime` runs on begins no other Turn, when its
+    /// Provider was taken away while it ran: even an actor still draining a
+    /// Turn there begins no other. The Session's history stays to be read and
+    /// deleted, and one with no actor running is refused as not hosted where
+    /// it would start one.
+    fn removed_provider_failure(&self, runtime: &Arc<dyn ProviderRuntime>) -> Option<String> {
+        let hosted = self.registry.hosted();
+        let provider = runtime.provider_id();
+        (!hosted.runs_on(runtime) && hosted.get(&provider).is_none()).then(|| not_hosted(&provider))
+    }
+
     /// Whether `session_id`'s Provider takes a steer into a Turn already
     /// working. A Session no hosted runtime takes is answered as steering,
     /// leaving whatever it is asked to refuse it for its own reason.
@@ -2014,8 +2043,13 @@ impl ProviderOrchestrator {
     /// filtering what it produced.
     fn resolve_runtime(&self, session_id: SessionId) -> Result<Arc<dyn ProviderRuntime>, String> {
         let Some(provider) = self.sessions.provider(session_id) else {
-            return self
-                .runtimes
+            let hosted = self.registry.hosted();
+            if hosted.is_empty() {
+                return Err("Provider startup failed: this server hosts no Provider. \
+                     Add one in Settings to start a Turn."
+                    .to_owned());
+            }
+            return hosted
                 .iter()
                 .find(|runtime| runtime.is_enabled(&self.settings.borrow().settings))
                 .cloned()
@@ -2025,15 +2059,9 @@ impl ProviderOrchestrator {
                         .to_owned()
                 });
         };
-        self.runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == provider)
-            .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "Provider startup failed: Provider `{provider}` is not hosted by this server."
-                )
-            })
+        self.registry
+            .runtime(&provider)
+            .ok_or_else(|| not_hosted(&provider))
     }
 
     /// Returns the Session's actor, or settles the Prompt's Turn as failed when
@@ -2056,7 +2084,10 @@ impl ProviderOrchestrator {
         if let Some(message) = self.disabled_provider_failure(session_id) {
             return Err(self.fail_prompt(session_id, prompt_id, message));
         }
-        if let Some(commands) = self.actor_commands(session_id) {
+        if let Some((commands, runtime)) = self.actor(session_id) {
+            if let Some(message) = self.removed_provider_failure(&runtime) {
+                return Err(self.fail_prompt(session_id, prompt_id, message));
+            }
             return Ok(commands);
         }
         let runtime = match self.resolve_runtime(session_id) {
@@ -2104,7 +2135,7 @@ impl ProviderOrchestrator {
                 stop_timeout: self.stop_timeout,
                 idle_shutdown: self.idle_shutdown,
                 clock: self.clock.clone(),
-                runtime,
+                runtime: runtime.clone(),
                 sessions,
                 skill_catalog: self.skill_catalog.clone(),
                 session_id,
@@ -2116,6 +2147,8 @@ impl ProviderOrchestrator {
                 move_settlements: self.move_settlements.clone(),
                 predecessor,
                 released: released.clone(),
+                hosted: self.registry.subscribe(),
+                retirements: self.retirements.clone(),
             },
             commands_rx,
             ProviderShutdown {
@@ -2127,6 +2160,7 @@ impl ProviderOrchestrator {
             session_id,
             ProviderActor {
                 commands: commands_tx.clone(),
+                runtime,
                 shutdown: session_shutdown,
                 released,
                 task: Some(task),
@@ -2319,12 +2353,24 @@ impl ProviderOrchestrator {
 
     /// The command channel of the Provider actor `owner` owns, if one runs.
     fn actor_commands(&self, owner: SessionId) -> Option<mpsc::UnboundedSender<ProviderCommand>> {
+        self.actor(owner).map(|(commands, _)| commands)
+    }
+
+    /// The command channel of the Provider actor `owner` owns, if one runs,
+    /// beside the runtime it runs on.
+    fn actor(
+        &self,
+        owner: SessionId,
+    ) -> Option<(
+        mpsc::UnboundedSender<ProviderCommand>,
+        Arc<dyn ProviderRuntime>,
+    )> {
         self.actors
             .lock()
             .expect("Provider actor registry lock is not poisoned")
             .entries
             .get(&owner)
-            .map(|actor| actor.commands.clone())
+            .map(|actor| (actor.commands.clone(), actor.runtime.clone()))
     }
 
     /// Submits `submission` to a Session's live Questionnaire for `author`,
@@ -2846,9 +2892,10 @@ impl ProviderOrchestrator {
         }
         // A runtime still stopping when this wait ends takes down every process it was waiting
         // on as the wait is abandoned, so none outlives the Server.
+        let runtimes = self.registry.every_runtime();
         let _ = timeout(
             self.stop_timeout,
-            futures_util::future::join_all(self.runtimes.iter().map(|runtime| runtime.shutdown())),
+            futures_util::future::join_all(runtimes.iter().map(|runtime| runtime.shutdown())),
         )
         .await;
         self.checkout_guards.lock().unwrap().clear();
@@ -2865,9 +2912,40 @@ impl ProviderOrchestrator {
     /// The actors driving Sessions are left to find their Providers gone.
     pub(crate) fn take_down(&self) {
         use futures_util::FutureExt;
+        let runtimes = self.registry.every_runtime();
         let stops =
-            futures_util::future::join_all(self.runtimes.iter().map(|runtime| runtime.shutdown()));
+            futures_util::future::join_all(runtimes.iter().map(|runtime| runtime.shutdown()));
         drop(stops.now_or_never());
+    }
+}
+
+/// Why a Turn on `provider` cannot begin where this Server does not host it.
+fn not_hosted(provider: &ProviderId) -> String {
+    format!("Provider startup failed: Provider `{provider}` is not hosted by this server.")
+}
+
+/// Lets go of each actor that asks to be, now its runtime is retired, where
+/// the store finds nothing running or owed on it: as eviction lets go of one,
+/// so the next command starts a fresh actor on the runtime its Provider runs
+/// on now, resuming the conversation from its Resume State.
+async fn answer_retirements(
+    providers: ProviderOrchestrator,
+    mut asked: mpsc::UnboundedReceiver<Retirement>,
+) {
+    let mut shutdown = providers.shutdown.clone();
+    loop {
+        let retirement = tokio::select! {
+            biased;
+            _ = super::wait_for_shutdown(&mut shutdown) => return,
+            retirement = asked.recv() => match retirement {
+                Some(retirement) => retirement,
+                None => return,
+            },
+        };
+        let released = providers
+            .sessions
+            .release_if_idle(retirement.owner, &providers);
+        let _ = retirement.answer.send(released);
     }
 }
 
@@ -2949,6 +3027,8 @@ async fn run_provider_session(
         move_settlements,
         predecessor,
         released,
+        mut hosted,
+        retirements,
     } = context;
     // An actor released for this Session's tree going unused may still be on
     // its way out; this one does nothing — not even arm its own cleanup —
@@ -3115,6 +3195,35 @@ async fn run_provider_session(
                 .apply(|| sessions.arm_scheduled_compaction(session_id, clock.now()))
                 .flatten();
             let compaction_due_at = compaction_due.map_or(SessionTimestamp(0), |due| due.due_at);
+            // An actor whose runtime was retired — its Provider edited or
+            // taken away — lets go of it once nothing is owed on it, its
+            // process with it: a Turn working as it was retired drained on
+            // it first, as does whatever the actor itself still owes. The
+            // next command starts an actor on the runtime the Provider runs
+            // on now, which resumes the conversation from its Resume State.
+            // Where the store finds work riding the actor all the same, it
+            // asks again after the next input, which every pass follows.
+            let retired = !hosted.borrow_and_update().runs_on(&runtime);
+            if retired && !owes_work_of_its_own {
+                let (answer, answered) = oneshot::channel();
+                if retirements
+                    .send(Retirement {
+                        owner: session_id,
+                        answer,
+                    })
+                    .is_ok()
+                {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait() => break,
+                        released = answered => {
+                            if released.unwrap_or(false) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             let input = if let Some(connected) = provider.as_mut() {
                 // Asked of the connection as well as its runtime: a process
                 // that could not resume the conversation is never stopped.
@@ -3156,6 +3265,7 @@ async fn run_provider_session(
                         ActorInput::CompactionDue(compaction_due.expect("a scheduled Compaction is owed"))
                     }
                     command = commands.recv() => ActorInput::Command(command),
+                    Ok(()) = hosted.changed() => ActorInput::HostedChanged,
                     // The Continuation owed has not come, so a Move stops
                     // waiting for it. Whatever else is owed still reads as owed.
                     () = tokio::time::sleep_until(
@@ -3195,9 +3305,14 @@ async fn run_provider_session(
                         ActorInput::CompactionDue(compaction_due.expect("a scheduled Compaction is owed"))
                     }
                     command = commands.recv() => ActorInput::Command(command),
+                    Ok(()) = hosted.changed() => ActorInput::HostedChanged,
                 }
             };
             let command = match input {
+                ActorInput::HostedChanged => {
+                    idle_wait_kept = true;
+                    continue;
+                }
                 ActorInput::Command(command) => command,
                 ActorInput::CompactionDue(stretch) => {
                     // Judged by what this pass told the store it owes.
@@ -4269,7 +4384,7 @@ async fn run_provider_session(
         match input {
             ActorInput::Command(None) => break,
             // Only an actor with no Turn active waits idle.
-            ActorInput::Idle | ActorInput::CompactionDue(_) => continue,
+            ActorInput::Idle | ActorInput::CompactionDue(_) | ActorInput::HostedChanged => continue,
             ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id })) => {
                 let current = active
                     .as_mut()
@@ -9279,13 +9394,14 @@ running 1 test",
             SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
         let (_settings, settings) = watch::channel(settings);
         let (stop, shutdown) = watch::channel(false);
+        let registry = ProviderRegistry::new(runtimes);
         let providers = ProviderOrchestrator::new(
-            runtimes.clone(),
+            registry.clone(),
             sessions.clone(),
             shutdown,
             ProviderUpdateGate::new(),
             settings.clone(),
-            SkillCatalogService::new(Arc::new(runtimes), settings.clone()),
+            SkillCatalogService::new(registry, settings.clone()),
             crate::source_control::SourceControlService::new(Arc::new(
                 crate::source_control::GitSourceControl::default(),
             )),

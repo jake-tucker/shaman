@@ -11,8 +11,9 @@ use serde_json::Value;
 use shaman::pricing::{CacheRates, PromptRates, PromptRatesFuture};
 use shaman::protocol::{
     AgentIdentity, AgentSelection, ContextBreakdown, ManualCompaction, ModelDescriptor, ModelId,
-    ModelOptionSelection, ProviderId, ProviderUnavailability, SkillCatalog,
-    SkillCatalogCapabilities, SkillCatalogStatus, SkillDescriptor, SkillId, SkillPromptDelivery,
+    ModelOptionSelection, ProviderId, ProviderKind, ProviderSource, ProviderUnavailability,
+    SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, SkillDescriptor, SkillId,
+    SkillPromptDelivery,
 };
 use shaman::provider::{
     AttributedProviderEvent, CacheLifetime, ErrandAnswer, ErrandConsumption, ErrandFailed,
@@ -139,6 +140,11 @@ pub struct ControlledProviderRuntime {
     /// declines the Errand at once, and the Worktree is named as it is
     /// wherever no name is derived.
     worktree_names_held: Arc<AtomicBool>,
+    /// Where this Provider says it comes from, as an ACP Provider, where a
+    /// test says it is one; a Native Provider otherwise.
+    acp_source: Arc<Mutex<Option<ProviderSource>>>,
+    /// The name it goes by as an ACP Provider, where a test gives it one.
+    acp_name: Arc<std::sync::OnceLock<String>>,
 }
 
 pub struct StartRequest {
@@ -390,6 +396,8 @@ impl ControlledProvider {
                 errand_starts: errand_starts_tx,
                 session_shaped_errands: Arc::new(Mutex::new(false)),
                 worktree_names_held: Arc::new(AtomicBool::new(false)),
+                acp_source: Arc::default(),
+                acp_name: Arc::default(),
             }),
             Self {
                 starts: starts_rx,
@@ -441,6 +449,14 @@ impl ControlledProvider {
 impl ControlledProviderRuntime {
     /// Stands in for a Provider — an ACP Provider — that takes no steer into
     /// a Turn already working.
+    /// Makes this an ACP Provider from `source`, which says whether it is on
+    /// where nothing pins it, going by `name`, as a Provider registry hosting
+    /// it launches it.
+    pub fn declare_acp(&self, source: ProviderSource, name: &str) {
+        *self.acp_source.lock().unwrap() = Some(source);
+        let _ = self.acp_name.set(name.to_owned());
+    }
+
     pub fn withdraw_steer(&self) {
         self.steer_offered.store(false, Ordering::SeqCst);
     }
@@ -1335,7 +1351,24 @@ impl ProviderRuntime for ControlledProviderRuntime {
     // The wire identifier doubles as the display name so tests keep asserting
     // one vocabulary per double.
     fn display_name(&self) -> &str {
-        self.provider.as_str()
+        self.acp_name
+            .get()
+            .map_or(self.provider.as_str(), String::as_str)
+    }
+
+    fn kind(&self) -> ProviderKind {
+        if self.acp_source.lock().unwrap().is_some() {
+            ProviderKind::Acp
+        } else {
+            ProviderKind::Native
+        }
+    }
+
+    fn source(&self) -> ProviderSource {
+        self.acp_source
+            .lock()
+            .unwrap()
+            .unwrap_or(ProviderSource::Native)
     }
 
     fn supports_subagent_stop(&self) -> bool {

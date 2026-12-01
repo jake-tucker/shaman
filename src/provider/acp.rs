@@ -65,8 +65,10 @@ const AVAILABILITY_TTL: Duration = Duration::from_secs(300);
 const DEFAULT_MODEL_ID: &str = "default";
 
 /// One ACP Provider as Shaman launches it: its Provider ID, the name the user reads, and the
-/// program, arguments and environment that start it speaking ACP over its stdio.
-#[derive(Clone)]
+/// program, arguments and environment that start it speaking ACP over its stdio. Two are equal
+/// when they launch the same program the same way under the same name, which is how a
+/// [`ProviderRegistry`](super::ProviderRegistry) tells an edit from a Provider left as it was.
+#[derive(Clone, Eq, PartialEq)]
 pub struct AcpProvider {
     id: ProviderId,
     /// Where it comes from, which says whether it is on where nothing pins it.
@@ -132,6 +134,25 @@ impl AcpProvider {
             .map(|(name, value)| (name.into(), value.into()))
             .collect();
         self
+    }
+
+    /// The same Provider under the name `display_name`, whatever its source called it: what a
+    /// `provider.<id>.displayName` pin does.
+    pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
+        self.display_name = display_name.into();
+        self
+    }
+
+    pub fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    pub fn source(&self) -> ProviderSource {
+        self.source
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.display_name
     }
 
     /// What the user does when the command is not there to launch, which depends on where the

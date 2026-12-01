@@ -1204,6 +1204,9 @@ pub enum SettingsMutationError {
     /// Provider's Setting for an ID no ACP Provider may take, or a value it
     /// does not accept. `reason` follows "because" and names no value.
     Refused { key: String, reason: String },
+    /// The change would take away a Provider while a Session on it is
+    /// Working, which it waits for rather than cut that Turn short.
+    ProviderWorking { provider: ProviderId },
 }
 
 impl fmt::Display for SettingsMutationError {
@@ -1222,6 +1225,11 @@ impl fmt::Display for SettingsMutationError {
             Self::Refused { key, reason } => {
                 write!(formatter, "{key} was not changed, because {reason}")
             }
+            Self::ProviderWorking { provider } => write!(
+                formatter,
+                "provider {provider} was not removed, because a session on it is working; \
+                 try again once it settles"
+            ),
         }
     }
 }

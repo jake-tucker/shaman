@@ -19,7 +19,9 @@ use tokio::{sync::watch, time::Duration};
 use crate::{
     clock::ServerClock,
     protocol::{ModelId, ProviderId, SessionTimestamp, SettingsSnapshot, Usage},
-    provider::{ErrandConsumption, ErrandCost, ProviderErrand, ProviderRuntime, wait_for_shutdown},
+    provider::{
+        ErrandConsumption, ErrandCost, ProviderErrand, ProviderRegistry, wait_for_shutdown,
+    },
 };
 
 /// How long an Errand may take before Shaman stops waiting. Generous next to any
@@ -141,7 +143,7 @@ pub(crate) struct ErrandRunner {
     /// Every Provider runtime this server hosts. An Errand routes to the
     /// runtime its Agent Selection names and to no other: Shaman never walks to
     /// another Provider to get its own work done.
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    registry: ProviderRegistry,
     timeout: Duration,
     shutdown: watch::Receiver<bool>,
     /// The effective Settings in force, read when an Errand is about to run
@@ -156,13 +158,13 @@ pub(crate) struct ErrandRunner {
 
 impl ErrandRunner {
     pub(crate) fn new(
-        runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+        registry: ProviderRegistry,
         shutdown: watch::Receiver<bool>,
         settings: watch::Receiver<SettingsSnapshot>,
         ledger: Arc<dyn ErrandLedger>,
     ) -> Self {
         Self {
-            runtimes,
+            registry,
             timeout: DEFAULT_ERRAND_TIMEOUT,
             shutdown,
             settings,
@@ -205,12 +207,7 @@ impl ErrandRunner {
         purpose: ErrandPurpose,
         errand: ProviderErrand,
     ) -> Result<Value, ErrandFailure> {
-        let Some(runtime) = self
-            .runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == errand.selection.provider)
-            .cloned()
-        else {
+        let Some(runtime) = self.registry.runtime(&errand.selection.provider) else {
             return Err(ErrandFailure::ProviderNotHosted);
         };
         if !runtime.is_enabled(&self.settings.borrow().settings) {
@@ -318,7 +315,8 @@ mod tests {
         protocol::{AgentSelection, Cost},
         provider::{
             ErrandAnswer, ErrandFailed, ErrandFuture, ProviderError, ProviderFuture,
-            ProviderModelDiscovery, ProviderSessionConnection, ProviderSessionRequest,
+            ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection,
+            ProviderSessionRequest,
         },
     };
 
@@ -458,7 +456,7 @@ mod tests {
             // The timeout is long enough that a test reaching it has failed
             // rather than merely waited.
             runner: ErrandRunner::new(
-                Arc::new(vec![runtime]),
+                crate::provider::ProviderRegistry::new(vec![runtime]),
                 shutdown_rx,
                 settings_rx,
                 Arc::new(ledger.clone()),

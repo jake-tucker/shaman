@@ -44,7 +44,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -64,7 +63,7 @@ use crate::protocol::{
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
     TurnStatus, Workspace,
 };
-use crate::provider::{ProviderOrchestrator, SessionInterruption};
+use crate::provider::{ProviderOrchestrator, ProviderRegistry, SessionInterruption};
 use crate::questionnaire::AnswerMismatch;
 use crate::sessions::{
     AdmitPromptError, ApprovalPostureUpdate, CreateSessionError, Derivation, InterruptSessionError,
@@ -425,11 +424,11 @@ pub(crate) struct SessionOperations {
     /// rather than in front of it.
     derivation: Derivation,
     settings: watch::Receiver<SettingsSnapshot>,
-    /// The Providers this server hosts, in the fixed built-in order. Agent
+    /// The Providers this server hosts now, the fixed ones first. Agent
     /// Selections normalize against this set rather than any single Provider
-    /// identity. Each is beside where it comes from, which says whether it is
-    /// on where nothing pins it.
-    hosted_providers: Arc<Vec<(ProviderId, crate::protocol::ProviderSource)>>,
+    /// identity, and each runtime says where it comes from, which says
+    /// whether it is on where nothing pins it.
+    registry: ProviderRegistry,
     checkout_skill_timeout: Duration,
     /// The home and the timeout a Sidekick's Clone of a Repository URL
     /// takes.
@@ -472,7 +471,7 @@ impl SessionOperations {
         landing_agent_selection: LandingAgentSelectionStore,
         derivation: Derivation,
         settings: watch::Receiver<SettingsSnapshot>,
-        hosted_providers: Arc<Vec<(ProviderId, crate::protocol::ProviderSource)>>,
+        registry: ProviderRegistry,
         checkout_skill_timeout: Duration,
         cloning: WorkspaceCloning,
         sidekick_workspace: SidekickWorkspace,
@@ -496,7 +495,7 @@ impl SessionOperations {
             landing_agent_selection,
             derivation,
             settings,
-            hosted_providers,
+            registry,
             checkout_skill_timeout,
             cloning,
             sidekick_workspace,
@@ -1641,16 +1640,14 @@ impl SessionOperations {
     /// cannot work.
     /// Whether this Server hosts `provider`.
     fn hosts(&self, provider: &ProviderId) -> bool {
-        self.hosted_providers
-            .iter()
-            .any(|(hosted, _)| hosted == provider)
+        self.registry.runtime(provider).is_some()
     }
 
     fn is_selectable_provider(&self, provider: &ProviderId) -> bool {
         let settings = self.settings.borrow();
-        self.hosted_providers.iter().any(|(hosted, source)| {
-            hosted == provider && settings.settings.provider_enabled(hosted, *source)
-        })
+        self.registry
+            .runtime(provider)
+            .is_some_and(|runtime| runtime.is_enabled(&settings.settings))
     }
 
     /// The Provider a new Session beginning with `selection` will open on:
@@ -1662,12 +1659,11 @@ impl SessionOperations {
             .map(|selection| selection.provider.clone())
             .or_else(|| {
                 let settings = self.settings.borrow();
-                self.hosted_providers
+                self.registry
+                    .hosted()
                     .iter()
-                    .find(|(provider, source)| {
-                        settings.settings.provider_enabled(provider, *source)
-                    })
-                    .map(|(provider, _)| provider.clone())
+                    .find(|runtime| runtime.is_enabled(&settings.settings))
+                    .map(|runtime| runtime.provider_id())
             })
     }
 
@@ -1678,9 +1674,11 @@ impl SessionOperations {
         selection
             .map(|selection| selection.provider.clone())
             .or_else(|| {
-                self.hosted_providers
-                    .first()
-                    .map(|(provider, _)| provider.clone())
+                self.registry
+                    .hosted()
+                    .iter()
+                    .next()
+                    .map(|runtime| runtime.provider_id())
             })
     }
 

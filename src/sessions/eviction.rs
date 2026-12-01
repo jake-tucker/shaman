@@ -206,6 +206,29 @@ impl SessionStore {
         idle_trees.into_iter().map(|tree| tree[0]).collect()
     }
 
+    /// Lets go of the Provider actor `owner` owns through `actors` where
+    /// nothing runs or is owed on it, as eviction lets go of one, answering
+    /// whether it did. Judged and released under the store's lock, so no
+    /// Prompt admitted after can be handed to the actor stopping. For an
+    /// actor whose runtime was retired, which is let go of so that the next
+    /// Turn starts on the runtime its Provider runs on now.
+    pub(crate) fn release_if_idle(&self, owner: SessionId, actors: &dyn ProviderActors) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        if !state.sessions.contains_key(&owner) || state.holds_work_riding(owner) {
+            return false;
+        }
+        // Nothing waits on what finishes once it has stopped: the actor
+        // asking is what stops, and a later one waits for it.
+        drop(actors.release(&[owner]));
+        if state.set_actor_owes_work(owner, false) {
+            state.reconcile_pending_compaction(&self.storage, owner);
+        }
+        true
+    }
+
     /// Whether the Provider process the actor `owner` owns may be stopped
     /// while it waits for the next Turn: nothing runs or is owed on that
     /// actor — in `owner`, or in any native Subagent riding it — that the

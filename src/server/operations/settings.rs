@@ -37,8 +37,8 @@ use tokio::sync::{Mutex, watch};
 use super::{RegistryStanding, RootDiscovery, SessionOperations};
 use crate::server::root_discovery::Ticket;
 use crate::{
-    protocol::{SettingMutation, SettingsSnapshot},
-    provider::{ProviderOrchestrator, ProviderRuntime},
+    protocol::{AcpProviderPin, SettingMutation, SettingsSnapshot},
+    provider::{ProviderOrchestrator, ProviderRegistry},
     relays::RelayController,
     serving::ServingController,
     sessions::SessionStore,
@@ -52,9 +52,10 @@ pub(crate) struct SettingsAdoption {
     documents: ConfigDocuments,
     /// The settings in force, pushed to every attached Client as they change.
     snapshot: Arc<watch::Sender<SettingsSnapshot>>,
-    /// Every hosted Provider runtime, handed the Server Settings it now runs
-    /// under.
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    /// The Providers this Server hosts: it takes the Providers the Settings
+    /// define by hand and the names they pin, and every hosted runtime is
+    /// handed the Server Settings it now runs under.
+    registry: ProviderRegistry,
     /// Moved to whatever the Serving Settings now say.
     serving: ServingController,
     /// Holds an entry for each Relay the Settings now pin.
@@ -84,7 +85,8 @@ impl SettingsAdoption {
                 .collect::<Vec<_>>()
         };
         crate::settings::log_diagnostics(&fresh);
-        for runtime in self.runtimes.iter() {
+        self.registry.adopt_settings(&snapshot.settings);
+        for runtime in self.registry.hosted().iter() {
             runtime.apply_settings(&snapshot.settings);
         }
         let (pinned_relays, pinned_in) = crate::settings::relay_pins(snapshot);
@@ -97,14 +99,14 @@ impl SettingsAdoption {
     pub(in crate::server) fn new(
         documents: ConfigDocuments,
         snapshot: Arc<watch::Sender<SettingsSnapshot>>,
-        runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+        registry: ProviderRegistry,
         serving: ServingController,
         relays: RelayController,
     ) -> Self {
         Self {
             documents,
             snapshot,
-            runtimes,
+            registry,
             serving,
             relays,
             changes: OneChangeAtATime::default(),
@@ -170,8 +172,16 @@ impl SessionOperations {
         &self,
         mutation: SettingMutation,
     ) -> Result<SettingChanged, SettingsMutationError> {
+        let sessions = self.sessions.clone();
         let changed = self
             .put_settings_in_force(move |documents, in_force| {
+                if let Some(provider) = removed_provider(&mutation, &in_force)
+                    && sessions.works_on_provider(provider)
+                {
+                    return Err(SettingsMutationError::ProviderWorking {
+                        provider: provider.clone(),
+                    });
+                }
                 documents.mutate(&mutation, &in_force).map(Some)
             })
             .await?;
@@ -277,6 +287,29 @@ impl SessionOperations {
         }
         Ok(Some(changed))
     }
+}
+
+/// The Provider `mutation` takes away the definition of, where the settings
+/// `in_force` define it by hand: the one way a change of a Setting removes a
+/// Provider, which is refused while a Session on it is Working. Whatever
+/// another source offers under its ID then runs in its place, which a Session
+/// at work on it would be cut short by all the same.
+fn removed_provider<'a>(
+    mutation: &'a SettingMutation,
+    in_force: &SettingsSnapshot,
+) -> Option<&'a crate::protocol::ProviderId> {
+    let SettingMutation::ProviderAcp {
+        provider,
+        pin: AcpProviderPin::Launch(None),
+    } = mutation
+    else {
+        return None;
+    };
+    in_force
+        .settings
+        .acp_provider(provider)
+        .and_then(|pinned| pinned.launch.as_ref())
+        .map(|_| provider)
 }
 
 /// How long after a document was modified its stamp is too soon to trust: at

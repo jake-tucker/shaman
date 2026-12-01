@@ -7,9 +7,12 @@ use crate::{
     protocol::{
         AgentSelection, AgentSelectionMaterializationError, ApprovalPosture, ModelAvailability,
         ModelCatalog, ModelDescriptor, ModelOptionSelection, ProviderCatalogStatus, ProviderId,
-        ProviderModelCatalog, ProviderUnavailability, SessionTimestamp, SettingsSnapshot,
+        ProviderModelCatalog, ProviderSource, ProviderUnavailability, SessionTimestamp,
+        SettingsSnapshot,
     },
-    provider::{ProviderError, ProviderRuntime, validate_models},
+    provider::{
+        HostedProviders, ProviderError, ProviderRegistry, ProviderRuntime, validate_models,
+    },
 };
 
 /// The Model Catalog one Provider served the last time discovery succeeded,
@@ -48,11 +51,24 @@ impl CatalogMemory {
 
 #[derive(Clone)]
 pub(crate) struct ModelCatalogService {
-    providers: Arc<Vec<ProviderCatalog>>,
+    /// One catalog for each Provider hosted, as the registry last said.
+    providers: Arc<Mutex<Catalogs>>,
     /// Bumped whenever what [`Self::current`] would answer changes: a
-    /// discovery settling, or a Provider's Enablement turning. A stream
-    /// pushing the catalog to clients waits on it.
+    /// discovery settling, a Provider's Enablement turning, or a Provider
+    /// coming to be hosted, replaced, or hosted no longer. A stream pushing
+    /// the catalog to clients waits on it.
     changes: watch::Sender<u64>,
+    registry: ProviderRegistry,
+    settings: watch::Receiver<SettingsSnapshot>,
+    remember: Option<RememberCatalog>,
+}
+
+/// The catalogs of the Providers hosted when the registry last changed, and
+/// whatever an earlier process remembered of a Provider not hosted yet.
+struct Catalogs {
+    hosted: HostedProviders,
+    catalogs: Arc<Vec<ProviderCatalog>>,
+    remembered: Vec<RememberedProviderCatalog>,
 }
 
 #[derive(Clone)]
@@ -68,6 +84,16 @@ struct ProviderCatalog {
     /// consult its Provider. A Provider the user turned off is never asked for
     /// its Models, so no process starts on its behalf.
     settings: watch::Receiver<SettingsSnapshot>,
+    /// What the Settings said of this Provider when last looked at, so a
+    /// change of them is told from one leaving it as it was.
+    followed: Arc<Mutex<FollowedSettings>>,
+}
+
+/// What the Settings said of one Provider when last looked at.
+struct FollowedSettings {
+    enabled: bool,
+    catalog_settings: u64,
+    approval_posture: Option<ApprovalPosture>,
 }
 
 #[derive(Default)]
@@ -125,62 +151,168 @@ impl ModelCatalogService {
     /// names a Provider this server does not host, is dropped rather than
     /// served.
     pub(crate) fn new(
-        runtimes: impl IntoIterator<Item = Arc<dyn ProviderRuntime>>,
+        registry: ProviderRegistry,
         settings: watch::Receiver<SettingsSnapshot>,
         memory: CatalogMemory,
     ) -> Self {
         let CatalogMemory {
-            mut remembered,
+            remembered,
             remember,
         } = memory;
         let (changes, _) = watch::channel(0);
+        let hosted = registry.hosted();
         let service = Self {
-            providers: Arc::new(
-                runtimes
-                    .into_iter()
-                    .map(|runtime| {
-                        let provider = runtime.provider_id();
-                        let state = remembered
-                            .iter()
-                            .position(|candidate| candidate.provider == provider)
-                            .map(|index| remembered.swap_remove(index))
-                            .filter(|candidate| {
-                                match admissible_discovery(&provider, &candidate.models) {
-                                    Ok(()) => true,
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            %provider,
-                                            "dropping the remembered Model Catalog: {error}"
-                                        );
-                                        false
-                                    }
-                                }
-                            })
-                            .map(|mut candidate| {
-                                candidate.models = runtime.models_offered_under(
-                                    candidate.models,
-                                    &settings.borrow().settings,
-                                );
-                                candidate
-                            })
-                            .map_or_else(CatalogState::default, CatalogState::remembered);
-                        ProviderCatalog {
-                            provider,
-                            display_name: runtime.display_name().to_owned(),
-                            runtime,
-                            state: Arc::new(Mutex::new(state)),
-                            generation: watch::channel(0).0,
-                            changes: changes.clone(),
-                            remember: remember.clone(),
-                            settings: settings.clone(),
-                        }
-                    })
-                    .collect(),
-            ),
+            providers: Arc::new(Mutex::new(Catalogs {
+                hosted: hosted.clone(),
+                catalogs: Arc::new(Vec::new()),
+                remembered,
+            })),
             changes,
+            registry,
+            settings: settings.clone(),
+            remember,
         };
+        {
+            let mut catalogs = service.lock();
+            let built = hosted
+                .iter()
+                .map(|runtime| service.catalog_for(runtime, &mut catalogs.remembered))
+                .collect();
+            catalogs.catalogs = Arc::new(built);
+        }
         service.refresh_providers_as_they_are_enabled(settings);
+        service.follow_hosted_providers();
         service
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Catalogs> {
+        self.providers
+            .lock()
+            .expect("Model catalog lock is not poisoned")
+    }
+
+    /// The catalog of `runtime`'s Provider, seeded with what an earlier
+    /// process remembered of it where that passes the checks a live catalog
+    /// must; a remembered catalog is taken by the first runtime of its
+    /// Provider, and is not served by one replacing it.
+    fn catalog_for(
+        &self,
+        runtime: &Arc<dyn ProviderRuntime>,
+        remembered: &mut Vec<RememberedProviderCatalog>,
+    ) -> ProviderCatalog {
+        let provider = runtime.provider_id();
+        let state = remembered
+            .iter()
+            .position(|candidate| candidate.provider == provider)
+            .map(|index| remembered.swap_remove(index))
+            .filter(
+                |candidate| match admissible_discovery(&provider, &candidate.models) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            %provider,
+                            "dropping the remembered Model Catalog: {error}"
+                        );
+                        false
+                    }
+                },
+            )
+            .map(|mut candidate| {
+                candidate.models = runtime
+                    .models_offered_under(candidate.models, &self.settings.borrow().settings);
+                candidate
+            })
+            .map_or_else(CatalogState::default, CatalogState::remembered);
+        let in_force = self.settings.borrow();
+        let followed = FollowedSettings {
+            enabled: runtime.is_enabled(&in_force.settings),
+            catalog_settings: runtime.catalog_settings_fingerprint(&in_force.settings),
+            approval_posture: ApprovalPosture::for_provider(&provider, &in_force.settings),
+        };
+        drop(in_force);
+        ProviderCatalog {
+            provider,
+            display_name: runtime.display_name().to_owned(),
+            runtime: runtime.clone(),
+            state: Arc::new(Mutex::new(state)),
+            generation: watch::channel(0).0,
+            changes: self.changes.clone(),
+            remember: self.remember.clone(),
+            settings: self.settings.clone(),
+            followed: Arc::new(Mutex::new(followed)),
+        }
+    }
+
+    /// One catalog for each Provider hosted now, brought in step with the
+    /// registry where it has changed since they were last read: a Provider
+    /// newly hosted is given a catalog, one whose runtime was replaced is
+    /// given a fresh one and asked for its Models where it is on, and one
+    /// hosted no longer is let go.
+    fn providers(&self) -> Arc<Vec<ProviderCatalog>> {
+        let hosted = self.registry.hosted();
+        let mut catalogs = self.lock();
+        if catalogs.hosted.is(&hosted) {
+            return catalogs.catalogs.clone();
+        }
+        let mut fresh = Vec::new();
+        let mut built = Vec::with_capacity(hosted.len());
+        let Catalogs {
+            catalogs: before,
+            remembered,
+            ..
+        } = &mut *catalogs;
+        for runtime in hosted.iter() {
+            match before
+                .iter()
+                .find(|catalog| crate::provider::same_runtime(&catalog.runtime, runtime))
+            {
+                Some(same) => built.push(same.clone()),
+                None => {
+                    let catalog = self.catalog_for(runtime, remembered);
+                    fresh.push(catalog.clone());
+                    built.push(catalog);
+                }
+            }
+        }
+        catalogs.hosted = hosted;
+        catalogs.catalogs = Arc::new(built);
+        let current = catalogs.catalogs.clone();
+        drop(catalogs);
+        // A Provider newly hosted, or edited, is the user's own act, and is
+        // asked at once what it offers now, where it is on.
+        for catalog in fresh {
+            if catalog.is_enabled() {
+                catalog.begin_refresh();
+            }
+        }
+        self.changes.send_modify(|changes| *changes += 1);
+        current
+    }
+
+    /// Follows the registry, so a Provider coming to be hosted, replaced, or
+    /// hosted no longer reaches every client as the change is made.
+    fn follow_hosted_providers(&self) {
+        let service = self.clone();
+        let mut hosted = self.registry.subscribe();
+        tokio::spawn(async move {
+            while hosted.changed().await.is_ok() {
+                hosted.borrow_and_update();
+                service.providers();
+            }
+        });
+    }
+
+    /// The catalogs a client is told of: every Native Provider, on or off,
+    /// and every ACP Provider the user turned on, installed, or defined by
+    /// hand. One Shaman merely found on this machine is left out until the
+    /// user turns it on, so nothing they never chose clutters a Remote's,
+    /// a thin Client's, or a Sidekick's list (ADR-0091).
+    fn published(&self) -> Vec<ProviderCatalog> {
+        self.providers()
+            .iter()
+            .filter(|catalog| catalog.is_published())
+            .cloned()
+            .collect()
     }
 
     /// The catalog as it stands, without asking any Provider. What a
@@ -189,7 +321,7 @@ impl ModelCatalogService {
     pub(crate) fn current(&self) -> ModelCatalog {
         ModelCatalog {
             providers: self
-                .providers
+                .published()
                 .iter()
                 .map(ProviderCatalog::current_or_disabled)
                 .collect(),
@@ -206,7 +338,7 @@ impl ModelCatalogService {
     /// only what it remembered is what calls this; a Provider already
     /// discovered live is left alone, so reconnecting clients cost nothing.
     pub(crate) fn warm(&self) {
-        for catalog in self.providers.iter() {
+        for catalog in self.providers().iter() {
             if !catalog.is_enabled() {
                 continue;
             }
@@ -234,47 +366,10 @@ impl ModelCatalogService {
     ) {
         let service = self.clone();
         tokio::spawn(async move {
-            let mut was_enabled = service
-                .providers
-                .iter()
-                .map(ProviderCatalog::is_enabled)
-                .collect::<Vec<_>>();
-            let mut was_under = service
-                .providers
-                .iter()
-                .map(ProviderCatalog::catalog_settings_fingerprint)
-                .collect::<Vec<_>>();
-            let mut was_posture = service
-                .providers
-                .iter()
-                .map(ProviderCatalog::approval_posture)
-                .collect::<Vec<_>>();
             while settings.changed().await.is_ok() {
                 let mut turned = false;
-                for (((catalog, was_enabled), was_under), was_posture) in service
-                    .providers
-                    .iter()
-                    .zip(was_enabled.iter_mut())
-                    .zip(was_under.iter_mut())
-                    .zip(was_posture.iter_mut())
-                {
-                    let is_enabled = catalog.is_enabled();
-                    if is_enabled && !*was_enabled {
-                        catalog.begin_refresh();
-                    }
-                    turned |= is_enabled != *was_enabled;
-                    *was_enabled = is_enabled;
-                    let is_under = catalog.catalog_settings_fingerprint();
-                    if is_under != *was_under {
-                        catalog.follow_catalog_settings();
-                        turned = true;
-                    }
-                    *was_under = is_under;
-                    let is_posture = catalog.approval_posture();
-                    if is_posture != *was_posture {
-                        turned = true;
-                    }
-                    *was_posture = is_posture;
+                for catalog in service.providers().iter() {
+                    turned |= catalog.follow_settings();
                 }
                 if turned {
                     service.changes.send_modify(|changes| *changes += 1);
@@ -285,13 +380,13 @@ impl ModelCatalogService {
 
     pub(crate) async fn list(&self) -> ModelCatalog {
         ModelCatalog {
-            providers: join_all(self.providers.iter().map(ProviderCatalog::list)).await,
+            providers: join_all(self.published().iter().map(ProviderCatalog::list)).await,
         }
     }
 
     pub(crate) async fn refresh(&self) -> ModelCatalog {
         ModelCatalog {
-            providers: join_all(self.providers.iter().map(ProviderCatalog::refresh)).await,
+            providers: join_all(self.published().iter().map(ProviderCatalog::refresh)).await,
         }
     }
 
@@ -305,7 +400,7 @@ impl ModelCatalogService {
     /// is not asked again.
     pub(crate) async fn known(&self) -> ModelCatalog {
         ModelCatalog {
-            providers: join_all(self.providers.iter().map(ProviderCatalog::known)).await,
+            providers: join_all(self.published().iter().map(ProviderCatalog::known)).await,
         }
     }
 
@@ -315,7 +410,7 @@ impl ModelCatalogService {
     /// user cannot use yet — or has turned off — is passed over, so a first
     /// Prompt never lands on a Provider that will not work.
     pub(crate) fn default_selection(&self) -> Option<AgentSelection> {
-        self.providers
+        self.providers()
             .iter()
             .find_map(ProviderCatalog::default_selection)
     }
@@ -342,9 +437,10 @@ impl ModelCatalogService {
         pinned: Option<&AgentSelection>,
     ) -> Option<AgentSelection> {
         let catalog = self
-            .providers
+            .providers()
             .iter()
-            .find(|catalog| &catalog.provider == provider)?;
+            .find(|catalog| &catalog.provider == provider)?
+            .clone();
         catalog.resolved_errand_selection(pinned).await
     }
 
@@ -412,14 +508,14 @@ impl ModelCatalogService {
     }
 
     fn takes_routing_tier(&self, selection: &AgentSelection) -> bool {
-        self.providers
+        self.providers()
             .iter()
             .find(|catalog| catalog.provider == selection.provider)
             .is_some_and(|catalog| catalog.runtime.takes_routing_tier(&selection.model))
     }
 
     fn cached_models(&self, provider: &ProviderId) -> Option<Vec<ModelDescriptor>> {
-        self.providers
+        self.providers()
             .iter()
             .find(|catalog| &catalog.provider == provider)?
             .state
@@ -435,6 +531,40 @@ impl ProviderCatalog {
     /// consult the runtime asks here first.
     fn is_enabled(&self) -> bool {
         self.runtime.is_enabled(&self.settings.borrow().settings)
+    }
+
+    /// Whether a client is told of this Provider: any but one Shaman merely
+    /// found on this machine that the user has not turned on.
+    fn is_published(&self) -> bool {
+        self.runtime.source() != ProviderSource::AutoDetected || self.is_enabled()
+    }
+
+    /// Follows a change of the Settings: a Provider turned back on is asked
+    /// for its Models, one whose catalog depends on a Setting that changed
+    /// follows it, and the answer is whether what a client is told of this
+    /// Provider may have changed.
+    fn follow_settings(&self) -> bool {
+        let enabled = self.is_enabled();
+        let catalog_settings = self.catalog_settings_fingerprint();
+        let approval_posture = self.approval_posture();
+        let mut followed = self
+            .followed
+            .lock()
+            .expect("Model catalog lock is not poisoned");
+        let mut turned = false;
+        if enabled && !followed.enabled {
+            self.begin_refresh();
+        }
+        turned |= enabled != followed.enabled;
+        followed.enabled = enabled;
+        if catalog_settings != followed.catalog_settings {
+            self.follow_catalog_settings();
+            turned = true;
+        }
+        followed.catalog_settings = catalog_settings;
+        turned |= approval_posture != followed.approval_posture;
+        followed.approval_posture = approval_posture;
+        turned
     }
 
     fn catalog_settings_fingerprint(&self) -> u64 {
@@ -1138,7 +1268,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(tier_setting(false));
         let runtime = TierGatedRuntime::new(false, false);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             remembered_with(vec![routing_tier()]),
         );
@@ -1162,7 +1292,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(tier_setting(true));
         let runtime = TierGatedRuntime::new(true, false);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             remembered_with(Vec::new()),
         );
@@ -1179,7 +1309,7 @@ mod tests {
         let (settings, settings_rx) = watch::channel(tier_setting(false));
         let runtime = TierGatedRuntime::new(false, false);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1224,7 +1354,7 @@ mod tests {
         let (settings, settings_rx) = watch::channel(tier_setting(true));
         let runtime = TierGatedRuntime::new(true, false);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1244,7 +1374,7 @@ mod tests {
         let (settings, settings_rx) = watch::channel(tier_setting(false));
         let runtime = TierGatedRuntime::new(false, true);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1275,7 +1405,7 @@ mod tests {
         let (settings, settings_rx) = watch::channel(tier_setting(true));
         let runtime = TierGatedRuntime::new(true, true);
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1378,7 +1508,9 @@ mod tests {
     ) -> (ModelCatalogService, watch::Sender<SettingsSnapshot>) {
         let (settings, settings_rx) = watch::channel(tier_setting(true));
         let service = ModelCatalogService::new(
-            [TierGatedRuntime::new(true, false) as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![
+                TierGatedRuntime::new(true, false) as Arc<dyn ProviderRuntime>
+            ]),
             settings_rx,
             remembered_with(options),
         );
@@ -1416,7 +1548,9 @@ mod tests {
 
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let takes_none = ModelCatalogService::new(
-            [Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![
+                Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>
+            ]),
             settings_rx,
             CatalogMemory {
                 remembered: vec![remembered("Stub")],
@@ -1592,7 +1726,7 @@ mod tests {
         use crate::protocol::{ProviderCapabilities, ProviderKind};
         let (settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let service = ModelCatalogService::new(
-            [Arc::new(DeclaringRuntime) as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![Arc::new(DeclaringRuntime) as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1619,7 +1753,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory {
                 remembered: vec![remembered("Remembered Stub")],
@@ -1645,7 +1779,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1678,7 +1812,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory {
                 remembered: vec![remembered("Remembered Stub")],
@@ -1708,7 +1842,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory {
                 remembered: vec![remembered("Remembered Stub")],
@@ -1745,7 +1879,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime.clone() as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime.clone() as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1787,7 +1921,7 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let runtime = Arc::new(FailingAfterFirstRuntime::new());
         let service = ModelCatalogService::new(
-            [runtime as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1824,7 +1958,7 @@ mod tests {
             ),
         ));
         let service = ModelCatalogService::new(
-            [runtime as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![runtime as Arc<dyn ProviderRuntime>]),
             settings_rx,
             CatalogMemory::none(),
         );
@@ -1855,7 +1989,9 @@ mod tests {
         let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let (remembered_tx, mut remembered_rx) = tokio::sync::mpsc::unbounded_channel();
         let service = ModelCatalogService::new(
-            [Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![
+                Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>
+            ]),
             settings_rx,
             CatalogMemory {
                 remembered: Vec::new(),
@@ -1889,7 +2025,9 @@ mod tests {
     async fn refresh_reports_the_settled_status_despite_concurrent_list_rearming() {
         let (settings, settings_rx) = watch::channel(SettingsSnapshot::default());
         let service = ModelCatalogService::new(
-            [Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>],
+            ProviderRegistry::new(vec![
+                Arc::new(FailingAfterFirstRuntime::new()) as Arc<dyn ProviderRuntime>
+            ]),
             settings_rx,
             CatalogMemory::none(),
         );

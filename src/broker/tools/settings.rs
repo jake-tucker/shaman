@@ -492,6 +492,12 @@ fn answered(
                 "Nothing was changed: `{key}` does not take that, because {reason}."
             )));
         }
+        Err(SettingsMutationError::ProviderWorking { provider }) => {
+            return Err(ToolRefusal::new(format!(
+                "Nothing was changed: `{key}` would take Provider `{provider}` away while a \
+                 Session on it is Working; try again once it settles."
+            )));
+        }
     };
     let notes = [
         (!snapshot.settings.broker.enabled).then_some(BROKER_OFF),

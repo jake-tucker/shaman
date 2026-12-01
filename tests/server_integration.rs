@@ -48,6 +48,8 @@ mod onboarding;
 mod preparation_recovery;
 #[path = "server_integration/promotions.rs"]
 mod promotions;
+#[path = "server_integration/provider_registry.rs"]
+mod provider_registry;
 #[path = "server_integration/relays.rs"]
 mod relays;
 #[path = "server_integration/state_loss.rs"]

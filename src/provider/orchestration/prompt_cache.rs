@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::clock::ServerClock;
 use crate::protocol::{ModelId, ProviderId, SessionId, TurnId};
-use crate::provider::CacheLifetime;
+use crate::provider::{CacheLifetime, ProviderRegistry};
 use futures_util::FutureExt;
 
 use crate::sessions::{
@@ -172,18 +172,16 @@ pub(super) fn note_reported_lapse(
 /// for the store to settle by a Turn nothing staged. A Provider no runtime
 /// hosts keeps no cache that lapses.
 pub(crate) struct HostedCacheDeclarations {
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    registry: ProviderRegistry,
 }
 
 impl HostedCacheDeclarations {
-    pub(crate) fn new(runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>) -> Self {
-        Self { runtimes }
+    pub(crate) fn new(registry: ProviderRegistry) -> Self {
+        Self { registry }
     }
 
-    fn runtime(&self, provider: &ProviderId) -> Option<&Arc<dyn ProviderRuntime>> {
-        self.runtimes
-            .iter()
-            .find(|runtime| runtime.provider_id() == *provider)
+    fn runtime(&self, provider: &ProviderId) -> Option<Arc<dyn ProviderRuntime>> {
+        self.registry.runtime(provider)
     }
 }
 
@@ -204,23 +202,21 @@ impl CacheDeclarations for HostedCacheDeclarations {
 /// it has none of its own — a Model choosing a route — those of the Model
 /// whose call wrote the cache. A Provider no runtime hosts has none.
 pub(super) struct RuntimeLapseRates {
-    pub(super) runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    pub(super) registry: ProviderRegistry,
     pub(super) requests: mpsc::UnboundedSender<LapseRateRequest>,
 }
 
 impl RuntimeLapseRates {
-    fn runtime(&self, rates_for: &RatesFor) -> Option<&Arc<dyn ProviderRuntime>> {
-        runtime_for(&self.runtimes, rates_for)
+    fn runtime(&self, rates_for: &RatesFor) -> Option<Arc<dyn ProviderRuntime>> {
+        runtime_for(&self.registry, rates_for)
     }
 }
 
-fn runtime_for<'a>(
-    runtimes: &'a [Arc<dyn ProviderRuntime>],
+fn runtime_for(
+    registry: &ProviderRegistry,
     rates_for: &RatesFor,
-) -> Option<&'a Arc<dyn ProviderRuntime>> {
-    runtimes
-        .iter()
-        .find(|runtime| runtime.provider_id() == rates_for.selection.provider)
+) -> Option<Arc<dyn ProviderRuntime>> {
+    registry.runtime(&rates_for.selection.provider)
 }
 
 /// The prices `runtime` states for `rates_for`: the selected Model's, or,
@@ -264,7 +260,7 @@ impl LapseRateSource for RuntimeLapseRates {
 /// forecast at, until the Server stops, as [`RuntimeLapseRates`] finds them.
 /// Each is looked up apart, since one may wait on a rate table's fetch.
 pub(super) async fn answer_lapse_rate_requests(
-    runtimes: Arc<Vec<Arc<dyn ProviderRuntime>>>,
+    registry: ProviderRegistry,
     sessions: SessionStore,
     updates: ProviderUpdateGate,
     mut shutdown: watch::Receiver<bool>,
@@ -279,7 +275,7 @@ pub(super) async fn answer_lapse_rate_requests(
                 None => return,
             },
         };
-        let runtime = runtime_for(&runtimes, &request.rates_for).cloned();
+        let runtime = runtime_for(&registry, &request.rates_for);
         let sessions = sessions.clone();
         let updates = updates.clone();
         tokio::spawn(async move {

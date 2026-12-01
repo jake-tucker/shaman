@@ -806,6 +806,26 @@ impl SessionStore {
             .map(|selection| selection.provider.clone())
     }
 
+    /// Whether any Session held on `provider` is Working, as a deletion
+    /// reads it: what a Provider's removal waits for, so it never cuts a
+    /// Turn short under its user.
+    pub(crate) fn works_on_provider(&self, provider: &ProviderId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .values()
+            .any(|record| {
+                record.summary.session.working_since.is_some()
+                    && record
+                        .snapshot
+                        .session
+                        .agent_selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.provider == *provider)
+            })
+    }
+
     pub(crate) fn resume_state(
         &self,
         session_id: SessionId,
