@@ -1134,7 +1134,8 @@ impl SessionOperations {
     /// all, it begins a Turn of its own, but where steers a completed Turn
     /// left wait to begin the next it joins them behind the last, to steer
     /// that Turn, unless it binds a Skill (ADR 0087); under the Turn a requested
-    /// Compaction began it is refused (ADR 0041). One that fails a check is
+    /// Compaction began it is refused (ADR 0041), and so it is under any
+    /// working Turn of a Provider that takes no steer (ADR 0087). One that fails a check is
     /// refused under the answer its admission as a steer would have given,
     /// and stays queued. One already a steer is answered as it stands, and
     /// its Provider is asked nothing more.
@@ -1146,15 +1147,18 @@ impl SessionOperations {
         self.hydrate(session_id)
             .await
             .map_err(|_| PromptRefusal::Storage)?;
-        let (prompt, delivery, snapshot) =
-            match self.sessions.promotion_candidate(session_id, prompt_id)? {
-                PromotionCandidate::AlreadySteering(prompt) => return Ok(prompt),
-                PromotionCandidate::Queued {
-                    prompt,
-                    delivery,
-                    snapshot,
-                } => (prompt, delivery, snapshot),
-            };
+        let steering = self.providers.steer_support(session_id);
+        let (prompt, delivery, snapshot) = match self
+            .sessions
+            .promotion_candidate(session_id, prompt_id, steering)?
+        {
+            PromotionCandidate::AlreadySteering(prompt) => return Ok(prompt),
+            PromotionCandidate::Queued {
+                prompt,
+                delivery,
+                snapshot,
+            } => (prompt, delivery, snapshot),
+        };
 
         // A Subagent's Session holds no Prompt to promote, so its checkout
         // is never brought back here.
@@ -1185,7 +1189,7 @@ impl SessionOperations {
 
         let promotion = self
             .sessions
-            .promote(session_id, prompt_id)
+            .promote(session_id, prompt_id, steering)
             .inspect_err(|error| {
                 if let PromptMutationError::Unrecorded(error) = error {
                     tracing::warn!(%session_id, "a promotion was not recorded: {error}");

@@ -14,7 +14,7 @@ use crate::{
     },
     sessions::{
         DeliveredTurnStatus, InterruptTarget, OpenInterventions, PromptAdmissionDisposition,
-        PromptMutationError, ProviderTurnOutcome, SessionStore, StoreOutcome,
+        PromptMutationError, ProviderTurnOutcome, SessionStore, SteerSupport, StoreOutcome,
         TrailingCommandOutput,
     },
     storage::{RestoredSessions, StorageRepository, StorageWriter},
@@ -195,6 +195,38 @@ async fn a_refused_steer_is_marked_asked_no_more_and_its_error_stays_in_the_turn
         None,
         "its Provider is not asked again"
     );
+    writer.shutdown().await.unwrap();
+}
+
+/// A steer reaching a working Turn whose Provider takes none (ADR 0087)
+/// waits as one its Provider refused does, with no Error in the Turn, and
+/// begins the next Turn once this one completes.
+#[tokio::test]
+async fn a_steer_a_provider_taking_none_cannot_take_waits_without_an_error_and_begins_the_next() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = crate::paths::canonical(directory.path()).unwrap();
+    let (writer, store, session_id, turn) = working(&workspace).await;
+    let held = steer(&store, session_id, "B written while A works");
+
+    store
+        .hold_unsteerable(session_id, turn, held)
+        .unwrap()
+        .expect("the steer was waiting");
+
+    let snapshot = store.snapshot(session_id).unwrap();
+    let read_held = read(&snapshot, held);
+    assert_eq!(read_held.status, PromptStatus::Pending, "it waits");
+    assert_eq!(read_held.refused_in, Some(turn));
+    assert!(
+        !snapshot
+            .activities
+            .iter()
+            .any(|activity| matches!(activity, crate::protocol::Activity::Error { .. })),
+        "nothing went wrong, so no Error stands"
+    );
+    assert_eq!(store.next_pending_steer(session_id, turn).unwrap(), None);
+    settle(&store, session_id, turn, TurnStatus::Completed);
+    assert_eq!(store.carried_steer_opener(session_id), Some(held));
     writer.shutdown().await.unwrap();
 }
 
@@ -574,7 +606,9 @@ async fn a_steer_sent_while_carried_steers_wait_joins_them_in_the_order_written(
         "E queued meanwhile",
         PromptDelivery::Queue,
     );
-    let promoted = store.promote(session_id, queued).unwrap();
+    let promoted = store
+        .promote(session_id, queued, SteerSupport::Supported)
+        .unwrap();
     assert_eq!(promoted.disposition, PromptAdmissionDisposition::SteerNext);
     let continuation = store.snapshot(session_id).unwrap().turns[1].id;
     settle(&store, session_id, continuation, TurnStatus::Completed);
@@ -1137,7 +1171,9 @@ impl Walk<'_> {
                         && prompt.delivery == PromptDelivery::Queue
                 });
                 if let Some(prompt) = queued {
-                    let _ = self.store.promote(session_id, prompt.id);
+                    let _ = self
+                        .store
+                        .promote(session_id, prompt.id, SteerSupport::Supported);
                 }
             }
             14 => {
@@ -1493,7 +1529,9 @@ async fn a_prompt_promoted_in_the_gap_is_asked_after_the_steers_carried_before_i
     let opener = steer(&store, session_id, "O begins the next");
     let behind = steer(&store, session_id, "R steers it");
     settle(&store, session_id, first, TurnStatus::Completed);
-    let promoted = store.promote(session_id, queued).unwrap();
+    let promoted = store
+        .promote(session_id, queued, SteerSupport::Supported)
+        .unwrap();
     assert_eq!(promoted.disposition, PromptAdmissionDisposition::SteerNext);
 
     let next = store
@@ -1520,7 +1558,9 @@ async fn a_prompt_promoted_in_the_gap_and_carried_again_does_not_begin_the_turn_
     let opener = steer(&store, session_id, "O begins the next");
     let behind = steer(&store, session_id, "R steers it");
     settle(&store, session_id, first, TurnStatus::Completed);
-    store.promote(session_id, queued).unwrap();
+    store
+        .promote(session_id, queued, SteerSupport::Supported)
+        .unwrap();
     let next = store
         .deliver_prompt(session_id, opener, None, DeliveredTurnStatus::Active)
         .unwrap()
@@ -1546,7 +1586,9 @@ async fn a_prompt_promoted_under_a_working_turn_is_asked_after_the_steers_writte
     let (writer, store, session_id, first) = working(&workspace).await;
     let (queued, _) = send(&store, session_id, "P queued first", PromptDelivery::Queue);
     let earlier = steer(&store, session_id, "R steered before P's promotion");
-    let promoted = store.promote(session_id, queued).unwrap();
+    let promoted = store
+        .promote(session_id, queued, SteerSupport::Supported)
+        .unwrap();
     assert_eq!(
         promoted.disposition,
         PromptAdmissionDisposition::SteerActive

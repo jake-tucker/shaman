@@ -61,7 +61,7 @@ use crate::sessions::{
     ApprovalPostureUpdate, BrokeredSpawn, BrokeredSpawnCap, BrokeredSpawnError,
     CompactSessionError, DelegatingAgent, DeliveredDelegation, DeliveredTurn, DeliveredTurnStatus,
     IdleStretch, InterruptSessionError, InterruptTarget, OpenInterventions, ProviderTurnOutcome,
-    ReportContinuation, SessionStore, StoredSubagent, TrailingCommandOutput,
+    ReportContinuation, SessionStore, SteerSupport, StoredSubagent, TrailingCommandOutput,
     command_output_changes, earliest_pending_prompt, message_content_changes, opening_subagent_row,
     reasoning_content_changes, tool_call_output_changes,
 };
@@ -1981,6 +1981,16 @@ impl ProviderOrchestrator {
             "Provider `{provider}` is disabled: turn `provider.{provider}.enabled` \
              back on in Settings to use it again."
         ))
+    }
+
+    /// Whether `session_id`'s Provider takes a steer into a Turn already
+    /// working. A Session no hosted runtime takes is answered as steering,
+    /// leaving whatever it is asked to refuse it for its own reason.
+    pub(crate) fn steer_support(&self, session_id: SessionId) -> SteerSupport {
+        match self.resolve_runtime(session_id) {
+            Ok(runtime) if !runtime.supports_steer() => SteerSupport::Unsupported,
+            _ => SteerSupport::Supported,
+        }
     }
 
     /// The Session's Provider runtime under this server's hosted set. A Session
@@ -4486,8 +4496,10 @@ async fn run_provider_session(
                 }
                 // Nor is a Turn a Compaction request began, which accepts no
                 // steer (ADR 0041): the Reports wake the Agent once it Settles.
+                // Nor is the Turn of a Provider that takes no steer.
                 if current.continuation == Some(ContinuationExecution::LateOutput)
                     || current.compaction.is_requested()
+                    || !runtime.supports_steer()
                 {
                     reports_owed = true;
                     continue;
@@ -4533,6 +4545,15 @@ async fn run_provider_session(
                     Ok(Some(prompt)) => prompt,
                     Ok(None) | Err(_) => continue,
                 };
+                // A Provider that takes no steer is not asked: the steer waits
+                // for the Turn to end, as one its Provider refused does, with
+                // no Error, since nothing went wrong (ADR 0087).
+                if !runtime.supports_steer() {
+                    let _ = updates.apply(|| {
+                        sessions.hold_unsteerable(session_id, current.turn_id, prompt.id)
+                    });
+                    continue;
+                }
                 let Some(snapshot) = sessions.snapshot(session_id) else {
                     continue;
                 };

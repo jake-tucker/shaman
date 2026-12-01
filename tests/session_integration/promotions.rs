@@ -177,6 +177,65 @@ async fn a_promoted_prompt_steers_the_working_turn_at_once() {
     fixture.server.shutdown().await.expect("shut down server");
 }
 
+/// Under the working Turn of a Provider that takes no steer, as an ACP
+/// Provider does (ADR 0087), a promotion is refused with what the reader is
+/// told, the Prompt stays queued and its Provider is asked nothing; it begins
+/// the next Turn as any queued Prompt does.
+#[tokio::test]
+async fn a_promotion_under_a_turn_whose_provider_takes_no_steer_is_refused_and_stays_queued() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "promotion-unsteerable").await;
+    fixture.runtime.withdraw_steer();
+    let queued = queue(&fixture, "B queued behind A").await;
+
+    let descriptor = fixture.server.descriptor();
+    let refused = fixture
+        .client
+        .post(format!(
+            "{}/v1/sessions/{}/prompts/{}/promote",
+            descriptor.base_url, fixture.session_id, queued.id
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("promote the queued Prompt");
+
+    assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+    let error: shaman::protocol::SessionError = refused.json().await.unwrap();
+    assert_eq!(
+        error.message,
+        "This provider does not support steering an active turn"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        fixture.provider_session.try_next_steer().is_none(),
+        "its Provider is asked nothing"
+    );
+    let snapshot = read_until(&fixture, "the Prompt is read", |_| true).await;
+    let read = snapshot
+        .prompts
+        .iter()
+        .find(|read| read.id == queued.id)
+        .expect("the Session holds the Prompt");
+    assert_eq!(
+        (read.delivery, read.status),
+        (PromptDelivery::Queue, PromptStatus::Pending),
+        "it stays queued"
+    );
+
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let next = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the queued Prompt begins the next Turn");
+    assert_eq!(next.prompt(), "B queued behind A");
+    next.succeed();
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
 /// A steer its Provider refuses stays waiting, as an admitted one does: the
 /// promotion was carried out, and the refusal is the Provider's.
 #[tokio::test]

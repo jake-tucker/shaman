@@ -4100,6 +4100,10 @@ async fn cancel_prompt(
     prompt_mutation_response(state.sessions.cancel(session_id, prompt_id))
 }
 
+/// What a reader is told of a promotion to steer refused because the
+/// Session's Provider takes no steer into a Turn already working (ADR 0087).
+const STEER_UNSUPPORTED_MESSAGE: &str = "This provider does not support steering an active turn";
+
 fn prompt_mutation_response(
     result: std::result::Result<crate::protocol::Prompt, PromptMutationError>,
 ) -> Response {
@@ -4124,6 +4128,11 @@ fn prompt_mutation_response(
             StatusCode::CONFLICT,
             SessionErrorCode::CompactionInProgress,
             "A Compaction is running, and its Turn takes no steer; the Prompt stays queued",
+        ),
+        Err(PromptMutationError::SteerUnsupported) => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::InvalidCommand,
+            STEER_UNSUPPORTED_MESSAGE,
         ),
         Err(PromptMutationError::Unrecorded(_)) => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

@@ -98,6 +98,54 @@ async fn read_until(
     .await
 }
 
+/// A steer reaching the working Turn of a Provider that takes none, from a
+/// Peer that offers steering every Provider or by a race (ADR 0087), is never
+/// handed to it: it waits, marked refused, with no Error in the Turn, and
+/// begins the next Turn once this one completes.
+#[tokio::test]
+async fn a_steer_reaching_a_turn_whose_provider_takes_none_waits_without_an_error() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut fixture = working_turn(state_dir.path(), "waiting-steers-unsteerable").await;
+    fixture.runtime.withdraw_steer();
+    let first_turn = read_until(&fixture, "the first Turn works", |s| {
+        s.turns.first().is_some_and(|turn| turn.agent.is_some())
+    })
+    .await
+    .turns[0]
+        .id;
+
+    let held = steer(&fixture, "B written while A works").await;
+
+    let waiting = read_until(&fixture, "the steer is held", |s| {
+        s.prompts
+            .iter()
+            .any(|prompt| prompt.id == held.id && prompt.refused_in == Some(first_turn))
+    })
+    .await;
+    assert!(
+        !waiting
+            .activities
+            .iter()
+            .any(|activity| matches!(activity, shaman::protocol::Activity::Error { .. })),
+        "nothing went wrong, so no Error stands"
+    );
+    assert!(
+        fixture.provider_session.try_next_steer().is_none(),
+        "its Provider is asked nothing"
+    );
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let next = timeout(PROGRESS_DEADLINE, fixture.provider_session.next_turn())
+        .await
+        .expect("the waiting steer begins the next Turn");
+    assert_eq!(next.prompt(), held.text);
+    next.succeed();
+    drop(fixture.provider_session);
+    fixture.server.shutdown().await.expect("shut down server");
+}
+
 /// Two steers the working Turn's Provider refused wait as that Turn
 /// completes, and its Provider resumes its own loop before the next Turn can
 /// begin: a Continuation, which the actor stops to make way for the first

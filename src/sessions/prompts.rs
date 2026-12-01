@@ -63,9 +63,22 @@ pub(crate) enum PromptMutationError {
     /// takes no steer (ADR 0041), so a queued Prompt has nothing to be
     /// promoted into and stays queued.
     CompactionInProgress,
+    /// The Session's Provider takes no steer into a Turn already working, as
+    /// an ACP Provider does not (ADR 0087), so a queued Prompt promoted while
+    /// one works has nothing to be promoted into and stays queued.
+    SteerUnsupported,
     /// The promotion could not be recorded in the Session, for the reason
     /// given, so the Prompt stays queued.
     Unrecorded(String),
+}
+
+/// Whether a Session's Provider takes a steer into a Turn already working.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SteerSupport {
+    Supported,
+    /// It does not, as an ACP Provider does not (ADR 0087): a Prompt written
+    /// while a Turn works queues behind it.
+    Unsupported,
 }
 
 /// What a promotion of a pending Prompt would be judged as now.
@@ -1145,6 +1158,39 @@ impl SessionStore {
             .map(Some)
     }
 
+    /// Records that `turn_id` cannot take the steer `prompt_id`, its Provider
+    /// taking no steer into a working Turn (ADR 0087): the Prompt waits for
+    /// the Turn to end, marked refused, as one its Provider refused does, but
+    /// with no Error in the Turn, since nothing went wrong. It reaches a Turn
+    /// so only by a race, or from a Peer that offers steering every Provider.
+    pub(crate) fn hold_unsteerable(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        prompt_id: PromptId,
+    ) -> anyhow::Result<Option<SessionUpdate>> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        {
+            let record = state
+                .sessions
+                .get(&session_id)
+                .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
+            if record.pending_steer(turn_id, prompt_id)?.is_none() {
+                return Ok(None);
+            }
+        }
+        state
+            .commit(
+                &self.storage,
+                session_id,
+                vec![SessionChange::PromptRefused { prompt_id, turn_id }],
+            )
+            .map(Some)
+    }
+
     /// Records a steer Shaman itself would not hand its Provider: its
     /// Worktree recreated under the working Agent, or a Skill it binds no
     /// longer valid there. Unlike a steer its Provider refused, which waits
@@ -1267,6 +1313,7 @@ impl SessionStore {
         &self,
         session_id: SessionId,
         prompt_id: PromptId,
+        steering: SteerSupport,
     ) -> Result<PromotionCandidate, PromptMutationError> {
         let state = self
             .state
@@ -1276,7 +1323,7 @@ impl SessionStore {
             .sessions
             .get(&session_id)
             .ok_or(PromptMutationError::SessionNotFound)?;
-        Ok(match promotable(&record.snapshot, prompt_id)? {
+        Ok(match promotable(&record.snapshot, prompt_id, steering)? {
             Promotable::Steering(prompt) => PromotionCandidate::AlreadySteering(prompt.clone()),
             Promotable::Queued(prompt) => PromotionCandidate::Queued {
                 prompt: prompt.clone(),
@@ -1295,9 +1342,10 @@ impl SessionStore {
     /// from this commit, as a steer admitted then is, or from when it was
     /// first owed one, where it was owed one already. Under the Turn a
     /// requested Compaction began it is refused and
-    /// stays queued (ADR 0041). One already a steer is answered as it
-    /// stands, and nothing more is owed for it. Like an admission, it brings
-    /// back a Session the user had set aside.
+    /// stays queued (ADR 0041), and so it is under any working Turn where
+    /// `steering` says its Provider takes no steer (ADR 0087). One already a
+    /// steer is answered as it stands, and nothing more is owed for it. Like
+    /// an admission, it brings back a Session the user had set aside.
     ///
     /// Judged afresh under the store's lock: what the checks read before it
     /// may have moved on, and the Provider actor repeats them as it steers.
@@ -1305,6 +1353,7 @@ impl SessionStore {
         &self,
         session_id: SessionId,
         prompt_id: PromptId,
+        steering: SteerSupport,
     ) -> Result<Promotion, PromptMutationError> {
         let mut state = self
             .state
@@ -1314,7 +1363,7 @@ impl SessionStore {
             .sessions
             .get_mut(&session_id)
             .ok_or(PromptMutationError::SessionNotFound)?;
-        let mut prompt = match promotable(&record.snapshot, prompt_id)? {
+        let mut prompt = match promotable(&record.snapshot, prompt_id, steering)? {
             Promotable::Steering(prompt) => {
                 return Ok(Promotion {
                     prompt: prompt.clone(),
@@ -1476,6 +1525,7 @@ enum Promotable<'a> {
 fn promotable(
     snapshot: &SessionSnapshot,
     prompt_id: PromptId,
+    steering: SteerSupport,
 ) -> Result<Promotable<'_>, PromptMutationError> {
     let prompt = snapshot
         .prompts
@@ -1490,6 +1540,9 @@ fn promotable(
     }
     if holding_turn(snapshot).is_some() {
         return Err(PromptMutationError::CompactionInProgress);
+    }
+    if steering == SteerSupport::Unsupported && steerable_turn(snapshot).is_some() {
+        return Err(PromptMutationError::SteerUnsupported);
     }
     Ok(Promotable::Queued(prompt))
 }
@@ -1705,7 +1758,7 @@ mod promotion_tests {
         protocol::{AgentId, AgentIdentity, AgentSelection, ModelId, ProviderId, SessionId},
         sessions::{
             DeliveredTurnStatus, PromptAdmissionDisposition, PromptMutationError,
-            ProviderTurnOutcome, SessionStore, StoreOutcome, TrailingCommandOutput,
+            ProviderTurnOutcome, SessionStore, SteerSupport, StoreOutcome, TrailingCommandOutput,
         },
         storage::{RestoredSessions, StorageRepository, StorageWriter},
     };
@@ -1816,7 +1869,9 @@ mod promotion_tests {
         worked(&store, session_id, first);
         store.begin_continuation(session_id, agent()).unwrap();
 
-        let promotion = store.promote(session_id, owed).unwrap();
+        let promotion = store
+            .promote(session_id, owed, SteerSupport::Supported)
+            .unwrap();
         assert_eq!(
             promotion.disposition,
             PromptAdmissionDisposition::StartImmediately
@@ -1858,7 +1913,9 @@ mod promotion_tests {
             .insert(queued, crate::protocol::SessionTimestamp(1));
 
         assert_eq!(
-            store.promote(session_id, queued).err(),
+            store
+                .promote(session_id, queued, SteerSupport::Supported)
+                .err(),
             Some(PromptMutationError::CompactionInProgress)
         );
         assert!(!bound(&store, session_id, queued));
@@ -1866,6 +1923,57 @@ mod promotion_tests {
         let snapshot = store.snapshot(session_id).unwrap();
         let read = snapshot.prompts.iter().find(|p| p.id == queued).unwrap();
         assert_eq!(read.delivery, PromptDelivery::Queue, "it stays queued");
+        writer.shutdown().await.unwrap();
+    }
+
+    /// Under a working Turn whose Provider takes no steer (ADR 0087), a
+    /// promotion is refused and changes nothing; with no Turn working it
+    /// begins a Turn of its own, as it does for any Provider.
+    #[tokio::test]
+    async fn a_promotion_is_refused_under_a_working_turn_whose_provider_takes_no_steer() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store, session_id, first) = begun(&workspace, "A begins").await;
+        let working = store
+            .deliver_prompt(session_id, first, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .expect("the Prompt begins a Turn")
+            .turn_id;
+        let queued = queue(&store, session_id, "B queued behind A");
+
+        assert_eq!(
+            store
+                .promotion_candidate(session_id, queued, SteerSupport::Unsupported)
+                .err(),
+            Some(PromptMutationError::SteerUnsupported)
+        );
+        assert_eq!(
+            store
+                .promote(session_id, queued, SteerSupport::Unsupported)
+                .err(),
+            Some(PromptMutationError::SteerUnsupported)
+        );
+        assert!(!bound(&store, session_id, queued));
+        let snapshot = store.snapshot(session_id).unwrap();
+        let read = snapshot.prompts.iter().find(|p| p.id == queued).unwrap();
+        assert_eq!(read.delivery, PromptDelivery::Queue, "it stays queued");
+
+        store
+            .finish_provider_turn(
+                session_id,
+                working,
+                ProviderTurnOutcome::Completed {
+                    trailing_output: TrailingCommandOutput::new(),
+                },
+            )
+            .unwrap();
+        let promotion = store
+            .promote(session_id, queued, SteerSupport::Unsupported)
+            .expect("with no Turn working, nothing is steered");
+        assert_eq!(
+            promotion.disposition,
+            PromptAdmissionDisposition::StartImmediately
+        );
         writer.shutdown().await.unwrap();
     }
 
@@ -1936,7 +2044,9 @@ mod promotion_tests {
         };
         let first = stamp(&store).expect("B is owed a Turn");
 
-        let promotion = store.promote(session_id, queued.prompt.id).unwrap();
+        let promotion = store
+            .promote(session_id, queued.prompt.id, SteerSupport::Supported)
+            .unwrap();
         assert_eq!(promotion.prompt.delivery, PromptDelivery::Steer);
         assert_eq!(
             promotion.disposition,
