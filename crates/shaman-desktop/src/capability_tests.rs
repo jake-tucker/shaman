@@ -1,6 +1,6 @@
 //! Headless Rune tests holding what the desktop app offers of a Session's Provider to what the Provider's catalog
 //! declares it can do (ADR-0091): a Provider taking no steer queues a working Turn's Prompts and offers no "Steer now";
-//! the Command Palette dims "Compact context" and "Move session" by what the Provider declares; a picture is refused
+//! the Command Palette dims "Compact context" and "Move session" by what the Provider declares; an image is refused
 //! naming a Provider taking none; and an ACP Provider on a paired Remote is drawn by the plug as one on this machine is.
 
 use rune::{Key, KeyEvent, Mods, Runtime};
@@ -199,8 +199,8 @@ fn the_palette_dims_compact_and_move_by_what_the_sessions_provider_declares() {
 }
 
 #[test]
-fn a_picture_is_refused_before_it_is_attached_naming_a_provider_that_takes_none() {
-    let snapshot = on_gemini(fixtures::snapshot(&fixtures::session(), "No pictures"));
+fn an_image_is_refused_before_it_is_attached_naming_a_provider_that_takes_none() {
+    let snapshot = on_gemini(fixtures::snapshot(&fixtures::session(), "No images"));
     let (mut rt, mut replies) = open_session(&snapshot);
     hear_gemini(
         &mut rt,
@@ -271,5 +271,50 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_on_the_landing() {
             .into_iter()
             .any(|element| element.text.as_deref() == Some(plug.as_str())),
         "the plug leads the reading"
+    );
+}
+
+/// The Model picker on a paired Remote heads that Remote's ACP Provider with the plug, from the Remote's own catalog.
+#[test]
+fn a_paired_remotes_acp_provider_heads_its_models_with_the_plug_in_the_model_picker() {
+    let mut rt = opened().rt;
+    let _replies = running(&mut rt);
+    let studio = Outlook::Remote("studio".to_owned());
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: ManagedEvent::ModelCatalog(ModelCatalog {
+                providers: vec![ProviderModelCatalog {
+                    provider: ProviderId::new("gemini"),
+                    display_name: "Gemini".to_owned(),
+                    models: vec![shaman_protocol::ModelDescriptor {
+                        id: ModelId::new("gemini-pro"),
+                        provider: ProviderId::new("gemini"),
+                        display_name: "Gemini Pro".to_owned(),
+                        description: String::new(),
+                        is_default: true,
+                        availability: shaman_protocol::ModelAvailability::Available,
+                        options: Vec::new(),
+                        details: shaman_protocol::ModelDetails::default(),
+                    }],
+                    status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
+                    kind: Some(ProviderKind::Acp),
+                    capabilities: Some(ProviderCapabilities::default()),
+                }],
+            }),
+        },
+    );
+    rt.update(move |w, _| w.turn_outlook(studio));
+    settle(&mut rt);
+    rt.update(|w, _| w.open_model_picker());
+    settle(&mut rt);
+    let plug = shaman_icons::ACP_PROVIDER.to_string();
+    assert!(
+        within(&rt, "model-picker-provider-gemini")
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some(plug.as_str())),
+        "the plug heads the Remote's ACP Provider"
     );
 }

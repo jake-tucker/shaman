@@ -1582,3 +1582,133 @@ fn new_session_leave_session_and_leave_for_landing_abandon_in_flight_uploads() {
         "leave_for_landing must abandon in-flight uploads on the Landing"
     );
 }
+
+/// This machine's Server lists Codex, taking images, beside Gemini, an ACP Provider taking none.
+fn hear_codex_and_imageless_gemini(rt: &mut Runtime<Window>) {
+    let listed =
+        |provider: &str, name: &str, kind, capabilities| shaman_protocol::ProviderModelCatalog {
+            provider: ProviderId::new(provider),
+            display_name: name.to_owned(),
+            models: Vec::new(),
+            status: shaman_protocol::ProviderCatalogStatus::Fresh,
+            approval_posture: None,
+            kind: Some(kind),
+            capabilities,
+        };
+    hand(
+        rt,
+        RuntimeEvent::Catalog {
+            origin: Outlook::Local,
+            event: shaman_client_model::events::ManagedEvent::ModelCatalog(
+                shaman_protocol::ModelCatalog {
+                    providers: vec![
+                        listed(
+                            "codex",
+                            "Codex",
+                            shaman_protocol::ProviderKind::Native,
+                            None,
+                        ),
+                        listed(
+                            "gemini",
+                            "Gemini",
+                            shaman_protocol::ProviderKind::Acp,
+                            Some(shaman_protocol::ProviderCapabilities {
+                                supports_image_attachments: false,
+                                ..shaman_protocol::ProviderCapabilities::default()
+                            }),
+                        ),
+                    ],
+                },
+            ),
+        },
+    );
+    settle(rt);
+}
+
+/// The reader chooses one of `provider`'s Models for the Landing.
+fn choose_for_landing(rt: &mut Runtime<Window>, provider: &str) {
+    let selection = shaman_protocol::AgentSelection {
+        provider: ProviderId::new(provider),
+        model: shaman_protocol::ModelId::new("model"),
+        options: Vec::new(),
+    };
+    rt.update(move |w, _| {
+        let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
+            shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(selection),
+        ));
+    });
+    settle(rt);
+}
+
+#[test]
+fn the_drop_veil_refuses_images_for_a_provider_taking_none_and_the_drop_uploads_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png_path = dir.path().join("photo.png");
+    std::fs::write(&png_path, assets::solid_png(16, 16, [10, 200, 90])).unwrap();
+    let (mut rt, mut replies, _) = on_landing(Platform::Mac);
+    hear_codex_and_imageless_gemini(&mut rt);
+    choose_for_landing(&mut rt, "gemini");
+    asked(&mut replies);
+
+    let refusal = "Gemini takes no images, so this one can't be attached";
+    let main_center = rt.find("main").expect("main view exists");
+    rt.drag_files(vec![png_path.clone()], Some(main_center));
+    rt.frame(0.0);
+    assert_eq!(text_of(&rt, DROP_VEIL_TEXT_KEY), refusal);
+
+    rt.drop_files(vec![png_path], Some(main_center));
+    settle(&mut rt);
+    assert!(upload_asks(&mut replies).is_empty(), "nothing is uploaded");
+    assert_eq!(said_by(&rt, "composer-line").as_deref(), Some(refusal));
+}
+
+#[test]
+fn a_landing_turned_to_a_provider_taking_no_images_keeps_its_image_under_a_standing_warning() {
+    let (mut rt, mut replies, _) = on_landing(Platform::Mac);
+    hear_codex_and_imageless_gemini(&mut rt);
+    choose_for_landing(&mut rt, "codex");
+    asked(&mut replies);
+
+    let png = assets::solid_png(32, 24, [40, 120, 210]);
+    rt.paste_content(
+        ClipboardContent::new("")
+            .with_image(ClipboardImage::from_png(png.clone()).expect("valid PNG")),
+    );
+    settle(&mut rt);
+    let (paste, _, _) = upload_asks(&mut replies).pop().expect("the image uploads");
+    hand(
+        &mut rt,
+        RuntimeEvent::AttachmentUploaded {
+            paste,
+            descriptor: descriptor_for(&png, "image/png", 32, 24),
+        },
+    );
+    settle(&mut rt);
+    assert!(
+        rt.state.composer.text.contains("[Image 1]"),
+        "{:?}",
+        rt.state.composer.text
+    );
+
+    choose_for_landing(&mut rt, "gemini");
+    let warning = "Gemini takes no images; remove the image or switch provider";
+    assert_eq!(said_by(&rt, "composer-line").as_deref(), Some(warning));
+    asked(&mut replies);
+    rt.key(key_event(Key::Enter, BARE));
+    settle(&mut rt);
+    assert!(
+        !asked(&mut replies)
+            .iter()
+            .any(|ask| matches!(ask, Ask::Model(ClientTransition::CreateSession { .. }))),
+        "the draft is not sent"
+    );
+    assert!(
+        rt.state.composer.text.contains("[Image 1]"),
+        "the image stays"
+    );
+    assert_eq!(said_by(&rt, "composer-line").as_deref(), Some(warning));
+
+    choose_for_landing(&mut rt, "codex");
+    assert_ne!(said_by(&rt, "composer-line").as_deref(), Some(warning));
+    assert!(rt.state.composer.text.contains("[Image 1]"));
+}

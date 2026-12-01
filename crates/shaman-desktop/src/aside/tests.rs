@@ -1292,3 +1292,99 @@ fn two_sections_share_a_short_aside_by_need_and_neither_collapses() {
         "neither Section collapses"
     );
 }
+
+/// A Session on a paired Remote is drawn in the Aside by its Provider as the Remote's own catalog names it: an ACP
+/// Provider the Remote lists by the plug and its own name, as one on this machine is.
+#[test]
+fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_in_the_aside() {
+    let studio = Outlook::Remote("studio".to_owned());
+    let mut session = fixtures::session();
+    session.agent_selection = Some(shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new("gemini"),
+        model: shaman_protocol::ModelId::new("gemini-pro"),
+        options: Vec::new(),
+    });
+    let snapshot = fixtures::snapshot(&session, "Remote work");
+    let Opened { mut rt, .. } = Opening::new().open();
+    let mut replies = running(&mut rt);
+    let reference = SessionReference::new(studio.clone(), session.id);
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    rt.frame(0.0);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference: reference.clone(),
+            snapshot: Box::new(snapshot),
+        },
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio,
+            event: shaman_client_model::events::ManagedEvent::ModelCatalog(
+                shaman_protocol::ModelCatalog {
+                    providers: vec![shaman_protocol::ProviderModelCatalog {
+                        provider: shaman_protocol::ProviderId::new("gemini"),
+                        display_name: "Gemini".to_owned(),
+                        models: Vec::new(),
+                        status: shaman_protocol::ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
+                        kind: Some(shaman_protocol::ProviderKind::Acp),
+                        capabilities: Some(shaman_protocol::ProviderCapabilities::default()),
+                    }],
+                },
+            ),
+        },
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::SubagentTree {
+            through: reference.clone(),
+            event: SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: fixtures::tree_top_level(
+                    &session,
+                    "Remote work",
+                    false,
+                    Some("gemini"),
+                    Some(ActivityStatus::Completed),
+                ),
+                subagents: vec![fixtures::tree_entry(
+                    shaman_protocol::SessionId::new(),
+                    session.id,
+                    0,
+                    "Scout",
+                    "Scout work",
+                    ActivityStatus::Completed,
+                    None,
+                )],
+                sessions: Vec::new(),
+            }),
+        },
+    );
+    settle(&mut rt);
+    let _ = asked(&mut replies);
+
+    let drawn = within(&rt, &entry_key(&reference));
+    let plug = shaman_icons::ACP_PROVIDER.to_string();
+    assert!(
+        drawn
+            .iter()
+            .any(|element| element.text.as_deref() == Some(plug.as_str())),
+        "the plug names the Remote's ACP Provider: {:?}",
+        drawn
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        drawn.iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Gemini"))),
+        "the Remote's catalog names it"
+    );
+}

@@ -2,9 +2,10 @@
 //! catalog declares it can do (ADR-0091): a Provider taking no steer has a
 //! working Turn's Prompts queue and offers no steer of one queued, one that
 //! cannot Move a Session leaves `/move` refused, one taking no images
-//! refuses a pasted image naming itself, and an ACP Provider's Options lead
-//! with its Mode.
+//! refuses a pasted image naming itself, and a Landing draft turned to such
+//! a Provider keeps its image under a standing warning.
 
+use crossterm::event::{KeyCode, KeyModifiers};
 use shaman::{
     managed_client::{ManagedEvent, SessionEvent},
     protocol::{
@@ -18,10 +19,12 @@ use shaman::{
 use shaman_client_model::client::CANNOT_MOVE;
 
 use crate::tui_rendering::{
-    image_paste::{answer_read, png, read_clipboard},
+    image_paste::{
+        answer_read, composer_row, descriptor, paste_image, png, press, read_clipboard, submit,
+    },
     support::{
         connected_application, enter_active_session, enter_session, invoke,
-        rendered_application_rows, workspace_dir,
+        rendered_application_rows, rendered_application_rows_at, type_terminal_text, workspace_dir,
     },
 };
 
@@ -86,6 +89,11 @@ fn on_gemini(application: &mut Application, mut snapshot: SessionSnapshot) -> Se
 
 fn screen(application: &Application) -> String {
     rendered_application_rows(application).join("\n")
+}
+
+/// What a terminal wide enough for the whole composer line draws.
+fn wide(application: &Application) -> String {
+    rendered_application_rows_at(application, 160, 30).join("\n")
 }
 
 #[test]
@@ -213,4 +221,123 @@ fn a_pasted_image_is_refused_naming_a_provider_that_takes_none() {
         "{drawn}"
     );
     assert!(!drawn.contains("[Image 1]"), "{drawn}");
+}
+
+fn codex_model() -> ModelDescriptor {
+    ModelDescriptor {
+        id: ModelId::new("gpt-test"),
+        provider: ProviderId::new("codex"),
+        display_name: "GPT Test".to_owned(),
+        description: String::new(),
+        is_default: true,
+        availability: ModelAvailability::Available,
+        options: Vec::new(),
+        details: ModelDetails::default(),
+    }
+}
+
+/// This machine's Server lists Codex, taking images, beside Gemini, taking
+/// none.
+fn codex_and_imageless_gemini() -> ModelCatalog {
+    ModelCatalog {
+        providers: vec![
+            ProviderModelCatalog {
+                provider: ProviderId::new("codex"),
+                display_name: "Codex".to_owned(),
+                models: vec![codex_model()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Native),
+                capabilities: None,
+            },
+            ProviderModelCatalog {
+                provider: ProviderId::new("gemini"),
+                display_name: "Gemini".to_owned(),
+                models: vec![gemini_model()],
+                status: ProviderCatalogStatus::Fresh,
+                approval_posture: None,
+                kind: Some(ProviderKind::Acp),
+                capabilities: Some(ProviderCapabilities {
+                    supports_image_attachments: false,
+                    ..ProviderCapabilities::default()
+                }),
+            },
+        ],
+    }
+}
+
+/// Chooses the Model `named` for the Landing from the Model picker, the
+/// catalog listed as `catalog`, taking its options as they stand.
+fn choose_on_landing(application: &mut Application, catalog: &ModelCatalog, named: &str) {
+    let ApplicationTransition::ListModels(request) =
+        invoke(application, shaman::tui::SemanticCommandId::ModelList)
+    else {
+        panic!("the model picker asks for the catalog");
+    };
+    application
+        .handle_event(ApplicationEvent::ModelsListed {
+            request,
+            catalog: catalog.clone(),
+        })
+        .expect("list the models");
+    type_terminal_text(application, named);
+    let mut transition = press(application, KeyCode::Enter, KeyModifiers::NONE);
+    if !matches!(
+        transition,
+        ApplicationTransition::ConfirmLandingAgentSelection(_)
+    ) {
+        // A Model with options opens them: take them as they stand.
+        transition = press(application, KeyCode::Enter, KeyModifiers::CONTROL);
+    }
+    let ApplicationTransition::ConfirmLandingAgentSelection(selection) = transition else {
+        panic!("choosing {named} confirms the Landing's selection: {transition:?}");
+    };
+    // The Server takes it, as the next choice waits on.
+    application
+        .handle_event(ApplicationEvent::LandingAgentSelectionConfirmed(selection))
+        .expect("the server confirms the selection");
+}
+
+#[test]
+fn a_landing_turned_to_a_provider_taking_no_images_keeps_its_image_under_a_standing_warning() {
+    let workspace = workspace_dir();
+    let mut application = connected_application(workspace.path());
+    let catalog = codex_and_imageless_gemini();
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::ModelCatalog(
+            catalog.clone(),
+        )))
+        .expect("hear the catalog");
+    choose_on_landing(&mut application, &catalog, "GPT Test");
+    paste_image(&mut application, "shot", descriptor("shot", 640, 480, 1));
+    type_terminal_text(&mut application, "Look at this");
+    assert!(composer_row(&application).contains("[Image 1]"));
+
+    choose_on_landing(&mut application, &catalog, "Gemini Pro");
+    let warning = "Gemini takes no images; remove the image or switch provider";
+    assert!(
+        wide(&application).contains(warning),
+        "{}",
+        wide(&application)
+    );
+    assert!(
+        !matches!(
+            submit(&mut application, CommandId::SubmitSteer),
+            ApplicationTransition::CreateSession(_)
+        ),
+        "the draft is not sent"
+    );
+    assert!(
+        composer_row(&application).contains("[Image 1]"),
+        "the image stays"
+    );
+    assert!(wide(&application).contains(warning));
+
+    choose_on_landing(&mut application, &catalog, "GPT Test");
+    assert!(
+        !wide(&application).contains(warning),
+        "{}",
+        wide(&application)
+    );
+    assert!(composer_row(&application).contains("[Image 1]"));
 }
