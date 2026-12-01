@@ -162,7 +162,10 @@ the Outlook stands: in `composing`, the `paired` phone whose Outlook remembers t
 offers send, and a first Prompt turns it into the Provisional Session, reading "Starting", and a moment later into the
 Session the fake began, which the listing then carries; a Prompt holding "refuse" is refused the first time it is asked,
 and one holding "unanswered" is never answered, so it may have begun, which the Landing says once it is left; each begins
-when tried again. In `paired` no Workspace is remembered, so the screen asks for one and send is disabled;
+when tried again. In `acpProvider` the `composing` phone's workstation runs its Agents on an ACP Provider that takes
+no steer, so the Landing says "Gemini CLI · Gemini 3 Pro", led by the plug, and while `/1` works, send queues what is
+written behind the Turn, offering nothing on holding it, and the Prompt queued offers no "Steer now". In `paired` no
+Workspace is remembered, so the screen asks for one and send is disabled;
 in `unreachable`, opening `homelab-key/2` turns the Outlook toward the home lab, where nothing begins until it answers.
 The workstation says a new Session would get "Claude · Fable 5.2 · high", the home lab that none would serve, and the
 laptop says nothing, as a Server too old to say does. "Begin somewhere else" pushes the Workspace Picker over

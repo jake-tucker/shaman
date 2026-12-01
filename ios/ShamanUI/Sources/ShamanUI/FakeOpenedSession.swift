@@ -237,6 +237,9 @@
     /// Whether the tree it belongs to is the Sidekick's `FakeSidekick` makes.
     private let sidekick: Bool
     private let unreachable: Bool
+    /// Whether its Provider takes a steer: where it does not, send queues while a Turn works, and a queued Prompt
+    /// offers no "Steer now".
+    private let steers: Bool
     private let acts: FakeActs
     private let state: Mutex<State>
     private let frames = Listeners<SessionFrame>()
@@ -269,6 +272,7 @@
       family = nil
       sidekick = false
       unreachable = false
+      steers = true
       self.acts = acts
       self.place = place
       self.told = told
@@ -288,6 +292,7 @@
       family = nil
       sidekick = false
       unreachable = false
+      steers = true
       self.acts = acts
       self.place = place
       told = nil
@@ -296,13 +301,14 @@
 
     init(
       session: String, frame: SessionFrame, scenario: FakeConversation.Scenario?, unreachable: Bool = false,
-      acts: FakeActs, tree: FakeTree? = nil, sidekick: Bool = false, unread: String? = nil
+      steers: Bool = true, acts: FakeActs, tree: FakeTree? = nil, sidekick: Bool = false, unread: String? = nil
     ) {
       self.session = session
       self.scenario = scenario
       family = tree
       self.sidekick = sidekick
       self.unreachable = unreachable
+      self.steers = steers
       self.acts = acts
       place = ""
       told = nil
@@ -655,6 +661,11 @@
           await asking(text, again: false)
           return
         }
+        // While a Turn works on a Provider that takes no steer, send queues behind it, as the core does.
+        if !steers && state.withLock({ $0.frame.bar?.kind == .working }) {
+          await queueing(text)
+          return
+        }
         let id = state.withLock { state in
           state.sent += 1
           return "sent-\(state.sent)"
@@ -685,7 +696,7 @@
           change { $0.append(FakeConversation.card("\(Self.begunTurn)\(id)", .working, "Working", nil)) }
           changeFrame { frame in
             frame.bar = Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil)
-            frame.composer = Self.composer(working: true, unreachable: nil)
+            frame.composer = Self.composer(working: true, unreachable: nil, steers: steers)
           }
         }
       }
@@ -693,23 +704,28 @@
 
     func queue(_ text: String) async throws(ActError) {
       try await acts.during { () async throws(ActError) in
-        let text = try prompt(text)
-        let id = state.withLock { state in
-          state.sent += 1
-          return "queued-\(state.sent)"
-        }
-        changeFrame {
-          $0.queued.append(
-            QueuedPrompt(prompt: id, text: text, note: nil, label: "Sending", steerNow: nil, cancel: nil))
-        }
-        try? await Task.sleep(for: .milliseconds(500))
-        changeFrame { frame in
-          frame.queued = frame.queued.map {
-            $0.prompt == id
-              ? QueuedPrompt(
-                prompt: id, text: text, note: nil, label: "Queued", steerNow: "Steer now", cancel: "Cancel")
-              : $0
-          }
+        await queueing(try prompt(text))
+      }
+    }
+
+    /// Queues `text` for after the working Turn: sending, a moment, then queued.
+    private func queueing(_ text: String) async {
+      let id = state.withLock { state in
+        state.sent += 1
+        return "queued-\(state.sent)"
+      }
+      changeFrame {
+        $0.queued.append(
+          QueuedPrompt(prompt: id, text: text, note: nil, label: "Sending", steerNow: nil, cancel: nil))
+      }
+      try? await Task.sleep(for: .milliseconds(500))
+      changeFrame { frame in
+        frame.queued = frame.queued.map {
+          $0.prompt == id
+            ? QueuedPrompt(
+              prompt: id, text: text, note: nil, label: "Queued", steerNow: steers ? "Steer now" : nil,
+              cancel: "Cancel")
+            : $0
         }
       }
     }
@@ -749,7 +765,7 @@
         changeState { state in
           state.pending = []
           state.frame.bar = nil
-          state.frame.composer = Self.composer(working: false, unreachable: nil)
+          state.frame.composer = Self.composer(working: false, unreachable: nil, steers: steers)
         }
       }
     }
@@ -767,7 +783,7 @@
           changeState { state in
             state.pending = []
             state.frame.bar = nil
-            state.frame.composer = Self.composer(working: false, unreachable: nil)
+            state.frame.composer = Self.composer(working: false, unreachable: nil, steers: steers)
           }
           return
         }
@@ -855,12 +871,14 @@
       }
     }
 
-    /// The composer of a Session over the fake, steering where a Turn works and taking nothing where its Origin is
-    /// Unreachable, which `unreachable` says.
-    static func composer(working: Bool, unreachable: String?) -> Composer {
+    /// The composer of a Session over the fake, steering where a Turn works, or queuing behind it where its Provider
+    /// takes no steer, which `steers` says, and taking nothing where its Origin is Unreachable, which `unreachable`
+    /// says.
+    static func composer(working: Bool, unreachable: String?, steers: Bool = true) -> Composer {
       Composer(
-        placeholder: working ? "Steer, or hold send to queue" : "Message",
-        queue: working ? "Queue for after this turn" : nil, unreachable: unreachable, note: nil, canSend: true)
+        placeholder: working ? (steers ? "Steer, or hold send to queue" : "Queue for after this turn") : "Message",
+        queue: working && steers ? "Queue for after this turn" : nil, unreachable: unreachable, note: nil,
+        canSend: true)
     }
 
     /// `text` as a Prompt is sent, or why it is not.

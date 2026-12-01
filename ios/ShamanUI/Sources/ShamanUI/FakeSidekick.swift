@@ -79,12 +79,12 @@
 
     /// One entry of the sheet.
     private static func entry(
-      _ id: String, _ session: String?, title: String, place: String, line: String, marker: Tone?,
+      _ id: String, _ session: String?, title: String, place: String, line: String, glyph: String?, marker: Tone?,
       trailing: String? = nil, since: Date? = nil, note: String? = nil, dimmed: Bool = false, open: String
     ) -> TreeRow {
       TreeRow(
         id: id, session: session, depth: 1, marker: marker, title: title, place: Self.place(place), line: line,
-        providerGlyph: FakeProvider.glyph(leading: line), note: note, dimmed: dimmed, trailing: trailing,
+        providerGlyph: glyph, note: note, dimmed: dimmed, trailing: trailing,
         needsYou: false, since: since, open: session == open, stop: nil)
     }
 
@@ -93,35 +93,40 @@
       let rows = [
         TreeRow(
           id: top, session: top, depth: 0, marker: .running, title: title, place: place("Sidekick"),
-          line: "Claude · opus", providerGlyph: FakeProvider.glyph(leading: "Claude"), note: nil, dimmed: false,
+          line: "Claude · opus", providerGlyph: FakeProvider.claude, note: nil, dimmed: false,
           trailing: nil, needsYou: false,
           since: now.addingTimeInterval(-95), open: open == top, stop: nil),
         entry(
           "22@build", parser, title: "Write the parser", place: "laptop · billing-api", line: "Codex · gpt-5",
-          marker: .running, since: now.addingTimeInterval(-40), open: open),
+          glyph: FakeProvider.codex, marker: .running, since: now.addingTimeInterval(-40), open: open),
         entry(
-          docs, docs, title: "Tidy the docs", place: "shaman", line: "Claude · sonnet", marker: .succeeded,
-          trailing: "41s", open: open),
+          // Its Agent runs on an ACP Provider, which the workstation's catalog says, and so the plug leads it.
+          docs, docs, title: "Tidy the docs", place: "shaman", line: "Gemini CLI · gemini-3-pro",
+          glyph: FakeProvider.acp, marker: .succeeded, trailing: "41s", open: open),
         entry(
           "24@build", crate, title: "Map the crate", place: "laptop · shaman",
-          line: "Codex · gpt-5 · open for all subagents", marker: .succeeded, trailing: "2m 5s", open: open),
+          line: "Codex · gpt-5 · open for all subagents", glyph: FakeProvider.codex, marker: .succeeded,
+          trailing: "2m 5s", open: open),
         entry(
           "23@homelab", certs, title: "Rotate the relay certs", place: "homelab · relay-infra",
-          line: "Claude · opus", marker: .succeeded, trailing: "5m 2s", open: open),
+          line: "Claude · opus", glyph: FakeProvider.claude, marker: .succeeded, trailing: "5m 2s", open: open),
         entry(
           "31@attic", nil, title: "Fix the lights", place: "attic · home-assistant", line: "Claude · sonnet",
-          marker: .failed, trailing: "12s", note: "This phone is not paired with attic", open: open),
+          glyph: FakeProvider.claude, marker: .failed, trailing: "12s", note: "This phone is not paired with attic",
+          open: open),
         entry(
           "26@build", unconfirmed, title: "Cover the empty input", place: "laptop · billing-api",
-          line: "not confirmed", marker: nil, dimmed: true, open: open),
+          line: "not confirmed", glyph: nil, marker: nil, dimmed: true, open: open),
         entry(
-          "32@nas", nil, title: "Back up the photos", place: "nas · photos", line: "not answering", marker: nil,
+          "32@nas", nil, title: "Back up the photos", place: "nas · photos", line: "not answering", glyph: nil,
+          marker: nil,
           note: "This phone is not paired with nas", dimmed: true, open: open),
         // The workstation names a Remote whose key it is too old to give, so no Pairing of the phone's is known to
         // open it.
         entry(
           "33@mail", nil, title: "Sort the inbox", place: "mail · inbox-rules", line: "Claude · haiku",
-          marker: .succeeded, trailing: "1m 2s", note: "Update workstation to open this here", open: open),
+          glyph: FakeProvider.claude, marker: .succeeded, trailing: "1m 2s",
+          note: "Update workstation to open this here", open: open),
       ]
       return SubagentTree(title: "Sessions", count: "8 · 1 working", loading: nil, failed: nil, rows: rows)
     }

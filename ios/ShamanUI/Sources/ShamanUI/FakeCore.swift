@@ -44,6 +44,10 @@
       /// The `paired` phone whose Outlook remembers the workstation's `shaman` Workspace, so the Landing offers send
       /// there. A Prompt holding "refuse" is refused the first time it is asked.
       case composing
+      /// The `composing` phone whose workstation runs its Agents on an ACP Provider, Gemini CLI, which takes no steer:
+      /// the Landing names it led by the plug, and while a Turn of `/1` works, send queues what is written behind it
+      /// and a Prompt queued offers no "Steer now".
+      case acpProvider
       /// The `several` phone, which also lists a Sidekick's Session on the workstation, `workstation-key/20`, whose tree
       /// stands its Subsessions and the Sessions it acted on across Servers, the phone not paired with some of them;
       /// the home lab reads Unreachable here, though the workstation still reaches it.
@@ -121,6 +125,8 @@
     private let tree: FakeTree
     /// Whether the phone holds the Sidekick's Session `FakeSidekick` makes the tree of.
     private let sidekick: Bool
+    /// Whether the workstation's Agents run on an ACP Provider that takes no steer.
+    private let onAnAcpProvider: Bool
 
     /// How this phone stands at each relay it is logged in at, by its address.
     private let relayStandings: Mutex<[String: FakeRelayStanding]>
@@ -181,7 +187,8 @@
         switch scenario {
         case .fresh, .named, .pairAgain: []
         case .paired, .offline, .unreadTree, .unreadableTree, .subagentStopRefused, .subagentWaits, .subagentsWait,
-          .longSubagentName, .composing, .relayLogin, .relayed, .loginNeeded, .otherAccount, .relayTurnedOn,
+          .longSubagentName, .composing, .acpProvider, .relayLogin, .relayed, .loginNeeded, .otherAccount,
+          .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession:
           [Self.workstation(named: "workstation")]
         case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere:
@@ -189,6 +196,7 @@
         case .emptyServer: [Self.scratch]
         }
       sidekick = scenario == .sidekick
+      onAnAcpProvider = scenario == .acpProvider
       held = Mutex(remotes)
       unanswered = scenario == .reaching ? ["homelab"] : []
       let unreachable: [String: UnreachableHint] =
@@ -227,7 +235,7 @@
           self.forget(row, removedThere: true)
         }
       }
-      if scenario == .composing {
+      if scenario == .composing || scenario == .acpProvider {
         turnedWorkspace.withLock { $0["workstation"] = "shaman" }
       }
       if sidekick {
@@ -368,8 +376,8 @@
         elsewhere: "Begin somewhere else",
         worktree: workspace == nil ? nil : listed?.worktree,
         workingCopy: workingCopy ? FakeWorkspace.workingCopy : nil,
-        agent: Self.agents[remote],
-        providerGlyph: Self.agents[remote].flatMap(FakeProvider.glyph(leading:)),
+        agent: agent(on: remote)?.words,
+        providerGlyph: agent(on: remote)?.glyph,
         unreachable: cut
           ? "\(named ? remote : "The server") is unreachable. Nothing begins there until it answers."
           : behind[remote].map { apart in
@@ -393,9 +401,17 @@
         unreachable: Set(unreachable.withLock { $0.keys }), chosen: chosen, query: query)
     }
 
-    /// The Agent each of the fake's Remotes says a new Session would get: the home lab's has no Provider able to
-    /// serve, and the laptop is too old to say.
-    private static let agents = ["workstation": "Claude · Fable 5.2 · high", "homelab": "Agent unavailable"]
+    /// The Agent the fake's Remote `remote` says a new Session would get, in words and led by its Provider's glyph:
+    /// the home lab has no Provider able to serve, and the laptop is too old to say.
+    private func agent(on remote: String) -> (words: String, glyph: String?)? {
+      switch remote {
+      case "workstation":
+        onAnAcpProvider
+          ? ("Gemini CLI · Gemini 3 Pro", FakeProvider.acp) : ("Claude · Fable 5.2 · high", FakeProvider.claude)
+      case "homelab": ("Agent unavailable", nil)
+      default: nil
+      }
+    }
 
     /// The Session `session` names opened for a window's screen, and what the listing says of it, where it lists it,
     /// which the window turns its Outlook toward.
@@ -413,7 +429,9 @@
       let gone = SessionFrame(
         title: "", place: "", gone: "This session no longer exists", bar: nil, composer: nil, queued: [],
         intervention: nil, tree: nil, waiting: [])
-      var listed = found?.frame(originNamed: remotes.count > 1, unreachable: cut, now: Date())
+      // Only the workstation's Agents run on the ACP Provider.
+      let steers = !(onAnAcpProvider && found?.remote == "workstation")
+      var listed = found?.frame(originNamed: remotes.count > 1, unreachable: cut, steers: steers, now: Date())
       // A Session the Sidekick has a hand in that no listing carries is read from its Remote all the same.
       let remote = String(session.prefix { $0 != "-" })
       let unlistedCut = sidekick && unreachable.withLock { $0[remote] != nil }
@@ -455,7 +473,7 @@
       }
       let opened = FakeOpenedSession(
         session: session, frame: frame, scenario: read, unreachable: cut || (handIn != nil && unlistedCut),
-        acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
+        steers: steers, acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
         sidekick: sidekick && FakeSidekick.holds(session))
       return (opened, found)
     }

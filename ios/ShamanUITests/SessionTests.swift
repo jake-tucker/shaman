@@ -222,6 +222,24 @@ final class SessionTests: XCTestCase {
   }
 
   @MainActor
+  func testOnAProviderThatTakesNoSteerSendQueuesBehindTheWorkingTurnAndOffersNoSteer() {
+    let app = openedFromTheListing("Draw the invite as a QR code", in: "acpProvider")
+    XCTAssertTrue(element("session.bar", in: app).waitForExistence(timeout: 5))
+    let composer = element("session.composer", in: app)
+    XCTAssertEqual(composer.placeholderValue, "Queue for after this turn")
+    write("Then the changelog", in: app)
+    element("session.send", in: app).tap()
+
+    let cancel = element("session.cancelQueued", in: app)
+    XCTAssertTrue(cancel.waitForExistence(timeout: 5), "send itself queued it")
+    XCTAssertEqual(element("session.queuedText", in: app).label, "Then the changelog")
+    XCTAssertFalse(element("session.steerNow", in: app).exists, "steering with it now is not offered")
+    XCTAssertFalse(bubble("Then the changelog", in: app).exists, "it waits at the foot, not among what was said")
+    XCTAssertFalse(app.buttons["Queue for after this turn"].exists, "no offer to queue stands beside send")
+    attach("A prompt queued behind a turn that takes no steer")
+  }
+
+  @MainActor
   func testStopTakesOneTapAndTheBarGoes() {
     let app = launched("paired", opening: "workstation-key/1")
     let stop = element("session.stop", in: app)

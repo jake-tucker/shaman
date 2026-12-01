@@ -235,8 +235,9 @@
     }
 
     /// What frames this Session's open screen at once, as the core frames it once it has been read, as of `now`:
-    /// taking nothing sent where its Origin is `unreachable`.
-    func frame(originNamed: Bool, unreachable: Bool, now: Date) -> SessionFrame {
+    /// taking nothing sent where its Origin is `unreachable`, and queuing what is sent while it works on a Provider
+    /// that takes no steer, where `steers` is false.
+    func frame(originNamed: Bool, unreachable: Bool, steers: Bool = true, now: Date) -> SessionFrame {
       let place = ((originNamed ? [remote] : []) + [workspace] + [checkout?.words].compactMap { $0 })
         .joined(separator: " · ")
       let since = now.addingTimeInterval(-running)
@@ -255,7 +256,8 @@
         + "answers."
       return SessionFrame(
         title: title, place: place, gone: nil, bar: bar,
-        composer: FakeOpenedSession.composer(working: bar?.kind == .working, unreachable: unreachable ? line : nil),
+        composer: FakeOpenedSession.composer(
+          working: bar?.kind == .working, unreachable: unreachable ? line : nil, steers: steers),
         queued: [], intervention: nil, tree: nil, waiting: [])
     }
 

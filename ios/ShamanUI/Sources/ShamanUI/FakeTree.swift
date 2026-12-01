@@ -363,7 +363,7 @@
       let top = TreeRow(
         id: Self.top, session: Self.top, depth: 0, marker: topStopped ? .stopped : .running, title: Self.title,
         place: nil, line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
-        providerGlyph: FakeProvider.glyph(leading: "Claude"), note: nil,
+        providerGlyph: FakeProvider.claude, note: nil,
         dimmed: false,
         trailing: topNeeds ?? (topStopped ? "3m 10s" : nil), needsYou: topNeeds != nil,
         since: topStopped || topNeeds != nil ? nil : opened.addingTimeInterval(-190), open: open == Self.top, stop: nil)
