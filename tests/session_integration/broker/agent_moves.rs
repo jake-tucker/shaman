@@ -2323,7 +2323,7 @@ async fn a_provider_that_cannot_move_keeps_its_session_in_place_while_its_agent_
         .assert_refused(
             json!({ "directory": there }),
             "claude, the provider you run on, cannot move a session to another directory, so \
-             your Session stays where it is; move_session still Moves the Subagents you spawned \
+             your session stays where it is; move_session still moves the subagents you spawned \
              with spawn_subagent on providers that can."
                 .to_owned(),
         )

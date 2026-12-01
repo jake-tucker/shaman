@@ -99,8 +99,8 @@ use tokio::task::JoinSet;
 use super::SessionOperations;
 use crate::protocol::{
     Author, CheckoutSummary, ExecutionDirectory, InitialPrompt, MoveDestination, MoveOutcome,
-    PendingMove, PreparationId, PreparedCheckout, Repository, RepositoryId, ResolvedWorkspace,
-    Session, SessionId, SourceControlCapability,
+    PendingMove, PreparationId, PreparedCheckout, ProviderId, Repository, RepositoryId,
+    ResolvedWorkspace, Session, SessionId, SourceControlCapability,
 };
 use crate::provider::{MoveSettlement, skill_delivery_failure_message};
 use crate::sessions::{MoveAftermath, MoveSessionError, PendingMoveSettled, WaitingPromptBound};
@@ -139,6 +139,11 @@ pub(crate) enum MoveRefusal {
     /// Agent asked it of its own Session, which may still Move its brokered
     /// Subagents on Providers that can.
     ProviderCannotMove { provider: String, own: bool },
+    /// The Session's Provider is no longer hosted and is no Native Provider,
+    /// so it may be an ACP Provider whose session keeps the directory it
+    /// opened in: Moving the Session would strand it should the Provider
+    /// come back.
+    ProviderNotHosted { provider: ProviderId },
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -185,8 +190,14 @@ impl fmt::Display for MoveRefusal {
             } => write!(
                 formatter,
                 "{provider}, the provider you run on, cannot move a session to another directory, \
-                 so your Session stays where it is; move_session still Moves the Subagents you \
+                 so your session stays where it is; move_session still moves the subagents you \
                  spawned with spawn_subagent on providers that can."
+            ),
+            Self::ProviderNotHosted { provider } => write!(
+                formatter,
+                "{provider}, the provider of this session, is no longer hosted here, so nothing \
+                 says it can carry the session to another directory, and the session stays where \
+                 it is."
             ),
             Self::Storage => formatter.write_str(super::STORAGE_FAILED),
         }
@@ -384,7 +395,6 @@ impl SessionOperations {
             return Err(MoveRefusal::SidekickSession);
         }
         self.sessions.may_move(session_id).map_err(store_refusal)?;
-        self.judge_provider_moves(&session, asker)?;
         if let MoveAsker::Reaching { author } = asker
             && self.refuses_author(session_id, author)
             && !author
@@ -393,6 +403,7 @@ impl SessionOperations {
         {
             return Err(MoveRefusal::AnotherSidekicksSubagent);
         }
+        self.judge_provider_moves(&session, asker)?;
         let boundary = match asker {
             MoveAsker::Agent(agent) => {
                 let agent = self
@@ -458,20 +469,41 @@ impl SessionOperations {
     }
 
     /// Refuses a Move of `session` where its Provider cannot Move one of its
-    /// Sessions, whoever asks. A Session whose Provider this Server no longer
-    /// hosts is judged by nothing here, since nothing runs it to be held to a
-    /// directory.
+    /// Sessions, whoever asks. A Session with no Agent Selection yet is judged
+    /// by the Provider its first Turn would start, the first enabled one, as
+    /// the orchestrator resolves it. One whose Provider this Server no longer
+    /// hosts is refused unless that Provider is a Native one, which can Move:
+    /// any other may be an ACP Provider whose session would be stranded in
+    /// the directory it opened in. The ACP runtime refuses to carry a session
+    /// into another directory besides, should anything slip past (ADR 0059).
     fn judge_provider_moves(
         &self,
         session: &Session,
         asker: MoveAsker<'_>,
     ) -> Result<(), MoveRefusal> {
-        let Some(runtime) = session
-            .agent_selection
-            .as_ref()
-            .and_then(|selection| self.registry.runtime(&selection.provider))
-        else {
-            return Ok(());
+        let runtime = match &session.agent_selection {
+            Some(selection) => match self.registry.runtime(&selection.provider) {
+                Some(runtime) => runtime,
+                None if selection.provider.is_native() => return Ok(()),
+                None => {
+                    return Err(MoveRefusal::ProviderNotHosted {
+                        provider: selection.provider.clone(),
+                    });
+                }
+            },
+            None => {
+                let first = self
+                    .registry
+                    .hosted()
+                    .first_enabled(&self.settings.borrow().settings)
+                    .cloned();
+                // Nothing would start the Session's first Turn anywhere, so
+                // nothing holds it to a directory.
+                let Some(runtime) = first else {
+                    return Ok(());
+                };
+                runtime
+            }
         };
         if runtime.supports_move() {
             return Ok(());

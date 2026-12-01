@@ -5252,7 +5252,7 @@ fn move_refusal(refusal: &MoveRefusal) -> Response {
     let (status, code) = match refusal {
         MoveRefusal::SessionNotFound => (StatusCode::NOT_FOUND, SessionErrorCode::SessionNotFound),
         MoveRefusal::NativeSubagent => (StatusCode::CONFLICT, SessionErrorCode::SubagentSession),
-        MoveRefusal::ProviderCannotMove { .. } => {
+        MoveRefusal::ProviderCannotMove { .. } | MoveRefusal::ProviderNotHosted { .. } => {
             (StatusCode::CONFLICT, SessionErrorCode::MoveUnsupported)
         }
         MoveRefusal::SidekickSession

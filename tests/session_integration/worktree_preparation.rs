@@ -1216,3 +1216,59 @@ async fn a_provider_that_cannot_move_still_begins_a_session_in_a_worktree_made_o
     drop(startup);
     server.shutdown().await.unwrap();
 }
+
+/// A Session begun with no Agent Selection is judged by the Provider its first
+/// Turn starts, the first enabled one: where that one cannot Move a Session,
+/// neither the Move nor anything after it takes the Session elsewhere.
+#[tokio::test]
+async fn a_session_with_no_selection_is_refused_a_move_its_first_enabled_provider_cannot_make() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = shaman::paths::canonical(temp.path()).unwrap();
+    let main = root.join("repo");
+    committed(&main);
+    let (runtime, mut provider) = ControlledProvider::new();
+    runtime.withdraw_move();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(root.join("state"), "unmoving-unselected").unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
+    let prepared = prepare(server.descriptor(), &request(&main, "Work apart")).await;
+    let destination = prepared.preparation.destination.path.clone();
+    let created = support::create_session(
+        server.descriptor(),
+        &creation(&prepared.preparation, "Work apart"),
+    )
+    .await;
+    assert_eq!(created.session.agent_selection, None);
+    drop(provider.next_start().await);
+
+    let response = crate::support::loopback_client()
+        .post(format!(
+            "{}/v1/sessions/{}/move",
+            server.descriptor().base_url,
+            created.session.id
+        ))
+        .bearer_auth(&server.descriptor().token)
+        .json(&MoveSessionRequest {
+            destination: MoveDestination::Directory { path: main.clone() },
+        })
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(refusal["code"], "move_unsupported", "{refusal}");
+    let read = support::read_session_until(
+        &crate::support::loopback_client(),
+        server.descriptor(),
+        created.session.id,
+        "the Session read back",
+        |_| true,
+    )
+    .await;
+    assert_eq!(read.session.execution_directory.path, destination);
+    server.shutdown().await.unwrap();
+}

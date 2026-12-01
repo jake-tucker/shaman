@@ -733,3 +733,80 @@ async fn a_sessions_title_is_derived_by_an_errand_on_its_acp_provider() {
     assert!(!fake.received("session/delete").is_empty());
     running.stop().await;
 }
+
+/// Asks the Server `running` for a Move of `session` to `path`, as a Client's `/move` does.
+async fn ask_to_move(running: &Running, session: SessionId, path: &Path) -> reqwest::Response {
+    let descriptor = running.server.descriptor();
+    crate::managed_client::loopback_http_client()
+        .post(format!(
+            "{}/v1/sessions/{session}/move",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&crate::protocol::MoveSessionRequest {
+            destination: crate::protocol::MoveDestination::Directory {
+                path: path.to_owned(),
+            },
+        })
+        .send()
+        .await
+        .expect("send the Move")
+}
+
+/// A Session on an ACP Provider never Moves, since ACP keeps a session in the directory it
+/// opened in: the user's `/move` is refused while its Provider is hosted, and still once it no
+/// longer is, so the Session cannot be stranded should the Provider come back.
+#[tokio::test]
+async fn a_session_on_an_acp_provider_is_refused_a_move_hosted_or_not() {
+    let home = Home::new("acp-move-refused");
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(Rule::on("session/prompt").result(json!({ "stopReason": "end_turn" })));
+    home.define(&fake, &script, json!({}));
+    let there = home.workspace().join("there");
+    std::fs::create_dir(&there).expect("create a directory");
+    let running = home.run().await;
+    let session = running
+        .begin(&home, selecting("default", Vec::new()), None)
+        .await;
+    running.settled_turns(session, 1).await;
+
+    let response = ask_to_move(&running, session, &there).await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: Value = response.json().await.expect("decode the refusal");
+    assert_eq!(refusal["code"], "move_unsupported", "{refusal}");
+    assert_eq!(
+        refusal["message"],
+        "fake cannot move a session to another directory, so the session stays where it is."
+    );
+    running.stop().await;
+
+    // The Provider taken out of `shaman.jsonc`, the Server starts hosting none.
+    std::fs::write(
+        home.config
+            .path()
+            .join(crate::settings::PRIMARY_CONFIG_FILE),
+        r#"{ "derivation": { "errand": "off" } }"#,
+    )
+    .expect("write shaman.jsonc");
+    let running = home.run().await;
+
+    let response = ask_to_move(&running, session, &there).await;
+
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: Value = response.json().await.expect("decode the refusal");
+    assert_eq!(refusal["code"], "move_unsupported", "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is no longer hosted here")),
+        "{refusal}"
+    );
+    let snapshot = running.read_until(session, |_| true).await;
+    assert_eq!(
+        crate::paths::canonical(&snapshot.session.execution_directory.path).unwrap(),
+        crate::paths::canonical(home.workspace()).unwrap()
+    );
+    running.stop().await;
+}
