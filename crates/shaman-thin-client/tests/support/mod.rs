@@ -19,9 +19,9 @@ use shaman::{
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, CreateSessionRequest,
         Decision, ExecutionDirectory, InitialPrompt, IssueInviteRequest, ModelAvailability,
-        ModelDescriptor, ModelDetails, ModelId, Peer, PromptId, ProviderId, QuestionnaireId,
-        QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation, SkillCatalog,
-        SkillCatalogCapabilities, SkillCatalogStatus, Way,
+        ModelDescriptor, ModelDetails, ModelId, Peer, PromptId, ProviderId, ProviderKind,
+        QuestionnaireId, QuestionnaireSubmission, RedeemInviteRequest, SessionId, SettingMutation,
+        SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, Way,
     },
     provider::{
         AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
@@ -113,7 +113,7 @@ pub struct ServingServer {
 
 impl ServingServer {
     pub async fn start(channel: &str) -> Self {
-        Self::starting(channel, false, None).await
+        Self::starting(channel, false, None, false).await
     }
 
     /// A Server whose Provider offers one Model, so that a Session its
@@ -121,15 +121,27 @@ impl ServingServer {
     /// Session begun with no Agent Selection would get it, as its health
     /// says; and Skills, so a new Worktree can be prepared for it.
     pub async fn start_offering_a_model(channel: &str) -> Self {
-        Self::starting(channel, true, None).await
+        Self::starting(channel, true, None, false).await
+    }
+
+    /// [`Self::start_offering_a_model`], its Provider an ACP Provider called
+    /// "Gemini CLI", which takes no steer and stops no Subagent alone, as
+    /// ACP v1 declares.
+    pub async fn start_hosting_an_acp_provider(channel: &str) -> Self {
+        Self::starting(channel, true, None, true).await
     }
 
     /// [`Self::start`], each Invite it issues living for `ttl`.
     pub async fn start_with_invites_living(channel: &str, ttl: Duration) -> Self {
-        Self::starting(channel, false, Some(ttl)).await
+        Self::starting(channel, false, Some(ttl), false).await
     }
 
-    async fn starting(channel: &str, offers_a_model: bool, invite_ttl: Option<Duration>) -> Self {
+    async fn starting(
+        channel: &str,
+        offers_a_model: bool,
+        invite_ttl: Option<Duration>,
+        acp: bool,
+    ) -> Self {
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
         // It stands in the OS's temporary directory rather than this process's, which is the
@@ -148,6 +160,7 @@ impl ServingServer {
         .with_relay_retry_backoff(Duration::from_millis(5), Duration::from_millis(25));
         let provider = Arc::new(TestProvider {
             offers_a_model,
+            acp,
             ..TestProvider::default()
         });
         let refusing_skills = provider.refusing_skills.clone();
@@ -1600,6 +1613,9 @@ struct TestProvider {
     /// Skills, so its Server names an Agent a new Session would get and can
     /// prepare a Worktree for it.
     offers_a_model: bool,
+    /// Whether it is an ACP Provider, which takes no steer and stops no
+    /// Subagent alone.
+    acp: bool,
 }
 
 impl ProviderRuntime for TestProvider {
@@ -1608,7 +1624,19 @@ impl ProviderRuntime for TestProvider {
     }
 
     fn display_name(&self) -> &str {
-        "none"
+        if self.acp { "Gemini CLI" } else { "none" }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        if self.acp {
+            ProviderKind::Acp
+        } else {
+            ProviderKind::Native
+        }
+    }
+
+    fn supports_steer(&self) -> bool {
+        !self.acp
     }
 
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
@@ -1711,9 +1739,9 @@ impl ProviderRuntime for TestProvider {
     }
 
     // A scripted Session's Subagents may be stopped one at a time, as
-    // Claude's and Codex's may.
+    // Claude's and Codex's may, but for an ACP Provider's.
     fn supports_subagent_stop(&self) -> bool {
-        true
+        !self.acp
     }
 
     fn shutdown(&self) -> ProviderFuture<'_, ()> {
