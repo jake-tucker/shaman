@@ -43,6 +43,7 @@
 //! time ends, and the runtime's timer wakes the window then (`Wants::opening_loading`).
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -62,6 +63,7 @@ use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::pictures::{PictureSource, attachment_name};
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::status::{StatusRole, WorkStanding};
+use shaman_client_model::text_binding::{BindingKind, TextBindings};
 use shaman_client_model::transcript::{
     ChangedPath, CutShort, FoldStep, GroupableKind, KeysVersion, MemberSummary, OUTPUT_TRUNCATED,
     Opening, OutputLine, PathChange, ReasoningRun, RowKey, RunStyle, SettledTally, ShownRead,
@@ -894,6 +896,7 @@ fn drawn_unit(
                     .child(prompt_with_attachments(
                         key,
                         &message.content,
+                        &TextBindings::from_message(message),
                         &message.attachments,
                         Some(message.id),
                         &drawing.origin,
@@ -980,6 +983,7 @@ fn drawn_unit(
                     .child(prompt_with_attachments(
                         key,
                         &pending.prompt.text,
+                        &TextBindings::from_prompt(&pending.prompt),
                         &pending.prompt.attachments,
                         None,
                         &drawing.origin,
@@ -1033,11 +1037,13 @@ fn drawn_unit(
 }
 
 /// A Prompt carrying Attachment thumbnails (220 pt wide alone, 116 pt among
-/// others, cropped to fill) inside its bubble.
+/// others, cropped to fill) inside its bubble, `said` drawn with the pills
+/// `bindings` stand in it as.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prompt_with_attachments(
     key: &str,
     said: &str,
+    bindings: &TextBindings,
     attachments: &[AttachmentBinding],
     message_id: Option<MessageId>,
     origin: &Outlook,
@@ -1066,12 +1072,28 @@ pub(crate) fn prompt_with_attachments(
             .collect();
         crate::pictures::markdown::tiles_row(&specs, origin.clone(), k, window)
     });
-    prompt_bubble(key, said, attachments.len(), strip, k, pending)
+    let pills = pilled_spans(said, bindings);
+    prompt_bubble(key, said, &pills, attachments.len(), strip, k, pending)
+}
+
+/// The spans of `said` drawn as pills, as the composer drew them before it was sent: each Skill Invocation and
+/// Attachment label `bindings` still read as there.
+pub(crate) fn pilled_spans(said: &str, bindings: &TextBindings) -> Vec<Range<usize>> {
+    bindings
+        .recognized_in(said)
+        .filter(|binding| match binding.kind {
+            BindingKind::Skill(_) | BindingKind::Attachment(_) => true,
+            // A Prompt carries its Collapsed Pastes put back into its text.
+            BindingKind::Paste(_) => false,
+        })
+        .map(|binding| binding.span.clone())
+        .collect()
 }
 
 fn prompt_bubble(
     key: &str,
     said: &str,
+    pills: &[Range<usize>],
     attachments: usize,
     thumbnails: Option<El>,
     k: &Kit,
@@ -1105,6 +1127,11 @@ fn prompt_bubble(
             } else {
                 k.c.text_base
             })
+            .pills(
+                pills
+                    .iter()
+                    .map(|span| (span.clone(), crate::composer::bound_pill(k))),
+            )
             .selectable(true)
             .wrap()
             .min_w(0.0),

@@ -161,6 +161,15 @@ pub(crate) fn session_foot(window: &Window, styles: &Styles) -> El {
         .child(stack)
 }
 
+/// The pill a Skill Invocation or an uploaded Attachment's label is drawn as, in the composer and in the Prompt it is
+/// sent as (`transcript::prompt_with_attachments`).
+pub(crate) fn bound_pill(kit: &Kit) -> PillStyle {
+    PillStyle::new()
+        .bg(kit.c.info.bg)
+        .fg(kit.c.info.fg)
+        .radius(5.0)
+}
+
 /// The composer as it stands wherever it stands, at a Session's foot or on the Landing, as wide as it is given: the
 /// composer line, then the box holding the field and, under it at its right, the button. It is one element under one
 /// key wherever it stands, its field's own model holding the keys as it moves.
@@ -181,8 +190,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
                 .collect()
         })
         .unwrap_or_default();
-    let info_bg = kit.c.info.bg;
-    let info_fg = kit.c.info.fg;
+    let bound = bound_pill(kit);
     let danger_bg = kit.c.danger.bg;
     let danger_fg = kit.c.danger.fg;
     let neutral_bg = kit.c.layer_02;
@@ -230,9 +238,7 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
                     .fg(neutral_fg)
                     .ring(border_base, 1.0)
                     .radius(5.0),
-                Some(PillKind::Skill | PillKind::AttachmentUploaded) | None => {
-                    PillStyle::new().bg(info_bg).fg(info_fg).radius(5.0)
-                }
+                Some(PillKind::Skill | PillKind::AttachmentUploaded) | None => bound,
             }
         })
         .pill_copy_text(move |id| paste_copy_map.get(id).cloned())

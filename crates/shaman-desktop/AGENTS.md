@@ -87,7 +87,7 @@ holds Sessions with no Server behind them and puts them in the model as their Se
 Sidebar is pictured at each row density (`sidebar-detailed`, `sidebar-balanced`, `sidebar-compact`) with the card a one-line row shows
 (`sidebar-card`), a row's menu (`sidebar-menu`, `sidebar-menu-working`, `sidebar-menu-unreadable`), and Remote Outlook / Everywhere / Unreachable states (`sidebar-remote`, `sidebar-outlook-menu`, `sidebar-everywhere`, `sidebar-unreachable`), each state of beginning a Session is one (`landing`, `landing-remote`,
 `provisional`, `provisional-worktree`, `provisional-refused`), queued Prompt cards (`queued-prompts`,
-`queued-prompts-refused-steer`), composer completions and Skill Invocation pills (`composer-completions-commands`, `composer-completions-skills`, `composer-skill-pill`), composer Attachments, Collapsed Pastes, and main-view drop veils (`composer-attachments`, `drop-veil`, `drop-veil-landing`, `drop-veil-unreachable`), Approval states (`approval-file-change`,
+`queued-prompts-refused-steer`), composer completions and Skill Invocation pills (`composer-completions-commands`, `composer-completions-skills`, `composer-skill-pill`) and the pills a sent Prompt keeps (`transcript-skill-invocations`), composer Attachments, Collapsed Pastes, and main-view drop veils (`composer-attachments`, `drop-veil`, `drop-veil-landing`, `drop-veil-unreachable`), Approval states (`approval-file-change`,
 `approval-paths-only`, `approval-command`, `approval-dismissed`), Questionnaire states (`questionnaire`,
 `questionnaire-dismissed`), reconnect and notice strip states
 (`reconnecting`, `reconnecting-failed`, `reconnecting-over-sheet`, `notice-strip`,

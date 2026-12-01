@@ -240,6 +240,53 @@ pub(crate) fn say(
     id
 }
 
+/// The words of the Prompt [`invoked`] puts in a Transcript, and the Skills it invokes in them.
+pub(crate) const INVOKING: (&str, [&str; 2]) = (
+    "Check this diff with $review, then run $lint before merging",
+    ["$review", "$lint"],
+);
+
+/// Puts a settled Turn at the foot of `snapshot` whose Prompt, [`INVOKING`]'s words, invokes its Skills, and answers
+/// that Prompt's Message.
+pub(crate) fn invoked(snapshot: &mut SessionSnapshot) -> MessageId {
+    let (said, skills) = INVOKING;
+    let settled = turn(TurnStatus::Completed);
+    let id = say(
+        snapshot,
+        settled.id,
+        MessageRole::User,
+        MessageStatus::Completed,
+        said,
+    );
+    let message = snapshot
+        .messages
+        .iter_mut()
+        .find(|message| message.id == id)
+        .expect("the Prompt was just said");
+    message.skill_invocations = skills
+        .iter()
+        .map(|written| {
+            let start = said.find(written).expect("the Prompt writes each Skill");
+            let name = &written[1..];
+            shaman_protocol::SkillInvocation {
+                skill_id: shaman_protocol::SkillId::new(format!("skill:{name}")),
+                name: name.to_owned(),
+                scope: None,
+                span: shaman_protocol::TextSpan::from(start..start + written.len()),
+            }
+        })
+        .collect();
+    say(
+        snapshot,
+        settled.id,
+        MessageRole::Agent,
+        MessageStatus::Completed,
+        "The diff reads cleanly, and lint passes.",
+    );
+    snapshot.turns.push(settled);
+    id
+}
+
 /// Puts `activity` at the foot of `snapshot`'s Transcript.
 pub(crate) fn act(snapshot: &mut SessionSnapshot, activity: Activity) -> ActivityId {
     let id = activity.id();

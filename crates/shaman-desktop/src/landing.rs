@@ -38,6 +38,7 @@ use shaman_client_model::submission::{
     ClaimState, PreparationAttempt, ProvisionalSession, creation_refused,
     creation_stopped_answering,
 };
+use shaman_client_model::text_binding::TextBindings;
 use shaman_client_model::transcript::UnitKey;
 use shaman_client_model::workspaces::WorkspaceResolutionSurface;
 use shaman_client_runtime::{RuntimeRequest, owed};
@@ -473,6 +474,7 @@ pub(crate) fn provisional(window: &Window, claim: &ProvisionalSession, kit: &Kit
         transcript::prompt_with_attachments(
             &key,
             &prompt.text,
+            &TextBindings::from_prompt(prompt),
             &prompt.attachments,
             None,
             window.model.outlook(),

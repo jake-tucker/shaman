@@ -699,6 +699,14 @@ pub(crate) const SCENES: &[Scene] = &[
         w.composer.focused = true;
         w.composed();
     }),
+    // A sent Prompt whose Skill Invocations stand in its bubble as the pills the composer drew them as.
+    ("transcript-skill-invocations", |w| {
+        attached(w, Platform::current());
+        let open = listed(w);
+        let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+        fixtures::invoked(&mut snapshot);
+        fixtures::open(w, snapshot);
+    }),
     // A Skill Invocation standing in the composer draft as one atomic pill unit.
     ("composer-skill-pill", |w| {
         attached(w, Platform::current());

@@ -1040,3 +1040,67 @@ fn a_watch_outcome_says_how_its_watch_settled_beside_its_glyph() {
     assert_eq!(line(summarised), "Exit code 101");
     assert_eq!(line(bare), "Watch stopped");
 }
+
+/// A Session holding one settled Turn whose Prompt invokes [`fixtures::INVOKING`]'s Skills, and that Prompt's id.
+fn invoking() -> (SessionSnapshot, MessageId) {
+    let session = fixtures::session();
+    let mut snapshot = fixtures::snapshot(&session, "Invoking");
+    let prompt = fixtures::invoked(&mut snapshot);
+    (snapshot, prompt)
+}
+
+#[test]
+fn a_sent_prompt_pills_each_skill_it_invokes_where_it_is_written() {
+    let (snapshot, prompt) = invoking();
+    let message = snapshot
+        .messages
+        .iter()
+        .find(|message| message.id == prompt)
+        .unwrap();
+    let (said, skills) = fixtures::INVOKING;
+    let bindings = TextBindings::from_message(message);
+
+    let pilled = pilled_spans(&message.content, &bindings)
+        .into_iter()
+        .map(|span| &said[span])
+        .collect::<Vec<_>>();
+    assert_eq!(pilled, skills);
+    // A span no longer reading as its Skill, as in words cut short before it, is drawn as the words it is.
+    let cut = &said[..said.find("$lint").unwrap() + 2];
+    let pilled = pilled_spans(cut, &bindings)
+        .into_iter()
+        .map(|span| &cut[span])
+        .collect::<Vec<_>>();
+    assert_eq!(pilled, ["$review"]);
+}
+
+#[test]
+fn a_sent_prompts_pills_take_room_in_its_bubble_and_read_as_its_words() {
+    let (snapshot, prompt) = invoking();
+    let (rt, _replies) = reading(&snapshot);
+    let mut unbound = snapshot.clone();
+    for message in &mut unbound.messages {
+        message.skill_invocations.clear();
+    }
+    let (plain, _replies) = reading(&unbound);
+
+    // Rune lays each pill out as an isolate, its marks (FSI, PDI) around it in what is drawn and left out of a copy.
+    let (words, skills) = fixtures::INVOKING;
+    let mut pilled = words.to_owned();
+    for skill in skills {
+        pilled = pilled.replace(skill, &format!("\u{2068}{skill}\u{2069}"));
+    }
+    assert_eq!(said(&rt, prompt), pilled);
+    assert_eq!(said(&plain, prompt), words);
+    let width = |rt: &Runtime<Window>| {
+        element(rt, &text_key(&message_key(prompt)))
+            .text_size
+            .expect("the Prompt's words are laid out")[0]
+    };
+    assert!(
+        width(&rt) > width(&plain),
+        "each pill's chip takes room in the line: {} against {}",
+        width(&rt),
+        width(&plain)
+    );
+}
