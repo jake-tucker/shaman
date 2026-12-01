@@ -21,3 +21,5 @@ pub(crate) use process::{
     supervise_harness_process,
 };
 pub(crate) use shared::{HarnessConnector, HarnessInvalidator, SharedHarness, SharedHarnessHandle};
+#[cfg(any(windows, test))]
+pub(crate) use windows_command::{find_launchable, path_directories};

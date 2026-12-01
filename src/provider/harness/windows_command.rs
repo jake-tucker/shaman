@@ -137,6 +137,32 @@ pub(super) fn resolve(program: &OsStr, args: &[OsString], lookup: &Lookup) -> Os
     chosen.into_os_string()
 }
 
+/// The first file a Windows shell would run for the bare `name`, looking through each of
+/// `directories` in turn with each extension `pathext` names, as [`resolve`] looks through `PATH`;
+/// none where nothing answers. Looks at files alone and launches nothing, so it finds a Provider on
+/// a machine without starting it.
+pub(crate) fn find_launchable(
+    name: &str,
+    directories: &[PathBuf],
+    pathext: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let names = candidate_names(name, pathext);
+    directories
+        .iter()
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The directories the Windows `PATH` value `path` lists, as Windows reads it.
+pub(crate) fn path_directories(path: &OsStr) -> Vec<PathBuf> {
+    path.to_str()
+        .map(split_windows_path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// Whether `left` and `right` name one directory, as Windows compares names: whatever their case,
 /// and whatever separator ends them.
 fn same_windows_path(left: &Path, right: &Path) -> bool {

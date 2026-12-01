@@ -181,6 +181,23 @@ impl AcpProvider {
         &self.display_name
     }
 
+    /// The program that launches it.
+    #[cfg(test)]
+    pub(crate) fn command(&self) -> &std::ffi::OsStr {
+        &self.command
+    }
+
+    #[cfg(test)]
+    pub(crate) fn args(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// The variables set over the environment it inherits, values included: never for a Log.
+    #[cfg(test)]
+    pub(crate) fn env(&self) -> &[(OsString, OsString)] {
+        &self.env
+    }
+
     /// What the user does when the command is not there to launch, which depends on where the
     /// Provider is installed from.
     pub fn with_install_fix(mut self, install_fix: impl Into<Cow<'static, str>>) -> Self {

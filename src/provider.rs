@@ -30,6 +30,7 @@ mod claude;
 mod codex;
 mod command_presentation;
 mod copilot;
+pub(crate) mod detection;
 pub(crate) mod harness;
 mod orchestration;
 mod reasoning;
