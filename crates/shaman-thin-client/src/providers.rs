@@ -144,7 +144,7 @@ mod tests {
         for uncatalogued in [&providers, &UNCATALOGUED] {
             assert_eq!(uncatalogued.name(&id("codex")), "Codex");
             assert_eq!(uncatalogued.name(&id("copilot")), "Copilot");
-            assert_eq!(uncatalogued.name(&id("my-agent")), "my-agent");
+            assert_eq!(uncatalogued.name(&id("my-acp")), "my-acp");
         }
     }
 
@@ -206,7 +206,7 @@ mod tests {
             ManualCompaction::WithInstructions
         );
         assert_eq!(
-            UNCATALOGUED.capabilities(&id("my-agent")),
+            UNCATALOGUED.capabilities(&id("my-acp")),
             ProviderCapabilities::default(),
             "steering, as the Server answers for itself"
         );

@@ -3232,10 +3232,20 @@ async fn refuses_server_administration_to_peers(
         (reqwest::Method::GET, "/v1/providers/registry", None),
         (
             reqwest::Method::POST,
-            "/v1/providers",
-            Some(serde_json::json!({ "id": "my-agent" })),
+            "/v1/providers/registry/gemini/install",
+            Some(serde_json::json!({ "channel": "stable" })),
         ),
-        (reqwest::Method::DELETE, "/v1/providers/my-agent", None),
+        (
+            reqwest::Method::DELETE,
+            "/v1/providers/registry/gemini",
+            None,
+        ),
+        (
+            reqwest::Method::PUT,
+            "/v1/providers/manual/my-acp",
+            Some(serde_json::json!({ "command": "/usr/local/bin/my-acp" })),
+        ),
+        (reqwest::Method::DELETE, "/v1/providers/manual/my-acp", None),
     ] {
         let mut request = http
             .request(method.clone(), format!("{remote_api}{path}"))
