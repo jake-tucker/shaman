@@ -1,7 +1,7 @@
 //! The small fixed picker for a Session's Provider-native Approval Posture.
 
 use crate::protocol::{
-    ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
+    AcpPermissions, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
     CopilotPermissions, UpdateApprovalPostureRequest,
 };
 
@@ -9,7 +9,7 @@ use ratatui::layout::Position;
 
 use super::{list_window::ListWindow, pointer_targets::PointerTargets};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum ApprovalPostureChoice {
     Value {
         label: &'static str,
@@ -29,12 +29,14 @@ pub(super) struct ApprovalPosturePicker {
 }
 
 impl ApprovalPosturePicker {
-    pub(super) fn open(&mut self, current: ApprovalPosture) {
+    pub(super) fn open(&mut self, current: &ApprovalPosture) {
         self.rows = rows(current);
         self.selected = self
             .rows
             .iter()
-            .position(|row| matches!(row, ApprovalPostureChoice::Value { value, .. } if *value == current))
+            .position(
+                |row| matches!(row, ApprovalPostureChoice::Value { value, .. } if value == current),
+            )
             .unwrap_or(0);
         self.open = true;
         self.window.open();
@@ -80,14 +82,14 @@ impl ApprovalPosturePicker {
     pub(super) fn rows(&self) -> impl Iterator<Item = (usize, ApprovalPostureChoice, bool)> + '_ {
         self.rows
             .iter()
-            .copied()
+            .cloned()
             .enumerate()
             .map(|(index, row)| (index, row, index == self.selected))
     }
     pub(super) fn choose(&mut self) -> Option<UpdateApprovalPostureRequest> {
-        let request = match *self.rows.get(self.selected)? {
+        let request = match self.rows.get(self.selected)? {
             ApprovalPostureChoice::Value { value, .. } => UpdateApprovalPostureRequest {
-                posture: Some(value),
+                posture: Some(value.clone()),
             },
             ApprovalPostureChoice::Reset => UpdateApprovalPostureRequest { posture: None },
         };
@@ -96,8 +98,8 @@ impl ApprovalPosturePicker {
     }
 }
 
-fn rows(current: ApprovalPosture) -> Vec<ApprovalPostureChoice> {
-    let mut rows = match current {
+fn rows(current: &ApprovalPosture) -> Vec<ApprovalPostureChoice> {
+    let mut rows = match *current {
         ApprovalPosture::Codex {
             approval_policy,
             sandbox_mode,
@@ -181,6 +183,24 @@ fn rows(current: ApprovalPosture) -> Vec<ApprovalPostureChoice> {
                 },
             ),
         ],
+        ApprovalPosture::Acp {
+            ref provider_id, ..
+        } => [
+            ("Permissions: ask", AcpPermissions::Ask),
+            ("Permissions: dontAsk", AcpPermissions::DontAsk),
+            ("Permissions: allowAll", AcpPermissions::AllowAll),
+        ]
+        .into_iter()
+        .map(|(label, permissions)| {
+            choice(
+                label,
+                ApprovalPosture::Acp {
+                    provider_id: provider_id.clone(),
+                    permissions,
+                },
+            )
+        })
+        .collect(),
         ApprovalPosture::Unknown => Vec::new(),
     };
     rows.push(ApprovalPostureChoice::Reset);

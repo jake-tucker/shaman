@@ -921,14 +921,14 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(pinned),
+            approval_posture: Some(pinned.clone()),
         })
         .await
         .unwrap();
     assert_eq!(
         created.session.approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         })
@@ -1078,7 +1078,7 @@ async fn copilot_server_refuses_mismatched_or_unknown_posture_without_creating_a
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
-                approval_posture: Some(wrong),
+                approval_posture: Some(wrong.clone()),
             })
             .send()
             .await

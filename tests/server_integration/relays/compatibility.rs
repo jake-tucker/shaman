@@ -392,7 +392,7 @@ async fn a_server_refuses_to_forward_a_new_session_approval_posture_to_an_older_
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(pinned),
+            approval_posture: Some(pinned.clone()),
         })
         .send()
         .await
@@ -475,7 +475,7 @@ async fn a_server_refuses_to_forward_a_new_session_approval_posture_to_an_older_
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(pinned),
+            approval_posture: Some(pinned.clone()),
         })
         .send()
         .await
@@ -485,7 +485,7 @@ async fn a_server_refuses_to_forward_a_new_session_approval_posture_to_an_older_
     assert_eq!(
         snapshot.session.approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         })

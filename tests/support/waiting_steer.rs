@@ -82,7 +82,7 @@ async fn sent_by_now(agent_log: &Path, text: &str, what: &str) {
 }
 
 /// The cases, each a few steps a reader takes while the first Turn works.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Case {
     /// A steer refused while the Turn works waits, marked, its Error in the
     /// Turn and its Provider not asked again however the Turn is steered
@@ -118,7 +118,7 @@ pub enum Case {
 
 /// How a scripted Agent holds the start of a Turn for a steer to wait
 /// through.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HeldStart {
     /// It holds its answer to a start carrying [`STALL`].
     Stalled,
@@ -373,12 +373,12 @@ pub async fn a_waiting_steer_is_never_recorded_in_a_turn_that_did_not_take_it(
             stands_nowhere(&after, b);
             assert_eq!(times_sent(agent_log, &b_text), 1, "B is never sent again");
         }
-        Case::ThroughTheStart(held) | Case::ThroughAFailedStart(held) => {
+        Case::ThroughTheStart(ref held) | Case::ThroughAFailedStart(ref held) => {
             let refused = matches!(case, Case::ThroughAFailedStart(_));
             let p_text = match held {
                 HeldStart::Stalled => format!("P begins the next Turn {STALL}"),
                 HeldStart::PostureChange(posture) => {
-                    reader.pin_posture(posture).await;
+                    reader.pin_posture(posture.clone()).await;
                     "P begins the next Turn".to_owned()
                 }
             };
@@ -484,7 +484,7 @@ impl Reader<'_> {
             &format!("/v1/sessions/{}/approval-posture", self.session_id),
         )
         .json(&UpdateApprovalPostureRequest {
-            posture: Some(posture),
+            posture: Some(posture.clone()),
         })
         .send()
         .await
@@ -494,7 +494,7 @@ impl Reader<'_> {
             self.session_id,
             "the posture is pinned, its live application refused",
             |s| {
-                s.session.approval_posture.is_some_and(|pinned| {
+                s.session.approval_posture.as_ref().is_some_and(|pinned| {
                     pinned.value == posture
                         && pinned.application == ApprovalPostureApplication::Failed
                 })

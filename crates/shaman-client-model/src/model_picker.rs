@@ -9,13 +9,13 @@
 use std::collections::HashMap;
 
 use shaman_protocol::{
-    AgentSelection, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy, CodexSandboxMode,
-    CopilotPermissions, EffectiveSettings, Health, ModelAvailability, ModelCatalog,
-    ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-    ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice, ModelPriceCategory,
-    ModelPriceTier, NEW_SESSION_APPROVAL_POSTURE_SINCE, Outlook, ProviderCatalogStatus, ProviderId,
-    ProviderModelCatalog, ProviderUnavailability, SessionApprovalPosture,
-    UpdateApprovalPostureRequest, actual_model_row,
+    AcpPermissions, AgentSelection, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
+    CodexSandboxMode, CopilotPermissions, EffectiveSettings, Health, ModelAvailability,
+    ModelCatalog, ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId,
+    ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice,
+    ModelPriceCategory, ModelPriceTier, NEW_SESSION_APPROVAL_POSTURE_SINCE, Outlook,
+    ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog, ProviderUnavailability,
+    SessionApprovalPosture, UpdateApprovalPostureRequest, actual_model_row,
     settings::{SCHEMA, SettingChoice, keys as setting_keys},
 };
 
@@ -23,6 +23,9 @@ use crate::{matching::fuzzy_matches, remotes::RemoteRenames, working::model_name
 
 #[cfg(test)]
 mod tests;
+
+/// What an ACP Provider's one posture dimension is called.
+pub const ACP_PERMISSIONS_LABEL: &str = "Permissions";
 
 /// Words shown when an Approval Posture carries a value this build does not know.
 pub const UNKNOWN_POSTURE: &str = "Unknown posture";
@@ -54,8 +57,32 @@ pub const NO_MODELS_FOUND: &str = "No models found";
 /// Fallback words when no Agent Selection is available yet.
 pub const AGENT_UNAVAILABLE: &str = "Agent unavailable";
 
-/// Whether `provider` defines an Approval Posture in the Settings schema.
-pub fn provider_has_approval_posture(provider: &ProviderId) -> bool {
+/// Whether the Provider `catalog` lists has an Approval Posture: one its
+/// Server gives a posture, or any ACP Provider, every one of which takes
+/// Shaman's own (ADR-0093). A catalog naming no kind is from a Server older
+/// than ACP Providers, whose Native Providers have one where this build's
+/// Settings schema gives them one.
+pub fn provider_has_approval_posture(catalog: &ProviderModelCatalog) -> bool {
+    has_approval_posture(
+        &catalog.provider,
+        catalog.kind,
+        catalog.approval_posture.as_ref(),
+    )
+}
+
+fn has_approval_posture(
+    provider: &ProviderId,
+    kind: Option<ProviderKind>,
+    approval_posture: Option<&ApprovalPosture>,
+) -> bool {
+    approval_posture.is_some()
+        || kind == Some(ProviderKind::Acp)
+        || (kind.is_none() && native_provider_has_approval_posture(provider))
+}
+
+/// Whether the Native Provider `provider` has an Approval Posture in this
+/// build's Settings schema.
+fn native_provider_has_approval_posture(provider: &ProviderId) -> bool {
     ApprovalPosture::for_provider(provider, &EffectiveSettings::default()).is_some()
 }
 
@@ -134,6 +161,17 @@ pub struct ProviderModels {
     pub models: Vec<ModelDescriptor>,
     pub status: ProviderCatalogStatus,
     pub approval_posture: Option<ApprovalPosture>,
+    /// Which kind of Provider this is; none from a Server older than ACP
+    /// Providers, every Provider of which is Native.
+    pub kind: Option<ProviderKind>,
+}
+
+impl ProviderModels {
+    /// Whether this Provider has an Approval Posture, as
+    /// [`provider_has_approval_posture`] judges its catalog.
+    pub fn has_approval_posture(&self) -> bool {
+        has_approval_posture(&self.provider, self.kind, self.approval_posture.as_ref())
+    }
 }
 
 /// One rendered row in the Model Picker's Provider/Model list.
@@ -231,7 +269,7 @@ pub struct ComposerAgentReading {
 
 /// The posture choice staged inside the open Model Picker (nothing applies
 /// until `"Use"`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PendingPosture {
     /// Opened on an unknown posture; the reader has not chosen a known value or
     /// reset to the Setting yet.
@@ -243,7 +281,7 @@ pub enum PendingPosture {
 }
 
 /// One posture value row rendered in the Model Picker.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostureChoiceRow {
     pub native: &'static str,
     pub words: &'static str,
@@ -306,7 +344,7 @@ pub struct OptionRowView {
 
 /// How pressing `"Use"` on the Landing changes that Outlook's one-Session
 /// Approval Posture override.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LandingPostureChange {
     /// Pin this posture as the current Outlook's one-Session override.
     Override(ApprovalPosture),
@@ -317,7 +355,7 @@ pub enum LandingPostureChange {
 impl LandingPostureChange {
     /// Converts this change into the Landing override value (`Some` to pin,
     /// `None` to follow the Setting).
-    pub const fn into_override(self) -> Option<ApprovalPosture> {
+    pub fn into_override(self) -> Option<ApprovalPosture> {
         match self {
             Self::Override(posture) => Some(posture),
             Self::FollowSetting => None,
@@ -550,8 +588,8 @@ impl ModelPicker {
         self.providers = self.cache().to_vec();
         self.cursor_moved = false;
         self.opened_selection = current_selection.cloned();
-        self.opened_posture = session_posture;
-        self.opened_landing_posture = landing_posture;
+        self.opened_posture.clone_from(&session_posture);
+        self.opened_landing_posture.clone_from(&landing_posture);
         self.in_open_session = in_open_session;
         self.staged_options.clear();
         self.staged_postures.clear();
@@ -560,7 +598,7 @@ impl ModelPicker {
                 let staged = if !posture.value.is_known() {
                     PendingPosture::KeepUnknown
                 } else if posture.pinned {
-                    PendingPosture::Override(posture.value)
+                    PendingPosture::Override(posture.value.clone())
                 } else {
                     PendingPosture::FollowSetting
                 };
@@ -573,7 +611,7 @@ impl ModelPicker {
             }
         } else if let Some(posture) = landing_posture {
             let staged = if posture.is_known() {
-                PendingPosture::Override(posture)
+                PendingPosture::Override(posture.clone())
             } else {
                 PendingPosture::KeepUnknown
             };
@@ -655,6 +693,7 @@ impl ModelPicker {
                     message: "Provider catalog is unavailable".to_owned(),
                 },
                 approval_posture: None,
+                kind: None,
             });
         }
         let target = current.cloned().or_else(|| self.opened_selection.clone());
@@ -951,14 +990,17 @@ impl ModelPicker {
         let provider_name = self.provider_display_name(&provider).to_owned();
         let session_unknown = if self.in_open_session {
             self.opened_posture
+                .as_ref()
                 .is_some_and(|posture| !posture.value.is_known())
         } else {
             self.opened_landing_posture
+                .as_ref()
                 .is_some_and(|posture| !posture.is_known())
         };
         let remote_lacks_new_session =
             !self.in_open_session && self.remote_lacks_new_session_posture(&provider);
         let setting_posture = self.effective_setting_posture(&provider, settings);
+        let acp = self.is_acp_provider(&provider);
         let setting_words_fallback = if setting_posture.is_none() {
             if let Some(remote) = self.outlook.remote_name()
                 && self.remote_too_old_for_setting_posture(&provider)
@@ -980,7 +1022,7 @@ impl ModelPicker {
         } else {
             self.staged_postures
                 .get(&provider)
-                .copied()
+                .cloned()
                 .unwrap_or(if session_unknown {
                     PendingPosture::KeepUnknown
                 } else {
@@ -989,10 +1031,11 @@ impl ModelPicker {
         };
         let groups = posture_groups_for_provider(
             &provider,
+            acp,
             &provider_name,
-            setting_posture,
+            setting_posture.as_ref(),
             setting_words_fallback,
-            staged,
+            &staged,
             session_unknown,
         );
         if groups.is_empty() && !session_unknown {
@@ -1092,7 +1135,7 @@ impl ModelPicker {
             }
         };
         if next < group.rows.len() {
-            self.choose_posture_override(group.rows[next].value)
+            self.choose_posture_override(group.rows[next].value.clone())
         } else {
             self.choose_posture_follow_setting()
         }
@@ -1151,17 +1194,21 @@ impl ModelPicker {
             return None;
         }
         let provider = self.active_posture_provider()?;
-        match self.staged_postures.get(&provider).copied() {
+        match self.staged_postures.get(&provider) {
             Some(PendingPosture::Override(next)) => {
                 let unchanged = self
                     .opened_posture
-                    .is_some_and(|opened| opened.pinned && opened.value == next);
-                (!unchanged).then_some(UpdateApprovalPostureRequest {
-                    posture: Some(next),
+                    .as_ref()
+                    .is_some_and(|opened| opened.pinned && opened.value == *next);
+                (!unchanged).then(|| UpdateApprovalPostureRequest {
+                    posture: Some(next.clone()),
                 })
             }
             Some(PendingPosture::FollowSetting) => {
-                let unchanged = self.opened_posture.is_some_and(|opened| !opened.pinned);
+                let unchanged = self
+                    .opened_posture
+                    .as_ref()
+                    .is_some_and(|opened| !opened.pinned);
                 (!unchanged).then_some(UpdateApprovalPostureRequest { posture: None })
             }
             Some(PendingPosture::KeepUnknown) | None => None,
@@ -1194,11 +1241,11 @@ impl ModelPicker {
         let staged = self
             .staged_postures
             .get(&provider)
-            .copied()
+            .cloned()
             .unwrap_or(PendingPosture::FollowSetting);
         match staged {
             PendingPosture::Override(next) => {
-                let unchanged = self.opened_landing_posture == Some(next);
+                let unchanged = self.opened_landing_posture.as_ref() == Some(&next);
                 (!unchanged).then_some(LandingPostureChange::Override(next))
             }
             PendingPosture::FollowSetting => {
@@ -1224,7 +1271,33 @@ impl ModelPicker {
     /// for `provider`, if any.
     pub fn catalog_setting_posture(&self, provider: &ProviderId) -> Option<ApprovalPosture> {
         self.listed_provider(provider)
-            .and_then(|catalog| catalog.approval_posture)
+            .and_then(|catalog| catalog.approval_posture.clone())
+    }
+
+    /// Whether `provider` has an Approval Posture, as its listed catalog says
+    /// (see [`provider_has_approval_posture`]); one listed nowhere yet has one
+    /// where this build's Settings schema gives that Native Provider one.
+    pub fn provider_has_approval_posture(&self, provider: &ProviderId) -> bool {
+        self.listed_provider(provider).map_or_else(
+            || native_provider_has_approval_posture(provider),
+            ProviderModels::has_approval_posture,
+        )
+    }
+
+    /// Whether `provider` is an ACP Provider: as its listed catalog says, or
+    /// as the posture the picker was opened on says where none is listed.
+    fn is_acp_provider(&self, provider: &ProviderId) -> bool {
+        if let Some(kind) = self
+            .listed_provider(provider)
+            .and_then(|catalog| catalog.kind)
+        {
+            return kind == ProviderKind::Acp;
+        }
+        let opened = |posture: &ApprovalPosture| matches!(posture, ApprovalPosture::Acp { provider_id, .. } if provider_id == provider);
+        self.opened_posture
+            .as_ref()
+            .is_some_and(|posture| opened(&posture.value))
+            || self.opened_landing_posture.as_ref().is_some_and(opened)
     }
 
     /// Whether the current Outlook is a Remote known not to support choosing an
@@ -1240,10 +1313,9 @@ impl ModelPicker {
         {
             return true;
         }
-        provider_has_approval_posture(provider)
-            && self
-                .listed_provider(provider)
-                .is_some_and(|catalog| catalog.approval_posture.is_none())
+        self.listed_provider(provider).is_some_and(|catalog| {
+            catalog.has_approval_posture() && catalog.approval_posture.is_none()
+        })
     }
 
     /// Whether the current Outlook is a Remote too old to report `provider`'s
@@ -1579,20 +1651,20 @@ impl ModelPicker {
         // even when the open Session has a pinned override).
         if let Some(catalog_posture) = self
             .listed_provider(provider)
-            .and_then(|catalog| catalog.approval_posture)
+            .and_then(|catalog| catalog.approval_posture.as_ref())
             .filter(|posture| posture.is_known() && posture.provider() == *provider)
         {
-            return Some(catalog_posture);
+            return Some(catalog_posture.clone());
         }
         // Fallback for older Remotes that do not send `approval_posture` on the
         // catalog: when an open Session follows the Setting (not pinned) and its
         // posture is known, that Session's own value is authoritative.
-        if let Some(opened) = self.opened_posture
+        if let Some(opened) = &self.opened_posture
             && !opened.pinned
             && opened.value.is_known()
             && opened.value.provider() == *provider
         {
-            return Some(opened.value);
+            return Some(opened.value.clone());
         }
         if self.outlook == Outlook::Local {
             ApprovalPosture::for_provider(provider, settings)
@@ -1633,11 +1705,11 @@ fn choice_meaning(key: &str, native_value: &str) -> &'static str {
 
 /// Names `posture` in plain words read from the schema's descriptors (B4), or
 /// `"Unknown posture"` when any part of it is not known to this build.
-pub fn posture_plain_words(posture: ApprovalPosture) -> String {
+pub fn posture_plain_words(posture: &ApprovalPosture) -> String {
     if !posture.is_known() {
         return UNKNOWN_POSTURE.to_owned();
     }
-    match posture {
+    match *posture {
         ApprovalPosture::Claude { permission_mode } => choice_words_or(
             setting_keys::PROVIDER_CLAUDE_PERMISSION_MODE,
             permission_mode.as_wire_value(),
@@ -1662,6 +1734,10 @@ pub fn posture_plain_words(posture: ApprovalPosture) -> String {
             copilot_native(permissions),
         )
         .to_owned(),
+        ApprovalPosture::Acp { permissions, .. } => permissions
+            .plain_words()
+            .map_or(UNKNOWN_POSTURE, |plain| plain.words)
+            .to_owned(),
         ApprovalPosture::Unknown => UNKNOWN_POSTURE.to_owned(),
     }
 }
@@ -1695,10 +1771,11 @@ fn copilot_native(permissions: CopilotPermissions) -> &'static str {
 
 fn posture_groups_for_provider(
     provider: &ProviderId,
+    acp: bool,
     provider_name: &str,
-    setting_posture: Option<ApprovalPosture>,
+    setting_posture: Option<&ApprovalPosture>,
     setting_words_fallback: Option<String>,
-    staged: PendingPosture,
+    staged: &PendingPosture,
     session_unknown: bool,
 ) -> Vec<PostureDimensionGroup> {
     let follow_label = format!("Follow {provider_name} setting");
@@ -1706,8 +1783,18 @@ fn posture_groups_for_provider(
         .filter(|posture| posture.is_known())
         .map(posture_plain_words)
         .or(setting_words_fallback);
-    let hide_marks = session_unknown && staged == PendingPosture::KeepUnknown;
+    let hide_marks = session_unknown && *staged == PendingPosture::KeepUnknown;
 
+    if acp {
+        return vec![acp_posture_group(
+            provider,
+            follow_label,
+            setting_posture,
+            setting_words,
+            staged,
+            hide_marks,
+        )];
+    }
     match provider.as_str() {
         "claude" => {
             let modes = [
@@ -1718,7 +1805,7 @@ fn posture_groups_for_provider(
                 ClaudePermissionMode::Auto,
             ];
             let setting_mode = match setting_posture {
-                Some(ApprovalPosture::Claude { permission_mode })
+                Some(&ApprovalPosture::Claude { permission_mode })
                     if permission_mode != ClaudePermissionMode::Unknown =>
                 {
                     Some(permission_mode)
@@ -1742,10 +1829,11 @@ fn posture_groups_for_provider(
                             setting_keys::PROVIDER_CLAUDE_PERMISSION_MODE,
                             native,
                         ),
+                        overridden: !hide_marks
+                            && *staged == PendingPosture::Override(value.clone()),
                         value,
-                        overridden: !hide_marks && staged == PendingPosture::Override(value),
                         from_setting: !hide_marks
-                            && staged == PendingPosture::FollowSetting
+                            && *staged == PendingPosture::FollowSetting
                             && setting_mode == Some(mode),
                     }
                 })
@@ -1756,13 +1844,13 @@ fn posture_groups_for_provider(
                 follow_setting: Some(FollowSettingRow {
                     label: follow_label,
                     setting_words,
-                    active: !hide_marks && staged == PendingPosture::FollowSetting,
+                    active: !hide_marks && *staged == PendingPosture::FollowSetting,
                 }),
             }]
         }
         "codex" => {
             let (setting_policy, setting_sandbox) = match setting_posture {
-                Some(ApprovalPosture::Codex {
+                Some(&ApprovalPosture::Codex {
                     approval_policy,
                     sandbox_mode,
                 }) => (
@@ -1771,13 +1859,13 @@ fn posture_groups_for_provider(
                 ),
                 _ => (None, None),
             };
-            let base_policy = match staged {
+            let base_policy = match *staged {
                 PendingPosture::Override(ApprovalPosture::Codex {
                     approval_policy, ..
                 }) if approval_policy != CodexApprovalPolicy::Unknown => approval_policy,
                 _ => setting_policy.unwrap_or(CodexApprovalPolicy::OnRequest),
             };
-            let base_sandbox = match staged {
+            let base_sandbox = match *staged {
                 PendingPosture::Override(ApprovalPosture::Codex { sandbox_mode, .. })
                     if sandbox_mode != CodexSandboxMode::Unknown =>
                 {
@@ -1799,7 +1887,7 @@ fn posture_groups_for_provider(
                 };
                 let overridden = !hide_marks
                     && matches!(
-                        staged,
+                        *staged,
                         PendingPosture::Override(ApprovalPosture::Codex {
                             approval_policy,
                             ..
@@ -1812,7 +1900,7 @@ fn posture_groups_for_provider(
                     value,
                     overridden,
                     from_setting: !hide_marks
-                        && staged == PendingPosture::FollowSetting
+                        && *staged == PendingPosture::FollowSetting
                         && setting_policy == Some(policy),
                 }
             })
@@ -1831,7 +1919,7 @@ fn posture_groups_for_provider(
                 };
                 let overridden = !hide_marks
                     && matches!(
-                        staged,
+                        *staged,
                         PendingPosture::Override(ApprovalPosture::Codex { sandbox_mode, .. })
                             if sandbox_mode == sandbox
                     );
@@ -1842,7 +1930,7 @@ fn posture_groups_for_provider(
                     value,
                     overridden,
                     from_setting: !hide_marks
-                        && staged == PendingPosture::FollowSetting
+                        && *staged == PendingPosture::FollowSetting
                         && setting_sandbox == Some(sandbox),
                 }
             })
@@ -1859,7 +1947,7 @@ fn posture_groups_for_provider(
                     follow_setting: Some(FollowSettingRow {
                         label: follow_label,
                         setting_words,
-                        active: !hide_marks && staged == PendingPosture::FollowSetting,
+                        active: !hide_marks && *staged == PendingPosture::FollowSetting,
                     }),
                 },
             ]
@@ -1871,7 +1959,7 @@ fn posture_groups_for_provider(
                 CopilotPermissions::AllowAll,
             ];
             let setting_mode = match setting_posture {
-                Some(ApprovalPosture::Copilot { permissions })
+                Some(&ApprovalPosture::Copilot { permissions })
                     if permissions != CopilotPermissions::Unknown =>
                 {
                     Some(permissions)
@@ -1887,10 +1975,11 @@ fn posture_groups_for_provider(
                         native,
                         words: choice_words_or(setting_keys::PROVIDER_COPILOT_PERMISSIONS, native),
                         meaning: choice_meaning(setting_keys::PROVIDER_COPILOT_PERMISSIONS, native),
+                        overridden: !hide_marks
+                            && *staged == PendingPosture::Override(value.clone()),
                         value,
-                        overridden: !hide_marks && staged == PendingPosture::Override(value),
                         from_setting: !hide_marks
-                            && staged == PendingPosture::FollowSetting
+                            && *staged == PendingPosture::FollowSetting
                             && setting_mode == Some(permissions),
                     }
                 })
@@ -1901,11 +1990,65 @@ fn posture_groups_for_provider(
                 follow_setting: Some(FollowSettingRow {
                     label: follow_label,
                     setting_words,
-                    active: !hide_marks && staged == PendingPosture::FollowSetting,
+                    active: !hide_marks && *staged == PendingPosture::FollowSetting,
                 }),
             }]
         }
         _ => Vec::new(),
+    }
+}
+
+/// The one posture dimension every ACP Provider has: Shaman's own
+/// permissions, which it meets the Provider's permission requests with
+/// (ADR-0093).
+fn acp_posture_group(
+    provider: &ProviderId,
+    follow_label: String,
+    setting_posture: Option<&ApprovalPosture>,
+    setting_words: Option<String>,
+    staged: &PendingPosture,
+    hide_marks: bool,
+) -> PostureDimensionGroup {
+    let setting_permissions = match setting_posture {
+        Some(&ApprovalPosture::Acp { permissions, .. })
+            if permissions != AcpPermissions::Unknown =>
+        {
+            Some(permissions)
+        }
+        _ => None,
+    };
+    let rows = [
+        AcpPermissions::Ask,
+        AcpPermissions::DontAsk,
+        AcpPermissions::AllowAll,
+    ]
+    .into_iter()
+    .filter_map(|permissions| {
+        let plain = permissions.plain_words()?;
+        let value = ApprovalPosture::Acp {
+            provider_id: provider.clone(),
+            permissions,
+        };
+        Some(PostureChoiceRow {
+            native: permissions.as_wire_value(),
+            words: plain.words,
+            meaning: plain.meaning,
+            overridden: !hide_marks && *staged == PendingPosture::Override(value.clone()),
+            value,
+            from_setting: !hide_marks
+                && *staged == PendingPosture::FollowSetting
+                && setting_permissions == Some(permissions),
+        })
+    })
+    .collect();
+    PostureDimensionGroup {
+        label: ACP_PERMISSIONS_LABEL,
+        rows,
+        follow_setting: Some(FollowSettingRow {
+            label: follow_label,
+            setting_words,
+            active: !hide_marks && *staged == PendingPosture::FollowSetting,
+        }),
     }
 }
 
@@ -2220,7 +2363,10 @@ fn merge_providers(existing_providers: &mut Vec<ProviderModels>, incoming: Vec<P
         };
         provider.status = update.status.clone();
         provider.display_name.clone_from(&update.display_name);
-        provider.approval_posture = update.approval_posture;
+        provider
+            .approval_posture
+            .clone_from(&update.approval_posture);
+        provider.kind = update.kind;
         for existing in &mut provider.models {
             if let Some(model) = update.models.iter().find(|model| model.id == existing.id) {
                 *existing = model.clone();
@@ -2269,6 +2415,7 @@ fn failed_listing(
                 message: error.to_owned(),
             },
             approval_posture: None,
+            kind: None,
         });
     } else {
         for provider in &mut providers {
@@ -2305,6 +2452,7 @@ fn normalize_provider(mut catalog: ProviderModelCatalog) -> ProviderModels {
         models: catalog.models,
         status: catalog.status,
         approval_posture: catalog.approval_posture,
+        kind: catalog.kind,
     }
 }
 

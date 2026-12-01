@@ -210,7 +210,11 @@ impl SessionStore {
         }
         let delegator = state.delegating_agent(caller);
         let approval_posture = brokered_subagent_posture(
-            state.sessions[&caller].snapshot.session.approval_posture,
+            state.sessions[&caller]
+                .snapshot
+                .session
+                .approval_posture
+                .clone(),
             &spawn.selection.provider,
             &settings,
         );

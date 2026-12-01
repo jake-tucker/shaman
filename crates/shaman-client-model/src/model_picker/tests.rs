@@ -209,54 +209,54 @@ fn sample_catalog() -> ModelCatalog {
 #[test]
 fn plain_words_read_every_provider_posture_from_schema_descriptors() {
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Default
         }),
         "Ask each time"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::AcceptEdits
         }),
         "Accept edits"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::DontAsk
         }),
         "Never ask"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::BypassPermissions
         }),
         "Allow everything"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Auto
         }),
         "Auto"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Codex {
+        posture_plain_words(&ApprovalPosture::Codex {
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         }),
         "Ask when needed · Write in workspace"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Copilot {
+        posture_plain_words(&ApprovalPosture::Copilot {
             permissions: CopilotPermissions::AllowAll
         }),
         "Allow everything"
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Unknown),
+        posture_plain_words(&ApprovalPosture::Unknown),
         UNKNOWN_POSTURE
     );
     assert_eq!(
-        posture_plain_words(ApprovalPosture::Claude {
+        posture_plain_words(&ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::Unknown
         }),
         UNKNOWN_POSTURE
@@ -280,7 +280,7 @@ fn picker_stages_edits_until_use_and_discards_on_close() {
     let _req = picker.open(
         Some(&current),
         Some(ProviderId::new("claude")),
-        Some(session_posture),
+        Some(session_posture.clone()),
         true,
     );
     assert!(picker.is_open());
@@ -579,7 +579,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
             .rows
             .iter()
             .filter(|r| r.overridden)
-            .map(|r| r.value)
+            .map(|r| r.value.clone())
             .collect();
         assert_eq!(
             overridden,
@@ -610,7 +610,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
             .rows
             .iter()
             .filter(|r| r.overridden)
-            .map(|r| r.value)
+            .map(|r| r.value.clone())
             .collect();
         assert_eq!(
             overridden,
@@ -656,7 +656,7 @@ fn step_posture_walks_every_row_both_directions_from_follow_setting_without_trap
     let _ = codex_picker.open(
         Some(&codex_sel),
         Some(ProviderId::new("codex")),
-        Some(codex_posture),
+        Some(codex_posture.clone()),
         true,
     );
     // Dimension 1 (-1 from FollowSetting) lands on DangerFullAccess, NOT stuck on FollowSetting.
@@ -793,7 +793,7 @@ fn remote_pinned_session_reads_setting_posture_from_catalog() {
     assert_eq!(
         follow.setting_words.as_deref(),
         Some(
-            posture_plain_words(ApprovalPosture::Claude {
+            posture_plain_words(&ApprovalPosture::Claude {
                 permission_mode: ClaudePermissionMode::DontAsk,
             })
             .as_str()
@@ -975,7 +975,7 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     assert!(
         model
             .model_picker_mut()
-            .choose_posture_override(default_posture)
+            .choose_posture_override(default_posture.clone())
     );
     let section = model.model_picker().posture_section(&settings).unwrap();
     assert!(section.groups[0].rows[0].overridden);
@@ -987,14 +987,17 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     assert_eq!(applied.posture, None);
     assert_eq!(
         applied.landing_posture,
-        Some(LandingPostureChange::Override(default_posture))
+        Some(LandingPostureChange::Override(default_posture.clone()))
     );
     model.set_landing_approval_posture(
         applied
             .landing_posture
             .and_then(LandingPostureChange::into_override),
     );
-    assert_eq!(model.landing_approval_posture(), Some(default_posture));
+    assert_eq!(
+        model.landing_approval_posture(),
+        Some(default_posture.clone())
+    );
 
     // Submitting sends approval_posture: Some(default_posture).
     fixtures::write(&mut model, "Pin default");
@@ -1004,7 +1007,7 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     else {
         panic!("expected CreateSession");
     };
-    assert_eq!(request.approval_posture, Some(default_posture));
+    assert_eq!(request.approval_posture, Some(default_posture.clone()));
 
     // Settle the first attempt as refused, return to Landing (keeping the pinned override),
     // then pick "Follow Claude setting" -> sends None.
@@ -1053,7 +1056,7 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
     };
-    assert!(picker.choose_posture_override(codex_default));
+    assert!(picker.choose_posture_override(codex_default.clone()));
     let applied = picker.apply().expect("Codex Use");
     assert_eq!(
         applied.landing_posture,
@@ -1066,11 +1069,11 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
     let copilot_default = ApprovalPosture::Copilot {
         permissions: CopilotPermissions::Ask,
     };
-    assert!(picker.choose_posture_override(copilot_default));
+    assert!(picker.choose_posture_override(copilot_default.clone()));
     let applied = picker.apply().expect("Copilot Use");
     assert_eq!(
         applied.landing_posture,
-        Some(LandingPostureChange::Override(copilot_default))
+        Some(LandingPostureChange::Override(copilot_default.clone()))
     );
 
     let _ = picker.open_landing(Some(&copilot_sel), Some(copilot_default));
@@ -1114,7 +1117,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     let mut picker = ModelPicker::default();
     picker.adopt_catalog(Outlook::Local, catalog.clone());
     // Open on Claude with AcceptEdits already pinned on the Landing.
-    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits));
+    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits.clone()));
     let claude_sec = picker.posture_section(&settings).unwrap();
     assert!(
         claude_sec.groups[0]
@@ -1136,7 +1139,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     );
 
     // Stage Never for Codex, then flip to Copilot and stage AllowAll.
-    assert!(picker.choose_posture_override(codex_never));
+    assert!(picker.choose_posture_override(codex_never.clone()));
     assert!(picker.select_model(&ProviderId::new("copilot"), &ModelId::new("auto")));
     let copilot_sec = picker.posture_section(&settings).unwrap();
     assert!(
@@ -1182,7 +1185,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     );
 
     // Switch Provider from Claude (with override) to Codex (untouched, following Setting) -> clears override!
-    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits));
+    let _ = picker.open_landing(Some(&claude_sel), Some(accept_edits.clone()));
     assert!(picker.select_model(&ProviderId::new("codex"), &ModelId::new("gpt-5.4")));
     let applied = picker.apply().expect("Use on Codex without posture pick");
     assert_eq!(applied.selection, Some(codex_sel.clone()));
@@ -1195,7 +1198,7 @@ fn landing_provider_change_carries_nothing_across_and_open_picker_remembers_per_
     // Direct ChooseAgentSelection changing Provider on ClientModel also clears the override.
     let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
     let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(claude_sel));
-    model.set_landing_approval_posture(Some(accept_edits));
+    model.set_landing_approval_posture(Some(accept_edits.clone()));
     assert_eq!(model.landing_approval_posture(), Some(accept_edits));
     let _ = fixtures::act(&mut model, ReaderAct::ChooseAgentSelection(codex_sel));
     assert_eq!(
@@ -1261,7 +1264,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     let bypass = ApprovalPosture::Claude {
         permission_mode: ClaudePermissionMode::BypassPermissions,
     };
-    model.set_landing_approval_posture(Some(accept_edits));
+    model.set_landing_approval_posture(Some(accept_edits.clone()));
 
     // 1. Changing Workspace, Worktree, and subdirectory keeps the choice!
     let ws_b = fixtures::root().join("repo-b");
@@ -1282,7 +1285,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         let _ = model.adopt_landing(resolved);
         assert_eq!(
             model.landing_approval_posture(),
-            Some(accept_edits),
+            Some(accept_edits.clone()),
             "changing Workspace/Worktree/subdirectory keeps Landing posture"
         );
     }
@@ -1299,7 +1302,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         Some("Never ask"),
         "studio's Landing follows studio's Setting from its catalog"
     );
-    model.set_landing_approval_posture(Some(bypass));
+    model.set_landing_approval_posture(Some(bypass.clone()));
     assert_eq!(
         model.composer_agent_reading().posture_words.as_deref(),
         Some("Allow everything")
@@ -1320,18 +1323,18 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
         },
     );
     assert_eq!(model.outlook(), &Outlook::Remote("lab".to_owned()));
-    assert_eq!(model.landing_approval_posture(), Some(bypass));
+    assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
     // Turning back to Local restores Local's AcceptEdits!
     let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     // Turning back to lab restores lab's BypassPermissions!
     let _ = fixtures::act(
         &mut model,
         ReaderAct::TurnOutlook(Outlook::Remote("lab".to_owned())),
     );
-    assert_eq!(model.landing_approval_posture(), Some(bypass));
+    assert_eq!(model.landing_approval_posture(), Some(bypass.clone()));
 
     // Unreachable Remote auto-retry preserves approval_posture!
     fixtures::write(&mut model, "Run on lab");
@@ -1340,7 +1343,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     else {
         panic!("expected CreateSession on lab");
     };
-    assert_eq!(request.approval_posture, Some(bypass));
+    assert_eq!(request.approval_posture, Some(bypass.clone()));
     // lab stops answering mid-creation, then recovers -> auto-retry resends the exact same posture!
     let lab = Outlook::Remote("lab".to_owned());
     let _ = fixtures::apply(
@@ -1368,13 +1371,13 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     else {
         panic!("expected automatic retry CreateSession on lab recovery");
     };
-    assert_eq!(retried_req.approval_posture, Some(bypass));
+    assert_eq!(retried_req.approval_posture, Some(bypass.clone()));
     assert_eq!(retried_req.prompt.text, "Run on lab");
 
     // Back to Local: Worktree preparation carries approval_posture into CreateSessionRequest,
     // NOT spent until SessionCreated!
     let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(Outlook::Local));
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
     let intent = fixtures::intent();
     model.landing_mut().set_new_worktree(Some(intent.clone()));
     fixtures::write(&mut model, "Work in new worktree");
@@ -1392,7 +1395,7 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     assert_eq!(prov_reading.posture_words.as_deref(), Some("Accept edits"));
     assert!(!prov_reading.interactive);
     // Not spent yet!
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     let prepared = fixtures::apply(
         &mut model,
@@ -1415,9 +1418,9 @@ fn landing_posture_lifecycle_across_location_outlook_rename_quit_and_creation() 
     else {
         panic!("expected CreateSession after PrepareCheckout");
     };
-    assert_eq!(wt_req.approval_posture, Some(accept_edits));
+    assert_eq!(wt_req.approval_posture, Some(accept_edits.clone()));
     // Still NOT spent until Server answers with SessionCreated!
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     // Server answers with SessionCreated -> Local's Landing posture is NOW spent!
     let mut created = fixtures::snapshot();
@@ -1469,7 +1472,7 @@ fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
     let accept_edits = ApprovalPosture::Claude {
         permission_mode: ClaudePermissionMode::AcceptEdits,
     };
-    model.set_landing_approval_posture(Some(accept_edits));
+    model.set_landing_approval_posture(Some(accept_edits.clone()));
 
     fixtures::write(&mut model, "Ship release");
     let submitted = fixtures::submit(&mut model, shaman_protocol::PromptDelivery::Steer);
@@ -1479,7 +1482,7 @@ fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
         panic!("expected CreateSession");
     };
     let prompt_id = request.prompt.id;
-    assert_eq!(request.approval_posture, Some(accept_edits));
+    assert_eq!(request.approval_posture, Some(accept_edits.clone()));
 
     // Server refuses the posture.
     let _ = fixtures::apply(
@@ -1495,8 +1498,8 @@ fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
         .provisional()
         .expect("Provisional Session stays in view");
     assert!(claim.refused());
-    assert_eq!(claim.approval_posture(), Some(accept_edits));
-    assert_eq!(model.landing_approval_posture(), Some(accept_edits));
+    assert_eq!(claim.approval_posture(), Some(accept_edits.clone()));
+    assert_eq!(model.landing_approval_posture(), Some(accept_edits.clone()));
 
     // Retry sends the EXACT same Prompt and posture!
     let retried = fixtures::act(
@@ -1514,7 +1517,7 @@ fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
     };
     assert_eq!(req2.prompt.id, prompt_id);
     assert_eq!(req2.prompt.text, "Ship release");
-    assert_eq!(req2.approval_posture, Some(accept_edits));
+    assert_eq!(req2.approval_posture, Some(accept_edits.clone()));
 
     // Refuse again, then leave the failed view -> draft and posture both stay on Landing!
     let _ = fixtures::apply(
@@ -1744,7 +1747,7 @@ fn cycle_approval_posture_lives_in_model_for_landing_and_open_session() {
     };
     assert_eq!(
         model.plan_approval_posture_cycle(),
-        PostureCycle::Landing(expected_first)
+        PostureCycle::Landing(expected_first.clone())
     );
     assert_eq!(model.cycle_approval_posture(), None);
     assert_eq!(model.landing_approval_posture(), Some(expected_first));
@@ -1789,4 +1792,177 @@ fn cycle_approval_posture_lives_in_model_for_landing_and_open_session() {
             }),
         }
     );
+}
+
+fn acp_posture(permissions: shaman_protocol::AcpPermissions) -> ApprovalPosture {
+    ApprovalPosture::Acp {
+        provider_id: ProviderId::new("gemini"),
+        permissions,
+    }
+}
+
+fn acp_catalog(approval_posture: Option<ApprovalPosture>) -> ProviderModelCatalog {
+    ProviderModelCatalog {
+        provider: ProviderId::new("gemini"),
+        display_name: "Gemini".to_owned(),
+        models: vec![ModelDescriptor {
+            provider: ProviderId::new("gemini"),
+            id: ModelId::new("default"),
+            display_name: "Default".to_owned(),
+            description: String::new(),
+            is_default: true,
+            availability: ModelAvailability::Available,
+            options: Vec::new(),
+            details: ModelDetails::default(),
+        }],
+        status: ProviderCatalogStatus::Fresh,
+        approval_posture,
+        kind: Some(shaman_protocol::ProviderKind::Acp),
+        capabilities: None,
+    }
+}
+
+#[test]
+fn an_acp_posture_reads_in_plain_words() {
+    use shaman_protocol::AcpPermissions;
+    assert_eq!(
+        posture_plain_words(&acp_posture(AcpPermissions::Ask)),
+        "Ask"
+    );
+    assert_eq!(
+        posture_plain_words(&acp_posture(AcpPermissions::DontAsk)),
+        "Don't ask"
+    );
+    assert_eq!(
+        posture_plain_words(&acp_posture(AcpPermissions::AllowAll)),
+        "Allow all"
+    );
+    assert_eq!(
+        posture_plain_words(&acp_posture(AcpPermissions::Unknown)),
+        UNKNOWN_POSTURE
+    );
+}
+
+#[test]
+fn whether_a_provider_has_a_posture_is_read_off_its_catalog() {
+    use shaman_protocol::{AcpPermissions, ProviderKind};
+    let native = |provider: &str, kind, approval_posture| ProviderModelCatalog {
+        provider: ProviderId::new(provider),
+        display_name: provider.to_owned(),
+        models: Vec::new(),
+        status: ProviderCatalogStatus::Fresh,
+        approval_posture,
+        kind,
+        capabilities: None,
+    };
+    // An ACP Provider has one whether or not its Server reports it.
+    assert!(provider_has_approval_posture(&acp_catalog(None)));
+    assert!(provider_has_approval_posture(&acp_catalog(Some(
+        acp_posture(AcpPermissions::Ask)
+    ))));
+    // A Native Provider has one where its Server reports it.
+    let copilot = ApprovalPosture::Copilot {
+        permissions: CopilotPermissions::Ask,
+    };
+    assert!(provider_has_approval_posture(&native(
+        "copilot",
+        Some(ProviderKind::Native),
+        Some(copilot)
+    )));
+    assert!(!provider_has_approval_posture(&native(
+        "copilot",
+        Some(ProviderKind::Native),
+        None
+    )));
+    // A Server older than ACP Providers names no kind: its Native Providers
+    // have one by their IDs, and nothing else does.
+    assert!(provider_has_approval_posture(&native("codex", None, None)));
+    assert!(provider_has_approval_posture(&native("claude", None, None)));
+    assert!(provider_has_approval_posture(&native(
+        "copilot", None, None
+    )));
+    assert!(!provider_has_approval_posture(&native(
+        "gemini", None, None
+    )));
+}
+
+#[test]
+fn an_acp_providers_posture_is_one_group_of_its_three_values() {
+    use shaman_protocol::AcpPermissions;
+    let mut picker = ModelPicker::default();
+    picker.adopt_catalog(
+        Outlook::Local,
+        ModelCatalog {
+            providers: vec![acp_catalog(Some(acp_posture(AcpPermissions::DontAsk)))],
+        },
+    );
+    assert!(picker.provider_has_approval_posture(&ProviderId::new("gemini")));
+    let current = acp_catalog(None).models[0].default_agent_selection();
+    let settings = EffectiveSettings::default();
+    let _req = picker.open(
+        Some(&current),
+        Some(ProviderId::new("gemini")),
+        Some(SessionApprovalPosture {
+            value: acp_posture(AcpPermissions::DontAsk),
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        }),
+        true,
+    );
+    let section = picker.posture_section(&settings).expect("posture section");
+    assert_eq!(section.groups.len(), 1);
+    let group = &section.groups[0];
+    assert_eq!(group.label, ACP_PERMISSIONS_LABEL);
+    assert_eq!(
+        group
+            .rows
+            .iter()
+            .map(|row| (row.native, row.words, row.from_setting))
+            .collect::<Vec<_>>(),
+        vec![
+            ("ask", "Ask", false),
+            ("dontAsk", "Don't ask", true),
+            ("allowAll", "Allow all", false),
+        ]
+    );
+    let follow = group.follow_setting.as_ref().expect("follow row");
+    assert_eq!(follow.setting_words.as_deref(), Some("Don't ask"));
+    assert!(follow.active);
+
+    assert!(picker.choose_posture_override(acp_posture(AcpPermissions::AllowAll)));
+    let applied = picker.apply().expect("the posture applies");
+    assert_eq!(
+        applied.posture,
+        Some(UpdateApprovalPostureRequest {
+            posture: Some(acp_posture(AcpPermissions::AllowAll)),
+        })
+    );
+}
+
+#[test]
+fn cycling_an_open_sessions_acp_posture_asks_for_the_next_value() {
+    use shaman_protocol::AcpPermissions;
+    for (from, to) in [
+        (AcpPermissions::Ask, AcpPermissions::DontAsk),
+        (AcpPermissions::DontAsk, AcpPermissions::AllowAll),
+        (AcpPermissions::AllowAll, AcpPermissions::Ask),
+    ] {
+        let mut snap = fixtures::snapshot();
+        snap.session.approval_posture = Some(SessionApprovalPosture {
+            value: acp_posture(from),
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        });
+        let mut open = fixtures::open_on(&snap);
+        let (_, request) = open
+            .cycle_approval_posture()
+            .expect("open Session returns Server update request");
+        assert_eq!(
+            request,
+            UpdateApprovalPostureRequest {
+                posture: Some(acp_posture(to)),
+            },
+            "{from:?}"
+        );
+    }
 }

@@ -3757,7 +3757,11 @@ async fn update_approval_posture(
         Ok(request) => request,
         Err(response) => return response,
     };
-    if request.posture.is_some_and(|posture| !posture.is_known()) {
+    if request
+        .posture
+        .as_ref()
+        .is_some_and(|posture| !posture.is_known())
+    {
         return too_old_for_this();
     }
     let settings = state.settings.borrow().settings.clone();

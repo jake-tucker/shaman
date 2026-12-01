@@ -113,7 +113,7 @@ impl ValidatedChanges {
                     next.session.agent_selection_availability = *availability;
                 }
                 SessionChange::ApprovalPostureChanged { approval_posture } => {
-                    next.session.approval_posture = *approval_posture;
+                    next.session.approval_posture.clone_from(approval_posture);
                 }
                 SessionChange::AttachmentsDescribed { attachments } => {
                     describe_attachments(&mut next.attachments, attachments.iter().cloned());

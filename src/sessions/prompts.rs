@@ -590,13 +590,13 @@ impl SessionStore {
                 workspace: location.workspace,
                 agent_selection: request.agent_selection.clone(),
                 agent_selection_availability: ModelAvailability::Available,
-                approval_posture: request
-                    .approval_posture
-                    .map(|value| SessionApprovalPosture {
+                approval_posture: request.approval_posture.clone().map(|value| {
+                    SessionApprovalPosture {
                         value,
                         pinned: true,
                         application: ApprovalPostureApplication::Applied,
-                    }),
+                    }
+                }),
                 status: SessionStatus::Active,
                 working_since: Some(timestamp),
                 monitoring_since: None,

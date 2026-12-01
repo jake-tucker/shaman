@@ -194,8 +194,8 @@ impl ProvisionalSession {
 
     /// The Approval Posture override chosen on the Landing for this beginning,
     /// or `None` when the Session begins following its Provider's Setting.
-    pub const fn approval_posture(&self) -> Option<ApprovalPosture> {
-        self.approval_posture
+    pub fn approval_posture(&self) -> Option<ApprovalPosture> {
+        self.approval_posture.clone()
     }
 
     /// Where the claim is.
@@ -486,6 +486,10 @@ pub(crate) struct ReturnedPrompt {
 
 /// What the Server's answer to a Session this Client asked for came to.
 #[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "each is matched apart as soon as it is made, so boxing would only add an allocation"
+)]
 pub enum CreationTaken {
     /// It answers another claim than the one standing, which goes on waiting
     /// for its own.

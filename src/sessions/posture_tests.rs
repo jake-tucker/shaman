@@ -96,18 +96,18 @@ async fn hydration_brings_an_unpinned_posture_up_to_the_current_settings() {
     let expected = claude_posture(ClaudePermissionMode::Auto);
     assert_eq!(
         snapshot(&store, root_id).session.approval_posture,
-        Some(expected)
+        Some(expected.clone())
     );
     assert_eq!(
         snapshot(&store, child_id).session.approval_posture,
-        Some(expected),
+        Some(expected.clone()),
         "a Subagent reads its root's posture"
     );
-    assert_eq!(listed_posture(&store, root_id), Some(expected));
+    assert_eq!(listed_posture(&store, root_id), Some(expected.clone()));
     assert!(
         store
             .current_approval_posture_update(root_id)
-            .is_some_and(|update| { !store.approval_posture_update_is_pending(update) }),
+            .is_some_and(|update| { !store.approval_posture_update_is_pending(&update) }),
         "nothing is owed to a Provider that does not exist yet"
     );
 
@@ -193,7 +193,7 @@ async fn reconciling_one_session_refreshes_its_tree_and_no_other() {
     assert_eq!(update.value, refreshed.value);
     assert_eq!(
         snapshot(&store, root_id).session.approval_posture,
-        Some(refreshed)
+        Some(refreshed.clone())
     );
     assert_eq!(
         snapshot(&store, child_id).session.approval_posture,
@@ -290,7 +290,7 @@ async fn a_brokered_subagent_read_back_by_the_next_process_keeps_its_own_actor_a
     };
     assert_eq!(
         snapshot(&store, child_id).session.approval_posture,
-        Some(derived),
+        Some(derived.clone()),
         "and it reads Codex's value at its spawner's level, applied"
     );
 
@@ -322,9 +322,21 @@ async fn each_level_of_a_tree_derives_from_the_level_above_it() {
     let stored = ApprovalPosture::Copilot {
         permissions: crate::protocol::CopilotPermissions::AllowAll,
     };
-    let codex = brokered(directory.path(), root_id, "codex", "gpt-5.5", stored);
+    let codex = brokered(
+        directory.path(),
+        root_id,
+        "codex",
+        "gpt-5.5",
+        stored.clone(),
+    );
     let codex_id = codex.snapshot.session.id;
-    let copilot = brokered(directory.path(), codex_id, "copilot", "gpt-4.1", stored);
+    let copilot = brokered(
+        directory.path(),
+        codex_id,
+        "copilot",
+        "gpt-4.1",
+        stored.clone(),
+    );
     let copilot_id = copilot.snapshot.session.id;
     let claude = brokered(directory.path(), copilot_id, "claude", "haiku", stored);
     let claude_id = claude.snapshot.session.id;
@@ -363,7 +375,7 @@ async fn each_level_of_a_tree_derives_from_the_level_above_it() {
     };
     assert_eq!(
         snapshot(&store, claude_id).session.approval_posture,
-        reading(routine, true),
+        reading(routine.clone(), true),
         "and a Claude Subagent beneath it reads what Copilot's auto is, not the root's dontAsk"
     );
     assert_eq!(
@@ -406,7 +418,7 @@ async fn a_settings_change_rederives_a_brokered_subagent_and_owes_its_own_actor_
     );
     let owed = updates
         .iter()
-        .map(|update| (update.session_id, update.value))
+        .map(|update| (update.session_id, update.value.clone()))
         .collect::<std::collections::HashMap<_, _>>();
     assert_eq!(
         owed,
@@ -417,7 +429,7 @@ async fn a_settings_change_rederives_a_brokered_subagent_and_owes_its_own_actor_
                     permission_mode: ClaudePermissionMode::BypassPermissions
                 }
             ),
-            (child_id, unrestricted),
+            (child_id, unrestricted.clone()),
         ]
         .into(),
         "each actor is owed its own Provider's value"
@@ -434,8 +446,8 @@ async fn a_settings_change_rederives_a_brokered_subagent_and_owes_its_own_actor_
         .into_iter()
         .find(|update| update.session_id == child_id)
         .unwrap();
-    assert!(store.approval_posture_update_is_pending(update));
-    assert!(store.mark_approval_posture_application(update, ApprovalPostureApplication::Applied));
+    assert!(store.approval_posture_update_is_pending(&update));
+    assert!(store.mark_approval_posture_application(&update, ApprovalPostureApplication::Applied));
     assert_eq!(
         snapshot(&store, child_id)
             .session
@@ -467,15 +479,15 @@ fn a_brokered_subagents_posture_is_its_spawners_on_its_provider_and_the_tables_o
     };
 
     assert_eq!(
-        spawned(Some(spawner), "claude"),
+        spawned(Some(spawner.clone()), "claude"),
         Some(SessionApprovalPosture {
             application: ApprovalPostureApplication::Applied,
-            ..spawner
+            ..spawner.clone()
         }),
         "auto, which the table would read as acceptEdits, stands verbatim on Claude"
     );
     assert_eq!(
-        spawned(Some(spawner), "codex"),
+        spawned(Some(spawner.clone()), "codex"),
         Some(SessionApprovalPosture {
             value: codex_posture(
                 CodexApprovalPolicy::OnRequest,

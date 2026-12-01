@@ -1,5 +1,5 @@
 {
-  "protocol_version": 128,
+  "protocol_version": 129,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -618,6 +618,27 @@
     }
   },
   "$defs": {
+    "AcpPermissions": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "type": "string",
+          "const": "dontAsk"
+        },
+        {
+          "type": "string",
+          "const": "allowAll"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "Activity": {
       "oneOf": [
         {
@@ -1719,6 +1740,26 @@
           },
           "required": [
             "provider",
+            "permissions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "provider_id": {
+              "type": "string"
+            },
+            "permissions": {
+              "$ref": "#/$defs/AcpPermissions"
+            },
+            "provider": {
+              "type": "string",
+              "const": "acp"
+            }
+          },
+          "required": [
+            "provider",
+            "provider_id",
             "permissions"
           ]
         },

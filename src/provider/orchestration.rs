@@ -2362,18 +2362,21 @@ impl ProviderOrchestrator {
     ) -> Result<ProviderPostureApplication, String> {
         let Some(commands) = self.owner_commands(update.session_id) else {
             self.sessions.mark_approval_posture_application(
-                update,
+                &update,
                 crate::protocol::ApprovalPostureApplication::Applied,
             );
             return Ok(ProviderPostureApplication::Applied);
         };
         let (response, received) = oneshot::channel();
         if commands
-            .send(ProviderCommand::UpdateApprovalPosture { update, response })
+            .send(ProviderCommand::UpdateApprovalPosture {
+                update: update.clone(),
+                response,
+            })
             .is_err()
         {
             self.sessions.mark_approval_posture_application(
-                update,
+                &update,
                 crate::protocol::ApprovalPostureApplication::Failed,
             );
             return Err("Approval Posture update could not reach the Provider".to_owned());
@@ -2382,7 +2385,7 @@ impl ProviderOrchestrator {
             Ok(result) => result,
             Err(_) => {
                 self.sessions.mark_approval_posture_application(
-                    update,
+                    &update,
                     crate::protocol::ApprovalPostureApplication::Failed,
                 );
                 Err("Approval Posture update could not be confirmed".to_owned())
@@ -3811,7 +3814,7 @@ async fn run_provider_session(
                     continue;
                 }
                 ProviderCommand::UpdateApprovalPosture { update, response } => {
-                    if !sessions.approval_posture_update_is_pending(update) {
+                    if !sessions.approval_posture_update_is_pending(&update) {
                         let _ = response.send(Ok(ProviderPostureApplication::Applied));
                         continue;
                     }
@@ -3823,7 +3826,7 @@ async fn run_provider_session(
                                     .to_owned(),
                             ),
                             updated = connected.session.update_approval_posture(
-                                update.value,
+                                update.value.clone(),
                                 !subagents.routes.is_empty() || !subagents.working.is_empty(),
                             ) => updated.map_err(|error| {
                                 failure_message("Approval Posture update failed", &error)
@@ -4041,10 +4044,10 @@ async fn run_provider_session(
             let posture = sessions.snapshot(session_id).and_then(|snapshot| {
                 effective_approval_posture(&snapshot, &settings.borrow(), &provider_id)
             });
-            let posture_update = posture.and_then(|posture| {
+            let posture_update = posture.as_ref().and_then(|posture| {
                 sessions
                     .current_approval_posture_update(session_id)
-                    .filter(|update| update.value == posture)
+                    .filter(|update| update.value == *posture)
             });
             // The Attachments' bytes are read as the Prompt is delivered, and
             // never held anywhere longer than it takes to hand them over.
@@ -4088,7 +4091,7 @@ async fn run_provider_session(
             }
             if let Some(update) = posture_update {
                 sessions.mark_approval_posture_application(
-                    update,
+                    &update,
                     crate::protocol::ApprovalPostureApplication::Applied,
                 );
             }
@@ -4329,7 +4332,7 @@ async fn run_provider_session(
                 update,
                 response,
             })) => {
-                if !sessions.approval_posture_update_is_pending(update) {
+                if !sessions.approval_posture_update_is_pending(&update) {
                     let _ = response.send(Ok(ProviderPostureApplication::Applied));
                     continue;
                 }
@@ -4339,7 +4342,7 @@ async fn run_provider_session(
                         "Approval Posture update failed: the Provider Session is shutting down."
                             .to_owned(),
                     ),
-                    updated = provider_session.update_approval_posture(update.value, true) => {
+                    updated = provider_session.update_approval_posture(update.value.clone(), true) => {
                         updated.map_err(|error| failure_message("Approval Posture update failed", &error))
                     }
                 };
@@ -5190,7 +5193,7 @@ impl ProviderConnector<'_> {
             connection = runtime.start_session(ProviderSessionRequest {
                 execution_directory: execution_directory.clone(),
                 resume_state: sessions.resume_state(session_id, provider_id),
-                approval_posture: session_posture,
+                approval_posture: session_posture.clone(),
                 broker: broker_grant.as_ref().map(|grant| grant.handoff().clone()),
             }) => connection,
         };
@@ -5231,11 +5234,11 @@ impl ProviderConnector<'_> {
         let posture_update = sessions
             .reconcile_tree_approval_posture(session_id, &in_force)
             .filter(|update| {
-                update.session_id == session_id && Some(update.value) == session_posture
+                update.session_id == session_id && Some(update.value.clone()) == session_posture
             });
         if let Some(update) = posture_update {
             sessions.mark_approval_posture_application(
-                update,
+                &update,
                 crate::protocol::ApprovalPostureApplication::Applied,
             );
         }
@@ -5460,10 +5463,10 @@ async fn begin_delegated_turn(
         selection,
     };
     let posture = effective_approval_posture(&snapshot, &settings.borrow(), provider_id);
-    let posture_update = posture.and_then(|posture| {
+    let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
-            .filter(|update| update.value == posture)
+            .filter(|update| update.value == *posture)
     });
     let provider_session = connected.session.clone();
     // The note of a Move its Agent is owed, and the Reports that waited
@@ -5491,7 +5494,7 @@ async fn begin_delegated_turn(
     }
     if let Some(update) = posture_update {
         sessions.mark_approval_posture_application(
-            update,
+            &update,
             crate::protocol::ApprovalPostureApplication::Applied,
         );
     }
@@ -5646,10 +5649,10 @@ async fn wake_idle_agent(
         }
     };
     let posture = effective_approval_posture(&snapshot, &settings.borrow(), provider_id);
-    let posture_update = posture.and_then(|posture| {
+    let posture_update = posture.as_ref().and_then(|posture| {
         sessions
             .current_approval_posture_update(session_id)
-            .filter(|update| update.value == posture)
+            .filter(|update| update.value == *posture)
     });
     let provider_session = connected.session.clone();
     let started = tokio::select! {
@@ -5687,7 +5690,7 @@ async fn wake_idle_agent(
     }
     if let Some(update) = posture_update {
         sessions.mark_approval_posture_application(
-            update,
+            &update,
             crate::protocol::ApprovalPostureApplication::Applied,
         );
     }
@@ -6301,7 +6304,7 @@ fn effective_approval_posture(
         .approval_posture
         .as_ref()
         .filter(|posture| posture.pinned || snapshot.session.is_subagent())
-        .map(|posture| posture.value)
+        .map(|posture| posture.value.clone())
         .filter(|posture| posture.provider() == *provider)
         .or_else(|| crate::protocol::ApprovalPosture::for_provider(provider, &settings.settings))
 }
@@ -6320,7 +6323,7 @@ fn record_posture_application(
         }
         Err(_) => crate::protocol::ApprovalPostureApplication::Failed,
     };
-    sessions.mark_approval_posture_application(update, application);
+    sessions.mark_approval_posture_application(&update, application);
 }
 
 fn project_turn_start_failure(

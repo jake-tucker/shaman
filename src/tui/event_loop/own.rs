@@ -68,6 +68,10 @@ impl TuiClient {
 
 /// One of the TUI's own requests.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every request is a transition, so boxing it would cost an allocation each"
+)]
 pub(super) enum TuiRequest {
     /// A transition of a surface whose requests are still the TUI's.
     Transition(ApplicationTransition),

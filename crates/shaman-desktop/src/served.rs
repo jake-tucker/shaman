@@ -2946,6 +2946,7 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
             let snap = rt.state.model.open().snapshot()?;
             snap.session
                 .approval_posture
+                .clone()
                 .filter(|p| p.pinned && p.value == accept_edits)
         },
     );
@@ -2973,7 +2974,7 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
     };
     assert_eq!(
         served.rt.state.model.landing_approval_posture(),
-        Some(setting_posture)
+        Some(setting_posture.clone())
     );
     served.rt.key(KeyEvent {
         key: Key::Text("Pin setting value".to_owned()),
@@ -2991,6 +2992,7 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
             let snap = rt.state.model.open().snapshot()?;
             snap.session
                 .approval_posture
+                .clone()
                 .filter(|p| p.pinned && p.value == setting_posture)
         },
     );
@@ -3016,6 +3018,7 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
             let snap = rt.state.model.open().snapshot()?;
             snap.session
                 .approval_posture
+                .clone()
                 .filter(|p| !p.pinned && p.value == setting_posture)
         },
     );
@@ -3028,8 +3031,11 @@ fn landing_posture_begins_session_and_meets_refusal_on_real_server() {
         approval_policy: CodexApprovalPolicy::Never,
         sandbox_mode: CodexSandboxMode::ReadOnly,
     };
-    served.rt.update(move |w, _| {
-        w.model.set_landing_approval_posture(Some(refused_posture));
+    served.rt.update({
+        let refused_posture = refused_posture.clone();
+        move |w, _| {
+            w.model.set_landing_approval_posture(Some(refused_posture));
+        }
     });
     served.rt.frame(0.0);
     served.rt.key(KeyEvent {

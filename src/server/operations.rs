@@ -559,6 +559,7 @@ impl SessionOperations {
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
+            .as_ref()
             .is_some_and(|posture| !posture.is_known())
         {
             return Err(PromptRefusal::UnknownApprovalPosture);
@@ -633,7 +634,7 @@ impl SessionOperations {
         } else {
             request.agent_selection = self.landing_selection();
         }
-        if let Some(posture) = request.approval_posture {
+        if let Some(posture) = &request.approval_posture {
             let Some(provider) = self.beginning_provider(request.agent_selection.as_ref()) else {
                 return Err(PromptRefusal::ApprovalPostureProviderUnavailable);
             };
@@ -1511,7 +1512,7 @@ impl SessionOperations {
             && !self.providers.has_session_actor(update.session_id)
         {
             self.sessions.mark_approval_posture_application(
-                update,
+                &update,
                 crate::protocol::ApprovalPostureApplication::Applied,
             );
         }

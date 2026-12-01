@@ -22,7 +22,7 @@ pub(crate) enum ApprovalPostureMutationError {
     Storage,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ApprovalPostureUpdate {
     pub(crate) session_id: SessionId,
     pub(crate) value: ApprovalPosture,
@@ -76,9 +76,9 @@ impl SessionStore {
             ),
         };
         let (application, begin_generation) =
-            application_for_desired(session.approval_posture.as_ref(), desired, true);
+            application_for_desired(session.approval_posture.as_ref(), desired.clone(), true);
         let value = SessionApprovalPosture {
-            value: desired,
+            value: desired.clone(),
             pinned,
             application,
         };
@@ -94,7 +94,7 @@ impl SessionStore {
                     &self.storage,
                     session_id,
                     vec![SessionChange::ApprovalPostureChanged {
-                        approval_posture: Some(value),
+                        approval_posture: Some(value.clone()),
                     }],
                 )
                 .map_err(|_| ApprovalPostureMutationError::Storage)?;
@@ -198,7 +198,7 @@ impl SessionStore {
 
     pub(crate) fn mark_approval_posture_application(
         &self,
-        update: ApprovalPostureUpdate,
+        update: &ApprovalPostureUpdate,
         application: ApprovalPostureApplication,
     ) -> bool {
         let session_id = update.session_id;
@@ -210,7 +210,7 @@ impl SessionStore {
         let Some(current) = state
             .sessions
             .get(&session_id)
-            .and_then(|record| record.snapshot.session.approval_posture)
+            .and_then(|record| record.snapshot.session.approval_posture.clone())
         else {
             return false;
         };
@@ -263,7 +263,8 @@ impl SessionStore {
             .session
             .approval_posture
             .as_ref()?
-            .value;
+            .value
+            .clone();
         let generation = *state.posture_generations.entry(session_id).or_default();
         Some(ApprovalPostureUpdate {
             session_id,
@@ -272,7 +273,10 @@ impl SessionStore {
         })
     }
 
-    pub(crate) fn approval_posture_update_is_pending(&self, update: ApprovalPostureUpdate) -> bool {
+    pub(crate) fn approval_posture_update_is_pending(
+        &self,
+        update: &ApprovalPostureUpdate,
+    ) -> bool {
         let state = self
             .state
             .lock()
@@ -314,20 +318,23 @@ pub(super) fn brokered_subagent_posture(
 /// spawner's value, still carrying the spawner's pin, so the reading says of
 /// the whole tree whether it runs under an override or follows the Settings.
 ///
-/// A spawner with no posture Shaman can name — its Provider has none — or a
-/// Provider the table has no column for leaves the child its own Provider's
-/// Setting, as a top-level Session on that Provider reads it.
+/// The table's column for the child is the one its own Provider's Setting
+/// gives it a posture in, so every ACP Provider reads from the one ACP
+/// column. A spawner with no posture Shaman can name — its Provider has none
+/// — or a child whose Provider has no posture Setting leaves the child its
+/// own Provider's Setting, as a top-level Session on that Provider reads it.
 fn derived_posture(
     spawner: Option<&SessionApprovalPosture>,
     provider: &ProviderId,
     settings: &EffectiveSettings,
 ) -> Option<HeldPosture> {
+    let own = ApprovalPosture::for_provider(provider, settings);
     spawner
         .and_then(|spawner| {
             let value = if spawner.value.provider() == *provider {
-                Some(spawner.value)
+                Some(spawner.value.clone())
             } else {
-                PostureLevel::of(spawner.value).canonical(provider)
+                PostureLevel::of(&spawner.value).canonical(own.as_ref()?)
             }?;
             Some(HeldPosture {
                 value,
@@ -335,7 +342,7 @@ fn derived_posture(
             })
         })
         .or_else(|| {
-            ApprovalPosture::for_provider(provider, settings).map(|value| HeldPosture {
+            own.map(|value| HeldPosture {
                 value,
                 pinned: false,
             })
@@ -345,7 +352,7 @@ fn derived_posture(
 /// A posture a Session is to hold, as far as its value and whether it is
 /// pinned go: how far it has reached the Provider it governs is the Session's
 /// own reading to say.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct HeldPosture {
     value: ApprovalPosture,
     pinned: bool,
@@ -362,7 +369,7 @@ impl HeldPosture {
         current: Option<&SessionApprovalPosture>,
         delivery: PostureDelivery,
     ) -> SessionApprovalPosture {
-        let (application, _) = application_for_desired(current, self.value, false);
+        let (application, _) = application_for_desired(current, self.value.clone(), false);
         let application = match delivery {
             PostureDelivery::Owed => application,
             PostureDelivery::Settled if application == ApprovalPostureApplication::Applying => {
@@ -515,9 +522,13 @@ impl SessionStoreState {
             .collect::<HashSet<_>>();
         let mut landed = true;
         for (spawner, child) in self.spawn_order_beneath(top_levels) {
-            let spawners_posture = self.sessions[&spawner].snapshot.session.approval_posture;
+            let spawners_posture = self.sessions[&spawner]
+                .snapshot
+                .session
+                .approval_posture
+                .clone();
             let record = &self.sessions[&child];
-            let current = record.snapshot.session.approval_posture;
+            let current = record.snapshot.session.approval_posture.clone();
             if !record.is_brokered_subagent() {
                 if current != spawners_posture {
                     landed &= self.commit_posture(storage, child, spawners_posture);
@@ -597,7 +608,8 @@ impl SessionStoreState {
             .get(&owner)?
             .snapshot
             .session
-            .approval_posture?;
+            .approval_posture
+            .clone()?;
         (posture.application == ApprovalPostureApplication::Applying).then(|| {
             ApprovalPostureUpdate {
                 session_id: owner,

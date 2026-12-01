@@ -4687,3 +4687,56 @@ fn a_refusal_of_a_client_too_old_for_what_it_asked_travels_under_its_own_code() 
         SessionErrorCode::ClientTooOld
     );
 }
+
+#[test]
+fn an_acp_providers_approval_posture_is_tagged_acp_and_names_its_provider() {
+    use shaman::protocol::{AcpPermissions, ApprovalPosture, ProviderId};
+    let posture = ApprovalPosture::Acp {
+        provider_id: ProviderId::new("gemini"),
+        permissions: AcpPermissions::DontAsk,
+    };
+    let wire = json!({ "provider": "acp", "provider_id": "gemini", "permissions": "dontAsk" });
+    assert_eq!(serde_json::to_value(&posture).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<ApprovalPosture>(wire).unwrap(),
+        posture
+    );
+    assert!(posture.is_known());
+    assert_eq!(posture.provider(), ProviderId::new("gemini"));
+    assert_eq!(posture.summary(), "gemini dontAsk");
+}
+
+#[test]
+fn an_acp_permission_a_newer_side_names_reads_as_unknown() {
+    use shaman::protocol::{AcpPermissions, ApprovalPosture, ProviderId};
+    let posture = serde_json::from_value::<ApprovalPosture>(
+        json!({ "provider": "acp", "provider_id": "gemini", "permissions": "askOnce" }),
+    )
+    .unwrap();
+    assert_eq!(
+        posture,
+        ApprovalPosture::Acp {
+            provider_id: ProviderId::new("gemini"),
+            permissions: AcpPermissions::Unknown,
+        }
+    );
+    assert!(!posture.is_known());
+}
+
+#[test]
+fn an_acp_posture_cycles_ask_dont_ask_allow_all_and_back() {
+    use shaman::protocol::{AcpPermissions, ApprovalPosture, ProviderId};
+    let acp = |permissions| ApprovalPosture::Acp {
+        provider_id: ProviderId::new("my-agent"),
+        permissions,
+    };
+    for (from, to) in [
+        (AcpPermissions::Ask, AcpPermissions::DontAsk),
+        (AcpPermissions::DontAsk, AcpPermissions::AllowAll),
+        (AcpPermissions::AllowAll, AcpPermissions::Ask),
+        (AcpPermissions::Unknown, AcpPermissions::Ask),
+    ] {
+        assert_eq!(acp(from).cycle_primary(), acp(to), "{from:?}");
+    }
+    assert_eq!(AcpPermissions::default(), AcpPermissions::Ask);
+}

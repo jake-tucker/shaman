@@ -29,7 +29,7 @@ use crate::{
     listing::SessionListRequest,
     model_picker::{
         AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureCycle, PostureStatus,
-        UNKNOWN_POSTURE_UPDATE_NOTICE, posture_plain_words, provider_has_approval_posture,
+        UNKNOWN_POSTURE_UPDATE_NOTICE, posture_plain_words,
         remote_new_session_posture_update_notice, remote_setting_decides,
     },
     moves::MovesInFlight,
@@ -453,7 +453,7 @@ impl ClientModel {
             let Some(posture) = self
                 .open
                 .snapshot()
-                .and_then(|snap| snap.session.approval_posture)
+                .and_then(|snap| snap.session.approval_posture.as_ref())
             else {
                 return PostureCycle::Unavailable(
                     "This session's provider does not report an approval posture".to_owned(),
@@ -582,7 +582,7 @@ impl ClientModel {
         {
             return Some((reference.clone(), request.clone()));
         }
-        let posture = self.open.snapshot()?.session.approval_posture?;
+        let posture = self.open.snapshot()?.session.approval_posture.as_ref()?;
         if posture.application != ApprovalPostureApplication::Failed {
             return None;
         }
@@ -591,7 +591,7 @@ impl ClientModel {
                 (
                     reference.clone(),
                     UpdateApprovalPostureRequest {
-                        posture: Some(posture.value),
+                        posture: Some(posture.value.clone()),
                     },
                 )
             })
@@ -630,15 +630,15 @@ impl ClientModel {
                 self.landing_approval_posture()
             };
             let (posture_words, posture_unknown) = if let Some(posture) = chosen {
-                (Some(posture_plain_words(posture)), !posture.is_known())
+                (Some(posture_plain_words(&posture)), !posture.is_known())
             } else if let Some(provider_id) = provider
                 .as_ref()
                 .cloned()
                 .or_else(|| self.landing_posture_provider())
-                .filter(provider_has_approval_posture)
+                .filter(|provider| self.model_picker.provider_has_approval_posture(provider))
             {
                 if let Some(posture) = self.landing_setting_posture(&provider_id) {
-                    (Some(posture_plain_words(posture)), !posture.is_known())
+                    (Some(posture_plain_words(&posture)), !posture.is_known())
                 } else if let Some(remote_name) = self.outlook.remote_name()
                     && self
                         .model_picker
@@ -682,9 +682,9 @@ impl ClientModel {
             .and_then(|turn| turn.agent.as_ref())
             .is_some_and(|agent| selection.is_some_and(|sel| &agent.selection != sel));
 
-        let posture = snapshot.session.approval_posture;
+        let posture = snapshot.session.approval_posture.as_ref();
         let posture_unknown = posture.is_some_and(|p| !p.value.is_known());
-        let posture_words = posture.map(|p| posture_plain_words(p.value));
+        let posture_words = posture.map(|p| posture_plain_words(&p.value));
         let posture_status = if self
             .posture_in_flight
             .as_ref()

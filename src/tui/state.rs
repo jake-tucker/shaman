@@ -10623,9 +10623,9 @@ impl Application {
                         .session
                         .approval_posture
                         .as_ref()
-                        .map(|posture| posture.value)
+                        .map(|posture| posture.value.clone())
                 }) {
-                    self.state.approval_posture_picker.open(posture);
+                    self.state.approval_posture_picker.open(&posture);
                     self.state.close_composer_mode();
                 }
                 Ok(ApplicationTransition::Continue)

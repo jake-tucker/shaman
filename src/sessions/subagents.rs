@@ -82,7 +82,7 @@ impl SessionStore {
             .sessions
             .get(&parent_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
-        let approval_posture = parent.snapshot.session.approval_posture;
+        let approval_posture = parent.snapshot.session.approval_posture.clone();
         Ok(state.open_child_session(
             &self.storage,
             parent_id,

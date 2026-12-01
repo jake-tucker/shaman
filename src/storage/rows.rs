@@ -849,7 +849,7 @@ impl SessionRow {
                 workspace: session.workspace.clone(),
                 execution_directory: session.execution_directory.clone(),
                 checkout: session.checkout.clone(),
-                approval_posture: session.approval_posture,
+                approval_posture: session.approval_posture.clone(),
                 moved_from: moved_from.cloned(),
                 pending_move: session.pending_move.clone(),
             },

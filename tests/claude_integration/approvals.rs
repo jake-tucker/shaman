@@ -182,7 +182,7 @@ async fn a_failed_live_mode_update_is_visible_and_retried_without_restarting_on_
         .update_approval_posture(
             live.session_id,
             UpdateApprovalPostureRequest {
-                posture: Some(requested),
+                posture: Some(requested.clone()),
             },
         )
         .await
@@ -1904,14 +1904,14 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(pinned),
+            approval_posture: Some(pinned.clone()),
         })
         .await
         .unwrap();
     assert_eq!(
         created.session.approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         })
@@ -2045,7 +2045,7 @@ async fn claude_server_refuses_mismatched_or_unknown_posture_without_creating_a_
                     skill_invocations: Vec::new(),
                     attachments: Vec::new(),
                 },
-                approval_posture: Some(wrong),
+                approval_posture: Some(wrong.clone()),
             })
             .send()
             .await

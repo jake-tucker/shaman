@@ -1275,7 +1275,7 @@ fn posture_group_view(
             choice_el = choice_el.fill(c.layer_03);
         }
         if editable {
-            let value = choice.value;
+            let value = choice.value.clone();
             choice_el = kit
                 .interactive(choice_el)
                 .cursor(Cursor::Pointer)
@@ -1284,7 +1284,7 @@ fn posture_group_view(
                     window
                         .model
                         .model_picker_mut()
-                        .choose_posture_override(value);
+                        .choose_posture_override(value.clone());
                 });
         } else {
             choice_el = choice_el.aria_disabled(true);
@@ -1504,7 +1504,8 @@ impl Window {
         let in_open_session = open_snapshot.is_some();
         let request = if in_open_session {
             let provider_scope = current.as_ref().map(|selection| selection.provider.clone());
-            let session_posture = open_snapshot.and_then(|snap| snap.session.approval_posture);
+            let session_posture =
+                open_snapshot.and_then(|snap| snap.session.approval_posture.clone());
             self.model.model_picker_mut().open(
                 current.as_ref(),
                 provider_scope,

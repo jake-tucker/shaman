@@ -178,7 +178,7 @@ impl Landing {
     /// The one-Session Approval Posture override chosen on `outlook`'s Landing,
     /// or `None` when the next Session follows its Provider's Setting.
     pub fn approval_posture(&self, outlook: &Outlook) -> Option<ApprovalPosture> {
-        self.approval_postures.get(outlook).copied()
+        self.approval_postures.get(outlook).cloned()
     }
 
     /// Sets or clears the one-Session Approval Posture override for `outlook`'s

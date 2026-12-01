@@ -2557,7 +2557,9 @@ mod tests {
                         value: Some(value),
                     }),
                 }],
-                ApprovalPosture::Unknown => Vec::new(),
+                // An ACP Provider's posture is pinned under its own ID, which
+                // no compile-time schema names (ADR-0091).
+                ApprovalPosture::Acp { .. } | ApprovalPosture::Unknown => Vec::new(),
             })
             .collect()
     }

@@ -792,7 +792,7 @@ fn unknown_posture_reads_unknown_and_lists_known_values_unticked_over_update_not
             fixtures::snapshot(&s, "Unknown posture"),
             claude_selection("claude-sonnet-4-6", "medium"),
             Some(SessionApprovalPosture {
-                value: unknown,
+                value: unknown.clone(),
                 pinned: true,
                 application: ApprovalPostureApplication::Applied,
             }),
@@ -1800,9 +1800,9 @@ fn fresh_catalog_with_postures(
     let mut catalog = fresh_catalog_all_providers();
     for provider in &mut catalog.providers {
         provider.approval_posture = match provider.provider.as_str() {
-            "claude" => claude_posture,
-            "codex" => codex_posture,
-            "copilot" => copilot_posture,
+            "claude" => claude_posture.clone(),
+            "codex" => codex_posture.clone(),
+            "copilot" => copilot_posture.clone(),
             _ => None,
         };
     }
@@ -1883,7 +1883,7 @@ fn landing_posture_pins_setting_value_follows_setting_and_spends_on_session_crea
     };
     assert_eq!(
         rt.state.model.landing_approval_posture(),
-        Some(pinned_setting_value)
+        Some(pinned_setting_value.clone())
     );
 
     // Submit a Prompt -> CreateSessionRequest carries approval_posture: Some(Auto).
@@ -1891,11 +1891,11 @@ fn landing_posture_pins_setting_value_follows_setting_and_spends_on_session_crea
     send_key(&mut rt, Key::Enter, BARE);
     settled(&mut rt);
     let (_attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
-    assert_eq!(req.approval_posture, Some(pinned_setting_value));
+    assert_eq!(req.approval_posture, Some(pinned_setting_value.clone()));
     // Still NOT spent while Provisional Session waits for Server answer!
     assert_eq!(
         rt.state.model.landing_approval_posture(),
-        Some(pinned_setting_value)
+        Some(pinned_setting_value.clone())
     );
 
     // Server answers with the created Session -> NOW the Landing override is spent!
@@ -2118,7 +2118,7 @@ fn landing_posture_provisional_reading_non_interactive_and_cycle_chord() {
         };
         assert_eq!(
             rt.state.model.landing_approval_posture(),
-            Some(accept_edits)
+            Some(accept_edits.clone())
         );
         assert_eq!(text_of(&rt, "composer-agent-posture"), "Accept edits");
 
@@ -2144,7 +2144,7 @@ fn landing_posture_provisional_reading_non_interactive_and_cycle_chord() {
 
         // Once the Session arrives, the reading becomes interactive again!
         let (_attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
-        assert_eq!(req.approval_posture, Some(accept_edits));
+        assert_eq!(req.approval_posture, Some(accept_edits.clone()));
         let mut created = fixtures::snapshot(&fixtures::session(), "Start provisional");
         created.prompts.push(shaman_protocol::Prompt {
             id: req.prompt.id,
@@ -2371,6 +2371,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
     };
     rt.update({
         let studio_outlook = studio_outlook.clone();
+        let accept_edits = accept_edits.clone();
         move |w, _| {
             fixtures::remotes(w, vec![studio]);
             w.turn_outlook(studio_outlook);
@@ -2398,7 +2399,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
     settled(&mut rt);
     let (attempt, req) = take_create_session(&mut replies).expect("CreateSession sent");
     assert_eq!(req.prompt.text, "Audit remote build");
-    assert_eq!(req.approval_posture, Some(accept_edits));
+    assert_eq!(req.approval_posture, Some(accept_edits.clone()));
 
     // Server refuses forwarding a posture to an older Remote (exact src/serving.rs wording).
     let server_reason =
@@ -2433,7 +2434,7 @@ fn landing_posture_refusal_shows_error_row_and_retry_resends_same_prompt_and_pos
     let (attempt2, req2) = take_create_session(&mut replies).expect("retried CreateSession sent");
     assert_eq!(req2.prompt.id, req.prompt.id);
     assert_eq!(req2.prompt.text, "Audit remote build");
-    assert_eq!(req2.approval_posture, Some(accept_edits));
+    assert_eq!(req2.approval_posture, Some(accept_edits.clone()));
 
     // Refuse again and leave the failed Provisional Session -> draft and posture both stay!
     hand(

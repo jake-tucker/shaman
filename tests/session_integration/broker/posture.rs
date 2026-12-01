@@ -242,14 +242,14 @@ async fn a_brokered_subagent_on_its_spawners_provider_inherits_its_posture_verba
     let descriptor = delegating.descriptor.clone();
     // Claude's auto has no twin elsewhere; the table reads it at level 2.
     let auto = claude(ClaudePermissionMode::Auto);
-    pin(&descriptor, delegating.caller, auto).await;
+    pin(&descriptor, delegating.caller, auto.clone()).await;
 
     let claude_id = delegating.client.spawn_subagent(claude_scout()).await;
     start_child(
         &mut delegating.hosted.claude,
         "claude-agent",
         haiku(),
-        auto,
+        auto.clone(),
         "a Claude Subagent of a Claude Session starts under auto itself, not acceptEdits",
     )
     .await;
@@ -271,7 +271,7 @@ async fn a_brokered_subagent_on_its_spawners_provider_inherits_its_posture_verba
         &mut delegating.hosted.codex,
         "codex-agent",
         codex_selection("high"),
-        on_request,
+        on_request.clone(),
         "while a Codex sibling starts under Codex's value at auto's level",
     )
     .await;

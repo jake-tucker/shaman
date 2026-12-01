@@ -1972,7 +1972,7 @@ async fn outlook_client_runs_session_commands_and_streams_against_its_remote() {
         .update_approval_posture(
             created.session.id,
             UpdateApprovalPostureRequest {
-                posture: Some(pinned),
+                posture: Some(pinned.clone()),
             },
         )
         .await

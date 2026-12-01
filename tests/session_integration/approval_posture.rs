@@ -83,7 +83,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
     let update = client.update_approval_posture(
         created.session.id,
         UpdateApprovalPostureRequest {
-            posture: Some(automatic),
+            posture: Some(automatic.clone()),
         },
     );
     let native_update = async {
@@ -456,7 +456,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             .session
             .approval_posture,
         Some(SessionApprovalPosture {
-            value: default,
+            value: default.clone(),
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
         }),
@@ -475,13 +475,13 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             .update_approval_posture(
                 created.session.id,
                 UpdateApprovalPostureRequest {
-                    posture: Some(pinned),
+                    posture: Some(pinned.clone()),
                 },
             )
             .await
             .unwrap(),
         SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
         }
@@ -506,7 +506,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             .session
             .approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
         })
@@ -545,7 +545,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
             .await
             .unwrap(),
         SessionApprovalPosture {
-            value: followed,
+            value: followed.clone(),
             pinned: false,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
         }
@@ -684,7 +684,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
         .update_approval_posture(
             created.session.id,
             UpdateApprovalPostureRequest {
-                posture: Some(pinned),
+                posture: Some(pinned.clone()),
             },
         )
         .await
@@ -767,7 +767,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
         .update_approval_posture(
             created.session.id,
             UpdateApprovalPostureRequest {
-                posture: Some(pinned),
+                posture: Some(pinned.clone()),
             },
         )
         .await
@@ -797,7 +797,7 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
             .session
             .approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: shaman::protocol::ApprovalPostureApplication::Applied,
         })
@@ -1018,14 +1018,14 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(pinned),
+            approval_posture: Some(pinned.clone()),
         })
         .await
         .unwrap();
     assert_eq!(
         created.session.approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         }),
@@ -1066,7 +1066,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
             .session
             .approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         })
@@ -1097,7 +1097,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
     assert_eq!(
         restored.session.approval_posture,
         Some(SessionApprovalPosture {
-            value: pinned,
+            value: pinned.clone(),
             pinned: true,
             application: ApprovalPostureApplication::Applied,
         }),
@@ -1305,7 +1305,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
                 skill_invocations: Vec::new(),
                 attachments: Vec::new(),
             },
-            approval_posture: Some(matching),
+            approval_posture: Some(matching.clone()),
         })
         .await
         .unwrap();
@@ -1362,7 +1362,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
             skill_invocations: Vec::new(),
             attachments: Vec::new(),
         },
-        approval_posture: Some(initial_posture),
+        approval_posture: Some(initial_posture.clone()),
     };
     let descriptor = server.descriptor();
     let http = crate::support::loopback_client();
@@ -1402,7 +1402,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
         .update_approval_posture(
             session_id,
             UpdateApprovalPostureRequest {
-                posture: Some(updated_posture),
+                posture: Some(updated_posture.clone()),
             },
         )
         .await
@@ -1480,7 +1480,7 @@ async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_po
             .providers
             .iter()
             .find(|entry| entry.provider.as_str() == provider)
-            .and_then(|entry| entry.approval_posture)
+            .and_then(|entry| entry.approval_posture.clone())
     };
     assert_eq!(
         posture_of(&initial_models, "codex"),
@@ -1511,7 +1511,7 @@ async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_po
             loop {
                 if let Some(shaman::managed_client::ManagedEvent::ModelCatalog(catalog)) =
                     crate::support::next_event(client).await
-                    && posture_of(&catalog, provider) == Some(expected)
+                    && posture_of(&catalog, provider) == Some(expected.clone())
                 {
                     return;
                 }

@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 128;
+pub const PROTOCOL_VERSION: u32 = 129;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -116,6 +116,13 @@ pub const NEW_SESSION_APPROVAL_POSTURE_SINCE: u32 = 127;
 /// which [`ProviderKind`] it is and what [`ProviderCapabilities`] it has. A
 /// Peer stating less knows no ACP Provider (ADR-0091).
 pub const ACP_PROVIDERS_SINCE: u32 = 128;
+
+/// The protocol version since which a side knows an ACP Provider's
+/// [`ApprovalPosture::Acp`]. A Peer stating less reads one as
+/// [`ApprovalPosture::Unknown`], and whatever posture it sends for it back is
+/// one it could not have read, which a Server refuses as the Peer's to update
+/// (ADR-0093).
+pub const ACP_APPROVAL_POSTURE_SINCE: u32 = 129;
 mod attachment;
 mod divided_usage;
 mod pair_back;
@@ -2524,6 +2531,67 @@ pub enum CopilotPermissions {
     Unknown,
 }
 
+/// What an ACP Provider's permission requests are met with: Shaman's own
+/// posture for every ACP Provider, since ACP defines none (ADR-0093).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
+#[serde(rename_all = "camelCase")]
+pub enum AcpPermissions {
+    /// Every permission request is raised as an Approval.
+    #[default]
+    Ask,
+    /// Every permission request is declined, and none is raised.
+    DontAsk,
+    /// Every permission request is allowed, and none is raised.
+    AllowAll,
+    /// A kind this build does not know, from a side newer than it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl AcpPermissions {
+    /// The value as a Config Document spells it.
+    pub const fn as_wire_value(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::DontAsk => "dontAsk",
+            Self::AllowAll => "allowAll",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The value in words of Shaman's own, and what choosing it means; none
+    /// for a value this build does not know.
+    pub const fn plain_words(self) -> Option<settings::PlainWords> {
+        match self {
+            Self::Ask => Some(settings::PlainWords {
+                words: "Ask",
+                meaning: "Asks you about every permission the provider requests",
+            }),
+            Self::DontAsk => Some(settings::PlainWords {
+                words: "Don't ask",
+                meaning: "Asks nothing, and declines every permission the provider requests",
+            }),
+            Self::AllowAll => Some(settings::PlainWords {
+                words: "Allow all",
+                meaning: "Asks nothing, and allows every permission the provider requests",
+            }),
+            Self::Unknown => None,
+        }
+    }
+
+    /// The value after this one, in the order a reader cycles them:
+    /// `ask`, `dontAsk`, `allowAll`, and round to `ask` again.
+    pub const fn cycled(self) -> Self {
+        match self {
+            Self::Ask => Self::DontAsk,
+            Self::DontAsk => Self::AllowAll,
+            Self::AllowAll | Self::Unknown => Self::Ask,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClaudeSettings {
@@ -3388,8 +3456,9 @@ pub struct EffectiveSettings {
 }
 
 /// The Provider-native controls that govern which tool uses require an
-/// Approval. Each variant retains the complete tuple its Provider accepts.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// Approval. Each variant retains the complete tuple its Provider accepts; an
+/// ACP Provider, which has none of its own, takes Shaman's (ADR-0093).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(tag = "provider", rename_all = "snake_case")]
@@ -3403,6 +3472,11 @@ pub enum ApprovalPosture {
     },
     Copilot {
         permissions: CopilotPermissions,
+    },
+    /// The posture of the ACP Provider `provider_id`.
+    Acp {
+        provider_id: ProviderId,
+        permissions: AcpPermissions,
     },
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
@@ -3422,14 +3496,17 @@ impl ApprovalPosture {
             "copilot" => Some(Self::Copilot {
                 permissions: settings.provider.copilot.permissions,
             }),
+            // An ACP Provider's posture is its `provider.<id>.permissions`,
+            // which these Settings do not hold yet: #922 brings the dynamic
+            // `provider.<id>` entries, and with them `Self::Acp` here.
             _ => None,
         }
     }
 
     /// Whether this posture, and each value it sets, is one this build
     /// knows, rather than a newer side's it reads as a fallback.
-    pub fn is_known(self) -> bool {
-        match self {
+    pub fn is_known(&self) -> bool {
+        match *self {
             Self::Codex {
                 approval_policy,
                 sandbox_mode,
@@ -3439,21 +3516,23 @@ impl ApprovalPosture {
             }
             Self::Claude { permission_mode } => permission_mode != ClaudePermissionMode::Unknown,
             Self::Copilot { permissions } => permissions != CopilotPermissions::Unknown,
+            Self::Acp { permissions, .. } => permissions != AcpPermissions::Unknown,
             Self::Unknown => false,
         }
     }
 
     pub fn provider(&self) -> ProviderId {
-        ProviderId::new(match self {
-            Self::Codex { .. } => "codex",
-            Self::Claude { .. } => "claude",
-            Self::Copilot { .. } => "copilot",
-            Self::Unknown => "unknown",
-        })
+        match self {
+            Self::Codex { .. } => ProviderId::new("codex"),
+            Self::Claude { .. } => ProviderId::new("claude"),
+            Self::Copilot { .. } => ProviderId::new("copilot"),
+            Self::Acp { provider_id, .. } => provider_id.clone(),
+            Self::Unknown => ProviderId::new("unknown"),
+        }
     }
 
-    pub const fn cycle_primary(self) -> Self {
-        match self {
+    pub fn cycle_primary(&self) -> Self {
+        match *self {
             Self::Codex {
                 approval_policy,
                 sandbox_mode,
@@ -3484,12 +3563,19 @@ impl ApprovalPosture {
                     CopilotPermissions::Unknown => CopilotPermissions::Ask,
                 },
             },
+            Self::Acp {
+                ref provider_id,
+                permissions,
+            } => Self::Acp {
+                provider_id: provider_id.clone(),
+                permissions: permissions.cycled(),
+            },
             Self::Unknown => Self::Unknown,
         }
     }
 
-    pub fn summary(self) -> String {
-        match self {
+    pub fn summary(&self) -> String {
+        match *self {
             Self::Codex {
                 approval_policy,
                 sandbox_mode,
@@ -3520,6 +3606,10 @@ impl ApprovalPosture {
                     CopilotPermissions::Unknown => "unknown",
                 }
             ),
+            Self::Acp {
+                ref provider_id,
+                permissions,
+            } => format!("{provider_id} {}", permissions.as_wire_value()),
             Self::Unknown => "a posture this build does not know".to_owned(),
         }
     }
@@ -3529,7 +3619,7 @@ impl ApprovalPosture {
 /// a Session override from a live reading of the Server Setting. A Subagent's
 /// `pinned` is its spawner's, since a Subagent's posture is never set on
 /// itself.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionApprovalPosture {
     pub value: ApprovalPosture,

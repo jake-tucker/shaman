@@ -395,7 +395,8 @@ async fn a_sidekick_begins_a_subsession_as_the_landing_would_and_its_transcript_
         summary
             .session
             .approval_posture
-            .map(|posture| (posture.value, posture.pinned)),
+            .as_ref()
+            .map(|posture| (posture.value.clone(), posture.pinned)),
         landed
             .session
             .approval_posture
