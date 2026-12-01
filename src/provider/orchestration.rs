@@ -68,6 +68,15 @@ use crate::sessions::{
 use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
 use crate::storage::StoredSubagentIdentity;
 
+/// Whether `runtime`'s Provider takes a steer into a Turn already working.
+fn steer_support(runtime: &dyn ProviderRuntime) -> SteerSupport {
+    if runtime.supports_steer() {
+        SteerSupport::Supported
+    } else {
+        SteerSupport::Unsupported
+    }
+}
+
 /// The most characters of Provider-sent output Shaman stores for one command; the
 /// truncation marker Shaman appends past the cap is its own and is not charged
 /// against it. Command output is machine-generated and can run without bound, so
@@ -1987,10 +1996,8 @@ impl ProviderOrchestrator {
     /// working. A Session no hosted runtime takes is answered as steering,
     /// leaving whatever it is asked to refuse it for its own reason.
     pub(crate) fn steer_support(&self, session_id: SessionId) -> SteerSupport {
-        match self.resolve_runtime(session_id) {
-            Ok(runtime) if !runtime.supports_steer() => SteerSupport::Unsupported,
-            _ => SteerSupport::Supported,
-        }
+        self.resolve_runtime(session_id)
+            .map_or(SteerSupport::Supported, |runtime| steer_support(&*runtime))
     }
 
     /// The Session's Provider runtime under this server's hosted set. A Session
@@ -4499,7 +4506,7 @@ async fn run_provider_session(
                 // Nor is the Turn of a Provider that takes no steer.
                 if current.continuation == Some(ContinuationExecution::LateOutput)
                     || current.compaction.is_requested()
-                    || !runtime.supports_steer()
+                    || steer_support(&*runtime) == SteerSupport::Unsupported
                 {
                     reports_owed = true;
                     continue;
@@ -4548,7 +4555,7 @@ async fn run_provider_session(
                 // A Provider that takes no steer is not asked: the steer waits
                 // for the Turn to end, as one its Provider refused does, with
                 // no Error, since nothing went wrong (ADR 0087).
-                if !runtime.supports_steer() {
+                if steer_support(&*runtime) == SteerSupport::Unsupported {
                     let _ = updates.apply(|| {
                         sessions.hold_unsteerable(session_id, current.turn_id, prompt.id)
                     });
@@ -9236,6 +9243,24 @@ running 1 test",
         clock: crate::clock::ServerClock,
         settings: SettingsSnapshot,
     ) -> HandFixture {
+        let (starts, started) = mpsc::unbounded_channel();
+        let runtimes: Vec<Arc<dyn ProviderRuntime>> = vec![Arc::new(HandRuntime {
+            starts,
+            per_session_process,
+            cache_lifetime,
+            compacting_at,
+        })];
+        fixture_over(runtimes, started, idle_shutdown, clock, settings).await
+    }
+
+    /// An orchestrator over `runtimes`, a [`HandRuntime`]'s starts arriving on `started`.
+    async fn fixture_over(
+        runtimes: Vec<Arc<dyn ProviderRuntime>>,
+        started: mpsc::UnboundedReceiver<HandStart>,
+        idle_shutdown: Duration,
+        clock: crate::clock::ServerClock,
+        settings: SettingsSnapshot,
+    ) -> HandFixture {
         let data_dir = tempfile::tempdir().expect("create isolated data directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
         let repository = StorageRepository::open(data_dir.path())
@@ -9244,13 +9269,6 @@ running 1 test",
         let (_writer, storage) = StorageWriter::spawn(repository.clone());
         let sessions =
             SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
-        let (starts, started) = mpsc::unbounded_channel();
-        let runtimes: Vec<Arc<dyn ProviderRuntime>> = vec![Arc::new(HandRuntime {
-            starts,
-            per_session_process,
-            cache_lifetime,
-            compacting_at,
-        })];
         let (_settings, settings) = watch::channel(settings);
         let (stop, shutdown) = watch::channel(false);
         let providers = ProviderOrchestrator::new(
@@ -9392,6 +9410,112 @@ running 1 test",
             )
             .expect("admit the Prompt");
         prompt
+    }
+
+    /// An ACP Provider takes no steer (ADR 0087): a steer reaching its working
+    /// Turn is never handed to it, and waits, refused, with no Error in the
+    /// Turn, while a promotion under that Turn is refused and the Prompt stays
+    /// queued. Driven on the ACP runtime itself, over a scripted ACP Provider.
+    #[tokio::test]
+    async fn a_steer_reaching_an_acp_providers_working_turn_waits_without_an_error() {
+        use crate::provider::acp::fake_provider::{Fake, Rule, Script};
+        use crate::sessions::{PromptMutationError, SteerSupport};
+
+        let fake = Fake::new();
+        let (program, args, env) = fake.invocation(
+            &Script::acp(serde_json::json!({})).rule(Rule::on("session/prompt").hold()),
+        );
+        let runtime = crate::provider::AcpRuntime::new(
+            crate::provider::AcpProvider::new(ProviderId::new("fake-acp"), "Fake ACP", program)
+                .with_args(args)
+                .with_env(env),
+        )
+        .with_interrupt_timeout(Duration::from_millis(100))
+        .with_shutdown_cancel_timeout(Duration::from_millis(100))
+        .with_close_timeouts(Duration::from_millis(100), Duration::from_millis(100))
+        .with_process_exit_grace(Duration::from_millis(500));
+        let (_, started) = mpsc::unbounded_channel();
+        let fixture = fixture_over(
+            vec![Arc::new(runtime)],
+            started,
+            Duration::from_secs(60),
+            crate::clock::ServerClock::default(),
+            SettingsSnapshot::default(),
+        )
+        .await;
+        let sessions = &fixture.sessions;
+        let created = create_session(sessions, fixture.workspace.path(), "First");
+        let session_id = created.session.id;
+        fixture
+            .providers
+            .schedule_prompt(session_id, created.prompts[0].id)
+            .expect("schedule the first Prompt");
+        fake.wait_for("the Turn's prompt", |line| {
+            line["method"] == "session/prompt"
+        })
+        .await;
+        let turn = waited("the Turn works", || {
+            sessions
+                .snapshot(session_id)
+                .and_then(|snapshot| snapshot.turns.last().map(|turn| turn.id))
+        })
+        .await;
+
+        let StoreOutcome::Created(steer) = sessions
+            .admit(
+                session_id,
+                crate::protocol::AdmitPromptRequest {
+                    delivery: crate::protocol::PromptDelivery::Steer,
+                    prompt: InitialPrompt {
+                        id: PromptId::new(),
+                        text: "And also.".to_owned(),
+                        skill_invocations: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                },
+                Vec::new(),
+                None,
+            )
+            .expect("admit the steer")
+        else {
+            panic!("the steer is admitted");
+        };
+        fixture
+            .providers
+            .schedule_steer(session_id)
+            .expect("schedule the steer");
+
+        let held = waited("the steer is held", || {
+            sessions.snapshot(session_id).filter(|snapshot| {
+                snapshot
+                    .prompts
+                    .iter()
+                    .any(|prompt| prompt.id == steer.prompt.id && prompt.refused_in == Some(turn))
+            })
+        })
+        .await;
+        assert!(
+            !held
+                .activities
+                .iter()
+                .any(|activity| matches!(activity, crate::protocol::Activity::Error { .. })),
+            "nothing went wrong, so no Error stands"
+        );
+        assert_eq!(
+            fake.received("session/prompt").len(),
+            1,
+            "the Provider is handed nothing more"
+        );
+
+        let queued = queue_prompt(sessions, session_id, "B queued behind A");
+        let steering = fixture.providers.steer_support(session_id);
+        assert_eq!(steering, SteerSupport::Unsupported);
+        assert_eq!(
+            sessions.promote(session_id, queued, steering).err(),
+            Some(PromptMutationError::SteerUnsupported)
+        );
+        fixture.stop.send_replace(true);
+        within("the orchestrator stops", fixture.providers.shutdown()).await;
     }
 
     /// A Session whose Provider runs a process for it alone has that

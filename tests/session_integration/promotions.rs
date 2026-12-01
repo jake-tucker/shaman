@@ -202,10 +202,7 @@ async fn a_promotion_under_a_turn_whose_provider_takes_no_steer_is_refused_and_s
 
     assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
     let error: shaman::protocol::SessionError = refused.json().await.unwrap();
-    assert_eq!(
-        error.message,
-        "This provider does not support steering an active turn"
-    );
+    assert_eq!(error.message, server::STEER_UNSUPPORTED_MESSAGE);
     tokio::time::sleep(QUIET).await;
     assert!(
         fixture.provider_session.try_next_steer().is_none(),

@@ -4102,7 +4102,8 @@ async fn cancel_prompt(
 
 /// What a reader is told of a promotion to steer refused because the
 /// Session's Provider takes no steer into a Turn already working (ADR 0087).
-const STEER_UNSUPPORTED_MESSAGE: &str = "This provider does not support steering an active turn";
+pub const STEER_UNSUPPORTED_MESSAGE: &str =
+    "This provider does not support steering an active turn";
 
 fn prompt_mutation_response(
     result: std::result::Result<crate::protocol::Prompt, PromptMutationError>,
