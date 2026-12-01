@@ -228,7 +228,7 @@ impl JsonRpcTransport {
             name: super::CODEX_HARNESS_NAME.to_owned(),
             cwd: None,
             env: Vec::new(),
-            install_fix: super::codex_fix(ProviderUnavailability::NotInstalled),
+            install_fix: super::codex_fix(ProviderUnavailability::NotInstalled).into(),
         };
         let (process, ProcessStdio { stdin, stdout }) = spawn_harness_process(&spec).await?;
         let (events, notifications) = mpsc::unbounded_channel();

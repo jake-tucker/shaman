@@ -250,7 +250,7 @@ impl StreamJsonTransport {
                 OsString::from(MAINTAIN_PROJECT_WORKING_DIR.0),
                 OsString::from(MAINTAIN_PROJECT_WORKING_DIR.1),
             )],
-            install_fix: super::claude_fix(ProviderUnavailability::NotInstalled),
+            install_fix: super::claude_fix(ProviderUnavailability::NotInstalled).into(),
         };
         let (process, ProcessStdio { stdin, stdout }) = spawn_harness_process(&spec).await?;
         let state = Arc::new(TransportState {

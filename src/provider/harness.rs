@@ -12,6 +12,8 @@
 
 mod process;
 mod shared;
+#[cfg(any(windows, test))]
+mod windows_command;
 
 pub(crate) use process::{
     HarnessLink, HarnessSpec, ProcessGuard, ProcessRegistry, ProcessStdio,

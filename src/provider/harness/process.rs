@@ -8,6 +8,7 @@
 //! whatever transport the Provider runs over the process's stdio.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::OsString,
     future::Future,
@@ -51,8 +52,9 @@ pub(crate) struct HarnessSpec {
     pub(crate) env: Vec<(OsString, OsString)>,
     /// What the user does when `executable` is not there to launch: the Provider's own fix for
     /// [`ProviderUnavailability::NotInstalled`], since only the Provider knows where its CLI is
-    /// installed from.
-    pub(crate) install_fix: &'static str,
+    /// installed from. Owned where the fix depends on how the Provider was
+    /// configured, as an ACP Provider's does on the channel it launches from.
+    pub(crate) install_fix: Cow<'static, str>,
 }
 
 /// The supervisor's handle into the transport running over the process it owns.
@@ -282,8 +284,13 @@ pub(crate) struct ProcessStdio {
 }
 
 /// The command `spec` names, with its stdio piped.
-fn harness_command(spec: &HarnessSpec) -> Command {
-    let mut command = Command::new(&spec.executable);
+///
+/// On Windows a bare or extensionless executable is first found as a shell would find it, a
+/// `.cmd` shim included, and a batch file is refused an argument holding a line break; see
+/// `windows_command`.
+fn harness_command(spec: &HarnessSpec) -> Result<Command, ProviderError> {
+    let executable = launched_executable(spec)?;
+    let mut command = Command::new(&executable);
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
@@ -293,7 +300,43 @@ fn harness_command(spec: &HarnessSpec) -> Command {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    command
+    Ok(command)
+}
+
+/// The executable a launch of `spec` runs.
+#[cfg(windows)]
+fn launched_executable(spec: &HarnessSpec) -> Result<OsString, ProviderError> {
+    // What the child is launched with is what it would be found by: its own environment's
+    // variables, where `spec` sets them, else those it inherits.
+    let variable = |name: &str| {
+        spec.env
+            .iter()
+            .rev()
+            .find(|(variable, _)| variable.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var_os(name))
+    };
+    let executable = super::windows_command::resolve(
+        &spec.executable,
+        variable("PATH").as_deref(),
+        variable("PATHEXT").as_deref(),
+    );
+    super::windows_command::refuse_line_breaks_for_batch(&executable, &spec.args).map_err(
+        |refused| {
+            ProviderError::new(format!(
+                "could not launch {} `{}`: {refused}",
+                spec.name,
+                executable.to_string_lossy()
+            ))
+        },
+    )?;
+    Ok(executable)
+}
+
+/// The executable a launch of `spec` runs: the one it names, for the OS to find.
+#[cfg(not(windows))]
+fn launched_executable(spec: &HarnessSpec) -> Result<OsString, ProviderError> {
+    Ok(spec.executable.clone())
 }
 
 /// Launches `command` as the root of a process tree bound to the handle Shaman holds on it: a
@@ -312,7 +355,10 @@ fn launch_failure(name: &str, spec: &HarnessSpec, error: &std::io::Error) -> Pro
     // fault of the run — every Provider launching a CLI reports it the same
     // typed way, so a client can say so instead of quoting an OS error.
     if error.kind() == std::io::ErrorKind::NotFound {
-        return failure.mark_unavailable(ProviderUnavailability::NotInstalled, spec.install_fix);
+        return failure.mark_unavailable(
+            ProviderUnavailability::NotInstalled,
+            spec.install_fix.clone(),
+        );
     }
     failure
 }
@@ -323,7 +369,7 @@ pub(crate) async fn spawn_harness_process(
     spec: &HarnessSpec,
 ) -> Result<(SpawnedProcess, ProcessStdio), ProviderError> {
     let name: Arc<str> = Arc::from(spec.name.as_str());
-    let mut command = harness_command(spec);
+    let mut command = harness_command(spec)?;
     let (tree, pipes) = spawn_harness_tree(&mut command)
         .await
         .map_err(|error| launch_failure(&name, spec, &error))?;
@@ -376,7 +422,7 @@ pub(crate) async fn run_harness_to_completion(
     input: String,
 ) -> Result<HarnessRun, ProviderError> {
     let name = spec.name.as_str();
-    let mut command = harness_command(spec);
+    let mut command = harness_command(spec)?;
     // Held to the end of the run, so whatever ends the wait — the answer, a failure, or the
     // caller abandoning it at a deadline — takes the whole process tree down rather than leaving
     // it running unwatched. Whatever the harness leaves running is taken down as it exits, so
@@ -559,7 +605,7 @@ mod tests {
             name: "Fixture harness".to_owned(),
             cwd: None,
             env,
-            install_fix: "install the fixture harness",
+            install_fix: "install the fixture harness".into(),
         }
     }
 
@@ -625,5 +671,36 @@ mod tests {
         assert_ended(descendant).await;
         // Reaped by its supervisor, which goes on running.
         assert_ended(root).await;
+    }
+}
+
+#[cfg(test)]
+mod launch_failure_tests {
+    use super::{HarnessSpec, spawn_harness_process};
+    use crate::protocol::ProviderUnavailability;
+
+    /// A harness that is not there to launch is the user's to install, as the fix its Provider
+    /// gives says — one the Provider may only know once it is configured, as an ACP Provider's
+    /// depends on the channel it launches from.
+    #[tokio::test]
+    async fn a_missing_executable_reports_the_install_fix_its_provider_gives() {
+        let fix = format!("install {} with npm, then try again", "@example/agent");
+        let spec = HarnessSpec {
+            executable: "shaman-no-such-harness-executable".into(),
+            args: Vec::new(),
+            name: "Missing harness".to_owned(),
+            cwd: None,
+            env: Vec::new(),
+            install_fix: fix.clone().into(),
+        };
+
+        let Err(error) = spawn_harness_process(&spec).await else {
+            panic!("nothing is there to launch");
+        };
+
+        assert_eq!(
+            error.unavailability_with_fix(),
+            Some((ProviderUnavailability::NotInstalled, fix.as_str()))
+        );
     }
 }

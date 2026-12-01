@@ -105,7 +105,7 @@ pub(super) async fn run(
         name: super::CODEX_ONE_SHOT_NAME.to_owned(),
         cwd: Some(errand.execution_directory),
         env: Vec::new(),
-        install_fix: super::codex_fix(ProviderUnavailability::NotInstalled),
+        install_fix: super::codex_fix(ProviderUnavailability::NotInstalled).into(),
     };
     let finished = run_harness_to_completion(&spec, errand.prompt)
         .await

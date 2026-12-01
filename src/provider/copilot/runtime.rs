@@ -69,7 +69,7 @@ impl CopilotRuntime {
             name: COPILOT_HARNESS_NAME.to_owned(),
             cwd: None,
             env: Vec::new(),
-            install_fix: copilot_fix(ProviderUnavailability::NotInstalled),
+            install_fix: copilot_fix(ProviderUnavailability::NotInstalled).into(),
         };
         Self {
             harness: SharedHarness::new(spec, CopilotConnector::new()),
