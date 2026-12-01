@@ -21,13 +21,13 @@ use super::{
 use crate::{
     pricing::PromptRatesFuture,
     protocol::{
-        AgentSelection, CopilotSettings, EffectiveSettings, ModelDescriptor, ModelId,
-        ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, ProviderId,
-        ProviderUnavailability, SkillCatalog,
+        AgentSelection, CopilotSettings, EffectiveSettings, ManualCompaction, ModelDescriptor,
+        ModelId, ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue,
+        ProviderId, ProviderUnavailability, SkillCatalog,
     },
     provider::{
-        CacheLifetime, ErrandFuture, ManualCompaction, ProviderErrand, ProviderFuture,
-        ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+        CacheLifetime, ErrandFuture, ProviderErrand, ProviderFuture, ProviderModelDiscovery,
+        ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
         harness::{HarnessSpec, SharedHarness},
         resolve_executable,
     },

@@ -8,9 +8,9 @@
 //! [`provider_glyph_for`], [`ACP_PROVIDER`]).
 //!
 //! It holds no I/O, and reads no Shaman type but the kind of a Provider, so
-//! the Server, the TUI and a thin Client's core link it alike. Every glyph it resolves is a Nerd Fonts 3.5.1
-//! codepoint, and the tests read the Symbols Nerd Font the iOS app bundles to
-//! see the font draws each one.
+//! the Server, the TUI and a thin Client's core link it alike. Every glyph it
+//! resolves is a Nerd Fonts 3.5.1 codepoint, and the tests read the Symbols
+//! Nerd Font the iOS app bundles to see the font draws each one.
 
 mod catalog;
 
@@ -122,8 +122,7 @@ pub fn provider_glyph(provider: &str) -> Option<char> {
 }
 
 /// Nerd Fonts `nf-cod-plug` (Codicons plug): the glyph drawn beside an ACP
-/// Provider, every one alike, since no agent spoken with over the Agent
-/// Client Protocol has a glyph of its own.
+/// Provider, every one alike, since no ACP Provider has a glyph of its own.
 pub const ACP_PROVIDER: char = '\u{eb2d}';
 
 /// The glyph drawn beside `provider`, a Provider of `kind` where its catalog

@@ -27,13 +27,11 @@ use shaman::{
     protocol::{
         Activity, ActivityStatus, AdmitPromptRequest, AgentId, AgentIdentity, Approval, ApprovalId,
         ApprovalSubject, CompactionRequest, CompactionTrigger, ContextFill, InitialPrompt,
-        MessageRole, PromptDelivery, PromptId, RuntimeDescriptor, SessionError, SessionErrorCode,
-        SessionId, SessionListItem, SessionSnapshot, TranscriptItem, TurnStatus, Usage,
+        ManualCompaction, MessageRole, PromptDelivery, PromptId, RuntimeDescriptor, SessionError,
+        SessionErrorCode, SessionId, SessionListItem, SessionSnapshot, TranscriptItem, TurnStatus,
+        Usage,
     },
-    provider::{
-        ContextFillReport, ManualCompaction, ProviderEvent, ProviderEventAttribution,
-        ProviderSubagentId,
-    },
+    provider::{ContextFillReport, ProviderEvent, ProviderEventAttribution, ProviderSubagentId},
     server::{self, ServerConfig},
 };
 use tokio::time::timeout;

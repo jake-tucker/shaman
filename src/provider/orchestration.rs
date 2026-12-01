@@ -37,13 +37,15 @@ use tokio::{
     time::{Duration, Instant, timeout},
 };
 
+use crate::protocol::ManualCompaction;
+
 use super::{
-    AttributedProviderEvent, ManualCompaction, MeteredCost, ProviderCommandStatus,
-    ProviderCompactionInput, ProviderError, ProviderEvent, ProviderEventAttribution,
-    ProviderEventStream, ProviderFileChangeStatus, ProviderInput, ProviderInterruption,
-    ProviderPostureApplication, ProviderPrompt, ProviderResumeState, ProviderRuntime,
-    ProviderSession, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
-    ProviderSubagentStatus, ProviderToolCallStatus, ProviderTurnInput, ToolCallInput, first_line,
+    AttributedProviderEvent, MeteredCost, ProviderCommandStatus, ProviderCompactionInput,
+    ProviderError, ProviderEvent, ProviderEventAttribution, ProviderEventStream,
+    ProviderFileChangeStatus, ProviderInput, ProviderInterruption, ProviderPostureApplication,
+    ProviderPrompt, ProviderResumeState, ProviderRuntime, ProviderSession, ProviderSessionRequest,
+    ProviderSteerInput, ProviderSubagentId, ProviderSubagentStatus, ProviderToolCallStatus,
+    ProviderTurnInput, ToolCallInput, first_line,
 };
 use crate::ansi::{NormalizedText, ProviderTextNormalizer, normalize_provider_text};
 use crate::attachments::AttachmentStore;

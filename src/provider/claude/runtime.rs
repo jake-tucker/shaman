@@ -28,13 +28,13 @@ use super::{
 use crate::{
     pricing::{ModelsDevModel, PricingSource, PromptRatesFuture},
     protocol::{
-        AgentSelection, ClaudePermissionMode, EffectiveSettings, ModelId, ModelOptionSelection,
-        ProviderId, SkillCatalog,
+        AgentSelection, ClaudePermissionMode, EffectiveSettings, ManualCompaction, ModelId,
+        ModelOptionSelection, ProviderId, SkillCatalog,
     },
     provider::{
-        CacheLifetime, ErrandFuture, ManualCompaction, ProviderErrand, ProviderError,
-        ProviderFuture, ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection,
-        ProviderSessionRequest, harness::ProcessRegistry, resolve_executable,
+        CacheLifetime, ErrandFuture, ProviderErrand, ProviderError, ProviderFuture,
+        ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
+        harness::ProcessRegistry, resolve_executable,
     },
 };
 

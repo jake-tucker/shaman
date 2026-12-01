@@ -783,7 +783,7 @@ fn errand_selection_in(
     declared: Option<AgentSelection>,
 ) -> Option<AgentSelection> {
     declared
-        .and_then(|declared| admitted_selection(models, &declared.without_routing_tier()))
+        .and_then(|declared| admitted_selection(models, &declared))
         .or_else(|| {
             default_model(models)
                 .filter(|model| model.availability == ModelAvailability::Available)
@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     /// An Errand never runs under an ACP Provider's `mode` either, which only the user chooses,
-    /// whatever ID the agent gives it: a pin naming one runs under the agent's own default.
+    /// whatever ID its Provider gives it: a pin naming one runs under the Provider's own default.
     #[test]
     fn an_errand_never_runs_under_a_mode() {
         let mode = ModelOptionDescriptor {
@@ -1534,6 +1534,87 @@ mod tests {
             warning: None,
             discovered_at: SessionTimestamp(1),
         }
+    }
+
+    /// A runtime declaring itself an ACP Provider that neither steers nor takes images, under
+    /// an ID whose Setting turns it off, so its catalog can be read on and off.
+    struct DeclaringRuntime;
+
+    impl ProviderRuntime for DeclaringRuntime {
+        fn provider_id(&self) -> ProviderId {
+            ProviderId::new("codex")
+        }
+
+        fn display_name(&self) -> &str {
+            "Declaring"
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
+            Box::pin(async { Ok(ProviderModelDiscovery::new(Vec::new())) })
+        }
+
+        fn start_session(
+            &self,
+            _request: ProviderSessionRequest,
+        ) -> ProviderFuture<'_, ProviderSessionConnection> {
+            unimplemented!("catalog tests never start Sessions")
+        }
+
+        fn run_errand(
+            &self,
+            _errand: crate::provider::ProviderErrand,
+        ) -> crate::provider::ErrandFuture<'_> {
+            unimplemented!("catalog tests never run Errands")
+        }
+
+        fn errand_selection(&self) -> Option<AgentSelection> {
+            None
+        }
+
+        fn shutdown(&self) -> ProviderFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn kind(&self) -> crate::protocol::ProviderKind {
+            crate::protocol::ProviderKind::Acp
+        }
+
+        fn supports_steer(&self) -> bool {
+            false
+        }
+
+        fn supports_image_attachments(&self) -> bool {
+            false
+        }
+    }
+
+    /// Every catalog a Provider publishes says which kind it is and what it can do, as its
+    /// runtime declares them, whether the user has it on or off.
+    #[tokio::test]
+    async fn a_published_catalog_carries_the_kind_and_capabilities_its_runtime_declares() {
+        use crate::protocol::{ProviderCapabilities, ProviderKind};
+        let (settings, settings_rx) = watch::channel(SettingsSnapshot::default());
+        let service = ModelCatalogService::new(
+            [Arc::new(DeclaringRuntime) as Arc<dyn ProviderRuntime>],
+            settings_rx,
+            CatalogMemory::none(),
+        );
+        let declared = ProviderCapabilities {
+            supports_steer: false,
+            supports_image_attachments: false,
+            ..ProviderCapabilities::default()
+        };
+
+        let on = service.current();
+        assert_ne!(on.providers[0].status, ProviderCatalogStatus::Disabled);
+        assert_eq!(on.providers[0].kind, Some(ProviderKind::Acp));
+        assert_eq!(on.providers[0].capabilities, Some(declared.clone()));
+
+        settings.send_modify(|snapshot| snapshot.settings.provider.codex.enabled = false);
+        let off = service.current();
+        assert_eq!(off.providers[0].status, ProviderCatalogStatus::Disabled);
+        assert_eq!(off.providers[0].kind, Some(ProviderKind::Acp));
+        assert_eq!(off.providers[0].capabilities, Some(declared));
     }
 
     #[tokio::test]

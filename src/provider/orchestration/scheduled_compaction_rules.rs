@@ -12,8 +12,9 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 
+use crate::protocol::ManualCompaction;
 use crate::protocol::{ProviderId, SettingsSnapshot};
-use crate::provider::{CacheLifetime, ManualCompaction, ProviderRuntime};
+use crate::provider::{CacheLifetime, ProviderRuntime};
 use crate::sessions::{ScheduledCompactionRule, ScheduledCompactionRuleSource};
 
 use super::ProviderOrchestrator;

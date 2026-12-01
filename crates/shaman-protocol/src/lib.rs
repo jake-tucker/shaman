@@ -292,10 +292,10 @@ pub enum ModelOptionRole {
     /// reads a Selection can tell one with no catalog at hand.
     RoutingTier,
     Other,
-    /// An ACP Provider's `mode`, whatever its values mean to that agent: a
-    /// persona to one, how far it asks before acting to another. Since some
-    /// of its values relax what an agent asks permission for, only the user
-    /// chooses one (ADR-0093).
+    /// An ACP Provider's `mode`, whatever its values mean to that Provider:
+    /// a persona to one, how far it asks before acting to another. Since
+    /// some of its values relax what a Provider asks permission for, only
+    /// the user chooses one (ADR-0093).
     Mode,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
@@ -548,6 +548,18 @@ impl ModelDescriptor {
             .filter(|option| !option.role.is_the_users_alone())
     }
 
+    /// Whether the option `option` names is one only the user may choose on
+    /// this Model: a Routing Tier, which its ID alone says, whether this
+    /// Model offers one or not, or an option this Model lists under a role
+    /// only the user chooses, whatever ID its Provider gives it.
+    pub fn leaves_to_the_user(&self, option: &str) -> bool {
+        option == ROUTING_TIER_OPTION_ID
+            || self
+                .options
+                .iter()
+                .any(|offered| offered.id.as_str() == option && offered.role.is_the_users_alone())
+    }
+
     /// This Model as it is offered wherever only an Agent or an Errand will run
     /// what is chosen: with no option only the user may choose for a Turn of
     /// their own.
@@ -778,8 +790,8 @@ pub struct ProviderModelCatalog {
     pub capabilities: Option<ProviderCapabilities>,
 }
 
-/// Which kind of Provider one is: one of the three Shaman builds in, or an
-/// agent it speaks the Agent Client Protocol with (ADR-0091).
+/// Which kind of Provider one is: one of the three Shaman builds in, or one
+/// it speaks the Agent Client Protocol with (ADR-0091).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
@@ -787,7 +799,7 @@ pub struct ProviderModelCatalog {
 pub enum ProviderKind {
     /// Codex, Copilot, or Claude, each with a runtime of its own.
     Native,
-    /// An agent spoken with over the Agent Client Protocol.
+    /// An ACP Provider, spoken with over the Agent Client Protocol.
     Acp,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
@@ -795,38 +807,29 @@ pub enum ProviderKind {
 }
 
 /// What a Provider can do beyond running Turns, as its runtime declares it.
-/// Each field defaults to what a side that names none would take, so a
-/// newer side adding one leaves an older reader's answer standing.
+/// Each field a side names none of reads as its [`Default`], so a newer side
+/// adding one leaves an older reader's answer standing.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
 pub struct ProviderCapabilities {
     /// Whether one of its working Subagents can be stopped on its own,
     /// leaving the rest of the Session running.
-    #[serde(default)]
     pub supports_subagent_stop: bool,
     /// How far it compacts a Session's context on request.
-    #[serde(default)]
     pub manual_compaction: ManualCompaction,
     /// Whether it says, when asked, what occupies a Session's context.
-    #[serde(default)]
     pub offers_context_breakdown: bool,
     /// Whether a Prompt may steer one of its Turns already running.
-    #[serde(default = "capable")]
     pub supports_steer: bool,
     /// Whether one of its Sessions may Move to another Execution Directory.
-    #[serde(default = "capable")]
     pub supports_move: bool,
     /// Whether a Prompt to it may carry image Attachments.
-    #[serde(default = "capable")]
     pub supports_image_attachments: bool,
 }
 
-/// What a capability every Native Provider has defaults to where a side
-/// names none of it.
-fn capable() -> bool {
-    true
-}
-
+/// The one place each capability's default is said: what a side naming
+/// none of it is taken to mean, which is what every Native Provider has.
 impl Default for ProviderCapabilities {
     fn default() -> Self {
         Self {
@@ -1655,19 +1658,14 @@ impl AgentSelection {
         self
     }
 
-    /// This Selection naming no option only the user may choose, as `model`
-    /// lists its options by role, and no Routing Tier, which its ID alone
-    /// says: what anyone but the user asking for an Agent runs under, where
-    /// the catalog lists the Model it names.
-    pub fn without_the_users_own_options(self, model: &ModelDescriptor) -> Self {
-        let mut selection = self.without_routing_tier();
-        selection.options.retain(|selected| {
-            !model
-                .options
-                .iter()
-                .any(|option| option.id == selected.id && option.role.is_the_users_alone())
-        });
-        selection
+    /// This Selection naming no option only the user may choose on `model`,
+    /// by [`ModelDescriptor::leaves_to_the_user`]: what anyone but the user
+    /// asking for an Agent runs under, where the catalog lists the Model it
+    /// names.
+    pub fn without_the_users_own_options(mut self, model: &ModelDescriptor) -> Self {
+        self.options
+            .retain(|selected| !model.leaves_to_the_user(selected.id.as_str()));
+        self
     }
 }
 

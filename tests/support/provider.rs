@@ -10,18 +10,17 @@ use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use shaman::pricing::{CacheRates, PromptRates, PromptRatesFuture};
 use shaman::protocol::{
-    AgentIdentity, AgentSelection, ContextBreakdown, ModelDescriptor, ModelId,
+    AgentIdentity, AgentSelection, ContextBreakdown, ManualCompaction, ModelDescriptor, ModelId,
     ModelOptionSelection, ProviderId, ProviderUnavailability, SkillCatalog,
     SkillCatalogCapabilities, SkillCatalogStatus, SkillDescriptor, SkillId, SkillPromptDelivery,
 };
 use shaman::provider::{
     AttributedProviderEvent, CacheLifetime, ErrandAnswer, ErrandConsumption, ErrandFailed,
-    ErrandFuture, ManualCompaction, ProviderCompactionInput, ProviderDecisionDelivery,
-    ProviderErrand, ProviderError, ProviderEvent, ProviderEventAttribution, ProviderEventStream,
-    ProviderFuture, ProviderInput, ProviderInterruption, ProviderModelDiscovery, ProviderPrompt,
-    ProviderRuntime, ProviderSession, ProviderSessionConnection, ProviderSessionRequest,
-    ProviderSteerInput, ProviderSubagentId, ProviderTurnInput, ProviderWatchId, Report,
-    SubagentReport,
+    ErrandFuture, ProviderCompactionInput, ProviderDecisionDelivery, ProviderErrand, ProviderError,
+    ProviderEvent, ProviderEventAttribution, ProviderEventStream, ProviderFuture, ProviderInput,
+    ProviderInterruption, ProviderModelDiscovery, ProviderPrompt, ProviderRuntime, ProviderSession,
+    ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
+    ProviderTurnInput, ProviderWatchId, Report, SubagentReport,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 

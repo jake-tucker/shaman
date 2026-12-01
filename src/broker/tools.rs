@@ -44,7 +44,7 @@ use crate::{
         AgentSelection, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
         ModelOptionValue, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
-        ProviderUnavailability, ROUTING_TIER_OPTION_ID, SessionId, SettingsSnapshot, TurnStatus,
+        ProviderUnavailability, SessionId, SettingsSnapshot, TurnStatus,
     },
     provider::{
         BrokeredDelivery, BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop,
@@ -1574,15 +1574,10 @@ pub(super) fn requested_selection_on(
     let mut selection = descriptor.default_agent_selection();
     let offered = || descriptor.options_for_an_agent();
     for (option_id, value) in options {
-        // Told alike whether the user has one on offer or not, which is no Agent's business. Any
-        // other option only the user chooses, such as an ACP Provider's `mode`, is told so by the
-        // role the catalog lists it under, whatever ID the agent gives it.
-        if option_id == ROUTING_TIER_OPTION_ID
-            || descriptor
-                .options
-                .iter()
-                .any(|option| option.id.as_str() == option_id && option.role.is_the_users_alone())
-        {
+        // A Routing Tier is told alike whether the user has one on offer or not, which is no
+        // Agent's business; any other option only the user chooses, such as an ACP Provider's
+        // `mode`, by the role the catalog lists it under, whatever ID its Provider gives it.
+        if descriptor.leaves_to_the_user(option_id) {
             return Err(ToolRefusal::new(format!(
                 "Model Option `{option_id}` is the user's alone to choose; leave it out, and \
                  Model `{model}` runs without one."
@@ -2062,7 +2057,7 @@ mod tests {
         );
     }
 
-    /// `runs`, whose ACP Provider offers the user a `mode` on it, under an ID of the agent's own.
+    /// `runs`, whose ACP Provider offers the user a `mode` on it, under an ID of its own.
     fn with_mode() -> ModelCatalog {
         let mut runs = model("runs", ModelAvailability::Available);
         runs.options.push(ModelOptionDescriptor {
@@ -2085,9 +2080,9 @@ mod tests {
         catalog(ProviderCatalogStatus::Fresh, vec![runs])
     }
 
-    /// Some agents' `mode` relaxes what they ask permission for, so only the user chooses one: an
-    /// Agent never hears of it, is refused naming it by whatever ID it goes by, and whatever it
-    /// spawns runs under the agent's own default (ADR-0093).
+    /// Some ACP Providers' `mode` relaxes what they ask permission for, so only the user chooses
+    /// one: an Agent never hears of it, is refused naming it by whatever ID it goes by, and
+    /// whatever it spawns runs under the Provider's own default (ADR-0093).
     #[test]
     fn an_agent_is_offered_no_mode_and_is_told_it_is_the_users_alone() {
         let listing = serde_json::to_value(provider_listing(with_mode()))

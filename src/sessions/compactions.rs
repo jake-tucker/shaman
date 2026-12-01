@@ -20,12 +20,9 @@
 //! deliver it, as any Prompt still owed a Turn is; its text is then recovered
 //! only by a client still holding it.
 
-use crate::{
-    protocol::{
-        AgentIdentity, AgentSelection, CompactionRequest, PromptId, PromptWithdrawal,
-        SessionChange, SessionId, SessionSnapshot, Turn, TurnId, TurnStatus,
-    },
-    provider::ManualCompactionRefusal,
+use crate::protocol::{
+    AgentIdentity, AgentSelection, CompactionRequest, ManualCompactionRefusal, PromptId,
+    PromptWithdrawal, SessionChange, SessionId, SessionSnapshot, Turn, TurnId, TurnStatus,
 };
 
 use super::{

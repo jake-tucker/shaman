@@ -18,10 +18,10 @@ use crate::pricing::{
 };
 use crate::protocol::{
     AgentIdentity, AgentSelection, ApprovalPosture, Cost, CostBasis, CostCoverage,
-    EffectiveSettings, FileChange, ModelDescriptor, ModelId, ModelOptionKind, ModelOptionRole,
-    ModelOptionSelection, ModelShare, ProviderCapabilities, ProviderId, ProviderKind,
-    ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities, SkillCatalogStatus, SkillId,
-    SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
+    EffectiveSettings, FileChange, ManualCompaction, ModelDescriptor, ModelId, ModelOptionKind,
+    ModelOptionRole, ModelOptionSelection, ModelShare, ProviderCapabilities, ProviderId,
+    ProviderKind, ProviderUnavailability, SkillCatalog, SkillCatalogCapabilities,
+    SkillCatalogStatus, SkillId, SkillInvocation, SkillPromptDelivery, TextSpan, Usage,
 };
 
 mod actual_model;
@@ -99,12 +99,6 @@ pub struct BuiltInProvider {
     /// is explained before it is sent wherever the answer is already known.
     pub manual_compaction: ManualCompaction,
 }
-
-/// How far a Provider compacts a Session's context on request: the one
-/// declaration the Server and every Client read it by, which rides each
-/// Provider's catalog. A Provider declares nothing unless it implements
-/// [`ProviderSession::compact`], so one added later works without it.
-pub use crate::protocol::{ManualCompaction, ManualCompactionRefusal};
 
 /// How long a Provider keeps a Session's Prompt Cache while the Session sits
 /// idle, which tells Shaman when the cache lapses and the Session goes cold. It
@@ -2115,7 +2109,7 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     }
 
     /// Which kind of Provider this is. Defaulted to
-    /// [`ProviderKind::Native`], which every runtime but an ACP agent's is.
+    /// [`ProviderKind::Native`], which every runtime but an ACP Provider's is.
     fn kind(&self) -> ProviderKind {
         ProviderKind::Native
     }
@@ -2139,9 +2133,9 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     }
 
     /// What this Provider can do, as its catalog tells every Client: read
-    /// off the declarations above, so the Server honoring each and the
-    /// Client offering it can never disagree. Not for a runtime to
-    /// override; it declares each part instead.
+    /// off the declarations above, one place for each, so what a Client is
+    /// told follows whatever the Server reads of the same declaration. Not
+    /// for a runtime to override; it declares each part instead.
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             supports_subagent_stop: self.supports_subagent_stop(),
@@ -2555,12 +2549,14 @@ mod tests {
     #[cfg(windows)]
     use super::executable_shadowed_by_windows_app_alias;
     use super::{
-        AgentSelection, CacheLifetime, ErrandFuture, MAX_REMOTE_ERROR_CHARS, ManualCompaction,
-        ManualCompactionRefusal, ProviderErrand, ProviderFuture, ProviderId,
-        ProviderModelDiscovery, ProviderRuntime, ProviderSessionConnection, ProviderSessionRequest,
-        built_in_providers, concise_remote_message, resolve_executable, runtimes,
+        AgentSelection, CacheLifetime, ErrandFuture, MAX_REMOTE_ERROR_CHARS, ProviderErrand,
+        ProviderFuture, ProviderId, ProviderModelDiscovery, ProviderRuntime,
+        ProviderSessionConnection, ProviderSessionRequest, built_in_providers,
+        concise_remote_message, resolve_executable, runtimes,
     };
-    use crate::protocol::{EffectiveSettings, settings::provider_enablement};
+    use crate::protocol::{
+        EffectiveSettings, ManualCompaction, ManualCompactionRefusal, settings::provider_enablement,
+    };
 
     /// Every Provider's binary resolution shares this scope, so they share its lock.
     static ENVIRONMENT: Mutex<()> = Mutex::new(());
@@ -2731,6 +2727,7 @@ mod tests {
             ManualCompaction::Unsupported,
             ManualCompaction::Supported,
             ManualCompaction::WithInstructions,
+            ManualCompaction::Unknown,
         ]
         .map(|level| (level, level.refusal(false), level.refusal(true)));
         assert_eq!(
@@ -2747,10 +2744,11 @@ mod tests {
                     Some(ManualCompactionRefusal::InstructionsUnsupported),
                 ),
                 (ManualCompaction::WithInstructions, None, None),
+                (ManualCompaction::Unknown, None, None),
             ],
             "a Provider that cannot compact on request refuses either request, one that takes \
-             no instructions refuses only a request carrying them, and one that takes them \
-             refuses neither"
+             no instructions refuses only a request carrying them, one that takes them refuses \
+             neither, and a level from a newer Server refuses neither, leaving that Server to say"
         );
     }
 

@@ -13438,8 +13438,8 @@ impl TuiState {
 }
 
 /// The model's word for what a Provider declares against a Compaction.
-fn compaction_refusal(refusal: crate::provider::ManualCompactionRefusal) -> CompactionRefusal {
-    use crate::provider::ManualCompactionRefusal;
+fn compaction_refusal(refusal: crate::protocol::ManualCompactionRefusal) -> CompactionRefusal {
+    use crate::protocol::ManualCompactionRefusal;
     match refusal {
         ManualCompactionRefusal::Unsupported => CompactionRefusal::Unsupported,
         ManualCompactionRefusal::InstructionsUnsupported => {

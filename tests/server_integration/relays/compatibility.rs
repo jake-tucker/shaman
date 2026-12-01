@@ -451,7 +451,7 @@ async fn a_server_refuses_to_forward_a_new_session_approval_posture_to_an_older_
         .expect("ask laptop to create Remote Session without posture");
     assert_eq!(plain.status(), reqwest::StatusCode::CREATED);
 
-    // 3. Once the Remote updates to CURRENT (127 or later), forwarding a posture succeeds
+    // 3. Once the Remote updates to CURRENT, forwarding a posture succeeds
     //    and pins it on the Remote Session from its first moment.
     machines
         .workstation_speaking(PairingProtocol::CURRENT)

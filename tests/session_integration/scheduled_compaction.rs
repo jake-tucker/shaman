@@ -18,12 +18,13 @@ use crate::support::provider::{ControlledProvider, ControlledProviderRuntime};
 use shaman::{
     protocol::{
         Activity, ActivityStatus, AdmitPromptRequest, CompactionRequest, CompactionTrigger, Cost,
-        InitialPrompt, PromptDelivery, PromptId, ScheduledCompactionSessions, SessionSnapshot,
-        SessionTimestamp, SettingMutation, SettleSessionRequest, TurnStatus, Usage,
+        InitialPrompt, ManualCompaction, PromptDelivery, PromptId, ScheduledCompactionSessions,
+        SessionSnapshot, SessionTimestamp, SettingMutation, SettleSessionRequest, TurnStatus,
+        Usage,
     },
     provider::{
-        CacheLifetime, ManualCompaction, MeteredCost, ProviderEvent, ProviderSubagentId,
-        ProviderWatchId, ProviderWatchOutcome,
+        CacheLifetime, MeteredCost, ProviderEvent, ProviderSubagentId, ProviderWatchId,
+        ProviderWatchOutcome,
     },
     server::{ManualClock, ServerClock, ServerTimings},
 };
