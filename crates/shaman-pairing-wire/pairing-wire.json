@@ -1,5 +1,5 @@
 {
-  "protocol_version": 129,
+  "protocol_version": 130,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -9642,6 +9642,10 @@
         {
           "type": "string",
           "const": "subagent_stop_unsupported"
+        },
+        {
+          "type": "string",
+          "const": "move_unsupported"
         },
         {
           "type": "string",

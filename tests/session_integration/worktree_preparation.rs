@@ -1182,3 +1182,37 @@ async fn branch_collision_does_not_reset_or_duplicate_intention_and_unknown_main
 
 #[path = "preparation_recovery.rs"]
 mod recovery;
+
+/// A Provider none of whose Sessions may Move — an ACP Provider — still begins
+/// one in a Managed Worktree made for it on Landing: the Session begins there,
+/// before its first Turn, and never Moves.
+#[tokio::test]
+async fn a_provider_that_cannot_move_still_begins_a_session_in_a_worktree_made_on_landing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = shaman::paths::canonical(temp.path()).unwrap();
+    let main = root.join("repo");
+    committed(&main);
+    let (runtime, mut provider) = ControlledProvider::new();
+    runtime.withdraw_move();
+    let server = server::spawn_with_provider(
+        ServerConfig::new(root.join("state"), "unmoving-landing").unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
+
+    let prepared = prepare(server.descriptor(), &request(&main, "Work apart")).await;
+    assert_eq!(prepared.error, None);
+    let destination = prepared.preparation.destination.path.clone();
+    let created = support::create_session(
+        server.descriptor(),
+        &creation(&prepared.preparation, "Work apart"),
+    )
+    .await;
+
+    assert_eq!(created.session.execution_directory.path, destination);
+    let startup = provider.next_start().await;
+    assert_eq!(startup.execution_directory(), destination);
+    drop(startup);
+    server.shutdown().await.unwrap();
+}

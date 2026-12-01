@@ -172,8 +172,17 @@ async fn a_provider_reaching_http_is_handed_the_broker_and_told_of_it_in_its_fir
         .as_str()
         .expect("the Broker's instructions");
     assert!(instructions.contains(" spawn_subagent, "), "{instructions}");
+    // An ACP Provider cannot Move its own Session, so its Agent is told what move_session still
+    // reaches.
     assert!(
-        instructions.contains("Call move_session to Move your Session"),
+        instructions.contains(
+            "Call move_session to Move a Subagent you spawned through Shaman on a Provider that \
+             can Move"
+        ),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("your own Provider cannot Move your Session"),
         "{instructions}"
     );
     assert!(

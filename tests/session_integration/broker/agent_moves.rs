@@ -2305,3 +2305,85 @@ async fn a_new_worktree_starting_from_another_repository_than_was_judged_is_refu
         .await
         .expect("shut down server");
 }
+
+/// A Session whose Provider cannot Move one of its Sessions — an ACP Provider's,
+/// whose session keeps the directory it opened in — is refused its Agent's own
+/// Move and the user's `/move` alike, each leaving it where it stands, while
+/// its Agent still Moves a brokered Subagent on a Provider that can.
+#[tokio::test]
+async fn a_provider_that_cannot_move_keeps_its_session_in_place_while_its_agent_moves_a_subagent() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut agent = MovingAgent::begin(state_dir.path(), "agent-move-unmoving-provider").await;
+    agent.hosted.runtimes[0].withdraw_move();
+    let main = agent.main.clone();
+    let there = main.join("there");
+    std::fs::create_dir(&there).expect("create a directory");
+
+    agent
+        .assert_refused(
+            json!({ "directory": there }),
+            "claude, the provider you run on, cannot move a session to another directory, so \
+             your Session stays where it is; move_session still Moves the Subagents you spawned \
+             with spawn_subagent on providers that can."
+                .to_owned(),
+        )
+        .await;
+
+    let response = crate::support::loopback_client()
+        .post(format!(
+            "{}/v1/sessions/{}/move",
+            agent.descriptor.base_url, agent.caller
+        ))
+        .bearer_auth(&agent.descriptor.token)
+        .json(&MoveSessionRequest {
+            destination: MoveDestination::Directory {
+                path: there.clone(),
+            },
+        })
+        .send()
+        .await
+        .expect("send the Move");
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let refusal: Value = response.json().await.expect("decode the refusal");
+    assert_eq!(refusal["code"], json!("move_unsupported"), "{refusal}");
+    assert_eq!(
+        refusal["message"],
+        json!(
+            "claude cannot move a session to another directory, so the session stays where it is."
+        )
+    );
+    let session = agent.read().await.session;
+    assert_eq!(session.execution_directory.path, main);
+    assert_eq!(session.pending_move, None);
+
+    let child = agent
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let start = next_start(&mut agent.hosted.codex).await;
+    let mut child_provider = start.succeed(AgentIdentity {
+        agent: AgentId::new("codex-agent"),
+        selection: codex_selection("high"),
+    });
+    timeout(PROGRESS_DEADLINE, child_provider.next_turn())
+        .await
+        .expect("the Delegation reaches the Subagent")
+        .succeed();
+    let answer = acted(
+        &mut agent.client,
+        "move_session",
+        json!({ "session_id": child, "directory": there }),
+    )
+    .await;
+    assert_eq!(answer["outcome"], json!("pending"), "{answer}");
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_until(
+        &agent.descriptor,
+        child,
+        "the Subagent Moves as it settles",
+        |snapshot| snapshot.session.execution_directory.path == there,
+    )
+    .await;
+}

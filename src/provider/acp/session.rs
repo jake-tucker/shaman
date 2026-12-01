@@ -71,8 +71,9 @@ use crate::{
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct AcpResumeState {
     pub(super) acp_session_id: String,
-    /// Kept, not yet read: ACP fixes a session's `cwd` when it opens, and the Move gate an ACP
-    /// Provider's `supports_move` will close is what compares it.
+    /// ACP fixes a session's `cwd` as it opens, so a later process carries the session on only
+    /// in the same directory: one asked to elsewhere is refused rather than told another `cwd`
+    /// it may not honour. An ACP Provider declares no Move (ADR 0059), so nothing should ask.
     pub(super) cwd: String,
     pub(super) resumable: bool,
     /// The cost the Provider has reported over its session, where it has reported one.
@@ -275,6 +276,15 @@ pub(super) async fn start(
         && !stored.resumable
     {
         return Err(lost_conversation(&name));
+    }
+    if let Some(stored) = &stored
+        && stored.cwd != cwd
+    {
+        return Err(ProviderError::new(format!(
+            "{name} keeps a session in the directory it began in, {}, so Shaman cannot carry it \
+             on in {cwd}; start a new session to work there",
+            stored.cwd
+        )));
     }
 
     let AcpLaunch {

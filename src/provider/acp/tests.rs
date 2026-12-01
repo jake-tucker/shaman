@@ -79,6 +79,21 @@ impl Workspace {
         self.path().to_str().expect("a UTF-8 workspace").to_owned()
     }
 
+    /// A Resume State naming the Provider's session `stored-session`, opened here, which it
+    /// can carry into a fresh process.
+    pub(super) fn resumable(&self) -> ProviderResumeState {
+        ProviderResumeState::new(json!({
+            "acp_session_id": "stored-session",
+            "cwd": self.cwd(),
+            "resumable": true,
+        }))
+    }
+
+    /// A start carrying on the session [`Self::resumable`] names.
+    pub(super) fn resumed(&self) -> ProviderSessionRequest {
+        self.request(Some(self.resumable()))
+    }
+
     pub(super) fn request(
         &self,
         resume_state: Option<ProviderResumeState>,
@@ -164,14 +179,6 @@ pub(super) fn message_chunk(text: &str) -> Value {
 
 pub(super) fn end_turn() -> Value {
     json!({ "stopReason": "end_turn" })
-}
-
-pub(super) fn resumable() -> ProviderResumeState {
-    ProviderResumeState::new(json!({
-        "acp_session_id": "stored-session",
-        "cwd": "/wherever",
-        "resumable": true,
-    }))
 }
 
 // --- handshake and launch -----------------------------------------------------------------------
@@ -758,7 +765,7 @@ async fn a_resumable_session_resumes_by_session_resume_where_the_provider_offers
     let runtime = runtime(&fake, &script);
     let workspace = Workspace::new();
 
-    let opened = open(&runtime, workspace.request(Some(resumable()))).await;
+    let opened = open(&runtime, workspace.resumed()).await;
 
     assert_eq!(
         fake.received("session/resume")[0]["params"],
@@ -781,7 +788,7 @@ async fn a_resume_the_provider_turns_out_not_to_have_falls_back_to_load() {
         );
     let runtime = runtime(&fake, &script);
 
-    let opened = open(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let opened = open(&runtime, Workspace::new().resumed()).await;
 
     assert_eq!(fake.received("session/resume").len(), 1);
     assert_eq!(
@@ -797,7 +804,7 @@ async fn a_provider_without_resume_loads_the_session() {
     let script = Script::acp(json!({ "loadSession": true }));
     let runtime = runtime(&fake, &script);
 
-    let opened = open(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let opened = open(&runtime, Workspace::new().resumed()).await;
 
     assert!(fake.received("session/resume").is_empty());
     assert_eq!(fake.received("session/load").len(), 1);
@@ -812,7 +819,7 @@ async fn a_session_the_provider_no_longer_has_is_refused_never_begun_again_blank
             .rule(Rule::on("session/resume").error(RESOURCE_NOT_FOUND, "Session not found"));
     let runtime = runtime(&fake, &script);
 
-    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let error = start_failure(&runtime, Workspace::new().resumed()).await;
 
     assert!(
         error.to_string().contains("no longer holds this session"),
@@ -846,12 +853,32 @@ async fn a_session_its_provider_could_not_carry_is_refused_without_launching_any
 }
 
 #[tokio::test]
+async fn a_session_asked_to_carry_on_in_another_directory_is_refused_without_launching_anything() {
+    let fake = Fake::new();
+    let script =
+        Script::acp(json!({ "loadSession": true, "sessionCapabilities": { "resume": {} } }));
+    let runtime = runtime(&fake, &script);
+    let began = Workspace::new();
+    let elsewhere = Workspace::new();
+
+    let error = start_failure(&runtime, elsewhere.request(Some(began.resumable()))).await;
+
+    let message = error.to_string();
+    assert!(
+        message.contains(&began.cwd()) && message.contains(&elsewhere.cwd()),
+        "{message}"
+    );
+    assert!(message.contains("start a new session"), "{message}");
+    assert!(fake.launches().is_empty());
+}
+
+#[tokio::test]
 async fn a_provider_that_has_since_stopped_offering_a_way_back_is_refused() {
     let fake = Fake::new();
     let script = Script::acp(json!({}));
     let runtime = runtime(&fake, &script);
 
-    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let error = start_failure(&runtime, Workspace::new().resumed()).await;
 
     assert!(
         error.to_string().contains("no longer holds this session"),
@@ -1167,7 +1194,7 @@ async fn a_load_of_a_session_the_provider_no_longer_has_is_refused() {
         .rule(Rule::on("session/load").error(RESOURCE_NOT_FOUND, "Session not found"));
     let runtime = runtime(&fake, &script);
 
-    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let error = start_failure(&runtime, Workspace::new().resumed()).await;
 
     assert!(
         error.to_string().contains("no longer holds this session"),
@@ -1184,7 +1211,7 @@ async fn a_restore_left_unanswered_fails_within_its_bound() {
             .rule(Rule::on("session/resume").hold());
     let runtime = runtime(&fake, &script).with_control_timeout(SHORT);
 
-    let error = start_failure(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let error = start_failure(&runtime, Workspace::new().resumed()).await;
 
     assert!(
         error

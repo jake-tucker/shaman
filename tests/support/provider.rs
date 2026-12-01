@@ -83,6 +83,10 @@ pub struct ControlledProviderRuntime {
     /// default, as every Native Provider does; a test withdraws it to stand
     /// in for an ACP Provider, which takes none.
     steer_offered: Arc<AtomicBool>,
+    /// Whether one of this Provider's Sessions may Move. On by default, as
+    /// every Native Provider's may; a test withdraws it to stand in for an ACP
+    /// Provider, which fixes a session's directory as it opens.
+    move_offered: Arc<AtomicBool>,
     /// How far this Provider declares it compacts a Session's context on
     /// request. It takes instructions by default, so the neutral suite
     /// exercises the most capable path, as it does the Subagent stop; a test
@@ -380,6 +384,7 @@ impl ControlledProvider {
                 skill_catalog_invalidations,
                 subagent_stop_offered: Arc::new(AtomicBool::new(true)),
                 steer_offered: Arc::new(AtomicBool::new(true)),
+                move_offered: Arc::new(AtomicBool::new(true)),
                 manual_compaction: Arc::new(Mutex::new(ManualCompaction::WithInstructions)),
                 cache_lifetime: Arc::default(),
                 process_per_session: Arc::new(AtomicBool::new(false)),
@@ -459,6 +464,12 @@ impl ControlledProviderRuntime {
     /// a Turn already working.
     pub fn withdraw_steer(&self) {
         self.steer_offered.store(false, Ordering::SeqCst);
+    }
+
+    /// Stands in for a Provider — an ACP Provider — none of whose Sessions
+    /// may Move.
+    pub fn withdraw_move(&self) {
+        self.move_offered.store(false, Ordering::SeqCst);
     }
 
     /// Withdraws the per-Subagent stop capability, standing in for a Provider
@@ -1377,6 +1388,10 @@ impl ProviderRuntime for ControlledProviderRuntime {
 
     fn supports_steer(&self) -> bool {
         self.steer_offered.load(Ordering::SeqCst)
+    }
+
+    fn supports_move(&self) -> bool {
+        self.move_offered.load(Ordering::SeqCst)
     }
 
     fn manual_compaction(&self) -> ManualCompaction {

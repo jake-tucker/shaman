@@ -8,7 +8,7 @@ use tokio::time::{Duration, timeout};
 use super::{
     AcpProvider, AcpRuntime,
     fake_provider::{Fake, Rule, Script},
-    tests::{DEADLINE, NAME, Workspace, end_turn, next_event, open, resumable, runtime, update},
+    tests::{DEADLINE, NAME, Workspace, end_turn, next_event, open, runtime, update},
     turn_tests::settled,
 };
 use crate::{
@@ -543,7 +543,7 @@ async fn an_option_already_at_its_value_or_no_longer_offered_is_passed_over() {
 async fn a_process_resumed_after_a_restart_has_the_selection_applied_again() {
     let fake = Fake::new();
     let runtime = runtime(&fake, &switching_models());
-    let mut opened = open(&runtime, Workspace::new().request(Some(resumable()))).await;
+    let mut opened = open(&runtime, Workspace::new().resumed()).await;
 
     opened
         .session

@@ -134,6 +134,11 @@ pub(crate) enum MoveRefusal {
     /// a Session neither its own nor beneath it, or a destination beyond where
     /// it works.
     BeyondAgent(String),
+    /// The Session's Provider cannot Move one of its Sessions: ACP fixes the
+    /// directory a session works in as it opens (ADR 0059). `own` where an
+    /// Agent asked it of its own Session, which may still Move its brokered
+    /// Subagents on Providers that can.
+    ProviderCannotMove { provider: String, own: bool },
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -166,6 +171,23 @@ impl fmt::Display for MoveRefusal {
                  its Worktrees.",
             ),
             Self::BeyondAgent(words) => formatter.write_str(words),
+            Self::ProviderCannotMove {
+                provider,
+                own: false,
+            } => write!(
+                formatter,
+                "{provider} cannot move a session to another directory, so the session stays \
+                 where it is."
+            ),
+            Self::ProviderCannotMove {
+                provider,
+                own: true,
+            } => write!(
+                formatter,
+                "{provider}, the provider you run on, cannot move a session to another directory, \
+                 so your Session stays where it is; move_session still Moves the Subagents you \
+                 spawned with spawn_subagent on providers that can."
+            ),
             Self::Storage => formatter.write_str(super::STORAGE_FAILED),
         }
     }
@@ -362,6 +384,7 @@ impl SessionOperations {
             return Err(MoveRefusal::SidekickSession);
         }
         self.sessions.may_move(session_id).map_err(store_refusal)?;
+        self.judge_provider_moves(&session, asker)?;
         if let MoveAsker::Reaching { author } = asker
             && self.refuses_author(session_id, author)
             && !author
@@ -432,6 +455,31 @@ impl SessionOperations {
             self.follow_move(session_id, aftermath);
         }
         Ok(outcome)
+    }
+
+    /// Refuses a Move of `session` where its Provider cannot Move one of its
+    /// Sessions, whoever asks. A Session whose Provider this Server no longer
+    /// hosts is judged by nothing here, since nothing runs it to be held to a
+    /// directory.
+    fn judge_provider_moves(
+        &self,
+        session: &Session,
+        asker: MoveAsker<'_>,
+    ) -> Result<(), MoveRefusal> {
+        let Some(runtime) = session
+            .agent_selection
+            .as_ref()
+            .and_then(|selection| self.registry.runtime(&selection.provider))
+        else {
+            return Ok(());
+        };
+        if runtime.supports_move() {
+            return Ok(());
+        }
+        Err(MoveRefusal::ProviderCannotMove {
+            provider: runtime.display_name().to_owned(),
+            own: matches!(asker, MoveAsker::Agent(agent) if agent == session.id),
+        })
     }
 
     /// Refuses `session_id` where it is neither the Session of `agent` nor

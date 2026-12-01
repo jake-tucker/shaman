@@ -500,6 +500,12 @@ impl ProviderRuntime for AcpRuntime {
         false
     }
 
+    // ACP v1 fixes a session's `cwd` as it opens and offers no way to change it, so a Session
+    // stays in the directory it began in (ADR 0059).
+    fn supports_move(&self) -> bool {
+        false
+    }
+
     // As the Provider's `promptCapabilities.image` says. A Prompt carrying an image to one that
     // takes none is refused rather than sent without it.
     fn supports_image_attachments(&self) -> bool {

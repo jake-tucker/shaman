@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 129;
+pub const PROTOCOL_VERSION: u32 = 130;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -8676,6 +8676,9 @@ pub enum SessionErrorCode {
     DecisionSubmissionFailed,
     /// A per-Subagent stop named a Subagent whose Provider offers none.
     SubagentStopUnsupported,
+    /// A Move named a Session whose Provider cannot Move one of its
+    /// Sessions, since it fixes the directory a session works in as it opens.
+    MoveUnsupported,
     /// An act a Sidekick sent named a Session of the Sidekick Workspace, on
     /// which no Sidekick acts; or a Move named one, or a destination there,
     /// since that Workspace is a Sidekick's identity.
