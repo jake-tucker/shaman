@@ -662,19 +662,19 @@ Session; it is never queued. A \"worktree\" is refused where you work outside \
 a Repository, and where its branch is checked out elsewhere, saying where.";
 
 const READ_SUBAGENT_DESCRIPTION: &str = "\
-Read how a Subagent spawned with spawn_subagent is doing — one you spawned, or \
-one a Subagent beneath you spawned: whether it still works, how long it has \
+Read how a subagent spawned with spawn_subagent is doing — one you spawned, or \
+one a subagent beneath you spawned: whether it still works, how long it has \
 worked, and what it last wrote. Takes \"id\", the session_id spawn_subagent \
 answered with. Answers with JSON of the shape {\"session_id\": \"...\", \
 \"status\": \"...\", \"duration_ms\": ..., \"message\": ...}, describing \
-the Subagent's latest stretch of work: \"status\" is \"working\" while it \
+the subagent's latest stretch of work: \"status\" is \"working\" while it \
 works, and once it settles \"completed\", \"failed\" or \"stopped\"; \
 \"duration_ms\" is how long that stretch has worked so far, or worked in all \
 once settled, and null where Shaman never learned when it ended; and \
-\"message\" is the latest Message the Subagent wrote in that stretch, in full \
+\"message\" is the latest message the subagent wrote in that stretch, in full \
 — its final answer once settled — or null when it has written none. A \
 \"failed\" stretch also carries \"error\": what it failed with, as its \
-Transcript says, where anything says why. \"still_running\", of the shape \
+transcript says, where anything says why. \"still_running\", of the shape \
 {\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
 \"name\": \"...\"}, ...], \"moving\": ...}, says what of the work you \
 delegated still runs whatever \"status\" says: each watch it left running, \
@@ -682,8 +682,8 @@ such as a background command, in its provider's own words; each subagent it \
 delegated to that still works; and, as \"moving\", whether it asked to move \
 its session, which wakes it there once the move applies. While any of that \
 runs, more of the work may follow, and a report reaches you of each further \
-stretch it wakes the Subagent into. An id naming no Subagent spawned with \
-spawn_subagent by you or by a Subagent beneath you is refused.";
+stretch it wakes the subagent into. An id naming no subagent spawned with \
+spawn_subagent by you or by a subagent beneath you is refused.";
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
 Send more work to a Subagent spawned with spawn_subagent — by you, or by a \
@@ -713,7 +713,7 @@ settle. A message the Subagent is stopped before receiving is refused, saying \
 so. A refused message reaches no one.";
 
 const WAIT_SUBAGENTS_DESCRIPTION: &str = "\
-Wait until a Subagent spawned with spawn_subagent settles with nothing more of \
+Wait until a subagent spawned with spawn_subagent settles with nothing more of \
 the work you delegated still running, when you must have its result before \
 your turn ends. When you have nothing left to do but wait, \
 end your turn instead: a Subagent's settling reaches you as a new message that \
@@ -721,8 +721,8 @@ wakes you if your turn has ended. Takes \"ids\", the session_ids of the Subagent
 to wait on — ones you spawned, or ones a Subagent beneath you spawned — and \
 \"timeout_seconds\", how long to wait at most: 60 unless you say, and never \
 less than 10 nor more than 600, a timeout outside those kept at the nearest. \
-Leave \"ids\" out to wait on every Subagent you spawned with spawn_subagent \
-that is working or has work you delegated still running. A Subagent counts as \
+Leave \"ids\" out to wait on every subagent you spawned with spawn_subagent \
+that is working or has work you delegated still running. A subagent counts as \
 settled only once its latest stretch has settled and nothing of the work you \
 delegated to it — a watch it left running, a subagent it delegated to, a move \
 of its session — may still wake it into more of that work, so a watch that \
@@ -735,7 +735,7 @@ Subagent waited on that has settled, each shaped as read_subagent answers, \
 \"message\": ..., \"still_running\": ...}, and the timeout the wait kept. When none settles in time it \
 answers {\"settled\": [], \"timed_out\": true, \"timeout_seconds\": ...}; call \
 it again to wait on. With nothing to wait on — no ids given and none of your \
-Subagents working or with work still running — it answers at once, {\"settled\": [], \"timed_out\": \
+subagents working or with work still running — it answers at once, {\"settled\": [], \"timed_out\": \
 false, \"timeout_seconds\": ..., \"reason\": \"...\"}. A Subagent Report \
 still reaches you when a Subagent settles, whether or not a wait answered \
 with it. An id naming no Subagent spawned with spawn_subagent by you or by a \
