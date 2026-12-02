@@ -2651,6 +2651,74 @@ mod tests {
         writer.shutdown().await.unwrap();
     }
 
+    /// Has `session_id`'s Agent, its Turn settled, delegate through the
+    /// Broker: a Continuation begun only to hold the row, and the brokered
+    /// Subagent it leads into, at work.
+    fn delegates_after_settling(
+        store: &SessionStore,
+        session_id: SessionId,
+    ) -> crate::sessions::brokered::SpawnedBrokeredSubagent {
+        store
+            .spawn_brokered_subagent(
+                session_id,
+                crate::sessions::BrokeredSpawn {
+                    selection: AgentSelection {
+                        provider: ProviderId::new("codex"),
+                        model: ModelId::new("gpt-5.5"),
+                        options: Vec::new(),
+                    },
+                    name: "Researcher".to_owned(),
+                    description: "Survey the seams".to_owned(),
+                    delegation: crate::ansi::NormalizedText {
+                        content: "Survey the seams.".to_owned(),
+                        truncated: false,
+                    },
+                    location: None,
+                },
+            )
+            .unwrap()
+    }
+
+    /// As locally, a Subagent a Remote's Session sets working once the
+    /// Sidekick's Turn there settled carries the branch on, so the
+    /// Continuation its settling wakes is told — where a reading finds it
+    /// working before any finds the branch settled whole.
+    #[tokio::test]
+    async fn a_remotes_subagent_set_working_once_the_turn_settled_carries_the_branch_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store) = empty_store(&workspace).await;
+        let (sidekick, _) = working(&store, &workspace, "Plan the work");
+        let (there, first) = working(&store, &workspace, "Run the auth suite.");
+        completes(&store, there, first);
+        let prompt_id = steered_by_this_peer(&store, there, "Build the release.");
+        let covered = owe(
+            &store,
+            sidekick,
+            there,
+            RemoteContribution::Prompt(prompt_id),
+            true,
+        );
+        let turn_id = store
+            .deliver_prompt(there, prompt_id, None, DeliveredTurnStatus::Active)
+            .unwrap()
+            .expect("the Prompt begins a Turn")
+            .turn_id;
+        completes(&store, there, turn_id);
+        // Read first once the Subagent works: a reading finding the Turn's
+        // branch settled whole lets go of the act that set it going.
+        let child = delegates_after_settling(&store, there);
+        assert_eq!(read(&store, there, covered, sidekick).await.len(), 1);
+        assert!(read(&store, there, covered, sidekick).await.is_empty());
+        completes(&store, child.session_id, child.turn_id);
+        let continuation = store.begin_continuation(there, agent()).unwrap();
+        completes(&store, there, continuation);
+        let told = read(&store, there, covered, sidekick).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("has settled a Continuation"), "{told:?}");
+        writer.shutdown().await.unwrap();
+    }
+
     /// A Remote's Watches that end waking no one are told once, by a reading
     /// that finds them ended still once the wait for a Continuation is over;
     /// a Sidekick never told they ran is told nothing of their ending, nor

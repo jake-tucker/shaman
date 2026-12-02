@@ -1450,6 +1450,63 @@ mod tests {
         writer.shutdown().await.unwrap();
     }
 
+    /// Has `session_id`'s Agent, its Turn settled, delegate through the
+    /// Broker: a Continuation begun only to hold the row, and the brokered
+    /// Subagent it leads into, at work.
+    fn delegates_after_settling(
+        store: &SessionStore,
+        session_id: SessionId,
+    ) -> crate::sessions::brokered::SpawnedBrokeredSubagent {
+        store
+            .spawn_brokered_subagent(
+                session_id,
+                crate::sessions::BrokeredSpawn {
+                    selection: AgentSelection {
+                        provider: ProviderId::new("codex"),
+                        model: ModelId::new("gpt-5.5"),
+                        options: Vec::new(),
+                    },
+                    name: "Researcher".to_owned(),
+                    description: "Survey the seams".to_owned(),
+                    delegation: crate::ansi::NormalizedText {
+                        content: "Survey the seams.".to_owned(),
+                        truncated: false,
+                    },
+                    location: None,
+                },
+            )
+            .unwrap()
+    }
+
+    /// A Subagent the Session's Agent sets working once the Sidekick's Turn
+    /// settled — its row held by a Continuation begun only for it — carries
+    /// the branch on: the Continuation its settling wakes is the
+    /// Sidekick's.
+    #[tokio::test]
+    async fn a_subagent_set_working_once_the_sidekicks_turn_settled_carries_the_branch_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store) = empty_store(&workspace).await;
+        let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
+        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        completes(&store, target, turn);
+        assert_eq!(held_for(&store, sidekick_id).len(), 1);
+        assert_eq!(work_in(&store, target), []);
+
+        let child = delegates_after_settling(&store, target);
+        assert_ne!(work_in(&store, target), [], "the branch carries on");
+        completes(&store, child.session_id, child.turn_id);
+        assert_eq!(held_for(&store, sidekick_id), Vec::<String>::new());
+        let continuation = store.begin_continuation(target, agent()).unwrap();
+        completes(&store, target, continuation);
+        let held = held_for(&store, sidekick_id);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].contains("has settled a Continuation"), "{held:?}");
+        assert_eq!(work_in(&store, target), [], "and nothing more is owed");
+
+        writer.shutdown().await.unwrap();
+    }
+
     /// Nor does a Prompt a Sidekick sends after its Session was deleted.
     #[tokio::test]
     async fn a_prompt_admitted_for_a_deleted_sidekick_owes_nothing() {
