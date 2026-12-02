@@ -9,11 +9,21 @@
 //! here renders, so they are taken out. An ACP Provider's `env` is never read
 //! here: a surface shows the key names its launch outline carries, and the
 //! values stay with the form that edits a definition by hand.
+//!
+//! Beside the inventory it reads the ACP Registry as a browser lists it —
+//! searched, ordered, badged and its channels cycled — and drafts the
+//! definition of a Provider the user writes by hand, judged as the Server
+//! judges one. A draft holds `env` values for the form editing it, and tells
+//! them to no `Debug` output.
+
+use std::{borrow::Cow, fmt};
 
 use shaman_protocol::{
-    AcpPermissions, AcpProviderPin, ApprovalPosture, EffectiveSettings, NATIVE_PROVIDER_IDS,
+    AcpChannel, AcpEnv, AcpLaunch, AcpLaunchOutline, AcpPermissions, AcpProviderPin,
+    ApprovalPosture, EffectiveSettings, ManualAcpProvider, NATIVE_PROVIDER_IDS,
     ProviderCatalogStatus, ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind,
-    ProviderSource, RegistryInstall, RegistryUpdate, SettingMutation,
+    ProviderSource, RegistryCatalog, RegistryCatalogEntry, RegistryInstall, RegistryUpdate,
+    SettingMutation,
     settings::{SCHEMA, SettingDescriptor, keys, provider_enablement, provider_settings},
 };
 
@@ -38,7 +48,12 @@ impl ProviderGroup {
     }
 }
 
-/// The group `entry` stands in.
+/// The group `entry` stands in. Its source alone decides, not its kind: only
+/// an ACP Provider is ever found on this machine, a Native Provider's source
+/// being Native, and an entry of a kind this build does not know that was
+/// found here is left alone until turned on like any other (ADR-0091), so a
+/// kind check would say nothing more and could only let such an entry run
+/// unchosen.
 pub fn group_of(entry: &ProviderInventoryEntry) -> ProviderGroup {
     if entry.source == ProviderSource::AutoDetected && !entry.enabled {
         ProviderGroup::Detected
@@ -531,6 +546,361 @@ pub fn draining_note(draining_sessions: u32) -> Option<String> {
     }
 }
 
+// What follows is beyond what a list of Providers reads: the composition both
+// TUI surfaces list, the ACP Registry as a browser reads it, and a definition
+// by hand as a form drafts it.
+
+/// Every Provider a list shows, each beside its group, in order: every Native
+/// Provider this build's schema gives an Enablement, whether or not an
+/// inventory has been heard — so one turned off, or a Server not yet asked,
+/// still offers it — then every ACP Provider the inventory tells, the
+/// configured before those only detected.
+pub fn listed_with_natives(
+    inventory: Option<&ProviderInventory>,
+) -> Vec<(Cow<'_, ProviderInventoryEntry>, ProviderGroup)> {
+    let listed = inventory.map(listed).unwrap_or_default();
+    let natives = NATIVE_PROVIDER_IDS
+        .iter()
+        .filter(|id| provider_enablement(&ProviderId::new(**id)).is_some())
+        .map(|id| {
+            let told = listed
+                .configured
+                .iter()
+                .find(|entry| entry.id.as_str() == *id);
+            let entry = told.map_or_else(
+                || Cow::Owned(native_floor_entry(id)),
+                |entry| Cow::Borrowed(*entry),
+            );
+            (entry, ProviderGroup::Configured)
+        })
+        .collect::<Vec<_>>();
+    let acp = listed
+        .in_order()
+        .filter(|entry| !entry.id.is_native())
+        .map(|entry| (Cow::Borrowed(entry), group_of(entry)));
+    natives.into_iter().chain(acp).collect()
+}
+
+/// A Native Provider as a list shows it where no inventory tells of it: on,
+/// as its source has it until the Settings say otherwise, named as Shaman
+/// names it, and nothing known of how it stands.
+pub fn native_floor_entry(id: &str) -> ProviderInventoryEntry {
+    let id = ProviderId::new(id);
+    ProviderInventoryEntry {
+        display_name: crate::providers::name_without_catalog(&id).to_owned(),
+        id,
+        kind: ProviderKind::Native,
+        source: ProviderSource::Native,
+        shadowed: Vec::new(),
+        enabled: true,
+        availability: ProviderCatalogStatus::Disabled,
+        launch: None,
+        registry: None,
+        manual: None,
+    }
+}
+
+/// The Approval Posture after `now` as a reader cycles them, wrapping past
+/// the last; the first for one this build does not know.
+pub fn next_acp_permissions(now: AcpPermissions) -> AcpPermissions {
+    let place = AcpPermissions::ALL
+        .iter()
+        .position(|value| *value == now)
+        .map_or(0, |place| (place + 1) % AcpPermissions::ALL.len());
+    AcpPermissions::ALL[place]
+}
+
+/// What a masked `acp.env` value reads as, however long the value is, so the
+/// mask tells nothing of it.
+pub const MASKED_VALUE: &str = "••••••••";
+
+/// What a read-only surface says starts a Provider: its command and
+/// arguments on one line, an argument holding a space quoted.
+pub fn launch_line(launch: &AcpLaunchOutline) -> String {
+    std::iter::once(launch.command.as_str())
+        .chain(launch.args.iter().map(String::as_str))
+        .map(|word| {
+            if word.is_empty() || word.contains(char::is_whitespace) {
+                format!("\"{word}\"")
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a Provider's details say of the variables laid over its environment:
+/// their names alone, never a value.
+pub fn env_names_line(launch: &AcpLaunchOutline) -> Option<String> {
+    (!launch.env.is_empty()).then(|| launch.env.join(", "))
+}
+
+/// What a Provider's details say of the archive it was installed from, where
+/// its checksum could not be checked.
+pub const UNVERIFIED_CHECKSUM: &str = "unverified checksum";
+
+/// Whether an install from the ACP Registry was downloaded with no digest to
+/// check it against.
+pub fn checksum_unverified(install: &RegistryInstall) -> bool {
+    install.checksum_verified == Some(false)
+}
+
+/// The ACP Registry's entries a browser lists for `query`, in listing order:
+/// those that run on this machine first, then those that do not, each in the
+/// order the ACP Registry told them. `query` matches a name, an ID or a
+/// description, ignoring case; an empty one matches every entry.
+pub fn browse<'a>(catalog: &'a RegistryCatalog, query: &str) -> Vec<&'a RegistryCatalogEntry> {
+    let query = query.trim().to_lowercase();
+    let matching = catalog
+        .entries
+        .iter()
+        .filter(|entry| query.is_empty() || matches_query(entry, &query));
+    let (supported, unsupported): (Vec<_>, Vec<_>) =
+        matching.partition(|entry| entry.platform_supported);
+    supported.into_iter().chain(unsupported).collect()
+}
+
+/// Whether `entry` matches `query`, already lowercased.
+fn matches_query(entry: &RegistryCatalogEntry, query: &str) -> bool {
+    [
+        entry.name.as_str(),
+        entry.id.as_str(),
+        entry.description.as_str(),
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(query))
+}
+
+/// What a browser badges an entry with, where it is installed already.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryBadge {
+    Installed,
+    UpdateAvailable,
+}
+
+impl RegistryBadge {
+    /// The badge `entry` wears, where any.
+    pub fn of(entry: &RegistryCatalogEntry) -> Option<Self> {
+        let installed = entry.installed_version.as_deref()?;
+        Some(if installed == entry.version {
+            Self::Installed
+        } else {
+            Self::UpdateAvailable
+        })
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Installed => "installed",
+            Self::UpdateAvailable => "update available",
+        }
+    }
+}
+
+/// Why an entry cannot be installed on this machine, as a browser says it.
+pub const UNSUPPORTED_PLATFORM: &str = "Not available for this platform";
+
+/// The channel after `current` among those `entry` offers, wrapping past the
+/// last, or its default where `current` is none it offers.
+pub fn next_channel(
+    entry: &RegistryCatalogEntry,
+    current: Option<AcpChannel>,
+) -> Option<AcpChannel> {
+    let channels = &entry.available_channels;
+    let place = current.and_then(|current| channels.iter().position(|channel| *channel == current));
+    match place {
+        Some(place) => channels.get((place + 1) % channels.len()).copied(),
+        None => entry.default_channel.or_else(|| channels.first().copied()),
+    }
+}
+
+/// How long ago the ACP Registry was read, as an offline banner says it.
+pub fn read_ago(fetched_at_millis: u64, now_millis: u64) -> String {
+    let minutes = now_millis.saturating_sub(fetched_at_millis) / 60_000;
+    let (count, unit) = match minutes {
+        0 => return "just now".to_owned(),
+        1..=59 => (minutes, "minute"),
+        60..=1439 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// One part of a definition by hand, as a form lays it out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManualField {
+    Id,
+    DisplayName,
+    Command,
+    Arguments,
+    Environment,
+}
+
+impl ManualField {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Id => "ID",
+            Self::DisplayName => "Display name",
+            Self::Command => "Command",
+            Self::Arguments => "Arguments",
+            Self::Environment => "Environment",
+        }
+    }
+}
+
+/// Why a draft makes no definition: the field it falls down on, the row of
+/// a list field where it is one, and what is wrong, as a form says it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManualDraftRefusal {
+    pub field: ManualField,
+    /// The row of [`ManualField::Arguments`] or [`ManualField::Environment`]
+    /// at fault, counted from zero among the rows the draft holds.
+    pub row: Option<usize>,
+    pub message: String,
+}
+
+/// A definition by hand as a form edits it: every field as typed, the
+/// arguments one to a row, and the environment one `KEY=VALUE` to a row. A
+/// row left empty is no entry at all. Its `Debug` tells the environment by
+/// its names alone (ADR-0043).
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct ManualDraft {
+    pub id: String,
+    pub display_name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<String>,
+}
+
+impl fmt::Debug for ManualDraft {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ManualDraft")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &env_row_names(&self.env))
+            .finish()
+    }
+}
+
+/// The names `rows`, each one `KEY=VALUE`, set, a row with no `=` yet all
+/// name: what may be told of an environment where its values may not.
+pub fn env_row_names(rows: &[String]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| row.split_once('=').map_or(row.as_str(), |(name, _)| name))
+        .collect()
+}
+
+impl ManualDraft {
+    /// The draft editing the user's definition of `id`.
+    pub fn editing(id: &ProviderId, definition: &ManualAcpProvider) -> Self {
+        Self {
+            id: id.as_str().to_owned(),
+            display_name: definition.display_name.clone().unwrap_or_default(),
+            command: definition.acp.command.clone(),
+            args: definition.acp.args.clone(),
+            env: definition
+                .acp
+                .env
+                .variables()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect(),
+        }
+    }
+
+    /// The Provider and definition this draft makes, or why it makes none.
+    /// The ID is judged as an ACP Provider's, and the launch by the rules the
+    /// Server holds a definition to, so a draft this accepts is refused by
+    /// the Server only for what this machine alone can tell.
+    pub fn definition(&self) -> Result<(ProviderId, ManualAcpProvider), ManualDraftRefusal> {
+        let refuse = |field, row, message: String| ManualDraftRefusal {
+            field,
+            row,
+            message,
+        };
+        let id = self.id.trim();
+        if let Some(refusal) = ProviderId::acp_refusal(id) {
+            return Err(refuse(
+                ManualField::Id,
+                None,
+                format!("Not a usable ID: {refusal}"),
+            ));
+        }
+        let args = rows_of(&self.args);
+        let mut env = std::collections::BTreeMap::new();
+        for (row, entry) in self.env.iter().enumerate() {
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((name, value)) = entry.split_once('=') else {
+                return Err(refuse(
+                    ManualField::Environment,
+                    Some(row),
+                    "Write each variable as KEY=VALUE".to_owned(),
+                ));
+            };
+            if env.insert(name.to_owned(), value.to_owned()).is_some() {
+                return Err(refuse(
+                    ManualField::Environment,
+                    Some(row),
+                    format!("{name} is set twice"),
+                ));
+            }
+        }
+        let acp = AcpLaunch {
+            command: self.command.trim().to_owned(),
+            args: args.iter().map(|(_, arg)| (*arg).to_owned()).collect(),
+            env: AcpEnv::new(env),
+        };
+        if let Some(refusal) = acp.refusal() {
+            use shaman_protocol::AcpLaunchRefusal as Refusal;
+            let (field, row) = match &refusal {
+                Refusal::EmptyCommand | Refusal::CommandBreaksALine | Refusal::RelativeCommand => {
+                    (ManualField::Command, None)
+                }
+                Refusal::ArgumentBreaksALine { place } => (
+                    ManualField::Arguments,
+                    args.get(place - 1).map(|(row, _)| *row),
+                ),
+                Refusal::EmptyEnvName { .. }
+                | Refusal::EnvNameMalformed { .. }
+                | Refusal::EnvValueHoldsNul { .. } => (ManualField::Environment, None),
+            };
+            return Err(refuse(field, row, format!("Not usable: {refusal}")));
+        }
+        let display_name = self.display_name.trim();
+        Ok((
+            ProviderId::new(id),
+            ManualAcpProvider {
+                display_name: (!display_name.is_empty()).then(|| display_name.to_owned()),
+                acp,
+            },
+        ))
+    }
+}
+
+/// The rows of a list field that hold an entry, each beside the row it is.
+fn rows_of(rows: &[String]) -> Vec<(usize, &str)> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, row)| !row.is_empty())
+        .map(|(row, entry)| (row, entry.as_str()))
+        .collect()
+}
+
+/// An environment row as a form shows it while values are masked: its name
+/// and the mask in place of its value. A row with no `=` yet is all name.
+pub fn masked_env_row(row: &str) -> String {
+    match row.split_once('=') {
+        Some((name, _)) => format!("{name}={MASKED_VALUE}"),
+        None => row.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use shaman_protocol::{AcpChannel, AcpLaunchOutline, ProviderUnavailability, RegistryInstall};
@@ -816,5 +1186,225 @@ mod tests {
             draining_note(3).as_deref(),
             Some("3 working sessions finish their turn on the provider as it was.")
         );
+    }
+
+    fn catalog_entry(id: &str, supported: bool) -> RegistryCatalogEntry {
+        RegistryCatalogEntry {
+            id: ProviderId::new(id),
+            name: format!("{id} agent"),
+            version: "1.0.0".to_owned(),
+            description: format!("The {id} ACP adapter"),
+            website: None,
+            repository: None,
+            available_channels: if supported {
+                vec![AcpChannel::Binary, AcpChannel::Npx]
+            } else {
+                Vec::new()
+            },
+            default_channel: supported.then_some(AcpChannel::Binary),
+            platform_supported: supported,
+            quarantine_reason: None,
+            installed_version: None,
+            checksum_published: None,
+        }
+    }
+
+    #[test]
+    fn a_launch_names_its_env_by_names_alone_and_quotes_a_spaced_argument() {
+        let launch = AcpLaunchOutline {
+            command: "agy".to_owned(),
+            args: vec!["acp".to_owned(), "two words".to_owned()],
+            env: vec!["TOKEN".to_owned(), "REGION".to_owned()],
+        };
+        assert_eq!(launch_line(&launch), "agy acp \"two words\"");
+        assert_eq!(env_names_line(&launch).as_deref(), Some("TOKEN, REGION"));
+    }
+
+    #[test]
+    fn a_browser_lists_what_runs_here_first_and_searches_name_id_and_description() {
+        let catalog = RegistryCatalog {
+            entries: vec![
+                catalog_entry("alpha", false),
+                catalog_entry("beta", true),
+                catalog_entry("gamma", true),
+            ],
+            stale: false,
+            fetched_at_millis: 0,
+        };
+        let ids = |entries: Vec<&RegistryCatalogEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(browse(&catalog, "")), ["beta", "gamma", "alpha"]);
+        assert_eq!(ids(browse(&catalog, "GAMMA")), ["gamma"]);
+        assert_eq!(ids(browse(&catalog, "adapter")).len(), 3);
+        assert!(browse(&catalog, "nothing like it").is_empty());
+    }
+
+    #[test]
+    fn an_installed_entry_wears_a_badge_and_channels_cycle_from_the_default() {
+        let mut entry = catalog_entry("beta", true);
+        assert_eq!(RegistryBadge::of(&entry), None);
+        entry.installed_version = Some("1.0.0".to_owned());
+        assert_eq!(RegistryBadge::of(&entry), Some(RegistryBadge::Installed));
+        entry.installed_version = Some("0.9.0".to_owned());
+        assert_eq!(
+            RegistryBadge::of(&entry),
+            Some(RegistryBadge::UpdateAvailable)
+        );
+
+        assert_eq!(next_channel(&entry, None), Some(AcpChannel::Binary));
+        assert_eq!(
+            next_channel(&entry, Some(AcpChannel::Binary)),
+            Some(AcpChannel::Npx)
+        );
+        assert_eq!(
+            next_channel(&entry, Some(AcpChannel::Npx)),
+            Some(AcpChannel::Binary)
+        );
+    }
+
+    #[test]
+    fn how_long_ago_the_registry_was_read() {
+        assert_eq!(read_ago(0, 30_000), "just now");
+        assert_eq!(read_ago(0, 60_000), "1 minute ago");
+        assert_eq!(read_ago(0, 3 * 3_600_000), "3 hours ago");
+        assert_eq!(read_ago(0, 2 * 86_400_000), "2 days ago");
+    }
+
+    #[test]
+    fn a_draft_makes_a_definition_dropping_empty_rows_and_naming_the_field_at_fault() {
+        let draft = ManualDraft {
+            id: "my-acp".to_owned(),
+            display_name: " ".to_owned(),
+            command: "my-acp".to_owned(),
+            args: vec!["--acp".to_owned(), String::new()],
+            env: vec!["TOKEN=a=b".to_owned(), String::new()],
+        };
+        let (id, definition) = draft.definition().unwrap();
+        assert_eq!(id.as_str(), "my-acp");
+        assert_eq!(definition.display_name, None);
+        assert_eq!(definition.acp.args, ["--acp"]);
+        assert_eq!(
+            definition.acp.env.variables().collect::<Vec<_>>(),
+            [("TOKEN", "a=b")]
+        );
+        assert_eq!(ManualDraft::editing(&id, &definition).env, ["TOKEN=a=b"]);
+
+        let field = |draft: ManualDraft| draft.definition().unwrap_err();
+        assert_eq!(
+            field(ManualDraft {
+                id: "Codex".to_owned(),
+                ..draft.clone()
+            })
+            .field,
+            ManualField::Id
+        );
+        assert_eq!(
+            field(ManualDraft {
+                id: "codex".to_owned(),
+                ..draft.clone()
+            })
+            .field,
+            ManualField::Id
+        );
+        assert_eq!(
+            field(ManualDraft {
+                command: "./my-acp".to_owned(),
+                ..draft.clone()
+            })
+            .field,
+            ManualField::Command
+        );
+        let refusal = field(ManualDraft {
+            env: vec![String::new(), "TOKEN".to_owned()],
+            ..draft.clone()
+        });
+        assert_eq!(
+            (refusal.field, refusal.row),
+            (ManualField::Environment, Some(1))
+        );
+        let refusal = field(ManualDraft {
+            args: vec![String::new(), "a\nb".to_owned()],
+            ..draft
+        });
+        assert_eq!(
+            (refusal.field, refusal.row),
+            (ManualField::Arguments, Some(1))
+        );
+    }
+
+    #[test]
+    fn a_masked_row_keeps_its_name_and_hides_its_value_whatever_its_length() {
+        assert_eq!(masked_env_row("TOKEN=x"), "TOKEN=••••••••");
+        assert_eq!(
+            masked_env_row("TOKEN=a-much-longer-secret"),
+            "TOKEN=••••••••"
+        );
+        assert_eq!(masked_env_row("TOK"), "TOK");
+    }
+
+    #[test]
+    fn a_list_offers_every_native_provider_with_or_without_an_inventory() {
+        let ids = |listed: Vec<(Cow<'_, ProviderInventoryEntry>, ProviderGroup)>| {
+            listed
+                .into_iter()
+                .map(|(entry, group)| (entry.id.as_str().to_owned(), group))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(listed_with_natives(None)),
+            [
+                ("codex".to_owned(), ProviderGroup::Configured),
+                ("copilot".to_owned(), ProviderGroup::Configured),
+                ("claude".to_owned(), ProviderGroup::Configured),
+            ]
+        );
+        let inventory = ProviderInventory {
+            providers: vec![
+                acp("goose", ProviderSource::AutoDetected),
+                native("claude"),
+                acp("zed", ProviderSource::Manual),
+            ],
+        };
+        assert_eq!(
+            ids(listed_with_natives(Some(&inventory))),
+            [
+                ("codex".to_owned(), ProviderGroup::Configured),
+                ("copilot".to_owned(), ProviderGroup::Configured),
+                ("claude".to_owned(), ProviderGroup::Configured),
+                ("zed".to_owned(), ProviderGroup::Configured),
+                ("goose".to_owned(), ProviderGroup::Detected),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_approval_posture_cycles_and_wraps() {
+        assert_eq!(
+            next_acp_permissions(AcpPermissions::Ask),
+            AcpPermissions::DontAsk
+        );
+        assert_eq!(
+            next_acp_permissions(AcpPermissions::AllowAll),
+            AcpPermissions::Ask
+        );
+        assert_eq!(
+            next_acp_permissions(AcpPermissions::Unknown),
+            AcpPermissions::Ask
+        );
+    }
+
+    #[test]
+    fn a_drafts_debug_names_its_variables_and_tells_no_value() {
+        let draft = ManualDraft {
+            env: vec!["TOKEN=hunter2".to_owned(), "PARTIAL".to_owned()],
+            ..ManualDraft::default()
+        };
+        let told = format!("{draft:?}");
+        assert!(told.contains("TOKEN") && told.contains("PARTIAL"), "{told}");
+        assert!(!told.contains("hunter2"), "{told}");
     }
 }
