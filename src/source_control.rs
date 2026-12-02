@@ -75,6 +75,48 @@ pub enum PreparationCheckpoint {
 pub(crate) const NOT_IN_A_REPOSITORY: &str =
     "A new Worktree can only be made in a Repository, and this directory is not in one";
 
+/// What stands for the Worktree a name addresses in a Repository, as an Agent
+/// naming one outright for a brokered Subagent finds it: the location
+/// `<name>` beneath the managed container, and the branch a Managed Worktree
+/// of that name takes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NamedCheckout {
+    /// Nothing holds the name: a new Managed Worktree is to be made as this
+    /// plan says, on the branch the name takes, from the commit the source
+    /// stands at.
+    Absent(Box<crate::protocol::PreparedCheckout>),
+    /// A Worktree of the Repository stands at the location, rooted there,
+    /// whoever made it.
+    Standing(PathBuf),
+    /// Nothing stands at the location but the branch the name takes survives,
+    /// checked out nowhere else: the Worktree this association names is to be
+    /// recovered there from that branch's tip.
+    Retained(crate::protocol::CheckoutAssociation),
+}
+
+/// Why a name addresses no Worktree that may be made, shared or recovered.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NamedCheckoutRefusal {
+    /// Something stands at the location that is not a Worktree of the
+    /// Repository.
+    NotAWorktree { location: PathBuf },
+    /// The branch the name takes is checked out in the Worktree at `at`, and
+    /// Git checks a branch out in only one at once.
+    CheckedOutElsewhere {
+        branch: String,
+        location: PathBuf,
+        at: PathBuf,
+    },
+    /// Git would refuse the branch the name takes beside `existing`, which
+    /// differs from it only in case or clashes with it as a directory.
+    BranchConflict { branch: String, existing: String },
+    /// An unfinished preparation of a Managed Worktree means to make its
+    /// Worktree at the location.
+    Reserved { location: PathBuf },
+    /// Anything else, in the source control system's own words.
+    Unavailable(String),
+}
+
 /// Why a Clone of a Repository URL made no Workspace. Nothing the Clone
 /// began is left at its destination, unless removing it failed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -348,6 +390,31 @@ pub trait SourceControl: Send + Sync {
         _reserved: &[PathBuf],
     ) -> Result<crate::protocol::PreparedCheckout, String> {
         Err("Working-copy creation is unsupported".to_owned())
+    }
+    /// Find what stands for the Worktree `name` addresses in `source`'s
+    /// Repository, a name given outright and already shaped by
+    /// [`naming::name_fragment`], which is never numbered: the location
+    /// `name` beneath the managed container, and the branch a Managed
+    /// Worktree called `name` takes there. A Worktree of the Repository
+    /// standing at the location is found whatever it stands at. Where nothing
+    /// stands there, the branch is found retained, or else a plan is made
+    /// for a new Managed Worktree from the commit `source` stands at, as
+    /// [`SourceControl::plan_checkout`] makes one under the identity `id`.
+    /// Nothing is made or changed here.
+    ///
+    /// Refused for anything else at the location, a location `reserved` by
+    /// another stored preparation, the branch checked out in another
+    /// Worktree, and a branch Git would refuse beside the existing ones.
+    async fn find_named_checkout(
+        &self,
+        _id: crate::protocol::PreparationId,
+        _source: &ResolvedWorkspace,
+        _name: &str,
+        _reserved: &[PathBuf],
+    ) -> Result<NamedCheckout, NamedCheckoutRefusal> {
+        Err(NamedCheckoutRefusal::Unavailable(
+            "Working-copy creation is unsupported".to_owned(),
+        ))
     }
     async fn prepare_checkout(
         &self,

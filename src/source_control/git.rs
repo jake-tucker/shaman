@@ -13,11 +13,14 @@ use tokio::process::Command;
 mod branches;
 mod cloning;
 mod executable;
+mod named;
 mod on_disk;
+mod planning;
 mod preparation;
 mod recovery;
 mod removal;
 pub(super) use on_disk::listed_source_control;
+use planning::managed_root;
 
 /// How many listed Worktree roots discovery has Git confirm at once.
 const CONCURRENT_ROOT_CONFIRMATIONS: usize = 8;
@@ -119,6 +122,27 @@ impl Default for GitSourceControl {
     }
 }
 impl GitSourceControl {
+    /// Every Worktree the Repository's metadata names, with what each stands
+    /// at, read from disk where it can be and by one `worktree list` where it
+    /// cannot.
+    async fn worktree_entries(&self, repository: &Repository) -> Result<Vec<Entry>, String> {
+        if let Some(entries) = self.on_disk.worktrees(&repository.metadata_directory) {
+            return Ok(entries);
+        }
+        let output = self
+            .command(
+                &repository.metadata_directory,
+                &["worktree", "list", "--porcelain", "-z"],
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(format!(
+                "Git Worktree listing failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(parse_worktrees(&output.stdout))
+    }
     async fn observe_checkout(
         &self,
         checkout: &CheckoutAssociation,
@@ -612,94 +636,33 @@ impl SourceControl for GitSourceControl {
             .repository
             .as_deref()
             .ok_or("A Repository is required")?;
-        let root = match &repository.location {
-            RepositoryLocation::Main { root } | RepositoryLocation::Bare { root } => root,
-            RepositoryLocation::UnknownMain => {
-                return Err("Managed creation requires the main checkout location".to_owned());
-            }
-            RepositoryLocation::Unknown => {
-                return Err("Managed creation requires the main checkout location".to_owned());
-            }
-        };
-        let source_path = source
-            .execution_directory
-            .as_ref()
-            .map(|d| d.path.as_path())
-            .unwrap_or(root);
-        if self.common(source_path).await?.as_ref() != Some(&repository.metadata_directory) {
-            return Err("The source checkout no longer belongs to this Repository".to_owned());
-        }
-        let ownership_ref = format!("refs/shaman/preparations/{}", id.0.simple());
-        if self
-            .text(
-                &repository.metadata_directory,
-                &["rev-parse", "--verify", &ownership_ref],
-            )
-            .await?
-            .is_some()
-        {
-            return Err(
-                "Worktree preparation identity was already used; retry Session creation with the original Prompt"
-                    .to_owned(),
-            );
-        }
-        // Capture the commit and exact symbolic source together. In particular,
-        // never rediscover a branch by looking for another ref at the same commit:
-        // several branches may legitimately share it.
-        let source_reference = self
-            .text(source_path, &["symbolic-ref", "--quiet", "HEAD"])
-            .await?;
-        let source_branch = source_reference
-            .as_deref()
-            .and_then(|reference| reference.strip_prefix("refs/heads/"))
-            .map(str::to_owned);
-        let commit = self
-            .text(source_path, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .await?
-            .ok_or("A usable local source commit is required; this Repository may be unborn")?;
-        let confirmed_reference = self
-            .text(source_path, &["symbolic-ref", "--quiet", "HEAD"])
-            .await?;
-        let confirmed_commit = self
-            .text(source_path, &["rev-parse", "--verify", "HEAD^{commit}"])
-            .await?;
-        if confirmed_reference != source_reference || confirmed_commit.as_deref() != Some(&commit) {
-            return Err("The source checkout changed while its Worktree was being planned; retry preparation".into());
-        }
-        let branches = self.branch_names(source_path).await?;
+        let root = managed_root(repository)?;
+        let source_path = self.source_path(source, repository, root).await?;
+        let captured = self.capture_source(id, repository, source_path).await?;
         for name in super::naming::numbered(name) {
-            let branch = branches::managed_branch(&branches, &name);
+            let branch = branches::managed_branch(&captured.branches, &name);
             let destination = root.join(MANAGED_WORKTREE_DIRECTORY).join(&name);
             // Whatever holds a name keeps it: an occupied location (even a
             // dangling link), a branch Git would refuse this one beside, or
             // another stored intention's plan.
             if std::fs::symlink_metadata(&destination).is_ok()
                 || reserved.contains(&destination)
-                || !branches::branch_available(&branches, &branch)
+                || !branches::branch_available(&captured.branches, &branch)
             {
                 continue;
             }
-            return Ok(PreparedCheckout {
-                id,
-                persisted_at: SessionTimestamp::now(),
-                source: ExecutionDirectory {
-                    path: source_path.to_owned(),
-                },
-                repository: repository.clone(),
-                destination: ExecutionDirectory { path: destination },
-                plan: CheckoutPreparationPlan::Git {
-                    branch,
-                    source_commit: commit,
-                    source_branch,
-                },
-                checkout_created: false,
-                ready: false,
-                intended_session: SessionId::new(),
-                admitted_session: None,
-                for_move: false,
-            });
+            return Ok(captured.plan(id, repository, destination, branch));
         }
         Err("Could not allocate a unique managed Worktree name".to_owned())
+    }
+    async fn find_named_checkout(
+        &self,
+        id: PreparationId,
+        source: &ResolvedWorkspace,
+        name: &str,
+        reserved: &[PathBuf],
+    ) -> Result<super::NamedCheckout, super::NamedCheckoutRefusal> {
+        self.find_named(id, source, name, reserved).await
     }
     async fn inspect_removal(
         &self,
@@ -993,24 +956,7 @@ impl SourceControl for GitSourceControl {
         &self,
         repository: &Repository,
     ) -> Result<Vec<CheckoutAssociation>, String> {
-        let entries = match self.on_disk.worktrees(&repository.metadata_directory) {
-            Some(entries) => entries,
-            None => {
-                let output = self
-                    .command(
-                        &repository.metadata_directory,
-                        &["worktree", "list", "--porcelain", "-z"],
-                    )
-                    .await?;
-                if !output.status.success() {
-                    return Err(format!(
-                        "Git Worktree listing failed: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ));
-                }
-                parse_worktrees(&output.stdout)
-            }
-        };
+        let entries = self.worktree_entries(repository).await?;
         // Separate metadata layouts report the metadata directory as the main
         // Worktree. Only a main root the Repository already names is a root;
         // anything else in that position is a label, never a working copy.

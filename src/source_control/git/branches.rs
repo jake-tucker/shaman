@@ -42,15 +42,23 @@ pub(super) fn managed_branch(existing: &[String], name: &str) -> String {
     }
 }
 
-/// Whether `branch` may be created beside the `existing` branches. Git refuses
-/// a branch whose name another uses as a directory (`feature/fix` beside
-/// `feature/fix/old`) or that needs an existing branch to be one (`feature/fix/old`
-/// beside `feature/fix`), and on a case-insensitive filesystem a loose ref that
-/// differs only in case is the same file. All of them count as taken on every
-/// platform, so a name never depends on where its Repository happens to live.
+/// Whether `branch` may be created beside the `existing` branches: whether
+/// none of them [`conflicting`] holds it.
 pub(super) fn branch_available(existing: &[String], branch: &str) -> bool {
+    conflicting(existing, branch).is_none()
+}
+
+/// The first of the `existing` branches Git would refuse `branch` beside. Git
+/// refuses a branch whose name another uses as a directory (`feature/fix`
+/// beside `feature/fix/old`) or that needs an existing branch to be one
+/// (`feature/fix/old` beside `feature/fix`), and on a case-insensitive
+/// filesystem a loose ref that differs only in case is the same file. All of
+/// them count as taken on every platform, so a name never depends on where
+/// its Repository happens to live. `branch` itself, spelled exactly, holds it
+/// too.
+pub(super) fn conflicting<'a>(existing: &'a [String], branch: &str) -> Option<&'a String> {
     let wanted = branch.to_lowercase();
-    !existing.iter().any(|name| {
+    existing.iter().find(|name| {
         let name = name.to_lowercase();
         let nested = |outer: &str, inner: &str| {
             inner

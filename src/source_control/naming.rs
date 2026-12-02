@@ -53,6 +53,15 @@ pub fn name_fragment(text: &str) -> String {
     meaningful_fragment(text).unwrap_or_else(|| FALLBACK.to_owned())
 }
 
+/// What `name` would be shaped into, where it is not already that: `None`
+/// for a name that is its own fragment, which is the only kind an Agent may
+/// give a Worktree outright. Nothing given outright is shaped silently, since
+/// two names shaped alike would then address one Worktree unnoticed.
+pub fn unshaped(name: &str) -> Option<String> {
+    let shaped = name_fragment(name);
+    (shaped != name).then_some(shaped)
+}
+
 /// A name a Title derivation proposed, shaped into a fragment exactly as
 /// Prompt text is once any leading `refs/heads/` or [`BRANCH_PREFIX`] it was
 /// spelled with is stripped. Where Prompt text with nothing meaningful left
@@ -222,6 +231,45 @@ mod tests {
                 "{text:?}"
             );
             assert!(!name.starts_with('-') && !name.ends_with('-') && !name.contains("--"));
+        }
+    }
+
+    #[test]
+    fn a_name_given_outright_must_already_be_its_own_fragment() {
+        for name in [
+            "impl-936",
+            "work",
+            "fix-parser",
+            "alpha-beta-gamma-delta-epsilon",
+            "supercalifragilisticexpialidocio",
+            "aux-work",
+            "v2-1-release-notes",
+        ] {
+            assert_eq!(unshaped(name), None, "{name:?} is already shaped");
+        }
+        for (name, shaped) in [
+            ("Impl-936", "impl-936"),
+            ("impl_936", "impl-936"),
+            ("impl--936", "impl-936"),
+            ("-impl-936", "impl-936"),
+            ("impl-936-", "impl-936"),
+            ("feature/impl-936", "feature-impl-936"),
+            ("fix-the-parser", "fix-parser"),
+            ("café", "caf"),
+            ("aux", "aux-work"),
+            ("NUL", "nul-work"),
+            (
+                "alpha-beta-gamma-delta-epsilon-zeta",
+                "alpha-beta-gamma-delta-epsilon",
+            ),
+            (
+                "refactor-authentication-middleware",
+                "refactor-authentication",
+            ),
+            ("", "work"),
+            ("please", "work"),
+        ] {
+            assert_eq!(unshaped(name).as_deref(), Some(shaped), "{name:?}");
         }
     }
 
