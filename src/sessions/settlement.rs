@@ -1265,6 +1265,7 @@ mod tests {
                             content: "Survey the seams.".to_owned(),
                             truncated: false,
                         },
+                        location: None,
                     },
                 )
                 .unwrap()

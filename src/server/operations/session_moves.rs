@@ -629,7 +629,7 @@ impl SessionOperations {
     /// standing there is left for the rule for failed preparations, whose
     /// threshold gives whoever made it time to say. Its caller holds the locks
     /// preparation holds.
-    async fn retire_where_nothing_was_made(&self, preparation: &PreparedCheckout) {
+    pub(super) async fn retire_where_nothing_was_made(&self, preparation: &PreparedCheckout) {
         let destination = preparation.destination.path.clone();
         let standing =
             tokio::task::spawn_blocking(move || std::fs::symlink_metadata(destination).is_ok())

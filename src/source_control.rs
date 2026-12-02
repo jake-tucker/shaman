@@ -806,6 +806,56 @@ impl SourceControlService {
             .await?;
         Ok((plan, guard))
     }
+    /// Find what the Worktree `name`, a name given outright, addresses in the
+    /// Repository `source_directory` lies in, as
+    /// [`SourceControl::find_named_checkout`] finds it, under that
+    /// Repository's mutation guard, answered with the Repository as it was
+    /// read then and the guard, for whatever is made or recovered of it to
+    /// be made under it.
+    pub(crate) async fn find_named_worktree(
+        &self,
+        id: crate::protocol::PreparationId,
+        source_directory: &Path,
+        name: &str,
+        reserved: &[PathBuf],
+    ) -> Result<(NamedCheckout, Repository, tokio::sync::OwnedMutexGuard<()>), NamedCheckoutRefusal>
+    {
+        let source = self.resolve(source_directory, None).await;
+        let repository = source
+            .workspace
+            .repository
+            .as_ref()
+            .ok_or_else(|| NamedCheckoutRefusal::Unavailable(NOT_IN_A_REPOSITORY.to_owned()))?;
+        let guard = self.mutation_guard(&repository.id).await;
+        let current = self
+            .resolve(source_directory, Some(&source.workspace))
+            .await;
+        let Some(current_repository) = current
+            .workspace
+            .repository
+            .as_deref()
+            .filter(|current| current.id == repository.id)
+        else {
+            return Err(NamedCheckoutRefusal::Unavailable(
+                "Source Repository changed during preparation".to_owned(),
+            ));
+        };
+        let found = self
+            .adapter
+            .find_named_checkout(id, &current, name, reserved)
+            .await?;
+        Ok((found, current_repository.clone(), guard))
+    }
+    /// Recover the linked Worktree `checkout` names in `repository` where it
+    /// has gone, as a Turn about to work there recovers one, its caller
+    /// holding the Repository's mutation guard.
+    pub(crate) async fn recover_checkout(
+        &self,
+        repository: &Repository,
+        checkout: &crate::protocol::CheckoutAssociation,
+    ) -> Result<crate::protocol::CheckoutRecovery, String> {
+        self.adapter.recover_checkout(repository, checkout).await
+    }
     pub(crate) async fn prepare_checkout(
         &self,
         plan: &crate::protocol::PreparedCheckout,

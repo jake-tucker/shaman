@@ -92,6 +92,7 @@ impl SessionStore {
                 approval_posture,
                 delegation,
                 route: SubagentRoute::Native(identity),
+                location: None,
             },
         ))
     }
@@ -312,6 +313,9 @@ pub(super) struct ChildSession {
     pub(super) approval_posture: Option<SessionApprovalPosture>,
     pub(super) delegation: Option<NormalizedText>,
     pub(super) route: SubagentRoute,
+    /// Where it begins, where not where its parent works: a brokered
+    /// Subagent's, in the Worktree its delegating Agent named for it.
+    pub(super) location: Option<super::brokered::BrokeredLocation>,
 }
 
 /// The row a stretch of a native Subagent's work stands as in the Turn that
@@ -494,17 +498,31 @@ impl SessionStoreState {
                 message_id: message.id,
             })
             .collect();
+        // A Subagent works where its parent does, unless its spawn named
+        // somewhere of its own.
+        let (execution_directory, workspace, checkout) = match child.location {
+            Some(location) => (
+                location.execution_directory,
+                location.workspace,
+                Some(location.checkout),
+            ),
+            None => (
+                parent_session.execution_directory.clone(),
+                parent_session.workspace.clone(),
+                parent_session.checkout.clone(),
+            ),
+        };
         let snapshot = SessionSnapshot {
             title: child.title.clone(),
             icon: None,
             session: Session {
                 pending_move: None,
-                checkout: parent_session.checkout.clone(),
+                checkout,
                 context_fill: None,
                 prompt_cache: None,
                 id: session_id,
-                execution_directory: parent_session.execution_directory.clone(),
-                workspace: parent_session.workspace.clone(),
+                execution_directory,
+                workspace,
                 // A selection a brokered spawn chose was checked against the
                 // Model Catalog as it spawned; a native Subagent's Session
                 // selects nothing and reads as its parent's does.

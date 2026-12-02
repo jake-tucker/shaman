@@ -87,6 +87,7 @@ mod registry_installs;
 mod remote_entries;
 mod session_moves;
 mod settings;
+mod subagent_worktrees;
 mod workspace_listings;
 mod workspaces;
 
@@ -104,6 +105,7 @@ pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_entries::RemoteWatches;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
+pub(crate) use subagent_worktrees::{SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome};
 pub(crate) use workspaces::DescriptionRefusal;
 
 /// What a Sidekick is told, and a Client's reader would be, of an act it sent

@@ -122,13 +122,19 @@ impl Default for GitSourceControl {
     }
 }
 impl GitSourceControl {
-    /// Every Worktree the Repository's metadata names, with what each stands
-    /// at, read from disk where it can be and by one `worktree list` where it
-    /// cannot.
+    /// Every Worktree the Repository's metadata names, read from disk where it
+    /// can be and by one `worktree list` where it cannot. What each stands at
+    /// is read only by the latter; see [`Self::listed_worktrees`].
     async fn worktree_entries(&self, repository: &Repository) -> Result<Vec<Entry>, String> {
-        if let Some(entries) = self.on_disk.worktrees(&repository.metadata_directory) {
-            return Ok(entries);
+        match self.on_disk.worktrees(&repository.metadata_directory) {
+            Some(entries) => Ok(entries),
+            None => self.listed_worktrees(repository).await,
         }
+    }
+
+    /// Every Worktree the Repository's metadata names, with the branch or
+    /// commit each stands at, as one `worktree list` names them.
+    async fn listed_worktrees(&self, repository: &Repository) -> Result<Vec<Entry>, String> {
         let output = self
             .command(
                 &repository.metadata_directory,

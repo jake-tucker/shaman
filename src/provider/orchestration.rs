@@ -59,7 +59,7 @@ use crate::protocol::{
     SessionId, SessionTimestamp, SettingsSnapshot, SkillPromptDelivery, TurnId, TurnStatus,
 };
 use crate::sessions::{
-    ApprovalPostureUpdate, BrokeredSpawn, BrokeredSpawnCap, BrokeredSpawnError,
+    ApprovalPostureUpdate, BrokeredLocation, BrokeredSpawn, BrokeredSpawnCap, BrokeredSpawnError,
     CompactSessionError, DelegatingAgent, DeliveredDelegation, DeliveredTurn, DeliveredTurnStatus,
     IdleStretch, InterruptSessionError, InterruptTarget, OpenInterventions, ProviderTurnOutcome,
     ReportContinuation, SessionStore, SteerSupport, StoredSubagent, TrailingCommandOutput,
@@ -295,6 +295,18 @@ pub(crate) struct BrokeredSubagentRequest {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) delegation: String,
+    /// Where it begins, where the delegating Agent named a Worktree for it.
+    pub(crate) location: Option<BrokeredLocation>,
+}
+
+/// What the store refusing a brokered spawn tells the delegating Agent.
+fn spawn_refusal(error: BrokeredSpawnError) -> BrokeredSpawnRefusal {
+    match error {
+        BrokeredSpawnError::Capped(cap) => BrokeredSpawnRefusal::Capped(cap),
+        error => {
+            BrokeredSpawnRefusal::Refused(format!("Shaman could not spawn the Subagent: {error}."))
+        }
+    }
 }
 
 /// Why a brokered spawn was refused, for the Broker to tell the delegating
@@ -1936,23 +1948,7 @@ impl ProviderOrchestrator {
         caller: SessionId,
         request: BrokeredSubagentRequest,
     ) -> Result<SessionId, BrokeredSpawnRefusal> {
-        let provider = request.selection.provider.clone();
-        let runtime = self.registry.runtime(&provider).ok_or_else(|| {
-            BrokeredSpawnRefusal::Refused(format!(
-                "Provider `{provider}` is not hosted by this Shaman server."
-            ))
-        })?;
-        if !self.is_enabled(&provider) {
-            return Err(BrokeredSpawnRefusal::Refused(format!(
-                "Provider `{provider}` is turned off in Shaman's Settings; ask the user to turn \
-                 `provider.{provider}.enabled` back on, or choose another Provider."
-            )));
-        }
-        let delegation = delegation_text(&request.delegation).ok_or_else(|| {
-            BrokeredSpawnRefusal::Refused(
-                "The prompt is empty: say what the Subagent is to do.".to_owned(),
-            )
-        })?;
+        let (runtime, delegation) = self.spawnable(&request)?;
         let delivered = delegation.content.clone();
         let spawned = self
             .sessions
@@ -1963,14 +1959,10 @@ impl ProviderOrchestrator {
                     name: normalize_provider_text(&request.name),
                     description: normalize_provider_text(&request.description),
                     delegation,
+                    location: request.location,
                 },
             )
-            .map_err(|error| match error {
-                BrokeredSpawnError::Capped(cap) => BrokeredSpawnRefusal::Capped(cap),
-                error => BrokeredSpawnRefusal::Refused(format!(
-                    "Shaman could not spawn the Subagent: {error}."
-                )),
-            })?;
+            .map_err(spawn_refusal)?;
         let input = delegated_prompt(&spawned.delegator, &delivered);
         let started = self
             .sessions
@@ -1996,6 +1988,51 @@ impl ProviderOrchestrator {
             );
         }
         Ok(spawned.session_id)
+    }
+
+    /// Why the spawn `request` asks of the Agent of `caller` would be refused
+    /// now, for every reason [`Self::spawn_brokered_subagent`] refuses one,
+    /// without spawning anything: asked before anything is made for the
+    /// spawn, such as the Worktree it names, so a spawn bound to be refused
+    /// leaves nothing behind.
+    pub(crate) fn brokered_spawn_refusal(
+        &self,
+        caller: SessionId,
+        request: &BrokeredSubagentRequest,
+    ) -> Option<BrokeredSpawnRefusal> {
+        if let Err(refusal) = self.spawnable(request) {
+            return Some(refusal);
+        }
+        self.sessions
+            .brokered_spawn_refusal(caller)
+            .map(spawn_refusal)
+    }
+
+    /// The runtime the spawn `request` runs on and the Delegation it
+    /// delivers, or why neither may be had: a Provider this server does not
+    /// host or the user has turned off, or an empty Delegation.
+    fn spawnable(
+        &self,
+        request: &BrokeredSubagentRequest,
+    ) -> Result<(Arc<dyn ProviderRuntime>, NormalizedText), BrokeredSpawnRefusal> {
+        let provider = &request.selection.provider;
+        let runtime = self.registry.runtime(provider).ok_or_else(|| {
+            BrokeredSpawnRefusal::Refused(format!(
+                "Provider `{provider}` is not hosted by this Shaman server."
+            ))
+        })?;
+        if !self.is_enabled(provider) {
+            return Err(BrokeredSpawnRefusal::Refused(format!(
+                "Provider `{provider}` is turned off in Shaman's Settings; ask the user to turn \
+                 `provider.{provider}.enabled` back on, or choose another Provider."
+            )));
+        }
+        let delegation = delegation_text(&request.delegation).ok_or_else(|| {
+            BrokeredSpawnRefusal::Refused(
+                "The prompt is empty: say what the Subagent is to do.".to_owned(),
+            )
+        })?;
+        Ok((runtime, delegation))
     }
 
     /// Settles a Prompt's Turn as failed before it ever reaches a Provider, and
@@ -8774,6 +8811,7 @@ running 1 test",
                     name: "Researcher".to_owned(),
                     description: "Survey the seams".to_owned(),
                     delegation: delegation_text("Survey the seams.").expect("a Delegation"),
+                    location: None,
                 },
             )
             .expect("the native Subagent spawns through the Broker");

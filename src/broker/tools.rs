@@ -22,6 +22,7 @@ mod session_listing;
 mod session_moves;
 mod session_reading;
 mod settings;
+mod subagent_spawns;
 mod workspaces;
 
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
@@ -48,7 +49,7 @@ use crate::{
     },
     provider::{
         BrokeredDelivery, BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop,
-        BrokeredSubagentRequest, ProviderOrchestrator, ProviderSubagentId,
+        ProviderOrchestrator, ProviderSubagentId,
     },
     server::operations::SessionOperations,
     sessions::{BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, SessionStore},
@@ -435,6 +436,14 @@ impl BrokerTool {
                         "description": "Everything the Subagent needs to do the work; it sees \
                             none of your conversation.",
                     },
+                    "worktree": {
+                        "type": "string",
+                        "description": "Optionally, the name of a Worktree of your Repository \
+                            for the Subagent to work in, at its root: lowercase words joined \
+                            by hyphens, at most five words and 32 characters. Shaman makes \
+                            it, or reuses or recovers the one of that name. Left out, the \
+                            Subagent works where you do.",
+                    },
                 },
                 "required": ["provider", "model", "name", "description", "prompt"],
                 "additionalProperties": false,
@@ -626,15 +635,28 @@ them; \"options\", an object from Model Option id to a choice id for a \
 left out takes the Model's default; \"name\", a short name for the Subagent, \
 such as the kind of work it does; \"description\", a few words on what it is \
 asked to do, which titles its Session; and \"prompt\", everything it needs to \
-do the work, since it sees none of your conversation. By default the Subagent \
-works in the same directory and checkout as you. Answers with JSON of the \
-shape {\"session_id\": \"...\"}, the id of the Subagent's own Session. The \
+do the work, since it sees none of your conversation. Optionally \
+\"worktree\", the name of a Worktree of your Repository for the Subagent to \
+work in, at its root. Given, Shaman makes it now on a new branch from the \
+commit your HEAD stands at, without your uncommitted changes, unless a \
+Worktree of that name stands already, which the Subagent then shares as it \
+stands, uncommitted changes and all, or its branch survives without one, which \
+Shaman checks out there again. A name is lowercase words joined by hyphens, at \
+most five words and 32 characters; another is refused, naming the shape it \
+would take. Left out, the Subagent works in the same directory and checkout as \
+you. Answers with JSON of the shape {\"session_id\": \"...\"}, the id of the \
+Subagent's own Session, and, given \"worktree\", \"worktree\": {\"name\": \
+\"...\", \"directory\": \"...\", \"branch\": \"...\", \"outcome\": \"...\"}: \
+\"outcome\" is \"created\", \"reused\" or \"recovered\", and \"branch\" is \
+null where the Worktree stands at no branch. If you meant a fresh Worktree and \
+\"outcome\" is not \"created\", the name was taken, so choose another. The \
 Subagent stands as a row in your Transcript while it works and once it \
 settles. A Provider that is turned off or cannot be used now, a Model it does \
 not offer, or an option value the Model does not take is refused, saying what \
 was wrong. So is a spawn that would pass the user's limits on how deep \
 Subagents spawned this way nest or how many work at once beneath the top-level \
-Session; it is never queued.";
+Session; it is never queued. A \"worktree\" is refused where you work outside \
+a Repository, and where its branch is checked out elsewhere, saying where.";
 
 const READ_SUBAGENT_DESCRIPTION: &str = "\
 Read how a Subagent spawned with spawn_subagent is doing — one you spawned, or \
@@ -837,28 +859,7 @@ impl BrokerTools {
                         .expect("a Provider listing always serializes"),
                 )
             }
-            BrokerTool::SpawnSubagent => {
-                let spawn = SpawnArguments::read(&call.arguments)?;
-                let selection = requested_selection(
-                    &self.model_catalog.known().await,
-                    &spawn.provider,
-                    &spawn.model,
-                    &spawn.options,
-                )?;
-                let session_id = self
-                    .providers
-                    .spawn_brokered_subagent(
-                        call.caller.session_id(),
-                        BrokeredSubagentRequest {
-                            selection,
-                            name: spawn.name,
-                            description: spawn.description,
-                            delegation: spawn.prompt,
-                        },
-                    )
-                    .map_err(spawn_refusal)?;
-                Ok(json!({ "session_id": session_id }))
-            }
+            BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call),
             BrokerTool::SendToSubagent => {
                 let send = SendArguments::read(&call.arguments)?;
@@ -1437,16 +1438,21 @@ struct SpawnArguments {
     name: String,
     description: String,
     prompt: String,
+    /// The Worktree of the caller's Repository the Subagent is to begin in,
+    /// by a name already shaped as every Managed Worktree's is; `None` to
+    /// begin where the caller works.
+    worktree: Option<String>,
 }
 
 impl SpawnArguments {
-    const TAKES: [&'static str; 6] = [
+    const TAKES: [&'static str; 7] = [
         "provider",
         "model",
         "options",
         "name",
         "description",
         "prompt",
+        "worktree",
     ];
 
     fn read(arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
@@ -1469,6 +1475,15 @@ impl SpawnArguments {
                 ));
             }
         };
+        let worktree = match arguments.get("worktree") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => Some(worktree_name(name)?),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "spawn_subagent's `worktree` must be a string, the name of a Worktree.",
+                ));
+            }
+        };
         let read = Self {
             provider: text("provider")?,
             model: text("model")?,
@@ -1476,6 +1491,7 @@ impl SpawnArguments {
             name: text("name")?,
             description: text("description")?,
             prompt: text("prompt")?,
+            worktree,
         };
         if read.name.trim().is_empty() {
             return Err(ToolRefusal::new(
@@ -1488,6 +1504,26 @@ impl SpawnArguments {
             ));
         }
         Ok(read)
+    }
+}
+
+/// `name` as a spawn's `worktree`, which must already be the name Shaman would
+/// shape it into, since a name shaped silently could address a Worktree the
+/// Agent never meant: refused otherwise, naming the shape to retry with.
+fn worktree_name(name: &str) -> Result<String, ToolRefusal> {
+    if name.trim().is_empty() {
+        return Err(ToolRefusal::new(
+            "spawn_subagent's `worktree` is empty; name the Worktree, or leave it out for the \
+             Subagent to work where you do.",
+        ));
+    }
+    match crate::source_control::naming::unshaped(name) {
+        None => Ok(name.to_owned()),
+        Some(shaped) => Err(ToolRefusal::new(format!(
+            "spawn_subagent's `worktree` must be a name as Shaman shapes one, lowercase words \
+             joined by hyphens, at most five words and 32 characters, and `{name}` is not; retry \
+             with `{shaped}`. Nothing was spawned."
+        ))),
     }
 }
 
@@ -2731,6 +2767,18 @@ mod tests {
         .expect("every required argument is given");
         assert_eq!(read.options, Map::new(), "options may be left out");
         assert_eq!(read.description, "", "and a description may be empty");
+        assert_eq!(read.worktree, None, "and a Worktree too");
+
+        let read = SpawnArguments::read(&arguments(json!({
+            "provider": "codex",
+            "model": "runs",
+            "name": "Researcher",
+            "description": "",
+            "prompt": "Map the seams.",
+            "worktree": "impl-936",
+        })))
+        .expect("a Worktree may be named");
+        assert_eq!(read.worktree.as_deref(), Some("impl-936"));
 
         for (value, says) in [
             (
@@ -2756,6 +2804,26 @@ mod tests {
             (
                 json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "cwd": "/" }),
                 "takes no argument `cwd`",
+            ),
+            (
+                json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "worktree": 7 }),
+                "`worktree` must be a string",
+            ),
+            (
+                json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "worktree": " " }),
+                "`worktree` is empty",
+            ),
+            (
+                json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "worktree": "Impl-936" }),
+                "`Impl-936` is not; retry with `impl-936`",
+            ),
+            (
+                json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "worktree": "fix-the-parser" }),
+                "retry with `fix-parser`",
+            ),
+            (
+                json!({ "provider": "codex", "model": "runs", "name": "R", "description": "", "prompt": "p", "worktree": "feature/impl-936" }),
+                "retry with `feature-impl-936`",
             ),
         ] {
             let refusal = SpawnArguments::read(&arguments(value))
@@ -2908,6 +2976,33 @@ mod tests {
             );
         }
         assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(
+            schema["required"],
+            json!(["provider", "model", "name", "description", "prompt"]),
+            "a Worktree is the spawn's to name or leave out"
+        );
+        assert!(
+            properties["worktree"]["description"]
+                .as_str()
+                .is_some_and(|said| said.starts_with("Optionally")),
+            "and its schema says so"
+        );
+        for said in [
+            "Optionally \"worktree\"",
+            "Shaman makes it now on a new branch from the commit your HEAD stands at",
+            "which the Subagent then shares as it stands",
+            "which Shaman checks out there again",
+            "Left out, the Subagent works in the same directory and checkout as you.",
+            "\"outcome\" is \"created\", \"reused\" or \"recovered\"",
+            "\"branch\" is null where the Worktree stands at no branch",
+            "If you meant a fresh Worktree and \"outcome\" is not \"created\", the name was taken",
+            "where its branch is checked out elsewhere, saying where",
+        ] {
+            assert!(
+                SPAWN_SUBAGENT_DESCRIPTION.contains(said),
+                "the description says {said:?}"
+            );
+        }
     }
 
     #[test]

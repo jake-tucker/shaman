@@ -62,6 +62,7 @@ mod send_wait;
 mod sidekick;
 mod sidekick_acts;
 mod sidekick_sessions;
+mod subagent_worktrees;
 mod subsessions;
 mod watches;
 mod workspaces;

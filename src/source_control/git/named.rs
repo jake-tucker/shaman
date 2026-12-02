@@ -105,7 +105,7 @@ impl GitSourceControl {
         }
         let existing = self.branch_names(source_path).await.map_err(unavailable)?;
         let checked_out = self
-            .worktree_entries(repository)
+            .listed_worktrees(repository)
             .await
             .map_err(unavailable)?
             .into_iter()

@@ -31,8 +31,9 @@ use std::fmt;
 
 use crate::ansi::NormalizedText;
 use crate::protocol::{
-    Activity, ActivityStatus, AgentSelection, BrokerSettings, Message, MessageRole, SessionChange,
-    SessionId, SessionSnapshot, SessionTimestamp, Turn, TurnId, TurnStatus,
+    Activity, ActivityStatus, AgentSelection, BrokerSettings, CheckoutAssociation,
+    ExecutionDirectory, Message, MessageRole, SessionChange, SessionId, SessionSnapshot,
+    SessionTimestamp, Turn, TurnId, TurnStatus, Workspace,
 };
 use crate::provider::{SubagentReport, SubagentReportOutcome, first_line};
 use crate::storage::StorageSink;
@@ -58,6 +59,21 @@ pub(crate) struct BrokeredSpawn {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) delegation: NormalizedText,
+    /// Where it begins, where the delegating Agent named a Worktree for it;
+    /// `None` to begin in the caller's Execution Directory, Workspace and
+    /// checkout.
+    pub(crate) location: Option<BrokeredLocation>,
+}
+
+/// Where a brokered Subagent begins when its delegating Agent named a
+/// Worktree of its Repository for it: that Worktree's root, the Workspace it
+/// groups under — the caller's own, since it is a Worktree of the caller's
+/// Repository — and the Worktree itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BrokeredLocation {
+    pub(crate) execution_directory: ExecutionDirectory,
+    pub(crate) workspace: Workspace,
+    pub(crate) checkout: CheckoutAssociation,
 }
 
 /// The child Session a brokered spawn opened: the Session the Broker answers
@@ -199,14 +215,8 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if state.is_deferred(caller) {
-            return Err(BrokeredSpawnError::CallerNotFound);
-        }
-        if !state.sessions.contains_key(&caller) {
-            return Err(BrokeredSpawnError::CallerNotFound);
-        }
-        if let Some(cap) = state.brokered_spawn_cap(caller, &settings.broker) {
-            return Err(BrokeredSpawnError::Capped(cap));
+        if let Some(refusal) = state.spawn_refusal(caller, &settings.broker) {
+            return Err(refusal);
         }
         let delegator = state.delegating_agent(caller);
         let approval_posture = brokered_subagent_posture(
@@ -227,6 +237,7 @@ impl SessionStore {
                 approval_posture,
                 delegation: Some(spawn.delegation),
                 route: SubagentRoute::Brokered,
+                location: spawn.location,
             },
         );
         if let Err(error) = state.stand_brokered_row(
@@ -254,6 +265,19 @@ impl SessionStore {
             turn_id: spawned.turn_id,
             delegator,
         })
+    }
+
+    /// Why a brokered spawn under `caller` would be refused now, for the
+    /// reasons [`Self::spawn_brokered_subagent`] refuses one, without
+    /// spawning anything: asked before anything is made for the spawn, so
+    /// one bound to be refused leaves nothing behind. The spawn itself asks
+    /// again, under the lock it is made in.
+    pub(crate) fn brokered_spawn_refusal(&self, caller: SessionId) -> Option<BrokeredSpawnError> {
+        let settings = self.settings.borrow().settings.clone();
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .spawn_refusal(caller, &settings.broker)
     }
 
     /// Resumes the brokered Subagent `subagent` for the Agent of `caller`
@@ -529,6 +553,20 @@ pub(super) fn repaired_settlements(changes: &[SessionChange]) -> Vec<TurnId> {
 }
 
 impl SessionStoreState {
+    /// Why a brokered spawn under `caller` is refused now: a caller the store
+    /// does not hold ready, or a cap of `broker`'s the spawn would pass.
+    fn spawn_refusal(
+        &self,
+        caller: SessionId,
+        broker: &BrokerSettings,
+    ) -> Option<BrokeredSpawnError> {
+        if self.is_deferred(caller) || !self.sessions.contains_key(&caller) {
+            return Some(BrokeredSpawnError::CallerNotFound);
+        }
+        self.brokered_spawn_cap(caller, broker)
+            .map(BrokeredSpawnError::Capped)
+    }
+
     /// The cap a brokered spawn under `caller` would pass, read against the
     /// Broker's Settings `broker`, or `None` where there is room for it.
     ///

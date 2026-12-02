@@ -106,8 +106,8 @@ mod workspaces;
 pub(crate) use workspaces::{Rerooting, Sighting};
 
 pub(crate) use brokered::{
-    BrokeredReadError, BrokeredResumeError, BrokeredSpawn, BrokeredSpawnCap, BrokeredSpawnError,
-    BrokeredSubagentReading, DelegatingAgent,
+    BrokeredLocation, BrokeredReadError, BrokeredResumeError, BrokeredSpawn, BrokeredSpawnCap,
+    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent,
 };
 pub(crate) use output::{
     command_output_changes, message_content_changes, reasoning_content_changes,
