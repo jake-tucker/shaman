@@ -597,7 +597,7 @@ impl SessionOperations {
                 repository.presentation_path().display()
             )));
         }
-        preparation.for_move = true;
+        preparation.begins_no_session = true;
         let made = async {
             self.preparations.save(&preparation)?;
             self.create_planned_checkout(&mut preparation).await?;

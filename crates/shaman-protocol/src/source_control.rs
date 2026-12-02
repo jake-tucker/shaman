@@ -316,12 +316,19 @@ pub struct PreparedCheckout {
     pub ready: bool,
     pub intended_session: super::SessionId,
     pub admitted_session: Option<super::SessionId>,
-    /// Whether this was made for a Session already standing to Move into,
-    /// rather than for one to begin. No Session takes `intended_session`
-    /// then, and none has a Prompt waiting on it; `admitted_session` names
-    /// the Session Moving, once the Worktree stands whole.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub for_move: bool,
+    /// Whether no Session begins in it on a first Prompt of its own: it was
+    /// made for a Session already standing to Move into, or for a brokered
+    /// Subagent its delegating Agent named it for. No Session takes
+    /// `intended_session` then, and none has a Prompt waiting on it;
+    /// `admitted_session` names the Session Moving, once the Worktree stands
+    /// whole. Spelled `for_move` on the wire, as it was before a Subagent
+    /// could be spawned into one.
+    #[serde(
+        rename = "for_move",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub begins_no_session: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

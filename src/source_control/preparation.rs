@@ -237,7 +237,7 @@ impl PreparationStore {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|preparation| {
-                (preparation.admitted_session.is_none() && !preparation.for_move)
+                (preparation.admitted_session.is_none() && !preparation.begins_no_session)
                     .then_some(preparation.intended_session)
             })
             .collect()
@@ -246,12 +246,13 @@ impl PreparationStore {
     /// Every stored intention a Move made a Worktree under, naming the Session
     /// it was made for: normally gone before the Move's answer, so one found
     /// here outlived a crash at that moment. An unreadable intention names
-    /// no Session.
+    /// no Session, and nor does one made for a brokered Subagent, which
+    /// records none admitted.
     pub(crate) fn admitted_moves(&self) -> Vec<(PreparedCheckout, crate::protocol::SessionId)> {
         self.intentions(UnreadableIntent::Skip, RetiredIntent::Exclude)
             .unwrap_or_default()
             .into_iter()
-            .filter(|preparation| preparation.for_move)
+            .filter(|preparation| preparation.begins_no_session)
             .filter_map(|preparation| {
                 let session = preparation.admitted_session?;
                 Some((preparation, session))

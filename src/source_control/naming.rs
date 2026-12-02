@@ -53,11 +53,11 @@ pub fn name_fragment(text: &str) -> String {
     meaningful_fragment(text).unwrap_or_else(|| FALLBACK.to_owned())
 }
 
-/// What `name` would be shaped into, where it is not already that: `None`
-/// for a name that is its own fragment, which is the only kind an Agent may
+/// The shape `name` would take, where that is not `name` itself: `None` for
+/// a name that is already its own fragment, which is the only kind an Agent may
 /// give a Worktree outright. Nothing given outright is shaped silently, since
 /// two names shaped alike would then address one Worktree unnoticed.
-pub fn unshaped(name: &str) -> Option<String> {
+pub fn shape_it_would_take(name: &str) -> Option<String> {
     let shaped = name_fragment(name);
     (shaped != name).then_some(shaped)
 }
@@ -245,7 +245,11 @@ mod tests {
             "aux-work",
             "v2-1-release-notes",
         ] {
-            assert_eq!(unshaped(name), None, "{name:?} is already shaped");
+            assert_eq!(
+                shape_it_would_take(name),
+                None,
+                "{name:?} is already shaped"
+            );
         }
         for (name, shaped) in [
             ("Impl-936", "impl-936"),
@@ -269,7 +273,11 @@ mod tests {
             ("", "work"),
             ("please", "work"),
         ] {
-            assert_eq!(unshaped(name).as_deref(), Some(shaped), "{name:?}");
+            assert_eq!(
+                shape_it_would_take(name).as_deref(),
+                Some(shaped),
+                "{name:?}"
+            );
         }
     }
 

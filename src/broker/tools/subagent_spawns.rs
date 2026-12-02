@@ -7,7 +7,7 @@
 //! work at once — is asked before any Worktree is found or made, so a spawn
 //! refused for those leaves nothing behind. The spawn itself asks them again,
 //! as it is made; a Worktree made for one refused then is kept, and a spawn
-//! naming it again shares it.
+//! naming it again reuses it.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use crate::{
     protocol::SessionId,
     provider::{BrokeredSpawnRefusal, BrokeredSubagentRequest},
     server::operations::{SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome},
-    source_control::NamedCheckoutRefusal,
+    source_control::{BranchClash, NamedCheckoutRefusal},
 };
 
 impl BrokerTools {
@@ -84,7 +84,7 @@ struct SpawnAnswer {
 
 /// The Worktree a spawn named, as the spawn found it: its name, its root, the
 /// branch it stands at — `None` where it stands at none — and whether it was
-/// made, shared or recovered.
+/// created, reused or recovered.
 #[derive(Debug, Serialize)]
 struct SpawnedWorktree {
     name: String,
@@ -120,6 +120,16 @@ fn kept_worktree_refusal(refusal: BrokeredSpawnRefusal, worktree: &SpawnedWorktr
     }
 }
 
+/// Why a caller in the Sidekick Workspace has no Worktree `name` for its
+/// Subagent.
+fn in_the_sidekick_workspace(name: &str) -> String {
+    format!(
+        "You work in the Sidekick Workspace, which is in no Repository, so it has no Worktree \
+         `{name}` for a Subagent to work in; leave `worktree` out for the Subagent to work where \
+         you do."
+    )
+}
+
 /// What a delegating Agent is told of a Worktree named `name` that could not
 /// be found or made for its Subagent.
 fn worktree_refusal(name: &str, refusal: SubagentWorktreeRefusal) -> ToolRefusal {
@@ -128,18 +138,13 @@ fn worktree_refusal(name: &str, refusal: SubagentWorktreeRefusal) -> ToolRefusal
         SubagentWorktreeRefusal::CallerNotFound => format!(
             "Shaman holds your Session no longer, so no Worktree `{name}` was made. {NOT_SPAWNED}"
         ),
-        SubagentWorktreeRefusal::SidekickWorkspace { sidekick } => {
-            let instead = if sidekick {
-                " To have work done in a new Worktree of a Repository, begin a Session there \
-                 with begin_session and \"new_worktree\": true."
-            } else {
-                ""
-            };
-            format!(
-                "You work in the Sidekick Workspace, which is in no Repository, so it has no \
-                 Worktree `{name}` for a Subagent to work in; leave `worktree` out for the \
-                 Subagent to work where you do.{instead} {NOT_SPAWNED}"
-            )
+        SubagentWorktreeRefusal::Sidekick => format!(
+            "{} To have work done in a new Worktree of a Repository, begin a Session there with \
+             begin_session and \"new_worktree\": true. {NOT_SPAWNED}",
+            in_the_sidekick_workspace(name)
+        ),
+        SubagentWorktreeRefusal::SidekicksSubagent => {
+            format!("{} {NOT_SPAWNED}", in_the_sidekick_workspace(name))
         }
         SubagentWorktreeRefusal::OutsideRepository { directory } => format!(
             "You work in {}, which is in no Repository, so it has no Worktree `{name}` for a \
@@ -168,13 +173,12 @@ fn worktree_refusal(name: &str, refusal: SubagentWorktreeRefusal) -> ToolRefusal
         SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::BranchConflict {
             branch,
             existing,
+            clash,
         }) => {
-            let why = if existing.eq_ignore_ascii_case(&branch) {
-                "which differs from it only in case"
-            } else if existing.len() > branch.len() {
-                "which needs it to stand as a directory"
-            } else {
-                "which it needs to stand as a directory"
+            let why = match clash {
+                BranchClash::CaseVariant => "which differs from it only in case",
+                BranchClash::Beneath => "which needs it to stand as a directory",
+                BranchClash::Encloses => "which it needs to stand as a directory",
             };
             format!(
                 "Git would refuse the branch `{branch}` the Worktree `{name}` takes beside the \
@@ -231,7 +235,7 @@ mod tests {
                 vec!["which is in no Repository", "leave `worktree` out"],
             ),
             (
-                SubagentWorktreeRefusal::SidekickWorkspace { sidekick: true },
+                SubagentWorktreeRefusal::Sidekick,
                 vec![
                     "Sidekick Workspace",
                     "begin_session and \"new_worktree\": true",
@@ -259,6 +263,7 @@ mod tests {
                 SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::BranchConflict {
                     branch: "feature/impl-936".to_owned(),
                     existing: "feature/Impl-936".to_owned(),
+                    clash: BranchClash::CaseVariant,
                 }),
                 vec!["`feature/Impl-936`", "differs from it only in case"],
             ),
@@ -266,6 +271,7 @@ mod tests {
                 SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::BranchConflict {
                     branch: "feature/impl-936".to_owned(),
                     existing: "feature/impl-936/old".to_owned(),
+                    clash: BranchClash::Beneath,
                 }),
                 vec![
                     "`feature/impl-936/old`",
@@ -280,12 +286,9 @@ mod tests {
             assert!(refused.ends_with("Nothing was spawned."), "{refused}");
         }
         assert!(
-            !worktree_refusal(
-                "impl-936",
-                SubagentWorktreeRefusal::SidekickWorkspace { sidekick: false }
-            )
-            .to_string()
-            .contains("begin_session"),
+            !worktree_refusal("impl-936", SubagentWorktreeRefusal::SidekicksSubagent)
+                .to_string()
+                .contains("begin_session"),
             "a Sidekick's Subagent is offered no begin_session"
         );
         assert!(

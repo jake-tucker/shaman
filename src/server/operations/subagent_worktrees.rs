@@ -2,7 +2,7 @@
 //! (CONTEXT.md: Managed Worktree, Subagent): a Worktree of the Repository the
 //! Agent works in, addressed by a name the Agent gives outright. No Errand
 //! names it and nothing numbers it: a Worktree standing at that name's
-//! location is shared as it stands, whoever made it; a branch surviving
+//! location is reused as it stands, whoever made it; a branch surviving
 //! without its location is recovered there from its tip, as a Turn recovers
 //! a Worktree that has gone (worktree spec, decision 19); and only where
 //! neither stands is a new Managed Worktree made, from the commit the
@@ -10,11 +10,11 @@
 //! preparations and a Move's take.
 //!
 //! Finding and making it are serialised behind the preparation serial, so of
-//! spawns naming one Worktree at once the first makes it and the rest find it
-//! standing. The serial and the Repository's mutation guard are held until
+//! spawns naming one Worktree at once the first creates it and the rest reuse
+//! it. The serial and the Repository's mutation guard are held until
 //! the Subagent stands there, so no Reclaim takes the Worktree from under its
 //! spawn. A Worktree made for a spawn that then fails is kept, and a spawn
-//! naming it again shares it.
+//! naming it again reuses it.
 
 use std::path::PathBuf;
 
@@ -47,7 +47,7 @@ pub(crate) struct SubagentWorktree<'a> {
 pub(crate) enum WorktreeOutcome {
     /// Nothing held the name, so a new Managed Worktree was made.
     Created,
-    /// A Worktree stood there already, and is shared as it stands.
+    /// A Worktree stood there already, and is reused as it stands.
     Reused,
     /// Its branch survived without it, and it was recovered there.
     Recovered,
@@ -58,12 +58,15 @@ pub(crate) enum WorktreeOutcome {
 pub(crate) enum SubagentWorktreeRefusal {
     /// The calling Session is not one this Server holds.
     CallerNotFound,
-    /// The caller works in the Sidekick Workspace, which is no Repository:
-    /// a Sidekick's own Session, where `sidekick`, or one of its Subagents.
-    SidekickWorkspace { sidekick: bool },
+    /// The caller is a Sidekick, working in the Sidekick Workspace, which is
+    /// in no Repository.
+    Sidekick,
+    /// The caller is a Subagent working in the Sidekick Workspace, as every
+    /// Subagent beneath a Sidekick does.
+    SidekicksSubagent,
     /// The caller works in `directory`, which lies in no Repository.
     OutsideRepository { directory: PathBuf },
-    /// The name addresses nothing that may be made, shared or recovered.
+    /// The name addresses nothing that may be created, reused or recovered.
     Named(NamedCheckoutRefusal),
     /// Making the new Worktree failed, as this says.
     NotMade(String),
@@ -92,8 +95,10 @@ impl SessionOperations {
             .session(caller)
             .ok_or(SubagentWorktreeRefusal::CallerNotFound)?;
         if self.sidekick_workspace.holds(&session.workspace) {
-            return Err(SubagentWorktreeRefusal::SidekickWorkspace {
-                sidekick: self.sidekick_workspace.is_sidekicks(&session),
+            return Err(if self.sidekick_workspace.is_sidekicks(&session) {
+                SubagentWorktreeRefusal::Sidekick
+            } else {
+                SubagentWorktreeRefusal::SidekicksSubagent
             });
         }
         let Some(repository) = session.workspace.repository.as_deref() else {
@@ -131,12 +136,8 @@ impl SessionOperations {
             )));
         }
         let (root, outcome) = match found {
-            NamedCheckout::Standing(root) => (root, WorktreeOutcome::Reused),
-            NamedCheckout::Retained(checkout) => {
-                let branch = match &checkout.recovery_revision {
-                    Some(CheckoutRevision::Branch { name, .. }) => name.clone(),
-                    _ => String::new(),
-                };
+            NamedCheckout::Reuse(root) => (root, WorktreeOutcome::Reused),
+            NamedCheckout::Recover { checkout, branch } => {
                 self.source_control
                     .recover_checkout(&repository, &checkout)
                     .await
@@ -152,11 +153,11 @@ impl SessionOperations {
                 );
                 (checkout.root, WorktreeOutcome::Recovered)
             }
-            NamedCheckout::Absent(plan) => {
+            NamedCheckout::Create(plan) => {
                 let mut preparation = *plan;
-                // As a Move's: no Session begins there on a first Prompt of
-                // its own, so none is left owing one should this not finish.
-                preparation.for_move = true;
+                // The Subagent begins there on its Delegation, so no Session
+                // is left owing a first Prompt should this not finish.
+                preparation.begins_no_session = true;
                 let made = async {
                     self.preparations.save(&preparation)?;
                     self.create_planned_checkout(&mut preparation).await?;

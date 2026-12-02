@@ -1517,7 +1517,7 @@ fn worktree_name(name: &str) -> Result<String, ToolRefusal> {
              Subagent to work where you do.",
         ));
     }
-    match crate::source_control::naming::unshaped(name) {
+    match crate::source_control::naming::shape_it_would_take(name) {
         None => Ok(name.to_owned()),
         Some(shaped) => Err(ToolRefusal::new(format!(
             "spawn_subagent's `worktree` must be a name as Shaman shapes one, lowercase words \

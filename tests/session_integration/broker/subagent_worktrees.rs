@@ -1,7 +1,7 @@
 //! `spawn_subagent` naming a Worktree (#939): the Subagent begins at the root
 //! of the Worktree of its delegating Agent's Repository that the name
 //! addresses, `.worktrees/<name>` on `feature/<name>` — made from the
-//! Agent's HEAD where nothing holds the name, shared as it stands where a
+//! Agent's HEAD where nothing holds the name, reused as it stands where a
 //! Worktree does, and recovered from its branch's tip where only the branch
 //! survives — with no Errand asked to name it and no Move recorded. Anything
 //! else the name addresses is refused saying why, and nothing is made for a
@@ -269,7 +269,7 @@ async fn a_named_worktree_nothing_holds_is_made_from_the_agents_head_and_the_sub
 }
 
 #[tokio::test]
-async fn a_worktree_standing_at_the_name_is_shared_as_it_stands_and_left_the_users() {
+async fn a_worktree_standing_at_the_name_is_reused_as_it_stands_and_left_the_users() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut spawning =
         Spawning::begin(state_dir.path(), "broker-subagent-worktree-reused", None).await;
@@ -299,7 +299,7 @@ async fn a_worktree_standing_at_the_name_is_shared_as_it_stands_and_left_the_use
     assert_eq!(
         std::fs::read_to_string(worktree.join("notes.txt")).expect("read it"),
         "the user's own\n",
-        "shared uncommitted changes and all"
+        "reused, uncommitted changes and all"
     );
     assert!(worktree.join("scratch.txt").exists());
     assert_eq!(branch_at(&worktree), None, "and on the commit it stood at");
@@ -309,7 +309,7 @@ async fn a_worktree_standing_at_the_name_is_shared_as_it_stands_and_left_the_use
     );
     let _child = spawning.child_starts_in(&worktree).await;
 
-    // One Shaman made is shared just the same, at whatever it now stands at.
+    // One Shaman made is reused just the same, at whatever it now stands at.
     git(&worktree, &["switch", "-c", "elsewhere"]);
     let again = spawning.spawn_in(NAME).await;
     assert_eq!(
@@ -523,7 +523,7 @@ async fn a_spawn_refused_for_its_agent_or_a_limit_makes_no_worktree() {
 }
 
 #[tokio::test]
-async fn a_worktree_made_for_a_subagent_whose_provider_fails_is_kept_and_a_retry_shares_it() {
+async fn a_worktree_made_for_a_subagent_whose_provider_fails_is_kept_and_a_retry_reuses_it() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut spawning =
         Spawning::begin(state_dir.path(), "broker-subagent-worktree-retry", None).await;

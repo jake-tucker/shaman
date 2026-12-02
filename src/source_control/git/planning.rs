@@ -52,7 +52,7 @@ impl CapturedSource {
             ready: false,
             intended_session: SessionId::new(),
             admitted_session: None,
-            for_move: false,
+            begins_no_session: false,
         }
     }
 }

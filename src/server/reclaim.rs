@@ -569,7 +569,7 @@ impl Reclaimer {
             .await?;
         // A Move's preparation has no Session beginning there to keep a Prompt
         // back from.
-        if !preparation.for_move {
+        if !preparation.begins_no_session {
             let withheld_prompt = self
                 .sessions
                 .preparation_prompt_first_line(preparation.intended_session)

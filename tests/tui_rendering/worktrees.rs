@@ -1660,7 +1660,7 @@ fn prepared(layout: &Layout, request: &PrepareCheckoutRequest) -> PrepareCheckou
             ready: true,
             intended_session: SessionId::new(),
             admitted_session: None,
-            for_move: false,
+            begins_no_session: false,
         },
         location: Some(location),
         error: None,

@@ -75,26 +75,30 @@ pub enum PreparationCheckpoint {
 pub(crate) const NOT_IN_A_REPOSITORY: &str =
     "A new Worktree can only be made in a Repository, and this directory is not in one";
 
-/// What stands for the Worktree a name addresses in a Repository, as an Agent
+/// What the Worktree a name addresses in a Repository comes to, as an Agent
 /// naming one outright for a brokered Subagent finds it: the location
 /// `<name>` beneath the managed container, and the branch a Managed Worktree
 /// of that name takes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NamedCheckout {
-    /// Nothing holds the name: a new Managed Worktree is to be made as this
-    /// plan says, on the branch the name takes, from the commit the source
-    /// stands at.
-    Absent(Box<crate::protocol::PreparedCheckout>),
-    /// A Worktree of the Repository stands at the location, rooted there,
-    /// whoever made it.
-    Standing(PathBuf),
-    /// Nothing stands at the location but the branch the name takes survives,
-    /// checked out nowhere else: the Worktree this association names is to be
-    /// recovered there from that branch's tip.
-    Retained(crate::protocol::CheckoutAssociation),
+    /// Nothing holds the name: a new Managed Worktree is to be created as
+    /// this plan says, on the branch the name takes, from the commit the
+    /// source stands at.
+    Create(Box<crate::protocol::PreparedCheckout>),
+    /// A Worktree of the Repository stands at the location, rooted there, to
+    /// be reused as it stands, whoever made it.
+    Reuse(PathBuf),
+    /// Nothing stands at the location but `branch`, the branch the name
+    /// takes, survives, checked out nowhere else: the Worktree `checkout`
+    /// names is to be recovered there from that branch's tip.
+    Recover {
+        checkout: crate::protocol::CheckoutAssociation,
+        branch: String,
+    },
 }
 
-/// Why a name addresses no Worktree that may be made, shared or recovered.
+/// Why a name addresses no Worktree that may be created, reused or
+/// recovered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NamedCheckoutRefusal {
     /// Something stands at the location that is not a Worktree of the
@@ -108,13 +112,31 @@ pub enum NamedCheckoutRefusal {
         at: PathBuf,
     },
     /// Git would refuse the branch the name takes beside `existing`, which
-    /// differs from it only in case or clashes with it as a directory.
-    BranchConflict { branch: String, existing: String },
+    /// clashes with it as `clash` says.
+    BranchConflict {
+        branch: String,
+        existing: String,
+        clash: BranchClash,
+    },
     /// An unfinished preparation of a Managed Worktree means to make its
     /// Worktree at the location.
     Reserved { location: PathBuf },
     /// Anything else, in the source control system's own words.
     Unavailable(String),
+}
+
+/// How an existing branch keeps Git from creating another beside it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BranchClash {
+    /// It has the other's name, differing at most in case, which a
+    /// case-insensitive filesystem holds as the same loose ref.
+    CaseVariant,
+    /// It stands beneath the other's name, which it needs as a directory:
+    /// `feature/fix/old` beside `feature/fix`.
+    Beneath,
+    /// The other would stand beneath its name, which it holds as a branch
+    /// rather than a directory: `feature/fix` beside `feature/fix/old`.
+    Encloses,
 }
 
 /// Why a Clone of a Repository URL made no Workspace. Nothing the Clone
@@ -787,6 +809,29 @@ impl SourceControlService {
         ),
         String,
     > {
+        let (current, _, guard) = self.resolve_under_guard(source_directory).await?;
+        let plan = self
+            .adapter
+            .plan_checkout(id, &current, name, reserved)
+            .await?;
+        Ok((plan, guard))
+    }
+    /// What `source_directory` reads as under the mutation guard of the
+    /// Repository it lies in, read again once the guard is held and refused
+    /// where it has come to lie in another, answered with that Repository as
+    /// it was read then and the guard, for what is made of the Repository to
+    /// be made under it.
+    async fn resolve_under_guard(
+        &self,
+        source_directory: &Path,
+    ) -> Result<
+        (
+            ResolvedWorkspace,
+            Repository,
+            tokio::sync::OwnedMutexGuard<()>,
+        ),
+        String,
+    > {
         let source = self.resolve(source_directory, None).await;
         let repository = source
             .workspace
@@ -797,14 +842,16 @@ impl SourceControlService {
         let current = self
             .resolve(source_directory, Some(&source.workspace))
             .await;
-        if current.workspace.repository.as_ref().map(|repo| &repo.id) != Some(&repository.id) {
+        let Some(repository) = current
+            .workspace
+            .repository
+            .as_deref()
+            .filter(|current| current.id == repository.id)
+            .cloned()
+        else {
             return Err("Source Repository changed during preparation".into());
-        }
-        let plan = self
-            .adapter
-            .plan_checkout(id, &current, name, reserved)
-            .await?;
-        Ok((plan, guard))
+        };
+        Ok((current, repository, guard))
     }
     /// Find what the Worktree `name`, a name given outright, addresses in the
     /// Repository `source_directory` lies in, as
@@ -820,31 +867,15 @@ impl SourceControlService {
         reserved: &[PathBuf],
     ) -> Result<(NamedCheckout, Repository, tokio::sync::OwnedMutexGuard<()>), NamedCheckoutRefusal>
     {
-        let source = self.resolve(source_directory, None).await;
-        let repository = source
-            .workspace
-            .repository
-            .as_ref()
-            .ok_or_else(|| NamedCheckoutRefusal::Unavailable(NOT_IN_A_REPOSITORY.to_owned()))?;
-        let guard = self.mutation_guard(&repository.id).await;
-        let current = self
-            .resolve(source_directory, Some(&source.workspace))
-            .await;
-        let Some(current_repository) = current
-            .workspace
-            .repository
-            .as_deref()
-            .filter(|current| current.id == repository.id)
-        else {
-            return Err(NamedCheckoutRefusal::Unavailable(
-                "Source Repository changed during preparation".to_owned(),
-            ));
-        };
+        let (current, repository, guard) = self
+            .resolve_under_guard(source_directory)
+            .await
+            .map_err(NamedCheckoutRefusal::Unavailable)?;
         let found = self
             .adapter
             .find_named_checkout(id, &current, name, reserved)
             .await?;
-        Ok((found, current_repository.clone(), guard))
+        Ok((found, repository, guard))
     }
     /// Recover the linked Worktree `checkout` names in `repository` where it
     /// has gone, as a Turn about to work there recovers one, its caller

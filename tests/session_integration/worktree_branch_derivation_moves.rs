@@ -908,7 +908,7 @@ async fn an_intent_a_crash_left_behind_a_landed_move_is_retired_as_the_server_st
         .unwrap()
         .take()
         .expect("the Worktree was made");
-    assert!(intent.for_move);
+    assert!(intent.begins_no_session);
     intent.admitted_session = Some(session_id);
     let intents = ServerConfig::new(&state, channel)
         .unwrap()

@@ -60,7 +60,7 @@ fn made(intent: &PrepareCheckoutRequest, made: &Path) -> PrepareCheckoutResult {
             ready: true,
             intended_session: shaman_protocol::SessionId::new(),
             admitted_session: None,
-            for_move: false,
+            begins_no_session: false,
         },
         location: Some(in_a_repository(root(), made, "made")),
         error: None,

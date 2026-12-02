@@ -695,7 +695,7 @@ fn prepared_checkout(
         ready: true,
         intended_session: shaman_protocol::SessionId::new(),
         admitted_session: None,
-        for_move: Default::default(),
+        begins_no_session: Default::default(),
     }
 }
 

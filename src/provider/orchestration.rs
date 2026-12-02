@@ -300,7 +300,7 @@ pub(crate) struct BrokeredSubagentRequest {
 }
 
 /// What the store refusing a brokered spawn tells the delegating Agent.
-fn spawn_refusal(error: BrokeredSpawnError) -> BrokeredSpawnRefusal {
+fn spawn_refusal_from_store(error: BrokeredSpawnError) -> BrokeredSpawnRefusal {
     match error {
         BrokeredSpawnError::Capped(cap) => BrokeredSpawnRefusal::Capped(cap),
         error => {
@@ -1962,7 +1962,7 @@ impl ProviderOrchestrator {
                     location: request.location,
                 },
             )
-            .map_err(spawn_refusal)?;
+            .map_err(spawn_refusal_from_store)?;
         let input = delegated_prompt(&spawned.delegator, &delivered);
         let started = self
             .sessions
@@ -2005,7 +2005,7 @@ impl ProviderOrchestrator {
         }
         self.sessions
             .brokered_spawn_refusal(caller)
-            .map(spawn_refusal)
+            .map(spawn_refusal_from_store)
     }
 
     /// The runtime the spawn `request` runs on and the Delegation it
