@@ -10869,7 +10869,9 @@ impl Application {
             | SemanticCommandId::RegistryBrowserChannelCycle
             | SemanticCommandId::RegistryBrowserRefresh
             | SemanticCommandId::RegistryBrowserInstall
-            | SemanticCommandId::RegistryBrowserClose) => {
+            | SemanticCommandId::RegistryBrowserClose
+            | SemanticCommandId::RegistryBrowserInstallCancel
+            | SemanticCommandId::RegistryBrowserChannelChoose) => {
                 Ok(self.handle_registry_browser_command(command, invocation.subject))
             }
             command @ (SemanticCommandId::ManualFormPrevious
@@ -12148,7 +12150,9 @@ impl Application {
             (SemanticCommandId::RegistryBrowserSearchDeleteBackward, _) => {
                 browser.delete_backward();
             }
-            (SemanticCommandId::RegistryBrowserChannelCycle, _) => browser.cycle_channel(),
+            (SemanticCommandId::RegistryBrowserChannelCycle, _) => {
+                browser.cycle_channel(self.state.provider_inventory.latest());
+            }
             (SemanticCommandId::RegistryBrowserRefresh, _) => {
                 if let Some(request) = browser.refresh() {
                     return ApplicationTransition::ReadAcpRegistry {
@@ -12162,7 +12166,7 @@ impl Application {
                     request,
                     provider,
                     ask,
-                } = browser.install()
+                } = browser.install(self.state.provider_inventory.latest())
                 {
                     return ApplicationTransition::ManageProvider {
                         request,
@@ -12173,6 +12177,7 @@ impl Application {
             }
             // Closing lets the Server finish whatever installs are running.
             (SemanticCommandId::RegistryBrowserClose, _) => browser.close(),
+            (SemanticCommandId::RegistryBrowserInstallCancel, _) => browser.cancel_confirming(),
             _ => {}
         }
         ApplicationTransition::Continue
@@ -12213,8 +12218,12 @@ impl Application {
                 form.toggle_reveal();
                 None
             }
-            (SemanticCommandId::ManualFormEnter, _) => form.enter(),
-            (SemanticCommandId::ManualFormSave, _) => form.save(),
+            (SemanticCommandId::ManualFormEnter, _) => {
+                form.enter(self.state.provider_inventory.latest())
+            }
+            (SemanticCommandId::ManualFormSave, _) => {
+                form.save(self.state.provider_inventory.latest())
+            }
             (SemanticCommandId::ManualFormCancel, _) => {
                 form.close();
                 None

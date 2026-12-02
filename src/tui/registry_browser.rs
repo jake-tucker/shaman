@@ -17,10 +17,12 @@
 //! An install begun from Onboarding that lands closes the browser, returning
 //! the reader to the step with the new Provider on.
 
-use crate::protocol::{AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry};
+use crate::protocol::{
+    AcpChannel, ProviderId, ProviderInventory, RegistryCatalog, RegistryCatalogEntry,
+};
 
 use shaman_client_model::provider_management::{
-    RegistryBadge, browse, checksum_unverified, next_channel,
+    RegistryBadge, browse, checksum_unverified, download_unverified, next_channel, registry_channel,
 };
 
 use super::{
@@ -134,7 +136,7 @@ impl EntryView<'_> {
     /// `binary` build publishing no checksum. A package a toolchain fetches is
     /// that toolchain's to check.
     pub(super) fn checksum_unverified(&self) -> bool {
-        self.channel == Some(AcpChannel::Binary) && self.entry.checksum_published == Some(false)
+        download_unverified(self.entry, self.channel)
     }
 }
 
@@ -257,8 +259,14 @@ impl RegistryBrowser {
         self.window.reveal();
     }
 
+    /// Takes back the question a quarantined entry asks before it installs.
+    pub(super) fn cancel_confirming(&mut self) {
+        self.confirming = None;
+    }
+
     /// Cycles the focused entry to the next channel it offers, wrapping.
-    pub(super) fn cycle_channel(&mut self) {
+    /// `inventory` says which channel an installed entry is on.
+    pub(super) fn cycle_channel(&mut self, inventory: Option<&ProviderInventory>) {
         let Some(entry) = self.focused() else {
             return;
         };
@@ -266,7 +274,7 @@ impl RegistryBrowser {
             return;
         }
         let id = entry.id.clone();
-        let Some(next) = next_channel(entry, self.channel_of(entry)) else {
+        let Some(next) = next_channel(entry, self.channel_of(entry, inventory)) else {
             return;
         };
         self.channels.retain(|(provider, _)| *provider != id);
@@ -278,7 +286,7 @@ impl RegistryBrowser {
     /// Asks to install the focused entry, or to update it where an update is
     /// available. A quarantined entry needs asking twice; one this machine
     /// cannot run, one installing already, and one up to date ask nothing.
-    pub(super) fn install(&mut self) -> InstallAsked {
+    pub(super) fn install(&mut self, inventory: Option<&ProviderInventory>) -> InstallAsked {
         let Some(entry) = self.focused() else {
             return InstallAsked::Nothing;
         };
@@ -304,7 +312,7 @@ impl RegistryBrowser {
             }
             Some(RegistryBadge::UpdateAvailable) => ProviderAsk::Update,
             None => {
-                let channel = self.channel_of(entry);
+                let channel = self.channel_of(entry, inventory);
                 ProviderAsk::Install {
                     channel: channel.filter(|channel| Some(*channel) != entry.default_channel),
                 }
@@ -373,7 +381,8 @@ impl RegistryBrowser {
     }
 
     /// The browser as a frame draws it.
-    pub(super) fn view(&self) -> BrowserView<'_> {
+    /// `inventory` says which channel an installed entry is on.
+    pub(super) fn view(&self, inventory: Option<&ProviderInventory>) -> BrowserView<'_> {
         let listed = self.listed();
         let focus = (!listed.is_empty()).then(|| self.focus.min(listed.len() - 1));
         let entries = listed
@@ -381,7 +390,7 @@ impl RegistryBrowser {
             .map(|entry| EntryView {
                 entry,
                 badge: RegistryBadge::of(entry),
-                channel: self.channel_of(entry),
+                channel: self.channel_of(entry, inventory),
                 install: self.install_of(&entry.id),
                 confirming: self.confirming.as_ref() == Some(&entry.id),
             })
@@ -429,13 +438,19 @@ impl RegistryBrowser {
     }
 
     /// The channel an install of `entry` goes through: the one the reader
-    /// cycled to, else its default.
-    fn channel_of(&self, entry: &RegistryCatalogEntry) -> Option<AcpChannel> {
-        self.channels
+    /// cycled to, else the one it is installed from, else its default, else
+    /// the first it offers.
+    fn channel_of(
+        &self,
+        entry: &RegistryCatalogEntry,
+        inventory: Option<&ProviderInventory>,
+    ) -> Option<AcpChannel> {
+        let chosen = self
+            .channels
             .iter()
             .find(|(provider, _)| *provider == entry.id)
-            .map(|(_, channel)| *channel)
-            .or(entry.default_channel)
+            .map(|(_, channel)| *channel);
+        registry_channel(entry, chosen, inventory)
     }
 
     fn install_of(&self, provider: &ProviderId) -> Option<&InstallState> {

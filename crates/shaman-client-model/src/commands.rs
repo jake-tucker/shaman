@@ -576,6 +576,10 @@ pub enum SemanticCommandId {
     RegistryBrowserRefresh,
     RegistryBrowserInstall,
     RegistryBrowserClose,
+    /// Takes back the question a quarantined entry asks before it installs.
+    RegistryBrowserInstallCancel,
+    /// Chooses the channel an entry installs through, among those it offers.
+    RegistryBrowserChannelChoose,
     ManualFormPrevious,
     ManualFormNext,
     ManualFormInsert,
@@ -1012,6 +1016,8 @@ impl SemanticCommandId {
             Self::RegistryBrowserRefresh => "registry-browser.refresh",
             Self::RegistryBrowserInstall => "registry-browser.install",
             Self::RegistryBrowserClose => "registry-browser.close",
+            Self::RegistryBrowserInstallCancel => "registry-browser.install.cancel",
+            Self::RegistryBrowserChannelChoose => "registry-browser.channel.choose",
             Self::ManualFormPrevious => "manual-form.previous",
             Self::ManualFormNext => "manual-form.next",
             Self::ManualFormInsert => "manual-form.insert",

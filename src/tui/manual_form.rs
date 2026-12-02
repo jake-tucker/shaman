@@ -12,10 +12,10 @@
 //! itself what it refuses that only that machine can tell.
 
 use shaman_client_model::provider_management::{
-    ManualDraft, ManualDraftRefusal, ManualField, draining_note, masked_env_row,
+    ManualDraft, ManualDraftRefusal, ManualField, defined_already, draining_note, masked_env_row,
 };
 
-use crate::protocol::{ManualAcpProvider, ProviderId};
+use crate::protocol::{ManualAcpProvider, ProviderId, ProviderInventory};
 
 use super::{
     list_editor::{ListEditor, ListEditorView},
@@ -164,18 +164,20 @@ impl ManualForm {
     }
 
     /// Enter: saves from the Save row, and moves on from any other.
-    pub(super) fn enter(&mut self) -> Option<Saved> {
+    /// `inventory` says which IDs the user defined by hand already, which a
+    /// new definition may not overwrite unseen.
+    pub(super) fn enter(&mut self, inventory: Option<&ProviderInventory>) -> Option<Saved> {
         let form = self.open.as_mut()?;
         if form.focus == FormRow::Save {
-            return form.save();
+            return form.save(inventory);
         }
         form.move_focus(true);
         None
     }
 
     /// Saves the draft from wherever focus stands.
-    pub(super) fn save(&mut self) -> Option<Saved> {
-        self.open.as_mut()?.save()
+    pub(super) fn save(&mut self, inventory: Option<&ProviderInventory>) -> Option<Saved> {
+        self.open.as_mut()?.save(inventory)
     }
 
     /// Takes what the Server made of the save `request`, where the form
@@ -395,13 +397,23 @@ impl OpenForm {
     }
 
     /// Judges the draft, saying beside its field what it refuses, and sends
-    /// it where it is sound. A save already out is not sent again.
-    fn save(&mut self) -> Option<Saved> {
+    /// it where it is sound. A save already out is not sent again, and a new
+    /// definition under an ID the user defined by hand already is refused.
+    fn save(&mut self, inventory: Option<&ProviderInventory>) -> Option<Saved> {
         if self.saving.is_some() {
             return None;
         }
         self.forget_refusals();
-        match self.draft().definition() {
+        let judged = self
+            .draft()
+            .definition()
+            .and_then(|(provider, definition)| {
+                match defined_already(inventory, self.editing.as_ref(), &provider) {
+                    Some(refusal) => Err(refusal),
+                    None => Ok((provider, definition)),
+                }
+            });
+        match judged {
             Ok((provider, definition)) => {
                 let request = ProviderRequest::new();
                 self.saving = Some(request);
@@ -453,5 +465,56 @@ mod tests {
         );
         let told = format!("{form:?}");
         assert!(!told.contains("hunter2"), "{told}");
+    }
+
+    /// Saving a new definition under an ID the user defined by hand already
+    /// would overwrite that one unseen, so it is refused beside the ID; the
+    /// same definition, edited, saves.
+    #[test]
+    fn a_new_definition_never_overwrites_one_written_already() {
+        let definition = ManualAcpProvider {
+            display_name: None,
+            acp: crate::protocol::AcpLaunch {
+                command: "mine".to_owned(),
+                args: Vec::new(),
+                env: crate::protocol::AcpEnv::default(),
+            },
+        };
+        let mine = ProviderId::new("mine");
+        let inventory = ProviderInventory {
+            providers: vec![crate::protocol::ProviderInventoryEntry {
+                id: mine.clone(),
+                display_name: "Mine".to_owned(),
+                kind: crate::protocol::ProviderKind::Acp,
+                source: crate::protocol::ProviderSource::Manual,
+                shadowed: Vec::new(),
+                enabled: true,
+                availability: crate::protocol::ProviderCatalogStatus::Fresh,
+                launch: Some(definition.acp.outline()),
+                registry: None,
+                manual: Some(definition.clone()),
+            }],
+        };
+        let mut form = ManualForm::default();
+        form.open_new();
+        form.insert("mine");
+        form.select_next();
+        form.select_next();
+        form.insert("mine");
+        assert!(form.save(Some(&inventory)).is_none());
+        let view = form.view().expect("the form stays open");
+        assert!(
+            view.refusal
+                .is_some_and(|(field, message)| field == ManualField::Id
+                    && message.contains("by hand already")),
+            "{:?}",
+            view.refusal
+        );
+
+        form.open_editing(&mine, &definition);
+        assert!(
+            form.save(Some(&inventory)).is_some(),
+            "editing it rewrites it"
+        );
     }
 }

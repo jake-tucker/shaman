@@ -2592,7 +2592,9 @@ fn render_list_editor(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
 /// details the focused entry in a pane beside them; a narrow one says what
 /// matters of it beneath the list.
 fn render_registry_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    let view = state.registry_browser.view();
+    let view = state
+        .registry_browser
+        .view(state.provider_inventory.latest());
     let split = SplitBox::fits(main).then(|| {
         let area = SplitBox::area(main, MODEL_PICKER_SPLIT_HEIGHT);
         SplitBox::new(area, SplitBox::inner(area), MODEL_PICKER_SPLIT_LIST)

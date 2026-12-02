@@ -119,16 +119,39 @@ pub fn shadowed_words(entry: &ProviderInventoryEntry) -> Vec<String> {
     entry
         .shadowed
         .iter()
-        .filter_map(|shadowed| match shadowed {
-            ProviderSource::Registry => Some(match &entry.registry {
-                Some(install) => format!("Overrides registry v{}", install.version),
-                None => "Overrides registry install".to_owned(),
-            }),
-            ProviderSource::AutoDetected => Some("Overrides detected binary".to_owned()),
-            ProviderSource::Manual => Some("Overrides manual definition".to_owned()),
-            ProviderSource::Native => None,
-        })
+        .filter_map(|shadowed| overrides_words(entry, *shadowed))
         .collect()
+}
+
+/// What standing over `entry`'s `source` is called: none for a Native
+/// Provider, which nothing stands over.
+fn overrides_words(entry: &ProviderInventoryEntry, source: ProviderSource) -> Option<String> {
+    match source {
+        ProviderSource::Registry => Some(match &entry.registry {
+            Some(install) => format!("Overrides registry v{}", install.version),
+            None => "Overrides registry install".to_owned(),
+        }),
+        ProviderSource::AutoDetected => Some("Overrides detected binary".to_owned()),
+        ProviderSource::Manual => Some("Overrides manual definition".to_owned()),
+        ProviderSource::Native => None,
+    }
+}
+
+/// What a new definition by hand under `id` would override, in the words
+/// [`shadowed_words`] says it with once it stands: the install or the
+/// binary found that offers a Provider by that ID now. None where nothing
+/// does, where `id` is no usable one, or where the user defined it by hand
+/// already, which [`defined_already`] refuses.
+pub fn manual_would_override(inventory: Option<&ProviderInventory>, id: &str) -> Option<String> {
+    let id = id.trim();
+    if id_refusal(id).is_some() {
+        return None;
+    }
+    let entry = inventory?.entry(&ProviderId::new(id))?;
+    if entry.manual.is_some() {
+        return None;
+    }
+    overrides_words(entry, entry.source)
 }
 
 /// The badge a Providers list row wears beside its name, the most pressing
@@ -698,6 +721,39 @@ impl RegistryBadge {
     }
 }
 
+/// The channel an install or update of `entry` goes through: the one the
+/// reader `chosen` where `entry` offers it, else the one it is installed
+/// from, which an update keeps to, else its default, else the first it
+/// offers.
+pub fn registry_channel(
+    entry: &RegistryCatalogEntry,
+    chosen: Option<AcpChannel>,
+    inventory: Option<&ProviderInventory>,
+) -> Option<AcpChannel> {
+    let offered = |channel: &AcpChannel| entry.available_channels.contains(channel);
+    let installed = entry
+        .installed_version
+        .as_ref()
+        .and(inventory)
+        .and_then(|inventory| inventory.entry(&entry.id))
+        .and_then(|provider| provider.registry.as_ref())
+        .map(|install| install.channel);
+    chosen
+        .filter(offered)
+        .or(installed)
+        .or(entry.default_channel)
+        .or_else(|| entry.available_channels.first().copied())
+}
+
+/// Whether installing `entry` through `channel` downloads what Shaman cannot
+/// check: a `binary` build the ACP Registry publishes no checksum for. A
+/// package a toolchain fetches is that toolchain's to check. What a browser
+/// says of it is [`UNVERIFIED_CHECKSUM`], as an install's details say it
+/// after.
+pub fn download_unverified(entry: &RegistryCatalogEntry, channel: Option<AcpChannel>) -> bool {
+    channel == Some(AcpChannel::Binary) && entry.checksum_published == Some(false)
+}
+
 /// Why an entry cannot be installed on this machine, as a browser says it.
 pub const UNSUPPORTED_PLATFORM: &str = "Not available for this platform";
 
@@ -823,12 +879,8 @@ impl ManualDraft {
             message,
         };
         let id = self.id.trim();
-        if let Some(refusal) = ProviderId::acp_refusal(id) {
-            return Err(refuse(
-                ManualField::Id,
-                None,
-                format!("Not a usable ID: {refusal}"),
-            ));
+        if let Some(refusal) = id_refusal(id) {
+            return Err(refuse(ManualField::Id, None, refusal));
         }
         let args = rows_of(&self.args);
         let mut env = std::collections::BTreeMap::new();
@@ -890,6 +942,34 @@ fn rows_of(rows: &[String]) -> Vec<(usize, &str)> {
         .filter(|(_, row)| !row.is_empty())
         .map(|(row, entry)| (row, entry.as_str()))
         .collect()
+}
+
+/// Why `id` is no ID an ACP Provider may take, as a form says it beneath
+/// its ID: the words [`ManualDraft::definition`] refuses it with.
+pub fn id_refusal(id: &str) -> Option<String> {
+    ProviderId::acp_refusal(id.trim()).map(|refusal| format!("Not a usable ID: {refusal}"))
+}
+
+/// Why a new definition by hand may not be saved under `provider`: the user
+/// defined it by hand already, and saving would overwrite that one unseen.
+/// None where `editing` names the definition being edited, which a save
+/// rewrites as meant.
+pub fn defined_already(
+    inventory: Option<&ProviderInventory>,
+    editing: Option<&ProviderId>,
+    provider: &ProviderId,
+) -> Option<ManualDraftRefusal> {
+    if editing.is_some() {
+        return None;
+    }
+    inventory?.entry(provider)?.manual.as_ref()?;
+    Some(ManualDraftRefusal {
+        field: ManualField::Id,
+        row: None,
+        message: format!(
+            "You defined {provider} by hand already. Edit it from its details instead."
+        ),
+    })
 }
 
 /// An environment row as a form shows it while values are masked: its name
@@ -1406,5 +1486,109 @@ mod tests {
         let told = format!("{draft:?}");
         assert!(told.contains("TOKEN") && told.contains("PARTIAL"), "{told}");
         assert!(!told.contains("hunter2"), "{told}");
+    }
+
+    #[test]
+    fn a_channel_is_the_one_chosen_else_the_one_installed_from_else_the_default() {
+        let mut entry = catalog_entry("opencode", true);
+        let mut registry = acp("opencode", ProviderSource::Registry);
+        registry.registry = Some(install("1.0.0", None));
+        let inventory = ProviderInventory {
+            providers: vec![registry],
+        };
+        assert_eq!(
+            registry_channel(&entry, None, Some(&inventory)),
+            Some(AcpChannel::Binary),
+            "the inventory names no install the catalog knows of"
+        );
+        entry.installed_version = Some("1.0.0".to_owned());
+        assert_eq!(
+            registry_channel(&entry, None, Some(&inventory)),
+            Some(AcpChannel::Npx),
+            "an update keeps to the channel installed from"
+        );
+        assert_eq!(
+            registry_channel(&entry, None, None),
+            Some(AcpChannel::Binary)
+        );
+        assert_eq!(
+            registry_channel(&entry, Some(AcpChannel::Binary), Some(&inventory)),
+            Some(AcpChannel::Binary)
+        );
+        assert_eq!(
+            registry_channel(&entry, Some(AcpChannel::Uvx), None),
+            Some(AcpChannel::Binary),
+            "a channel it does not offer is no choice"
+        );
+        entry.default_channel = None;
+        assert_eq!(
+            registry_channel(&entry, None, None),
+            Some(AcpChannel::Binary)
+        );
+    }
+
+    #[test]
+    fn only_a_binary_with_no_published_checksum_downloads_unverified() {
+        let mut entry = catalog_entry("kimi", true);
+        entry.checksum_published = Some(false);
+        assert!(download_unverified(&entry, Some(AcpChannel::Binary)));
+        assert!(!download_unverified(&entry, Some(AcpChannel::Npx)));
+        entry.checksum_published = Some(true);
+        assert!(!download_unverified(&entry, Some(AcpChannel::Binary)));
+    }
+
+    #[test]
+    fn a_new_definition_says_what_it_overrides_and_refuses_one_written_already() {
+        let mut registry = acp("opencode", ProviderSource::Registry);
+        registry.registry = Some(install("1.2.0", None));
+        let detected = acp("goose", ProviderSource::AutoDetected);
+        let mut manual = acp("mine", ProviderSource::Manual);
+        manual.manual = Some(ManualAcpProvider {
+            display_name: None,
+            acp: AcpLaunch {
+                command: "mine".to_owned(),
+                args: Vec::new(),
+                env: AcpEnv::default(),
+            },
+        });
+        let inventory = ProviderInventory {
+            providers: vec![registry, detected, manual],
+        };
+        let inventory = Some(&inventory);
+        assert_eq!(
+            manual_would_override(inventory, "opencode").as_deref(),
+            Some("Overrides registry v1.2.0")
+        );
+        assert_eq!(
+            manual_would_override(inventory, " goose ").as_deref(),
+            Some("Overrides detected binary")
+        );
+        assert_eq!(manual_would_override(inventory, "mine"), None);
+        assert_eq!(manual_would_override(inventory, "Not An Id"), None);
+        assert_eq!(manual_would_override(inventory, "fresh"), None);
+
+        let mine = ProviderId::new("mine");
+        let refusal = defined_already(inventory, None, &mine).expect("mine is written already");
+        assert_eq!(refusal.field, ManualField::Id);
+        assert_eq!(
+            defined_already(inventory, Some(&mine), &mine),
+            None,
+            "editing it rewrites it"
+        );
+        assert_eq!(
+            defined_already(inventory, None, &ProviderId::new("opencode")),
+            None
+        );
+    }
+
+    #[test]
+    fn an_id_is_refused_in_the_words_a_draft_refuses_it_with() {
+        let said = id_refusal("Codex").expect("not a slug");
+        let draft = ManualDraft {
+            id: "Codex".to_owned(),
+            ..ManualDraft::default()
+        };
+        assert_eq!(draft.definition().unwrap_err().message, said);
+        assert_eq!(id_refusal("my-acp"), None);
     }
 }
