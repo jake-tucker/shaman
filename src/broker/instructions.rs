@@ -6,11 +6,15 @@
 //!
 //! The note names the Broker's Tools by the names the harness gives an MCP server's Tools, since
 //! that is what the Agent calls — and, for a harness that defers MCP Tools behind a search of its
-//! own, what it selects them by (docs/validation/0408-claude-http-mcp-long-calls.md). It offers
-//! the Broker beside the Provider's own way of spawning Subagents, never in its place: Shaman
-//! re-routes no native spawn. It tells the Agent a Subagent Report wakes it, so an Agent with
-//! nothing left to do ends its Turn rather than holding it open on `wait_subagents`, which would
-//! show its Session as working on its own Turn rather than waiting for Subagents.
+//! own, what it selects them by (docs/validation/0408-claude-http-mcp-long-calls.md). For a
+//! Provider that reports its own native Subagents to Shaman, it offers the Broker beside the
+//! Provider's own way of spawning Subagents, never in its place: Shaman re-routes no native spawn.
+//! For a Provider whose native Subagents Shaman cannot observe, such as ACP v1 (ADR 0092), it
+//! steers the Agent to prefer `spawn_subagent` over its own subagent tools — even on its own
+//! Provider and Model — so the user can see and manage those Subagents in Shaman. It tells the
+//! Agent a Subagent Report wakes it, so an Agent with nothing left to do ends its Turn rather than
+//! holding it open on `wait_subagents`, which would show its Session as working on its own Turn
+//! rather than waiting for Subagents.
 //!
 //! The note is written for what the Agent is to the Broker (ADR 0042). Every Agent's names the
 //! Tools every Agent is offered and says in a sentence that `list_workspaces` tells it where the
@@ -45,7 +49,7 @@
 //! handed the index afresh.
 
 use super::{
-    BrokerRole, OwnSession,
+    BrokerRole, NativeSubagents, OwnSession,
     tools::{BrokerTool, SIDEKICK_SETTINGS_RULE},
 };
 use serde::Serialize;
@@ -57,15 +61,18 @@ use crate::memories::{self, INDEXED_TITLES, MAX_TITLE_CHARS, MemoryId, MemoryInd
 /// the Workspace Roots its Clones are bound to, and ends with the index of `memories`, where it
 /// holds any; no other Agent is told of either. An Agent whose Provider leaves its own Session
 /// where it is, as `own_session` says, is told `move_session` reaches only the Subagents it
-/// spawned on Providers that Move theirs.
+/// spawned on Providers that Move theirs; one whose Provider does not report its own native
+/// Subagents to Shaman, as `native_subagents` says, is steered to prefer `spawn_subagent` over its
+/// own subagent tools.
 pub(crate) fn note_for(
     role: BrokerRole,
     memories: &MemoryIndex,
     roots: &[String],
     own_session: OwnSession,
+    native_subagents: NativeSubagents,
     tool_name: impl Fn(&str) -> String,
 ) -> String {
-    let note = agent_note(&tool_name);
+    let note = agent_note(native_subagents, &tool_name);
     match (role, own_session) {
         (BrokerRole::Agent, OwnSession::Moves) => {
             format!("{note} {}", ordinary_move_note(&tool_name))
@@ -115,26 +122,40 @@ pub(crate) fn refresh_for(
 
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
 /// and the one through which it learns where the user's other work lives.
-fn agent_note(tool_name: &impl Fn(&str) -> String) -> String {
+fn agent_note(native_subagents: NativeSubagents, tool_name: &impl Fn(&str) -> String) -> String {
     let tools = BrokerTool::offered_to(BrokerRole::Agent)
         .map(|tool| tool_name(tool.name()))
         .collect::<Vec<_>>()
         .join(", ");
     let list_providers = tool_name(BrokerTool::ListProviders.name());
+    let spawn_subagent = tool_name(BrokerTool::SpawnSubagent.name());
     let wait_subagents = tool_name(BrokerTool::WaitSubagents.name());
     let list_workspaces = tool_name(BrokerTool::ListWorkspaces.name());
-    format!(
-        "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
-         {tools}. With them you can spawn Subagents on any Provider Shaman hosts, on the Model you \
-         choose, then check on them, send them more work and stop them. Prefer them when the user \
-         names another Provider or Model, or a task suits another one better; call \
-         {list_providers} first to learn what may be chosen. A Subagent's settling reaches you as \
-         a new message that wakes you if your turn has ended, so once you are only waiting on \
-         Subagents, end your turn rather than calling {wait_subagents}. Your own tools for \
-         spawning Subagents remain available, and Shaman never re-routes them. Call \
-         {list_workspaces} to learn where the user's other work lives: the Workspaces they work \
-         in on this machine, each with what it is for."
-    )
+    match native_subagents {
+        NativeSubagents::Reported => format!(
+            "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
+             {tools}. With them you can spawn Subagents on any Provider Shaman hosts, on the Model \
+             you choose, then check on them, send them more work and stop them. Prefer them when \
+             the user names another Provider or Model, or a task suits another one better; call \
+             {list_providers} first to learn what may be chosen. A Subagent's settling reaches you \
+             as a new message that wakes you if your turn has ended, so once you are only waiting \
+             on Subagents, end your turn rather than calling {wait_subagents}. Your own tools for \
+             spawning Subagents remain available, and Shaman never re-routes them. Call \
+             {list_workspaces} to learn where the user's other work lives: the Workspaces they \
+             work in on this machine, each with what it is for."
+        ),
+        NativeSubagents::Unreported => format!(
+            "Shaman, the app hosting this session, offers you Tools of its own through its Broker: \
+             {tools}. With them you can spawn Subagents on any Provider Shaman hosts, on the Model \
+             you choose, then check on them, send them more work and stop them. Shaman cannot \
+             track Subagents from your own tools, so prefer {spawn_subagent} for Subagents — even \
+             on your own Provider and Model; call {list_providers} first to learn what may be \
+             chosen. A Subagent's settling reaches you as a new message that wakes you if your turn \
+             has ended, so once you are only waiting on Subagents, end your turn rather than \
+             calling {wait_subagents}. Call {list_workspaces} to learn where the user's other work \
+             lives: the Workspaces they work in on this machine, each with what it is for."
+        ),
+    }
 }
 
 /// What any Agent but a Sidekick is told `move_session` reaches, a Sidekick's Subagent among them:
@@ -326,6 +347,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         for tool in BrokerTool::offered_to(BrokerRole::Agent) {
@@ -353,16 +375,52 @@ mod tests {
     /// and it is one line, as a launch argument or a system message carries it.
     #[test]
     fn the_note_is_one_short_paragraph() {
-        let note = note_for(
-            BrokerRole::Agent,
-            &MemoryIndex::default(),
-            &[],
-            OwnSession::Moves,
-            claude_named,
-        );
-        let words = note.split_whitespace().count();
-        assert!(words <= 175, "the note runs to {words} words: {note}");
-        assert!(!note.contains('\n'), "the note is one line: {note:?}");
+        for (own_session, native_subagents) in [
+            (OwnSession::Moves, NativeSubagents::Reported),
+            (OwnSession::Stays, NativeSubagents::Unreported),
+        ] {
+            let note = note_for(
+                BrokerRole::Agent,
+                &MemoryIndex::default(),
+                &[],
+                own_session,
+                native_subagents,
+                claude_named,
+            );
+            let words = note.split_whitespace().count();
+            assert!(words <= 175, "the note runs to {words} words: {note}");
+            assert!(!note.contains('\n'), "the note is one line: {note:?}");
+        }
+    }
+
+    /// A Provider whose native Subagents Shaman cannot observe steers its Agent toward the
+    /// Broker's `spawn_subagent` — even on its own Provider and Model — rather than reassuring it
+    /// to use its own tools.
+    #[test]
+    fn a_provider_without_native_subagents_steers_toward_broker_spawn_subagent() {
+        for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
+            let note = note_for(
+                role,
+                &MemoryIndex::default(),
+                &[],
+                OwnSession::Stays,
+                NativeSubagents::Unreported,
+                str::to_owned,
+            );
+            assert!(
+                note.contains(
+                    "Shaman cannot track Subagents from your own tools, so prefer spawn_subagent \
+                     for Subagents — even on your own Provider and Model; call list_providers \
+                     first to learn what may be chosen."
+                ),
+                "{role:?} is steered toward spawn_subagent: {note}"
+            );
+            assert!(
+                !note.contains("Your own tools for spawning Subagents remain available"),
+                "{role:?} is not steered back toward native subagent tools: {note}"
+            );
+            assert!(!note.contains('\n'), "the note is one line: {note:?}");
+        }
     }
 
     /// Every Agent is told in one sentence that `move_session` exists and how far it reaches, so
@@ -375,6 +433,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(
@@ -398,6 +457,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         let sentence = " Call mcp__shaman__move_session to Move any other Session you reach, here or \
@@ -429,6 +489,7 @@ mod tests {
                 &MemoryIndex::default(),
                 &[],
                 OwnSession::Moves,
+                NativeSubagents::Reported,
                 claude_named,
             );
             assert!(
@@ -453,6 +514,7 @@ mod tests {
             &MemoryIndex::default(),
             &roots,
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(
@@ -474,6 +536,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(
@@ -493,6 +556,7 @@ mod tests {
             &MemoryIndex::default(),
             &roots,
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(
@@ -508,6 +572,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         for tool in BrokerTool::ALL
@@ -530,10 +595,11 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(
-            note.starts_with(&agent_note(&claude_named)),
+            note.starts_with(&agent_note(NativeSubagents::Reported, &claude_named)),
             "a Sidekick is told of every Tool any Agent is: {note}"
         );
         for tool in BrokerTool::offered_to(BrokerRole::Sidekick) {
@@ -664,6 +730,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(!note.contains("memory_id"), "{note}");
@@ -674,6 +741,7 @@ mod tests {
                 &kept(3, 0),
                 &[],
                 OwnSession::Moves,
+                NativeSubagents::Reported,
                 claude_named
             )
             .contains("emor"),
@@ -688,6 +756,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         let note = note_for(
@@ -695,6 +764,7 @@ mod tests {
             &kept(2, 0),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert_eq!(
@@ -716,6 +786,7 @@ mod tests {
                 &kept(1, 1),
                 &[],
                 OwnSession::Moves,
+                NativeSubagents::Reported,
                 claude_named
             )
             .contains("\"Memory 0\"}], and 1 more is older.")
@@ -726,6 +797,7 @@ mod tests {
                 &kept(30, 12),
                 &[],
                 OwnSession::Moves,
+                NativeSubagents::Reported,
                 claude_named
             )
             .contains("\"Memory 0\"}], and 12 more are older.")
@@ -758,6 +830,7 @@ mod tests {
             &memories,
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
@@ -796,6 +869,7 @@ mod tests {
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         let unruly = MemoryIndex {
@@ -812,6 +886,7 @@ mod tests {
             &unruly,
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
@@ -840,6 +915,7 @@ mod tests {
             &quoted,
             &[],
             OwnSession::Moves,
+            NativeSubagents::Reported,
             claude_named,
         );
         let index = note.chars().count() - none.chars().count();

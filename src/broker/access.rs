@@ -134,6 +134,10 @@ pub struct BrokerHandoff {
     /// Whether the Provider started Moves the Session it runs for to another
     /// directory, which decides what its Agent is told `move_session` reaches.
     own_session: OwnSession,
+    /// Whether the Provider started reports its own native Subagents to Shaman,
+    /// which decides whether its Agent is steered toward `spawn_subagent` for
+    /// all Subagent work.
+    native_subagents: NativeSubagents,
 }
 
 /// Whether a Provider Moves a Session of its own to another directory, as
@@ -142,6 +146,14 @@ pub struct BrokerHandoff {
 pub(crate) enum OwnSession {
     Moves,
     Stays,
+}
+
+/// Whether a Provider reports its own native Subagents to Shaman, as every
+/// Native Provider does, or leaves Shaman blind to them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeSubagents {
+    Reported,
+    Unreported,
 }
 
 /// What the Broker's MCP `initialize` gives a caller as the server's
@@ -160,6 +172,7 @@ pub(crate) enum McpInstructions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct GrantTerms {
     pub(crate) own_session: OwnSession,
+    pub(crate) native_subagents: NativeSubagents,
     pub(crate) instructions: McpInstructions,
 }
 
@@ -190,6 +203,7 @@ impl BrokerHandoff {
             &self.memories,
             &self.roots,
             self.own_session,
+            self.native_subagents,
             tool_name,
         )
     }
@@ -229,6 +243,7 @@ impl BrokerHandoff {
             memories: MemoryIndex::default(),
             roots: Vec::new(),
             own_session: OwnSession::Moves,
+            native_subagents: NativeSubagents::Reported,
         }
     }
 
@@ -395,6 +410,7 @@ impl BrokerAccess {
             memories,
             roots,
             own_session: terms.own_session,
+            native_subagents: terms.native_subagents,
         };
         let id = {
             let mut live = self.live.lock().expect("Broker token lock is not poisoned");
@@ -508,6 +524,7 @@ mod tests {
     /// The terms a Native Provider is granted the Broker on.
     const TERMS: GrantTerms = GrantTerms {
         own_session: OwnSession::Moves,
+        native_subagents: NativeSubagents::Reported,
         instructions: McpInstructions::Brief,
     };
 
@@ -664,6 +681,7 @@ mod tests {
                 &ordinary(),
                 GrantTerms {
                     own_session: OwnSession::Stays,
+                    native_subagents: NativeSubagents::Unreported,
                     instructions: McpInstructions::Note,
                 },
             )
@@ -680,6 +698,10 @@ mod tests {
         assert!(told.contains(" spawn_subagent, "), "{told}");
         assert!(
             told.contains("your own Provider cannot Move your Session"),
+            "{told}"
+        );
+        assert!(
+            told.contains("prefer spawn_subagent for Subagents"),
             "{told}"
         );
     }

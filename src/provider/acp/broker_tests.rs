@@ -185,6 +185,19 @@ async fn a_provider_reaching_http_is_handed_the_broker_and_told_of_it_in_its_fir
         instructions.contains("your own Provider cannot Move your Session"),
         "{instructions}"
     );
+    // ACP v1 reports no native Subagents of its own, so its Agent is steered toward the Broker's
+    // `spawn_subagent`.
+    assert!(
+        instructions.contains(
+            "Shaman cannot track Subagents from your own tools, so prefer spawn_subagent for \
+             Subagents"
+        ),
+        "{instructions}"
+    );
+    assert!(
+        !instructions.contains("Your own tools for spawning Subagents remain available"),
+        "{instructions}"
+    );
     assert!(
         !instructions.contains("You are a Sidekick"),
         "{instructions}"
@@ -246,6 +259,10 @@ async fn a_session_taking_a_system_prompt_is_told_the_note_as_each_session_opens
     assert_eq!(prompt["mode"], "append");
     let note = prompt["content"][0]["text"].as_str().expect("the note");
     assert!(note.contains(" spawn_subagent, "), "{note}");
+    assert!(
+        note.contains("prefer spawn_subagent for Subagents"),
+        "{note}"
+    );
     assert_eq!(
         prompt_with(&fake, "FIRST-TASK")
             .expect("the first Prompt")

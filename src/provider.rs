@@ -2175,6 +2175,15 @@ pub trait ProviderRuntime: Send + Sync + 'static {
         true
     }
 
+    /// Whether this Provider reports its own native Subagents to Shaman, so
+    /// they stand in the Session's Transcript and Subagents view. Defaulted to
+    /// `true`, which every Native Provider does; a Provider whose native
+    /// Subagents Shaman cannot observe overrides this to `false`, steering its
+    /// Agent toward the Broker's `spawn_subagent` instead.
+    fn reports_native_subagents(&self) -> bool {
+        true
+    }
+
     /// Whether a Prompt to this Provider may carry image Attachments.
     /// Defaulted to `true`, which every Native Provider takes.
     fn supports_image_attachments(&self) -> bool {

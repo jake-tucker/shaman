@@ -560,6 +560,12 @@ impl ProviderRuntime for AcpRuntime {
         false
     }
 
+    // ACP v1 reports no native Subagents of its own to Shaman (ADR 0092), so steer its Agent
+    // toward the Broker's `spawn_subagent`.
+    fn reports_native_subagents(&self) -> bool {
+        false
+    }
+
     // As the Provider's `promptCapabilities.image` says. A Prompt carrying an image to one that
     // takes none is refused rather than sent without it.
     fn supports_image_attachments(&self) -> bool {
