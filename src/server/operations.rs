@@ -1678,17 +1678,17 @@ impl SessionOperations {
             .or_else(|| self.model_catalog.default_selection())
     }
 
+    /// Whether this Server hosts `provider`.
+    fn hosts(&self, provider: &ProviderId) -> bool {
+        self.registry.runtime(provider).is_some()
+    }
+
     /// Whether a remembered Agent Selection may still be handed to a new
     /// Session: its Provider is one this server hosts, and one the user has
     /// left enabled. Availability is deliberately not asked here — a Provider
     /// the user can fix from outside Shaman keeps the selection they made, and
     /// the fresh-Landing default behind this is what passes over one that
     /// cannot work.
-    /// Whether this Server hosts `provider`.
-    fn hosts(&self, provider: &ProviderId) -> bool {
-        self.registry.runtime(provider).is_some()
-    }
-
     fn is_selectable_provider(&self, provider: &ProviderId) -> bool {
         let settings = self.settings.borrow();
         self.registry

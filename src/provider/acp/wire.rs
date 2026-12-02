@@ -661,7 +661,8 @@ macro_rules! session_updates {
         /// conversation.
         #[expect(
             dead_code,
-            reason = "what the Model Catalog reads of config options and modes is read by it"
+            reason = "an update Shaman passes over — the user's own message, a plan, the \
+                      commands on offer, the session's title — is decoded for its tag alone"
         )]
         #[derive(Debug)]
         pub(super) enum SessionUpdate {
@@ -1194,24 +1195,19 @@ pub(super) struct CompactionSummaryChunk {
 
 // --- session/request_permission -----------------------------------------------------------------
 
-#[expect(dead_code, reason = "read and answered by Approvals")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RequestPermissionParams {
-    pub(super) session_id: String,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) tool_call: ToolCallUpdate,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) options: Vec<PermissionOption>,
 }
 
-#[expect(dead_code, reason = "read and answered by Approvals")]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PermissionOption {
     pub(super) option_id: String,
-    #[serde(default)]
-    pub(super) name: String,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) kind: PermissionOptionKind,
 }
