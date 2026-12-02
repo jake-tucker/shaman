@@ -201,7 +201,9 @@ impl ApplicationNotice {
         self.raise(
             NoticeIdentity::InstallFailed(self.install_failures),
             SettingsDiagnosticSeverity::Error,
-            format!("{}: {}", shown(provider, 40), shown(failure, 80)),
+            // The failure's words lead with what failed ("Couldn't install
+            // it."), so the reason after them keeps the room it had alone.
+            format!("{}: {}", shown(provider, 40), shown(failure, 110)),
         );
     }
 
