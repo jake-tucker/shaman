@@ -9,8 +9,10 @@
 //!
 //! A Command's text cannot change once its row stands, so an `execute` call that opens with no
 //! command among its arguments, and is not yet running, waits for them before its row opens: it
-//! opens as its arguments name a command, as it starts to run or report output, or as it settles,
-//! standing as its title where its arguments never named one.
+//! opens as its arguments name a command, as it starts to run or report output, as its permission
+//! is asked, or as it settles, standing as its title where its arguments never named one. A
+//! permission request that is the first mention of its call opens the call, so the Approval it
+//! raises gates a row.
 //!
 //! In a session holding the Broker, a call of one of its Tools stands as a Tool Call of the
 //! server `shaman`, named as the Broker serves it, whatever kind the Provider gives it, so what
@@ -302,8 +304,8 @@ impl Tool {
         Some(self.completion(Settling::Interrupted))
     }
 
-    /// Whether the call's row may stand yet: a Command's only once its command is known or it
-    /// runs, and every other at once — but, in a session holding the Broker, only once it has
+    /// Whether the call's row may stand yet: a Command's only once its command is known, it
+    /// runs, or its permission is asked, and every other at once — but, in a session holding the Broker, only once it has
     /// said enough of itself to tell whether it is the Broker's.
     fn may_open(&self) -> bool {
         // In a session holding the Broker, a call waits to say what it is, so one of the
@@ -312,6 +314,7 @@ impl Tool {
             return false;
         }
         self.row != Row::Command
+            || self.asked
             || command_argument(self.call.raw_input.as_ref()).is_some()
             || self.call.status != ToolCallStatus::Pending
             || !output_text(&self.call.content).is_empty()
@@ -457,17 +460,24 @@ impl Tool {
     }
 
     /// A Tool Call row's input, and where it is read from: its arguments, or failing them the
-    /// title describing the call, where that says more than its name.
+    /// title describing the call, where that says more than its name. A call of a Broker Tool
+    /// records only what the Broker lets a Transcript keep of its arguments, never its title,
+    /// which may spell what the Broker withholds — an `answer_questionnaire` call's Answers.
     fn input(&self) -> Option<(ToolCallInput, InputSource)> {
         match &self.call.raw_input {
             Some(arguments) if !arguments.is_null() => Some((
                 ToolCallInput::of(self.server.as_deref(), &self.name, arguments),
                 InputSource::Arguments,
             )),
-            _ if !self.call.title.is_empty() && self.call.title != self.name => Some((
-                ToolCallInput::described(&self.call.title),
-                InputSource::Described,
-            )),
+            _ if self.brokered.is_none()
+                && !self.call.title.is_empty()
+                && self.call.title != self.name =>
+            {
+                Some((
+                    ToolCallInput::described(&self.call.title),
+                    InputSource::Described,
+                ))
+            }
             _ => None,
         }
     }

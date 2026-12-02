@@ -331,14 +331,16 @@ impl Projection {
     }
 
     /// The tool call a permission request asks about, as every update of it so far, the
-    /// request's `toolCall` last, says it stands, and what that brings its row. In a session
-    /// holding the Broker the request's `toolCall` is taken into a call still running, which may
-    /// say only now that it is the Broker's, and the call's row may stand from then for the
-    /// Approval to gate; in any other the call is left as it stood.
+    /// request's `toolCall` last, says it stands, and what that brings its row, which stands from
+    /// then for the Approval to gate. In a session holding the Broker the request's `toolCall` is
+    /// taken into a call still running, which may say only now that it is the Broker's; in any
+    /// other a call already told of is left as it stood. A request that is the first mention of
+    /// its call, in a Turn, opens the call as the request's `toolCall` says it stands.
     pub(super) fn permission_requested(
         &mut self,
         update: &ToolCallUpdate,
     ) -> (ToolCall, Vec<ProviderEvent>) {
+        let working = self.work != Work::Idle;
         match self.tools.get_mut(&update.tool_call_id) {
             Some(tool) if self.broker == BrokerHold::Held && !tool.is_settled() => {
                 tool.merge(update.clone());
@@ -350,7 +352,21 @@ impl Projection {
             Some(tool) => {
                 let mut call = tool.call().clone();
                 call.merge(update.clone());
-                (call, Vec::new())
+                if tool.is_settled() {
+                    return (call, Vec::new());
+                }
+                // A call whose row waits to say more has said all it will before it runs.
+                tool.asked();
+                let advance = tool.advance();
+                (call, self.advanced(advance))
+            }
+            None if working => {
+                let call = ToolCall::from_update(update.clone());
+                let mut tool = Tool::new(call.clone(), self.broker);
+                tool.asked();
+                let advance = tool.advance();
+                self.tools.insert(update.tool_call_id.clone(), tool);
+                (call, self.advanced(advance))
             }
             None => (ToolCall::from_update(update.clone()), Vec::new()),
         }
@@ -1040,6 +1056,35 @@ mod tests {
         assert!(
             !format!("{input:?}").contains("the secret answer"),
             "{input:?}"
+        );
+    }
+
+    /// A call of `answer_questionnaire` whose arguments never arrive records nothing of its
+    /// title, which may spell the Answers the Broker withholds.
+    #[test]
+    fn a_brokers_call_without_arguments_records_nothing_of_its_title() {
+        let mut projection = holding_the_broker();
+        let events = update(
+            &mut projection,
+            tool_call(json!({
+                "toolCallId": "q",
+                "title": "Answering: the secret answer",
+                "status": "in_progress",
+                "_meta": { "mcp": { "serverName": "shaman", "toolName": "answer_questionnaire" } }
+            })),
+        );
+        let [ProviderEvent::ToolCallStarted { name, input, .. }] = events.as_slice() else {
+            panic!("the row opens once: {events:?}");
+        };
+        assert_eq!(name, "answer_questionnaire");
+        assert_eq!(input, &None, "the title stands for no input");
+        let events = update(
+            &mut projection,
+            tool_call_update(json!({ "toolCallId": "q", "status": "completed" })),
+        );
+        assert!(
+            !format!("{events:?}").contains("the secret answer"),
+            "{events:?}"
         );
     }
 

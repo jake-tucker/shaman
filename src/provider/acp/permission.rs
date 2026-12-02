@@ -227,7 +227,8 @@ const RUNS_ANOTHER: [&str; 24] = [
 ];
 
 /// What accepting `call` for the session allows from then on, where accepting it for the session
-/// allows anything beyond it: never every command, every switch of mode, or every unnamed tool.
+/// allows anything beyond it: never every command, every switch of mode, or every unnamed tool,
+/// and nothing at all for a command or fetch whose arguments do not name what it runs or reaches.
 pub(super) fn scope(call: &ToolCall) -> Option<Scope> {
     match call.kind {
         ToolKind::Execute => {
@@ -240,20 +241,17 @@ pub(super) fn scope(call: &ToolCall) -> Option<Scope> {
                     None => Scope::Command(command.to_owned()),
                 });
             }
-            // A title only describes the command, so its first word stands for nothing: it is
-            // allowed exactly, as the reader saw it.
-            let title = call.title.trim();
-            (!title.is_empty()).then(|| Scope::Command(title.to_owned()))
+            // A title only describes the command, and may be the same for every one ("Terminal"),
+            // so it stands for nothing: accepting such a call allows it once and records nothing.
+            None
         }
         ToolKind::Edit | ToolKind::Move => Some(Scope::FileEdits),
         ToolKind::Delete => Some(Scope::FileDeletes),
         ToolKind::Read => Some(Scope::Reads),
         ToolKind::Search => Some(Scope::Searches),
         ToolKind::Fetch => {
-            let target = target(call).or_else(|| {
-                let title = call.title.trim();
-                (!title.is_empty()).then(|| title.to_owned())
-            })?;
+            // As for a command, a title alone stands for no fetch in particular.
+            let target = target(call)?;
             Some(
                 match reqwest::Url::parse(&target)
                     .ok()
@@ -631,12 +629,21 @@ mod tests {
         );
     }
 
+    /// A title may be the same for every call ("Terminal"), so an allowance scoped by one would
+    /// allow every later command or fetch.
     #[test]
-    fn a_command_known_only_by_its_title_is_allowed_exactly_never_by_its_first_word() {
+    fn a_command_or_fetch_known_only_by_its_title_allows_nothing_more() {
+        for title in ["Run cargo test", "Terminal"] {
+            assert_eq!(
+                scope_of(json!({ "toolCallId": "c", "kind": "execute", "title": title })),
+                None,
+                "{title} stands for no command in particular"
+            );
+        }
         assert_eq!(
-            scope_of(json!({ "toolCallId": "c", "kind": "execute", "title": "Run cargo test" })),
-            Some(Scope::Command("Run cargo test".to_owned())),
-            "a title's first word stands for nothing"
+            scope_of(json!({ "toolCallId": "c", "kind": "fetch", "title": "Fetch" })),
+            None,
+            "a fetch naming no URL allows nothing more"
         );
     }
 
@@ -694,8 +701,11 @@ mod tests {
             Some(Scope::Host("docs.rs".to_owned()))
         );
         assert_eq!(
-            scope_of(json!({ "toolCallId": "c", "kind": "fetch", "title": "the docs" })),
-            Some(Scope::Target("the docs".to_owned())),
+            scope_of(
+                json!({ "toolCallId": "c", "kind": "fetch", "title": "the docs",
+                             "rawInput": { "url": "docs/index.html" } })
+            ),
+            Some(Scope::Target("docs/index.html".to_owned())),
             "a fetch naming no host is allowed exactly"
         );
         assert_eq!(

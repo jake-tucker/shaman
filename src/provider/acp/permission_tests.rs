@@ -195,6 +195,53 @@ async fn under_ask_a_request_is_raised_for_its_tool_call_and_accept_allows_it_on
     opened.session.shutdown().await.expect("the Session stops");
 }
 
+/// A request that is the first the Provider says of its call opens the call's row from its
+/// `toolCall`, ahead of the Approval it raises, which gates that row.
+#[tokio::test]
+async fn a_request_first_naming_its_call_opens_the_row_its_approval_gates() {
+    let fake = Fake::new();
+    let request = asking(
+        "perm-1",
+        json!({
+            "toolCallId": "call-1", "kind": "execute", "title": "Run cargo test",
+            "rawInput": { "command": "cargo test" }
+        }),
+        once_options(),
+    );
+    let runtime = runtime(&fake, &script(vec![prompting([request], "perm-1")]));
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+
+    let mut started = None;
+    let (approval, row) = loop {
+        match next_event(&mut opened.events).await.unwrap().unwrap() {
+            ProviderEvent::CommandStarted {
+                activity_id,
+                command,
+                ..
+            } => started = Some((activity_id, command)),
+            ProviderEvent::ApprovalRequested {
+                approval,
+                tool_activity_id,
+            } => break (approval, tool_activity_id),
+            event @ (ProviderEvent::TurnCompleted
+            | ProviderEvent::TurnFailed { .. }
+            | ProviderEvent::TurnInterrupted) => panic!("the Turn settled first: {event:?}"),
+            _ => {}
+        }
+    };
+    assert_eq!(
+        started,
+        Some((ProviderActivityId::new("call-1"), "cargo test".to_owned())),
+        "the row opens ahead of the Approval"
+    );
+    assert_eq!(row, Some(ProviderActivityId::new("call-1")));
+    assert!(matches!(approval.subject, ApprovalSubject::Command { .. }));
+    decide(&opened, &approval, Decision::Accept).await;
+    settles_raising(&mut opened).await;
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
 #[tokio::test]
 async fn decline_rejects_once() {
     let fake = Fake::new();
@@ -590,6 +637,48 @@ async fn accepting_for_the_session_where_no_allow_once_is_offered_allows_nothing
     assert!(
         matches!(approval.subject, ApprovalSubject::Command { .. }),
         "a request that was cancelled leaves the next one to ask"
+    );
+    decide(&opened, &approval, Decision::Decline).await;
+    settles_raising(&mut opened).await;
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// A call whose arguments never name its command is allowed once by accepting it for the session,
+/// and the next asks again: its title, the same for every command, stands for none.
+#[tokio::test]
+async fn accepting_for_the_session_a_command_known_only_by_its_title_allows_it_once() {
+    let fake = Fake::new();
+    let run = update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-1",
+        "kind": "execute",
+        "title": "Terminal",
+    }));
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(
+            Rule::on("session/prompt")
+                .send(run)
+                .send(asking(
+                    "perm-1",
+                    json!({ "toolCallId": "call-1" }),
+                    once_options(),
+                ))
+                .hold(),
+        )
+        .rule(Rule::on_reply("perm-1").answer_held("session/prompt", end_turn()));
+    let runtime = runtime(&fake, &script);
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    decide(&opened, &approval, Decision::AcceptForSession).await;
+    assert_eq!(answer_to(&fake, "perm-1").await, selected("yes"));
+    settles_raising(&mut opened).await;
+
+    opened.session.start_turn(turn_under(None)).await.unwrap();
+    let (approval, _) = next_approval(&mut opened).await;
+    assert!(
+        matches!(approval.subject, ApprovalSubject::Command { .. }),
+        "the next command titled alike is asked about: {approval:?}"
     );
     decide(&opened, &approval, Decision::Decline).await;
     settles_raising(&mut opened).await;

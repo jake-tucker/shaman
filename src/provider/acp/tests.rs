@@ -442,7 +442,12 @@ async fn an_interrupt_cancels_the_turn_and_answers_every_waiting_permission_canc
     let runtime = runtime(&fake, &script).with_interrupt_timeout(DEADLINE);
     let mut opened = open(&runtime, Workspace::new().request(None)).await;
     opened.session.start_turn(turn("Go.")).await.unwrap();
-    // Both are waiting on the user before the interrupt.
+    // The first request opens the row of the call it first names, and both are waiting on the
+    // user before the interrupt.
+    assert!(matches!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        ProviderEvent::CommandStarted { .. }
+    ));
     for _ in ["perm-1", "perm-2"] {
         assert!(
             matches!(
@@ -459,6 +464,13 @@ async fn an_interrupt_cancels_the_turn_and_answers_every_waiting_permission_canc
         .unwrap();
 
     assert_eq!(interruption, ProviderInterruption::Stopped);
+    assert!(matches!(
+        next_event(&mut opened.events).await.unwrap().unwrap(),
+        ProviderEvent::CommandCompleted {
+            status: crate::provider::ProviderCommandStatus::Interrupted,
+            ..
+        }
+    ));
     assert_eq!(
         next_event(&mut opened.events).await.unwrap().unwrap(),
         ProviderEvent::TurnInterrupted
