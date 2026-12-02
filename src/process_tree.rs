@@ -1400,3 +1400,171 @@ mod tests {
         assert_eq!(output.stderr, b"err");
     }
 }
+
+/// On Windows a tree is a Job Object. A Provider an npm install leaves as a `.cmd` shim
+/// launches as `cmd.exe` running the shim, which starts the program proper: a grandchild of
+/// Shaman's, taken down with the tree all the same.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::{
+        io,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::Stdio,
+        ptr,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject},
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+            },
+        },
+    };
+
+    use super::{Descendants, ProcessTree, lock};
+
+    /// Bounds only a failure: the shim starts its grandchildren, and a killed process is gone,
+    /// in milliseconds.
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Starts one `ping` in the background and runs another, each for ten minutes: a shim
+    /// starting its program and something that program left running.
+    const SHIM: &str =
+        "@echo off\r\nstart \"\" /b ping -n 600 127.0.0.1\r\nping -n 600 127.0.0.1\r\n";
+
+    /// `JOBOBJECT_BASIC_PROCESS_ID_LIST`, with room for more than the one ID it declares.
+    #[repr(C)]
+    struct ProcessIds {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 64],
+    }
+
+    /// The process ID of every process in `tree`'s Job Object.
+    fn processes_in(tree: &ProcessTree) -> Vec<u32> {
+        let mut list = ProcessIds {
+            assigned: 0,
+            listed: 0,
+            ids: [0; 64],
+        };
+        let root = lock(&tree.root);
+        let queried = unsafe {
+            QueryInformationJobObject(
+                root.containment.job.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                ptr::addr_of_mut!(list).cast(),
+                size_of::<ProcessIds>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            queried,
+            0,
+            "read the tree's job: {}",
+            io::Error::last_os_error()
+        );
+        list.ids[..list.listed as usize]
+            .iter()
+            .map(|&id| id as u32)
+            .collect()
+    }
+
+    /// A handle to the running process `id`, which waits on it and reads what it runs; none
+    /// where it has already gone.
+    fn open(id: u32) -> Option<OwnedHandle> {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                id,
+            )
+        };
+        (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Whether `process` runs `ping.exe`.
+    fn runs_ping(process: &OwnedHandle) -> bool {
+        let mut name = [0_u16; 1024];
+        let mut length = name.len() as u32;
+        let read = unsafe {
+            QueryFullProcessImageNameW(
+                process.as_raw_handle(),
+                PROCESS_NAME_WIN32,
+                name.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        read != 0
+            && String::from_utf16_lossy(&name[..length as usize])
+                .to_ascii_lowercase()
+                .ends_with("\\ping.exe")
+    }
+
+    /// Launches the shim as a tree's root, and answers the tree with a handle to every process
+    /// in it but its root, once both of the shim's `ping`s are among them.
+    async fn shim_tree(directory: &tempfile::TempDir) -> (ProcessTree, Vec<(u32, OwnedHandle)>) {
+        let shim = directory.path().join("agent.cmd");
+        std::fs::write(&shim, SHIM).expect("write the shim");
+        let mut command = tokio::process::Command::new(&shim);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let (tree, _pipes) = ProcessTree::spawn(&mut command, Descendants::EndWithRoot)
+            .await
+            .expect("launch the shim");
+        let root = tree.id().expect("the shim runs");
+        let started = Instant::now();
+        loop {
+            let descendants: Vec<(u32, OwnedHandle)> = processes_in(&tree)
+                .into_iter()
+                .filter(|&id| id != root)
+                .filter_map(|id| open(id).map(|handle| (id, handle)))
+                .collect();
+            let pings = descendants
+                .iter()
+                .filter(|(_, handle)| runs_ping(handle))
+                .count();
+            if pings >= 2 {
+                return (tree, descendants);
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the shim starts both its pings in its tree: {pings} found"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn assert_ended(descendants: &[(u32, OwnedHandle)]) {
+        for (id, handle) in descendants {
+            let waited =
+                unsafe { WaitForSingleObject(handle.as_raw_handle(), DEADLINE.as_millis() as u32) };
+            assert_eq!(waited, WAIT_OBJECT_0, "process {id} was left running");
+        }
+    }
+
+    #[tokio::test]
+    async fn terminating_a_tree_launched_as_a_cmd_shim_ends_what_the_shim_started() {
+        let directory = tempfile::tempdir().expect("create a directory");
+        let (tree, descendants) = shim_tree(&directory).await;
+
+        tree.terminate().expect("end the tree");
+
+        assert_ended(&descendants);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_tree_launched_as_a_cmd_shim_ends_what_the_shim_started() {
+        let directory = tempfile::tempdir().expect("create a directory");
+        let (tree, descendants) = shim_tree(&directory).await;
+
+        drop(tree);
+
+        assert_ended(&descendants);
+    }
+}
