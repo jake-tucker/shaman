@@ -43,7 +43,7 @@ use super::{
     followed_work::{
         Ending, Followed, Recipient, WatchEnd, Work, WorkTree, hold_work, is_continuation,
         let_go_of_settled_branches, let_go_of_spent_moves, moving_for, owes_more,
-        subagents_working_for, turn_began, turns_settled, watch_ended,
+        subagents_working_for, turn_began, turns_settled, wake_waits, watch_ended,
     },
     sidekick_reports::settled_turns,
 };
@@ -237,6 +237,16 @@ impl SessionStoreState {
         delegators
     }
 
+    /// Takes up that the Reports held for the brokered Subagent
+    /// `session_id`'s Agent wait for its next Turn, nothing running to wake
+    /// it: what the Subagents it delegated to had to say wakes no
+    /// Continuation, so each delegating Agent owed nothing more of the work
+    /// there is told so once.
+    pub(super) fn delegated_wake_waits(&mut self, session_id: SessionId) {
+        let owed = wake_waits::<DelegatingSession>(self, session_id);
+        self.hold_delegated_reports(owed, &[]);
+    }
+
     /// Whether more is owed to any of `delegators` of the work they set
     /// going in the brokered Subagent `session_id`: a Turn of it working, or
     /// anything it left going that may yet bring a Continuation.
@@ -320,6 +330,7 @@ impl SessionStoreState {
                             Ending::WithinAnotherTurn => {
                                 SubagentWorkEnding::WatchesSettledWithinAnotherTurn
                             }
+                            Ending::WakeWaits => SubagentWorkEnding::WakeWaitsForNextTurn,
                         },
                     })),
                 ),

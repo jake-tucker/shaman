@@ -919,3 +919,72 @@ async fn a_subagent_reads_and_is_waited_on_by_each_delegating_agent_as_its_own_w
         .await
         .expect("shut down server");
 }
+
+#[tokio::test]
+async fn a_grandchilds_report_that_can_wake_no_one_leaves_nothing_more_owed() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    let mut delegating = delegating(
+        state_dir.path(),
+        "broker-continuation-no-wake",
+        Some(config_dir.path()),
+    )
+    .await;
+    let descriptor = delegating.descriptor.clone();
+    let child_id = delegating
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (child_provider, child_handoff) =
+        run_handed_child(&mut delegating.hosted.codex, codex_selection("high")).await;
+    let mut child_client = McpClient::handed(&child_handoff);
+    child_client.initialize().await;
+    child_client
+        .spawn_subagent(researcher("claude", "haiku", json!({})))
+        .await;
+    let (grandchild_provider, _) =
+        run_child(&mut delegating.hosted.claude, haiku_selection()).await;
+    settle_callers_turn(&delegating, "the parent settles while its Subagent works").await;
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let reports = woken_with(
+        &mut delegating,
+        "the Subagent's Turn's Report wakes the parent",
+    )
+    .await;
+    assert!(as_subagent(&reports[0]).promises_another());
+
+    // The user turns the Subagent's Provider off: no Turn begins on it, so
+    // the grandchild's Report waits for the Subagent's next Turn.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::ProviderCodexEnabled { value: Some(false) },
+    )
+    .await;
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    assert_eq!(
+        woken_with(&mut delegating, "the parent is told nothing more is owed").await,
+        [work_ended(
+            child_id,
+            SubagentWorkEnding::WakeWaitsForNextTurn
+        )]
+    );
+    assert_eq!(
+        delegating
+            .client
+            .wait_subagents(json!({ "ids": [child_id], "timeout_seconds": 10 }))
+            .await["settled"][0]["session_id"],
+        json!(child_id),
+        "and a wait answers"
+    );
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}

@@ -368,6 +368,10 @@ pub enum SubagentWorkEnding {
     /// Its last Watch settled within a Turn another Agent's Delegation
     /// began, which is reported to that Agent.
     WatchesSettledWithinAnotherTurn,
+    /// The Subagents it delegated to settled, but it has no Provider process
+    /// running to wake into a Continuation of the work, so their Reports
+    /// wait for the head of its next Turn.
+    WakeWaitsForNextTurn,
 }
 
 /// The one text it is delivered as, whichever harness carries it.
@@ -378,6 +382,18 @@ impl fmt::Display for SubagentWorkEnded {
                 "settled within work another Agent delegated to it, which is reported to that Agent"
             }
             SubagentWorkEnding::WatchesWokeNoOne => "ended without waking it",
+            SubagentWorkEnding::WakeWaitsForNextTurn => {
+                return write!(
+                    formatter,
+                    "Subagent Report from Shaman: the Subagents the Subagent \"{}\" you \
+                     delegated to through the Broker delegated to have settled, but it has no \
+                     Provider process running to wake, so their Reports wait for its next Turn \
+                     and nothing more is owed of the work you delegated. Its session_id is {}, \
+                     which read_subagent and send_to_subagent take.",
+                    one_line(&self.name),
+                    self.subagent
+                );
+            }
         };
         write!(
             formatter,
@@ -733,6 +749,16 @@ mod tests {
                  Agent delegated to it, which is reported to that Agent, so nothing more is \
                  owed of the work you delegated and no further Report of it follows. Its \
                  session_id is {subagent}, which read_subagent and send_to_subagent take."
+            )
+        );
+        assert_eq!(
+            ended(SubagentWorkEnding::WakeWaitsForNextTurn),
+            format!(
+                "Subagent Report from Shaman: the Subagents the Subagent \"Researcher\" you \
+                 delegated to through the Broker delegated to have settled, but it has no \
+                 Provider process running to wake, so their Reports wait for its next Turn and \
+                 nothing more is owed of the work you delegated. Its session_id is {subagent}, \
+                 which read_subagent and send_to_subagent take."
             )
         );
     }

@@ -102,6 +102,17 @@ impl SessionStore {
         }
     }
 
+    /// Takes up that the Reports held for `session_id` wait for the head of
+    /// its next Turn, no Provider process running to wake its Agent with
+    /// them: a Continuation they would have woken comes of none of them
+    /// (CONTEXT.md: Subagent Report).
+    pub(crate) fn reports_wait_for_next_turn(&self, session_id: SessionId) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .delegated_wake_waits(session_id);
+    }
+
     /// Brings `session_id` back from being set aside — and every Session above
     /// it, since the one a tree is listed by is its top-level Session — now
     /// that its Provider has taken Reports for its Agent, which is working on

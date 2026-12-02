@@ -1841,8 +1841,13 @@ impl ProviderOrchestrator {
     /// Provider process to take them, and they wait for the head of the
     /// Session's next Turn: Shaman starts no Provider to deliver one.
     fn deliver_held_reports(&self, recipient: SessionId) {
-        if let Some(actor) = self.owner_commands(recipient) {
-            let _ = actor.send(ProviderCommand::DeliverReports { target: recipient });
+        let sent = self.owner_commands(recipient).is_some_and(|actor| {
+            actor
+                .send(ProviderCommand::DeliverReports { target: recipient })
+                .is_ok()
+        });
+        if !sent {
+            self.sessions.reports_wait_for_next_turn(recipient);
         }
     }
 
@@ -4005,7 +4010,10 @@ async fn run_provider_session(
                         // A Continuation owed for a Move that could not
                         // begin is given up rather than tried again: the
                         // Move's note waits for the next Turn.
-                        AgentWake::Waiting => sessions.forgo_move_continuation(session_id),
+                        AgentWake::Waiting => {
+                            sessions.forgo_move_continuation(session_id);
+                            sessions.reports_wait_for_next_turn(session_id);
+                        }
                         AgentWake::MovedMeanwhile => {}
                         AgentWake::Stopping => break 'actor,
                     }

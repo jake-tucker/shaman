@@ -220,6 +220,9 @@ pub(super) enum Ending {
     /// The last of them settled within a Turn someone else began, which
     /// takes what it had to say.
     WithinAnotherTurn,
+    /// The Subagents it set working settled, but what they had to say waits
+    /// for the Agent's next Turn, there being nothing running to wake it.
+    WakeWaits,
 }
 
 /// Holds `work` among what recipients set going in a Session, `works`,
@@ -829,6 +832,28 @@ fn holds_only_rows(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
         && snapshot.activities.iter().any(|activity| {
             activity.turn_id() == Some(turn.id) && matches!(activity, Activity::Subagent { .. })
         })
+}
+
+/// Takes up that what Subagents had to say waits for the next Turn of
+/// `session_id`'s Agent, there being nothing running to wake it into a
+/// Continuation: each recipient that followed Subagents there all settled
+/// lets go of them, and where nothing more of its work is owed there, it is
+/// owed the telling that the work ended so.
+pub(super) fn wake_waits<R: Recipient>(
+    tree: &mut impl WorkTree<R>,
+    session_id: SessionId,
+) -> Vec<Followed<R>> {
+    let mut owed = Vec::new();
+    for recipient in let_go_of_settled_subagents(tree, session_id) {
+        if tree.recipient_held(recipient) && !owes_more(tree, session_id, &[recipient]) {
+            owed.push(Followed::Ended {
+                recipient,
+                session_id,
+                ending: Ending::WakeWaits,
+            });
+        }
+    }
+    owed
 }
 
 /// Lets go of the Subagents each recipient's settled Turns set working in
