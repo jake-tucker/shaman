@@ -83,6 +83,7 @@ pub mod notifications;
 pub mod palette;
 pub mod pictures;
 pub mod promotion;
+pub mod provider_management;
 pub mod providers;
 pub mod questionnaire;
 pub mod remotes;
