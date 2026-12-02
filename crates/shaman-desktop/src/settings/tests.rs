@@ -557,7 +557,7 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
     assert!(find(&rt, &row_reset_key("sidekick.hideSubsessions")).is_none());
 }
 
-// ---- Criterion 6: Two Tab stops and every keyboard interaction ----
+// ---- Criterion 6: Three Tab stops and every keyboard interaction ----
 
 #[test]
 fn tab_stops_and_every_key_on_mac_and_windows() {
@@ -573,7 +573,14 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             Some(row_key("appearance.mode").as_str())
         );
 
-        // Only two Tab stops inside the modal: the settings list and the close button.
+        // Three Tab stops inside the modal: the settings list, the tab switcher (one stop for both tabs) and the close
+        // button.
+        let shift = Mods {
+            shift: true,
+            ..BARE
+        };
+        send_key(&mut rt, Key::Tab, BARE);
+        assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
         // Return on the close button does nothing.
@@ -587,24 +594,12 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             focused(&rt).as_deref(),
             Some(row_key("appearance.mode").as_str())
         );
-        // Shift+Tab cycles back to close button, then back to the list.
-        send_key(
-            &mut rt,
-            Key::Tab,
-            Mods {
-                shift: true,
-                ..BARE
-            },
-        );
+        // Shift+Tab cycles back through the close button and the switcher to the list.
+        send_key(&mut rt, Key::Tab, shift);
         assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
-        send_key(
-            &mut rt,
-            Key::Tab,
-            Mods {
-                shift: true,
-                ..BARE
-            },
-        );
+        send_key(&mut rt, Key::Tab, shift);
+        assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
+        send_key(&mut rt, Key::Tab, shift);
         assert_eq!(
             focused(&rt).as_deref(),
             Some(row_key("appearance.mode").as_str())

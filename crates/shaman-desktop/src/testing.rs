@@ -364,3 +364,12 @@ pub(crate) fn asked(
         .flat_map(|reply| reply.asks)
         .collect()
 }
+
+/// The answer to one of the window's own requests, handed the window by its run, and drawn.
+pub(crate) fn hand_own(rt: &mut Runtime<Window>, answer: crate::run::OwnAnswer) {
+    static HANDED: AtomicU64 = AtomicU64::new(500_000);
+    let handed = HANDED.fetch_add(1, Ordering::Relaxed);
+    let handed =
+        shaman_client_runtime::Handed::for_tests(handed, shaman_client_runtime::Event::Own(answer));
+    land(rt, StartEvent::Handed(Box::new(handed)));
+}

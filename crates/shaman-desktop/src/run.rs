@@ -28,20 +28,27 @@ use shaman_managed_client::{ManagedClient, SessionStreamError};
 
 use crate::start::{Cause, Land, StartConfig, StartEvent, StartFailure};
 
+pub mod own;
+
+pub use own::{OwnAnswer, OwnRequest};
+
 /// What the desktop app supplies the runtime: fetched Picture and Attachment bytes travel back from the runtime's
 /// `GET /v1/attachments/{id}` worker as raw in-memory bytes (`Arc<[u8]>`) so Rune decodes them on its own image
 /// decoder threads without ever writing to disk. The composer's paste/drop and the Transcript's links go through the
-/// app's OS services (`os`) on the window's thread.
+/// app's OS services (`os`) on the window's thread. The window's own requests, the settings view's of its Server's
+/// Providers, are carried out by [`own`].
 #[derive(Debug, Default)]
 pub struct Desktop;
 
 impl Client for Desktop {
-    type Request = ();
-    type Answer = ();
+    type Request = OwnRequest;
+    type Answer = OwnAnswer;
     type DrawnAt = ();
     type Drawable = Arc<[u8]>;
 
-    fn carry_out(&mut self, (): (), _context: OwnRequestContext<'_, ()>) {}
+    fn carry_out(&mut self, request: OwnRequest, context: OwnRequestContext<'_, OwnAnswer>) {
+        own::carry_out(request, context.managed, context.answers());
+    }
 
     fn read_clipboard(&mut self, done: Box<dyn FnOnce(ClipboardRead) + Send>) {
         done(ClipboardRead::Empty);

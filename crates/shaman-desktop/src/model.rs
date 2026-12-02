@@ -286,7 +286,7 @@ impl Window {
                 self.pictures.finish_fetch(request, attachment_id, drawable);
                 return Vec::new();
             }
-            Event::Own(()) => return Vec::new(),
+            Event::Own(answer) => return self.take_own(tx, answer),
         };
         let mut catalog_was_unreachable: Option<Outlook> = None;
         let mut remote_failed_origin: Option<Outlook> = None;
@@ -690,6 +690,11 @@ impl Window {
             self.restart.clear_overlay();
             self.settings.clear_transient();
         }
+        // Another window, the TUI or the Server itself may have changed a Provider: read them again where shown.
+        let providers_pushed = matches!(
+            event,
+            ManagedEvent::SettingsSnapshot(_) | ManagedEvent::ModelCatalog(_)
+        );
         // The lifecycle stream is this machine's Server's, so the catalog it carries is its own.
         match &event {
             ManagedEvent::SessionTitleChanged(changed) => {
@@ -732,6 +737,9 @@ impl Window {
         }
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
+        if providers_pushed {
+            asks.extend(self.providers_follow_push());
+        }
         asks
     }
 

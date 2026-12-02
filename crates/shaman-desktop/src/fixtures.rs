@@ -1281,3 +1281,144 @@ pub(crate) fn sample_model_catalog() -> shaman_protocol::ModelCatalog {
         ],
     }
 }
+
+/// Every Provider a Server hosts as `GET /v1/providers` answers it, one of each kind the Providers tab draws: the
+/// three Native Providers (Copilot not signed in), an ACP Provider found on this machine and never turned on
+/// (`gemini`), one defined by hand over a binary found on this machine (`goose`), one installed from the ACP Registry
+/// with an update offered (`opencode`), and one installed unverified and turned off (`qwen-code`, off where the
+/// Settings [`provider_settings`] gives pin it so).
+pub(crate) fn provider_inventory() -> shaman_protocol::ProviderInventory {
+    use shaman_protocol::{
+        AcpChannel, AcpEnv, AcpLaunch, AcpLaunchOutline, ManualAcpProvider, ProviderCatalogStatus,
+        ProviderId, ProviderInventoryEntry, ProviderKind, ProviderSource, ProviderUnavailability,
+        RegistryInstall,
+    };
+    let native = |id: &str, name: &str, availability| ProviderInventoryEntry {
+        id: ProviderId::new(id),
+        display_name: name.to_owned(),
+        kind: ProviderKind::Native,
+        source: ProviderSource::Native,
+        shadowed: Vec::new(),
+        enabled: true,
+        availability,
+        launch: None,
+        registry: None,
+        manual: None,
+    };
+    let outline = |command: &str, args: &[&str], env: &[&str]| AcpLaunchOutline {
+        command: command.to_owned(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: env.iter().map(|key| (*key).to_owned()).collect(),
+    };
+    let goose_launch = AcpLaunch {
+        command: "goose".to_owned(),
+        args: vec!["acp".to_owned()],
+        env: AcpEnv::from([
+            ("GOOSE_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "sk-not-shown"),
+        ]),
+    };
+    shaman_protocol::ProviderInventory {
+        providers: vec![
+            native("codex", "Codex", ProviderCatalogStatus::Fresh),
+            native(
+                "copilot",
+                "Copilot",
+                ProviderCatalogStatus::Unavailable {
+                    reason: ProviderUnavailability::NotSignedIn,
+                    message: "Copilot is not signed in to GitHub.".to_owned(),
+                    fix: "Run `copilot login` in a terminal, then re-check.".to_owned(),
+                },
+            ),
+            native("claude", "Claude", ProviderCatalogStatus::Fresh),
+            ProviderInventoryEntry {
+                id: ProviderId::new("gemini"),
+                display_name: "Gemini CLI".to_owned(),
+                kind: ProviderKind::Acp,
+                source: ProviderSource::AutoDetected,
+                shadowed: Vec::new(),
+                enabled: false,
+                availability: ProviderCatalogStatus::Disabled,
+                launch: Some(outline("gemini", &["--acp"], &[])),
+                registry: None,
+                manual: None,
+            },
+            ProviderInventoryEntry {
+                id: ProviderId::new("goose"),
+                display_name: "Goose".to_owned(),
+                kind: ProviderKind::Acp,
+                source: ProviderSource::Manual,
+                shadowed: vec![ProviderSource::AutoDetected],
+                enabled: true,
+                availability: ProviderCatalogStatus::Fresh,
+                launch: Some(goose_launch.outline()),
+                registry: None,
+                manual: Some(ManualAcpProvider {
+                    display_name: Some("Goose".to_owned()),
+                    acp: goose_launch,
+                }),
+            },
+            ProviderInventoryEntry {
+                id: ProviderId::new("opencode"),
+                display_name: "OpenCode".to_owned(),
+                kind: ProviderKind::Acp,
+                source: ProviderSource::Registry,
+                shadowed: Vec::new(),
+                enabled: true,
+                availability: ProviderCatalogStatus::Fresh,
+                launch: Some(outline("npx", &["-y", "opencode-ai@1.4.2", "acp"], &[])),
+                registry: Some(RegistryInstall {
+                    id: ProviderId::new("opencode"),
+                    name: "OpenCode".to_owned(),
+                    version: "1.4.2".to_owned(),
+                    channel: AcpChannel::Npx,
+                    checksum_verified: None,
+                    update_available: Some("1.5.0".to_owned()),
+                }),
+                manual: None,
+            },
+            ProviderInventoryEntry {
+                id: ProviderId::new("qwen-code"),
+                display_name: "Qwen Code".to_owned(),
+                kind: ProviderKind::Acp,
+                source: ProviderSource::Registry,
+                shadowed: Vec::new(),
+                enabled: false,
+                availability: ProviderCatalogStatus::Disabled,
+                launch: Some(outline("qwen", &["--acp", "--experimental-skills"], &[])),
+                registry: Some(RegistryInstall {
+                    id: ProviderId::new("qwen-code"),
+                    name: "Qwen Code".to_owned(),
+                    version: "0.9.1".to_owned(),
+                    channel: AcpChannel::Binary,
+                    checksum_verified: Some(false),
+                    update_available: None,
+                }),
+                manual: None,
+            },
+        ],
+    }
+}
+
+/// The Settings [`provider_inventory`] stands under: `qwen-code` turned off, `goose` allowed everything, and Codex's
+/// reasoning summary changed from its default.
+pub(crate) fn provider_settings(settings: &mut EffectiveSettings) {
+    use shaman_protocol::{
+        AcpPermissions, AcpProviderSettings, ProviderId, ReasoningSummaryDetail,
+    };
+    settings.provider.acp.insert(
+        ProviderId::new("qwen-code"),
+        AcpProviderSettings {
+            enabled: Some(false),
+            ..AcpProviderSettings::default()
+        },
+    );
+    settings.provider.acp.insert(
+        ProviderId::new("goose"),
+        AcpProviderSettings {
+            permissions: Some(AcpPermissions::AllowAll),
+            ..AcpProviderSettings::default()
+        },
+    );
+    settings.provider.codex.reasoning_summary = ReasoningSummaryDetail::Concise;
+}

@@ -1,11 +1,15 @@
-//! The desktop app's minimal settings view: a modal sheet over a scrim listing every Client Setting the app reads that
-//! takes fixed named values, under the schema's group headings in schema order (spec E12, seam 2).
+//! The desktop app's settings view: a modal sheet over a scrim with two tabs a segmented switcher in its header
+//! chooses between (spec #919, Slice G). **General** lists every Client Setting the app reads that takes fixed named
+//! values, under the schema's group headings in schema order (spec E12, seam 2), in a sheet `680 pt` wide.
+//! **Providers** widens the sheet to `900×640 pt` and manages every Provider its Server hosts ([`providers`]).
 //!
-//! This module names no Setting in its own code: it picks rows purely by [`lists_setting`] over a
+//! The General tab names no Setting in this module's code: it picks rows purely by [`lists_setting`] over a
 //! `&'static [SettingDescriptor]` table (defaulting to [`SCHEMA`]), chooses each row's control purely by
 //! [`control_kind`] (a switch for a two-choice `true`/`false` Setting, a segmented control otherwise), formats values
 //! in words derived from their Config Document spelling, and applies or resets each change through the same Server
-//! administration call the TUI's settings panel makes.
+//! administration call the TUI's settings panel makes. The Providers tab changes its Settings through that call too.
+//!
+//! Onboarding stays the TUI's: the settings view is usable before it, every value in it being its Server's.
 
 use std::collections::HashMap;
 
@@ -34,6 +38,7 @@ use crate::run::Ask;
 use crate::whole_window::ServerStanding;
 use crate::window::Window;
 
+pub(crate) mod providers;
 #[cfg(test)]
 mod tests;
 
@@ -49,9 +54,9 @@ pub(crate) const STACK_THRESHOLD: f32 = 560.0;
 /// Maximum height of the settings modal sheet, in points, capped further by the window's own height minus margins.
 const SHEET_MAX_HEIGHT: f32 = 680.0;
 
-/// Foot note shown at the bottom of the settings view (spec E12).
+/// Foot note shown at the bottom of the settings view: what it does not change (spec #919, G1).
 pub(crate) const FOOT_NOTE: &str =
-    "Providers, serving and other settings are changed in the TUI for now.";
+    "Serving, workspace roots, and derivation settings are changed in the TUI.";
 
 /// Row error shown when saving or resetting a Setting fails (spec E12).
 pub(crate) const SAVE_FAILED_MESSAGE: &str = "Couldn't save. Shaman's server isn't answering.";
@@ -67,6 +72,42 @@ pub(crate) const SETTINGS_CLOSE_KEY: &str = "settings-close";
 pub(crate) const SETTINGS_LIST_KEY: &str = "settings-list";
 pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
+pub(crate) const SETTINGS_TABS_KEY: &str = "settings-tabs";
+pub(crate) const SETTINGS_BACK_KEY: &str = "settings-back";
+
+/// The width of the header's tab switcher.
+const TABS_WIDTH: f32 = 210.0;
+
+/// The tabs of the settings view, in the order its switcher shows them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    General,
+    Providers,
+}
+
+impl SettingsTab {
+    pub(crate) const ALL: [Self; 2] = [Self::General, Self::Providers];
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Providers => "Providers",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
+    }
+}
+
+/// Element key for a tab's segment in the header's switcher.
+pub(crate) fn tab_key(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "settings-tab-general",
+        SettingsTab::Providers => "settings-tab-providers",
+    }
+}
 
 /// The Sidebar foot's gear icon, drawn with 1pt strokes matching Rune's built-in shell icons.
 pub(crate) static GEAR_ICON: Icon = Icon {
@@ -241,6 +282,10 @@ struct PendingEdit {
 pub(crate) struct SettingsView {
     open: bool,
     schema: &'static [SettingDescriptor],
+    /// The tab on show.
+    pub(crate) tab: SettingsTab,
+    /// What the Providers tab holds.
+    pub(crate) providers: providers::ProvidersView,
     pub(crate) selected: usize,
     next_request_id: u64,
     pending: HashMap<&'static str, PendingEdit>,
@@ -255,6 +300,8 @@ impl Default for SettingsView {
         Self {
             open: false,
             schema: SCHEMA,
+            tab: SettingsTab::General,
+            providers: providers::ProvidersView::default(),
             selected: 0,
             next_request_id: 1,
             pending: HashMap::new(),
@@ -284,20 +331,35 @@ impl SettingsView {
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_open(&mut self) {
         self.open = true;
+        self.tab = SettingsTab::General;
         self.selected = 0;
         self.errors.clear();
+    }
+
+    /// Opens the settings sheet on its Providers tab for a debug scene, as though `inventory` had been read.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_providers(
+        &mut self,
+        inventory: shaman_protocol::ProviderInventory,
+        selected: Option<&str>,
+    ) {
+        self.pose_open();
+        self.tab = SettingsTab::Providers;
+        self.providers.pose(inventory, selected);
     }
 
     /// Closes the settings sheet without touching focus (used when a notification press dismisses all overlays).
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.errors.clear();
+        self.providers.clear_transient();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
     pub(crate) fn clear_transient(&mut self) {
         self.pending.clear();
         self.errors.clear();
+        self.providers.clear_transient();
     }
 
     /// Closes the settings sheet and clears all transient state (used when the run ends, so it never shows without a
@@ -306,6 +368,7 @@ impl SettingsView {
         self.open = false;
         self.pending.clear();
         self.errors.clear();
+        self.providers.clear_transient();
     }
 
     /// Drops any optimistic pending edit whose target choice now matches the authoritative `settings` snapshot.
@@ -327,6 +390,9 @@ impl SettingsView {
 
     /// Clears any pending edit and error associated with `request_id` after the Server confirms it.
     pub(crate) fn complete_request(&mut self, request_id: u64) {
+        if self.providers.settle_setting(request_id, false) {
+            return;
+        }
         if let Some(key) = self.pending_key_for(request_id) {
             self.pending.remove(key);
             self.errors.remove(key);
@@ -336,6 +402,9 @@ impl SettingsView {
     /// Rolls back the optimistic pending edit matching `request_id` and records [`SAVE_FAILED_MESSAGE`] on its row.
     /// Returns `true` if `request_id` matched the row's active in-flight edit.
     pub(crate) fn fail_request(&mut self, request_id: u64) -> bool {
+        if self.providers.settle_setting(request_id, true) {
+            return true;
+        }
         let Some(key) = self.pending_key_for(request_id) else {
             return false;
         };
@@ -453,8 +522,10 @@ impl Window {
         self.composer.focused = false;
         self.sidebar.search.focused = false;
         self.settings.open = true;
+        self.settings.tab = SettingsTab::General;
         self.settings.selected = 0;
         self.settings.errors.clear();
+        self.settings.providers.clear_transient();
         self.synced_surface = None;
         let focus_target = listed_rows(self.settings.schema)
             .first()
@@ -470,7 +541,48 @@ impl Window {
         }
         self.settings.open = false;
         self.settings.errors.clear();
+        self.settings.providers.clear_transient();
         self.focus_main_foot(tx);
+    }
+
+    /// Shows `tab`, reading the Providers afresh as their tab shows, and moves the keys to its list.
+    pub(crate) fn show_settings_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+        if !self.settings.open {
+            return;
+        }
+        let was = self.settings.tab;
+        self.settings.tab = tab;
+        self.settings.providers.subview = providers::ProvidersSubview::Detail;
+        match tab {
+            SettingsTab::General => {
+                let target = listed_rows(self.settings.schema)
+                    .get(self.settings.selected)
+                    .map(|descriptor| row_key(descriptor.key))
+                    .unwrap_or_else(|| SETTINGS_CLOSE_KEY.to_owned());
+                if was != tab {
+                    tx.focus_when_shown(target, false);
+                }
+            }
+            SettingsTab::Providers => {
+                if was != tab {
+                    self.read_providers();
+                    self.focus_providers_list(tx);
+                }
+            }
+        }
+    }
+
+    /// Answers the settings view's semantic commands of its own: the tab before or after the one on show, wrapping.
+    pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
+        let step = match command {
+            SemanticCommandId::SettingsTabPrevious => SettingsTab::ALL.len() - 1,
+            SemanticCommandId::SettingsTabNext => 1,
+            _ => return false,
+        };
+        let next = SettingsTab::ALL[(self.settings.tab.index() + step) % SettingsTab::ALL.len()];
+        self.show_settings_tab(next, tx);
+        tx.focus_when_shown(tab_key(next), true);
+        true
     }
 
     /// Moves the settings list selection to `row_index`, focuses that row, and keeps it in view.
@@ -506,6 +618,15 @@ impl Window {
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
+        self.apply_descriptor_choice(descriptor, choice_index);
+    }
+
+    /// Picks `choice_index` for `descriptor`, updating optimistically and asking the Server to pin it.
+    pub(crate) fn apply_descriptor_choice(
+        &mut self,
+        descriptor: &'static SettingDescriptor,
+        choice_index: usize,
+    ) {
         let Some(choices) = fixed_choices(descriptor) else {
             return;
         };
@@ -624,6 +745,11 @@ impl Window {
         let Some(&descriptor) = rows.get(row_index) else {
             return;
         };
+        self.reset_descriptor(descriptor);
+    }
+
+    /// Removes the pin on `descriptor`, sending its reset to the Server so its built-in default resumes.
+    pub(crate) fn reset_descriptor(&mut self, descriptor: &'static SettingDescriptor) {
         let default_index = default_choice_index(descriptor);
         let request_id = self.settings.take_request_id();
         self.settings.errors.remove(descriptor.key);
@@ -652,7 +778,7 @@ impl Window {
 /// pass through to Rune's modal focus trap (keeping the list and close button as the only two Tab stops).
 fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Escape && bare(ev.mods) {
-        if !tx.key_repeat() {
+        if !tx.key_repeat() && !window.leave_providers_subview(tx) {
             window.close_settings(tx);
         }
         return true;
@@ -724,27 +850,29 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-/// Draws the settings modal sheet over a scrim into `layer` when open.
+/// Draws the settings modal sheet over a scrim into `layer` when open, and over it the confirmation a Provider's
+/// removal opens.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if !window.settings.open {
         return;
     }
     let c = &kit.c;
     let available_width = (window.layout_width - 2.0 * SHEET_MARGIN).max(0.0);
+    let available_height = (window.viewport[1] - 2.0 * SHEET_MARGIN).max(0.0);
+    let widest = match window.settings.tab {
+        SettingsTab::General => SHEET_MAX_WIDTH,
+        SettingsTab::Providers => providers::SHEET_WIDTH,
+    };
     #[cfg(any(debug_assertions, test))]
     let sheet_width = if window.settings.narrow_preview {
         (STACK_THRESHOLD - 40.0).min(available_width)
     } else {
-        available_width.min(SHEET_MAX_WIDTH)
+        available_width.min(widest)
     };
     #[cfg(not(any(debug_assertions, test)))]
-    let sheet_width = available_width.min(SHEET_MAX_WIDTH);
+    let sheet_width = available_width.min(widest);
 
-    let stacked = sheet_width < STACK_THRESHOLD;
-    let max_height = (window.viewport[1] - 2.0 * SHEET_MARGIN).clamp(0.0, SHEET_MAX_HEIGHT);
-    let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
     let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
-
     let close_button = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -756,23 +884,228 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .shortcut_hint(esc_hint)
         .on_press_tx(Window::close_settings);
 
-    let header = row()
+    let in_subview = window.settings.tab == SettingsTab::Providers
+        && window.settings.providers.subview != providers::ProvidersSubview::Detail;
+    let header = if in_subview {
+        providers::breadcrumb(window, kit, close_button)
+    } else {
+        header(window, kit, close_button)
+    };
+
+    let panel = col()
+        .key(SETTINGS_SHEET_KEY)
+        .role("dialog")
+        .label("Settings")
+        .w_full()
+        .max_w(sheet_width)
+        .min_h(0.0)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(header);
+    let panel = match window.settings.tab {
+        SettingsTab::General => {
+            let stacked = sheet_width < STACK_THRESHOLD;
+            panel
+                .max_h(available_height.min(SHEET_MAX_HEIGHT))
+                .shrink()
+                .child(
+                    col()
+                        .key(SETTINGS_LIST_KEY)
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(general_rows(window, stacked, kit)),
+                )
+                .child(
+                    row()
+                        .key(SETTINGS_FOOT_KEY)
+                        .w_full()
+                        .px(20.0)
+                        .py(12.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                        .child(
+                            text(FOOT_NOTE)
+                                .key(providers::FOOT_NOTE_KEY)
+                                .font(kit.ty.small)
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                )
+        }
+        SettingsTab::Providers => {
+            // A fixed height, so the body between the fixed header and footer bounds its own scroll viewports.
+            let sheet_height = available_height.min(providers::SHEET_HEIGHT);
+            let geometry = providers::Geometry {
+                body_height: (sheet_height
+                    - providers::HEADER_HEIGHT
+                    - providers::FOOTER_HEIGHT
+                    - 2.0)
+                    .max(0.0),
+                narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
+            };
+            let panel = panel
+                .h(sheet_height)
+                .child(providers::body(window, kit, geometry));
+            if in_subview {
+                panel
+            } else {
+                panel.child(providers::footer(window, kit, FOOT_NOTE))
+            }
+        }
+    };
+
+    let panel = kit
+        .elevate(panel, &kit.elevation.overlay)
+        .modal_tx(true, Window::close_settings)
+        .modal_click_outside(true)
+        .on_key_preview(sheet_key_preview);
+
+    layer.push(
+        el().key(SETTINGS_SCRIM_KEY)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(c.scrim)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key(SETTINGS_LAYER_KEY)
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(SHEET_MARGIN)
+            .center()
+            .child(panel),
+    );
+    providers::removal::view(window, kit, layer);
+}
+
+/// The sheet's header: its title, the tab switcher centred, and "Close".
+fn header(window: &Window, kit: &Kit, close_button: El) -> El {
+    let c = &kit.c;
+    let title_font = TextStyle { ..kit.ty.ui_medium }.lh(18.0);
+    row()
         .key(SETTINGS_HEADER_KEY)
         .w_full()
+        .h(providers::HEADER_HEIGHT)
         .px(20.0)
-        .py(14.0)
         .center_y()
-        .gap(8.0)
+        .gap(12.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(
-            text("Settings")
-                .key(SETTINGS_TITLE_KEY)
-                .font(title_font)
-                .color(c.text_base),
+            row().grow(1.0).shrink().min_w(0.0).child(
+                text("Settings")
+                    .key(SETTINGS_TITLE_KEY)
+                    .font(title_font)
+                    .color(c.text_base)
+                    .truncate()
+                    .min_w(0.0),
+            ),
         )
-        .child(el().grow(1.0))
-        .child(close_button);
+        .child(tab_switcher(window, kit))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .justify_end()
+                .child(close_button),
+        )
+}
 
+/// The header's segmented switcher between the tabs: one Tab stop, `←`/`→` stepping between them.
+fn tab_switcher(window: &Window, kit: &Kit) -> El {
+    let c = &kit.c;
+    let m = kit
+        .metrics
+        .segmented
+        .unwrap_or_else(|| SegmentedMetrics::kit(kit));
+    let inner_h = m.height - 2.0 * m.inset;
+    let inner_r = (m.radius - m.inset).max(0.0);
+    let font = TextStyle {
+        line_height: 13.0,
+        ..kit.ty.ui_medium
+    };
+    let active = window.settings.tab;
+    let mut track = row()
+        .key(SETTINGS_TABS_KEY)
+        .role("tablist")
+        .label("Settings")
+        .focus_group()
+        .on_key(tabs_key)
+        .equal_columns(SettingsTab::ALL.len())
+        .w(TABS_WIDTH)
+        .h(m.height)
+        .center_y()
+        .radius(m.radius)
+        .fill(c.bg_base)
+        .padding(m.inset)
+        .gap(m.gap)
+        .border(1.0, c.border_base)
+        .child(
+            el().key("settings-tab-indicator")
+                .grid_cell(active.index())
+                .h(inner_h)
+                .radius(inner_r)
+                .fill(c.layer_02)
+                .border(0.5, c.border_strong)
+                .token_motion(kit.motion.control),
+        );
+    for tab in SettingsTab::ALL {
+        let on = tab == active;
+        let segment = row()
+            .key(tab_key(tab))
+            .role("tab")
+            .label(tab.label())
+            .position_in_set(tab.index() + 1, SettingsTab::ALL.len())
+            .focusable(true)
+            .focus_selected(on)
+            .grid_cell(tab.index())
+            .grow(1.0)
+            .h(inner_h)
+            .px(10.0)
+            .center()
+            .radius(inner_r)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.show_settings_tab(tab, tx);
+            })
+            .child(
+                text(tab.label())
+                    .font(font)
+                    .color(if on { c.text_base } else { c.text_muted }),
+            );
+        track = track.child(if on {
+            segment
+        } else {
+            kit.interactive(segment)
+        });
+    }
+    track
+}
+
+/// The switcher's keys: `←` and `→` show the tab before or after, wrapping, as the TUI's settings panel does.
+fn tabs_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !bare(ev.mods) {
+        return false;
+    }
+    let command = match ev.key {
+        RuneKey::Left => SemanticCommandId::SettingsTabPrevious,
+        RuneKey::Right => SemanticCommandId::SettingsTabNext,
+        _ => return false,
+    };
+    window.run_settings_command(command, tx)
+}
+
+/// The General tab's rows under their group headings.
+fn general_rows(window: &Window, stacked: bool, kit: &Kit) -> El {
+    let c = &kit.c;
     let groups = grouped_rows(window.settings.schema);
     let total_rows: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
     let selected = if total_rows == 0 {
@@ -815,79 +1148,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             ));
         }
     }
-
-    let body = col()
-        .key(SETTINGS_LIST_KEY)
-        .w_full()
-        .shrink()
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(rows_col);
-
-    let footer = row()
-        .key(SETTINGS_FOOT_KEY)
-        .w_full()
-        .px(20.0)
-        .py(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(
-            text(FOOT_NOTE)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .wrap(),
-        );
-
-    #[cfg(any(debug_assertions, test))]
-    let panel_max_w = if window.settings.narrow_preview {
-        sheet_width
-    } else {
-        SHEET_MAX_WIDTH
-    };
-    #[cfg(not(any(debug_assertions, test)))]
-    let panel_max_w = SHEET_MAX_WIDTH;
-
-    let panel = col()
-        .key(SETTINGS_SHEET_KEY)
-        .role("dialog")
-        .label("Settings")
-        .w_full()
-        .max_w(panel_max_w)
-        .max_h(max_height)
-        .shrink()
-        .min_h(0.0)
-        .radius(12.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(header)
-        .child(body)
-        .child(footer);
-
-    let panel = kit
-        .elevate(panel, &kit.elevation.overlay)
-        .modal_tx(true, Window::close_settings)
-        .modal_click_outside(true)
-        .on_key_preview(sheet_key_preview);
-
-    layer.push(
-        el().key(SETTINGS_SCRIM_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .fill(c.scrim)
-            .a11y_hidden(),
-    );
-    layer.push(
-        col()
-            .key(SETTINGS_LAYER_KEY)
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .padding(SHEET_MARGIN)
-            .center()
-            .child(panel),
-    );
+    rows_col
 }
 
 /// Draws one Setting row: a single accessible item whose inner controls are inert (not Tab stops) and hidden from the

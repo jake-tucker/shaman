@@ -1313,6 +1313,57 @@ pub(crate) const SCENES: &[Scene] = &[
         w.settings.narrow_preview = true;
         w.settings.pose_open();
     }),
+    // The settings view's Providers tab, `900×640 pt`: every kind of Provider listed, an ACP Registry install with an
+    // update offered selected.
+    ("settings-providers", |w| {
+        pose_providers(w, "opencode");
+    }),
+    // The Providers tab on a Native Provider: its Approval Posture as plain words beside each spelling, and Codex's
+    // reasoning summary changed from its default.
+    ("settings-providers-native", |w| {
+        pose_providers(w, "codex");
+    }),
+    // The Providers tab on a Provider defined by hand over a binary found on this machine, with the note an edit left
+    // Working Sessions.
+    ("settings-providers-manual", |w| {
+        pose_providers(w, "goose");
+        w.settings.providers.pose_notice(
+            "goose",
+            "Saved. 1 working session finishes its turn on the provider as it was.",
+        );
+    }),
+    // The Providers tab on a Native Provider that is not signed in, its fix in plain words.
+    ("settings-providers-unavailable", |w| {
+        pose_providers(w, "copilot");
+    }),
+    // The Providers tab on an ACP Provider found on this machine and never turned on.
+    ("settings-providers-detected", |w| {
+        pose_providers(w, "gemini");
+    }),
+    // The Providers tab below its two-column floor: the list over the detail, each Approval Posture choice on two
+    // lines.
+    ("settings-providers-narrow", |w| {
+        pose_providers(w, "codex");
+        w.settings.narrow_preview = true;
+    }),
+    // Removing a Provider defined by hand: the confirmation over the sheet, saying what runs in its place.
+    ("settings-provider-removal", |w| {
+        pose_providers(w, "goose");
+        pose_removal(w, "goose", None);
+    }),
+    // Uninstalling a Provider the Server refused with a 409 Conflict, said inside the confirmation.
+    ("settings-provider-removal-conflict", |w| {
+        pose_providers(w, "opencode");
+        pose_removal(
+            w,
+            "opencode",
+            Some(crate::run::own::ProviderFailure {
+                kind: Some(shaman_managed_client::ProviderRefusalKind::Conflict),
+                message: "A session of opencode is working; uninstall it once that has finished."
+                    .to_owned(),
+            }),
+        );
+    }),
     // Rename dialog open over the open Session, with character count and "Derive a title" offered.
     ("rename-dialog", |w| {
         working(w, Platform::current());
@@ -3027,4 +3078,33 @@ pub(crate) fn scene(name: &str) -> fn(&mut Window) {
         .find(|(scene, _)| *scene == name)
         .map(|(_, set)| *set)
         .unwrap_or_else(|| panic!("no scene named {name:?}"))
+}
+
+/// The settings view open on its Providers tab over a working Session, as though the fixtures' inventory had been
+/// read under their Settings, `selected` chosen.
+fn pose_providers(w: &mut Window, selected: &str) {
+    working(w, Platform::current());
+    let _ = w
+        .model
+        .apply(fixtures::settings_event(fixtures::provider_settings));
+    w.settings
+        .pose_providers(fixtures::provider_inventory(), Some(selected));
+}
+
+/// The removal confirmation open on `provider`, refused with `failure` where one is given.
+fn pose_removal(w: &mut Window, provider: &str, failure: Option<crate::run::own::ProviderFailure>) {
+    let entry = fixtures::provider_inventory()
+        .providers
+        .into_iter()
+        .find(|entry| entry.id.as_str() == provider)
+        .expect("the fixtures list the provider");
+    let removal = shaman_client_model::provider_management::removal(&entry)
+        .expect("the provider can be removed");
+    w.settings.providers.removal = Some(crate::settings::providers::RemovalDialog {
+        provider: entry.id,
+        name: entry.display_name,
+        removal,
+        removing: None,
+        failure,
+    });
 }

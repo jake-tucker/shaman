@@ -244,6 +244,17 @@ pub fn plain_text(text: &str) -> String {
     text.replace('`', "").trim().to_owned()
 }
 
+/// What a Server said in refusing a Provider route, as a sentence a reader is
+/// shown: plain text, beginning with a capital and ending with a full stop.
+pub fn refusal_sentence(message: &str) -> String {
+    let plain = sentence_case(&plain_text(message));
+    if plain.is_empty() || plain.ends_with(['.', '!', '?']) {
+        plain
+    } else {
+        format!("{plain}.")
+    }
+}
+
 fn sentence_case(text: &str) -> String {
     let mut characters = text.chars();
     match characters.next() {
@@ -396,9 +407,9 @@ pub fn removal(entry: &ProviderInventoryEntry) -> Option<Removal> {
 pub fn draining_note(draining_sessions: u32) -> Option<String> {
     match draining_sessions {
         0 => None,
-        1 => Some("1 working session finishes its turn on the previous version.".to_owned()),
+        1 => Some("1 working session finishes its turn on the provider as it was.".to_owned()),
         many => Some(format!(
-            "{many} working sessions finish their turn on the previous version."
+            "{many} working sessions finish their turn on the provider as it was."
         )),
     }
 }
@@ -541,6 +552,20 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_reads_as_a_sentence() {
+        assert_eq!(
+            refusal_sentence(
+                "a session of `opencode` is working; uninstall it once that has finished"
+            ),
+            "A session of opencode is working; uninstall it once that has finished."
+        );
+        assert_eq!(
+            refusal_sentence("Nothing is installed."),
+            "Nothing is installed."
+        );
+    }
+
+    #[test]
     fn enablement_reads_the_settings_pin_first_and_changes_through_the_right_setting() {
         let mut settings = EffectiveSettings::default();
         let gemini = acp("gemini", ProviderSource::AutoDetected);
@@ -597,11 +622,11 @@ mod tests {
         assert_eq!(draining_note(0), None);
         assert_eq!(
             draining_note(1).as_deref(),
-            Some("1 working session finishes its turn on the previous version.")
+            Some("1 working session finishes its turn on the provider as it was.")
         );
         assert_eq!(
             draining_note(3).as_deref(),
-            Some("3 working sessions finish their turn on the previous version.")
+            Some("3 working sessions finish their turn on the provider as it was.")
         );
     }
 }
