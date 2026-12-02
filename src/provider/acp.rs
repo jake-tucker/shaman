@@ -580,6 +580,11 @@ impl ProviderRuntime for AcpRuntime {
         true
     }
 
+    // Asking it what it offers launches it, so it is asked only as a client reads the catalog.
+    fn discovers_when_read(&self) -> bool {
+        true
+    }
+
     /// Finds the command launching the Provider without launching anything, then, where no
     /// verdict that it is usable still stands, launches it to open a session in an empty
     /// directory of Shaman's own, which says whether it starts, speaks Shaman's protocol and lets

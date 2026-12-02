@@ -116,6 +116,11 @@ struct CatalogState {
     /// Whether the discovery running answers for Settings no longer in force,
     /// and so is to be followed by another.
     rediscover: bool,
+    /// Whether the catalog was made for a Provider newly hosted whose runtime
+    /// [`ProviderRuntime::discovers_when_read`], and waits for a client to
+    /// read the catalog before its Provider is asked what it offers. Any
+    /// discovery beginning answers it.
+    awaiting_reader: bool,
 }
 
 impl CatalogState {
@@ -313,10 +318,12 @@ impl ModelCatalogService {
     /// where it has changed since they were last read, and discovery begun of
     /// what that leaves fresh: a Provider newly hosted is given a catalog, and
     /// one whose runtime was replaced a fresh one, each asked for its Models
-    /// at once where it is on; one renamed keeps its catalog under its new
-    /// name; and one hosted no longer is let go, its runtime with it. The
-    /// hosted set is read under the catalogs' lock, so a reader that read an
-    /// older one never puts it back over a newer.
+    /// at once where it is on — but for one whose runtime
+    /// [`ProviderRuntime::discovers_when_read`], which waits for a client to
+    /// read the catalog ([`Self::read`]); one renamed keeps its catalog under
+    /// its new name; and one hosted no longer is let go, its runtime with it.
+    /// The hosted set is read under the catalogs' lock, so a reader that read
+    /// an older one never puts it back over a newer.
     fn reconcile_and_begin_discovery(&self) -> Arc<Vec<ProviderCatalog>> {
         let mut catalogs = self.lock();
         let hosted = self.registry.hosted();
@@ -350,10 +357,14 @@ impl ModelCatalogService {
         catalogs.catalogs = Arc::new(built);
         let current = catalogs.catalogs.clone();
         drop(catalogs);
-        // A Provider newly hosted, or edited, is the user's own act, and is
-        // asked at once what it offers now, where it is on.
+        // A Provider newly hosted, or edited, is asked at once what it offers
+        // now, where it is on — but one that would be launched for the asking
+        // waits for a client to read the catalog, so neither a Server starting
+        // nor what it hosts changing launches it by itself.
         for catalog in fresh {
-            if catalog.is_enabled() {
+            if catalog.runtime.discovers_when_read() {
+                catalog.await_reader();
+            } else if catalog.is_enabled() {
                 catalog.begin_refresh();
             }
         }
@@ -374,13 +385,24 @@ impl ModelCatalogService {
         });
     }
 
+    /// Every catalog, reconciled, as a client reads them: discovery is begun
+    /// of every Provider on whose catalog waits for a reader to ask it.
+    fn read(&self) -> Arc<Vec<ProviderCatalog>> {
+        let catalogs = self.reconcile_and_begin_discovery();
+        for catalog in catalogs.iter() {
+            catalog.begin_refresh_if_awaiting_reader();
+        }
+        catalogs
+    }
+
     /// The catalogs a client is told of: every Native Provider, on or off,
     /// and every ACP Provider the user turned on, installed, or defined by
     /// hand. One Shaman merely found on this machine is left out until the
     /// user turns it on, so nothing they never chose clutters a Remote's,
-    /// a thin Client's, or a Sidekick's list (ADR-0091).
+    /// a thin Client's, or a Sidekick's list (ADR-0091). Reading them is a
+    /// client's read ([`Self::read`]).
     fn published(&self) -> Vec<ProviderCatalog> {
-        self.reconcile_and_begin_discovery()
+        self.read()
             .iter()
             .filter(|catalog| catalog.is_published())
             .cloned()
@@ -410,7 +432,7 @@ impl ModelCatalogService {
     /// only what it remembered is what calls this; a Provider already
     /// discovered live is left alone, so reconnecting clients cost nothing.
     pub(crate) fn warm(&self) {
-        for catalog in self.reconcile_and_begin_discovery().iter() {
+        for catalog in self.read().iter() {
             if !catalog.is_enabled() {
                 continue;
             }
@@ -826,6 +848,31 @@ impl ProviderCatalog {
         }
     }
 
+    /// Leaves this catalog's Provider to be asked what it offers once a
+    /// client reads the catalog, where nothing asks it sooner.
+    fn await_reader(&self) {
+        self.state
+            .lock()
+            .expect("Model catalog lock is not poisoned")
+            .awaiting_reader = true;
+    }
+
+    /// Asks this catalog's Provider what it offers where its catalog waits
+    /// for a reader to, and the user has it on: one turned off is asked as it
+    /// is turned on instead.
+    fn begin_refresh_if_awaiting_reader(&self) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .expect("Model catalog lock is not poisoned");
+        if state.awaiting_reader {
+            self.begin_refresh_locked(&mut state);
+        }
+    }
+
     fn begin_refresh(&self) {
         let mut state = self
             .state
@@ -839,6 +886,7 @@ impl ProviderCatalog {
             return;
         }
         state.refreshing = true;
+        state.awaiting_reader = false;
         let catalog = self.clone();
         tokio::spawn(async move { catalog.discover().await });
     }
@@ -2933,6 +2981,135 @@ mod tests {
             default_of(&learn(&previous, probed, &[])),
             ["pro"],
             "a discovery naming a default is taken at its word"
+        );
+    }
+
+    /// An ACP Provider's runtime as the catalog sees it: asking it what it offers would launch
+    /// it, so its catalog waits for a reader; it counts each time it is asked.
+    struct ReadLazily {
+        provider: crate::provider::AcpProvider,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl ProviderRuntime for ReadLazily {
+        fn provider_id(&self) -> ProviderId {
+            self.provider.id().clone()
+        }
+
+        fn display_name(&self) -> &str {
+            self.provider.display_name()
+        }
+
+        fn kind(&self) -> crate::protocol::ProviderKind {
+            crate::protocol::ProviderKind::Acp
+        }
+
+        fn source(&self) -> ProviderSource {
+            self.provider.source()
+        }
+
+        fn discovers_when_read(&self) -> bool {
+            true
+        }
+
+        fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let model = ModelDescriptor {
+                provider: self.provider_id(),
+                ..learnt_model("pro", Vec::new())
+            };
+            Box::pin(async move { Ok(ProviderModelDiscovery::new(vec![model])) })
+        }
+
+        fn start_session(
+            &self,
+            _request: ProviderSessionRequest,
+        ) -> ProviderFuture<'_, ProviderSessionConnection> {
+            unimplemented!("catalog tests never start Sessions")
+        }
+
+        fn run_errand(
+            &self,
+            _errand: crate::provider::ProviderErrand,
+        ) -> crate::provider::ErrandFuture<'_> {
+            unimplemented!("catalog tests never run Errands")
+        }
+
+        fn errand_selection(&self) -> Option<AgentSelection> {
+            None
+        }
+
+        fn shutdown(&self) -> ProviderFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// An ACP Provider coming to be hosted and on — found on this machine as a Server starts,
+    /// say — is not launched to ask what it offers until a client reads the catalog.
+    #[tokio::test]
+    async fn an_acp_provider_newly_hosted_is_asked_what_it_offers_only_as_a_client_reads() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let registry = ProviderRegistry::launching_acp_with(Vec::new(), {
+            let asked = asked.clone();
+            Arc::new(move |provider| {
+                Arc::new(ReadLazily {
+                    provider,
+                    asked: asked.clone(),
+                })
+            })
+        });
+        let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
+        let service =
+            ModelCatalogService::new(registry.clone(), settings_rx, CatalogMemory::none());
+        let mut changes = service.subscribe();
+        let provider = ProviderId::new("lazy");
+
+        registry.offer(crate::provider::AcpProvider::new(
+            provider.clone(),
+            ProviderSource::Registry,
+            "Lazy",
+            "lazy-acp",
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), changes.changed())
+            .await
+            .expect("the catalog follows the registry in time")
+            .expect("the catalog follows the registry");
+
+        let waiting = service
+            .lock()
+            .catalogs
+            .iter()
+            .find(|catalog| catalog.provider == provider)
+            .expect("the Provider newly hosted has a catalog")
+            .clone();
+        assert!(waiting.is_enabled(), "a Provider installed is on");
+        assert!(
+            !waiting.state.lock().unwrap().refreshing,
+            "no discovery begins as the Provider comes to be hosted"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        let read = service.current();
+        assert_eq!(
+            read.providers
+                .iter()
+                .find(|catalog| catalog.provider == provider)
+                .map(|catalog| &catalog.status),
+            Some(&ProviderCatalogStatus::Refreshing),
+            "a client reading the catalog begins its discovery"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Provider is asked in time");
+        service.current();
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "reading again asks nothing more"
         );
     }
 }

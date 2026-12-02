@@ -2217,6 +2217,17 @@ pub trait ProviderRuntime: Send + Sync + 'static {
         false
     }
 
+    /// Whether a Model Catalog newly made for this runtime — its Provider
+    /// coming to be hosted, or relaunched — waits for a client to read the
+    /// catalog before asking it for its Models, rather than asking at once.
+    /// Asking an ACP Provider launches it, which neither a Server starting
+    /// nor a change of what the Server hosts should do by itself: an ACP
+    /// Provider is asked as a client reads the catalog, as the user turns it
+    /// on, or as the user asks again (ADR-0091). Defaulted to `false`.
+    fn discovers_when_read(&self) -> bool {
+        false
+    }
+
     /// Takes note that the Server is stopping, ahead of every Session saying goodbye, so a
     /// runtime that hurries what its Sessions say as they stop with the Server hurries them from
     /// the first goodbye on, not only from [`ProviderRuntime::shutdown`], which comes after them.
