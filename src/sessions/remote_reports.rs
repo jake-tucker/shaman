@@ -84,8 +84,9 @@ use crate::provider::{
 use super::{
     SessionStore, SessionStoreState,
     followed_work::{
-        SessionTree, WorkTree, follow_watches, let_go_of_ended_watches, let_go_of_settled_branches,
-        let_go_of_settled_subagents, started_within, turn_began, turns_settled, watch_started,
+        HeldWork, SessionTree, WorkTree, follow_watches, let_go_of_ended_watches,
+        let_go_of_settled_branches, let_go_of_settled_subagents, started_within, turn_began,
+        turns_settled, watch_started,
     },
     sidekick_reports::{
         Owed, SentPrompt, SidekickTree, SidekickWork, answer_delivered, intervention_asked,
@@ -1366,7 +1367,7 @@ enum Happened {
 /// rule follows a Remote's Sessions through.
 struct Replay<'a> {
     snapshots: &'a HashMap<SessionId, &'a SessionSnapshot>,
-    works: HashMap<SessionId, Vec<SidekickWork>>,
+    works: HashMap<SessionId, HeldWork<SessionId>>,
     /// The Prompts the acts sent that no Turn has taken yet.
     sent: HashMap<SessionId, Vec<SentPrompt>>,
     /// The Sidekicks' own Sessions this Server holds.
@@ -1454,11 +1455,11 @@ impl WorkTree<SessionId> for Replay<'_> {
         if ran_on { None } else { Some(false) }
     }
 
-    fn works(&self, session_id: SessionId) -> &[SidekickWork] {
-        self.works.get(&session_id).map_or(&[], Vec::as_slice)
+    fn held(&self, session_id: SessionId) -> Option<&HeldWork<SessionId>> {
+        self.works.get(&session_id)
     }
 
-    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SidekickWork>> {
+    fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<SessionId>> {
         self.snapshots
             .contains_key(&session_id)
             .then(|| self.works.entry(session_id).or_default())
@@ -1796,14 +1797,12 @@ impl Replay<'_> {
             .collect()
     }
 
-    /// The work the replay leaves owed, by the Session holding it: none of
-    /// a Turn settled with nothing of it left going.
+    /// The work the replay leaves owed, by the Session holding it.
     fn remaining(&self) -> Vec<(SessionId, SidekickWork)> {
         let mut remaining = self
             .works
             .iter()
-            .flat_map(|(session_id, works)| works.iter().map(|work| (*session_id, *work)))
-            .filter(|(_, work)| work.is_owed())
+            .flat_map(|(session_id, held)| held.owed().iter().map(|work| (*session_id, *work)))
             .collect::<Vec<_>>();
         remaining.sort_by_key(|(session_id, _)| session_id.as_uuid());
         remaining

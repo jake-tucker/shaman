@@ -509,9 +509,9 @@ pub(super) fn restored_record(
         moved_from: persisted.moved_from,
         unsaved: Unsaved::handed_over(),
         used_at: std::time::Instant::now(),
-        sidekick_work: Vec::new(),
+        sidekick_work: Default::default(),
         sidekick_prompts: Vec::new(),
-        delegated_work: Vec::new(),
+        delegated_work: Default::default(),
     };
     (record, recovered_activities)
 }

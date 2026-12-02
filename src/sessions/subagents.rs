@@ -617,9 +617,9 @@ impl SessionStoreState {
                 // whole, with what its spawn fixed about it.
                 unsaved: crate::storage::Unsaved::created(Vec::new()),
                 used_at: std::time::Instant::now(),
-                sidekick_work: Vec::new(),
+                sidekick_work: Default::default(),
                 sidekick_prompts: Vec::new(),
-                delegated_work: Vec::new(),
+                delegated_work: Default::default(),
             },
         );
         // The child begins working the moment it exists, which the listed

@@ -15,7 +15,7 @@ use crate::provider::ProviderWatchId;
 
 use super::{
     SessionStore, SessionStoreState,
-    followed_work::{Recipient, WatchEnd, watch_started},
+    followed_work::{WatchEnd, watch_started},
     projection::active_turn_id,
     subagent_reports::DelegatingSession,
 };
@@ -44,13 +44,13 @@ pub(super) struct LiveWatch {
 #[derive(Debug)]
 pub(super) struct WatchFollowers<R> {
     /// Each recipient whose work left it running.
-    pub(super) owners: Vec<R>,
+    owners: Vec<R>,
     /// Those of them whose own stop or interrupt is stopping it, owed no
     /// telling that it ended.
-    pub(super) stopped_by: Vec<R>,
+    stopped_by: Vec<R>,
 }
 
-impl<R: Recipient> WatchFollowers<R> {
+impl<R: Copy + PartialEq> WatchFollowers<R> {
     fn new(owners: Vec<R>) -> Self {
         Self {
             owners,
@@ -58,11 +58,38 @@ impl<R: Recipient> WatchFollowers<R> {
         }
     }
 
+    /// Each recipient whose work left the Watch running.
+    pub(super) fn owners(&self) -> &[R] {
+        &self.owners
+    }
+
+    /// Whether `recipient`'s work left the Watch running.
+    pub(super) fn follows(&self, recipient: R) -> bool {
+        self.owners.contains(&recipient)
+    }
+
+    /// Has `recipient`, whose work the Watch has since become, follow it.
+    pub(super) fn adopt(&mut self, recipient: R) {
+        if !self.follows(recipient) {
+            self.owners.push(recipient);
+        }
+    }
+
+    /// Those following the Watch whose own stop is stopping it.
+    fn stopped_by(&self) -> &[R] {
+        &self.stopped_by
+    }
+
     /// Marks `recipient`, where it follows the Watch, as stopping it.
     fn stopping(&mut self, recipient: R) {
-        if self.owners.contains(&recipient) && !self.stopped_by.contains(&recipient) {
+        if self.follows(recipient) && !self.stopped_by.contains(&recipient) {
             self.stopped_by.push(recipient);
         }
+    }
+
+    /// Takes up that `recipient` is not stopping the Watch after all.
+    fn not_stopping(&mut self, recipient: R) {
+        self.stopped_by.retain(|held| *held != recipient);
     }
 }
 
@@ -243,7 +270,7 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                for delegating in watch.delegators.owners.clone() {
+                for delegating in watch.delegators.owners().to_vec() {
                     if stopped.contains(&delegating.0) || by == Some(delegating.0) {
                         watch.delegators.stopping(delegating);
                     }
@@ -265,7 +292,9 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                watch.delegators.stopped_by.clear();
+                for delegating in watch.delegators.owners().to_vec() {
+                    watch.delegators.not_stopping(delegating);
+                }
             }
         }
     }
@@ -283,7 +312,7 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                watch.sidekicks.stopped_by.retain(|held| *held != sidekick);
+                watch.sidekicks.not_stopping(sidekick);
             }
         }
     }
@@ -327,10 +356,7 @@ impl SessionStoreState {
         settled: Option<&LiveWatch>,
     ) {
         let (sidekicks, delegators) = settled.map_or((&[][..], &[][..]), |watch| {
-            (
-                watch.sidekicks.stopped_by.as_slice(),
-                watch.delegators.stopped_by.as_slice(),
-            )
+            (watch.sidekicks.stopped_by(), watch.delegators.stopped_by())
         });
         self.follow_sidekick_watch_end(session_id, end, sidekicks);
         self.follow_delegated_watch_end(session_id, end, delegators);
@@ -370,7 +396,7 @@ impl SessionStoreState {
             .into_iter()
             .filter_map(|current| self.sessions.get(&current))
             .flat_map(|record| record.watches.values())
-            .filter(|watch| watch.sidekicks.owners.contains(&sidekick))
+            .filter(|watch| watch.sidekicks.follows(sidekick))
             .collect::<Vec<_>>();
         watches.sort_by_key(|watch| watch.started_at);
         watches

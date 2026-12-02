@@ -74,9 +74,10 @@ use super::{
     SessionStoreState,
     brokered::turn_failure,
     followed_work::{
-        Ending, Followed, Recipient, SessionTree, WatchEnd, Work, WorkTree, follow_watches,
-        hold_work, is_continuation, let_go_of_settled_branches, recipients_concerned,
-        started_within, subagents_live, turn_began, turns_settled, watch_ended,
+        Ending, Followed, HeldWork, Recipient, SessionTree, WatchEnd, Work, WorkTree,
+        follow_watches, hold_work, is_continuation, let_go_of_settled_branches,
+        recipients_concerned, started_within, subagents_live, turn_began, turns_settled,
+        watch_ended,
     },
 };
 
@@ -300,17 +301,17 @@ impl WorkTree<SessionId> for SessionStoreState {
             record
                 .watches
                 .values()
-                .any(|watch| watch.sidekicks.owners.contains(&sidekick))
+                .any(|watch| watch.sidekicks.follows(sidekick))
         }))
     }
 
-    fn works(&self, session_id: SessionId) -> &[SidekickWork] {
+    fn held(&self, session_id: SessionId) -> Option<&HeldWork<SessionId>> {
         self.sessions
             .get(&session_id)
-            .map_or(&[], |record| &record.sidekick_work)
+            .map(|record| &record.sidekick_work)
     }
 
-    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SidekickWork>> {
+    fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<SessionId>> {
         self.sessions
             .get_mut(&session_id)
             .map(|record| &mut record.sidekick_work)
@@ -412,7 +413,7 @@ impl SessionStoreState {
             return;
         };
         let mut adopted = Vec::new();
-        for work in &record.sidekick_work {
+        for work in record.sidekick_work.owed() {
             let Some(turn) = work
                 .working_turn()
                 .and_then(|turn_id| record.snapshot.turns.iter().find(|turn| turn.id == turn_id))
@@ -421,9 +422,9 @@ impl SessionStoreState {
             };
             for watch in record.watches.values_mut() {
                 if started_within(turn, watch.started_at)
-                    && !watch.sidekicks.owners.contains(&work.recipient)
+                    && !watch.sidekicks.follows(work.recipient)
                 {
-                    watch.sidekicks.owners.push(work.recipient);
+                    watch.sidekicks.adopt(work.recipient);
                     adopted.push(work.recipient);
                 }
             }
@@ -455,9 +456,9 @@ impl SessionStoreState {
     /// `deleted`, here and at Remotes: there is no Agent left to tell.
     pub(super) fn forget_sidekicks(&mut self, deleted: &[SessionId]) {
         for record in self.sessions.values_mut() {
-            record
-                .sidekick_work
-                .retain(|work| !deleted.contains(&work.recipient));
+            for sidekick in deleted {
+                record.sidekick_work.forget(*sidekick);
+            }
             record
                 .sidekick_prompts
                 .retain(|sent| !deleted.contains(&sent.sidekick));
@@ -800,14 +801,7 @@ mod tests {
             .iter()
             .copied()
             .map(Owing::Sent)
-            .chain(
-                record
-                    .sidekick_work
-                    .iter()
-                    .copied()
-                    .filter(SidekickWork::is_owed)
-                    .map(Owing::Work),
-            )
+            .chain(record.sidekick_work.owed().iter().copied().map(Owing::Work))
             .collect()
     }
 

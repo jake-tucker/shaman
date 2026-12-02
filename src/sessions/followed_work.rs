@@ -84,13 +84,53 @@ enum Stage {
     /// applies: that Continuation is the recipient's, where the recipient is
     /// owed one (see [`Recipient::OWED_MOVES`]).
     Moving(TurnId),
-    /// The Turn `TurnId`, settled and reported, the Session's latest stretch
-    /// of work: owed nothing more of itself, but kept until another Turn
-    /// begins, so what its Agent is heard to set going only after it
-    /// settled — a Watch its Provider tells of late, a Subagent spawned in
-    /// a Continuation begun only to hold its row — is the recipient's work
-    /// still.
-    Spent(TurnId),
+}
+
+/// What the rule holds of recipients' work in one Session: the work owed,
+/// and whose the Session's latest stretch was.
+#[derive(Debug)]
+pub(super) struct HeldWork<R> {
+    /// Each piece of work recipients are owed Reports of there.
+    owed: Vec<Work<R>>,
+    /// The recipients whose work the Session's latest stretch of work was,
+    /// settled and reported: owed nothing more of it, but kept until another
+    /// Turn begins, so what its Agent is heard to set going only after it
+    /// settled — a Watch its Provider tells of late, a Subagent spawned in a
+    /// Continuation begun only to hold its row — is their work still.
+    latest: Vec<R>,
+}
+
+impl<R> Default for HeldWork<R> {
+    fn default() -> Self {
+        Self {
+            owed: Vec::new(),
+            latest: Vec::new(),
+        }
+    }
+}
+
+impl<R: Copy + PartialEq> HeldWork<R> {
+    /// Each piece of work owed there.
+    pub(super) fn owed(&self) -> &[Work<R>] {
+        &self.owed
+    }
+
+    /// Whether anything is owed there.
+    pub(super) fn is_empty(&self) -> bool {
+        self.owed.is_empty()
+    }
+
+    /// Holds `work` among what is owed there.
+    pub(super) fn hold(&mut self, work: Work<R>) {
+        hold_work(&mut self.owed, work);
+    }
+
+    /// Lets go of everything owed `recipient` there, and of its being the
+    /// latest stretch's.
+    pub(super) fn forget(&mut self, recipient: R) {
+        self.owed.retain(|work| work.recipient != recipient);
+        self.latest.retain(|held| *held != recipient);
+    }
 }
 
 /// How a Watch ended.
@@ -117,13 +157,6 @@ impl<R> Work<R> {
     /// Whether this piece of work is a settled Turn's Subagents working on.
     pub(super) fn is_delegated(&self) -> bool {
         matches!(self.stage, Stage::Delegated(_))
-    }
-
-    /// Whether anything more may be owed of this piece of work: none is of a
-    /// Turn settled with nothing of it left going, kept only so what is
-    /// heard of it late is followed.
-    pub(super) fn is_owed(&self) -> bool {
-        !matches!(self.stage, Stage::Spent(_))
     }
 
     /// The Turn at work this piece of work is, where it is one.
@@ -171,9 +204,17 @@ pub(super) trait WorkTree<R: Recipient>: SessionTree {
     /// is live now: `None` where that is not known, which never counts as
     /// their having ended.
     fn watches_live(&self, session_id: SessionId, recipient: R) -> Option<bool>;
+    /// What is held of the work recipients set going in `session_id`.
+    fn held(&self, session_id: SessionId) -> Option<&HeldWork<R>>;
+    fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<R>>;
     /// The work recipients set going in `session_id`.
-    fn works(&self, session_id: SessionId) -> &[Work<R>];
-    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<Work<R>>>;
+    fn works(&self, session_id: SessionId) -> &[Work<R>] {
+        self.held(session_id)
+            .map_or(&[], |held| held.owed.as_slice())
+    }
+    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<Work<R>>> {
+        self.held_mut(session_id).map(|held| &mut held.owed)
+    }
     /// Whether `recipient`'s own Session is held still: nothing is owed one
     /// that is not, there being no Agent left to tell.
     fn recipient_held(&self, recipient: R) -> bool;
@@ -271,28 +312,19 @@ pub(super) fn turns_settled<R: Recipient>(
             .then_some(Stage::Watching);
         let moving =
             wakes_after_move::<R>(tree, session_id, turn_id).then_some(Stage::Moving(turn_id));
-        moved.push((
-            work,
-            [
-                delegated,
-                delegates,
-                watching,
-                moving,
-                Some(Stage::Spent(turn_id)),
-            ],
-        ));
+        moved.push((work, [delegated, delegates, watching, moving]));
     }
-    if let Some(works) = tree.works_mut(session_id) {
+    if let Some(held) = tree.held_mut(session_id) {
         for (work, next) in moved {
-            works.retain(|held| *held != work);
+            held.owed.retain(|owed| *owed != work);
+            if !held.latest.contains(&work.recipient) {
+                held.latest.push(work.recipient);
+            }
             for stage in next.into_iter().flatten() {
-                hold_work(
-                    works,
-                    Work {
-                        recipient: work.recipient,
-                        stage,
-                    },
-                );
+                held.hold(Work {
+                    recipient: work.recipient,
+                    stage,
+                });
             }
         }
     }
@@ -333,11 +365,9 @@ pub(super) fn watch_started<R: Recipient>(
 /// known, whoever opened it.
 fn latest_stretch_owners<R: Recipient>(tree: &impl WorkTree<R>, session_id: SessionId) -> Vec<R> {
     let mut owners = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| matches!(work.stage, Stage::Spent(_)))
-        .map(|work| work.recipient)
-        .collect::<Vec<_>>();
+        .held(session_id)
+        .map(|held| held.latest.clone())
+        .unwrap_or_default();
     if owners.is_empty() {
         owners.extend(
             tree.snapshot(session_id)
@@ -434,8 +464,8 @@ pub(super) fn turn_began<R: Recipient>(
     }
     // Another stretch of work begins: what the last could still be owed of
     // being heard of late is owed no longer.
-    if let Some(works) = tree.works_mut(session_id) {
-        works.retain(|work| work.is_owed());
+    if let Some(held) = tree.held_mut(session_id) {
+        held.latest.clear();
     }
     let delegating = tree
         .works(session_id)
@@ -569,7 +599,6 @@ pub(super) fn owes_more<R: Recipient>(
             && tree.recipient_held(work.recipient)
             && match work.stage {
                 Stage::Moving(turn_id) => wakes_after_move::<R>(tree, session_id, turn_id),
-                Stage::Spent(_) => false,
                 _ => true,
             }
     })
@@ -963,11 +992,9 @@ pub(super) fn recipients_concerned<R: Recipient>(
                 Stage::Delegated(delegated) => {
                     delegated == turn && branch_works_on(tree, holder, delegated, at) != Some(false)
                 }
-                Stage::FollowingSubagents
-                | Stage::Watching
-                | Stage::Woken
-                | Stage::Moving(_)
-                | Stage::Spent(_) => false,
+                Stage::FollowingSubagents | Stage::Watching | Stage::Woken | Stage::Moving(_) => {
+                    false
+                }
             };
             (concerns && tree.recipient_held(work.recipient)).then_some(work.recipient)
         }));
@@ -1155,7 +1182,7 @@ mod tests {
     #[derive(Default)]
     struct Tree {
         snapshots: HashMap<SessionId, SessionSnapshot>,
-        works: HashMap<SessionId, Vec<Work<Agent>>>,
+        works: HashMap<SessionId, HeldWork<Agent>>,
         working: HashSet<SessionId>,
         watches: HashMap<SessionId, Vec<(&'static str, Vec<Agent>)>>,
         moves: HashSet<(SessionId, TurnId)>,
@@ -1197,11 +1224,11 @@ mod tests {
             )
         }
 
-        fn works(&self, session_id: SessionId) -> &[Work<Agent>] {
-            self.works.get(&session_id).map_or(&[], Vec::as_slice)
+        fn held(&self, session_id: SessionId) -> Option<&HeldWork<Agent>> {
+            self.works.get(&session_id)
         }
 
-        fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<Work<Agent>>> {
+        fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<Agent>> {
             self.snapshots
                 .contains_key(&session_id)
                 .then(|| self.works.entry(session_id).or_default())
@@ -1217,6 +1244,11 @@ mod tests {
     }
 
     impl Tree {
+        /// Whether more is owed of any Agent's work in `session_id`.
+        fn owes(&self, session_id: SessionId) -> bool {
+            owes_more(self, session_id, &[ASKER, OTHER])
+        }
+
         /// A Session of its own, beneath `parent` where there is one.
         fn session(&mut self, parent: Option<SessionId>) -> SessionId {
             let snapshot = persisted(&std::env::temp_dir(), parent).snapshot;
@@ -1370,26 +1402,17 @@ mod tests {
         let turn = tree.asks(session, ASKER);
         tree.watches(session, "cargo test");
         assert_eq!(tree.settles(session, turn), [settled(ASKER, session, turn)]);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Watch runs on"
-        );
+        assert!(tree.owes(session), "the Watch runs on");
 
         assert_eq!(tree.ends(session, "cargo test", WatchEnd::Woke, &[]), []);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the wake is yet to come"
-        );
+        assert!(tree.owes(session), "the wake is yet to come");
         let (continuation, owed) = tree.continues(session);
         assert_eq!(owed, []);
         assert_eq!(
             tree.settles(session, continuation),
             [settled(ASKER, session, continuation)]
         );
-        assert!(
-            !owes_more(&tree, session, &[ASKER, OTHER]),
-            "and nothing more is owed"
-        );
+        assert!(!tree.owes(session), "and nothing more is owed");
     }
 
     #[test]
@@ -1406,10 +1429,7 @@ mod tests {
         );
 
         tree.subagent_settles(session, subagent);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Continuation it wakes is to come"
-        );
+        assert!(tree.owes(session), "the Continuation it wakes is to come");
         let (continuation, _) = tree.continues(session);
         tree.watches(session, "tail -f deploy.log");
         assert_eq!(
@@ -1417,14 +1437,14 @@ mod tests {
             [settled(ASKER, session, continuation)]
         );
         assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
+            tree.owes(session),
             "the Watch the Continuation left runs on as the same work"
         );
         assert_eq!(
             tree.ends(session, "tail -f deploy.log", WatchEnd::Silent, &[]),
             [ended(ASKER, session, false)]
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
     }
 
     #[test]
@@ -1444,7 +1464,7 @@ mod tests {
             tree.ends(session, "cargo test", WatchEnd::Silent, &[]),
             [ended(ASKER, session, false)]
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         let turn = tree.asks(session, ASKER);
         tree.watches(session, "cargo build");
@@ -1454,7 +1474,7 @@ mod tests {
             [],
             "its own stop ended them"
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         let turn = tree.asks(session, ASKER);
         tree.watches(session, "cargo build");
@@ -1516,7 +1536,7 @@ mod tests {
             "settling within a Turn of its own work tells it nothing"
         );
         tree.settles(session, second);
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
     }
 
     #[test]
@@ -1525,10 +1545,10 @@ mod tests {
         let session = tree.session(None);
         let turn = tree.asks(session, ASKER);
         tree.settles(session, turn);
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         tree.watches(session, "cargo test");
-        assert!(owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(tree.owes(session));
         assert_eq!(
             tree.ends(session, "cargo test", WatchEnd::Silent, &[]),
             [ended(ASKER, session, false)]
@@ -1568,14 +1588,11 @@ mod tests {
             tree.settles(session, continuation),
             [settled(ASKER, session, continuation)]
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         // Its Provider tells of a Watch the Continuation started only now.
         tree.watches(session, "cargo test");
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Watch is the work's"
-        );
+        assert!(tree.owes(session), "the Watch is the work's");
         assert_eq!(
             tree.ends(session, "cargo test", WatchEnd::Silent, &[]),
             [ended(ASKER, session, false)]
@@ -1588,25 +1605,19 @@ mod tests {
         let session = tree.session(None);
         let turn = tree.asks(session, ASKER);
         assert_eq!(tree.settles(session, turn), [settled(ASKER, session, turn)]);
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         let subagent = delegates_after_settling(&mut tree, session);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Subagent works on the work"
-        );
+        assert!(tree.owes(session), "the Subagent works on the work");
         assert_eq!(subagents_working_for(&tree, session, ASKER), [subagent]);
         tree.subagent_settles(session, subagent);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Continuation it wakes is to come"
-        );
+        assert!(tree.owes(session), "the Continuation it wakes is to come");
         let (continuation, _) = tree.continues(session);
         assert_eq!(
             tree.settles(session, continuation),
             [settled(ASKER, session, continuation)]
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
     }
 
     #[test]
@@ -1630,10 +1641,7 @@ mod tests {
         let turn = tree.asks(session, ASKER);
         tree.moves.insert((session, turn));
         tree.settles(session, turn);
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "the Move is yet to wake it"
-        );
+        assert!(tree.owes(session), "the Move is yet to wake it");
 
         let (continuation, _) = tree.continues(session);
         tree.moves.clear();
@@ -1641,16 +1649,16 @@ mod tests {
             tree.settles(session, continuation),
             [settled(ASKER, session, continuation)]
         );
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
 
         // A Move given up on leaves nothing to come.
         let turn = tree.asks(session, ASKER);
         tree.moves.insert((session, turn));
         tree.settles(session, turn);
         tree.moves.clear();
-        assert!(!owes_more(&tree, session, &[ASKER, OTHER]));
+        assert!(!tree.owes(session));
         let_go_of_spent_moves(&mut tree, session);
-        assert!(!tree.works(session).iter().any(Work::is_owed));
+        assert_eq!(tree.works(session), []);
     }
 
     #[test]
@@ -1680,10 +1688,7 @@ mod tests {
             [],
             "the row's Continuation is reported to no one"
         );
-        assert!(
-            owes_more(&tree, session, &[ASKER, OTHER]),
-            "and the Watch is followed still"
-        );
+        assert!(tree.owes(session), "and the Watch is followed still");
     }
 
     #[test]

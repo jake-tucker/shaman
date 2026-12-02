@@ -41,7 +41,7 @@ use super::{
     SessionStoreState,
     brokered::{delegating_session, latest_agent_message, turn_failure},
     followed_work::{
-        Ending, Followed, Recipient, WatchEnd, Work, WorkTree, hold_work, is_continuation,
+        Ending, Followed, HeldWork, Recipient, WatchEnd, Work, WorkTree, is_continuation,
         let_go_of_settled_branches, let_go_of_spent_moves, moving_for, owes_more,
         subagents_working_for, turn_began, turns_settled, wake_waits, watch_ended,
     },
@@ -83,11 +83,6 @@ impl From<StillRunning> for LeftRunning {
     }
 }
 
-/// One piece of work a Delegation set going in a brokered Subagent's
-/// Session, of which its delegating Agent is owed Reports for as long as it
-/// lasts.
-pub(super) type DelegatedWork = Work<DelegatingSession>;
-
 /// A delegating Agent is owed only its Subagent's own Session's work — a
 /// Subagent that Subagent delegated to reports to it in turn — and the
 /// Continuation a Move its Subagent asked for wakes it into.
@@ -102,17 +97,17 @@ impl WorkTree<DelegatingSession> for SessionStoreState {
             record
                 .watches
                 .values()
-                .any(|watch| watch.delegators.owners.contains(&delegating))
+                .any(|watch| watch.delegators.follows(delegating))
         }))
     }
 
-    fn works(&self, session_id: SessionId) -> &[DelegatedWork] {
+    fn held(&self, session_id: SessionId) -> Option<&HeldWork<DelegatingSession>> {
         self.sessions
             .get(&session_id)
-            .map_or(&[], |record| &record.delegated_work)
+            .map(|record| &record.delegated_work)
     }
 
-    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<DelegatedWork>> {
+    fn held_mut(&mut self, session_id: SessionId) -> Option<&mut HeldWork<DelegatingSession>> {
         self.sessions
             .get_mut(&session_id)
             .map(|record| &mut record.delegated_work)
@@ -152,7 +147,7 @@ impl SessionStoreState {
             })
             .collect::<Vec<_>>();
         for work in delegated {
-            hold_work(&mut record.delegated_work, work);
+            record.delegated_work.hold(work);
         }
     }
 
@@ -224,9 +219,14 @@ impl SessionStoreState {
             .snapshot
             .turns
             .iter()
-            .filter_map(|turn| delegating_session(&record.snapshot, turn.id))
-            .map(DelegatingSession)
-            .chain(record.delegated_work.iter().map(|work| work.recipient))
+            .filter_map(|turn| self.opened_by(subagent, turn))
+            .chain(
+                record
+                    .delegated_work
+                    .owed()
+                    .iter()
+                    .map(|work| work.recipient),
+            )
             .collect::<Vec<_>>();
         let reader = DelegatingSession(reader);
         if delegators.contains(&reader) {
@@ -276,7 +276,7 @@ impl SessionStoreState {
             .filter(|watch| {
                 watch
                     .delegators
-                    .owners
+                    .owners()
                     .iter()
                     .any(|owner| delegators.contains(owner))
             })
@@ -447,11 +447,6 @@ mod tests {
         }
     }
 
-    /// The Subagent Reports held for `session_id`'s Agent.
-    fn held(store: &SessionStore, session_id: crate::protocol::SessionId) -> Vec<Report> {
-        store.take_held_reports(session_id)
-    }
-
     /// A Turn of a brokered Subagent's that asked to move its Session says
     /// another Report follows, and the Continuation the Move wakes it into
     /// is reported as the same work.
@@ -526,7 +521,7 @@ mod tests {
         };
 
         completes(child.turn_id);
-        let reports = held(&store, caller_id);
+        let reports = store.take_held_reports(caller_id);
         let [Report::Subagent(report)] = reports.as_slice() else {
             panic!("one Subagent Report: {reports:?}");
         };
@@ -562,7 +557,7 @@ mod tests {
             .agent_moves
             .remove(&child.session_id);
         completes(continuation);
-        let reports = held(&store, caller_id);
+        let reports = store.take_held_reports(caller_id);
         let [Report::Subagent(report)] = reports.as_slice() else {
             panic!("one Subagent Report: {reports:?}");
         };

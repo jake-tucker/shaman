@@ -706,12 +706,12 @@ impl SessionStore {
                 used_at: std::time::Instant::now(),
                 // The Sidekick that begins it is owed Reports of the work its
                 // first Prompt sets going, from the step that begins it.
-                sidekick_work: Vec::new(),
+                sidekick_work: Default::default(),
                 sidekick_prompts: sidekick
                     .map(|sidekick| SentPrompt::new(sidekick, prompt_id))
                     .into_iter()
                     .collect(),
-                delegated_work: Vec::new(),
+                delegated_work: Default::default(),
             },
         );
         // A Sidekick's beginning of it rides its creation, so the record of

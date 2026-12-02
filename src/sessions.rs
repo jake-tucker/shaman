@@ -448,7 +448,7 @@ struct SessionRecord {
     /// last of them has yet to bring (see
     /// [`SessionStoreState::follow_sidekick_reports`]). Never
     /// stored: a restart loses what was owed, as it loses what was held.
-    sidekick_work: Vec<sidekick_reports::SidekickWork>,
+    sidekick_work: followed_work::HeldWork<SessionId>,
     /// The Prompts Sidekicks sent this Session that no Turn has taken yet,
     /// each owed from its admission until a Turn takes it, when the Turn
     /// joins [`Self::sidekick_work`]. Never stored, as that is not.
@@ -459,7 +459,7 @@ struct SessionRecord {
     /// settling what it left going here (see
     /// [`SessionStoreState::follow_delegated_work`]). Never stored, as that
     /// is not.
-    delegated_work: Vec<subagent_reports::DelegatedWork>,
+    delegated_work: followed_work::HeldWork<subagent_reports::DelegatingSession>,
 }
 
 pub(crate) struct SessionFeed {
