@@ -51,7 +51,7 @@ const ANSWERED: &str = r#"      lifecycle "$uuid" queued
 /// the Report (docs/validation/0421-broker-smoke.md, run 5; 0407-claude-folded-steer.md, case A).
 fn waiting_parent_and_answering_child() -> String {
     format!(
-        r#"    *'"type":"user"'*'Subagent Report from Shaman'*)
+        r#"    *'"type":"user"'*'Subagent report from Shaman'*)
       lifecycle "$uuid" queued
       emit '{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_wait","content":[{{"type":"text","text":"{{\"settled\":[{{\"status\":\"completed\"}}]}}"}}],"is_error":false}}]}},"parent_tool_use_id":null,"session_id":"prov-session"}}'
       lifecycle "$uuid" started
@@ -760,7 +760,7 @@ async fn a_report_folded_into_a_turn_waiting_in_a_broker_call_settles_it_on_the_
     assert!(
         parent_messages[1]["message"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.starts_with("Subagent Report from Shaman")),
+            .is_some_and(|text| text.starts_with("Subagent report from Shaman")),
         "the Report steered the running loop as a stdin user message: {parent_messages:?}"
     );
     assert!(

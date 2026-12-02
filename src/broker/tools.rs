@@ -2910,7 +2910,7 @@ mod tests {
             "the Report names the id the Broker's read and send take: {report}"
         );
         assert!(
-            report.ends_with(&format!("{read} gives the whole Message.]")),
+            report.ends_with(&format!("{read} gives the whole message.]")),
             "and, cut short, where the rest is: {report}"
         );
     }

@@ -364,7 +364,7 @@ async fn a_stdio_only_provider_reaches_the_broker_through_broker_stdio_progress_
         .find(|blocks| {
             blocks
                 .iter()
-                .any(|block| block.contains("Subagent Report from Shaman"))
+                .any(|block| block.contains("Subagent report from Shaman"))
         })
         .expect("the parent is woken with the Report");
     assert!(

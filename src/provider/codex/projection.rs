@@ -5940,8 +5940,8 @@ mod tests {
 
     /// A Subagent Report as Shaman hands a native child it, and as the
     /// `UserMessage` it arrives as reads.
-    const REPORT: &str = "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to \
-                          through the Broker completed.";
+    const REPORT: &str = "Subagent report from Shaman: the subagent \"Researcher\" you delegated to \
+                          through the broker completed.";
 
     /// The settled child woken into a Continuation of its own Session, with
     /// no resume and no row.

@@ -268,13 +268,13 @@ impl fmt::Display for SubagentReport {
         };
         write!(
             formatter,
-            "Subagent Report from Shaman: the Subagent \"{}\" you delegated to through the Broker ",
+            "Subagent report from Shaman: the subagent \"{}\" you delegated to through the broker ",
             one_line(&self.name),
         )?;
         if self.stretch == SubagentStretch::Continuation {
             write!(
                 formatter,
-                "has settled a Continuation of the work you delegated to it, which {settled}"
+                "has settled a continuation of the work you delegated to it, which {settled}"
             )?;
         } else {
             formatter.write_str(settled)?;
@@ -295,7 +295,7 @@ impl fmt::Display for SubagentReport {
                 moving,
             } = &self.left_running;
             if !watches.is_empty() {
-                formatter.write_str(" It left Watches running, which may wake it:")?;
+                formatter.write_str(" It left watches running, which may wake it:")?;
                 quoted(formatter, watches)?;
                 formatter.write_str(".")?;
             }
@@ -306,10 +306,10 @@ impl fmt::Display for SubagentReport {
             }
             if !watches.is_empty() || !subagents.is_empty() {
                 formatter.write_str(
-                    " Another Report follows when a Continuation they wake it into settles",
+                    " Another report follows when a continuation they wake it into settles",
                 )?;
                 if !watches.is_empty() {
-                    formatter.write_str(", or when its Watches end waking no one")?;
+                    formatter.write_str(", or when its watches end waking no one")?;
                 }
                 formatter.write_str(".")?;
             }
@@ -321,20 +321,20 @@ impl fmt::Display for SubagentReport {
             }
         } else if self.stretch == SubagentStretch::Continuation {
             formatter.write_str(
-                "\n\nNothing of that work is still running, so no further Report of it follows.",
+                "\n\nNothing of that work is still running, so no further report of it follows.",
             )?;
         }
         if let Some(error) = &self.error {
             write!(formatter, "\n\nIt failed with: {error}")?;
         }
         match &self.excerpt {
-            None => formatter.write_str("\n\nIt wrote no final Message."),
+            None => formatter.write_str("\n\nIt wrote no final message."),
             Some(excerpt) => {
-                write!(formatter, "\n\nIts final Message:\n\n{excerpt}")?;
+                write!(formatter, "\n\nIts final message:\n\n{excerpt}")?;
                 if self.truncated {
                     write!(
                         formatter,
-                        "\n\n[Cut at {} characters: read_subagent gives the whole Message.]",
+                        "\n\n[Cut at {} characters: read_subagent gives the whole message.]",
                         Self::EXCERPT_CHARS
                     )?;
                 }
@@ -379,15 +379,15 @@ impl fmt::Display for SubagentWorkEnded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ended = match self.ending {
             SubagentWorkEnding::WatchesSettledWithinAnotherTurn => {
-                "settled within work another Agent delegated to it, which is reported to that Agent"
+                "settled within work another agent delegated to it, which is reported to that agent"
             }
             SubagentWorkEnding::WatchesWokeNoOne => "ended without waking it",
             SubagentWorkEnding::WakeWaitsForNextTurn => {
                 return write!(
                     formatter,
-                    "Subagent Report from Shaman: the Subagents the Subagent \"{}\" you \
-                     delegated to through the Broker delegated to have settled, but it has no \
-                     Provider process running to wake, so their Reports wait for its next Turn \
+                    "Subagent report from Shaman: the subagents that the subagent \"{}\" you \
+                     delegated to through the broker delegated to have settled, but it has no \
+                     provider process running to wake, so their reports wait for its next turn \
                      and nothing more is owed of the work you delegated. Its session_id is {}, \
                      which read_subagent and send_to_subagent take.",
                     one_line(&self.name),
@@ -397,9 +397,9 @@ impl fmt::Display for SubagentWorkEnded {
         };
         write!(
             formatter,
-            "Subagent Report from Shaman: the Watches the Subagent \"{}\" you delegated to \
-             through the Broker left running {ended}, so nothing more is owed of the work you \
-             delegated and no further Report of it follows. Its session_id is {}, which \
+            "Subagent report from Shaman: the watches the subagent \"{}\" you delegated to \
+             through the broker left running {ended}, so nothing more is owed of the work you \
+             delegated and no further report of it follows. Its session_id is {}, which \
              read_subagent and send_to_subagent take.",
             one_line(&self.name),
             self.subagent
@@ -523,10 +523,10 @@ mod tests {
         assert_eq!(
             report.to_string(),
             format!(
-                "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to through \
-                 the Broker failed after 0.4s. Its session_id is {}, which read_subagent and \
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker failed after 0.4s. Its session_id is {}, which read_subagent and \
                  send_to_subagent take.\n\nIt failed with: Provider execution failed: Copilot \
-                 Model selection failed: RPC error -32603.\n\nIt wrote no final Message.",
+                 Model selection failed: RPC error -32603.\n\nIt wrote no final message.",
                 report.subagent
             ),
             "the delegating Agent learns why, not only that, its Subagent failed"
@@ -568,7 +568,7 @@ mod tests {
         assert!(
             report
                 .to_string()
-                .ends_with("[Cut at 4000 characters: read_subagent gives the whole Message.]"),
+                .ends_with("[Cut at 4000 characters: read_subagent gives the whole message.]"),
             "the Agent is told where the rest is"
         );
     }
@@ -587,9 +587,9 @@ mod tests {
         assert_eq!(
             report.to_string(),
             format!(
-                "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to through \
-                 the Broker completed after 1m 23s. Its session_id is {}, which read_subagent and \
-                 send_to_subagent take.\n\nIts final Message:\n\nThree seams.",
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker completed after 1m 23s. Its session_id is {}, which read_subagent and \
+                 send_to_subagent take.\n\nIts final message:\n\nThree seams.",
                 report.subagent
             )
         );
@@ -602,9 +602,9 @@ mod tests {
         assert_eq!(
             failed.to_string(),
             format!(
-                "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to through \
-                 the Broker failed. Its session_id is {}, which read_subagent and send_to_subagent \
-                 take.\n\nIt wrote no final Message.",
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker failed. Its session_id is {}, which read_subagent and send_to_subagent \
+                 take.\n\nIt wrote no final message.",
                 failed.subagent
             )
         );
@@ -612,7 +612,7 @@ mod tests {
         assert!(
             stopped
                 .to_string()
-                .contains("through the Broker was stopped after 1m 23s.")
+                .contains("through the broker was stopped after 1m 23s.")
         );
     }
 
@@ -630,13 +630,13 @@ mod tests {
         assert_eq!(
             report.to_string(),
             format!(
-                "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to through \
-                 the Broker completed after 1m 23s. Its session_id is {}, which read_subagent and \
-                 send_to_subagent take.\n\nIts work is not yet done. It left Watches running, \
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker completed after 1m 23s. Its session_id is {}, which read_subagent and \
+                 send_to_subagent take.\n\nIts work is not yet done. It left watches running, \
                  which may wake it: \"cargo build\"; \"npm test\". Subagents it delegated to are \
-                 still working: \"Reviewer\". Another Report follows when a Continuation they \
-                 wake it into settles, or when its Watches end waking no one.\n\nIts final \
-                 Message:\n\nBuild started.",
+                 still working: \"Reviewer\". Another report follows when a continuation they \
+                 wake it into settles, or when its watches end waking no one.\n\nIts final \
+                 message:\n\nBuild started.",
                 report.subagent
             )
         );
@@ -644,7 +644,7 @@ mod tests {
         assert!(
             delegating.to_string().contains(
                 "Its work is not yet done. Subagents it delegated to are still working: \
-                 \"Reviewer\". Another Report follows when a Continuation they wake it into \
+                 \"Reviewer\". Another report follows when a continuation they wake it into \
                  settles.\n\n"
             ),
             "{delegating}"
@@ -669,11 +669,11 @@ mod tests {
         assert_eq!(
             done.to_string(),
             format!(
-                "Subagent Report from Shaman: the Subagent \"Researcher\" you delegated to through \
-                 the Broker has settled a Continuation of the work you delegated to it, which \
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker has settled a continuation of the work you delegated to it, which \
                  completed after 1m 23s. Its session_id is {}, which read_subagent and \
                  send_to_subagent take.\n\nNothing of that work is still running, so no further \
-                 Report of it follows.\n\nIts final Message:\n\nThe tests pass.",
+                 report of it follows.\n\nIts final message:\n\nThe tests pass.",
                 done.subagent
             )
         );
@@ -687,9 +687,9 @@ mod tests {
         assert!(watching.promises_another());
         let text = watching.to_string();
         assert!(
-            text.contains("has settled a Continuation of the work you delegated to it")
+            text.contains("has settled a continuation of the work you delegated to it")
                 && text.contains(
-                    "It left Watches running, which may wake it: \"tail -f deploy.log\"."
+                    "It left watches running, which may wake it: \"tail -f deploy.log\"."
                 )
                 && !text.contains("Nothing of that work"),
             "{text}"
@@ -734,9 +734,9 @@ mod tests {
         assert_eq!(
             ended(SubagentWorkEnding::WatchesWokeNoOne),
             format!(
-                "Subagent Report from Shaman: the Watches the Subagent \"Researcher\" you \
-                 delegated to through the Broker left running ended without waking it, so \
-                 nothing more is owed of the work you delegated and no further Report of it \
+                "Subagent report from Shaman: the watches the subagent \"Researcher\" you \
+                 delegated to through the broker left running ended without waking it, so \
+                 nothing more is owed of the work you delegated and no further report of it \
                  follows. Its session_id is {subagent}, which read_subagent and \
                  send_to_subagent take."
             )
@@ -744,19 +744,19 @@ mod tests {
         assert_eq!(
             ended(SubagentWorkEnding::WatchesSettledWithinAnotherTurn),
             format!(
-                "Subagent Report from Shaman: the Watches the Subagent \"Researcher\" you \
-                 delegated to through the Broker left running settled within work another \
-                 Agent delegated to it, which is reported to that Agent, so nothing more is \
-                 owed of the work you delegated and no further Report of it follows. Its \
+                "Subagent report from Shaman: the watches the subagent \"Researcher\" you \
+                 delegated to through the broker left running settled within work another \
+                 agent delegated to it, which is reported to that agent, so nothing more is \
+                 owed of the work you delegated and no further report of it follows. Its \
                  session_id is {subagent}, which read_subagent and send_to_subagent take."
             )
         );
         assert_eq!(
             ended(SubagentWorkEnding::WakeWaitsForNextTurn),
             format!(
-                "Subagent Report from Shaman: the Subagents the Subagent \"Researcher\" you \
-                 delegated to through the Broker delegated to have settled, but it has no \
-                 Provider process running to wake, so their Reports wait for its next Turn and \
+                "Subagent report from Shaman: the subagents that the subagent \"Researcher\" you \
+                 delegated to through the broker delegated to have settled, but it has no \
+                 provider process running to wake, so their reports wait for its next turn and \
                  nothing more is owed of the work you delegated. Its session_id is {subagent}, \
                  which read_subagent and send_to_subagent take."
             )
