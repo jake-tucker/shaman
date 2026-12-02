@@ -743,8 +743,8 @@ pub(super) fn subagents_live<R: Recipient>(
     known.then_some(false)
 }
 
-/// The Subagents the settled Turns of `recipient`'s work set working in
-/// `session_id` that work on now, in the order their rows stand: each whose
+/// The Subagents the Turns of `recipient`'s work set working in
+/// `session_id` — still working, or settled — that work on now, in the order their rows stand: each whose
 /// latest row there stands in such a Turn, still open, or its Session still
 /// working.
 pub(super) fn subagents_working_for<R: Recipient>(
@@ -759,7 +759,9 @@ pub(super) fn subagents_working_for<R: Recipient>(
         .works(session_id)
         .iter()
         .filter_map(|work| match work.stage {
-            Stage::Delegated(turn_id) if work.recipient == recipient => Some(turn_id),
+            Stage::Working(turn_id) | Stage::Delegated(turn_id) if work.recipient == recipient => {
+                Some(turn_id)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1597,6 +1599,16 @@ mod tests {
             tree.ends(session, "cargo test", WatchEnd::Silent, &[]),
             [ended(ASKER, session, false)]
         );
+    }
+
+    #[test]
+    fn the_subagents_a_turn_still_working_set_working_are_its_works() {
+        let mut tree = Tree::default();
+        let session = tree.session(None);
+        let turn = tree.asks(session, ASKER);
+        let subagent = tree.delegates(session, turn);
+        assert_eq!(subagents_working_for(&tree, session, ASKER), [subagent]);
+        assert_eq!(subagents_working_for(&tree, session, OTHER), []);
     }
 
     #[test]

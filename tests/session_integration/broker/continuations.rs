@@ -988,3 +988,37 @@ async fn a_grandchilds_report_that_can_wake_no_one_leaves_nothing_more_owed() {
         .await
         .expect("shut down server");
 }
+
+#[tokio::test]
+async fn a_subagent_still_working_reads_the_subagents_it_delegated_to_as_running() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut delegating = delegating(state_dir.path(), "broker-continuation-mid-turn", None).await;
+    let child_id = delegating
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (_child_provider, child_handoff) =
+        run_handed_child(&mut delegating.hosted.codex, codex_selection("high")).await;
+    let mut child_client = McpClient::handed(&child_handoff);
+    child_client.initialize().await;
+    let grandchild_id = child_client
+        .spawn_subagent(researcher("claude", "haiku", json!({})))
+        .await;
+    let (_grandchild_provider, _) =
+        run_child(&mut delegating.hosted.claude, haiku_selection()).await;
+
+    let reading = delegating.client.read_subagent(child_id).await;
+    assert_eq!(reading["status"], json!("working"), "{reading}");
+    assert_eq!(
+        reading["still_running"]["subagents"],
+        json!([{ "session_id": grandchild_id, "name": "Researcher" }]),
+        "the Subagent its working Turn set working runs on: {reading}"
+    );
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
