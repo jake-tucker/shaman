@@ -351,7 +351,7 @@ impl SessionStoreState {
             record
                 .sidekick_work
                 .iter()
-                .any(|work| members.contains(&work.recipient))
+                .any(|work| work.is_owed() && members.contains(&work.recipient))
                 || record
                     .sidekick_prompts
                     .iter()
@@ -391,9 +391,9 @@ impl SessionStoreState {
             || snapshot.waiting_on_subagents.is_some()
             || !record.subagent_waits.is_empty()
             || !record.held_reports.is_empty()
-            || !record.sidekick_work.is_empty()
+            || record.sidekick_work.iter().any(|work| work.is_owed())
             || !record.sidekick_prompts.is_empty()
-            || !record.delegated_work.is_empty()
+            || record.delegated_work.iter().any(|work| work.is_owed())
             || !record.steer_targets.is_empty()
             || record.carried_steers.is_some()
             || !record.turn_start_admissions.is_empty()

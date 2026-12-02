@@ -624,3 +624,163 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
         .await
         .expect("shut down server");
 }
+
+#[tokio::test]
+async fn a_subagent_its_subagent_delegates_to_once_its_turn_settled_carries_the_work_on() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut delegating = delegating(state_dir.path(), "broker-continuation-late-spawn", None).await;
+    let descriptor = delegating.descriptor.clone();
+    let child_id = delegating
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (mut child_provider, child_handoff) =
+        run_handed_child(&mut delegating.hosted.codex, codex_selection("high")).await;
+    settle_callers_turn(&delegating, "the parent settles while its Subagent works").await;
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let reports = woken_with(
+        &mut delegating,
+        "the Subagent's Turn's Report wakes the parent",
+    )
+    .await;
+    assert!(!as_subagent(&reports[0]).promises_another());
+
+    // The Subagent's Provider works on past its Turn and delegates, which a
+    // Continuation begun only to hold the row stands for.
+    let mut child_client = McpClient::handed(&child_handoff);
+    child_client.initialize().await;
+    let grandchild_id = child_client
+        .spawn_subagent(researcher("claude", "haiku", json!({})))
+        .await;
+    let (grandchild_provider, _) =
+        run_child(&mut delegating.hosted.claude, haiku_selection()).await;
+    assert_eq!(
+        delegating.client.read_subagent(child_id).await["still_running"],
+        json!({
+            "watches": [],
+            "subagents": [{ "session_id": grandchild_id, "name": "Researcher" }],
+        }),
+        "the Subagent it delegated to is the work's"
+    );
+    assert_eq!(
+        delegating
+            .client
+            .wait_subagents(json!({ "ids": [child_id], "timeout_seconds": 10 }))
+            .await["timed_out"],
+        json!(true),
+        "and more is owed of it while that works"
+    );
+
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    timeout(PROGRESS_DEADLINE, child_provider.next_turn())
+        .await
+        .expect("the grandchild's Report wakes the Subagent")
+        .succeed();
+    say(
+        &descriptor,
+        child_id,
+        &child_provider,
+        "Folded the review in.",
+    )
+    .await;
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let child = read_until(
+        &descriptor,
+        child_id,
+        "the Continuation settles",
+        |snapshot| {
+            snapshot.turns.last().is_some_and(|turn| {
+                turn.status == TurnStatus::Completed && held_in_turn(snapshot, turn.id)
+            })
+        },
+    )
+    .await;
+    let index = child.turns.len() - 1;
+    assert_eq!(
+        woken_with(
+            &mut delegating,
+            "the Continuation's Report wakes the parent"
+        )
+        .await,
+        [continuation_report(
+            &child,
+            index,
+            Some("Folded the review in."),
+            &[]
+        )]
+    );
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
+
+/// Whether anything the Agent wrote stands in `snapshot`'s Turn `turn_id`.
+fn held_in_turn(snapshot: &SessionSnapshot, turn_id: shaman::protocol::TurnId) -> bool {
+    snapshot
+        .messages
+        .iter()
+        .any(|message| message.turn_id == turn_id && message.role == MessageRole::Agent)
+}
+
+#[tokio::test]
+async fn a_watch_heard_of_once_a_continuation_of_the_work_settled_is_the_works() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut delegating = delegating(
+        state_dir.path(),
+        "broker-continuation-late-watch-after",
+        None,
+    )
+    .await;
+    let descriptor = delegating.descriptor.clone();
+    let (child_id, child_provider) = settled_watching(&mut delegating).await;
+    child_provider
+        .emit_and_wait_until_observed(watch_settled("watch-tests", true))
+        .await;
+    say(&descriptor, child_id, &child_provider, "The tests pass.").await;
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    settled_turn(&descriptor, child_id, 1).await;
+    woken_with(
+        &mut delegating,
+        "the Continuation's Report wakes the parent",
+    )
+    .await;
+
+    // Its Provider tells only now of a Watch the Continuation started.
+    child_provider
+        .emit_and_wait_until_observed(watch_started("watch-lint", "cargo clippy"))
+        .await;
+    assert_eq!(
+        delegating.client.read_subagent(child_id).await["still_running"]["watches"],
+        json!(["cargo clippy"])
+    );
+    child_provider
+        .emit_and_wait_until_observed(watch_settled("watch-lint", false))
+        .await;
+    assert_eq!(
+        woken_with(
+            &mut delegating,
+            "the Report of the Watch's ending wakes the parent"
+        )
+        .await,
+        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
+    );
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}

@@ -800,7 +800,14 @@ mod tests {
             .iter()
             .copied()
             .map(Owing::Sent)
-            .chain(record.sidekick_work.iter().copied().map(Owing::Work))
+            .chain(
+                record
+                    .sidekick_work
+                    .iter()
+                    .copied()
+                    .filter(SidekickWork::is_owed)
+                    .map(Owing::Work),
+            )
             .collect()
     }
 
@@ -1415,6 +1422,36 @@ mod tests {
         let held = held_for(&store, sidekick_id);
         assert_eq!(held.len(), 1, "{held:?}");
         assert!(held[0].contains("has settled a Continuation"), "{held:?}");
+
+        writer.shutdown().await.unwrap();
+    }
+
+    /// So is one told of only once a Continuation of the Sidekick's work
+    /// has settled: that Continuation's, and so the Sidekick's, whose
+    /// ending waking no one it is told of.
+    #[tokio::test]
+    async fn a_watch_heard_of_after_a_continuation_of_its_work_settled_is_the_sidekicks() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store) = empty_store(&workspace).await;
+        let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
+        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let build = watches(&store, target, "cargo build");
+        completes(&store, target, turn);
+        held_for(&store, sidekick_id);
+        store.settle_watch(target, &build, true);
+        let continuation = store.begin_continuation(target, agent()).unwrap();
+        completes(&store, target, continuation);
+        assert_eq!(held_for(&store, sidekick_id).len(), 1);
+
+        let tests = watches(&store, target, "cargo test");
+        store.settle_watch(target, &tests, false);
+        let held = held_for(&store, sidekick_id);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(
+            held[0].contains("ended without waking its Agent"),
+            "{held:?}"
+        );
 
         writer.shutdown().await.unwrap();
     }

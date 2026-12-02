@@ -1796,12 +1796,14 @@ impl Replay<'_> {
             .collect()
     }
 
-    /// The work the replay leaves owed, by the Session holding it.
+    /// The work the replay leaves owed, by the Session holding it: none of
+    /// a Turn settled with nothing of it left going.
     fn remaining(&self) -> Vec<(SessionId, SidekickWork)> {
         let mut remaining = self
             .works
             .iter()
             .flat_map(|(session_id, works)| works.iter().map(|work| (*session_id, *work)))
+            .filter(|(_, work)| work.is_owed())
             .collect::<Vec<_>>();
         remaining.sort_by_key(|(session_id, _)| session_id.as_uuid());
         remaining
