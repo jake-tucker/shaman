@@ -711,6 +711,7 @@ impl SessionStore {
                     .map(|sidekick| SentPrompt::new(sidekick, prompt_id))
                     .into_iter()
                     .collect(),
+                delegated_work: Vec::new(),
             },
         );
         // A Sidekick's beginning of it rides its creation, so the record of

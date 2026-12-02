@@ -511,6 +511,7 @@ pub(super) fn restored_record(
         used_at: std::time::Instant::now(),
         sidekick_work: Vec::new(),
         sidekick_prompts: Vec::new(),
+        delegated_work: Vec::new(),
     };
     (record, recovered_activities)
 }
@@ -559,6 +560,7 @@ impl SessionRecord {
             used_at: _,
             sidekick_work,
             sidekick_prompts,
+            delegated_work,
         } = held;
         self.context_fill_order = context_fill_order;
         self.context_breakdown_order = context_breakdown_order;
@@ -581,6 +583,7 @@ impl SessionRecord {
         self.held_reports = held_reports;
         self.sidekick_work = sidekick_work;
         self.sidekick_prompts = sidekick_prompts;
+        self.delegated_work = delegated_work;
     }
 }
 

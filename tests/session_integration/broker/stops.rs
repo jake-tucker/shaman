@@ -28,7 +28,7 @@ impl McpClient {
 /// The brokered Subagent's own Provider, started on `provider`'s double, with
 /// the Broker handoff its start carried, and its first Turn taken up — for a
 /// Subagent that delegates in turn.
-async fn run_handed_child(
+pub(super) async fn run_handed_child(
     provider: &mut ControlledProvider,
     selection: AgentSelection,
 ) -> (ControlledProviderSession, BrokerHandoff) {
@@ -49,7 +49,7 @@ async fn run_handed_child(
 }
 
 /// The Agent Selection a Claude Subagent on Haiku runs under.
-fn haiku_selection() -> AgentSelection {
+pub(super) fn haiku_selection() -> AgentSelection {
     AgentSelection {
         provider: ProviderId::new("claude"),
         model: ModelId::new("haiku"),

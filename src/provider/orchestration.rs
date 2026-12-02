@@ -2588,7 +2588,7 @@ impl ProviderOrchestrator {
         &self,
         session_id: SessionId,
     ) -> Result<SessionInterruption, InterruptSessionError> {
-        Ok(match self.stop_session(session_id).await? {
+        Ok(match self.stop_session(session_id, None).await? {
             SessionStop::Turn | SessionStop::Subagents | SessionStop::Watches => {
                 SessionInterruption::StoppedWork
             }
@@ -2598,12 +2598,36 @@ impl ProviderOrchestrator {
     }
 
     /// The interrupt of [`Self::interrupt_session`], answering what it
-    /// stopped.
+    /// stopped — or, for the delegating Agent of `by`, its `stop_subagent`.
+    /// Watches whatever it stops ends tell no delegating Agent whose own
+    /// stop it is that they ended (CONTEXT.md: Subagent Report).
     async fn stop_session(
         &self,
         session_id: SessionId,
+        by: Option<SessionId>,
     ) -> Result<SessionStop, InterruptSessionError> {
         let target = self.sessions.interrupt_or_withdraw(session_id)?;
+        let stops = !matches!(
+            target,
+            InterruptTarget::WithdrewPrompt(_) | InterruptTarget::WithdrewSteers
+        );
+        if stops {
+            self.sessions.delegators_stop_watches(session_id, by);
+        }
+        let stopped = self.stop_target(session_id, target).await;
+        if stops && stopped.is_err() {
+            self.sessions.delegators_stopped_no_watches(session_id);
+        }
+        stopped
+    }
+
+    /// Stops what `target`, as [`SessionStore::interrupt_or_withdraw`] read
+    /// it, says `session_id` is doing.
+    async fn stop_target(
+        &self,
+        session_id: SessionId,
+        target: InterruptTarget,
+    ) -> Result<SessionStop, InterruptSessionError> {
         // Whatever the reading asks for is asked of the actor holding the
         // Session's conversation; the reading decides only what to ask.
         let actor = self.owner_commands(session_id);
@@ -2800,7 +2824,7 @@ impl ProviderOrchestrator {
                  Subagents, with."
             ));
         }
-        match self.stop_session(subagent).await {
+        match self.stop_session(subagent, Some(caller)).await {
             Ok(SessionStop::Turn) => Ok(BrokeredStop::StoppedWork),
             Ok(SessionStop::Subagents) => Ok(BrokeredStop::StoppedDelegatedWork),
             Ok(SessionStop::Watches) => Ok(BrokeredStop::StoppedWatches),

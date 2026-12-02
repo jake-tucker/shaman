@@ -619,6 +619,7 @@ impl SessionStoreState {
                 used_at: std::time::Instant::now(),
                 sidekick_work: Vec::new(),
                 sidekick_prompts: Vec::new(),
+                delegated_work: Vec::new(),
             },
         );
         // The child begins working the moment it exists, which the listed

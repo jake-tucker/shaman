@@ -8,7 +8,7 @@
 //! `stops::interrupting_a_monitoring_parent_stops_the_watches_its_brokered_subagent_left_running_through_the_subagents_own_provider`;
 //! what follows is the rest of the tree's Watches.
 
-use shaman::provider::{ProviderWatchId, ProviderWatchOutcome};
+use shaman::provider::{ProviderWatchId, ProviderWatchOutcome, Report, SubagentWatchesEnded};
 
 use super::stops::interrupt;
 use super::*;
@@ -121,7 +121,32 @@ async fn a_watch_a_brokered_subagent_started_is_stopped_through_its_own_provider
         |snapshot| snapshot.monitoring_since().is_none(),
     )
     .await;
-    let parent = read_session(&descriptor, delegating.caller).await;
+    // The user stopped the Subagent's Watch, not the parent that delegated
+    // the work which left it running, so the parent is told once that
+    // nothing more is owed of that work — waking it, as any Report does.
+    let woken = timeout(PROGRESS_DEADLINE, delegating.caller_provider.next_turn())
+        .await
+        .expect("the Report wakes the parent");
+    assert_eq!(
+        woken.reports(),
+        [Report::from(SubagentWatchesEnded {
+            subagent: child_id,
+            name: "Researcher".to_owned(),
+            within_another_turn: false,
+        })]
+    );
+    woken.succeed();
+    delegating
+        .caller_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    let parent = read_until(
+        &descriptor,
+        delegating.caller,
+        "the parent settles the Continuation the Report woke",
+        |snapshot| snapshot.working_since().is_none(),
+    )
+    .await;
     assert!(
         parent.monitoring_since().is_some(),
         "the parent still Monitors its own Watch"

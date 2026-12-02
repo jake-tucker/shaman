@@ -1461,6 +1461,11 @@ impl WorkTree<SessionId> for Replay<'_> {
         prompting_sidekick(self.snapshots.get(&session_id)?, turn)
     }
 
+    /// A Sidekick is owed no Continuation a Move wakes its Agent into.
+    fn wakes_after_move(&self, _: SessionId, _: TurnId) -> bool {
+        false
+    }
+
     /// A Sidekick is owed its whole branch.
     fn follows_branch(&self) -> bool {
         true

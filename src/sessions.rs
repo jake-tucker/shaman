@@ -85,6 +85,7 @@ mod sidekick_acts;
 pub(crate) use sidekick_acts::{Beginning, RemoteAct};
 mod sidekick_reports;
 pub(crate) use sidekick_reports::{settled_report, settled_report_past_budget};
+mod subagent_reports;
 mod subagent_tree;
 mod subagent_waits;
 mod subagents;
@@ -108,7 +109,7 @@ pub(crate) use workspaces::{Rerooting, Sighting};
 
 pub(crate) use brokered::{
     BrokeredLocation, BrokeredReadError, BrokeredResumeError, BrokeredSpawn, BrokeredSpawnCap,
-    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent,
+    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent, StillRunning,
 };
 pub(crate) use output::{
     command_output_changes, message_content_changes, reasoning_content_changes,
@@ -451,6 +452,13 @@ struct SessionRecord {
     /// each owed from its admission until a Turn takes it, when the Turn
     /// joins [`Self::sidekick_work`]. Never stored, as that is not.
     sidekick_prompts: Vec<sidekick_reports::SentPrompt>,
+    /// The work Delegations set going in this Session — a brokered
+    /// Subagent's — that their delegating Agents are owed Subagent Reports
+    /// of, piece by piece: each Turn a Delegation began, and past its
+    /// settling what it left going here (see
+    /// [`SessionStoreState::follow_delegated_work`]). Never stored, as that
+    /// is not.
+    delegated_work: Vec<subagent_reports::DelegatedWork>,
 }
 
 pub(crate) struct SessionFeed {

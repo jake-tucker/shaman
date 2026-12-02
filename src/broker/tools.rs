@@ -52,7 +52,9 @@ use crate::{
         ProviderOrchestrator, ProviderSubagentId,
     },
     server::operations::SessionOperations,
-    sessions::{BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, SessionStore},
+    sessions::{
+        BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, SessionStore, StillRunning,
+    },
 };
 
 /// One Tool the Broker offers. A new Tool is a variant here, its description
@@ -492,7 +494,8 @@ impl BrokerTool {
                         "items": { "type": "string" },
                         "description": "The session_ids of the Subagents to wait on, as \
                             spawn_subagent answered with them. Leave it out to wait on every \
-                            Subagent you spawned that is working.",
+                            Subagent you spawned that is working or has work you delegated \
+                            still running.",
                     },
                     "timeout_seconds": {
                         "type": "number",
@@ -671,8 +674,15 @@ once settled, and null where Shaman never learned when it ended; and \
 \"message\" is the latest Message the Subagent wrote in that stretch, in full \
 — its final answer once settled — or null when it has written none. A \
 \"failed\" stretch also carries \"error\": what it failed with, as its \
-Transcript says, where anything says why. An id naming no Subagent spawned \
-with spawn_subagent by you or by a Subagent beneath you is refused.";
+Transcript says, where anything says why. \"still_running\", of the shape \
+{\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
+\"name\": \"...\"}, ...]}, says what of the work you delegated still runs \
+whatever \"status\" says: each Watch the Subagent left running, such as a \
+background command, in its Provider's own words, and each Subagent it \
+delegated to that still works. While any runs, more of that work may follow, \
+and a Subagent Report reaches you of each further stretch it wakes the \
+Subagent into. An id naming no Subagent spawned with spawn_subagent by you or \
+by a Subagent beneath you is refused.";
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
 Send more work to a Subagent spawned with spawn_subagent — by you, or by a \
@@ -702,23 +712,28 @@ settle. A message the Subagent is stopped before receiving is refused, saying \
 so. A refused message reaches no one.";
 
 const WAIT_SUBAGENTS_DESCRIPTION: &str = "\
-Wait until a Subagent spawned with spawn_subagent settles, when you must have \
-its result before your turn ends. When you have nothing left to do but wait, \
+Wait until a Subagent spawned with spawn_subagent settles with nothing more of \
+the work you delegated still running, when you must have its result before \
+your turn ends. When you have nothing left to do but wait, \
 end your turn instead: a Subagent's settling reaches you as a new message that \
 wakes you if your turn has ended. Takes \"ids\", the session_ids of the Subagents \
 to wait on — ones you spawned, or ones a Subagent beneath you spawned — and \
 \"timeout_seconds\", how long to wait at most: 60 unless you say, and never \
 less than 10 nor more than 600, a timeout outside those kept at the nearest. \
 Leave \"ids\" out to wait on every Subagent you spawned with spawn_subagent \
-that is working. Answers as soon as any Subagent waited on has settled — at \
-once, when one already has — with JSON of the shape {\"settled\": [subagent, \
+that is working or has work you delegated still running. A Subagent counts as \
+settled only once its latest stretch has settled and nothing it left running \
+— a Watch, a Subagent it delegated to — may still wake it into more of that \
+work, so a Watch that never ends keeps the wait waiting until its timeout. \
+Answers as soon as any Subagent waited on has settled — at once, when one \
+already has — with JSON of the shape {\"settled\": [subagent, \
 ...], \"timed_out\": false, \"timeout_seconds\": ...}: one entry for every \
 Subagent waited on that has settled, each shaped as read_subagent answers, \
 {\"session_id\": \"...\", \"status\": \"...\", \"duration_ms\": ..., \
-\"message\": ...}, and the timeout the wait kept. When none settles in time it \
+\"message\": ..., \"still_running\": ...}, and the timeout the wait kept. When none settles in time it \
 answers {\"settled\": [], \"timed_out\": true, \"timeout_seconds\": ...}; call \
 it again to wait on. With nothing to wait on — no ids given and none of your \
-Subagents working — it answers at once, {\"settled\": [], \"timed_out\": \
+Subagents working or with work still running — it answers at once, {\"settled\": [], \"timed_out\": \
 false, \"timeout_seconds\": ..., \"reason\": \"...\"}. A Subagent Report \
 still reaches you when a Subagent settles, whether or not a wait answered \
 with it. An id naming no Subagent spawned with spawn_subagent by you or by a \
@@ -940,11 +955,12 @@ impl BrokerTools {
             .expect("a Subagent's reading always serializes"))
     }
 
-    /// Answers `wait_subagents`: blocks until a Subagent waited on settles or
-    /// the kept timeout passes, reporting progress meanwhile where the call
-    /// asked to hear of it. A call naming no Subagent waits on the brokered
-    /// Subagents the caller spawned that are working — its own delegations,
-    /// whose Reports reach it — and one finding none answers at once.
+    /// Answers `wait_subagents`: blocks until a Subagent waited on settles
+    /// with nothing more owed of its work, or the kept timeout passes,
+    /// reporting progress meanwhile where the call asked to hear of it. A
+    /// call naming no Subagent waits on the brokered Subagents the caller
+    /// spawned of whose work more is owed — its own delegations, whose
+    /// Reports reach it — and one finding none answers at once.
     async fn wait_subagents(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let tool = BrokerTool::WaitSubagents;
         let arguments = WaitArguments::read(&call.arguments)?;
@@ -953,7 +969,7 @@ impl BrokerTools {
             Some(ids) => ids,
             None => self
                 .sessions
-                .working_brokered_children(caller)
+                .owing_brokered_children(caller)
                 .map_err(|error| unreachable_refusal(tool, error, caller))?,
         };
         if waited_on.is_empty() {
@@ -961,8 +977,8 @@ impl BrokerTools {
                 "settled": [],
                 "timed_out": false,
                 "timeout_seconds": arguments.timeout_seconds,
-                "reason": "None of the Subagents you spawned with spawn_subagent is working, so \
-                    there was nothing to wait on.",
+                "reason": "None of the Subagents you spawned with spawn_subagent is working or \
+                    has work you delegated still running, so there was nothing to wait on.",
             }));
         }
         let outcome = wait::until_one_settles(
@@ -1212,6 +1228,37 @@ struct SubagentReadout {
     /// and of a failure nothing explained.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What of the work delegated to it still runs, whatever `status` says.
+    still_running: StillRunningReadout,
+}
+
+/// What of a Subagent's delegated work still runs, as `read_subagent`'s
+/// description spells it.
+#[derive(Debug, Serialize)]
+struct StillRunningReadout {
+    /// What each live Watch is doing, in its Provider's own words.
+    watches: Vec<String>,
+    subagents: Vec<RunningSubagent>,
+}
+
+/// A Subagent a Subagent delegated to that still works.
+#[derive(Debug, Serialize)]
+struct RunningSubagent {
+    session_id: SessionId,
+    name: String,
+}
+
+impl From<StillRunning> for StillRunningReadout {
+    fn from(running: StillRunning) -> Self {
+        Self {
+            watches: running.watches,
+            subagents: running
+                .subagents
+                .into_iter()
+                .map(|(session_id, name)| RunningSubagent { session_id, name })
+                .collect(),
+        }
+    }
 }
 
 impl From<BrokeredSubagentReading> for SubagentReadout {
@@ -1222,6 +1269,7 @@ impl From<BrokeredSubagentReading> for SubagentReadout {
             duration_ms: reading.duration_ms,
             message: reading.message,
             error: reading.error,
+            still_running: reading.still_running.into(),
         }
     }
 }

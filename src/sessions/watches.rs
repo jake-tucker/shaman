@@ -17,6 +17,7 @@ use super::{
     SessionStore, SessionStoreState,
     followed_work::{WatchEnd, watch_started},
     projection::active_turn_id,
+    subagent_reports::DelegatingSession,
 };
 
 /// One Watch still live in a Session.
@@ -35,6 +36,13 @@ pub(super) struct LiveWatch {
     /// Those of them whose own interrupt is stopping it, owed no telling
     /// that it ended.
     pub(super) stopped_by: Vec<SessionId>,
+    /// The delegating Agents whose Delegations' work left it running in a
+    /// brokered Subagent's Session, each owed Subagent Reports of what comes
+    /// of it (CONTEXT.md: Subagent Report).
+    pub(super) delegators: Vec<DelegatingSession>,
+    /// Those of them whose own stop or interrupt is stopping it, owed no
+    /// telling that it ended.
+    pub(super) stopped_by_delegators: Vec<DelegatingSession>,
 }
 
 impl SessionStore {
@@ -98,6 +106,11 @@ impl SessionStore {
         if !record.watches.contains_key(&watch_id) {
             let active = active_turn_id(&record.snapshot)?;
             let sidekicks = watch_started::<SessionId>(&mut *state, session_id, active, None);
+            // The Delegation's Turn it started in is its delegating Agent's
+            // work from its first moment, a commit having yet to tell of it.
+            state.hold_delegations(session_id, &[]);
+            let delegators =
+                watch_started::<DelegatingSession>(&mut *state, session_id, active, None);
             if let Some(record) = state.sessions.get_mut(&session_id) {
                 record.watches.insert(
                     watch_id,
@@ -106,6 +119,8 @@ impl SessionStore {
                         started_at,
                         sidekicks,
                         stopped_by: Vec::new(),
+                        delegators,
+                        stopped_by_delegators: Vec::new(),
                     },
                 );
             }
@@ -145,6 +160,7 @@ impl SessionStore {
             WatchEnd::Silent
         };
         state.follow_ended_watch(session_id, end, &settled.stopped_by);
+        state.follow_delegated_watch_end(session_id, end, &settled.stopped_by_delegators);
         Some(settled.description)
     }
 
@@ -181,6 +197,7 @@ impl SessionStore {
         state.announce_subagent_tree(owner);
         for current in riding {
             state.follow_ended_watch(current, WatchEnd::Lost, &[]);
+            state.follow_delegated_watch_end(current, WatchEnd::Lost, &[]);
         }
     }
 
@@ -202,6 +219,52 @@ impl SessionStore {
                 if watch.sidekicks.contains(&sidekick) && !watch.stopped_by.contains(&sidekick) {
                     watch.stopped_by.push(sidekick);
                 }
+            }
+        }
+    }
+
+    /// Takes up that `session_id` is being stopped — by the delegating Agent
+    /// of `by`, where it is its `stop_subagent`, and otherwise by an
+    /// interrupt — which stops the Watches of it and of every Session below
+    /// it: a delegating Agent whose work left one running is owed no telling
+    /// that it ended where the stop is its own: its `stop_subagent`, or an
+    /// interrupt of its own Session or of one above it, which stops it too.
+    /// One that settles of itself first, waking its Agent, is its still.
+    pub(crate) fn delegators_stop_watches(&self, session_id: SessionId, by: Option<SessionId>) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let stopped = state.subtree(session_id);
+        for current in &stopped {
+            let Some(record) = state.sessions.get_mut(current) else {
+                continue;
+            };
+            for watch in record.watches.values_mut() {
+                for delegating in watch.delegators.clone() {
+                    let own = stopped.contains(&delegating.0) || by == Some(delegating.0);
+                    if own && !watch.stopped_by_delegators.contains(&delegating) {
+                        watch.stopped_by_delegators.push(delegating);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes up that the stop [`Self::delegators_stop_watches`] marked
+    /// Watches for stopped none of them, having failed, so each delegating
+    /// Agent is owed the telling of their ending still.
+    pub(crate) fn delegators_stopped_no_watches(&self, session_id: SessionId) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        for current in state.subtree(session_id) {
+            let Some(record) = state.sessions.get_mut(&current) else {
+                continue;
+            };
+            for watch in record.watches.values_mut() {
+                watch.stopped_by_delegators.clear();
             }
         }
     }

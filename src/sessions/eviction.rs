@@ -393,6 +393,7 @@ impl SessionStoreState {
             || !record.held_reports.is_empty()
             || !record.sidekick_work.is_empty()
             || !record.sidekick_prompts.is_empty()
+            || !record.delegated_work.is_empty()
             || !record.steer_targets.is_empty()
             || record.carried_steers.is_some()
             || !record.turn_start_admissions.is_empty()

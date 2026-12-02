@@ -23,9 +23,12 @@
 //! Turn has worked, and the latest Message it wrote there.
 //!
 //! No Provider tells the delegating Agent that its brokered Subagent's stretch
-//! settled, so Shaman does, as that stretch's row settles: a Subagent Report of
-//! the outcome and the start of the Subagent's final Message, held for the
-//! delegating Session's Agent until its Provider takes it (ADR 0035).
+//! settled, so Shaman does — of that stretch, and of each Continuation of the
+//! work it set going — as `subagent_reports` follows that work: a Subagent
+//! Report of the outcome and the start of the Subagent's final Message, held
+//! for the delegating Session's Agent until its Provider takes it (ADR 0035).
+//! Reading the Subagent says what of that work still runs, and a wait on it
+//! answers only once nothing more is owed of it.
 
 use std::fmt;
 
@@ -35,7 +38,7 @@ use crate::protocol::{
     ExecutionDirectory, Message, MessageRole, SessionChange, SessionId, SessionSnapshot,
     SessionTimestamp, Turn, TurnId, TurnStatus, Workspace,
 };
-use crate::provider::{SubagentReport, SubagentReportOutcome, first_line};
+use crate::provider::first_line;
 use crate::storage::StorageSink;
 
 use super::{
@@ -162,6 +165,27 @@ pub(crate) struct BrokeredSubagentReading {
     /// still working or settled any other way, and for a failure nothing
     /// explained.
     pub(crate) error: Option<String>,
+    /// What of the work Delegations set going in it still runs, whatever
+    /// its latest stretch's outcome.
+    pub(crate) still_running: StillRunning,
+    /// Whether more is owed of that work: its latest stretch still working,
+    /// or anything that stretch or an earlier one left going that may yet
+    /// wake it into a Continuation (CONTEXT.md: Subagent Report). A wait on
+    /// it answers only once nothing more is.
+    pub(crate) owes_more: bool,
+}
+
+/// What of the work Delegations set going in a brokered Subagent's Session
+/// still runs there: its live Watches and the Subagents it delegated to that
+/// still work.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StillRunning {
+    /// What each Watch live in the Subagent's own Session is doing, in its
+    /// Provider's own words, earliest first.
+    pub(crate) watches: Vec<String>,
+    /// Each Subagent it delegated to that still works, by its own Session
+    /// and the name its row gives it, in the order they were set working.
+    pub(crate) subagents: Vec<(SessionId, String)>,
 }
 
 /// Why a brokered Subagent could not be read for the Agent asking.
@@ -418,11 +442,12 @@ impl SessionStore {
 
     /// The brokered Subagents the Agent of `caller` spawned — its Session's
     /// own brokered children, whichever Agent riding its token spawned them —
-    /// that are working now, each by its own latest stretch of work, in the
+    /// of whose work more is owed now: working on their own latest stretch,
+    /// or with anything Delegations set going in them still going, in the
     /// order they spawned. These are what a wait naming no Subagent waits on:
     /// a Subagent one of them spawned in turn reports to that one, not to the
     /// caller, so it is its spawner's to wait on.
-    pub(crate) fn working_brokered_children(
+    pub(crate) fn owing_brokered_children(
         &self,
         caller: SessionId,
     ) -> Result<Vec<SessionId>, BrokeredReadError> {
@@ -436,10 +461,10 @@ impl SessionStore {
         let mut working = state
             .sessions
             .iter()
-            .filter(|(_, record)| {
+            .filter(|(session_id, record)| {
                 record.snapshot.session.parent == Some(caller)
                     && record.is_brokered_subagent()
-                    && record.is_at_work_itself()
+                    && (record.is_at_work_itself() || state.owes_delegated_work(**session_id))
             })
             .map(|(session_id, record)| (record.summary.created_at, *session_id))
             .collect::<Vec<_>>();
@@ -733,14 +758,13 @@ impl SessionStoreState {
     ///
     /// The row is found where the Turn's opening Delegation says: in the
     /// Session of the Agent that delegated it. A Turn no Delegation opened —
-    /// a Continuation the Subagent's own work began — stands as no row.
+    /// a Continuation the Subagent's own work began — stands as no row, and
+    /// adds none: the row records the stretch its Delegation began.
     ///
-    /// The commit that settles the row also leaves that Agent a Subagent
-    /// Report of the stretch, to be handed to its Provider (see
-    /// [`SessionStoreState::hold_report`]) — except for a stretch an
-    /// interrupt of a Session above it stopped, since the Agent that would
-    /// hear of it was interrupted too. A Turn that stands as no row, the
-    /// Continuations that only hold rows among them, reports nothing.
+    /// What that Agent is owed a Subagent Report of — the stretch itself as
+    /// it settles, and every Continuation of the work it set going — is
+    /// followed apart from its row (see
+    /// [`SessionStoreState::follow_delegated_work`]).
     pub(super) fn follow_brokered_turns(
         &mut self,
         storage: &StorageSink,
@@ -787,83 +811,14 @@ impl SessionStoreState {
             if row_changes.is_empty() {
                 continue;
             }
-            let report = row_changes
-                .iter()
-                .any(|change| matches!(change, SessionChange::SubagentStatusChanged { .. }))
-                .then(|| self.settled_report(holder, session_id, turn, repaired))
-                .flatten();
             if let Err(error) = self.commit(storage, holder, row_changes) {
                 tracing::warn!(
                     %session_id,
                     delegating_session = %holder,
                     "a brokered Subagent's row did not follow its Turn: {error:#}"
                 );
-                continue;
-            }
-            if let Some(report) = report {
-                self.hold_report(holder, report);
             }
         }
-    }
-
-    /// The Subagent Report `holder`'s Agent is owed now that the brokered
-    /// Subagent `child`'s `turn` has settled, which its row is about to say:
-    /// named as that row names it, with the outcome the Turn settled with,
-    /// how long it worked, and the final Message it wrote there. A stretch
-    /// the user stopped on its own is reported as stopped; one an interrupt
-    /// from above stopped reports nothing (CONTEXT.md: Subagent Report). A
-    /// Turn a restart settled failed at the moment it last showed work was
-    /// timed by nothing and ended by nothing it said, so its Report carries
-    /// neither a duration nor an excerpt (ADR 0029).
-    fn settled_report(
-        &self,
-        holder: SessionId,
-        child: SessionId,
-        turn: &Turn,
-        repaired: &[TurnId],
-    ) -> Option<SubagentReport> {
-        let outcome = match turn.status {
-            TurnStatus::Active => return None,
-            TurnStatus::Completed => SubagentReportOutcome::Completed,
-            TurnStatus::Failed => SubagentReportOutcome::Failed,
-            TurnStatus::Interrupted if self.stopped_by_ancestor(child, turn.id) => return None,
-            TurnStatus::Interrupted => SubagentReportOutcome::Stopped,
-            // A status only a newer Server knows says nothing settled.
-            TurnStatus::Unknown => return None,
-        };
-        let name =
-            self.sessions[&holder].snapshot.activities.iter().find_map(
-                |activity| match activity {
-                    Activity::Subagent {
-                        session_id,
-                        status: ActivityStatus::Active,
-                        name,
-                        ..
-                    } if *session_id == child => Some(name.clone()),
-                    _ => None,
-                },
-            )?;
-        let snapshot = &self.sessions[&child].snapshot;
-        if repaired.contains(&turn.id) {
-            return Some(SubagentReport::new(
-                child,
-                name,
-                outcome,
-                None,
-                None,
-                turn_failure(snapshot, turn),
-            ));
-        }
-        let final_message =
-            latest_agent_message(snapshot, turn.id).map(|message| message.content.as_str());
-        Some(SubagentReport::new(
-            child,
-            name,
-            outcome,
-            turn.worked_ms(),
-            final_message,
-            turn_failure(snapshot, turn),
-        ))
     }
 
     /// What `holder`'s open row for the brokered Subagent `child` needs to
@@ -968,6 +923,8 @@ impl SessionStoreState {
                 duration_ms: None,
                 message: None,
                 error: None,
+                still_running: self.still_running(subagent),
+                owes_more: true,
             };
         };
         let duration_ms = match latest.status {
@@ -986,6 +943,39 @@ impl SessionStoreState {
             message: latest_agent_message(snapshot, latest.id)
                 .map(|message| message.content.clone()),
             error: turn_failure(snapshot, latest).map(str::to_owned),
+            still_running: self.still_running(subagent),
+            owes_more: latest.status == TurnStatus::Active || self.owes_delegated_work(subagent),
+        }
+    }
+
+    /// What still runs in the brokered Subagent `subagent`'s own Session:
+    /// see [`StillRunning`].
+    fn still_running(&self, subagent: SessionId) -> StillRunning {
+        let snapshot = &self.sessions[&subagent].snapshot;
+        let mut subagents: Vec<(SessionId, String)> = Vec::new();
+        for activity in snapshot.activities.iter().rev() {
+            let Activity::Subagent {
+                session_id, name, ..
+            } = activity
+            else {
+                continue;
+            };
+            let works = self
+                .sessions
+                .get(session_id)
+                .is_some_and(|record| record.summary.session.working_since.is_some());
+            if works && !subagents.iter().any(|(held, _)| held == session_id) {
+                subagents.push((*session_id, name.clone()));
+            }
+        }
+        subagents.reverse();
+        StillRunning {
+            watches: self
+                .own_watches(subagent)
+                .into_iter()
+                .map(|watch| watch.description)
+                .collect(),
+            subagents,
         }
     }
 

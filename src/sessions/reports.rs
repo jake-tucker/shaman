@@ -1,7 +1,9 @@
 //! Reports waiting for the Agent they are for (ADR 0035).
 //!
-//! A brokered Subagent's Report is built where its row settles (see
-//! [`SessionStoreState::follow_brokered_turns`]), and a Sidekick Report where
+//! A brokered Subagent's Report is built where a stretch of the work its
+//! Delegation set going settles, or where the last Watch of that work ends
+//! with nothing more to come (see
+//! [`SessionStoreState::follow_delegated_work`]), and a Sidekick Report where
 //! the Session it tells of settles a Turn or comes to owe an Intervention (see
 //! [`SessionStoreState::follow_sidekick_reports`]). Each is held here, against
 //! the Session whose Agent it is for, until Provider

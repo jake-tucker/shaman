@@ -331,6 +331,11 @@ impl WorkTree<SessionId> for SessionStoreState {
         prompting_sidekick(&self.sessions.get(&session_id)?.snapshot, turn)
     }
 
+    /// A Sidekick is owed no Continuation a Move wakes its Agent into.
+    fn wakes_after_move(&self, _: SessionId, _: TurnId) -> bool {
+        false
+    }
+
     /// A Sidekick is owed its whole branch.
     fn follows_branch(&self) -> bool {
         true

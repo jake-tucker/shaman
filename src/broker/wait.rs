@@ -1,5 +1,6 @@
 //! `wait_subagents`: blocking a Broker call until a brokered Subagent it
-//! waits on settles, or its bound passes (ADR 0035).
+//! waits on settles with nothing more owed of its work, or its bound passes
+//! (ADR 0035; CONTEXT.md: Subagent Report).
 //!
 //! A wait watches the Sessions it waits on through the store's own feeds of
 //! their changes — the ones clients stream — and reads again how each stands
@@ -27,7 +28,7 @@ use tokio::{
 };
 
 use super::tools::{ProgressReporter, ToolProgress};
-use crate::protocol::{SessionChange, SessionId, SessionUpdate, TurnStatus};
+use crate::protocol::{SessionChange, SessionId, SessionUpdate};
 use crate::sessions::{BrokeredReadError, BrokeredSubagentReading, SessionStore};
 
 /// The timeout a wait keeps when its call names none, in seconds.
@@ -93,7 +94,8 @@ pub(super) struct Unreachable {
 }
 
 /// Waits, for the Agent of `caller`, until any of the brokered Subagents
-/// `waited_on` has settled — answering at once where one already has — or
+/// `waited_on` has settled with nothing more owed of its work (see
+/// [`settled_among`]) — answering at once where one already has — or
 /// until `timeout_seconds` of `timings`' seconds have passed, reporting
 /// progress through `progress` every `timings.progress_every` meanwhile, and
 /// once as soon as it begins to wait, which opens the answer's stream at once.
@@ -160,7 +162,10 @@ pub(super) async fn until_one_settles(
 }
 
 /// How each of `waited_on` stands, for the Agent of `caller`, where it has
-/// settled.
+/// settled with nothing more owed of its work: its latest stretch settled,
+/// and nothing that stretch or another left going — a Watch, a Subagent, a
+/// wake or a Move — still to bring a Continuation. A Watch that never ends
+/// keeps its Subagent unsettled for as long as it lives.
 fn settled_among(
     sessions: &SessionStore,
     caller: SessionId,
@@ -174,7 +179,7 @@ fn settled_among(
                 subagent: *subagent,
                 error,
             })?;
-        if reading.status != TurnStatus::Active {
+        if !reading.owes_more {
             settled.push(reading);
         }
     }
@@ -182,8 +187,10 @@ fn settled_among(
 }
 
 /// Waits until a Turn moves in any Session `feeds` follows — one begins or
-/// settles — or until a feed has missed changes, since either may have
-/// settled a Subagent waited on. A feed whose Session's record is replaced is
+/// settles — or anything else moves that may leave nothing more owed of its
+/// work — its Watches, its liveness, a row of a Subagent it delegated to —
+/// or until a feed has missed changes, since any may have settled a
+/// Subagent waited on. A feed whose Session's record is replaced is
 /// followed again from its new record, and one whose Session is gone is let
 /// go; with none left, this never returns.
 async fn next_turn_moving(
@@ -219,7 +226,12 @@ fn moves_a_turn(update: &SessionUpdate) -> bool {
     update.changes.iter().any(|change| {
         matches!(
             change,
-            SessionChange::TurnAdded { .. } | SessionChange::TurnStatusChanged { .. }
+            SessionChange::TurnAdded { .. }
+                | SessionChange::TurnStatusChanged { .. }
+                | SessionChange::SessionWatchesChanged { .. }
+                | SessionChange::SessionWorkingChanged { .. }
+                | SessionChange::SessionMonitoringChanged { .. }
+                | SessionChange::SubagentStatusChanged { .. }
         )
     })
 }
