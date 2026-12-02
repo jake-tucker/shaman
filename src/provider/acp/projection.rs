@@ -342,8 +342,10 @@ impl Projection {
     /// request's `toolCall` last, says it stands, and what that brings its row, which stands from
     /// then for the Approval to gate. In a session holding the Broker the request's `toolCall` is
     /// taken into a call still running, which may say only now that it is the Broker's; in any
-    /// other a call already told of is left as it stood. A request that is the first mention of
-    /// its call, in a Turn, opens the call as the request's `toolCall` says it stands.
+    /// other it is taken into a call whose row is yet to open, which opens as the request says
+    /// it stands — an `execute` with the command its arguments name — and a call whose row
+    /// stands already is left as it stood. A request that is the first mention of its call, in
+    /// a Turn, opens the call as the request's `toolCall` says it stands.
     pub(super) fn permission_requested(
         &mut self,
         update: &ToolCallUpdate,
@@ -358,12 +360,15 @@ impl Projection {
                 (call, self.advanced(advance))
             }
             Some(tool) => {
-                let mut call = tool.call().clone();
-                call.merge(update.clone());
-                if tool.is_settled() {
+                if tool.is_settled() || tool.is_open() {
+                    let mut call = tool.call().clone();
+                    call.merge(update.clone());
                     return (call, Vec::new());
                 }
-                // A call whose row waits to say more has said all it will before it runs.
+                // A call whose row waits to say more has said all it will before it runs, and
+                // opens with what the request says of it.
+                tool.merge(update.clone());
+                let call = tool.call().clone();
                 tool.asked();
                 let advance = tool.advance();
                 (call, self.advanced(advance))
@@ -1132,6 +1137,37 @@ mod tests {
             )),
             "{events:?}"
         );
+    }
+
+    /// A command whose row waits for its command takes the one a permission request names, and
+    /// opens with it, never with its title.
+    #[test]
+    fn a_permission_request_names_the_command_a_waiting_row_opens_with() {
+        let mut projection = projection();
+        let selection = projection.selection().clone();
+        projection.mark(SessionMark::TurnBegan(selection));
+        let opened = update(
+            &mut projection,
+            tool_call(json!({ "toolCallId": "e", "kind": "execute", "title": "Terminal" })),
+        );
+        assert!(opened.is_empty(), "it waits for its command: {opened:?}");
+
+        let asked: ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "e",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .unwrap();
+        let (call, events) = projection.permission_requested(&asked);
+
+        assert_eq!(
+            call.raw_input,
+            Some(json!({ "command": "cargo test" })),
+            "the call is read as the request says"
+        );
+        let [ProviderEvent::CommandStarted { command, .. }] = events.as_slice() else {
+            panic!("the row opens once: {events:?}");
+        };
+        assert_eq!(command, "cargo test");
     }
 
     /// Without the Broker, a call stands at once, whatever it has yet to say of itself.

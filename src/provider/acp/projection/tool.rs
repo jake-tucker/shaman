@@ -253,6 +253,11 @@ impl Tool {
         self.settled
     }
 
+    /// Whether its row stands in the Transcript yet.
+    pub(super) fn is_open(&self) -> bool {
+        self.opened
+    }
+
     /// The call as every update of it so far says it stands.
     pub(super) fn call(&self) -> &ToolCall {
         &self.call
@@ -305,8 +310,8 @@ impl Tool {
     }
 
     /// Whether the call's row may stand yet: a Command's only once its command is known, it
-    /// runs, or its permission is asked, and every other at once — but, in a session holding the Broker, only once it has
-    /// said enough of itself to tell whether it is the Broker's.
+    /// runs, or its permission is asked, and every other at once — but, in a session holding
+    /// the Broker, only once it has said enough of itself to tell whether it is the Broker's.
     fn may_open(&self) -> bool {
         // In a session holding the Broker, a call waits to say what it is, so one of the
         // Broker's is never shown as another's first.
