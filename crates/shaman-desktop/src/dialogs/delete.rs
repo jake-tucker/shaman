@@ -6,7 +6,7 @@
 //! line of its own and stays open.
 
 use rune::{El, Key, KeyEvent, LiveRegion, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{SessionErrorCode, SessionReference};
@@ -146,20 +146,8 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
 
     let delete_disabled = dialog.deleting || unreachable || live_refusal.is_some();
     let delete_btn = if dialog.deleting {
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        Button::new("Deleting…")
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Regular)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(spinner)
-                    .child(text("Deleting…").font(font).color(ink))
-            })
-            .build(kit)
+        crate::controls::busy_button("Deleting…", ControlSize::Regular, kit)
             .key("delete-dialog-confirm")
-            .busy(true)
     } else {
         Button::new(DELETE)
             .variant(ButtonVariant::Danger)

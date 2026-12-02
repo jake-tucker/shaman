@@ -31,6 +31,7 @@ mod capability_tests;
 mod carried;
 mod chords;
 mod composer;
+mod controls;
 mod dialogs;
 mod diff_sheet;
 #[cfg(any(debug_assertions, test))]

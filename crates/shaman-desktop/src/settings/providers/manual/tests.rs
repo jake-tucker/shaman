@@ -11,7 +11,9 @@ use crate::settings::SETTINGS_TITLE_KEY;
 use crate::settings::providers::tests::{
     BARE, attached, on_providers, press_in_detail, providers_requests, read_asked, select, settled,
 };
-use crate::settings::providers::{ADD_MANUAL_KEY, EDIT_KEY, NOTICE_KEY, ProvidersSubview};
+use crate::settings::providers::{
+    ADD_MANUAL_KEY, EDIT_KEY, NOTICE_KEY, ProvidersSubject, ProvidersSubview,
+};
 use crate::testing::{asked, element, find, hand_own, press, text_of};
 
 /// The window's ask of a save, where it asked one.
@@ -299,7 +301,6 @@ fn a_save_puts_the_definition_and_closes_on_the_provider_noting_what_drains() {
         &mut rt,
         OwnAnswer::Providers(ProvidersAnswer::ManualDefined {
             request_id,
-            provider: provider.clone(),
             result: Ok(Box::new(ManualAcpProviderSaved {
                 provider: entry,
                 draining_sessions: 0,
@@ -331,7 +332,6 @@ fn what_the_server_refuses_stands_in_a_banner_over_the_form() {
         &mut rt,
         OwnAnswer::Providers(ProvidersAnswer::ManualDefined {
             request_id,
-            provider,
             result: Err(ProviderFailure {
                 kind: Some(ProviderRefusalKind::Conflict),
                 message: "A session of goose is working; save once that has finished.".to_owned(),
@@ -364,4 +364,170 @@ fn the_forms_scenes_draw_their_states() {
         element(&rt, NAME_KEY).rect[1] > element(&rt, ID_KEY).rect[1],
         "the display name stands beneath the ID"
     );
+}
+
+#[test]
+fn every_way_out_of_the_form_drops_it_with_its_secrets() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    let open_with_a_secret = |rt: &mut Runtime<Window>| {
+        press(rt, ADD_MANUAL_KEY);
+        settled(rt);
+        edit(rt, |form| {
+            form.env = vec![VariableRow::new("TOKEN", "hunter2")]
+        });
+    };
+
+    open_with_a_secret(&mut rt);
+    rt.update(|window, tx| {
+        assert!(window.run_settings_command(SemanticCommandId::SettingsTabPrevious, tx));
+    });
+    settled(&mut rt);
+    assert_eq!(rt.state.settings.tab, crate::settings::SettingsTab::General);
+    assert!(
+        rt.state.settings.providers.manual.is_none(),
+        "a tab switch drops it"
+    );
+
+    press(
+        &mut rt,
+        crate::settings::tab_key(crate::settings::SettingsTab::Providers),
+    );
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    open_with_a_secret(&mut rt);
+    rt.update(|window, tx| window.close_settings(tx));
+    settled(&mut rt);
+    assert!(
+        rt.state.settings.providers.manual.is_none(),
+        "shutting the sheet drops it"
+    );
+
+    on_providers(&mut rt, &mut replies);
+    open_with_a_secret(&mut rt);
+    edit(&mut rt, |form| {
+        form.id = TextEdit::new("mine");
+        form.command = TextEdit::new("mine");
+    });
+    press(&mut rt, SAVE_KEY);
+    let (request_id, _, _) = saved(&mut replies).expect("a save is asked");
+    esc(&mut rt);
+    assert!(
+        rt.state.settings.providers.manual.is_none(),
+        "Esc drops it while it saves"
+    );
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::ManualDefined {
+            request_id,
+            result: Err(ProviderFailure {
+                kind: Some(ProviderRefusalKind::Conflict),
+                message: "Busy.".to_owned(),
+            }),
+        }),
+    );
+    settled(&mut rt);
+    assert!(
+        rt.state.settings.providers.manual.is_none(),
+        "an answer landing after the form went brings nothing back"
+    );
+    assert!(providers_requests(&asked(&mut replies)).is_empty());
+}
+
+#[test]
+fn a_refusal_far_down_the_form_is_scrolled_into_view() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    press(&mut rt, ADD_MANUAL_KEY);
+    settled(&mut rt);
+    edit(&mut rt, |form| {
+        form.id = TextEdit::new("mine");
+        form.command = TextEdit::new("mine");
+        form.args = (0..30)
+            .map(|row| TextEdit::new(format!("--flag-{row}")))
+            .collect();
+        form.args[29] = TextEdit::new("broken\nline");
+    });
+    let viewport = element(&rt, SCROLL_KEY).rect;
+    let key = error_key(ManualField::Arguments, Some(29));
+    assert!(find(&rt, &key).is_none());
+
+    press(&mut rt, SAVE_KEY);
+    settled(&mut rt);
+    assert!(saved(&mut replies).is_none());
+    let error = element(&rt, &key).rect;
+    assert!(
+        error[1] >= viewport[1] && error[1] + error[3] <= viewport[1] + viewport[3] + 0.5,
+        "the error stands within the viewport: {error:?} in {viewport:?}"
+    );
+}
+
+#[test]
+fn a_new_id_says_what_it_overrides_in_the_providers_own_words() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    press(&mut rt, ADD_MANUAL_KEY);
+    settled(&mut rt);
+    edit(&mut rt, |form| form.id = TextEdit::new("opencode"));
+    assert_eq!(
+        text_of(&rt, ID_HINT_KEY),
+        "Overrides registry v1.4.2 while this definition stands."
+    );
+    edit(&mut rt, |form| form.id = TextEdit::new("gemini"));
+    assert_eq!(
+        text_of(&rt, ID_HINT_KEY),
+        "Overrides detected binary while this definition stands."
+    );
+    edit(&mut rt, |form| form.id = TextEdit::new("fresh"));
+    assert_eq!(
+        text_of(&rt, ID_HINT_KEY),
+        "Lowercase letters, digits, - and _."
+    );
+}
+
+#[test]
+fn rows_are_removed_and_revealed_through_the_forms_commands() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    press(&mut rt, ADD_MANUAL_KEY);
+    settled(&mut rt);
+    edit(&mut rt, |form| {
+        form.args = vec![TextEdit::new("a"), TextEdit::new("b")];
+        form.env = vec![VariableRow::new("ONE", "1"), VariableRow::new("TWO", "2")];
+    });
+    let run = |rt: &mut Runtime<Window>, command, subject| {
+        rt.update(move |window, tx| {
+            assert!(window.run_providers_command_on(command, subject, tx));
+        });
+        settled(rt);
+    };
+    run(
+        &mut rt,
+        SemanticCommandId::ManualFormRevealToggle,
+        ProvidersSubject::Variable(1),
+    );
+    assert!(!form(&rt).env[0].revealed && form(&rt).env[1].revealed);
+    run(
+        &mut rt,
+        SemanticCommandId::ManualFormRemoveRow,
+        ProvidersSubject::Argument(0),
+    );
+    assert_eq!(
+        form(&rt)
+            .args
+            .iter()
+            .map(|arg| arg.text.as_str())
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+    press(&mut rt, &remove_variable_key(0));
+    settled(&mut rt);
+    assert_eq!(form(&rt).env.len(), 1);
+    assert_eq!(form(&rt).env[0].name.text, "TWO");
+    run(
+        &mut rt,
+        SemanticCommandId::ManualFormRemoveRow,
+        ProvidersSubject::Variable(7),
+    );
+    assert_eq!(form(&rt).env.len(), 1, "a row that is gone removes nothing");
 }

@@ -4,16 +4,19 @@
 //! It reads the Server's `GET /v1/providers/registry` as it opens, and afresh (`?refresh=true`) where the reader asks.
 //! The left pane searches it live by name, ID and description and lists it as `shaman-client-model`'s
 //! [`provider_management::browse`] orders it, what runs on this machine first and what does not dimmed at the foot, each
-//! row badged `Update`, `Installed` or `Quarantined`, or spinning while it installs. The right pane is the selected
-//! entry's: its channel, chosen among those it offers, the cue that its download goes unchecked where the ACP Registry
-//! publishes no checksum for it, why it is quarantined, and what installs it. Installing a quarantined entry asks first,
-//! the question standing where the install button stood until it is answered.
+//! row badged `Update available`, `Installed` or `Quarantined`, or spinning while it installs. The right pane is the
+//! selected entry's: its channel, chosen among those it offers, the cue that its download goes unchecked where the ACP
+//! Registry publishes no checksum for it, why it is quarantined, and what installs it. Installing a quarantined entry
+//! asks first, the question standing where the install button stood until it is answered.
 //!
-//! An install is the reader's to start and the Server's to finish: several may run at once, each spinning on its own
-//! row, and the reader may step back to the Providers while they do. Where the ACP Registry cannot be reached, the
-//! browser offers what the Server read of it last under a banner saying how old that is, with "Refresh".
+//! What each entry offers is one [`EntryState`], which its row, its details and the install command all read. An
+//! install is the reader's to start and the Server's to finish: several may run at once, each spinning on its own row,
+//! and the reader may step back to the Providers, or shut the sheet, while they do; each answer is taken as it lands.
+//! Reads of the ACP Registry are coalesced as the Providers' are: one in flight, and at most one owed behind it. Where
+//! the ACP Registry cannot be reached, the browser offers what the Server read of it last under a banner saying how old
+//! that is, with "Refresh".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rune::{Cursor, El, KeyEvent, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
@@ -23,8 +26,9 @@ use shaman_protocol::{
     AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry, RegistryInstall, RegistryUpdate,
 };
 
-use super::{FOOTER_HEIGHT, Geometry, SUBVIEW_KEY, providers_ask, runs};
+use super::{FOOTER_HEIGHT, Geometry, ProvidersSubject, SUBVIEW_KEY, providers_ask, runs, runs_on};
 use crate::chords::{ListStep, list_step};
+use crate::controls::{busy_button, sentence_case};
 use crate::icons;
 use crate::run::Ask;
 use crate::run::own::{ProviderFailure, ProvidersRequest};
@@ -85,42 +89,144 @@ pub(crate) fn channel_key(channel: AcpChannel) -> String {
 /// What a row and the details call an entry the ACP Registry has quarantined.
 pub(crate) const QUARANTINED: &str = "Quarantined";
 
-/// What the details say of a download the ACP Registry publishes no checksum for.
-pub(crate) const UNVERIFIED_CHECKSUM: &str = "Unverified checksum";
+/// What the details explain of a download the ACP Registry publishes no checksum for, beside
+/// [`provider_management::UNVERIFIED_CHECKSUM`].
 pub(crate) const UNVERIFIED_EXPLAINED: &str = "The ACP registry publishes no checksum for this build, so Shaman can't \
      check the download. You can still install it.";
 
-/// What asks before a quarantined entry is installed.
-pub(crate) const CONFIRM_TITLE: &str = "Install it anyway?";
-pub(crate) const CONFIRM_WORDS: &str =
-    "Install it only if you trust this release despite why the ACP registry quarantined it.";
+/// Whether an act from the browser installs an entry afresh or updates one installed already.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InstallKind {
+    Install,
+    Update,
+}
+
+impl InstallKind {
+    /// What the busy button says while it runs.
+    const fn running(self) -> &'static str {
+        match self {
+            Self::Install => "Installing…",
+            Self::Update => "Updating…",
+        }
+    }
+
+    /// The verb a failure is told with.
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+        }
+    }
+
+    /// What asks before a quarantined entry is installed or updated, and what answers yes.
+    pub(crate) const fn confirm_title(self) -> &'static str {
+        match self {
+            Self::Install => "Install it anyway?",
+            Self::Update => "Update it anyway?",
+        }
+    }
+
+    const fn confirm_words(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "Install it only if you trust this release despite why the ACP registry quarantined it."
+            }
+            Self::Update => {
+                "Update to it only if you trust this release despite why the ACP registry quarantined it."
+            }
+        }
+    }
+
+    pub(crate) const fn confirm_action(self) -> &'static str {
+        match self {
+            Self::Install => "Install anyway",
+            Self::Update => "Update anyway",
+        }
+    }
+}
+
+/// An install or an update in flight, under the request it was asked with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InFlight {
+    request_id: u64,
+    kind: InstallKind,
+}
+
+/// What an entry offers the reader now, which its row, its details and the install command all read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntryState {
+    /// An install or update of it is in flight.
+    Running(InstallKind),
+    /// No build of it runs on this machine.
+    Unsupported,
+    /// Installed at the version offered.
+    UpToDate,
+    /// Quarantined, its install or update waiting on the reader's word.
+    Armed(InstallKind),
+    /// Installed afresh, or updated, at the reader's press.
+    Offered(InstallKind),
+}
+
+impl EntryState {
+    /// Whether the reader may still choose the channel it goes through.
+    fn chooses_channel(self) -> bool {
+        matches!(self, Self::Armed(_) | Self::Offered(_))
+    }
+}
 
 /// How an install or an update the reader started from the browser ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Outcome {
     Done(String),
-    Failed(ProviderFailure),
+    Failed(InstallKind, ProviderFailure),
 }
 
-/// What the window holds of the ACP Registry browser. It outlives the subview, so an install started in it still
-/// spins there as the reader comes back, and is forgotten as the sheet shuts.
-#[derive(Clone, Debug, Default)]
+/// The time now, in milliseconds since the Unix epoch, which how old what was read is told against.
+fn system_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// What the window holds of the ACP Registry browser. It outlives the subview, and what is in flight outlives the
+/// sheet, so an install started in it still spins there as the reader comes back and its answer is taken as it lands.
+#[derive(Clone, Debug)]
 pub(crate) struct RegistryBrowser {
     catalog: Option<RegistryCatalog>,
     /// The read in flight, while one is, and whether it reads the ACP Registry afresh.
     reading: Option<(u64, bool)>,
+    /// Whether another read is owed once the one in flight answers: an install landed while it ran.
+    read_owed: bool,
     read_failure: Option<String>,
     pub(crate) search: TextEdit,
     selected: Option<ProviderId>,
-    /// The channel the reader chose for an entry, where they chose one over its default.
+    /// The channel the reader chose for an entry, where they chose one over the one it would take.
     channels: HashMap<ProviderId, AcpChannel>,
     /// The quarantined entry whose install waits on the reader's word.
     armed: Option<ProviderId>,
     /// Installs and updates in flight, each by the entry it is of.
-    installing: HashMap<ProviderId, u64>,
-    /// Which of those in flight are updates.
-    updating: HashSet<ProviderId>,
+    installing: HashMap<ProviderId, InFlight>,
     outcomes: HashMap<ProviderId, Outcome>,
+    /// The clock how old what was read is told against.
+    clock: fn() -> u64,
+}
+
+impl Default for RegistryBrowser {
+    fn default() -> Self {
+        Self {
+            catalog: None,
+            reading: None,
+            read_owed: false,
+            read_failure: None,
+            search: TextEdit::default(),
+            selected: None,
+            channels: HashMap::new(),
+            armed: None,
+            installing: HashMap::new(),
+            outcomes: HashMap::new(),
+            clock: system_millis,
+        }
+    }
 }
 
 impl RegistryBrowser {
@@ -132,34 +238,82 @@ impl RegistryBrowser {
             .unwrap_or_default()
     }
 
-    /// The entry the details show: the one chosen where it is still listed, else the first listed.
-    pub(crate) fn selected_entry(&self) -> Option<&RegistryCatalogEntry> {
-        let listed = self.listed();
+    /// The entry the details show among `listed`: the one chosen where it is still listed, else the first.
+    fn selected_in<'a>(
+        &self,
+        listed: &[&'a RegistryCatalogEntry],
+    ) -> Option<&'a RegistryCatalogEntry> {
         self.selected
             .as_ref()
             .and_then(|selected| listed.iter().copied().find(|entry| entry.id == *selected))
             .or_else(|| listed.first().copied())
     }
 
-    /// The channel the reader chose for `entry`, where it is one it offers.
-    fn chosen_channel(&self, entry: &RegistryCatalogEntry) -> Option<AcpChannel> {
-        self.channels
-            .get(&entry.id)
-            .copied()
-            .filter(|channel| entry.available_channels.contains(channel))
+    /// The entry the details show.
+    pub(crate) fn selected_entry(&self) -> Option<&RegistryCatalogEntry> {
+        self.selected_in(&self.listed())
     }
 
-    /// Whether an install of `provider` is in flight.
-    pub(crate) fn is_installing(&self, provider: &ProviderId) -> bool {
-        self.installing.contains_key(provider)
+    /// The entry the catalog lists by `provider`, whatever the search.
+    fn entry(&self, provider: &ProviderId) -> Option<&RegistryCatalogEntry> {
+        self.catalog
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.id == *provider)
     }
 
-    /// Forgets what the reader chose and what is in flight, as the sheet shuts; the catalog last read stays to show
-    /// while the next read runs.
+    /// What `entry` offers the reader now.
+    pub(crate) fn state_of(&self, entry: &RegistryCatalogEntry) -> EntryState {
+        if let Some(in_flight) = self.installing.get(&entry.id) {
+            return EntryState::Running(in_flight.kind);
+        }
+        if !entry.platform_supported {
+            return EntryState::Unsupported;
+        }
+        let kind = match RegistryBadge::of(entry) {
+            Some(RegistryBadge::Installed) => return EntryState::UpToDate,
+            Some(RegistryBadge::UpdateAvailable) => InstallKind::Update,
+            None => InstallKind::Install,
+        };
+        if entry.quarantine_reason.is_some() && self.armed.as_ref() == Some(&entry.id) {
+            EntryState::Armed(kind)
+        } else {
+            EntryState::Offered(kind)
+        }
+    }
+
+    /// Asks for what the ACP Registry offers, afresh where `refresh` asks; where a read is in flight already, it owes
+    /// another instead.
+    fn begin_read(&mut self, request_id: impl FnOnce() -> u64, refresh: bool) -> Option<Ask> {
+        if self.reading.is_some() {
+            self.read_owed = true;
+            return None;
+        }
+        let request_id = request_id();
+        self.reading = Some((request_id, refresh));
+        Some(providers_ask(ProvidersRequest::ReadRegistry {
+            request_id,
+            refresh,
+        }))
+    }
+
+    /// Forgets what the reader chose as the sheet shuts, keeping what is in flight to take as it answers and the
+    /// catalog last read to show while the next read runs.
+    pub(crate) fn shut(&mut self) {
+        self.search = TextEdit::default();
+        self.selected = None;
+        self.channels.clear();
+        self.armed = None;
+        self.read_failure = None;
+    }
+
+    /// Forgets everything but the catalog last read, as the Server is attached again and nothing asked of it before
+    /// will answer.
     pub(crate) fn clear_transient(&mut self) {
-        let catalog = self.catalog.take();
         *self = Self {
-            catalog,
+            catalog: self.catalog.take(),
+            clock: self.clock,
             ..Self::default()
         };
     }
@@ -174,7 +328,13 @@ impl RegistryBrowser {
     /// Has `provider` spin as installing, for a scene.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_installing(&mut self, provider: &str) {
-        self.installing.insert(ProviderId::new(provider), 0);
+        self.installing.insert(
+            ProviderId::new(provider),
+            InFlight {
+                request_id: 0,
+                kind: InstallKind::Install,
+            },
+        );
     }
 
     /// Arms the confirmation installing quarantined `provider`, for a scene.
@@ -194,6 +354,12 @@ impl RegistryBrowser {
     pub(crate) fn pose_search(&mut self, query: &str) {
         self.search = TextEdit::new(query);
     }
+
+    /// Tells how old what was read is against `clock`, for a test.
+    #[cfg(test)]
+    pub(crate) fn pose_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
+    }
 }
 
 /// What an install leaves noted on its entry.
@@ -207,26 +373,31 @@ fn installed_words(install: &RegistryInstall) -> String {
 }
 
 impl super::ProvidersView {
-    /// The channel an install or update of `entry` goes through: the one the reader chose, else the one it is
-    /// installed from, which an update keeps to, else its default.
+    /// The channel an install or update of `entry` goes through, as the shared model resolves it.
     pub(crate) fn registry_channel(&self, entry: &RegistryCatalogEntry) -> Option<AcpChannel> {
-        let installed = self
-            .inventory
-            .as_ref()
-            .and_then(|inventory| inventory.entry(&entry.id))
-            .and_then(|provider| provider.registry.as_ref())
-            .map(|install| install.channel)
-            .filter(|_| entry.installed_version.is_some());
-        self.registry
-            .chosen_channel(entry)
-            .or(installed)
-            .or(entry.default_channel)
-            .or_else(|| entry.available_channels.first().copied())
+        provider_management::registry_channel(
+            entry,
+            self.registry.channels.get(&entry.id).copied(),
+            self.inventory.as_ref(),
+        )
+    }
+
+    /// The read of the ACP Registry to ask now, coalesced with any in flight.
+    fn begin_registry_read(&mut self, refresh: bool) -> Option<Ask> {
+        let next_request_id = &mut self.next_request_id;
+        self.registry.begin_read(
+            || {
+                let id = *next_request_id;
+                *next_request_id = next_request_id.wrapping_add(1).max(1);
+                id
+            },
+            refresh,
+        )
     }
 }
 
 impl Window {
-    /// Opens the ACP Registry browser, reading what the ACP Registry offers where nothing is read or being read.
+    /// Opens the ACP Registry browser, reading what the ACP Registry offers now unless a read is in flight already.
     pub(crate) fn open_registry_browser(&mut self, tx: &mut Tx) {
         self.open_providers_subview(super::ProvidersSubview::Registry, tx);
         if self.settings.providers.registry.reading.is_none() {
@@ -234,41 +405,39 @@ impl Window {
         }
     }
 
-    /// Asks for what the ACP Registry offers, afresh where `refresh` asks, unless a read is in flight already.
+    /// Asks for what the ACP Registry offers, afresh where `refresh` asks.
     fn read_registry(&mut self, refresh: bool) {
-        if self.settings.providers.registry.reading.is_some() {
-            return;
-        }
-        let request_id = self.settings.providers.take_request_id();
-        self.settings.providers.registry.reading = Some((request_id, refresh));
-        self.reply(vec![providers_ask(ProvidersRequest::ReadRegistry {
-            request_id,
-            refresh,
-        })]);
-    }
-
-    /// Reads the ACP Registry afresh.
-    pub(crate) fn refresh_registry(&mut self) {
-        self.read_registry(true);
+        let asks = self
+            .settings
+            .providers
+            .begin_registry_read(refresh)
+            .into_iter()
+            .collect();
+        self.reply(asks);
     }
 
     /// Answers the browser's semantic commands while it is open, answering whether `command` was one of them.
-    pub(crate) fn run_registry_command(&mut self, command: SemanticCommandId) -> bool {
-        match command {
-            SemanticCommandId::RegistryBrowserRefresh => {
-                self.refresh_registry();
-                true
+    pub(crate) fn run_registry_command(
+        &mut self,
+        command: SemanticCommandId,
+        subject: ProvidersSubject,
+    ) -> bool {
+        match (command, subject) {
+            (SemanticCommandId::RegistryBrowserRefresh, _) => self.read_registry(true),
+            (SemanticCommandId::RegistryBrowserInstall, _) => self.install_selected_entry(),
+            (SemanticCommandId::RegistryBrowserInstallCancel, _) => {
+                self.settings.providers.registry.armed = None;
             }
-            SemanticCommandId::RegistryBrowserInstall => {
-                self.install_selected_entry();
-                true
+            (SemanticCommandId::RegistryBrowserChannelCycle, _) => self.cycle_selected_channel(),
+            (
+                SemanticCommandId::RegistryBrowserChannelChoose,
+                ProvidersSubject::Channel(channel),
+            ) => {
+                self.choose_selected_channel(channel);
             }
-            SemanticCommandId::RegistryBrowserChannelCycle => {
-                self.cycle_selected_channel();
-                true
-            }
-            _ => false,
+            _ => return false,
         }
+        true
     }
 
     /// Chooses `provider` for the details, disarming a confirmation armed on another.
@@ -286,27 +455,34 @@ impl Window {
     /// Steps the list's selection by `step`, stopping at either end.
     fn step_registry_entry(&mut self, step: ListStep, tx: &mut Tx) {
         let browser = &self.settings.providers.registry;
-        let ids = browser
-            .listed()
-            .into_iter()
-            .map(|entry| entry.id.clone())
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
+        let listed = browser.listed();
+        if listed.is_empty() {
             return;
         }
         let current = browser
-            .selected_entry()
-            .and_then(|entry| ids.iter().position(|id| *id == entry.id))
+            .selected_in(&listed)
+            .and_then(|selected| listed.iter().position(|entry| entry.id == selected.id))
             .unwrap_or(0);
         let next = match step {
             ListStep::Previous => current.saturating_sub(1),
-            ListStep::Next => (current + 1).min(ids.len() - 1),
+            ListStep::Next => (current + 1).min(listed.len() - 1),
         };
-        self.select_registry_entry(ids[next].clone(), tx, true);
+        let provider = listed[next].id.clone();
+        self.select_registry_entry(provider, tx, true);
     }
 
-    /// Chooses `channel` for the selected entry's install.
-    fn choose_registry_channel(&mut self, provider: ProviderId, channel: AcpChannel) {
+    /// Chooses `channel` for the selected entry's install, where it offers that channel and may still choose.
+    fn choose_selected_channel(&mut self, channel: AcpChannel) {
+        let browser = &self.settings.providers.registry;
+        let Some(entry) = browser.selected_entry() else {
+            return;
+        };
+        if !browser.state_of(entry).chooses_channel()
+            || !entry.available_channels.contains(&channel)
+        {
+            return;
+        }
+        let provider = entry.id.clone();
         self.settings
             .providers
             .registry
@@ -320,87 +496,74 @@ impl Window {
         let Some(entry) = view.registry.selected_entry() else {
             return;
         };
-        let Some(next) = provider_management::next_channel(entry, view.registry_channel(entry))
-        else {
-            return;
-        };
-        let provider = entry.id.clone();
-        self.choose_registry_channel(provider, next);
+        if let Some(next) = provider_management::next_channel(entry, view.registry_channel(entry)) {
+            self.choose_selected_channel(next);
+        }
     }
 
-    /// What pressing the selected entry's primary action does: installs it, or updates it where an update is offered,
-    /// first arming the confirmation where the ACP Registry has quarantined it.
+    /// What the selected entry's primary action does: installs it, or updates it where an update is offered; where
+    /// the ACP Registry has quarantined it, the first press asks and the second, the reader's word, goes ahead.
     fn install_selected_entry(&mut self) {
         let browser = &self.settings.providers.registry;
         let Some(entry) = browser.selected_entry() else {
             return;
         };
-        if !entry.platform_supported
-            || browser.is_installing(&entry.id)
-            || RegistryBadge::of(entry) == Some(RegistryBadge::Installed)
-        {
-            return;
-        }
         let provider = entry.id.clone();
-        if entry.quarantine_reason.is_some() {
-            self.settings.providers.registry.armed = Some(provider);
-            return;
+        match browser.state_of(entry) {
+            EntryState::Offered(_) if entry.quarantine_reason.is_some() => {
+                self.settings.providers.registry.armed = Some(provider);
+            }
+            EntryState::Offered(_) | EntryState::Armed(_) => self.install_registry_entry(provider),
+            EntryState::Running(_) | EntryState::Unsupported | EntryState::UpToDate => {}
         }
-        self.install_registry_entry(provider);
     }
 
-    /// Installs `provider`, or updates it where it is installed already, through the channel chosen for it.
-    pub(crate) fn install_registry_entry(&mut self, provider: ProviderId) {
-        let browser = &self.settings.providers.registry;
-        let Some(entry) = browser
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.entries.iter().find(|entry| entry.id == provider))
+    /// Installs `provider`, or updates it where it is installed already, through the channel it goes through.
+    fn install_registry_entry(&mut self, provider: ProviderId) {
+        let view = &self.settings.providers;
+        let Some(entry) = view.registry.entry(&provider) else {
+            return;
+        };
+        let (EntryState::Offered(kind) | EntryState::Armed(kind)) = view.registry.state_of(entry)
         else {
             return;
         };
-        if browser.is_installing(&provider) {
-            return;
-        }
-        let update = entry.installed_version.is_some();
-        let channel = if update {
+        let channel = match kind {
             // An update keeps to the channel installed from unless the reader chose another.
-            browser.chosen_channel(entry)
-        } else {
-            self.settings.providers.registry_channel(entry)
+            InstallKind::Update => view.registry.channels.get(&provider).copied(),
+            InstallKind::Install => view.registry_channel(entry),
         };
         let request_id = self.settings.providers.take_request_id();
         let browser = &mut self.settings.providers.registry;
         browser.armed = None;
         browser.outcomes.remove(&provider);
-        browser.installing.insert(provider.clone(), request_id);
-        let request = if update {
-            browser.updating.insert(provider.clone());
-            ProvidersRequest::Update {
+        browser
+            .installing
+            .insert(provider.clone(), InFlight { request_id, kind });
+        let request = match kind {
+            InstallKind::Update => ProvidersRequest::Update {
                 request_id,
                 provider,
                 channel,
-            }
-        } else {
-            browser.updating.remove(&provider);
-            ProvidersRequest::Install {
+            },
+            InstallKind::Install => ProvidersRequest::Install {
                 request_id,
                 provider,
                 channel,
-            }
+            },
         };
         self.reply(vec![providers_ask(request)]);
     }
 
-    /// Takes the answer to a read of the ACP Registry, answering whether it was the one in flight.
+    /// Takes the answer to a read of the ACP Registry, answering the read owed behind it, where one is.
     pub(crate) fn take_registry_read(
         &mut self,
         request_id: u64,
         result: Result<RegistryCatalog, ProviderFailure>,
-    ) -> bool {
+    ) -> Vec<Ask> {
         let browser = &mut self.settings.providers.registry;
         if browser.reading.map(|(id, _)| id) != Some(request_id) {
-            return false;
+            return Vec::new();
         }
         browser.reading = None;
         match result {
@@ -410,49 +573,65 @@ impl Window {
             }
             Err(failure) => browser.read_failure = Some(failure.message),
         }
-        true
+        if std::mem::take(&mut browser.read_owed) {
+            return self
+                .settings
+                .providers
+                .begin_registry_read(false)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
-    /// Takes the answer to an install the browser started, answering the asks it owes: the ACP Registry and the
-    /// Providers read again, so the entry wears its badge and the Provider is listed.
+    /// Takes the answer to an install or update the browser started, answering the asks it owes: where the Providers
+    /// are on show, the ACP Registry and the Providers read again, so the entry wears its badge and the Provider is
+    /// listed. Where the sheet is shut, each is read as it is next shown.
     pub(crate) fn take_registry_install(
         &mut self,
         tx: &mut Tx,
         request_id: u64,
         provider: ProviderId,
         result: Result<String, ProviderFailure>,
-    ) -> Option<Vec<Ask>> {
+    ) -> Vec<Ask> {
         let browser = &mut self.settings.providers.registry;
-        if browser.installing.get(&provider) != Some(&request_id) {
-            return None;
-        }
+        let Some(in_flight) = browser
+            .installing
+            .get(&provider)
+            .copied()
+            .filter(|in_flight| in_flight.request_id == request_id)
+        else {
+            return Vec::new();
+        };
         browser.installing.remove(&provider);
-        browser.updating.remove(&provider);
         let outcome = match result {
             Ok(note) => {
                 tx.announce(note.clone(), LiveRegion::Polite);
                 Outcome::Done(note)
             }
-            Err(failure) => Outcome::Failed(failure),
+            Err(failure) => Outcome::Failed(in_flight.kind, failure),
         };
         browser.outcomes.insert(provider, outcome);
-        let mut asks = Vec::new();
-        if browser.reading.is_none() {
-            let request_id = self.settings.providers.take_request_id();
-            self.settings.providers.registry.reading = Some((request_id, false));
-            asks.push(providers_ask(ProvidersRequest::ReadRegistry {
-                request_id,
-                refresh: false,
-            }));
+        if !self.providers_shown() {
+            return Vec::new();
         }
-        asks.extend(self.settings.providers.begin_read());
-        Some(asks)
+        let view = &mut self.settings.providers;
+        view.begin_registry_read(false)
+            .into_iter()
+            .chain(view.begin_read())
+            .collect()
     }
 
-    /// Whether `request_id` is an update the browser started.
+    /// Whether `request_id` is an update the browser started of `provider`.
     pub(crate) fn registry_update_in_flight(&self, request_id: u64, provider: &ProviderId) -> bool {
-        let browser = &self.settings.providers.registry;
-        browser.updating.contains(provider) && browser.installing.get(provider) == Some(&request_id)
+        self.settings
+            .providers
+            .registry
+            .installing
+            .get(provider)
+            .is_some_and(|in_flight| {
+                in_flight.request_id == request_id && in_flight.kind == InstallKind::Update
+            })
     }
 
     /// Steps back to the Providers with `provider` chosen there.
@@ -489,6 +668,8 @@ fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
 pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
     let c = &kit.c;
     let browser = &window.settings.providers.registry;
+    let listed = browser.listed();
+    let selected = browser.selected_in(&listed);
     let total = geometry.body_height + FOOTER_HEIGHT;
     let banner = offline_banner(browser, kit);
     let split_height = (total - if banner.is_some() { BANNER_HEIGHT } else { 0.0 }).max(0.0);
@@ -507,7 +688,7 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         .fill(c.layer_01)
         .min_w(0.0)
         .h(list_height)
-        .child(search_bar(window, kit))
+        .child(search_bar(browser, kit))
         .child(
             col()
                 .key(LIST_KEY)
@@ -520,7 +701,7 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(list_rows(window, kit)),
+                .child(list_rows(browser, &listed, selected, kit)),
         );
     list_pane = if geometry.narrow {
         list_pane
@@ -542,7 +723,7 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(detail_content(window, kit));
+        .child(detail_content(window, selected, kit));
     let split = if geometry.narrow {
         col().w_full()
     } else {
@@ -563,12 +744,31 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
     )
 }
 
+/// "Refresh", or what it says while it reads afresh.
+fn refresh_button(
+    browser: &RegistryBrowser,
+    variant: ButtonVariant,
+    size: ControlSize,
+    kit: &Kit,
+) -> El {
+    let refreshing = browser.reading.is_some_and(|(_, refresh)| refresh);
+    Button::new(if refreshing {
+        "Refreshing…"
+    } else {
+        "Refresh"
+    })
+    .variant(variant)
+    .control_size(size)
+    .disabled(refreshing)
+    .on_press_tx(runs(SemanticCommandId::RegistryBrowserRefresh))
+    .build(kit)
+}
+
 /// The banner saying the ACP Registry could not be reached and how old what is shown is, with "Refresh".
 fn offline_banner(browser: &RegistryBrowser, kit: &Kit) -> Option<El> {
     let catalog = browser.catalog.as_ref().filter(|catalog| catalog.stale)?;
     let c = &kit.c;
-    let ago = provider_management::read_ago(catalog.fetched_at_millis, now_millis());
-    let refreshing = browser.reading.is_some_and(|(_, refresh)| refresh);
+    let ago = provider_management::read_ago(catalog.fetched_at_millis, (browser.clock)());
     Some(
         row()
             .key(OFFLINE_KEY)
@@ -589,31 +789,15 @@ fn offline_banner(browser: &RegistryBrowser, kit: &Kit) -> Option<El> {
                     .min_w(0.0),
             )
             .child(
-                Button::new(if refreshing {
-                    "Refreshing…"
-                } else {
-                    "Refresh"
-                })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .disabled(refreshing)
-                .on_press_tx(runs(SemanticCommandId::RegistryBrowserRefresh))
-                .build(kit)
-                .key(OFFLINE_REFRESH_KEY),
+                refresh_button(browser, ButtonVariant::Outline, ControlSize::Mini, kit)
+                    .key(OFFLINE_REFRESH_KEY),
             ),
     )
 }
 
-/// The time now, in milliseconds since the Unix epoch, which how old what was read is told against.
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_millis() as u64)
-}
-
-/// The live search over the list, its clear button only while there is something to clear, beside "Refresh".
-fn search_bar(window: &Window, kit: &Kit) -> El {
-    let browser = &window.settings.providers.registry;
+/// The live search over the list, its clear button only while there is something to clear, beside "Refresh" unless
+/// the offline banner offers it.
+fn search_bar(browser: &RegistryBrowser, kit: &Kit) -> El {
     let mut search = TextInput::new(&browser.search)
         .label("Search the ACP registry")
         .placeholder("Search the ACP registry")
@@ -628,7 +812,6 @@ fn search_bar(window: &Window, kit: &Kit) -> El {
             window.settings.providers.registry.search = TextEdit::new("");
         });
     }
-    let refreshing = browser.reading.is_some_and(|(_, refresh)| refresh);
     let bar = row()
         .w_full()
         .h(SEARCH_HEIGHT)
@@ -636,7 +819,6 @@ fn search_bar(window: &Window, kit: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .child(search.build(kit).key(SEARCH_KEY).grow(1.0).min_w(0.0));
-    // Offline, the banner over both panes offers "Refresh" in its place.
     if browser
         .catalog
         .as_ref()
@@ -645,24 +827,18 @@ fn search_bar(window: &Window, kit: &Kit) -> El {
         return bar;
     }
     bar.child(
-        Button::new(if refreshing {
-            "Refreshing…"
-        } else {
-            "Refresh"
-        })
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .disabled(refreshing)
-        .on_press_tx(runs(SemanticCommandId::RegistryBrowserRefresh))
-        .build(kit)
-        .key(REFRESH_KEY),
+        refresh_button(browser, ButtonVariant::Ghost, ControlSize::Small, kit).key(REFRESH_KEY),
     )
 }
 
 /// The list's rows, or what stands in for them before the ACP Registry is read.
-fn list_rows(window: &Window, kit: &Kit) -> El {
+fn list_rows(
+    browser: &RegistryBrowser,
+    listed: &[&RegistryCatalogEntry],
+    selected: Option<&RegistryCatalogEntry>,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
-    let browser = &window.settings.providers.registry;
     let mut rows = col()
         .key(ROWS_KEY)
         .role("listbox")
@@ -725,7 +901,6 @@ fn list_rows(window: &Window, kit: &Kit) -> El {
                 .pb(4.0),
         );
     }
-    let listed = browser.listed();
     if listed.is_empty() {
         return rows.child(
             text("Nothing in the ACP registry matches.")
@@ -736,13 +911,12 @@ fn list_rows(window: &Window, kit: &Kit) -> El {
                 .py(8.0),
         );
     }
-    let selected = browser.selected_entry().map(|entry| entry.id.clone());
     let total = listed.len();
-    for (index, entry) in listed.into_iter().enumerate() {
+    for (index, entry) in listed.iter().enumerate() {
         rows = rows.child(list_row(
             browser,
             entry,
-            selected.as_ref() == Some(&entry.id),
+            selected.is_some_and(|selected| selected.id == entry.id),
             (index + 1, total),
             kit,
         ));
@@ -778,41 +952,38 @@ fn list_row(
     let c = &kit.c;
     let mut badges = row().key(badges_key(&entry.id)).gap(4.0).center_y();
     let mut described = Vec::new();
-    if browser.is_installing(&entry.id) {
-        badges = badges.child(
-            Spinner::new()
-                .size(12.0)
-                .color(c.text_accent)
-                .build(kit)
-                .label("Installing"),
-        );
-        described.push("installing");
-    } else if !entry.platform_supported {
-        badges = badges.child(text("Unsupported").font(kit.ty.small).color(c.text_faint));
-        described.push("unsupported");
-    } else {
-        if entry.quarantine_reason.is_some() {
-            badges = badges.child(warning_pill(QUARANTINED, kit));
-            described.push("quarantined");
+    match browser.state_of(entry) {
+        EntryState::Running(_) => {
+            badges = badges.child(
+                Spinner::new()
+                    .size(12.0)
+                    .color(c.text_accent)
+                    .build(kit)
+                    .label("Installing"),
+            );
+            described.push("installing");
         }
-        match RegistryBadge::of(entry) {
-            Some(RegistryBadge::UpdateAvailable) => {
+        EntryState::Unsupported => {
+            badges = badges.child(text("Unsupported").font(kit.ty.small).color(c.text_faint));
+            described.push("unsupported");
+        }
+        EntryState::UpToDate | EntryState::Armed(_) | EntryState::Offered(_) => {
+            if entry.quarantine_reason.is_some() {
+                badges = badges.child(warning_pill(QUARANTINED, kit));
+                described.push("quarantined");
+            }
+            if let Some(badge) = RegistryBadge::of(entry) {
+                let variant = match badge {
+                    RegistryBadge::UpdateAvailable => BadgeVariant::Accent,
+                    RegistryBadge::Installed => BadgeVariant::Subtle,
+                };
                 badges = badges.child(
-                    Badge::new("Update")
-                        .variant(BadgeVariant::Accent)
+                    Badge::new(sentence_case(badge.label()))
+                        .variant(variant)
                         .build(kit),
                 );
-                described.push("update available");
+                described.push(badge.label());
             }
-            Some(RegistryBadge::Installed) => {
-                badges = badges.child(
-                    Badge::new("Installed")
-                        .variant(BadgeVariant::Subtle)
-                        .build(kit),
-                );
-                described.push("installed");
-            }
-            None => {}
         }
     }
     let supported = entry.platform_supported;
@@ -897,10 +1068,11 @@ fn note_box(fill: rune::Color, border: rune::Color, kit: &Kit) -> El {
 }
 
 /// The selected entry's details.
-fn detail_content(window: &Window, kit: &Kit) -> El {
+fn detail_content(window: &Window, selected: Option<&RegistryCatalogEntry>, kit: &Kit) -> El {
     let c = &kit.c;
-    let browser = &window.settings.providers.registry;
-    let Some(entry) = browser.selected_entry() else {
+    let view = &window.settings.providers;
+    let browser = &view.registry;
+    let Some(entry) = selected else {
         return col().w_full().py(40.0).center().child(
             text(if browser.catalog.is_some() {
                 "No entry chosen"
@@ -911,6 +1083,7 @@ fn detail_content(window: &Window, kit: &Kit) -> El {
             .color(c.text_muted),
         );
     };
+    let state = browser.state_of(entry);
     let mut content = col().w_full().px(20.0).py(16.0).gap(12.0).min_w(0.0).child(
         row()
             .w_full()
@@ -961,7 +1134,7 @@ fn detail_content(window: &Window, kit: &Kit) -> El {
         };
         content = content.child(text(words).font(kit.ty.small).color(c.text_muted).wrap());
     }
-    if !entry.platform_supported {
+    if state == EntryState::Unsupported {
         content = content.child(
             note_box(c.layer_02, c.border_base, kit)
                 .key(UNSUPPORTED_KEY)
@@ -997,10 +1170,11 @@ fn detail_content(window: &Window, kit: &Kit) -> El {
                 ),
         );
     }
-    let view = &window.settings.providers;
-    if entry.platform_supported {
-        content = content.child(channel_row(view, entry, kit));
-        if unverified(view, entry) {
+    let channel = view.registry_channel(entry);
+    let unverified = provider_management::download_unverified(entry, channel);
+    if state != EntryState::Unsupported {
+        content = content.child(channel_row(entry, channel, state, unverified, kit));
+        if unverified {
             content = content.child(
                 text(UNVERIFIED_EXPLAINED)
                     .font(kit.ty.small)
@@ -1041,17 +1215,12 @@ fn detail_content(window: &Window, kit: &Kit) -> El {
                     ),
             );
         }
-        Some(Outcome::Failed(failure)) => {
-            let verb = if entry.installed_version.is_some() {
-                "update"
-            } else {
-                "install"
-            };
+        Some(Outcome::Failed(kind, failure)) => {
             content = content.child(
                 note_box(c.danger.bg, c.danger.border, kit)
                     .key(OUTCOME_KEY)
                     .child(
-                        text(format!("Couldn't {verb} it. {}", failure.message))
+                        text(format!("Couldn't {} it. {}", kind.verb(), failure.message))
                             .role("status")
                             .live_region(LiveRegion::Polite)
                             .font(kit.ty.small)
@@ -1062,23 +1231,22 @@ fn detail_content(window: &Window, kit: &Kit) -> El {
         }
         None => {}
     }
-    if let Some(action) = primary_action(view, entry, kit) {
+    if let Some(action) = primary_action(entry, channel, state, kit) {
         content = content.child(action);
     }
     content
 }
 
-/// Whether installing `entry` through the channel chosen downloads what the ACP Registry publishes no checksum for.
-fn unverified(view: &super::ProvidersView, entry: &RegistryCatalogEntry) -> bool {
-    view.registry_channel(entry) == Some(AcpChannel::Binary)
-        && entry.checksum_published == Some(false)
-}
-
-/// The channel an install goes through: a button for each where the entry offers more than one, beside the cue that
-/// the download goes unchecked.
-fn channel_row(view: &super::ProvidersView, entry: &RegistryCatalogEntry, kit: &Kit) -> El {
+/// The channel an install goes through: a button for each where the entry offers more than one, disabled once there
+/// is nothing left to choose it for, beside the cue that the download goes unchecked.
+fn channel_row(
+    entry: &RegistryCatalogEntry,
+    chosen: Option<AcpChannel>,
+    state: EntryState,
+    unverified: bool,
+    kit: &Kit,
+) -> El {
     let c = &kit.c;
-    let chosen = view.registry_channel(entry);
     let mut channels = row().key(CHANNELS_KEY).w_full().gap(10.0).center_y().child(
         text("Install channel")
             .font(kit.ty.small_medium)
@@ -1092,7 +1260,6 @@ fn channel_row(view: &super::ProvidersView, entry: &RegistryCatalogEntry, kit: &
             .center_y();
         for &channel in &entry.available_channels {
             let on = chosen == Some(channel);
-            let provider = entry.id.clone();
             buttons = buttons.child(
                 Button::new(channel.as_str())
                     .variant(if on {
@@ -1101,9 +1268,11 @@ fn channel_row(view: &super::ProvidersView, entry: &RegistryCatalogEntry, kit: &
                         ButtonVariant::Outline
                     })
                     .control_size(ControlSize::Small)
-                    .on_press(move |window: &mut Window| {
-                        window.choose_registry_channel(provider.clone(), channel);
-                    })
+                    .disabled(!state.chooses_channel())
+                    .on_press_tx(runs_on(
+                        SemanticCommandId::RegistryBrowserChannelChoose,
+                        ProvidersSubject::Channel(channel),
+                    ))
                     .build(kit)
                     .key(channel_key(channel)),
             );
@@ -1117,9 +1286,9 @@ fn channel_row(view: &super::ProvidersView, entry: &RegistryCatalogEntry, kit: &
                 .key(channel_key(channel)),
         );
     }
-    if unverified(view, entry) {
+    if unverified {
         channels = channels.child(
-            Badge::new(UNVERIFIED_CHECKSUM)
+            Badge::new(sentence_case(provider_management::UNVERIFIED_CHECKSUM))
                 .variant(BadgeVariant::Subtle)
                 .build(kit)
                 .key(UNVERIFIED_KEY),
@@ -1131,120 +1300,101 @@ fn channel_row(view: &super::ProvidersView, entry: &RegistryCatalogEntry, kit: &
 /// What installs the selected entry: "Install", "Update to vX", the spinner of an install under way, or, while armed,
 /// the question a quarantined entry asks first, in the install button's place.
 fn primary_action(
-    view: &super::ProvidersView,
     entry: &RegistryCatalogEntry,
+    channel: Option<AcpChannel>,
+    state: EntryState,
     kit: &Kit,
 ) -> Option<El> {
-    if !entry.platform_supported {
-        return None;
-    }
-    let browser = &view.registry;
     let c = &kit.c;
     let actions = row().w_full().pt(4.0).gap(8.0).center_y();
-    if browser.is_installing(&entry.id) {
-        let words = if browser.updating.contains(&entry.id) {
-            "Updating…"
-        } else {
-            "Installing…"
-        };
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        return Some(
-            actions
-                .child(
-                    Button::new(words)
-                        .variant(ButtonVariant::Loading)
-                        .control_size(ControlSize::Regular)
-                        .label_with(move |font, ink| {
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(spinner)
-                                .child(text(words).font(font).color(ink))
-                        })
-                        .build(kit)
-                        .busy(true)
-                        .key(INSTALLING_KEY),
-                )
-                .child(
-                    text("You can go back to the providers; it finishes on its own.")
-                        .font(kit.ty.small)
-                        .color(c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-        );
-    }
-    if browser.armed.as_ref() == Some(&entry.id) && entry.quarantine_reason.is_some() {
-        let provider = entry.id.clone();
-        return Some(
-            note_box(c.danger.bg, c.danger.border, kit)
-                .key(CONFIRM_KEY)
-                .role("group")
-                .label(CONFIRM_TITLE)
-                .gap(8.0)
-                .child(
-                    text(CONFIRM_TITLE)
-                        .font(kit.ty.ui_medium)
-                        .color(c.danger.fg),
-                )
-                .child(
-                    text(CONFIRM_WORDS)
-                        .font(kit.ty.small)
-                        .color(c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            Button::new("Cancel")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press(|window: &mut Window| {
-                                    window.settings.providers.registry.armed = None;
-                                })
-                                .build(kit)
-                                .key(CONFIRM_CANCEL_KEY),
-                        )
-                        .child(
-                            Button::new("Install anyway")
-                                .variant(ButtonVariant::Danger)
-                                .control_size(ControlSize::Small)
-                                .on_press(move |window: &mut Window| {
-                                    window.install_registry_entry(provider.clone());
-                                })
-                                .build(kit)
-                                .key(CONFIRM_INSTALL_KEY),
-                        ),
-                ),
-        );
-    }
-    let button = match RegistryBadge::of(entry) {
-        Some(RegistryBadge::Installed) => Button::new("Installed")
+    let quarantined = entry.quarantine_reason.is_some();
+    let offer = |label: String, kind_variant: ButtonVariant| {
+        Button::new(label)
+            .variant(if quarantined {
+                ButtonVariant::Warning
+            } else {
+                kind_variant
+            })
+            .control_size(ControlSize::Regular)
+            .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
+            .build(kit)
+            .key(INSTALL_KEY)
+    };
+    let button = match state {
+        EntryState::Unsupported => return None,
+        EntryState::Running(kind) => {
+            return Some(
+                actions
+                    .child(busy_button(kind.running(), ControlSize::Regular, kit).key(INSTALLING_KEY))
+                    .child(
+                        text("You can go back to the providers or close settings; it finishes on its own.")
+                            .font(kit.ty.small)
+                            .color(c.text_muted)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        EntryState::Armed(kind) => {
+            return Some(
+                note_box(c.danger.bg, c.danger.border, kit)
+                    .key(CONFIRM_KEY)
+                    .role("group")
+                    .label(kind.confirm_title())
+                    .gap(8.0)
+                    .child(
+                        text(kind.confirm_title())
+                            .font(kit.ty.ui_medium)
+                            .color(c.danger.fg),
+                    )
+                    .child(
+                        text(kind.confirm_words())
+                            .font(kit.ty.small)
+                            .color(c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .child(
+                                Button::new("Cancel")
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(runs(
+                                        SemanticCommandId::RegistryBrowserInstallCancel,
+                                    ))
+                                    .build(kit)
+                                    .key(CONFIRM_CANCEL_KEY),
+                            )
+                            .child(
+                                Button::new(kind.confirm_action())
+                                    .variant(ButtonVariant::Danger)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
+                                    .build(kit)
+                                    .key(CONFIRM_INSTALL_KEY),
+                            ),
+                    ),
+            );
+        }
+        EntryState::UpToDate => Button::new("Installed")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .disabled(true),
-        Some(RegistryBadge::UpdateAvailable) => {
-            Button::new(format!("Update to v{}", entry.version))
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
-        }
-        None => {
-            let label = match view.registry_channel(entry) {
+            .disabled(true)
+            .build(kit)
+            .key(INSTALL_KEY),
+        EntryState::Offered(InstallKind::Update) => offer(
+            format!("Update to v{}", entry.version),
+            ButtonVariant::Contrast,
+        ),
+        EntryState::Offered(InstallKind::Install) => {
+            let label = match channel {
                 Some(channel) => format!("Install via {channel}"),
                 None => "Install".to_owned(),
             };
-            Button::new(label)
-                .variant(if entry.quarantine_reason.is_some() {
-                    ButtonVariant::Warning
-                } else {
-                    ButtonVariant::Contrast
-                })
-                .control_size(ControlSize::Regular)
-                .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
+            offer(label, ButtonVariant::Contrast)
         }
     };
-    Some(actions.child(button.build(kit).key(INSTALL_KEY)))
+    Some(actions.child(button))
 }

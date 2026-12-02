@@ -5,7 +5,7 @@
 //! Working among them, is said inside it in a line of its own, and it stays open to be asked again.
 
 use rune::{El, LiveRegion, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_client_model::provider_management::{Removal, RemovalKind};
 use shaman_protocol::ProviderId;
@@ -164,21 +164,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
 
     let confirm = if removing {
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        let running = kind.running();
-        Button::new(running)
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Regular)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(spinner)
-                    .child(text(running).font(font).color(ink))
-            })
-            .build(kit)
-            .key(CONFIRM_KEY)
-            .busy(true)
+        crate::controls::busy_button(kind.running(), ControlSize::Regular, kit).key(CONFIRM_KEY)
     } else {
         Button::new(kind.action())
             .variant(ButtonVariant::Danger)

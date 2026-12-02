@@ -11,7 +11,7 @@ use crate::settings::SETTINGS_TITLE_KEY;
 use crate::settings::providers::tests::{
     BARE, attached, on_providers, providers_requests, settled,
 };
-use crate::settings::providers::{BROWSE_KEY, ProvidersSubview};
+use crate::settings::providers::{BROWSE_KEY, ProvidersSubject, ProvidersSubview};
 use crate::testing::{asked, element, find, hand_own, press, text_of, within};
 
 /// The ACP Registry browser opened from the Providers tab, `catalog` answering the read it asks.
@@ -117,7 +117,7 @@ fn the_list_puts_what_runs_here_first_badges_each_entry_and_searches_live() {
         ]
     );
     let badges = |rt: &Runtime<Window>, id: &str| text_of(rt, &badges_key(&ProviderId::new(id)));
-    assert_eq!(badges(&rt, "opencode"), "Update");
+    assert_eq!(badges(&rt, "opencode"), "Update available");
     assert_eq!(badges(&rt, "qwen-code"), "Installed");
     assert_eq!(badges(&rt, "cline"), QUARANTINED);
     assert_eq!(badges(&rt, "vtcode"), "Unsupported");
@@ -168,7 +168,7 @@ fn a_quarantined_entry_asks_in_the_install_buttons_place_before_it_installs() {
         find(&rt, INSTALL_KEY).is_none(),
         "the question stands in the button's place"
     );
-    assert!(text_of(&rt, CONFIRM_KEY).contains(CONFIRM_TITLE));
+    assert!(text_of(&rt, CONFIRM_KEY).contains(InstallKind::Install.confirm_title()));
 
     press(&mut rt, CONFIRM_CANCEL_KEY);
     settled(&mut rt);
@@ -182,7 +182,8 @@ fn a_quarantined_entry_asks_in_the_install_buttons_place_before_it_installs() {
     assert_eq!(
         providers_requests(&asked(&mut replies)),
         [ProvidersRequest::Install {
-            request_id: rt.state.settings.providers.registry.installing[&ProviderId::new("cline")],
+            request_id: rt.state.settings.providers.registry.installing[&ProviderId::new("cline")]
+                .request_id,
             provider: ProviderId::new("cline"),
             channel: Some(AcpChannel::Npx),
         }]
@@ -203,7 +204,7 @@ fn the_channel_chosen_is_installed_through_and_a_binary_without_a_checksum_says_
     choose(&mut rt, "kimi-code");
 
     assert_eq!(text_of(&rt, INSTALL_KEY), "Install via binary");
-    assert_eq!(text_of(&rt, UNVERIFIED_KEY), UNVERIFIED_CHECKSUM);
+    assert_eq!(text_of(&rt, UNVERIFIED_KEY), "Unverified checksum");
 
     press(&mut rt, &channel_key(AcpChannel::Npx));
     settled(&mut rt);
@@ -380,7 +381,16 @@ fn an_update_keeps_to_the_channel_installed_from_and_a_conflict_is_said_on_the_e
 #[test]
 fn offline_shows_what_was_read_last_under_a_banner_whose_refresh_reads_afresh() {
     let (mut rt, mut replies) = attached();
-    on_registry(&mut rt, &mut replies, fixtures::registry_catalog(true));
+    rt.update(|window, _| {
+        window
+            .settings
+            .providers
+            .registry
+            .pose_clock(|| 3 * 3_600_000 + 59_000);
+    });
+    let mut catalog = fixtures::registry_catalog(true);
+    catalog.fetched_at_millis = 0;
+    on_registry(&mut rt, &mut replies, catalog);
 
     assert_eq!(
         text_of(&rt, OFFLINE_KEY),
@@ -447,5 +457,224 @@ fn the_browsers_scenes_draw_their_states() {
     assert!(
         list[3] > 0.0,
         "the list's grown viewport has a height of its own"
+    );
+}
+
+/// The install requests among `asks`, by the entry each is of.
+fn installs(asks: &[ProvidersRequest]) -> Vec<(u64, ProviderId)> {
+    asks.iter()
+        .filter_map(|request| match request {
+            ProvidersRequest::Install {
+                request_id,
+                provider,
+                ..
+            } => Some((*request_id, provider.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `provider` installed at `version`, as an install answers.
+fn installed(rt: &mut Runtime<Window>, request_id: u64, provider: &str, version: &str) {
+    hand_own(
+        rt,
+        OwnAnswer::Providers(ProvidersAnswer::Installed {
+            request_id,
+            provider: ProviderId::new(provider),
+            result: Ok(RegistryInstall {
+                id: ProviderId::new(provider),
+                name: provider.to_owned(),
+                version: version.to_owned(),
+                channel: AcpChannel::Npx,
+                checksum_verified: None,
+                update_available: None,
+            }),
+        }),
+    );
+    settled(rt);
+}
+
+/// The fixtures' catalog with each of `installed` installed at the version it offers.
+fn catalog_with(installed: &[&str]) -> RegistryCatalog {
+    let mut catalog = fixtures::registry_catalog(false);
+    for entry in &mut catalog.entries {
+        if installed.contains(&entry.id.as_str()) {
+            entry.installed_version = Some(entry.version.clone());
+        }
+    }
+    catalog
+}
+
+/// The one read of the ACP Registry among `asks`.
+fn registry_read(asks: &[ProvidersRequest]) -> Option<u64> {
+    let reads = asks
+        .iter()
+        .filter_map(|request| match request {
+            ProvidersRequest::ReadRegistry { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(reads.len() <= 1, "one read at a time: {asks:?}");
+    reads.first().copied()
+}
+
+#[test]
+fn two_installs_landing_together_read_the_registry_once_more_so_both_end_installed() {
+    let (mut rt, mut replies) = attached();
+    on_registry(&mut rt, &mut replies, fixtures::registry_catalog(false));
+    choose(&mut rt, "kimi-code");
+    press(&mut rt, INSTALL_KEY);
+    choose(&mut rt, "auggie");
+    press(&mut rt, INSTALL_KEY);
+    let asked_installs = installs(&providers_requests(&asked(&mut replies)));
+    let (kimi, auggie) = (asked_installs[0].0, asked_installs[1].0);
+
+    installed(&mut rt, kimi, "kimi-code", "2.1.0");
+    let first = registry_read(&providers_requests(&asked(&mut replies)))
+        .expect("the first install reads the ACP registry again");
+    installed(&mut rt, auggie, "auggie", "0.6.3");
+    assert_eq!(
+        registry_read(&providers_requests(&asked(&mut replies))),
+        None,
+        "the second owes a read behind the one in flight"
+    );
+
+    // The read in flight was answered before the second install landed on the Server's side.
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::RegistryRead {
+            request_id: first,
+            result: Ok(catalog_with(&["kimi-code"])),
+        }),
+    );
+    settled(&mut rt);
+    let owed = registry_read(&providers_requests(&asked(&mut replies)))
+        .expect("the read owed is asked as the first answers");
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::RegistryRead {
+            request_id: owed,
+            result: Ok(catalog_with(&["kimi-code", "auggie"])),
+        }),
+    );
+    settled(&mut rt);
+    assert_eq!(
+        text_of(&rt, &badges_key(&ProviderId::new("auggie"))),
+        "Installed"
+    );
+    assert_eq!(
+        text_of(&rt, &badges_key(&ProviderId::new("kimi-code"))),
+        "Installed"
+    );
+}
+
+#[test]
+fn installs_go_on_as_the_sheet_shuts_and_what_lands_meanwhile_is_taken() {
+    let (mut rt, mut replies) = attached();
+    on_registry(&mut rt, &mut replies, fixtures::registry_catalog(false));
+    choose(&mut rt, "kimi-code");
+    press(&mut rt, INSTALL_KEY);
+    choose(&mut rt, "auggie");
+    press(&mut rt, INSTALL_KEY);
+    let asked_installs = installs(&providers_requests(&asked(&mut replies)));
+
+    rt.update(|window, tx| window.close_settings(tx));
+    settled(&mut rt);
+    installed(&mut rt, asked_installs[0].0, "kimi-code", "2.1.0");
+    assert!(
+        providers_requests(&asked(&mut replies)).is_empty(),
+        "nothing is read while nothing shows it"
+    );
+
+    on_registry(&mut rt, &mut replies, catalog_with(&["kimi-code"]));
+    choose(&mut rt, "auggie");
+    assert!(
+        find(&rt, INSTALLING_KEY).is_some(),
+        "the install still under way spins"
+    );
+    assert!(find(&rt, INSTALL_KEY).is_none(), "and is not offered again");
+    choose(&mut rt, "kimi-code");
+    assert!(text_of(&rt, OUTCOME_KEY).starts_with("Installed v2.1.0 via npx."));
+
+    installed(&mut rt, asked_installs[1].0, "auggie", "0.6.3");
+    choose(&mut rt, "auggie");
+    assert!(text_of(&rt, OUTCOME_KEY).starts_with("Installed v0.6.3"));
+}
+
+#[test]
+fn the_install_command_asks_once_and_confirms_on_the_second_and_cancel_takes_it_back() {
+    let (mut rt, mut replies) = attached();
+    on_registry(&mut rt, &mut replies, fixtures::registry_catalog(false));
+    choose(&mut rt, "cline");
+    let run = |rt: &mut Runtime<Window>, command| {
+        rt.update(move |window, tx| assert!(window.run_settings_command(command, tx)));
+        settled(rt);
+    };
+    run(&mut rt, SemanticCommandId::RegistryBrowserInstall);
+    assert!(find(&rt, CONFIRM_KEY).is_some());
+    run(&mut rt, SemanticCommandId::RegistryBrowserInstallCancel);
+    assert!(find(&rt, CONFIRM_KEY).is_none());
+    assert!(providers_requests(&asked(&mut replies)).is_empty());
+
+    run(&mut rt, SemanticCommandId::RegistryBrowserInstall);
+    run(&mut rt, SemanticCommandId::RegistryBrowserInstall);
+    assert_eq!(installs(&providers_requests(&asked(&mut replies))).len(), 1);
+}
+
+#[test]
+fn a_quarantined_update_asks_to_update_anyway() {
+    let (mut rt, mut replies) = attached();
+    let mut catalog = fixtures::registry_catalog(false);
+    let cline = catalog
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id.as_str() == "cline")
+        .unwrap();
+    cline.installed_version = Some("3.1.0".to_owned());
+    on_registry(&mut rt, &mut replies, catalog);
+    choose(&mut rt, "cline");
+    assert_eq!(text_of(&rt, INSTALL_KEY), "Update to v3.2.0");
+    press(&mut rt, INSTALL_KEY);
+    settled(&mut rt);
+    assert!(text_of(&rt, CONFIRM_KEY).starts_with("Update it anyway?"));
+    assert_eq!(text_of(&rt, CONFIRM_INSTALL_KEY), "Update anyway");
+}
+
+#[test]
+fn a_channel_is_chosen_through_its_command_until_nothing_is_left_to_choose_it_for() {
+    let (mut rt, mut replies) = attached();
+    let mut catalog = fixtures::registry_catalog(false);
+    let qwen = catalog
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id.as_str() == "qwen-code")
+        .unwrap();
+    qwen.available_channels = vec![AcpChannel::Binary, AcpChannel::Npx];
+    on_registry(&mut rt, &mut replies, catalog);
+    let choose_channel = |rt: &mut Runtime<Window>, channel| {
+        rt.update(move |window, tx| {
+            window.run_providers_command_on(
+                SemanticCommandId::RegistryBrowserChannelChoose,
+                ProvidersSubject::Channel(channel),
+                tx,
+            );
+        });
+        settled(rt);
+    };
+    choose(&mut rt, "kimi-code");
+    choose_channel(&mut rt, AcpChannel::Npx);
+    assert_eq!(text_of(&rt, INSTALL_KEY), "Install via npx");
+
+    choose(&mut rt, "qwen-code");
+    press(&mut rt, &channel_key(AcpChannel::Npx));
+    choose_channel(&mut rt, AcpChannel::Npx);
+    assert!(
+        !rt.state
+            .settings
+            .providers
+            .registry
+            .channels
+            .contains_key(&ProviderId::new("qwen-code")),
+        "an entry up to date chooses no channel"
     );
 }

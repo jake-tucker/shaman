@@ -144,7 +144,6 @@ pub enum ProvidersAnswer {
     },
     ManualDefined {
         request_id: u64,
-        provider: ProviderId,
         result: Result<Box<ManualAcpProviderSaved>, ProviderFailure>,
     },
     Updated {
@@ -240,7 +239,6 @@ pub(crate) fn carry_out(
                     .await
                     .map(Box::new)
                     .map_err(failure),
-                provider,
             },
             ProvidersRequest::Uninstall {
                 request_id,

@@ -4,26 +4,35 @@
 //! It is one centred column, scrolled where it outgrows the sheet: the ID, slug-checked as it is typed and locked once
 //! the definition exists; the display name; the command; the arguments one to a row; and the environment one variable
 //! to a row, each value masked until the reader reveals it, row by row or all at once. Saving judges the draft as the
-//! Server judges one ([`provider_management::ManualDraft`]) and says what is wrong beneath the field at fault; what
-//! the Server refuses (a `409 Conflict` among it) stands in a banner over the form.
+//! Server judges one, through `shaman-client-model`'s [`provider_management::ManualDraft`], and refuses a new
+//! definition under an ID the user defined by hand already; it says what is wrong beneath the field at fault and
+//! scrolls there. What the Server refuses (a `409 Conflict` among it) stands in a banner over the form.
 //!
-//! The values of `acp.env` are the user's secrets (ADR-0043): each is held in a secure `TextEdit`, which Rune wipes as
-//! it is dropped and which tells no value where it is formatted for debugging, and the form's own `Debug` names the
-//! variables alone.
+//! The values of `acp.env` are the user's secrets (ADR-0043). Each is held in a secure `TextEdit`, which tells no value
+//! where it is formatted for debugging and which Rune wipes as it drops, as it wipes every copy of a `TextEdit`, the
+//! view's own each frame included; the form's own `Debug` names the variables alone, and the form, with every value,
+//! goes as the reader leaves it by any way. The definition a save sends holds the values as plain strings, as the
+//! Server takes them, until the request is carried out.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use rune::{El, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::provider_management::{
     self, ManualDraft, ManualDraftRefusal, ManualField,
 };
-use shaman_protocol::{ManualAcpProvider, ManualAcpProviderSaved, ProviderId};
+use shaman_protocol::{
+    AcpEnv, AcpLaunchRefusal, ManualAcpProvider, ManualAcpProviderSaved, ProviderId,
+    ProviderInventory,
+};
 
-use super::{FOOTER_HEIGHT, Geometry, SUBVIEW_KEY, providers_ask, runs};
+use super::{
+    FOOTER_HEIGHT, Geometry, ProvidersSubject, ProvidersView, SUBVIEW_KEY, providers_ask, runs,
+    runs_on,
+};
+use crate::controls::busy_button;
 use crate::run::Ask;
 use crate::run::own::{ProviderFailure, ProvidersRequest};
 use crate::window::Window;
@@ -43,6 +52,7 @@ pub(crate) const SCROLL_KEY: &str = "settings-manual-scroll";
 pub(crate) const FIELDS_KEY: &str = "settings-manual-fields";
 pub(crate) const BANNER_KEY: &str = "settings-manual-banner";
 pub(crate) const ID_KEY: &str = "settings-manual-id";
+pub(crate) const ID_HINT_KEY: &str = "settings-manual-id-hint";
 pub(crate) const ID_LOCK_KEY: &str = "settings-manual-id-lock";
 pub(crate) const NAME_KEY: &str = "settings-manual-name";
 pub(crate) const COMMAND_KEY: &str = "settings-manual-command";
@@ -98,13 +108,10 @@ pub(crate) struct VariableRow {
 }
 
 impl VariableRow {
-    fn new(name: &str, value: &str) -> Self {
-        let mut secret = TextEdit::default();
-        secret.set_secure(true);
-        secret.replace_text(value);
+    pub(crate) fn new(name: &str, value: &str) -> Self {
         Self {
             name: TextEdit::new(name),
-            value: secret,
+            value: secret(value),
             revealed: false,
         }
     }
@@ -123,6 +130,14 @@ impl VariableRow {
     }
 }
 
+/// A secure `TextEdit` holding `value`.
+pub(crate) fn secret(value: &str) -> TextEdit {
+    let mut secret = TextEdit::default();
+    secret.set_secure(true);
+    secret.replace_text(value);
+    secret
+}
+
 impl fmt::Debug for VariableRow {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -131,6 +146,17 @@ impl fmt::Debug for VariableRow {
             .field("revealed", &self.revealed)
             .finish_non_exhaustive()
     }
+}
+
+/// One field of the form a reader types into.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FormEdit {
+    Id,
+    DisplayName,
+    Command,
+    Argument(usize),
+    VariableName(usize),
+    VariableValue(usize),
 }
 
 /// What the window holds of the form while it is open.
@@ -181,80 +207,109 @@ impl ManualForm {
                 .variables()
                 .map(|(name, value)| VariableRow::new(name, value))
                 .collect(),
-            refusal: None,
-            saving: None,
-            failure: None,
+            ..Self::new()
         }
     }
 
-    /// The draft the form holds, as the shared model judges one: each variable one `KEY=VALUE` row, a row left empty
-    /// none at all.
-    fn draft(&self) -> ManualDraft {
-        ManualDraft {
+    /// The form for `editing` among what `inventory` lists, or a new one where `editing` is none; none where the
+    /// inventory holds no definition by hand of it.
+    pub(crate) fn opening(
+        inventory: Option<&ProviderInventory>,
+        editing: Option<&ProviderId>,
+    ) -> Option<Self> {
+        let Some(provider) = editing else {
+            return Some(Self::new());
+        };
+        let definition = inventory?.entry(provider)?.manual.as_ref()?;
+        Some(Self::editing(provider, definition))
+    }
+
+    /// The field `which` names, where the form holds it.
+    fn edit_mut(&mut self, which: FormEdit) -> Option<&mut TextEdit> {
+        match which {
+            FormEdit::Id => Some(&mut self.id),
+            FormEdit::DisplayName => Some(&mut self.display_name),
+            FormEdit::Command => Some(&mut self.command),
+            FormEdit::Argument(row) => self.args.get_mut(row),
+            FormEdit::VariableName(row) => self.env.get_mut(row).map(|variable| &mut variable.name),
+            FormEdit::VariableValue(row) => {
+                self.env.get_mut(row).map(|variable| &mut variable.value)
+            }
+        }
+    }
+
+    /// The Provider and definition the form makes, or why it makes none. The ID, the command and the arguments are
+    /// judged by the shared draft; the environment is built from its rows as they stand, so a refusal names the row at
+    /// fault; and a new definition under an ID the user defined by hand already is refused.
+    fn definition(
+        &self,
+        inventory: Option<&ProviderInventory>,
+    ) -> Result<(ProviderId, ManualAcpProvider), ManualDraftRefusal> {
+        let draft = ManualDraft {
             id: self.id.text.clone(),
             display_name: self.display_name.text.clone(),
             command: self.command.text.clone(),
             args: self.args.iter().map(|arg| arg.text.clone()).collect(),
-            env: self
-                .env
-                .iter()
-                .map(|row| {
-                    if row.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}={}", row.name.text, row.value.text)
-                    }
-                })
-                .collect(),
+            env: Vec::new(),
+        };
+        let (provider, mut definition) = draft.definition()?;
+        let refuse = |row: Option<usize>, message: String| ManualDraftRefusal {
+            field: ManualField::Environment,
+            row,
+            message,
+        };
+        let mut env = BTreeMap::new();
+        for (row, variable) in self.env.iter().enumerate() {
+            if variable.is_empty() {
+                continue;
+            }
+            let name = variable.name.text.as_str();
+            if name.is_empty() {
+                return Err(refuse(Some(row), "Name this variable".to_owned()));
+            }
+            if env
+                .insert(name.to_owned(), variable.value.text.clone())
+                .is_some()
+            {
+                return Err(refuse(Some(row), format!("{name} is set twice")));
+            }
         }
-    }
-
-    /// Why a variable's name makes no `KEY=VALUE` row: one left out beside a value, or one holding `=`, which would
-    /// split the row in the wrong place.
-    fn name_refusal(&self) -> Option<ManualDraftRefusal> {
-        self.env.iter().enumerate().find_map(|(row, variable)| {
-            let name = &variable.name.text;
-            let message = if name.is_empty() && !variable.value.text.is_empty() {
-                "Name this variable"
-            } else if name.contains('=') {
-                "A variable's name can't hold \"=\""
-            } else {
-                return None;
+        definition.acp.env = AcpEnv::new(env);
+        if let Some(refusal) = definition.acp.refusal() {
+            let name = match &refusal {
+                AcpLaunchRefusal::EmptyEnvName { place }
+                | AcpLaunchRefusal::EnvNameMalformed { place } => definition
+                    .acp
+                    .env
+                    .names()
+                    .nth(place.saturating_sub(1))
+                    .map(str::to_owned),
+                AcpLaunchRefusal::EnvValueHoldsNul { name } => Some(name.clone()),
+                _ => None,
             };
-            Some(ManualDraftRefusal {
-                field: ManualField::Environment,
-                row: Some(row),
-                message: message.to_owned(),
-            })
-        })
-    }
-
-    /// The Provider and definition the form makes, or why it makes none.
-    fn definition(&self) -> Result<(ProviderId, ManualAcpProvider), ManualDraftRefusal> {
-        if let Some(refusal) = self.name_refusal() {
+            let row = name.and_then(|name| {
+                self.env
+                    .iter()
+                    .position(|variable| variable.name.text == name)
+            });
+            return Err(refuse(row, format!("Not usable: {refusal}")));
+        }
+        if let Some(refusal) =
+            provider_management::defined_already(inventory, self.editing.as_ref(), &provider)
+        {
             return Err(refusal);
         }
-        self.draft().definition()
+        Ok((provider, definition))
     }
 
-    /// Why the ID typed is no usable one, said as it is typed: none for an empty one, which saving refuses.
-    fn live_id_refusal(&self) -> Option<String> {
-        if self.editing.is_some() {
-            return None;
-        }
-        let id = self.id.text.trim();
-        if id.is_empty() {
-            return None;
-        }
-        ProviderId::acp_refusal(id).map(|refusal| format!("Not a usable ID: {refusal}"))
-    }
-
-    /// The error shown beneath `field`, or one row of it.
+    /// The error shown beneath `field`, or one row of it: a new definition's ID is judged as it is typed.
     fn error(&self, field: ManualField, row: Option<usize>) -> Option<String> {
         if field == ManualField::Id
-            && let Some(live) = self.live_id_refusal()
+            && self.editing.is_none()
+            && !self.id.text.trim().is_empty()
+            && let Some(live) = provider_management::id_refusal(&self.id.text)
         {
-            return (row.is_none()).then_some(live);
+            return row.is_none().then_some(live);
         }
         self.refusal
             .as_ref()
@@ -270,7 +325,7 @@ impl ManualForm {
     /// Takes what saving the draft as it stands would refuse, for a scene.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_refused(&mut self) {
-        self.refusal = self.definition().err();
+        self.refusal = self.definition(None).err();
     }
 
     /// Takes `failure` as the Server's answer to the last save, for a scene.
@@ -280,26 +335,25 @@ impl ManualForm {
     }
 }
 
+impl ProvidersView {
+    /// The field `which` of the open form, for Rune to edit; where the form or the row is gone, a stray field of its
+    /// own takes what is typed, which nothing reads.
+    pub(crate) fn form_edit(&mut self, which: FormEdit) -> &mut TextEdit {
+        match self.manual.as_mut().and_then(|form| form.edit_mut(which)) {
+            Some(edit) => edit,
+            None => &mut self.stray_edit,
+        }
+    }
+}
+
 impl Window {
     /// Opens the form: a new definition, or the one of `editing` the user wrote.
     pub(crate) fn open_manual_form(&mut self, editing: Option<ProviderId>, tx: &mut Tx) {
-        let form = match &editing {
-            Some(provider) => {
-                let Some(definition) = self
-                    .settings
-                    .providers
-                    .inventory
-                    .as_ref()
-                    .and_then(|inventory| inventory.entry(provider))
-                    .and_then(|entry| entry.manual.as_ref())
-                else {
-                    return;
-                };
-                ManualForm::editing(provider, definition)
-            }
-            None => ManualForm::new(),
+        let view = &mut self.settings.providers;
+        let Some(form) = ManualForm::opening(view.inventory.as_ref(), editing.as_ref()) else {
+            return;
         };
-        self.settings.providers.manual = Some(form);
+        view.manual = Some(form);
         self.open_providers_subview(super::ProvidersSubview::ManualForm { editing }, tx);
     }
 
@@ -307,20 +361,40 @@ impl Window {
     pub(crate) fn run_manual_form_command(
         &mut self,
         command: SemanticCommandId,
+        subject: ProvidersSubject,
         tx: &mut Tx,
     ) -> bool {
-        match command {
-            SemanticCommandId::ManualFormRevealToggle => {
-                self.toggle_reveal_all();
-                true
+        match (command, subject) {
+            (SemanticCommandId::ManualFormRevealToggle, ProvidersSubject::Variable(row)) => {
+                if let Some(variable) = self
+                    .manual_form_mut()
+                    .and_then(|form| form.env.get_mut(row))
+                {
+                    variable.revealed = !variable.revealed;
+                }
             }
-            SemanticCommandId::ManualFormSave => {
-                self.save_manual_form(tx);
-                true
+            (SemanticCommandId::ManualFormRevealToggle, _) => self.toggle_reveal_all(),
+            (SemanticCommandId::ManualFormRemoveRow, ProvidersSubject::Argument(row)) => {
+                if let Some(form) = self.manual_form_mut()
+                    && row < form.args.len()
+                {
+                    form.args.remove(row);
+                    form.refusal = None;
+                }
             }
-            SemanticCommandId::ManualFormCancel => self.leave_providers_subview(tx),
-            _ => false,
+            (SemanticCommandId::ManualFormRemoveRow, ProvidersSubject::Variable(row)) => {
+                if let Some(form) = self.manual_form_mut()
+                    && row < form.env.len()
+                {
+                    form.env.remove(row);
+                    form.refusal = None;
+                }
+            }
+            (SemanticCommandId::ManualFormSave, _) => self.save_manual_form(tx),
+            (SemanticCommandId::ManualFormCancel, _) => return self.leave_providers_subview(tx),
+            _ => return false,
         }
+        true
     }
 
     fn manual_form_mut(&mut self) -> Option<&mut ManualForm> {
@@ -328,7 +402,7 @@ impl Window {
     }
 
     /// Clears what was said of the draft as it was last saved, now that it is edited.
-    fn manual_form_edited(&mut self) {
+    pub(crate) fn manual_form_edited(&mut self) {
         if let Some(form) = self.manual_form_mut() {
             form.refusal = None;
         }
@@ -345,39 +419,20 @@ impl Window {
     }
 
     /// Judges the draft and, where it makes a definition, asks the Server to save it; where it makes none, says why
-    /// beneath the field at fault.
+    /// beneath the field at fault and scrolls there.
     pub(crate) fn save_manual_form(&mut self, tx: &mut Tx) {
-        let request_id = self.settings.providers.take_request_id();
-        let inventory = self.settings.providers.inventory.clone();
-        let Some(form) = self.manual_form_mut() else {
+        let view = &self.settings.providers;
+        let Some(form) = view.manual.as_ref().filter(|form| form.saving.is_none()) else {
             return;
         };
-        if form.saving.is_some() {
-            return;
-        }
-        form.failure = None;
-        let judged = form.definition().and_then(|(provider, definition)| {
-            // A new definition may not take the place of one the user wrote already under its ID.
-            let defined_already = form.editing.is_none()
-                && inventory
-                    .as_ref()
-                    .and_then(|inventory| inventory.entry(&provider))
-                    .is_some_and(|entry| entry.manual.is_some());
-            if defined_already {
-                return Err(ManualDraftRefusal {
-                    field: ManualField::Id,
-                    row: None,
-                    message: format!(
-                        "You defined {provider} by hand already. Edit it from its details instead."
-                    ),
-                });
-            }
-            Ok((provider, definition))
-        });
-        match judged {
+        match form.definition(view.inventory.as_ref()) {
             Ok((provider, definition)) => {
-                form.refusal = None;
-                form.saving = Some(request_id);
+                let request_id = self.settings.providers.take_request_id();
+                if let Some(form) = self.manual_form_mut() {
+                    form.refusal = None;
+                    form.failure = None;
+                    form.saving = Some(request_id);
+                }
                 self.reply(vec![providers_ask(ProvidersRequest::DefineManual {
                     request_id,
                     provider,
@@ -386,57 +441,62 @@ impl Window {
             }
             Err(refusal) => {
                 tx.announce(refusal.message.clone(), LiveRegion::Assertive);
-                form.refusal = Some(refusal);
+                tx.scroll_into_view_in(SCROLL_KEY, error_key(refusal.field, refusal.row));
+                if let Some(form) = self.manual_form_mut() {
+                    form.failure = None;
+                    form.refusal = Some(refusal);
+                }
             }
         }
     }
 
-    /// Takes the Server's answer to a save of the form, answering the asks it owes, or none where it was no save in
-    /// flight. A save that went through closes the form on the Provider as now hosted, noting what drained.
+    /// Takes the Server's answer to a save of the form, answering the asks it owes; none where it was no save in
+    /// flight, the form having gone with whatever it held. A save that went through closes the form on the Provider
+    /// as now hosted, noting what drained; one refused stays open with the banner scrolled into view.
     pub(crate) fn take_manual_defined(
         &mut self,
         tx: &mut Tx,
         request_id: u64,
         result: Result<Box<ManualAcpProviderSaved>, ProviderFailure>,
-    ) -> Option<Vec<Ask>> {
-        let form = self
-            .settings
-            .providers
-            .manual
-            .as_mut()
-            .filter(|form| form.saving == Some(request_id))?;
+    ) -> Vec<Ask> {
+        let Some(form) = self
+            .manual_form_mut()
+            .filter(|form| form.saving == Some(request_id))
+        else {
+            return Vec::new();
+        };
         form.saving = None;
-        match result {
-            Ok(saved) => {
-                let provider = saved.provider.id.clone();
-                let note = match provider_management::draining_note(saved.draining_sessions) {
-                    Some(draining) => format!("Saved. {draining}"),
-                    None => "Saved.".to_owned(),
-                };
-                tx.announce(note.clone(), LiveRegion::Polite);
-                let view = &mut self.settings.providers;
-                // Listed as the Server now hosts it at once, so it is the one shown until the read owed answers.
-                if let Some(inventory) = view.inventory.as_mut() {
-                    match inventory
-                        .providers
-                        .iter_mut()
-                        .find(|entry| entry.id == provider)
-                    {
-                        Some(entry) => *entry = saved.provider,
-                        None => inventory.providers.push(saved.provider),
-                    }
-                }
-                view.notice = Some((provider.clone(), note));
-                view.selected = Some(provider);
-                self.leave_providers_subview(tx);
-                Some(self.settings.providers.begin_read().into_iter().collect())
-            }
+        let saved = match result {
+            Ok(saved) => saved,
             Err(failure) => {
                 // The banner is a live region, which says it.
                 form.failure = Some(failure);
-                Some(Vec::new())
+                tx.scroll_into_view_in(SCROLL_KEY, BANNER_KEY);
+                return Vec::new();
+            }
+        };
+        let provider = saved.provider.id.clone();
+        let note = match provider_management::draining_note(saved.draining_sessions) {
+            Some(draining) => format!("Saved. {draining}"),
+            None => "Saved.".to_owned(),
+        };
+        tx.announce(note.clone(), LiveRegion::Polite);
+        let view = &mut self.settings.providers;
+        // Listed as the Server now hosts it at once, so it is the one shown until the read owed answers.
+        if let Some(inventory) = view.inventory.as_mut() {
+            match inventory
+                .providers
+                .iter_mut()
+                .find(|entry| entry.id == provider)
+            {
+                Some(entry) => *entry = saved.provider,
+                None => inventory.providers.push(saved.provider),
             }
         }
+        view.notice = Some((provider.clone(), note));
+        view.selected = Some(provider);
+        self.leave_providers_subview(tx);
+        self.settings.providers.begin_read().into_iter().collect()
     }
 }
 
@@ -455,7 +515,7 @@ fn hint(words: impl Into<String>, kit: &Kit) -> El {
         .wrap()
 }
 
-/// The error line beneath a field, keyed so it is found.
+/// The error line beneath a field, keyed so it is found and scrolled to.
 fn error_line(words: String, key: String, kit: &Kit) -> El {
     text(words)
         .key(key)
@@ -470,7 +530,7 @@ fn field_column(
     label_words: &str,
     input: El,
     error: Option<(String, String)>,
-    help: Option<String>,
+    help: Option<El>,
     kit: &Kit,
 ) -> El {
     let mut column = col()
@@ -481,10 +541,27 @@ fn field_column(
         .child(input);
     match (error, help) {
         (Some((words, key)), _) => column = column.child(error_line(words, key, kit)),
-        (None, Some(help)) => column = column.child(hint(help, kit)),
+        (None, Some(help)) => column = column.child(help),
         (None, None) => {}
     }
     column
+}
+
+/// A field of the form: `which`, read from `edit`, marked invalid where `invalid`.
+fn form_input(
+    edit: &TextEdit,
+    which: FormEdit,
+    words: &str,
+    placeholder: &str,
+    invalid: bool,
+) -> TextInput {
+    TextInput::new(edit)
+        .label(words.to_owned())
+        .placeholder(placeholder.to_owned())
+        .width(None)
+        .invalid(invalid)
+        .on_edit(move |window: &mut Window| window.settings.providers.form_edit(which))
+        .on_change(|window: &mut Window, _| window.manual_form_edited())
 }
 
 /// The form: its fields scrolled in a centred column over its own footer.
@@ -568,23 +645,15 @@ fn fields(window: &Window, form: &ManualForm, narrow: bool, kit: &Kit) -> El {
     let id_error = form
         .error(ManualField::Id, None)
         .map(|words| (words, error_key(ManualField::Id, None)));
-    let mut id_input = TextInput::new(&form.id)
-        .label("ID")
-        .placeholder("my-provider")
-        .text_style(kit.ty.mono)
-        .width(None)
-        .read_only(locked)
-        .invalid(id_error.is_some())
-        .on_edit(|window: &mut Window| {
-            &mut window
-                .settings
-                .providers
-                .manual
-                .as_mut()
-                .expect("the form is open")
-                .id
-        })
-        .on_change(|window: &mut Window, _| window.manual_form_edited());
+    let mut id_input = form_input(
+        &form.id,
+        FormEdit::Id,
+        "ID",
+        "my-provider",
+        id_error.is_some(),
+    )
+    .text_style(kit.ty.mono)
+    .read_only(locked);
     if locked {
         id_input = id_input.trailing(
             el().key(ID_LOCK_KEY)
@@ -593,41 +662,42 @@ fn fields(window: &Window, form: &ManualForm, narrow: bool, kit: &Kit) -> El {
                 .pr(8.0),
         );
     }
-    let id_help = if locked {
-        "An ID can't change once it is saved.".to_owned()
-    } else {
-        match overridden(window, form) {
-            Some(overrides) => overrides,
-            None => "Lowercase letters, digits, - and _.".to_owned(),
-        }
+    let overrides = (!locked)
+        .then(|| {
+            provider_management::manual_would_override(
+                window.settings.providers.inventory.as_ref(),
+                &form.id.text,
+            )
+        })
+        .flatten();
+    let id_help = match overrides {
+        Some(overrides) => format!("{overrides} while this definition stands."),
+        None if locked => "An ID can't change once it is saved.".to_owned(),
+        None => "Lowercase letters, digits, - and _.".to_owned(),
     };
     let id_column = field_column(
         "ID",
         id_input.build(kit).key(ID_KEY),
         id_error,
-        Some(id_help),
+        Some(hint(id_help, kit).key(ID_HINT_KEY)),
         kit,
     );
     let name_column = field_column(
         "Display name",
-        TextInput::new(&form.display_name)
-            .label("Display name")
-            .placeholder("Optional")
-            .width(None)
-            .on_edit(|window: &mut Window| {
-                &mut window
-                    .settings
-                    .providers
-                    .manual
-                    .as_mut()
-                    .expect("the form is open")
-                    .display_name
-            })
-            .on_change(|window: &mut Window, _| window.manual_form_edited())
-            .build(kit)
-            .key(NAME_KEY),
+        form_input(
+            &form.display_name,
+            FormEdit::DisplayName,
+            "Display name",
+            "Optional",
+            false,
+        )
+        .build(kit)
+        .key(NAME_KEY),
         None,
-        Some("What the providers list and the model picker call it.".to_owned()),
+        Some(hint(
+            "What the providers list and the model picker call it.",
+            kit,
+        )),
         kit,
     );
     fields = if narrow {
@@ -647,51 +717,25 @@ fn fields(window: &Window, form: &ManualForm, narrow: bool, kit: &Kit) -> El {
         .map(|words| (words, error_key(ManualField::Command, None)));
     fields = fields.child(field_column(
         "Command",
-        TextInput::new(&form.command)
-            .label("Command")
-            .placeholder("/usr/local/bin/my-provider")
-            .text_style(kit.ty.mono)
-            .width(None)
-            .invalid(command_error.is_some())
-            .on_edit(|window: &mut Window| {
-                &mut window
-                    .settings
-                    .providers
-                    .manual
-                    .as_mut()
-                    .expect("the form is open")
-                    .command
-            })
-            .on_change(|window: &mut Window, _| window.manual_form_edited())
-            .build(kit)
-            .key(COMMAND_KEY),
+        form_input(
+            &form.command,
+            FormEdit::Command,
+            "Command",
+            "/usr/local/bin/my-provider",
+            command_error.is_some(),
+        )
+        .text_style(kit.ty.mono)
+        .build(kit)
+        .key(COMMAND_KEY),
         command_error,
-        Some("An absolute path, one starting with ~, or a name found on PATH.".to_owned()),
+        Some(hint(
+            "An absolute path, one starting with ~, or a name found on PATH.",
+            kit,
+        )),
         kit,
     ));
     fields = fields.child(arguments(form, kit));
     fields.child(environment(form, narrow, kit))
-}
-
-/// What a new definition's ID overrides, where something else offers a Provider by it.
-fn overridden(window: &Window, form: &ManualForm) -> Option<String> {
-    let id = form.id.text.trim();
-    if id.is_empty() || ProviderId::acp_refusal(id).is_some() {
-        return None;
-    }
-    let entry = window
-        .settings
-        .providers
-        .inventory
-        .as_ref()?
-        .entry(&ProviderId::new(id))?;
-    (entry.manual.is_none()).then(|| {
-        format!(
-            "Overrides {} ({}) while this definition stands.",
-            entry.display_name,
-            provider_management::source_words(entry)
-        )
-    })
 }
 
 /// A section's head: its title, a muted note, and its actions at the end.
@@ -713,6 +757,17 @@ fn section_head(title: &str, note: Option<&str>, actions: Vec<El>, kit: &Kit) ->
         head = head.child(action);
     }
     head
+}
+
+/// What removes a row of a list field, through the form's command.
+fn remove_button(words: String, subject: ProvidersSubject, key: String, kit: &Kit) -> El {
+    IconButton::new(kit.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .label(words)
+        .on_press_tx(runs_on(SemanticCommandId::ManualFormRemoveRow, subject))
+        .build(kit)
+        .key(key)
 }
 
 /// The arguments, one to a row, each removable, with "+ Add argument".
@@ -742,13 +797,6 @@ fn arguments(form: &ManualForm, kit: &Kit) -> El {
             kit,
         ));
     }
-    if let Some(words) = form.error(ManualField::Arguments, None) {
-        section = section.child(error_line(
-            words,
-            error_key(ManualField::Arguments, None),
-            kit,
-        ));
-    }
     for (index, arg) in form.args.iter().enumerate() {
         let error = form.error(ManualField::Arguments, Some(index));
         let line = row()
@@ -762,44 +810,26 @@ fn arguments(form: &ManualForm, kit: &Kit) -> El {
                     .w(22.0),
             )
             .child(
-                TextInput::new(arg)
-                    .label(format!("Argument {}", index + 1))
-                    .placeholder("--acp")
-                    .text_style(kit.ty.mono)
-                    .width(None)
-                    .invalid(error.is_some())
-                    .on_edit(move |window: &mut Window| {
-                        &mut window
-                            .settings
-                            .providers
-                            .manual
-                            .as_mut()
-                            .expect("the form is open")
-                            .args[index]
-                    })
-                    .on_change(|window: &mut Window, _| window.manual_form_edited())
-                    .build(kit)
-                    .key(argument_key(index))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
+                form_input(
+                    arg,
+                    FormEdit::Argument(index),
+                    &format!("Argument {}", index + 1),
+                    "--acp",
+                    error.is_some(),
+                )
+                .text_style(kit.ty.mono)
+                .build(kit)
+                .key(argument_key(index))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
             )
-            .child(
-                IconButton::new(kit.glyph.close)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(format!("Remove argument {}", index + 1))
-                    .on_press(move |window: &mut Window| {
-                        if let Some(form) = window.manual_form_mut()
-                            && index < form.args.len()
-                        {
-                            form.args.remove(index);
-                            form.refusal = None;
-                        }
-                    })
-                    .build(kit)
-                    .key(remove_argument_key(index)),
-            );
+            .child(remove_button(
+                format!("Remove argument {}", index + 1),
+                ProvidersSubject::Argument(index),
+                remove_argument_key(index),
+                kit,
+            ));
         section = section.child(line);
         if let Some(words) = error {
             section = section.child(
@@ -881,14 +911,10 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
         } else {
             format!("Reveal value {}", index + 1)
         })
-        .on_press(move |window: &mut Window| {
-            if let Some(row) = window
-                .manual_form_mut()
-                .and_then(|form| form.env.get_mut(index))
-            {
-                row.revealed = !row.revealed;
-            }
-        })
+        .on_press_tx(runs_on(
+            SemanticCommandId::ManualFormRevealToggle,
+            ProvidersSubject::Variable(index),
+        ))
         .build(kit)
         .key(reveal_key(index));
         let line = row()
@@ -896,69 +922,43 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
             .gap(6.0)
             .center_y()
             .child(
-                TextInput::new(&variable.name)
-                    .label(format!("Variable {} name", index + 1))
-                    .placeholder("NAME")
-                    .text_style(kit.ty.mono)
-                    .width(Some(if narrow { 120.0 } else { 176.0 }))
-                    .invalid(error.is_some())
-                    .on_edit(move |window: &mut Window| {
-                        &mut window
-                            .settings
-                            .providers
-                            .manual
-                            .as_mut()
-                            .expect("the form is open")
-                            .env[index]
-                            .name
-                    })
-                    .on_change(|window: &mut Window, _| window.manual_form_edited())
-                    .build(kit)
-                    .key(variable_name_key(index)),
+                form_input(
+                    &variable.name,
+                    FormEdit::VariableName(index),
+                    &format!("Variable {} name", index + 1),
+                    "NAME",
+                    error.is_some(),
+                )
+                .text_style(kit.ty.mono)
+                .width(Some(if narrow { 120.0 } else { 176.0 }))
+                .build(kit)
+                .key(variable_name_key(index)),
             )
             .child(text("=").font(kit.ty.mono).color(c.text_faint))
             .child(
-                TextInput::new(&variable.value)
-                    .label(format!("Variable {} value", index + 1))
-                    .placeholder("value")
-                    .text_style(kit.ty.mono)
-                    .width(None)
-                    .secure()
-                    .revealed(revealed)
-                    .trailing(eye)
-                    .on_edit(move |window: &mut Window| {
-                        &mut window
-                            .settings
-                            .providers
-                            .manual
-                            .as_mut()
-                            .expect("the form is open")
-                            .env[index]
-                            .value
-                    })
-                    .on_change(|window: &mut Window, _| window.manual_form_edited())
-                    .build(kit)
-                    .key(variable_value_key(index))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0),
+                form_input(
+                    &variable.value,
+                    FormEdit::VariableValue(index),
+                    &format!("Variable {} value", index + 1),
+                    "value",
+                    error.is_some(),
+                )
+                .text_style(kit.ty.mono)
+                .secure()
+                .revealed(revealed)
+                .trailing(eye)
+                .build(kit)
+                .key(variable_value_key(index))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
             )
-            .child(
-                IconButton::new(kit.glyph.close)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(format!("Remove variable {}", index + 1))
-                    .on_press(move |window: &mut Window| {
-                        if let Some(form) = window.manual_form_mut()
-                            && index < form.env.len()
-                        {
-                            form.env.remove(index);
-                            form.refusal = None;
-                        }
-                    })
-                    .build(kit)
-                    .key(remove_variable_key(index)),
-            );
+            .child(remove_button(
+                format!("Remove variable {}", index + 1),
+                ProvidersSubject::Variable(index),
+                remove_variable_key(index),
+                kit,
+            ));
         section = section.child(line);
         if let Some(words) = error {
             section = section.child(error_line(
@@ -973,32 +973,18 @@ fn environment(form: &ManualForm, narrow: bool, kit: &Kit) -> El {
 
 /// The form's footer: "Cancel" and the save button, spinning while the save is in flight.
 fn form_footer(form: &ManualForm, kit: &Kit) -> El {
-    let c = &kit.c;
-    let save_words = if form.editing.is_some() {
-        "Save changes"
-    } else {
-        "Add provider"
-    };
     let save = if form.saving.is_some() {
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        Button::new("Saving…")
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Regular)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(spinner)
-                    .child(text("Saving…").font(font).color(ink))
-            })
-            .build(kit)
-            .busy(true)
+        busy_button("Saving…", ControlSize::Regular, kit)
     } else {
-        Button::new(save_words)
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Regular)
-            .on_press_tx(runs(SemanticCommandId::ManualFormSave))
-            .build(kit)
+        Button::new(if form.editing.is_some() {
+            "Save changes"
+        } else {
+            "Add provider"
+        })
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Regular)
+        .on_press_tx(runs(SemanticCommandId::ManualFormSave))
+        .build(kit)
     };
     row()
         .w_full()
@@ -1006,7 +992,7 @@ fn form_footer(form: &ManualForm, kit: &Kit) -> El {
         .px(20.0)
         .gap(8.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
         .child(el().grow(1.0))
         .child(
             Button::new("Cancel")

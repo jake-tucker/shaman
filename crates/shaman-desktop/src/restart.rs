@@ -10,7 +10,7 @@
 //! "Restarting Shaman…" with no grace once the replacement begins.
 
 use rune::{El, Key, KeyEvent, Mods, Tx, col, el, rich, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
 use shaman_managed_client::RestartStage;
 use shaman_protocol::Outlook;
@@ -334,20 +334,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         } else {
             TITLE
         };
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        Button::new(label)
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Regular)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(spinner)
-                    .child(text(label).font(font).color(ink))
-            })
-            .build(kit)
-            .key("restart-server-confirm")
-            .busy(true)
+        crate::controls::busy_button(label, ControlSize::Regular, kit).key("restart-server-confirm")
     } else {
         let variant = if working > 0 {
             ButtonVariant::Danger

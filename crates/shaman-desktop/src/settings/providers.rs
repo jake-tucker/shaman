@@ -246,6 +246,8 @@ pub(crate) struct ProvidersView {
     pub(crate) registry: registry::RegistryBrowser,
     /// The form defining an ACP Provider by hand, while it is open.
     pub(crate) manual: Option<manual::ManualForm>,
+    /// What Rune edits where a field of the form it names is gone; secure, and read by nothing.
+    stray_edit: rune::TextEdit,
     /// Setting changes in flight, by Provider and Setting, each with the Setting request it awaits; and the Provider
     /// whose last change failed.
     pending: HashMap<(ProviderId, PendingSetting), (u64, PendingChange)>,
@@ -270,6 +272,7 @@ impl Default for ProvidersView {
             removal: None,
             registry: registry::RegistryBrowser::default(),
             manual: None,
+            stray_edit: manual::secret(""),
             pending: HashMap::new(),
             failed: None,
             next_request_id: 1,
@@ -306,9 +309,10 @@ impl ProvidersView {
             .or_else(|| listed.in_order().next())
     }
 
-    /// Forgets what is in flight and open, as the sheet shuts or its Server is attached again; the inventory last
-    /// read stays to show while the next read runs.
-    pub(crate) fn clear_transient(&mut self) {
+    /// Forgets what is open as the sheet shuts or opens: the subview, the manual form and every secret it held, and
+    /// what the last acts said. The inventory last read stays to show while the next read runs, and what the ACP
+    /// Registry browser has in flight goes on, to be taken as it answers.
+    pub(crate) fn shut(&mut self) {
         self.reading = None;
         self.read_owed = false;
         self.checking_updates = None;
@@ -317,11 +321,23 @@ impl ProvidersView {
         self.foot_notice = None;
         self.notice = None;
         self.removal = None;
-        self.registry.clear_transient();
-        self.manual = None;
+        self.registry.shut();
         self.pending.clear();
         self.failed = None;
+        self.leave_subview();
+    }
+
+    /// Forgets everything in flight and open, as the Server is attached again and nothing asked of the one before
+    /// will answer; the inventory and the ACP Registry last read stay to show while the next reads run.
+    pub(crate) fn clear_transient(&mut self) {
+        self.shut();
+        self.registry.clear_transient();
+    }
+
+    /// Shows the master-detail again, the manual form going with whatever it held.
+    pub(crate) fn leave_subview(&mut self) {
         self.subview = ProvidersSubview::Detail;
+        self.manual = None;
     }
 
     /// Takes `inventory` as read, keeping the Provider chosen where it is still listed.
@@ -334,18 +350,8 @@ impl ProvidersView {
     /// Opens the manual form, for a scene: a new definition, or the one of `editing` in the inventory posed.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_manual_form(&mut self, editing: Option<ProviderId>) {
-        let form = match &editing {
-            Some(provider) => {
-                let definition = self
-                    .inventory
-                    .as_ref()
-                    .and_then(|inventory| inventory.entry(provider))
-                    .and_then(|entry| entry.manual.as_ref())
-                    .expect("the inventory posed defines the provider by hand");
-                manual::ManualForm::editing(provider, definition)
-            }
-            None => manual::ManualForm::new(),
-        };
+        let form = manual::ManualForm::opening(self.inventory.as_ref(), editing.as_ref())
+            .expect("the inventory posed defines the provider by hand");
         self.manual = Some(form);
         self.subview = ProvidersSubview::ManualForm { editing };
     }
@@ -447,6 +453,17 @@ impl Window {
         command: SemanticCommandId,
         tx: &mut Tx,
     ) -> bool {
+        self.run_providers_command_on(command, ProvidersSubject::Focus, tx)
+    }
+
+    /// [`Self::run_providers_command`] on `subject`: the channel, argument or variable a control names, where it
+    /// names one beyond what is in focus.
+    pub(crate) fn run_providers_command_on(
+        &mut self,
+        command: SemanticCommandId,
+        subject: ProvidersSubject,
+        tx: &mut Tx,
+    ) -> bool {
         if !self.providers_shown() {
             return false;
         }
@@ -473,53 +490,42 @@ impl Window {
                 true
             }
             command => match self.settings.providers.subview {
-                ProvidersSubview::Registry => self.run_registry_command(command),
-                ProvidersSubview::ManualForm { .. } => self.run_manual_form_command(command, tx),
+                ProvidersSubview::Registry => self.run_registry_command(command, subject),
+                ProvidersSubview::ManualForm { .. } => {
+                    self.run_manual_form_command(command, subject, tx)
+                }
                 ProvidersSubview::Detail => false,
             },
         }
     }
 
-    /// Takes the answer to one of the window's own requests.
+    /// Takes the answer to one of the window's own requests, answering the asks it owes: most read the Providers
+    /// again, and what the ACP Registry browser and the manual form asked is theirs to take.
     pub(crate) fn take_own(&mut self, tx: &mut Tx, answer: OwnAnswer) -> Vec<Ask> {
         let OwnAnswer::Providers(answer) = answer;
-        // What the ACP Registry browser and the manual form asked is theirs to take.
-        let answer = match answer {
+        match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {
-                self.take_registry_read(request_id, result);
-                return Vec::new();
+                self.take_registry_read(request_id, result)
             }
             ProvidersAnswer::Installed {
                 request_id,
                 provider,
                 result,
             } => {
-                return self
-                    .take_registry_install(tx, request_id, provider, registry::install_note(result))
-                    .unwrap_or_default();
+                self.take_registry_install(tx, request_id, provider, registry::install_note(result))
             }
             ProvidersAnswer::Updated {
                 request_id,
                 provider,
                 result,
             } if self.registry_update_in_flight(request_id, &provider) => {
-                return self
-                    .take_registry_install(tx, request_id, provider, registry::update_note(result))
-                    .unwrap_or_default();
+                self.take_registry_install(tx, request_id, provider, registry::update_note(result))
             }
-            ProvidersAnswer::ManualDefined {
-                request_id, result, ..
-            } => {
-                return self
-                    .take_manual_defined(tx, request_id, result)
-                    .unwrap_or_default();
+            ProvidersAnswer::ManualDefined { request_id, result } => {
+                self.take_manual_defined(tx, request_id, result)
             }
-            answer => answer,
-        };
-        let view = &mut self.settings.providers;
-        let mut read_again = false;
-        match answer {
             ProvidersAnswer::Read { request_id, result } => {
+                let view = &mut self.settings.providers;
                 if view.reading != Some(request_id) {
                     return Vec::new();
                 }
@@ -531,9 +537,13 @@ impl Window {
                     }
                     Err(failure) => view.read_failure = Some(failure.message),
                 }
-                read_again = std::mem::take(&mut view.read_owed);
+                if std::mem::take(&mut view.read_owed) {
+                    return view.begin_read().into_iter().collect();
+                }
+                Vec::new()
             }
             ProvidersAnswer::UpdatesChecked { request_id, result } => {
+                let view = &mut self.settings.providers;
                 if view.checking_updates != Some(request_id) {
                     return Vec::new();
                 }
@@ -547,9 +557,10 @@ impl Window {
                         provider_management::updates_check_failed_words(&failure.message),
                     )),
                 };
-                read_again = true;
+                view.begin_read().into_iter().collect()
             }
             ProvidersAnswer::AvailabilityRechecked { request_id, result } => {
+                let view = &mut self.settings.providers;
                 if view.rechecking != Some(request_id) {
                     return Vec::new();
                 }
@@ -557,13 +568,14 @@ impl Window {
                 view.foot_notice = result.err().map(|failure| {
                     FootNotice::Failure(provider_management::recheck_failed_words(&failure.message))
                 });
-                read_again = true;
+                view.begin_read().into_iter().collect()
             }
             ProvidersAnswer::Updated {
                 request_id,
                 provider,
                 result,
             } => {
+                let view = &mut self.settings.providers;
                 if view.updating.as_ref().map(|(id, _)| *id) != Some(request_id) {
                     return Vec::new();
                 }
@@ -574,13 +586,14 @@ impl Window {
                 };
                 tx.announce(note.clone(), LiveRegion::Polite);
                 view.notice = Some((provider, note));
-                read_again = true;
+                view.begin_read().into_iter().collect()
             }
             ProvidersAnswer::Removed {
                 request_id,
                 provider,
                 result,
             } => {
+                let view = &mut self.settings.providers;
                 let Some(dialog) = view
                     .removal
                     .as_mut()
@@ -595,21 +608,17 @@ impl Window {
                         if view.selected.as_ref() == Some(&provider) {
                             view.selected = None;
                         }
-                        read_again = true;
                         self.focus_providers_list(tx);
+                        self.settings.providers.begin_read().into_iter().collect()
                     }
                     // Its line in the dialog is a live region, which says it.
-                    Err(failure) => dialog.failure = Some(failure),
+                    Err(failure) => {
+                        dialog.failure = Some(failure);
+                        Vec::new()
+                    }
                 }
             }
-            ProvidersAnswer::RegistryRead { .. }
-            | ProvidersAnswer::Installed { .. }
-            | ProvidersAnswer::ManualDefined { .. } => {}
         }
-        if read_again {
-            return self.settings.providers.begin_read().into_iter().collect();
-        }
-        Vec::new()
     }
 
     /// Focuses the list's selected row, or the list itself where it has none yet.
@@ -785,11 +794,11 @@ impl Window {
     /// Steps back from a subview to the Providers, answering whether there was one to step back from. The manual form
     /// goes with it, and the secrets it held; what the ACP Registry browser has under way goes on.
     pub(crate) fn leave_providers_subview(&mut self, tx: &mut Tx) -> bool {
-        if self.settings.providers.subview == ProvidersSubview::Detail {
+        let was = std::mem::take(&mut self.settings.providers.subview);
+        self.settings.providers.leave_subview();
+        if was == ProvidersSubview::Detail {
             return false;
         }
-        self.settings.providers.subview = ProvidersSubview::Detail;
-        self.settings.providers.manual = None;
         self.focus_providers_list(tx);
         true
     }
@@ -801,9 +810,29 @@ fn providers_ask(request: ProvidersRequest) -> Ask {
 
 /// A handler pressing that runs `command`, as a key bound to it would.
 fn runs(command: SemanticCommandId) -> impl Fn(&mut Window, &mut Tx) + 'static {
+    runs_on(command, ProvidersSubject::Focus)
+}
+
+/// A handler pressing that runs `command` on `subject`, as a plugin naming it would.
+fn runs_on(
+    command: SemanticCommandId,
+    subject: ProvidersSubject,
+) -> impl Fn(&mut Window, &mut Tx) + 'static {
     move |window: &mut Window, tx: &mut Tx| {
-        window.run_providers_command(command, tx);
+        window.run_providers_command_on(command, subject, tx);
     }
+}
+
+/// What a command of the Providers tab acts on: what is selected or in focus, or what the control running it names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProvidersSubject {
+    Focus,
+    /// A channel of the ACP Registry entry selected.
+    Channel(shaman_protocol::AcpChannel),
+    /// A row of the manual form's arguments.
+    Argument(usize),
+    /// A row of the manual form's environment.
+    Variable(usize),
 }
 
 /// The list's keys: `↑`/`↓` (`⌃P`/`⌃N` on a Mac) move the selection and `Space` turns the selected Provider on or off.
@@ -1263,12 +1292,14 @@ fn identity(entry: &ProviderInventoryEntry, enabled: bool, kit: &Kit) -> El {
     if entry
         .registry
         .as_ref()
-        .is_some_and(|install| install.checksum_verified == Some(false))
+        .is_some_and(provider_management::checksum_unverified)
     {
         source = source.child(
-            Badge::new("Unverified checksum")
-                .variant(BadgeVariant::Subtle)
-                .build(kit),
+            Badge::new(crate::controls::sentence_case(
+                provider_management::UNVERIFIED_CHECKSUM,
+            ))
+            .variant(BadgeVariant::Subtle)
+            .build(kit),
         );
     }
     let id = entry.id.clone();
@@ -1391,19 +1422,7 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
         .as_ref()
         .is_some_and(|(_, provider)| *provider == entry.id);
     let button = if updating {
-        let spinner = Spinner::new().size(12.0).color(c.text_base).build(kit);
-        Button::new("Updating…")
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Small)
-            .label_with(move |font, ink| {
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(spinner)
-                    .child(text("Updating…").font(font).color(ink))
-            })
-            .build(kit)
-            .busy(true)
+        crate::controls::busy_button("Updating…", ControlSize::Small, kit)
     } else {
         let provider = entry.id.clone();
         Button::new(format!("Update to v{next}"))

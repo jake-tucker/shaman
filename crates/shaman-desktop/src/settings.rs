@@ -358,7 +358,7 @@ impl SettingsView {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.errors.clear();
-        self.providers.clear_transient();
+        self.providers.shut();
     }
 
     /// Clears transient in-flight edits and errors (used on Server reattach so fresh Settings refill the sheet).
@@ -531,7 +531,7 @@ impl Window {
         self.settings.tab = SettingsTab::General;
         self.settings.selected = 0;
         self.settings.errors.clear();
-        self.settings.providers.clear_transient();
+        self.settings.providers.shut();
         self.synced_surface = None;
         let focus_target = listed_rows(self.settings.schema)
             .first()
@@ -547,7 +547,7 @@ impl Window {
         }
         self.settings.open = false;
         self.settings.errors.clear();
-        self.settings.providers.clear_transient();
+        self.settings.providers.shut();
         self.focus_main_foot(tx);
     }
 
@@ -558,7 +558,7 @@ impl Window {
         }
         let was = self.settings.tab;
         self.settings.tab = tab;
-        self.settings.providers.subview = providers::ProvidersSubview::Detail;
+        self.settings.providers.leave_subview();
         match tab {
             SettingsTab::General => {
                 let target = listed_rows(self.settings.schema)
