@@ -1699,18 +1699,16 @@ fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unr
         .expect("open subagent picker");
     let live_picker = rendered_application_rows_at(&application, 120, 24).join("\n");
     assert!(
-        live_picker.contains("1 pending questions") && live_picker.contains("1 pending approvals"),
-        "subagent picker shows pending intervention suffixes while studio answers: {live_picker}"
+        live_picker.contains(" · Needs you"),
+        "subagent picker says what waits while studio answers: {live_picker}"
     );
 
     // While studio is Unreachable, pending suffixes are held out of the picker.
     studio_stops_answering(&mut application, 1, Duration::from_secs(5));
     let held_picker = rendered_application_rows_at(&application, 120, 24).join("\n");
     assert!(
-        held_picker.contains("Explore")
-            && !held_picker.contains("pending questions")
-            && !held_picker.contains("pending approvals"),
-        "subagent picker holds pending intervention suffixes while studio is unreachable: {held_picker}"
+        held_picker.contains("Explore") && !held_picker.contains("Needs "),
+        "subagent picker holds what waits while studio is unreachable: {held_picker}"
     );
 
     // Opening the unheld Subagent Session while Unreachable waits and reattaches when studio answers.

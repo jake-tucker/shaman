@@ -4,6 +4,8 @@
 //! Sidekick's `list_sessions` — so what a Sidekick is told of a Session is
 //! what the user sees of it.
 
+use serde::{Deserialize, Serialize};
+
 use super::{AutoSettle, SessionListItem, SessionTimestamp, TurnStatus};
 
 /// What a listed Session says about its work: its Standing. The ordering is
@@ -11,7 +13,9 @@ use super::{AutoSettle, SessionListItem, SessionTimestamp, TurnStatus};
 /// here is the one the Session presents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionStanding {
-    NeedsIntervention,
+    /// An Intervention waits on the reader, carrying what waits so its words
+    /// can say which kind; one Standing whatever the kind.
+    NeedsIntervention(Waiting),
     Working,
     Failed,
     /// Nothing is Working, but a Watch the Agent left running may still wake
@@ -21,10 +25,97 @@ pub enum SessionStanding {
     Done,
 }
 
+/// What waits on the reader: how many Approvals await a Decision and how many
+/// Questionnaires await an Answer. Where something is said to wait and both
+/// are none, the reader was not told on what: an older Server says only
+/// that something waits.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Waiting {
+    /// How many Approvals await a Decision.
+    #[serde(default)]
+    pub approvals: u32,
+    /// How many Questionnaires await an Answer.
+    #[serde(default)]
+    pub questionnaires: u32,
+}
+
+/// Which kind of Intervention waits, as the words for it choose.
+enum Owed {
+    Approval,
+    Answer,
+    /// Both kinds, or a kind not told.
+    You,
+}
+
+impl Waiting {
+    /// What waits in `inputs`, its Subagents' at any depth included.
+    pub fn in_inputs(inputs: &super::SessionStandingInputs) -> Self {
+        Self::counted(
+            inputs.pending_approval_count(),
+            inputs.pending_questionnaire_count(),
+        )
+    }
+
+    /// What `approvals` Approvals and `questionnaires` Questionnaires waiting
+    /// make, each count saturating at the largest a reader is told.
+    pub fn counted(approvals: usize, questionnaires: usize) -> Self {
+        Self {
+            approvals: u32::try_from(approvals).unwrap_or(u32::MAX),
+            questionnaires: u32::try_from(questionnaires).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Whether nothing waits, or nothing is known of what does: what a tree's
+    /// entries leave off the wire.
+    pub const fn is_empty(&self) -> bool {
+        self.approvals == 0 && self.questionnaires == 0
+    }
+
+    /// What waits in either.
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            approvals: self.approvals.saturating_add(other.approvals),
+            questionnaires: self.questionnaires.saturating_add(other.questionnaires),
+        }
+    }
+
+    const fn owed(self) -> Owed {
+        match (self.approvals, self.questionnaires) {
+            (1.., 0) => Owed::Approval,
+            (0, 1..) => Owed::Answer,
+            _ => Owed::You,
+        }
+    }
+
+    /// What it needs of the reader, as "Explorer needs …" ends it:
+    /// "approval" while only Approvals wait, "an answer" while only
+    /// Questionnaires do, and "you" while both do or the kind is not known.
+    pub const fn needs(self) -> &'static str {
+        match self.owed() {
+            Owed::Approval => "approval",
+            Owed::Answer => "an answer",
+            Owed::You => "you",
+        }
+    }
+
+    /// What a row waiting on the reader says: "Needs approval",
+    /// "Needs an answer" or "Needs you", as [`Self::needs`] chooses.
+    pub const fn words(self) -> &'static str {
+        match self.owed() {
+            Owed::Approval => "Needs approval",
+            Owed::Answer => "Needs an answer",
+            Owed::You => "Needs you",
+        }
+    }
+}
+
 /// The facts from which a Session's Standing is read.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StandingReading {
-    pub needs_intervention: bool,
+    /// What waits on the reader in the Session, its Subagents' included.
+    pub waiting: Waiting,
     pub working: bool,
     pub failed: bool,
     pub monitoring: bool,
@@ -40,8 +131,7 @@ impl StandingReading {
         };
         let inputs = &summary.standing_inputs;
         Self {
-            needs_intervention: inputs.pending_questionnaire_count() > 0
-                || inputs.pending_approval_count() > 0,
+            waiting: Waiting::in_inputs(inputs),
             working: summary.session.working_since.is_some(),
             failed: inputs.latest_turn_settled_as(TurnStatus::Failed),
             monitoring: summary.session.monitoring_since.is_some(),
@@ -67,7 +157,7 @@ impl StandingReading {
     /// highest-precedence Standing among them.
     pub const fn alongside(self, other: Self) -> Self {
         Self {
-            needs_intervention: self.needs_intervention || other.needs_intervention,
+            waiting: self.waiting.and(other.waiting),
             working: self.working || other.working,
             failed: self.failed || other.failed,
             monitoring: self.monitoring || other.monitoring,
@@ -78,8 +168,8 @@ impl StandingReading {
     /// The Standing these facts present, by the precedence
     /// [`SessionStanding`] lists, or nothing where none applies.
     pub const fn standing(self) -> Option<SessionStanding> {
-        if self.needs_intervention {
-            Some(SessionStanding::NeedsIntervention)
+        if !self.waiting.is_empty() {
+            Some(SessionStanding::NeedsIntervention(self.waiting))
         } else if self.working {
             Some(SessionStanding::Working)
         } else if self.failed {
@@ -156,20 +246,111 @@ impl SessionListItem {
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionStanding, StandingReading};
+    use super::{SessionStanding, StandingReading, Waiting};
+
+    const ONE_APPROVAL: Waiting = Waiting {
+        approvals: 1,
+        questionnaires: 0,
+    };
+
+    #[test]
+    fn what_waits_is_said_by_its_kind_however_many_wait() {
+        let cases = [
+            ((1, 0), "Needs approval"),
+            ((3, 0), "Needs approval"),
+            ((0, 1), "Needs an answer"),
+            ((0, 2), "Needs an answer"),
+            ((1, 1), "Needs you"),
+            ((2, 3), "Needs you"),
+        ];
+        for ((approvals, questionnaires), words) in cases {
+            let waiting = Waiting {
+                approvals,
+                questionnaires,
+            };
+            assert_eq!(waiting.words(), words, "{waiting:?}");
+        }
+    }
+
+    #[test]
+    fn what_waits_unknown_needs_the_reader_without_saying_on_what() {
+        assert_eq!(Waiting::default().words(), "Needs you");
+    }
+
+    #[test]
+    fn a_change_from_a_server_that_says_only_that_something_waits_needs_the_reader() {
+        let session_id = crate::SessionId::new();
+        let older = serde_json::json!({
+            "type": "needs_intervention_changed",
+            "session_id": session_id,
+            "needs_intervention": true,
+        });
+        let crate::SubagentTreeChange::NeedsInterventionChanged {
+            needs_intervention,
+            waiting,
+            ..
+        } = serde_json::from_value(older).expect("an older Server's change reads")
+        else {
+            panic!("the change it sent");
+        };
+        assert!(needs_intervention);
+        assert_eq!(waiting, Waiting::default());
+        assert_eq!(waiting.words(), "Needs you");
+    }
+
+    #[test]
+    fn a_reading_with_anything_waiting_needs_intervention_for_what_waits() {
+        let reading = StandingReading {
+            waiting: Waiting {
+                approvals: 1,
+                questionnaires: 2,
+            },
+            working: true,
+            ..StandingReading::default()
+        };
+        assert_eq!(
+            reading.standing(),
+            Some(SessionStanding::NeedsIntervention(Waiting {
+                approvals: 1,
+                questionnaires: 2,
+            }))
+        );
+    }
+
+    #[test]
+    fn readings_alongside_each_other_wait_on_what_either_does() {
+        let asking = StandingReading {
+            waiting: Waiting {
+                approvals: 0,
+                questionnaires: 1,
+            },
+            ..StandingReading::default()
+        };
+        let approving = StandingReading {
+            waiting: ONE_APPROVAL,
+            ..StandingReading::default()
+        };
+        assert_eq!(
+            asking.alongside(approving).standing(),
+            Some(SessionStanding::NeedsIntervention(Waiting {
+                approvals: 1,
+                questionnaires: 1,
+            }))
+        );
+    }
 
     #[test]
     fn a_standing_is_read_by_its_full_precedence() {
         let cases = [
             (
                 StandingReading {
-                    needs_intervention: true,
+                    waiting: ONE_APPROVAL,
                     working: true,
                     failed: true,
                     monitoring: true,
                     done: true,
                 },
-                Some(SessionStanding::NeedsIntervention),
+                Some(SessionStanding::NeedsIntervention(ONE_APPROVAL)),
             ),
             (
                 StandingReading {
@@ -228,7 +409,7 @@ mod tests {
             ..StandingReading::default()
         };
         let needing = StandingReading {
-            needs_intervention: true,
+            waiting: ONE_APPROVAL,
             ..StandingReading::default()
         };
         let done = StandingReading {
@@ -237,7 +418,7 @@ mod tests {
         };
         assert_eq!(
             done.alongside(needing).standing(),
-            Some(SessionStanding::NeedsIntervention)
+            Some(SessionStanding::NeedsIntervention(ONE_APPROVAL))
         );
         assert_eq!(
             working.alongside(done).standing(),

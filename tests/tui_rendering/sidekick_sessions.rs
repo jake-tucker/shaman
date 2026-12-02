@@ -24,7 +24,7 @@ use shaman::{
         PromptId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog, SessionId,
         SessionReference, SessionTimestamp, SidebarVisibility, SubagentTreeChange,
         SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSession, SubagentTreeSnapshot,
-        SubagentTreeTopLevel, WorkspacePaths,
+        SubagentTreeTopLevel, Waiting, WorkspacePaths,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
@@ -83,6 +83,7 @@ impl Sidekick {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: true,
                 workspace_path: self.root.join("sidekick"),
                 workspace_icon: None,
@@ -166,6 +167,7 @@ impl Sidekick {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             acted_at: SessionTimestamp(acted_at),
         }
     }
@@ -193,6 +195,7 @@ fn subagent(
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
     }
 }
 
@@ -762,6 +765,7 @@ fn opening_a_subsession_keeps_the_sidekicks_tree_and_a_session_only_acted_on_sho
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -805,6 +809,7 @@ fn deleting_the_sidekick_leaves_an_open_subsession_showing_its_own_tree() {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -848,6 +853,11 @@ fn narrow_client(workspace: &std::path::Path, aside_width: u16) -> Application {
 fn at_the_narrowest_aside_the_slot_stands_whole_and_what_precedes_it_gives_way() {
     /// The narrowest an Aside is drawn, rule included.
     const NARROWEST: u16 = 24;
+    /// The longest words an entry waiting on the reader says.
+    const ASKING: Waiting = Waiting {
+        approvals: 0,
+        questionnaires: 1,
+    };
     let workspace = workspace_dir();
     let sidekick = Sidekick::new(workspace.path());
     let mut application = narrow_client(workspace.path(), NARROWEST);
@@ -858,12 +868,15 @@ fn at_the_narrowest_aside_the_slot_stands_whole_and_what_precedes_it_gives_way()
     for session in &mut snapshot.sessions {
         if session.session_id == sidekick.build {
             session.needs_intervention = true;
+            session.waiting = ASKING;
         }
     }
     snapshot.subagents[1].needs_intervention = true;
+    snapshot.subagents[1].waiting = ASKING;
     let nested = SessionId::new();
     snapshot.subagents.push(SubagentTreeEntry {
         needs_intervention: true,
+        waiting: ASKING,
         ..subagent(
             nested,
             sidekick.probe,
@@ -888,7 +901,7 @@ fn at_the_narrowest_aside_the_slot_stands_whole_and_what_precedes_it_gives_way()
     }
     let interventions = rows
         .iter()
-        .filter(|row| row.ends_with(" Needs intervention"))
+        .filter(|row| row.ends_with(" Needs an answer"))
         .count();
     assert_eq!(
         interventions, 3,
@@ -901,8 +914,8 @@ fn at_the_narrowest_aside_the_slot_stands_whole_and_what_precedes_it_gives_way()
         .expect("the working session's entry is drawn");
     assert_eq!(
         rows[entry + 2],
-        "│  Needs intervention",
-        "the model gives way, then the guides, never the slot: {rows:#?}"
+        "│ │ g Needs an answer",
+        "the model gives way, never the slot: {rows:#?}"
     );
 }
 
@@ -1029,6 +1042,7 @@ fn remote_entry(session_id: SessionId, title: &str, workspace: &str) -> Subagent
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(4_000),
     }
 }

@@ -31,7 +31,7 @@ use crate::{
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
         MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, RelayState, ServerIdentity,
-        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
+        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Waiting, Way,
     },
     shown_text::short_fingerprint,
     theme::Theme,
@@ -6141,22 +6141,11 @@ fn subagent_picker_entries(
                 })
                 .map(|model| format!(" · {model}"))
                 .unwrap_or_default();
-            let mut interventions = Vec::new();
-            if !state.interventions_are_held() {
-                if entry.pending_questionnaires > 0 {
-                    interventions.push(format!(
-                        "{} pending questions",
-                        entry.pending_questionnaires
-                    ));
-                }
-                if entry.pending_approvals > 0 {
-                    interventions.push(format!("{} pending approvals", entry.pending_approvals));
-                }
-            }
-            let interventions = if interventions.is_empty() {
+            let waiting = Waiting::counted(entry.pending_approvals, entry.pending_questionnaires);
+            let interventions = if state.interventions_are_held() || waiting.is_empty() {
                 String::new()
             } else {
-                format!(" · {}", interventions.join(" · "))
+                format!(" · {}", waiting.words())
             };
             Some(SubagentPickerEntry {
                 session: state.reference_in_current_origin(entry.session_id)?,
@@ -6176,12 +6165,11 @@ fn subagent_picker_entries(
                     .as_ref()
                     .map(|model| format!(" · {model}"))
                     .unwrap_or_default();
-                let intervention =
-                    if session.needs_intervention && !state.is_unreachable(&reference.origin) {
-                        " · Needs intervention"
-                    } else {
-                        ""
-                    };
+                let intervention = session
+                    .waits()
+                    .filter(|_| !state.is_unreachable(&reference.origin))
+                    .map(|waiting| format!(" · {}", waiting.words()))
+                    .unwrap_or_default();
                 let remote = reference
                     .origin
                     .remote_name()

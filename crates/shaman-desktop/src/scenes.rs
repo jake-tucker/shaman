@@ -10,7 +10,7 @@ use shaman_client_model::entrance::ClientEvent;
 use shaman_managed_client::{AnotherRelease, StartupFailure};
 use shaman_protocol::{
     AppearanceMode, AsideVisibility, CheckoutKind, Outlook, SessionReference, SessionStanding,
-    SidebarRowDensity, SidebarVisibility,
+    SidebarRowDensity, SidebarVisibility, Waiting,
 };
 
 use crate::fixtures;
@@ -1699,7 +1699,10 @@ pub(crate) const SIDEBAR_ACTIVE: [(&str, Option<SessionStanding>); 5] = [
     ),
     (
         "Migrate relay storage to SQLite, keeping every Login a Relay holds as it stood before the move",
-        Some(SessionStanding::NeedsIntervention),
+        Some(SessionStanding::NeedsIntervention(Waiting {
+            approvals: 1,
+            questionnaires: 0,
+        })),
     ),
     (
         "Chase the flaky pairing test",

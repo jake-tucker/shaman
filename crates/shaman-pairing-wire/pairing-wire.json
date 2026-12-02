@@ -1,5 +1,5 @@
 {
-  "protocol_version": 131,
+  "protocol_version": 132,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -11374,6 +11374,9 @@
             "needs_intervention": {
               "type": "boolean"
             },
+            "waiting": {
+              "$ref": "#/$defs/Waiting"
+            },
             "type": {
               "type": "string",
               "const": "needs_intervention_changed"
@@ -11530,6 +11533,9 @@
         "needs_intervention": {
           "type": "boolean",
           "default": false
+        },
+        "waiting": {
+          "$ref": "#/$defs/Waiting"
         }
       },
       "required": [
@@ -11661,6 +11667,9 @@
           "type": "boolean",
           "default": false
         },
+        "waiting": {
+          "$ref": "#/$defs/Waiting"
+        },
         "acted_at": {
           "$ref": "#/$defs/SessionTimestamp"
         }
@@ -11780,6 +11789,9 @@
         "needs_intervention": {
           "type": "boolean",
           "default": false
+        },
+        "waiting": {
+          "$ref": "#/$defs/Waiting"
         },
         "sidekick": {
           "type": "boolean"
@@ -12902,6 +12914,27 @@
       },
       "required": [
         "operation_id"
+      ]
+    },
+    "Waiting": {
+      "type": "object",
+      "properties": {
+        "approvals": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        },
+        "questionnaires": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "x-always-written": [
+        "approvals",
+        "questionnaires"
       ]
     },
     "WatchOutcomeStatus": {

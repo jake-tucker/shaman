@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use shaman_protocol::{
     Activity, ActivityStatus, ModelId, ProviderId, SessionId, SessionReference, SessionSnapshot,
-    SessionTimestamp,
+    SessionTimestamp, Waiting,
 };
 
 use crate::{remotes::RemoteRenames, status::WorkStanding};
@@ -219,7 +219,9 @@ pub enum SubagentPickerRowKind {
         name: String,
         title: String,
         model: Option<String>,
-        needs_intervention: bool,
+        /// What waits on the reader in the Subagent's own Session, where
+        /// anything does.
+        waiting: Option<Waiting>,
         stoppable: bool,
         stop_disabled: bool,
     },
@@ -232,7 +234,9 @@ pub enum SubagentPickerRowKind {
         workspace_icon: char,
         provider: Option<ProviderId>,
         model: Option<String>,
-        needs_intervention: bool,
+        /// What waits on the reader in the Session's own Transcript, where
+        /// anything does.
+        waiting: Option<Waiting>,
         subsession: bool,
         stoppable: bool,
         stop_disabled: bool,
@@ -242,12 +246,16 @@ pub enum SubagentPickerRowKind {
 /// How the Subagent bar describes the open Subagent's standing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubagentBarStanding {
-    Working { since: Option<SessionTimestamp> },
+    Working {
+        since: Option<SessionTimestamp>,
+    },
     Monitoring,
     Completed,
     Failed,
     Stopped,
-    NeedsIntervention,
+    /// An Intervention waits in the Subagent's own Session, carrying what
+    /// waits so the label can say which kind.
+    NeedsIntervention(Waiting),
 }
 
 impl SubagentBarStanding {
@@ -259,7 +267,7 @@ impl SubagentBarStanding {
             Self::Completed => "Completed",
             Self::Failed => "Failed",
             Self::Stopped => "Stopped",
-            Self::NeedsIntervention => "Needs intervention",
+            Self::NeedsIntervention(waiting) => waiting.words(),
         }
     }
 }

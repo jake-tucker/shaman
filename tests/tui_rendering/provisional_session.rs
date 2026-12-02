@@ -918,6 +918,7 @@ mod aside {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -939,6 +940,7 @@ mod aside {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
             }],
             sessions: Vec::new(),
         }

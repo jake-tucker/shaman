@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 131;
+pub const PROTOCOL_VERSION: u32 = 132;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -153,7 +153,7 @@ pub use reading::*;
 pub use relay::*;
 pub use short_code::*;
 pub use source_control::*;
-pub use standing::{SessionStanding, StandingReading};
+pub use standing::{SessionStanding, StandingReading, Waiting};
 pub use usage_metrics::*;
 /// The response header naming a [`SessionError`]'s code beside its body, so
 /// an answer that carries no body, such as one to a `HEAD`, still says why it
@@ -5723,6 +5723,7 @@ mod newer_kind_tests {
                 provider: None,
                 model: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
             },
             subagents: Vec::new(),
@@ -5994,6 +5995,15 @@ impl SessionStandingInputs {
                 .iter()
                 .map(|entry| entry.pending_questionnaires.len())
                 .sum::<usize>()
+    }
+
+    /// What waits on the reader in this Session's own Transcript, by kind,
+    /// without its Subagents'.
+    pub fn waiting_of_its_own(&self) -> Waiting {
+        Waiting::counted(
+            self.pending_approvals.len(),
+            self.pending_questionnaires.len(),
+        )
     }
 
     pub fn pending_approval_count(&self) -> usize {
@@ -6419,6 +6429,10 @@ pub struct SubagentTreeTopLevel {
     /// or Questionnaire. Its Subagents' Interventions are theirs to say.
     #[serde(default)]
     pub needs_intervention: bool,
+    /// What waits in the top-level Session's own Transcript, by kind; none
+    /// from a Server that says only that something waits.
+    #[serde(default, skip_serializing_if = "Waiting::is_empty")]
+    pub waiting: Waiting,
     /// Whether the top-level Session is a Sidekick's, whose tree answers for
     /// every Session that Sidekick has a hand in — whether or not it has
     /// acted on any yet.
@@ -6530,6 +6544,10 @@ pub struct SubagentTreeSession {
     /// Questionnaire. Its Subagents' Interventions are theirs to say.
     #[serde(default)]
     pub needs_intervention: bool,
+    /// What waits in the Session's own Transcript, by kind; none from a
+    /// Server that says only that something waits.
+    #[serde(default, skip_serializing_if = "Waiting::is_empty")]
+    pub waiting: Waiting,
     /// The moment of the Sidekick's latest act on it — beginning it among
     /// them — by which the tree orders those not working.
     pub acted_at: SessionTimestamp,
@@ -6606,7 +6624,32 @@ pub struct SubagentTreeEntry {
     /// on an Intervention does not say so itself.
     #[serde(default)]
     pub needs_intervention: bool,
+    /// What waits in this Subagent's own Session, by kind, rolled up no more
+    /// than [`Self::needs_intervention`] is; none from a Server that says only
+    /// that something waits.
+    #[serde(default, skip_serializing_if = "Waiting::is_empty")]
+    pub waiting: Waiting,
 }
+
+/// What waits on the reader in one Session of a tree: none where nothing
+/// does, and an empty [`Waiting`] where its Server said only that something
+/// does.
+macro_rules! waits_in_tree {
+    ($($kind:ty),*) => {$(
+        impl $kind {
+            /// What waits on the reader in this Session's own Transcript,
+            /// where anything does.
+            pub const fn waits(&self) -> Option<Waiting> {
+                if self.needs_intervention {
+                    Some(self.waiting)
+                } else {
+                    None
+                }
+            }
+        }
+    )*};
+}
+waits_in_tree!(SubagentTreeTopLevel, SubagentTreeSession, SubagentTreeEntry);
 
 /// One change to a tree after its snapshot. An entry never moves: a spawn
 /// joins its spawner's Subagents last, and nothing else reorders them.
@@ -6679,10 +6722,14 @@ pub enum SubagentTreeChange {
         model: Option<ModelId>,
     },
     /// Whether one Session of the tree — the top-level Session or any
-    /// Subagent's — holds a live Intervention of its own changed.
+    /// Subagent's — holds a live Intervention of its own changed, or what
+    /// kind waits there did. A Server that says only whether one waits
+    /// carries no `waiting`.
     NeedsInterventionChanged {
         session_id: SessionId,
         needs_intervention: bool,
+        #[serde(default, skip_serializing_if = "Waiting::is_empty")]
+        waiting: Waiting,
     },
     /// A Session the Sidekick heading the tree has a hand in joined it — the
     /// Sidekick began it or first acted on it — or one already in it moved:
@@ -6789,11 +6836,14 @@ impl SubagentTreeSnapshot {
             SubagentTreeChange::NeedsInterventionChanged {
                 session_id,
                 needs_intervention,
+                waiting,
             } => {
                 if session_id == self.top_level.session_id {
                     self.top_level.needs_intervention = needs_intervention;
+                    self.top_level.waiting = waiting;
                 } else if let Some(entry) = self.subagent_mut(None, session_id) {
                     entry.needs_intervention = needs_intervention;
+                    entry.waiting = waiting;
                 }
             }
             SubagentTreeChange::SessionChanged { entry } => {
@@ -7647,6 +7697,14 @@ pub struct SubagentInterventions {
 }
 
 impl SubagentInterventions {
+    /// What waits on the reader in this Subagent's own Session, by kind.
+    pub fn waiting(&self) -> Waiting {
+        Waiting::counted(
+            self.pending_approvals.len(),
+            self.pending_questionnaires.len(),
+        )
+    }
+
     /// Whether an Intervention of this Subagent still stands open: one
     /// awaiting its reader, or one answered and still being delivered. An
     /// entry stays once a Subagent has had one, with nothing open in it.
@@ -7853,6 +7911,15 @@ impl SessionSnapshot {
             .filter(|entry| entry.via_session_id == session_id)
             .map(|entry| entry.pending_approvals.len())
             .sum()
+    }
+
+    /// What waits on the reader in the Subagent `session_id` this Session
+    /// spawned, and beneath it, by kind.
+    pub fn waiting_in_subagent(&self, session_id: SessionId) -> Waiting {
+        Waiting::counted(
+            self.pending_approvals_in_subagent(session_id),
+            self.pending_questionnaires_in_subagent(session_id),
+        )
     }
 
     /// When this Session's uninterrupted Working interval began, using the

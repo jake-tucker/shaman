@@ -52,7 +52,6 @@ pub(crate) const SUBAGENT_PICKER_HEADER_KEY: &str = "subagent-picker-header";
 pub(crate) const SUBAGENT_PICKER_HINTS_KEY: &str = "subagent-picker-hints";
 
 /// Shared user-visible words.
-pub(crate) const NEEDS_INTERVENTION: &str = "Needs intervention";
 pub(crate) const SUBAGENTS_LABEL: &str = "Subagents";
 pub(crate) const SESSIONS_LABEL: &str = "Sessions";
 pub(crate) const STOP_LABEL: &str = "Stop";
@@ -126,7 +125,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         SubagentBarStanding::Working { .. } | SubagentBarStanding::Monitoring => {
             theme::role(kit, StatusRole::Info)
         }
-        SubagentBarStanding::NeedsIntervention => theme::role(kit, StatusRole::Warning),
+        SubagentBarStanding::NeedsIntervention(_) => theme::role(kit, StatusRole::Warning),
         SubagentBarStanding::Failed => theme::role(kit, StatusRole::Error),
         SubagentBarStanding::Stopped => theme::role(kit, StatusRole::Warning),
         SubagentBarStanding::Completed => c.text_muted,
@@ -379,7 +378,7 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             name,
             title,
             model,
-            needs_intervention,
+            waiting,
             ..
         } => {
             let meta = match model {
@@ -405,16 +404,16 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             } else {
                 line = line.child(el().grow(1.0));
             }
-            if *needs_intervention {
+            if let Some(waiting) = waiting {
                 line = line.child(
-                    text(NEEDS_INTERVENTION)
+                    text(waiting.words())
                         .key(picker_intervention_key(&entry.session))
                         .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning)),
                 );
             }
-            let spoken = if *needs_intervention {
-                format!("{name}, {title}, {NEEDS_INTERVENTION}")
+            let spoken = if let Some(waiting) = waiting {
+                format!("{name}, {title}, {}", waiting.words())
             } else if title.is_empty() {
                 name.clone()
             } else {
@@ -428,7 +427,7 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             workspace_name,
             workspace_icon,
             model,
-            needs_intervention,
+            waiting,
             ..
         } => {
             let mut line = row()
@@ -475,19 +474,18 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit
             } else {
                 line = line.child(el().grow(1.0));
             }
-            if *needs_intervention {
+            if let Some(waiting) = waiting {
                 line = line.child(
-                    text(NEEDS_INTERVENTION)
+                    text(waiting.words())
                         .key(picker_intervention_key(&entry.session))
                         .font(kit.ty.small)
                         .color(theme::role(kit, StatusRole::Warning)),
                 );
             }
-            let spoken = if *needs_intervention {
-                format!("{title}, {NEEDS_INTERVENTION}")
-            } else {
-                title.clone()
-            };
+            let spoken = waiting.map_or_else(
+                || title.clone(),
+                |waiting| format!("{title}, {}", waiting.words()),
+            );
             (spoken, line)
         }
     };

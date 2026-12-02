@@ -192,7 +192,7 @@
         switch standing {
         case .working: .running(words: "Working", since: now.addingTimeInterval(-running))
         case .monitoring: .running(words: "Monitoring", since: now.addingTimeInterval(-running))
-        case .needsIntervention: .said(words: "Needs intervention")
+        case .needsIntervention: .said(words: reads == .questionnaire ? "Needs an answer" : "Needs approval")
         case .failed: .said(words: "Failed")
         case .done: .said(words: "Done")
         case nil: .moved(at: now.addingTimeInterval(-moved))

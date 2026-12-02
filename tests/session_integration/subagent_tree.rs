@@ -24,7 +24,7 @@ use shaman::{
         ProviderId, Question, Questionnaire, QuestionnaireId, RuntimeDescriptor,
         SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, SessionChange, SessionError,
         SessionErrorCode, SessionId, SessionTimestamp, SubagentTreeChange, SubagentTreeEntry,
-        SubagentTreeSnapshot, SubagentTreeUpdate, TurnStatus,
+        SubagentTreeSnapshot, SubagentTreeUpdate, TurnStatus, Waiting,
     },
     provider::{
         ProviderEvent, ProviderEventAttribution, ProviderSubagentId, ProviderSubagentStatus,
@@ -1493,6 +1493,10 @@ async fn an_intervention_flags_only_the_session_that_owns_it_until_it_is_answere
     let raised = SubagentTreeChange::NeedsInterventionChanged {
         session_id: review,
         needs_intervention: true,
+        waiting: Waiting {
+            approvals: 1,
+            questionnaires: 0,
+        },
     };
     assert_eq!(
         next_change(&mut updates, &mut revision).await,
@@ -1514,6 +1518,7 @@ async fn an_intervention_flags_only_the_session_that_owns_it_until_it_is_answere
     let answered = SubagentTreeChange::NeedsInterventionChanged {
         session_id: review,
         needs_intervention: false,
+        waiting: Default::default(),
     };
     assert_eq!(
         next_change(&mut updates, &mut revision).await,
@@ -1533,6 +1538,10 @@ async fn an_intervention_flags_only_the_session_that_owns_it_until_it_is_answere
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: fixture.session_id,
             needs_intervention: true,
+            waiting: Waiting {
+                approvals: 0,
+                questionnaires: 1,
+            },
         },
         "a Questionnaire in the top-level Session's own Transcript flags the top-level entry"
     );
@@ -1550,6 +1559,7 @@ async fn an_intervention_flags_only_the_session_that_owns_it_until_it_is_answere
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: fixture.session_id,
             needs_intervention: false,
+            waiting: Default::default(),
         }
     );
 

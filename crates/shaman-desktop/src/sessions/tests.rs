@@ -131,7 +131,7 @@ fn a_detailed_row_takes_three_lines_the_workspace_and_slot_the_title_then_the_ch
         "the right slot on the Workspace's line"
     );
     assert!(slot.rect[0] > place.rect[0] + place.rect[2]);
-    assert_eq!(slot.text.as_deref(), Some("Needs intervention"));
+    assert_eq!(slot.text.as_deref(), Some("Needs approval"));
     assert!(checkout.rect[3] > 0.0);
 }
 
@@ -261,7 +261,7 @@ fn a_compact_row_shows_a_card_while_the_pointer_rests_on_it() {
         title.rect
     );
     assert!(!title.text_cut, "the whole Title");
-    assert_eq!(text_of(&rt, "session-card-standing"), "Needs intervention");
+    assert_eq!(text_of(&rt, "session-card-standing"), "Needs approval");
     assert_eq!(text_of(&rt, "session-card-place"), "work");
     assert!(find(&rt, "session-card-checkout").is_some());
     assert_eq!(text_of(&rt, "session-card-moved"), "Last moved 2m ago");
@@ -530,7 +530,7 @@ fn a_rows_accessible_name_says_its_standing_in_words() {
     let label = |at: usize| element(&rt, &key_of(&active(&rt)[at])).label;
     assert_eq!(
         label(1).as_deref(),
-        Some(format!("{}, needs intervention", SIDEBAR_ACTIVE[1].0).as_str())
+        Some(format!("{}, needs approval", SIDEBAR_ACTIVE[1].0).as_str())
     );
     assert_eq!(
         label(2).as_deref(),

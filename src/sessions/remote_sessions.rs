@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use crate::protocol::{
     ActivityStatus, Outlook, SessionCatalogChange, SessionId, SessionListItem, SessionReference,
     SessionSnapshot, SessionSummary, SessionTimestamp, SubagentTreeChange, SubagentTreeEntry,
-    SubagentTreeSession, SubagentTreeSnapshot, TurnStatus,
+    SubagentTreeSession, SubagentTreeSnapshot, TurnStatus, Waiting,
 };
 
 use super::{Pairing, SessionStore, SessionStoreState, sidekick_acts::ActEvidence};
@@ -1103,6 +1103,7 @@ impl SessionStoreState {
                     working_since: None,
                     monitoring_since: None,
                     needs_intervention: false,
+                    waiting: Default::default(),
                     acted_at: act.acted_at,
                 })
             })
@@ -1148,6 +1149,7 @@ impl SessionStoreState {
                             working_since: None,
                             monitoring_since: None,
                             needs_intervention: false,
+                            waiting: Waiting::default(),
                             ..entry
                         }
                     }
@@ -1399,8 +1401,8 @@ fn remote_session(
         worked_ms,
         working_since,
         monitoring_since,
-        needs_intervention: !summary.standing_inputs.pending_questionnaires.is_empty()
-            || !summary.standing_inputs.pending_approvals.is_empty(),
+        needs_intervention: !summary.standing_inputs.waiting_of_its_own().is_empty(),
+        waiting: summary.standing_inputs.waiting_of_its_own(),
         acted_at: act.acted_at,
     }
 }
@@ -1438,6 +1440,7 @@ mod tests {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         }
     }
 
@@ -1459,6 +1462,7 @@ mod tests {
                 worked_ms: None,
                 own_working_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: true,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -1484,6 +1488,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 acted_at: SessionTimestamp(1),
             }],
         }

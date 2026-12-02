@@ -32,7 +32,7 @@ use super::{
 use crate::{
     protocol::{
         AutoSettle, Outlook, SessionId, SessionListItem, SessionStanding, SessionTimestamp,
-        StandingReading,
+        StandingReading, Waiting,
     },
     server::operations::{Gathered, Origins},
 };
@@ -70,7 +70,10 @@ Session only on its own server — left out for a Session on this server; \
 \"needs_intervention\" while a Questionnaire or Approval in it waits on the \
 user, \"working\", \"failed\" or \"done\" when its latest Turn ended so and no \
 one has looked at it since, \"monitoring\" while something it left running \
-may wake it, or null; \"last_active\", the RFC 3339 moment it last moved; and \
+may wake it, or null; \"waiting\", only beside \"needs_intervention\", of the \
+shape {\"approvals\": n, \"questionnaires\": n}, counting what waits in it \
+and its Subagents at any depth — read_session finds a Questionnaire you may \
+answer, while an Approval is the user's alone to decide; \"last_active\", the RFC 3339 moment it last moved; and \
 \"settled\", whether it is set aside. A row for a Session Shaman could not read \
 also carries \"unreadable\": true. A Subagent's Session is never listed. A \
 listing \"everywhere\" lists only what each server answered with now: one \
@@ -311,7 +314,11 @@ impl StandingFilter {
 
     fn admits(self, standing: Option<SessionStanding>) -> bool {
         match self {
-            Self::Standing(wanted) => standing == Some(wanted),
+            // Needs Intervention is one Standing whatever waits, so it is the
+            // kind of Standing that is compared.
+            Self::Standing(wanted) => standing.is_some_and(|standing| {
+                std::mem::discriminant(&standing) == std::mem::discriminant(&wanted)
+            }),
             Self::None => standing.is_none(),
         }
     }
@@ -319,7 +326,10 @@ impl StandingFilter {
 
 /// Every Standing, in its order of precedence.
 const STANDINGS: [SessionStanding; 5] = [
-    SessionStanding::NeedsIntervention,
+    SessionStanding::NeedsIntervention(Waiting {
+        approvals: 0,
+        questionnaires: 0,
+    }),
     SessionStanding::Working,
     SessionStanding::Failed,
     SessionStanding::Monitoring,
@@ -330,7 +340,7 @@ const STANDINGS: [SessionStanding; 5] = [
 /// `read_session` spells it too.
 pub(super) const fn standing_name(standing: SessionStanding) -> &'static str {
     match standing {
-        SessionStanding::NeedsIntervention => "needs_intervention",
+        SessionStanding::NeedsIntervention(_) => "needs_intervention",
         SessionStanding::Working => "working",
         SessionStanding::Failed => "failed",
         SessionStanding::Monitoring => "monitoring",
@@ -393,6 +403,10 @@ struct ListedSession {
     /// and `None` for a Session Shaman could not read that no longer says.
     workspace: Option<String>,
     standing: Option<&'static str>,
+    /// What waits on the user beneath a Session needing intervention, by
+    /// kind, its Subagents' included; nothing for any other Standing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<Waiting>,
     last_active: String,
     settled: bool,
     /// Set only for a Session Shaman could not read, which nothing but a
@@ -443,6 +457,7 @@ pub(super) fn listing(
 }
 
 fn listed_session(origin: Outlook, session: &SessionListItem, settled: bool) -> ListedSession {
+    let standing = StandingReading::of(session).standing();
     ListedSession {
         session_id: session.id(),
         origin: origins::row_origin(origin),
@@ -450,7 +465,11 @@ fn listed_session(origin: Outlook, session: &SessionListItem, settled: bool) -> 
         workspace: session
             .workspace()
             .map(|workspace| workspace.path.to_string_lossy().into_owned()),
-        standing: StandingReading::of(session).standing().map(standing_name),
+        standing: standing.map(standing_name),
+        waiting: match standing {
+            Some(SessionStanding::NeedsIntervention(waiting)) => Some(waiting),
+            _ => None,
+        },
         last_active: spelled(session.updated_at()),
         settled,
         unreadable: session.readable().is_none(),
@@ -565,6 +584,88 @@ mod tests {
         assert!(
             !named("/repo/a/b/", "/repo/a/b"),
             "and by no other spelling of the same path"
+        );
+    }
+
+    /// A readable Session of this Server in which `approvals` Approvals of
+    /// its own and `questionnaires` Questionnaires of a Subagent's wait.
+    fn waiting_on(approvals: usize, questionnaires: usize) -> SessionListItem {
+        use crate::protocol::{
+            ApprovalId, ExecutionDirectory, ModelAvailability, QuestionnaireId, Session,
+            SessionRevision, SessionStandingInputs, SessionStatus, SessionSummary,
+            SubagentInterventions, Workspace,
+        };
+        let workspace = std::env::temp_dir().join("atlas");
+        SessionListItem::Readable(Box::new(SessionSummary {
+            checkout_state: None,
+            session: Session {
+                pending_move: None,
+                checkout: None,
+                context_fill: None,
+                prompt_cache: None,
+                id: SessionId::new(),
+                execution_directory: ExecutionDirectory {
+                    path: workspace.clone(),
+                },
+                workspace: Workspace::directory(workspace),
+                agent_selection: None,
+                agent_selection_availability: ModelAvailability::Available,
+                approval_posture: None,
+                status: SessionStatus::Idle,
+                working_since: None,
+                monitoring_since: None,
+                parent: None,
+                begun_by: None,
+            },
+            title: "Migrate".to_owned(),
+            icon: None,
+            settled_at: None,
+            standing_inputs: SessionStandingInputs {
+                pending_approvals: (0..approvals).map(|_| ApprovalId::new()).collect(),
+                subagent_interventions: vec![SubagentInterventions {
+                    session_id: SessionId::new(),
+                    via_session_id: SessionId::new(),
+                    revision: SessionRevision(1),
+                    pending_questionnaires: (0..questionnaires)
+                        .map(|_| QuestionnaireId::new())
+                        .collect(),
+                    submitting_questionnaires: Vec::new(),
+                    pending_approvals: Vec::new(),
+                    submitting_approvals: Vec::new(),
+                }],
+                ..SessionStandingInputs::default()
+            },
+            total_usage: None,
+            own_cost: None,
+            remote_subsessions: Vec::new(),
+            created_at: SessionTimestamp(0),
+            updated_at: SessionTimestamp(1),
+        }))
+    }
+
+    #[test]
+    fn a_row_needing_intervention_says_what_waits_beneath_it_by_kind() {
+        let row = |session: &SessionListItem| {
+            serde_json::to_value(listed_session(Outlook::Local, session, false))
+                .expect("a row is JSON")
+        };
+        let waiting = waiting_on(2, 1);
+        assert_eq!(row(&waiting)["standing"], "needs_intervention");
+        assert_eq!(
+            row(&waiting)["waiting"],
+            json!({ "approvals": 2, "questionnaires": 1 })
+        );
+        assert!(
+            arguments(json!({ "standing": "needs_intervention" }))
+                .expect("a Standing")
+                .admits(&Outlook::Local, &waiting, false),
+            "whatever waits, the Standing is the one the filter names"
+        );
+        let idle = waiting_on(0, 0);
+        assert_eq!(row(&idle)["standing"], Value::Null);
+        assert!(
+            row(&idle).get("waiting").is_none(),
+            "a row with nothing waiting says nothing of what waits"
         );
     }
 

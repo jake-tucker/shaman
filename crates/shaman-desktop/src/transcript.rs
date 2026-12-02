@@ -1436,18 +1436,18 @@ fn activity_row(
                 .min_w(0.0),
         );
     // A Subagent's row in its parent's Transcript opens the Subagent's Session,
-    // marks pending Interventions with "Needs intervention", and NEVER offers a
-    // Stop button (spec E8).
+    // marks pending Interventions in the words for what waits, and NEVER offers
+    // a Stop button (spec E8).
     if let Activity::Subagent { session_id, .. } = activity {
-        let needs_intervention = !model.interventions_are_held()
-            && model.open().snapshot().is_some_and(|snapshot| {
-                snapshot.pending_approvals_in_subagent(*session_id) > 0
-                    || snapshot.pending_questionnaires_in_subagent(*session_id) > 0
-            });
-        if needs_intervention {
-            spoken.push(crate::subagent::NEEDS_INTERVENTION.to_owned());
+        let waiting = (!model.interventions_are_held())
+            .then(|| model.open().snapshot())
+            .flatten()
+            .map(|snapshot| snapshot.waiting_in_subagent(*session_id))
+            .filter(|waiting| !waiting.is_empty());
+        if let Some(waiting) = waiting {
+            spoken.push(waiting.words().to_owned());
             line = line.child(
-                text(crate::subagent::NEEDS_INTERVENTION)
+                text(waiting.words())
                     .key(subagent_intervention_key(key))
                     .font(k.ty.small_medium)
                     .color(theme::role(k, StatusRole::Warning)),

@@ -555,7 +555,7 @@ fn child_questionnaire_attention_opens_the_child_panel_and_preserves_parent_and_
     )))
     .unwrap();
     let screen = rendered_application_rows_at(&app, 100, 26).join("\n");
-    assert!(screen.contains("1 pending questions"), "{screen}");
+    assert!(screen.contains(" · Needs an answer"), "{screen}");
     assert!(
         matches!(press_key(&mut app, KeyCode::Enter), ApplicationTransition::AttachSession(reference) if reference.session_id == child_id)
     );
@@ -696,8 +696,10 @@ fn child_approval_attention_opens_the_owning_session_and_submits_its_decision_th
     )))
     .unwrap();
     let screen = rendered_application_rows_at(&app, 110, 26).join("\n");
-    assert!(screen.contains("1 pending question"), "{screen}");
-    assert!(screen.contains("1 pending approval"), "{screen}");
+    assert!(
+        screen.contains(" · Needs you"),
+        "one Subagent owing both kinds needs the reader: {screen}"
+    );
     assert!(
         matches!(press_key(&mut app, KeyCode::Enter), ApplicationTransition::AttachSession(reference) if reference.session_id == child_id)
     );

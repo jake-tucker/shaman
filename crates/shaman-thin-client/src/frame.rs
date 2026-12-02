@@ -593,7 +593,7 @@ fn subagents_waiting(
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "A subagent".to_owned());
             (
-                format!("{named} needs {}", owed.needs().unwrap_or("you")),
+                format!("{named} needs {}", owed.needs()),
                 ReviewOpens::Session {
                     session: crate::tree::reference(remote, *session_id),
                 },

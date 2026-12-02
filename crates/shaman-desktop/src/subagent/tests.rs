@@ -10,7 +10,7 @@ use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
     ActivityStatus, ApprovalSubject, Outlook, SessionReference, SessionSnapshot, SessionStanding,
     SessionStatus, SessionTimestamp, SubagentTreeChange, SubagentTreeRevision,
-    SubagentTreeSnapshot,
+    SubagentTreeSnapshot, Waiting,
 };
 
 use super::*;
@@ -103,6 +103,10 @@ fn nested_tree_fixture() -> TreeFixture {
         Some("claude-haiku-4-5"),
     );
     tracer_entry.needs_intervention = true;
+    tracer_entry.waiting = Waiting {
+        approvals: 1,
+        questionnaires: 0,
+    };
     let tree = SubagentTreeSnapshot {
         revision: SubagentTreeRevision::INITIAL,
         top_level: fixtures::tree_top_level(
@@ -661,10 +665,10 @@ fn subagent_intervention_marks_aside_and_transcript_row_and_presents_in_bars_pla
         Some((f.top_ref.clone(), f.tree.clone())),
     );
 
-    // Aside entry and Transcript row both carry "Needs intervention".
+    // Aside entry and Transcript row both say what waits: an Approval.
     assert_eq!(
         text_of(&rt, &aside::intervention_key(&f.tracer_ref)),
-        NEEDS_INTERVENTION
+        "Needs approval"
     );
     let transcript_row_key = UnitKey::Subagent {
         row: tracer_act_id,
@@ -673,7 +677,7 @@ fn subagent_intervention_marks_aside_and_transcript_row_and_presents_in_bars_pla
     .to_string();
     assert_eq!(
         text_of(&rt, &subagent_intervention_key(&transcript_row_key)),
-        NEEDS_INTERVENTION
+        "Needs approval"
     );
 
     // Opening `tracer` presents its pending Approval at the foot in the Subagent bar's place.
@@ -1190,6 +1194,10 @@ fn sidekick_aside_keeps_needs_intervention_on_local_entry_when_remote_subsession
         Some("claude-sonnet-4-6"),
     );
     local_entry.needs_intervention = true;
+    local_entry.waiting = Waiting {
+        approvals: 0,
+        questionnaires: 1,
+    };
 
     let tree = SubagentTreeSnapshot {
         revision: SubagentTreeRevision::INITIAL,
@@ -1240,12 +1248,12 @@ fn sidekick_aside_keeps_needs_intervention_on_local_entry_when_remote_subsession
     // The Remote Subsession's own Intervention notice is held, while the reachable Local Subagent still shows it.
     assert!(
         find(&rt, &aside::intervention_key(&remote_subsession_ref)).is_none(),
-        "unreachable Remote entry withholds Needs intervention"
+        "unreachable Remote entry withholds what waits in it"
     );
     assert_eq!(
         text_of(&rt, &aside::intervention_key(&local_sub_ref)),
-        NEEDS_INTERVENTION,
-        "reachable Local entry still displays Needs intervention when Remote Subsession is unreachable"
+        "Needs an answer",
+        "reachable Local entry still says what waits in it when Remote Subsession is unreachable"
     );
 }
 

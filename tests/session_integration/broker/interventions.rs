@@ -10,7 +10,7 @@
 use shaman::protocol::{
     Answer, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, Decision, Question,
     QuestionAnswer, Questionnaire, QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission,
-    SessionListItem, SessionStandingInputs, SubagentTreeSnapshot,
+    SessionListItem, SessionStandingInputs, SubagentTreeSnapshot, Waiting,
 };
 
 use super::*;
@@ -227,6 +227,10 @@ async fn a_brokered_subagents_approval_crosses_the_client_and_its_decision_reach
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: child_id,
             needs_intervention: true,
+            waiting: Waiting {
+                approvals: 1,
+                questionnaires: 0,
+            },
         },
         "the Approval marks the Subagent's entry in the tree"
     );
@@ -301,6 +305,7 @@ async fn a_brokered_subagents_approval_crosses_the_client_and_its_decision_reach
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: child_id,
             needs_intervention: false,
+            waiting: Default::default(),
         },
         "the entry's mark clears once the Decision is made"
     );
@@ -370,6 +375,10 @@ async fn a_brokered_subagents_questionnaire_crosses_the_client_and_its_answer_re
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: child_id,
             needs_intervention: true,
+            waiting: Waiting {
+                approvals: 0,
+                questionnaires: 1,
+            },
         },
         "the Questionnaire marks the Subagent's entry in the tree"
     );
@@ -438,6 +447,7 @@ async fn a_brokered_subagents_questionnaire_crosses_the_client_and_its_answer_re
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: child_id,
             needs_intervention: false,
+            waiting: Default::default(),
         },
         "the entry's mark clears once it is answered"
     );

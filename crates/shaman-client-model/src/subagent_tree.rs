@@ -1253,6 +1253,7 @@ mod tests {
             worked_ms: None,
             own_working_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             sidekick,
             workspace_path: PathBuf::new(),
             workspace_icon: None,
@@ -1284,6 +1285,7 @@ mod tests {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         }
     }
 
@@ -1311,6 +1313,7 @@ mod tests {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             acted_at: SessionTimestamp(1_000),
         }
     }

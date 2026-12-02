@@ -250,6 +250,7 @@ mod tests {
                 working_since: Some(crate::protocol::SessionTimestamp(500)),
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -400,6 +401,7 @@ mod tests {
             working_since: Some(crate::protocol::SessionTimestamp(1_000)),
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         });
         (tree, subagent)
     }

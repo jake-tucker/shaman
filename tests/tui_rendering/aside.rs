@@ -17,7 +17,7 @@ use shaman::{
         Activity, ActivityStatus, AsideSettings, AsideVisibility, EffectiveSettings, ModelId,
         Outlook, PromptId, ProviderId, SessionId, SessionReference, SessionSnapshot, SessionStatus,
         SessionTimestamp, SidebarVisibility, SubagentTreeChange, SubagentTreeEntry,
-        SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus,
+        SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus, Waiting,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, SemanticCommandId},
 };
@@ -59,6 +59,7 @@ impl Tree {
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -120,6 +121,7 @@ fn entry(
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
     }
 }
 
@@ -521,6 +523,7 @@ fn a_brokered_subagents_entry_shows_the_model_its_provider_confirmed_and_its_out
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -1713,9 +1716,10 @@ fn entry_lines(application: &Application, name: &str) -> [String; 2] {
     [rows[detail - 1].clone(), rows[detail].clone()]
 }
 
-/// The colour "Needs Intervention" is drawn in on the Aside row at `row`.
-fn needs_intervention_colour(application: &Application, row: usize) -> Option<Color> {
-    aside_colour(application, row, "Needs intervention")
+/// The colour `words`, saying what waits on the reader, is drawn in on the
+/// Aside row at `row`.
+fn needs_intervention_colour(application: &Application, row: usize, words: &str) -> Option<Color> {
+    aside_colour(application, row, words)
 }
 
 fn change(application: &mut Application, through: SessionId, change: SubagentTreeChange) {
@@ -2089,6 +2093,10 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
     snapshot.top_level.own_working_since = Some(before_start(30_000));
     snapshot.subagents[1].working_since = Some(before_start(5_000));
     snapshot.subagents[1].needs_intervention = true;
+    snapshot.subagents[1].waiting = Waiting {
+        approvals: 1,
+        questionnaires: 0,
+    };
     snapshot.subagents[1].name = "Reviewer of every seam".to_owned();
     deliver_tree(
         &mut application,
@@ -2098,12 +2106,12 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
 
     let rows = aside_rows(&application, WIDTH);
     assert!(
-        rows[5].starts_with("│ └ ⠋ ") && rows[6] == "│     Reviewer of… Needs intervention",
-        "the nested subagent whose own session waits says so in its time's place, its \
-         name giving way: {rows:#?}"
+        rows[5].starts_with("│ └ ⠋ ") && rows[6] == "│     Reviewer of eve… Needs approval",
+        "the nested subagent whose own session waits says on what in its time's place, \
+         its name giving way: {rows:#?}"
     );
     assert_eq!(
-        needs_intervention_colour(&application, 6),
+        needs_intervention_colour(&application, 6, "Needs approval"),
         Some(PANDA.warning)
     );
     assert!(
@@ -2117,6 +2125,7 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: tree.review,
             needs_intervention: false,
+            waiting: Default::default(),
         },
     );
     let answered = aside_rows(&application, WIDTH);
@@ -2124,7 +2133,7 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
         answered[6].contains("Review") && answered[6].ends_with(" 5s"),
         "answered, the entry has its time back: {answered:#?}"
     );
-    assert!(!answered.join("\n").contains("Needs intervention"));
+    assert!(!answered.join("\n").contains("Needs "));
 
     change(
         &mut application,
@@ -2132,25 +2141,26 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: tree.top,
             needs_intervention: true,
+            waiting: Waiting {
+                approvals: 0,
+                questionnaires: 1,
+            },
         },
     );
     let asked = aside_rows(&application, WIDTH);
     assert!(
         asked[1].starts_with("⠋ ")
             && asked[2].starts_with("│ Claude · opus")
-            && asked[2].ends_with(" Needs intervention"),
+            && asked[2].ends_with(" Needs an answer"),
         "the top-level entry says so too, in its time's place beneath its title, where \
          the intervention is its own: {asked:#?}"
     );
     assert_eq!(
-        needs_intervention_colour(&application, 2),
+        needs_intervention_colour(&application, 2, "Needs an answer"),
         Some(PANDA.warning)
     );
     assert_eq!(
-        asked
-            .iter()
-            .filter(|row| row.contains("Needs intervention"))
-            .count(),
+        asked.iter().filter(|row| row.contains("Needs ")).count(),
         1,
         "and it is the only entry that does"
     );
@@ -2161,6 +2171,7 @@ fn needs_intervention_stands_in_the_warning_colour_on_the_owning_entry_only() {
         SubagentTreeChange::NeedsInterventionChanged {
             session_id: tree.top,
             needs_intervention: false,
+            waiting: Default::default(),
         },
     );
     assert!(aside_rows(&application, WIDTH)[2].ends_with(" 30s"));
@@ -2455,6 +2466,7 @@ fn tall_tree(top: SessionId) -> (SubagentTreeSnapshot, Vec<SessionId>) {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             sidekick: false,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,

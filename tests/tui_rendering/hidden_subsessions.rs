@@ -425,7 +425,7 @@ fn a_sidekicks_row_carries_the_highest_standing_among_itself_and_the_subsessions
             "an owed intervention",
             idle,
             owing_an_answer,
-            "Needs intervention",
+            "Needs an answer",
         ),
         (
             "work",
@@ -455,7 +455,7 @@ fn a_sidekicks_row_carries_the_highest_standing_among_itself_and_the_subsessions
             "an owed intervention over the sidekick's own work",
             |session| working(session, minutes_ago(2)),
             owing_an_answer,
-            "Needs intervention",
+            "Needs an answer",
         ),
         (
             "work over the sidekick's own failure",
@@ -467,7 +467,7 @@ fn a_sidekicks_row_carries_the_highest_standing_among_itself_and_the_subsessions
             "the sidekick's own intervention over an outcome",
             owing_an_answer,
             |session| settled_as(session, TurnStatus::Completed),
-            "Needs intervention",
+            "Needs an answer",
         ),
     ];
     for (case, sidekicks, subsessions, slot) in cases {
@@ -654,6 +654,7 @@ fn sidekicks_tree(sidekick: &Sidekick, subagent: SessionId, root: &Path) -> Suba
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             sidekick: true,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,
@@ -675,6 +676,7 @@ fn sidekicks_tree(sidekick: &Sidekick, subagent: SessionId, root: &Path) -> Suba
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         }],
         sessions: vec![SubagentTreeSession {
             subagents_unshown: false,
@@ -694,6 +696,7 @@ fn sidekicks_tree(sidekick: &Sidekick, subagent: SessionId, root: &Path) -> Suba
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             acted_at: SessionTimestamp(3),
         }],
     }
@@ -741,18 +744,13 @@ fn a_settled_subsession_still_speaks_on_its_sidekicks_row() {
     type Reading = fn(SessionListItem) -> SessionListItem;
     let idle: Reading = |session| session;
     let cases: [(&str, Reading, Reading, &str); 7] = [
-        (
-            "a questionnaire",
-            idle,
-            owing_an_answer,
-            "Needs intervention",
-        ),
-        ("an approval", idle, owing_a_decision, "Needs intervention"),
+        ("a questionnaire", idle, owing_an_answer, "Needs an answer"),
+        ("an approval", idle, owing_a_decision, "Needs approval"),
         (
             "an approval over the sidekick's own work",
             |session| working(session, minutes_ago(2)),
             owing_a_decision,
-            "Needs intervention",
+            "Needs approval",
         ),
         (
             "work",
@@ -826,8 +824,8 @@ fn a_settled_sidekicks_row_stays_active_while_a_subsession_it_hides_has_somethin
             |session| monitoring(session, minutes_ago(7)),
             "Monitoring 7m",
         ),
-        ("owing an answer", owing_an_answer, "Needs intervention"),
-        ("owing a decision", owing_a_decision, "Needs intervention"),
+        ("owing an answer", owing_an_answer, "Needs an answer"),
+        ("owing a decision", owing_a_decision, "Needs approval"),
         (
             "with a failure unseen",
             |session| settled_as(session, TurnStatus::Failed),
@@ -1145,7 +1143,7 @@ fn a_hidden_subsessions_interventions_present_only_in_the_subsession() {
         sidekick.session,
     );
 
-    assert!(slot_of(&application, "Sidekick at work").ends_with("Needs intervention"));
+    assert!(slot_of(&application, "Sidekick at work").ends_with("Needs you"));
     let sidekicks = screen(&application);
     assert!(
         !sidekicks.contains("Approval · Choose decision")
@@ -1286,7 +1284,7 @@ fn a_narrowed_sidebar_keeps_the_sidekicks_row_for_the_subsessions_it_hides_there
             listed(SessionId::new(), "Repository work", &repository(root), 1),
         ],
     );
-    assert!(slot_of(&application, "Sidekick at work").ends_with("Needs intervention"));
+    assert!(slot_of(&application, "Sidekick at work").ends_with("Needs an answer"));
 
     choose_workspace(&mut application, "repository");
     assert!(listed_in_sidebar(&application, "Repository work"));
@@ -1353,7 +1351,7 @@ fn the_live_work_tick_arms_only_where_a_row_draws_live_work() {
             working(sidekick.began(root), minutes_ago(5)),
         ],
     );
-    assert!(slot_of(&quiet, "Sidekick at work").ends_with("Needs intervention"));
+    assert!(slot_of(&quiet, "Sidekick at work").ends_with("Needs an answer"));
     assert!(
         !quiet.wants_spinner(),
         "nothing the row draws rises, so nothing wakes the client"
@@ -2440,7 +2438,7 @@ fn everywhere_a_subsession_of_an_unreachable_remote_is_not_carried_by_a_row_here
     }
     assert!(
         !listed_in_sidebar(&application, "Begun from here")
-            && slot_of(&application, "Sidekick at work").contains("Needs intervention"),
+            && slot_of(&application, "Sidekick at work").contains("Needs an answer"),
         "read afresh, it is carried again, by what it holds now: {:?}",
         sidebar_lines(&application)
     );

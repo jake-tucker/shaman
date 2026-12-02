@@ -33,14 +33,14 @@ use std::{
 use shaman_client::{SessionCommands, SubagentTreeEvent};
 use shaman_protocol::{
     Activity, ActivityStatus, ProviderId, SessionId, SessionSnapshot, SessionTimestamp,
-    SubagentTreeEntry, SubagentTreeSession, SubagentTreeSnapshot, WorkspacePaths,
+    SubagentTreeEntry, SubagentTreeSession, SubagentTreeSnapshot, Waiting, WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
 use crate::{
     behind::Behind,
     conversation::{Tone, humanized_duration},
-    intervention::{self, Owed},
+    intervention,
     notices::Notices,
     providers::{Named, Providers, UNCATALOGUED},
 };
@@ -173,7 +173,7 @@ pub(crate) enum Reading {
 pub(crate) struct Known {
     pub provider: Option<ProviderId>,
     pub brokered: Vec<SessionId>,
-    pub owed: Vec<(SessionId, Owed)>,
+    pub owed: Vec<(SessionId, Waiting)>,
     /// Whether it shows its tree to be a Sidekick's, which is what heads the
     /// tree until it is read.
     pub sidekicks: bool,
@@ -198,8 +198,8 @@ impl Known {
             .collect::<Vec<_>>();
         brokered.sort_by_key(ToString::to_string);
         brokered.dedup();
-        let own = Owed::own(snapshot);
-        let owed = (own.needs().is_some())
+        let own = intervention::own(snapshot);
+        let owed = (!own.is_empty())
             .then_some((snapshot.session.id, own))
             .into_iter()
             .chain(intervention::beneath(snapshot))
@@ -1266,8 +1266,8 @@ pub(crate) fn sheet(
         open: top.session_id == open,
         ..slot(Slot {
             waits_on: top
-                .needs_intervention
-                .then(|| waits_on(state, top.session_id)),
+                .waits()
+                .map(|said| waits_on(state, top.session_id, said)),
             working: top.status == Some(ActivityStatus::Active),
             worked_ms: top.worked_ms,
             working_since: top.own_working_since,
@@ -1376,11 +1376,11 @@ fn subagent_row(
         .then(|| STOP.to_owned()),
         session,
         ..slot(Slot {
-            waits_on: entry.needs_intervention.then(|| {
+            waits_on: entry.waits().map(|said| {
                 if entry.origin.is_none() {
-                    waits_on(state, entry.session_id)
+                    waits_on(state, entry.session_id, said)
                 } else {
-                    NEEDS_YOU.to_owned()
+                    said.words().to_owned()
                 }
             }),
             working,
@@ -1465,11 +1465,11 @@ fn session_row(
         };
     }
     let slotted = slot(Slot {
-        waits_on: session.needs_intervention.then(|| {
+        waits_on: session.waits().map(|said| {
             if origin.is_none() {
-                waits_on(state, session.session_id)
+                waits_on(state, session.session_id, said)
             } else {
-                NEEDS_YOU.to_owned()
+                said.words().to_owned()
             }
         }),
         working: session.status == Some(ActivityStatus::Active),
@@ -1583,11 +1583,11 @@ struct Slot {
 
 /// What the entry of the Session `session_id` says it waits on, where it
 /// waits on the reader: what the Session read of its own, where it is open,
-/// or else what a Session open above it read of those beneath it. The tree
-/// itself says only that an entry waits, never on what, and a Session open
-/// beside or beneath it reads nothing of it, so where no Session of these is
-/// open the entry says the reader is needed, and no more.
-fn waits_on(state: &TreeState, session_id: SessionId) -> String {
+/// or else what a Session open above it read of those beneath it, or else
+/// what the tree `said` waits there. A Server that says only that an entry
+/// waits says nothing of what, so where neither it nor any Session open says,
+/// the entry says the reader is needed, and no more.
+fn waits_on(state: &TreeState, session_id: SessionId, said: Waiting) -> String {
     let owed = |known: &Known| {
         known
             .owed
@@ -1600,13 +1600,10 @@ fn waits_on(state: &TreeState, session_id: SessionId) -> String {
         .get(&session_id)
         .and_then(owed)
         .or_else(|| state.known.values().find_map(owed))
-        .and_then(Owed::row_words)
-        .unwrap_or_else(|| NEEDS_YOU.to_owned())
+        .unwrap_or(said)
+        .words()
+        .to_owned()
 }
-
-/// What an entry waiting on the reader says where the phone cannot say on
-/// what.
-const NEEDS_YOU: &str = "Needs you";
 
 /// An entry's right-hand slot: that it needs the reader; or, while it works,
 /// the instant its time counts up from, as long before the work now going

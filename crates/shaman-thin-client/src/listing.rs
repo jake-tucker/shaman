@@ -470,7 +470,7 @@ pub enum Standing {
 impl From<SessionStanding> for Standing {
     fn from(standing: SessionStanding) -> Self {
         match standing {
-            SessionStanding::NeedsIntervention => Self::NeedsIntervention,
+            SessionStanding::NeedsIntervention(_) => Self::NeedsIntervention,
             SessionStanding::Working => Self::Working,
             SessionStanding::Failed => Self::Failed,
             SessionStanding::Monitoring => Self::Monitoring,
@@ -1094,7 +1094,7 @@ fn slot(row: &Row<'_>, standing: Option<SessionStanding>) -> Slot {
         )
     };
     match standing {
-        Some(SessionStanding::NeedsIntervention) => said("Needs intervention"),
+        Some(SessionStanding::NeedsIntervention(waiting)) => said(waiting.words()),
         Some(SessionStanding::Working) => {
             running("Working", earliest(SessionListItem::working_since))
         }

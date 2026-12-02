@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use shaman_protocol::{
     Activity, ActivityStatus, Author, Outlook, ProviderId, SessionReference, SessionSnapshot,
-    TurnStatus,
+    SubagentTreeEntry, TurnStatus, Waiting,
 };
 
 use super::ClientModel;
@@ -255,15 +255,27 @@ impl ClientModel {
                 .unwrap_or(WorkStanding::Done)
         };
 
-        let needs_intervention = !self.interventions_are_held()
-            && (self.pending_approval_count() > 0
-                || !snapshot.pending_approvals.is_empty()
-                || self.has_pending_questionnaire()
-                || entry.is_some_and(|e| !e.unanswered && e.needs_intervention));
+        // The open Session is the Subagent's own, so its snapshot says what
+        // waits in it, and its tree entry only until the snapshot does.
+        let waiting = if self.interventions_are_held() {
+            None
+        } else {
+            let own = Waiting::counted(
+                snapshot.pending_approvals.len(),
+                self.pending_questionnaire_count(),
+            );
+            if own.is_empty() {
+                entry
+                    .filter(|e| !e.unanswered)
+                    .and_then(SubagentTreeEntry::waits)
+            } else {
+                Some(own)
+            }
+        };
 
         let unreachable = self.open_session_unreachable_remote().is_some();
-        let standing = if needs_intervention {
-            SubagentBarStanding::NeedsIntervention
+        let standing = if let Some(waiting) = waiting {
+            SubagentBarStanding::NeedsIntervention(waiting)
         } else if working {
             SubagentBarStanding::Working {
                 since: (!unreachable)
@@ -341,23 +353,28 @@ impl ClientModel {
                         let stop_disabled = offers_stop && unreachable;
                         let kind = match item.node {
                             TreeNode::Subagent(entry) => {
-                                let needs_intervention = !unreachable
-                                    && (entry.needs_intervention
-                                        || (!self.interventions_are_held()
-                                            && snapshot.is_some_and(|s| {
-                                                item.reference.origin == open.origin
-                                                    && (s.pending_approvals_in_subagent(
-                                                        entry.session_id,
-                                                    ) > 0
-                                                        || s.pending_questionnaires_in_subagent(
-                                                            entry.session_id,
-                                                        ) > 0)
-                                            })));
+                                // What the tree says waits, where it says
+                                // the kind; else what the open Session knows
+                                // of its Subagents' Interventions; else that
+                                // something waits, if the tree says so.
+                                let said = entry.waits();
+                                let known = (!self.interventions_are_held()
+                                    && item.reference.origin == open.origin)
+                                    .then_some(snapshot)
+                                    .flatten()
+                                    .map(|s| s.waiting_in_subagent(entry.session_id))
+                                    .filter(|known| !known.is_empty());
+                                let waiting = match (said, known) {
+                                    (Some(said), _) if !said.is_empty() => Some(said),
+                                    (_, Some(known)) => Some(known),
+                                    (said, None) => said,
+                                }
+                                .filter(|_| !unreachable);
                                 SubagentPickerRowKind::Subagent {
                                     name: entry.name.clone(),
                                     title: entry.title.clone(),
                                     model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
-                                    needs_intervention,
+                                    waiting,
                                     stoppable,
                                     stop_disabled,
                                 }
@@ -391,7 +408,7 @@ impl ClientModel {
                                         .model
                                         .as_ref()
                                         .map(|m| model_named(m).to_owned()),
-                                    needs_intervention: !unreachable && session.needs_intervention,
+                                    waiting: session.waits().filter(|_| !unreachable),
                                     subsession: session.subsession,
                                     stoppable,
                                     stop_disabled,
@@ -440,9 +457,13 @@ impl ClientModel {
                         name: entry.name.to_owned(),
                         title: entry.description.to_owned(),
                         model: entry.model.map(|m| model_named(m).to_owned()),
-                        needs_intervention: !held
-                            && !unreachable
-                            && (entry.pending_approvals > 0 || entry.pending_questionnaires > 0),
+                        waiting: {
+                            let waiting = Waiting::counted(
+                                entry.pending_approvals,
+                                entry.pending_questionnaires,
+                            );
+                            (!held && !unreachable && !waiting.is_empty()).then_some(waiting)
+                        },
                         stoppable,
                         stop_disabled,
                     },
@@ -710,6 +731,7 @@ mod tests {
                     worked_ms: None,
                     own_working_since: Some(SessionTimestamp(1_000)),
                     needs_intervention: false,
+                    waiting: Default::default(),
                     sidekick: false,
                     workspace_path: PathBuf::from("."),
                     workspace_icon: None,
@@ -731,6 +753,7 @@ mod tests {
                     working_since: Some(SessionTimestamp(1_000)),
                     monitoring_since: None,
                     needs_intervention: false,
+                    waiting: Default::default(),
                 }],
                 sessions: Vec::new(),
             }),
@@ -790,6 +813,7 @@ mod tests {
                     worked_ms: None,
                     own_working_since: Some(SessionTimestamp(1_000)),
                     needs_intervention: false,
+                    waiting: Default::default(),
                     sidekick: true,
                     workspace_path: PathBuf::from("."),
                     workspace_icon: None,
@@ -815,6 +839,7 @@ mod tests {
                     working_since: Some(SessionTimestamp(1_000)),
                     monitoring_since: None,
                     needs_intervention: false,
+                    waiting: Default::default(),
                     acted_at: SessionTimestamp(1_000),
                 }],
             }),

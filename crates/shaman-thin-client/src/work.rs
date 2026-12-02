@@ -147,7 +147,7 @@ fn waiting_beneath(row: WorkRow, activity: &Activity, snapshot: &SessionSnapshot
     let Activity::Subagent { session_id, .. } = activity else {
         return row;
     };
-    match crate::intervention::through(snapshot, *session_id).row_words() {
+    match crate::intervention::row_words(crate::intervention::through(snapshot, *session_id)) {
         Some(words) => WorkRow {
             trailing: Some(words),
             needs_you: true,

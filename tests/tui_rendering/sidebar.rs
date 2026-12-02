@@ -9728,7 +9728,7 @@ fn the_session_left_behind_is_never_drawn_under_the_one_being_opened() {
 fn pending_questionnaires_mark_both_session_listings_and_clear_when_unavailable() {
     let workspace = workspace_dir();
     let session_id = SessionId::new();
-    let mut row = listed_as(session_id, "Needs an answer", workspace.path(), 1);
+    let mut row = listed_as(session_id, "Asks the user", workspace.path(), 1);
     let SessionListItem::Readable(summary) = &mut row else {
         unreachable!()
     };
@@ -9738,7 +9738,7 @@ fn pending_questionnaires_mark_both_session_listings_and_clear_when_unavailable(
     summary.standing_inputs.pending_questionnaires_revision = SessionRevision(3);
     let mut app = sidebar_showing(workspace.path(), vec![row.clone()]);
     let screen = rendered_application_rows_at(&app, WIDE, 25).join("\n");
-    assert!(screen.contains("Needs intervention"), "{screen}");
+    assert!(screen.contains("Needs an answer"), "{screen}");
     let ApplicationTransition::ListSessions(request) = app
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
             SemanticCommandId::SessionList,
@@ -9767,7 +9767,7 @@ fn pending_questionnaires_mark_both_session_listings_and_clear_when_unavailable(
     .unwrap();
     let screen = rendered_application_rows_at(&app, WIDE, 25).join("\n");
     assert!(
-        !screen.contains("Needs intervention") && !screen.contains("pending questions"),
+        !screen.contains("Needs ") && !screen.contains("pending questions"),
         "{screen}"
     );
 }
@@ -9776,7 +9776,7 @@ fn pending_questionnaires_mark_both_session_listings_and_clear_when_unavailable(
 fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
     let workspace = workspace_dir();
     let session_id = SessionId::new();
-    let mut row = listed_as(session_id, "Needs a decision", workspace.path(), 1);
+    let mut row = listed_as(session_id, "Asks a decision", workspace.path(), 1);
     let SessionListItem::Readable(summary) = &mut row else {
         unreachable!()
     };
@@ -9796,7 +9796,7 @@ fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
     let stale = row.clone();
     let mut app = sidebar_showing(workspace.path(), vec![row]);
     let screen = rendered_application_rows_at(&app, WIDE, 25).join("\n");
-    assert!(screen.contains("Needs intervention"), "{screen}");
+    assert!(screen.contains("Needs approval"), "{screen}");
 
     let transition = app
         .handle_event(ApplicationEvent::Managed(
@@ -9818,7 +9818,7 @@ fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
         ))
         .unwrap();
     let screen = rendered_application_rows_at(&app, WIDE, 25).join("\n");
-    assert!(!screen.contains("Needs intervention"), "{screen}");
+    assert!(!screen.contains("Needs "), "{screen}");
 
     let ApplicationTransition::ListSessions(request) = transition else {
         panic!("catalog event catches up the sidebar listing")
@@ -9830,7 +9830,7 @@ fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
     .unwrap();
     let screen = rendered_application_rows_at(&app, WIDE, 25).join("\n");
     assert!(
-        !screen.contains("Needs intervention") && !screen.contains("pending approvals"),
+        !screen.contains("Needs ") && !screen.contains("pending approvals"),
         "stale catalog reply restored settled child approval: {screen}"
     );
 }
@@ -10541,6 +10541,7 @@ impl Family {
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         };
         SubagentTreeSnapshot {
             revision: SubagentTreeRevision::INITIAL,
@@ -10553,6 +10554,7 @@ impl Family {
                 working_since: Some(SessionTimestamp(seconds_ago(90))),
                 monitoring_since: None,
                 needs_intervention: false,
+                waiting: Default::default(),
                 sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
@@ -10689,6 +10691,7 @@ fn a_subsession_open_within_its_sidekicks_tree_highlights_its_own_row() {
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(2),
     }];
     open_session(&mut application, workspace.path(), subsession);

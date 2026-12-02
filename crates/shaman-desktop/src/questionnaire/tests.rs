@@ -977,8 +977,8 @@ fn cycling_between_approval_and_questionnaire_preserves_staged_answers() {
     assert!(
         said_by(&rt, APPROVAL_WAY_BACK_KEY)
             .as_deref()
-            .is_some_and(|s| s.contains("2 interventions pending")),
-        "mixed way-back should reflect both pending interventions"
+            .is_some_and(|s| s.contains("1 approval, 1 questionnaire pending")),
+        "mixed way-back should name both kinds pending"
     );
 }
 
@@ -1013,8 +1013,8 @@ fn mixed_way_back_with_questionnaire_oldest_reports_combined_interventions_and_o
     assert!(find(&rt, APPROVAL_WAY_BACK_KEY).is_none());
     let way_back_text = said_by(&rt, QUESTIONNAIRE_WAY_BACK_KEY).unwrap_or_default();
     assert!(
-        way_back_text.contains("2 interventions pending"),
-        "expected combined wording, got: {way_back_text:?}"
+        way_back_text.contains("1 approval, 1 questionnaire pending"),
+        "expected both kinds named, got: {way_back_text:?}"
     );
     press(&mut rt, QUESTIONNAIRE_WAY_BACK_KEY);
     assert!(find(&rt, QUESTIONNAIRE_PANEL_KEY).is_some());

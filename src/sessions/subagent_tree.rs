@@ -31,7 +31,7 @@ use tokio::sync::broadcast;
 use crate::protocol::{
     Activity, ActivityStatus, SessionChange, SessionId, SessionTimestamp, SubagentTreeChange,
     SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSession, SubagentTreeSnapshot,
-    SubagentTreeTopLevel, SubagentTreeUpdate, Turn, TurnStatus,
+    SubagentTreeTopLevel, SubagentTreeUpdate, Turn, TurnStatus, Waiting,
 };
 
 use super::{
@@ -290,6 +290,7 @@ impl SessionStoreState {
                 worked_ms: work.as_ref().and_then(|work| work.worked_ms),
                 own_working_since: work.and_then(|work| work.working_since),
                 needs_intervention: needs_intervention(record),
+                waiting: waiting(record),
                 sidekick: self.is_sidekicks(top_level),
                 workspace_path: record.snapshot.session.workspace.path.clone(),
                 workspace_icon: record.snapshot.session.workspace.icon.clone(),
@@ -428,6 +429,7 @@ impl SessionStoreState {
                         monitoring_since: own
                             .and_then(|record| record.snapshot.session.monitoring_since),
                         needs_intervention: own.is_some_and(needs_intervention),
+                        waiting: own.map(waiting).unwrap_or_default(),
                     }
                 },
             )
@@ -521,6 +523,7 @@ impl SessionStoreState {
             working_since: work.and_then(|work| work.working_since),
             monitoring_since: session.monitoring_since,
             needs_intervention: needs_intervention(record),
+            waiting: waiting(record),
             acted_at,
         }
     }
@@ -604,8 +607,12 @@ fn worked_span(turn: &Turn) -> Option<u64> {
 /// the same pending readings the Sidebar's Standing counts, but this Session's
 /// alone, without its Subagents'.
 pub(super) fn needs_intervention(record: &SessionRecord) -> bool {
-    let inputs = &record.summary.standing_inputs;
-    !inputs.pending_approvals.is_empty() || !inputs.pending_questionnaires.is_empty()
+    !waiting(record).is_empty()
+}
+
+/// What waits in a Session's own Transcript, by kind, without its Subagents'.
+fn waiting(record: &SessionRecord) -> Waiting {
+    record.summary.standing_inputs.waiting_of_its_own()
 }
 
 impl SubagentTreePublisher {
@@ -690,10 +697,13 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
             model: after.top_level.model.clone(),
         });
     }
-    if before.top_level.needs_intervention != after.top_level.needs_intervention {
+    if before.top_level.needs_intervention != after.top_level.needs_intervention
+        || before.top_level.waiting != after.top_level.waiting
+    {
         changes.push(SubagentTreeChange::NeedsInterventionChanged {
             session_id: after.top_level.session_id,
             needs_intervention: after.top_level.needs_intervention,
+            waiting: after.top_level.waiting,
         });
     }
     // A Session leaving takes the Subagents beneath it along, and joins
@@ -800,10 +810,13 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
                 monitoring_since: entry.monitoring_since,
             });
         }
-        if previous.needs_intervention != entry.needs_intervention {
+        if previous.needs_intervention != entry.needs_intervention
+            || previous.waiting != entry.waiting
+        {
             changes.push(SubagentTreeChange::NeedsInterventionChanged {
                 session_id: entry.session_id,
                 needs_intervention: entry.needs_intervention,
+                waiting: entry.waiting,
             });
         }
     }
@@ -908,6 +921,7 @@ mod tests {
             working_since: Some(SessionTimestamp(1_000)),
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
         }
     }
 
@@ -921,6 +935,7 @@ mod tests {
             working_since: Some(SessionTimestamp(500)),
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             sidekick: false,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,
@@ -973,6 +988,7 @@ mod tests {
                 SubagentTreeChange::NeedsInterventionChanged {
                     session_id: top,
                     needs_intervention: true,
+                    waiting: Default::default(),
                 },
                 SubagentTreeChange::SubagentRetitled {
                     session_id: child,
@@ -993,6 +1009,7 @@ mod tests {
                 SubagentTreeChange::NeedsInterventionChanged {
                     session_id: child,
                     needs_intervention: true,
+                    waiting: Default::default(),
                 },
                 SubagentTreeChange::SubagentSpawned {
                     entry: entry(grandchild, child, 0),
@@ -1021,8 +1038,59 @@ mod tests {
             working_since: Some(SessionTimestamp(1_000)),
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             acted_at: SessionTimestamp(acted_at),
         }
+    }
+
+    #[test]
+    fn what_waits_changing_kind_is_announced_though_something_waited_all_along() {
+        let top = SessionId::new();
+        let child = SessionId::new();
+        let approval = Waiting {
+            approvals: 1,
+            questionnaires: 0,
+        };
+        let both = Waiting {
+            approvals: 1,
+            questionnaires: 1,
+        };
+        let mut approving = entry(child, top, 0);
+        approving.needs_intervention = true;
+        approving.waiting = approval;
+        let mut asking_too = approving.clone();
+        asking_too.waiting = both;
+        let mut top_approving = top_level(top, "Delegate");
+        top_approving.needs_intervention = true;
+        top_approving.waiting = approval;
+        let mut top_asking_too = top_approving.clone();
+        top_asking_too.waiting = both;
+        let before = SubagentTree {
+            top_level: top_approving,
+            subagents: vec![approving],
+            sessions: Vec::new(),
+        };
+        let after = SubagentTree {
+            top_level: top_asking_too,
+            subagents: vec![asking_too],
+            sessions: Vec::new(),
+        };
+
+        assert_eq!(
+            tree_changes(&before, &after),
+            Some(vec![
+                SubagentTreeChange::NeedsInterventionChanged {
+                    session_id: top,
+                    needs_intervention: true,
+                    waiting: both,
+                },
+                SubagentTreeChange::NeedsInterventionChanged {
+                    session_id: child,
+                    needs_intervention: true,
+                    waiting: both,
+                },
+            ])
+        );
     }
 
     #[test]

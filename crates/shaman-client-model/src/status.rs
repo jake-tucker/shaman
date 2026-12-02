@@ -26,7 +26,7 @@ impl StatusRole {
     /// info, Needs Intervention warning, Failed error and Done success.
     pub const fn of_standing(standing: SessionStanding) -> Self {
         match standing {
-            SessionStanding::NeedsIntervention => Self::Warning,
+            SessionStanding::NeedsIntervention(_) => Self::Warning,
             SessionStanding::Working | SessionStanding::Monitoring => Self::Info,
             SessionStanding::Failed => Self::Error,
             SessionStanding::Done => Self::Success,
@@ -108,12 +108,13 @@ impl WorkStanding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shaman_protocol::Waiting;
 
     #[test]
     fn a_standing_takes_the_role_the_glossary_gives_it() {
         assert_eq!(
             [
-                SessionStanding::NeedsIntervention,
+                SessionStanding::NeedsIntervention(Waiting::default()),
                 SessionStanding::Working,
                 SessionStanding::Failed,
                 SessionStanding::Monitoring,

@@ -19,7 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
-    SubagentTreeSession,
+    SubagentTreeSession, Waiting,
 };
 use crate::theme::Theme;
 use shaman_client_model::providers::name_without_catalog;
@@ -240,7 +240,7 @@ fn subagent_row(
                         .then(|| outcome_word(subagent.status).map(|word| (word, marker_style)))
                         .flatten(),
                     right: (!subagent.unanswered)
-                        .then(|| right_slot(subagent.needs_intervention, time, theme))
+                        .then(|| right_slot(subagent.waits(), time, theme))
                         .flatten(),
                 },
                 width,
@@ -292,7 +292,7 @@ fn top_level_row(
             worked_ms: top_level.worked_ms,
             working_since: top_level.own_working_since,
             monitoring: top_level.monitoring_since.is_some(),
-            needs_intervention: top_level.needs_intervention,
+            waiting: top_level.waits(),
             subagents_unshown: false,
             silent: None,
         },
@@ -350,7 +350,7 @@ fn session_row(
             worked_ms: session.worked_ms,
             working_since: session.working_since,
             monitoring: session.monitoring_since.is_some(),
-            needs_intervention: session.needs_intervention,
+            waiting: session.waits(),
             subagents_unshown: session.subagents_unshown,
             silent,
         },
@@ -392,7 +392,9 @@ struct SessionParts<'a> {
     /// When the work the Session itself does now began, while it does any.
     working_since: Option<SessionTimestamp>,
     monitoring: bool,
-    needs_intervention: bool,
+    /// What waits on the reader in the Session's own Transcript, where
+    /// anything does.
+    waiting: Option<Waiting>,
     /// Whether some of the Subagents beneath it are not shown.
     subagents_unshown: bool,
     /// Why nothing of its work is current, where nothing is.
@@ -489,7 +491,7 @@ fn session_lines(
                 outcome: parts.status.and_then(|status| {
                     Some((outcome_word(status)?, subagent_marker(status, theme).1))
                 }),
-                right: right_slot(parts.needs_intervention, time, theme),
+                right: right_slot(parts.waiting, time, theme),
             },
             width,
             context,
@@ -797,16 +799,15 @@ fn ticking(since: SessionTimestamp, now: SessionTimestamp) -> String {
 
 /// An entry's right slot, the space that holds it off the text before it
 /// included: its time, unless its own Session waits on an Intervention,
-/// which it then says in the time's place.
+/// which it then says in the time's place in the words for what waits.
 fn right_slot(
-    needs_intervention: bool,
+    waiting: Option<Waiting>,
     time: Option<String>,
     theme: &Theme,
 ) -> Option<(String, Style)> {
-    if needs_intervention {
-        Some((" Needs intervention".to_owned(), theme.feedback.warning))
-    } else {
-        time.map(|time| (format!(" {time}"), theme.text.subdued))
+    match waiting {
+        Some(waiting) => Some((format!(" {}", waiting.words()), theme.feedback.warning)),
+        None => time.map(|time| (format!(" {time}"), theme.text.subdued)),
     }
 }
 

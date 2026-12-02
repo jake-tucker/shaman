@@ -9,9 +9,9 @@ use std::{
 
 use shaman_protocol::{
     ApprovalId, Author, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision,
-    CheckoutSummary, LatestTurnStatus, RemoteSession, RepositoryId, Session, SessionListItem,
-    SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability, TurnStatus,
-    UnreadableSessionSummary, Workspace, WorkspaceId, WorkspacePaths,
+    CheckoutSummary, LatestTurnStatus, QuestionnaireId, RemoteSession, RepositoryId, Session,
+    SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
+    TurnStatus, UnreadableSessionSummary, Waiting, Workspace, WorkspaceId, WorkspacePaths,
 };
 
 use super::*;
@@ -270,8 +270,13 @@ fn the_right_slot_reads_the_standing_and_otherwise_when_the_session_last_moved()
     working.session.working_since = Some(since);
     let mut monitoring = recent("Monitoring", 2);
     monitoring.session.monitoring_since = Some(since);
+    let mut approving = recent("Approving", 3);
+    approving.standing_inputs.pending_approvals = vec![ApprovalId::new(), ApprovalId::new()];
     let mut asking = recent("Asking", 3);
-    asking.standing_inputs.pending_approvals = vec![ApprovalId::new()];
+    asking.standing_inputs.pending_questionnaires = vec![QuestionnaireId::new()];
+    let mut both = recent("Both", 3);
+    both.standing_inputs.pending_approvals = vec![ApprovalId::new()];
+    both.standing_inputs.pending_questionnaires = vec![QuestionnaireId::new()];
     let mut failed = recent("Failed", 4);
     failed.standing_inputs.latest_turn = Some(LatestTurnStatus {
         status: TurnStatus::Failed,
@@ -286,7 +291,9 @@ fn the_right_slot_reads_the_standing_and_otherwise_when_the_session_last_moved()
 
     let listing = read(&[remote(
         "desk",
-        vec![working, monitoring, asking, failed, done, quiet],
+        vec![
+            working, monitoring, approving, asking, both, failed, done, quiet,
+        ],
     )]);
     let read = |title: &str| {
         let row = listing
@@ -319,13 +326,17 @@ fn the_right_slot_reads_the_standing_and_otherwise_when_the_session_last_moved()
             }
         )
     );
-    assert_eq!(
-        read("Asking"),
-        (
-            Some(Standing::NeedsIntervention),
-            said("Needs intervention")
-        )
-    );
+    for (title, words) in [
+        ("Approving", "Needs approval"),
+        ("Asking", "Needs an answer"),
+        ("Both", "Needs you"),
+    ] {
+        assert_eq!(
+            read(title),
+            (Some(Standing::NeedsIntervention), said(words)),
+            "{title}"
+        );
+    }
     assert_eq!(read("Failed"), (Some(Standing::Failed), said("Failed")));
     assert_eq!(read("Done"), (Some(Standing::Done), said("Done")));
     assert_eq!(read("Quiet"), (None, Slot::Moved { at: instant(moved) }));
@@ -335,7 +346,7 @@ fn the_right_slot_reads_the_standing_and_otherwise_when_the_session_last_moved()
 fn every_standing_crosses_as_its_own() {
     for (standing, crossed) in [
         (
-            SessionStanding::NeedsIntervention,
+            SessionStanding::NeedsIntervention(Waiting::default()),
             Standing::NeedsIntervention,
         ),
         (SessionStanding::Working, Standing::Working),

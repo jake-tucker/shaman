@@ -401,7 +401,7 @@ fn line(window: &Window, kit: &Kit) -> El {
 }
 
 /// Key, icon glyph, visible wording, and accessible label for the composer line's dismissed-Intervention way back.
-/// When both Approvals and Questionnaires are pending, reports the combined count and matches the oldest Intervention
+/// When both Approvals and Questionnaires are pending, counts each kind and matches the oldest Intervention
 /// that `⌘I` / `Ctrl+I` (or pressing the way back) will open first.
 fn intervention_way_back(window: &Window) -> Option<(&'static str, char, String, String)> {
     let pending = window.model.pending_interventions();
@@ -423,8 +423,13 @@ fn intervention_way_back(window: &Window) -> Option<(&'static str, char, String,
             crate::questionnaire::way_back_label(q, platform),
         ),
         (a, q) => {
-            let total = a + q;
             let chord = crate::approval::intervention_chord_label(platform);
+            let approvals = if a == 1 { "approval" } else { "approvals" };
+            let questionnaires = if q == 1 {
+                "questionnaire"
+            } else {
+                "questionnaires"
+            };
             let (key, glyph) = match oldest {
                 shaman_client_model::approval::InterventionId::Approval(_) => {
                     (APPROVAL_WAY_BACK_KEY, shaman_icons::activity::APPROVAL)
@@ -437,8 +442,8 @@ fn intervention_way_back(window: &Window) -> Option<(&'static str, char, String,
             (
                 key,
                 glyph,
-                format!("{total} interventions pending · Press {chord} to open"),
-                format!("Open pending interventions ({chord})"),
+                format!("{a} {approvals}, {q} {questionnaires} pending · Press {chord} to open"),
+                format!("Open pending {approvals} and {questionnaires} ({chord})"),
             )
         }
     })

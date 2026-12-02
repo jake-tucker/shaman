@@ -26,6 +26,7 @@ fn top_level(session_id: SessionId) -> SubagentTreeTopLevel {
         worked_ms: Some(192_000),
         own_working_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         sidekick: false,
         workspace_path: std::path::PathBuf::from("shaman"),
         workspace_icon: None,
@@ -55,6 +56,7 @@ fn entry(
         working_since: (status == ActivityStatus::Active).then_some(SessionTimestamp(100_000)),
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
     }
 }
 
@@ -132,9 +134,21 @@ fn an_entry_reads_as_the_sections_does() {
     monitoring.monitoring_since = Some(SessionTimestamp(5_000));
     let mut waiting = entry("Asker", top, 3, ActivityStatus::Active);
     waiting.needs_intervention = true;
+    let mut approving = entry("Approver", top, 4, ActivityStatus::Active);
+    approving.needs_intervention = true;
+    approving.waiting = Waiting {
+        approvals: 2,
+        questionnaires: 0,
+    };
     let state = read(tree(
         top,
-        vec![failed.clone(), working.clone(), monitoring.clone(), waiting],
+        vec![
+            failed.clone(),
+            working.clone(),
+            monitoring.clone(),
+            waiting,
+            approving,
+        ],
     ));
     let sheet = sheet(&state, REMOTE, top, &Pairings::default());
     let row = |name: &str| {
@@ -182,9 +196,17 @@ fn an_entry_reads_as_the_sections_does() {
     assert_eq!(
         waiting.trailing.as_deref(),
         Some("Needs you"),
-        "what it waits on is not known where no Session above it is open"
+        "what it waits on is not known where neither its Server nor a Session above it says"
     );
     assert!(waiting.needs_you);
+
+    let approving = row("Approver");
+    assert_eq!(
+        approving.trailing.as_deref(),
+        Some("Needs approval"),
+        "its Server says what it waits on, though no Session above it is open"
+    );
+    assert!(approving.needs_you);
 }
 
 #[test]
@@ -200,7 +222,7 @@ fn an_entry_waiting_on_the_reader_says_what_it_waits_on_as_a_session_open_above_
         top,
         vec![approving.clone(), asking.clone(), both.clone()],
     ));
-    let owed = |approvals, questionnaires| intervention::Owed {
+    let owed = |approvals, questionnaires| Waiting {
         approvals,
         questionnaires,
     };
@@ -247,7 +269,11 @@ fn an_entry_waiting_on_the_reader_says_what_it_waits_on_as_a_session_open_above_
         .iter()
         .find(|row| row.title == "Grepper's task")
         .expect("Grepper's entry");
-    assert_eq!(grepper.trailing.as_deref(), Some("Needs you"));
+    assert_eq!(
+        grepper.trailing.as_deref(),
+        Some("Needs an answer"),
+        "two Questionnaires are still only Questionnaires"
+    );
 }
 
 #[test]
@@ -826,6 +852,7 @@ fn hand_in(
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(acted_at),
     }
 }

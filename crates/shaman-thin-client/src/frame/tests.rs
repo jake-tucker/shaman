@@ -821,7 +821,7 @@ fn a_subagents_intervention_presents_no_sheet_and_the_bar_names_it_with_review_p
         }
     );
     assert_eq!(said(0, 1).words, "Explorer needs an answer");
-    assert_eq!(said(2, 0).words, "Explorer needs you");
+    assert_eq!(said(2, 0).words, "Explorer needs approval");
     assert_eq!(said(1, 1).words, "Explorer needs you");
 
     // Answered, the bar is the work's again.

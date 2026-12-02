@@ -13,7 +13,9 @@ use shaman_protocol::{
     SessionSnapshot, SessionStatus, SessionSummary, SessionTimestamp, SettingsSnapshot,
     SourceControlAvailability, TranscriptItem, Turn, TurnId, TurnStatus, Workspace,
 };
-use shaman_protocol::{ApprovalId, LatestTurnStatus, SessionStanding, UnreadableSessionSummary};
+use shaman_protocol::{
+    ApprovalId, LatestTurnStatus, QuestionnaireId, SessionStanding, UnreadableSessionSummary,
+};
 
 use crate::model::moment;
 use crate::window::Window;
@@ -105,11 +107,14 @@ pub(crate) fn standing(
         })
     };
     match standing {
-        SessionStanding::NeedsIntervention => {
-            summary
-                .standing_inputs
-                .pending_approvals
-                .push(ApprovalId::new());
+        SessionStanding::NeedsIntervention(waiting) => {
+            let inputs = &mut summary.standing_inputs;
+            for _ in 0..waiting.approvals {
+                inputs.pending_approvals.push(ApprovalId::new());
+            }
+            for _ in 0..waiting.questionnaires {
+                inputs.pending_questionnaires.push(QuestionnaireId::new());
+            }
         }
         SessionStanding::Working => {
             summary.session.working_since = Some(before(now, 4 * MINUTE + 12_000))
@@ -1032,6 +1037,7 @@ pub(crate) fn tree_top_level(
         own_working_since: (status == Some(ActivityStatus::Active))
             .then_some(SessionTimestamp(1_000)),
         needs_intervention: false,
+        waiting: Default::default(),
         sidekick,
         workspace_path: session.workspace.path.clone(),
         workspace_icon: None,
@@ -1065,6 +1071,7 @@ pub(crate) fn tree_entry(
         working_since: (status == ActivityStatus::Active).then_some(SessionTimestamp(2_000)),
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
     }
 }
 
@@ -1095,6 +1102,7 @@ pub(crate) fn tree_session(
         working_since: (status == Some(ActivityStatus::Active)).then_some(SessionTimestamp(2_000)),
         monitoring_since: None,
         needs_intervention,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(5_000),
     }
 }

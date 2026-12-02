@@ -1270,6 +1270,7 @@ fn a_sidekicks_tree_carries_the_sessions_it_has_a_hand_in_and_every_other_tree_i
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(1_700),
     };
     let snapshot = SubagentTreeSnapshot {
@@ -1283,6 +1284,7 @@ fn a_sidekicks_tree_carries_the_sessions_it_has_a_hand_in_and_every_other_tree_i
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,
+            waiting: Default::default(),
             sidekick: true,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,
@@ -1429,6 +1431,7 @@ fn a_trees_session_and_subagent_on_a_remote_name_its_key_beside_its_name() {
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
         acted_at: SessionTimestamp(1_700),
     };
     let entry = SubagentTreeEntry {
@@ -1446,6 +1449,7 @@ fn a_trees_session_and_subagent_on_a_remote_name_its_key_beside_its_name() {
         working_since: None,
         monitoring_since: None,
         needs_intervention: false,
+        waiting: Default::default(),
     };
     for (kind, mut encoded) in [
         (

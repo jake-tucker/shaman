@@ -13,7 +13,7 @@ use shaman_protocol::{
     Activity, ActivityId, Approval, ApprovalId, ApprovalOutcome, ApprovalSubject, CommandAction,
     Decision, FileChangeDiffs, FileDiff, GroupPosture, Prompt, PromptDelivery, PromptId,
     PromptStatus, SessionReference, SessionRevision, SessionSnapshot, SessionStanding,
-    SessionTimestamp, TurnStatus,
+    SessionTimestamp, TurnStatus, Waiting,
 };
 
 use super::*;
@@ -936,7 +936,10 @@ fn another_sessions_approval_marks_its_sidebar_row_and_nothing_else_in_the_windo
     let open_item = fixtures::listed_at(&open_s, "Open session", now);
     let other_item = fixtures::standing(
         fixtures::listed_at(&other_s, "Other session", now),
-        SessionStanding::NeedsIntervention,
+        SessionStanding::NeedsIntervention(Waiting {
+            approvals: 1,
+            questionnaires: 0,
+        }),
         now,
     );
     hand(
@@ -963,17 +966,17 @@ fn another_sessions_approval_marks_its_sidebar_row_and_nothing_else_in_the_windo
     );
     rt.frame(0.0);
 
-    // Other Session's Sidebar row is marked with Needs intervention (both its visible slot and accessible name).
+    // Other Session's Sidebar row says it needs approval (both its visible slot and accessible name).
     let other_row_key = crate::sessions::key_of(&other_ref);
     let other_row = element(&rt, &other_row_key);
     assert_eq!(
         other_row.label.as_deref(),
-        Some("Other session, needs intervention")
+        Some("Other session, needs approval")
     );
     let other_row_text = text_of(&rt, &other_row_key);
     assert!(
-        other_row_text.contains("Needs intervention"),
-        "other Session's Sidebar row says Needs intervention: {other_row_text}"
+        other_row_text.contains("Needs approval"),
+        "other Session's Sidebar row says Needs approval: {other_row_text}"
     );
 
     // Nothing else in the window reflects the other Session's Approval.

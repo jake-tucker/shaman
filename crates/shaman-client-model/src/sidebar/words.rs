@@ -84,12 +84,12 @@ pub struct StandingPresentation {
 
 /// How a Session in `standing` is presented.
 ///
-/// Viewed suppresses settled outcomes already seen by any Client. Approval and
-/// Input remain tied to the reserved Needs Intervention variant under issue #168
-/// (<https://github.com/jake-tucker/shaman/issues/168>).
+/// Viewed suppresses settled outcomes already seen by any Client. Needs
+/// Intervention is one Standing whose word says what waits: "Needs approval",
+/// "Needs an answer", or "Needs you".
 pub const fn standing_presentation(standing: SessionStanding) -> StandingPresentation {
     let (word, counts) = match standing {
-        SessionStanding::NeedsIntervention => ("Needs intervention", None),
+        SessionStanding::NeedsIntervention(waiting) => (waiting.words(), None),
         SessionStanding::Working => ("Working", Some(Counted::Working)),
         SessionStanding::Failed => ("Failed", None),
         SessionStanding::Monitoring => ("Monitoring", Some(Counted::Monitoring)),
@@ -289,17 +289,23 @@ pub fn row_name(title: &str, says: RowSays<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shaman_protocol::Waiting;
 
     const MINUTE: u64 = 60_000;
 
     #[test]
     fn each_standing_is_presented_in_its_feedback_with_its_word() {
+        let waiting = |approvals, questionnaires| {
+            SessionStanding::NeedsIntervention(Waiting {
+                approvals,
+                questionnaires,
+            })
+        };
         for (standing, feedback, word) in [
-            (
-                SessionStanding::NeedsIntervention,
-                StatusRole::Warning,
-                "Needs intervention",
-            ),
+            (waiting(2, 0), StatusRole::Warning, "Needs approval"),
+            (waiting(0, 1), StatusRole::Warning, "Needs an answer"),
+            (waiting(1, 3), StatusRole::Warning, "Needs you"),
+            (waiting(0, 0), StatusRole::Warning, "Needs you"),
             (SessionStanding::Working, StatusRole::Info, "Working"),
             (SessionStanding::Failed, StatusRole::Error, "Failed"),
             (SessionStanding::Monitoring, StatusRole::Info, "Monitoring"),
@@ -362,17 +368,19 @@ mod tests {
 #[cfg(test)]
 mod named {
     use super::*;
+    use shaman_protocol::Waiting;
 
     #[test]
     fn a_rows_name_is_its_title_then_what_it_says_mid_sentence() {
         let standing = |standing, slot| RowSays::Standing { standing, slot };
-        let slot = RightSlot::Word("Needs intervention");
+        let slot = RightSlot::Word("Needs approval");
+        let approving = SessionStanding::NeedsIntervention(Waiting {
+            approvals: 1,
+            questionnaires: 0,
+        });
         assert_eq!(
-            row_name(
-                "Migrate",
-                standing(SessionStanding::NeedsIntervention, &slot)
-            ),
-            "Migrate, needs intervention"
+            row_name("Migrate", standing(approving, &slot)),
+            "Migrate, needs approval"
         );
         let working = RightSlot::Counted {
             word: "Working",

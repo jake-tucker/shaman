@@ -33,16 +33,14 @@ use shaman_client_model::transcript::humanized_duration;
 use shaman_client_model::working::model_named;
 use shaman_protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
-    SubagentTreeSession,
+    SubagentTreeSession, Waiting,
 };
 
 use crate::chords::{list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::diff_sheet;
 use crate::icons;
-use crate::subagent::{
-    NEEDS_INTERVENTION, SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_stop_key,
-};
+use crate::subagent::{SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_stop_key};
 use crate::theme;
 use crate::transcript::mark;
 use crate::whole_window::ServerStanding;
@@ -891,8 +889,9 @@ fn top_level_row(
         top.monitoring_since.is_some(),
         now,
     );
-    let needs_intervention =
-        top.needs_intervention && window.model.is_origin_reachable(&reference.origin);
+    let waiting = top
+        .waits()
+        .filter(|_| window.model.is_origin_reachable(&reference.origin));
     let key = entry_key(reference);
     let c = &kit.c;
 
@@ -950,7 +949,7 @@ fn top_level_row(
         top.model.as_ref(),
         top.status,
         false,
-        needs_intervention,
+        waiting,
         time,
         reference,
         kit,
@@ -958,7 +957,7 @@ fn top_level_row(
     content = content.child(detail);
 
     let opens = reference.clone();
-    let label = entry_spoken(&top.title, needs_intervention, None);
+    let label = entry_spoken(&top.title, waiting, None);
     let row_el = selectable_row(
         key,
         label,
@@ -1007,9 +1006,9 @@ fn subagent_row(
             )
         })
         .flatten();
-    let needs_intervention = !subagent.unanswered
-        && subagent.needs_intervention
-        && window.model.is_origin_reachable(&reference.origin);
+    let waiting = subagent
+        .waits()
+        .filter(|_| !subagent.unanswered && window.model.is_origin_reachable(&reference.origin));
     let can_open = reachable && !subagent.unanswered;
     let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
     let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
@@ -1066,7 +1065,7 @@ fn subagent_row(
     {
         line2 = line2.child(text(word).font(kit.ty.small).color(theme::role(kit, role)));
     }
-    if let Some(slot) = right_slot(needs_intervention, time, reference, kit) {
+    if let Some(slot) = right_slot(waiting, time, reference, kit) {
         line2 = line2.child(slot);
     }
 
@@ -1079,7 +1078,7 @@ fn subagent_row(
 
     let label = entry_spoken(
         &title_str,
-        needs_intervention,
+        waiting,
         subagent.unanswered.then_some(NOT_ANSWERING),
     );
     let stop_target =
@@ -1141,9 +1140,9 @@ fn session_row(
             )
         })
         .flatten();
-    let needs_intervention = silent.is_none()
-        && session.needs_intervention
-        && window.model.is_origin_reachable(&reference.origin);
+    let waiting = session
+        .waits()
+        .filter(|_| silent.is_none() && window.model.is_origin_reachable(&reference.origin));
     let can_open = reachable && silent.is_none();
     let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
     let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
@@ -1237,7 +1236,7 @@ fn session_row(
             session.model.as_ref(),
             session.status,
             session.subagents_unshown,
-            needs_intervention,
+            waiting,
             time,
             reference,
             kit,
@@ -1252,7 +1251,7 @@ fn session_row(
         .child(line2)
         .child(line3);
 
-    let label = entry_spoken(&title_str, needs_intervention, silent);
+    let label = entry_spoken(&title_str, waiting, silent);
     let stop_target = offers_stop.then(|| (reference.clone(), title_str, stop_disabled));
     let row_el = selectable_row(
         key,
@@ -1278,7 +1277,7 @@ fn session_detail_line(
     model: Option<&ModelId>,
     status: Option<ActivityStatus>,
     subagents_unshown: bool,
-    needs_intervention: bool,
+    waiting: Option<Waiting>,
     time: Option<String>,
     reference: &SessionReference,
     kit: &Kit,
@@ -1317,7 +1316,7 @@ fn session_detail_line(
     if let Some((word, role)) = status.and_then(outcome_word) {
         line = line.child(text(word).font(kit.ty.small).color(theme::role(kit, role)));
     }
-    if let Some(slot) = right_slot(needs_intervention, time, reference, kit) {
+    if let Some(slot) = right_slot(waiting, time, reference, kit) {
         line = line.child(slot);
     }
     line
@@ -1396,14 +1395,14 @@ fn selectable_row(
 }
 
 fn right_slot(
-    needs_intervention: bool,
+    waiting: Option<Waiting>,
     time: Option<String>,
     reference: &SessionReference,
     kit: &Kit,
 ) -> Option<El> {
-    if needs_intervention {
+    if let Some(waiting) = waiting {
         return Some(
-            text(NEEDS_INTERVENTION)
+            text(waiting.words())
                 .key(intervention_key(reference))
                 .font(kit.ty.small)
                 .color(theme::role(kit, StatusRole::Warning)),
@@ -1439,17 +1438,16 @@ fn work_time(
     }
 }
 
-fn entry_spoken(title: &str, needs_intervention: bool, silent: Option<&str>) -> String {
+fn entry_spoken(title: &str, waiting: Option<Waiting>, silent: Option<&str>) -> String {
     if let Some(silent) = silent {
         if title.is_empty() || title == silent {
             return silent.to_owned();
         }
         return format!("{title}, {silent}");
     }
-    if needs_intervention {
-        format!("{title}, {NEEDS_INTERVENTION}")
-    } else {
-        title.to_owned()
+    match waiting {
+        Some(waiting) => format!("{title}, {}", waiting.words()),
+        None => title.to_owned(),
     }
 }
 
