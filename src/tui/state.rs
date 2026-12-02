@@ -9966,6 +9966,13 @@ impl Application {
             // change: a thumbnail's click target reaches it, and it does
             // nothing yet.
             SemanticCommandId::AttachmentOpen => Ok(ApplicationTransition::Continue),
+            // The desktop app's Providers tab answers these; the settings panel's
+            // Providers tab here offers none of them yet, so they do nothing.
+            SemanticCommandId::SettingsProviderToggle
+            | SemanticCommandId::SettingsProvidersRecheck
+            | SemanticCommandId::SettingsProvidersCheckUpdates => {
+                Ok(ApplicationTransition::Continue)
+            }
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {
                     return Ok(ApplicationTransition::Continue);

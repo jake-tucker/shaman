@@ -529,6 +529,13 @@ pub enum SemanticCommandId {
     /// Steps the keys back out of a Provider's own Settings onto the list of
     /// Providers they were stepped into from.
     SettingsProviderLeave,
+    /// Turns the Provider in focus on, or off where it is on.
+    SettingsProviderToggle,
+    /// Has the Server look at every Provider's Availability again.
+    SettingsProvidersRecheck,
+    /// Has the Server read what the ACP Registry offers now, which an
+    /// installed Provider's update is judged by.
+    SettingsProvidersCheckUpdates,
     SettingsValueCycle,
     /// Steps the focused setting to its previous value, stopping at the first.
     SettingsValuePrevious,
@@ -953,6 +960,9 @@ impl SemanticCommandId {
             Self::SettingsTabNext => "settings.tab.next",
             Self::SettingsRowOpen => "settings.row.open",
             Self::SettingsProviderLeave => "settings.provider.leave",
+            Self::SettingsProviderToggle => "settings.provider.toggle",
+            Self::SettingsProvidersRecheck => "settings.providers.recheck",
+            Self::SettingsProvidersCheckUpdates => "settings.providers.updates.check",
             Self::SettingsValueCycle => "settings.value.cycle",
             Self::SettingsValuePrevious => "settings.value.previous",
             Self::SettingsValueNext => "settings.value.next",

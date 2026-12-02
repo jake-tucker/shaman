@@ -11,9 +11,10 @@
 //! values stay with the form that edits a definition by hand.
 
 use shaman_protocol::{
-    AcpPermissions, AcpProviderPin, EffectiveSettings, NATIVE_PROVIDER_IDS, ProviderCatalogStatus,
-    ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind, ProviderSource,
-    SettingMutation, settings::provider_enablement,
+    AcpPermissions, AcpProviderPin, ApprovalPosture, EffectiveSettings, NATIVE_PROVIDER_IDS,
+    ProviderCatalogStatus, ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind,
+    ProviderSource, RegistryInstall, RegistryUpdate, SettingMutation,
+    settings::{SCHEMA, SettingDescriptor, keys, provider_enablement, provider_settings},
 };
 
 /// The group of a Providers list an entry stands in.
@@ -238,6 +239,24 @@ pub fn availability_words(status: &ProviderCatalogStatus) -> AvailabilityWords {
     }
 }
 
+/// How `entry`'s Availability reads as a surface shows it now: off where it
+/// is off as shown (a change of its Enablement may not have reached the
+/// inventory yet), being checked while every Provider is, else as the
+/// inventory last found it.
+pub fn shown_availability(
+    entry: &ProviderInventoryEntry,
+    enabled: bool,
+    rechecking: bool,
+) -> AvailabilityWords {
+    if !enabled {
+        availability_words(&ProviderCatalogStatus::Disabled)
+    } else if rechecking {
+        availability_words(&ProviderCatalogStatus::Refreshing)
+    } else {
+        availability_words(&entry.availability)
+    }
+}
+
 /// `text` with the Markdown backticks a Provider's own words may carry taken
 /// out, and its ends trimmed.
 pub fn plain_text(text: &str) -> String {
@@ -372,12 +391,17 @@ pub struct Removal {
 pub const REMOVAL_KEEPS_SESSIONS: &str = "Past sessions that used it stay readable.";
 
 impl Removal {
+    /// What runs in its place once it is removed, where anything does.
+    pub fn reverts_note(&self) -> Option<String> {
+        self.reverts_to
+            .as_ref()
+            .map(|reverts_to| format!("Once it's removed, Shaman runs it from {reverts_to}."))
+    }
+
     /// The confirmation's lines under its question.
     pub fn notes(&self) -> Vec<String> {
         let mut notes = vec![REMOVAL_KEEPS_SESSIONS.to_owned()];
-        if let Some(reverts_to) = &self.reverts_to {
-            notes.push(format!("Shaman then runs it from {reverts_to}."));
-        }
+        notes.extend(self.reverts_note());
         notes
     }
 }
@@ -400,6 +424,99 @@ pub fn removal(entry: &ProviderInventoryEntry) -> Option<Removal> {
         ProviderSource::Manual | ProviderSource::Native => None,
     });
     Some(Removal { kind, reverts_to })
+}
+
+/// How what is installed of a Provider from the ACP Registry was checked: a
+/// `binary` archive by its published checksum, where one was, and a package
+/// by the toolchain fetching it.
+pub fn integrity_words(install: &RegistryInstall) -> &'static str {
+    match install.checksum_verified {
+        Some(true) => "Checksum verified",
+        Some(false) => "Checksum not published",
+        None => "Fetched by its toolchain",
+    }
+}
+
+/// What an update from the ACP Registry did, as the note it leaves: the
+/// version it updated to, or that there was nothing newer, with what drained
+/// where Sessions were Working on it either way.
+pub fn update_words(update: &RegistryUpdate) -> String {
+    let done = if update.changed {
+        format!("Updated to v{}.", update.install.version)
+    } else {
+        format!("Already up to date at v{}.", update.install.version)
+    };
+    match draining_note(update.draining_sessions) {
+        Some(draining) => format!("{done} {draining}"),
+        None => done,
+    }
+}
+
+/// The note an update the Server refused leaves, `message` saying why.
+pub fn update_failed_words(message: &str) -> String {
+    format!("Couldn't update. {message}")
+}
+
+/// The footer's note after a check for updates: none where the ACP Registry
+/// answered afresh, and where Shaman could only offer what it read before,
+/// that it is offline.
+pub fn updates_checked_words(stale: bool) -> Option<&'static str> {
+    stale.then_some("Offline: updates are judged by what the ACP registry offered when last read.")
+}
+
+/// The footer's note where a check for updates failed, `message` saying why.
+pub fn updates_check_failed_words(message: &str) -> String {
+    format!("Couldn't check for updates. {message}")
+}
+
+/// The footer's note where re-checking Availability failed.
+pub fn recheck_failed_words(message: &str) -> String {
+    format!("Couldn't check availability. {message}")
+}
+
+/// What the list says where its Providers could not be read: in place of the
+/// list before any was read, or beneath the one shown, which stays.
+pub fn read_failed_words(message: &str, shown_before: bool) -> String {
+    if shown_before {
+        format!("Couldn't refresh providers. {message}")
+    } else {
+        format!("Couldn't read providers. {message}")
+    }
+}
+
+/// The Settings the Approval Posture of a Native Provider is, in the order
+/// a surface lists them, read off the posture the protocol gives it: none
+/// for an ACP Provider, whose posture is its `provider.<id>.permissions`.
+pub fn approval_posture_settings(provider: &ProviderId) -> Vec<&'static SettingDescriptor> {
+    let Some(posture) = ApprovalPosture::for_provider(
+        provider,
+        Some(ProviderKind::Native),
+        &EffectiveSettings::default(),
+    ) else {
+        return Vec::new();
+    };
+    let keys: &[&str] = match posture {
+        ApprovalPosture::Codex { .. } => &[
+            keys::PROVIDER_CODEX_APPROVAL_POLICY,
+            keys::PROVIDER_CODEX_SANDBOX_MODE,
+        ],
+        ApprovalPosture::Claude { .. } => &[keys::PROVIDER_CLAUDE_PERMISSION_MODE],
+        ApprovalPosture::Copilot { .. } => &[keys::PROVIDER_COPILOT_PERMISSIONS],
+        ApprovalPosture::Acp { .. } | ApprovalPosture::Unknown => &[],
+    };
+    keys.iter()
+        .filter_map(|key| SCHEMA.iter().find(|descriptor| descriptor.key == *key))
+        .collect()
+}
+
+/// Every other Setting configuring a Native Provider, its Enablement and
+/// Approval Posture left out: Codex's "Reasoning summary".
+pub fn other_provider_settings(provider: &ProviderId) -> Vec<&'static SettingDescriptor> {
+    let posture = approval_posture_settings(provider);
+    provider_settings(provider)
+        .into_iter()
+        .filter(|descriptor| !posture.iter().any(|posture| posture.key == descriptor.key))
+        .collect()
 }
 
 /// The note a change to a running Provider leaves where Sessions were
@@ -552,6 +669,77 @@ mod tests {
     }
 
     #[test]
+    fn a_native_providers_posture_is_the_settings_its_approval_posture_names() {
+        let keys = |id: &str| {
+            approval_posture_settings(&ProviderId::new(id))
+                .into_iter()
+                .map(|descriptor| descriptor.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys("codex"),
+            [
+                "provider.codex.approvalPolicy",
+                "provider.codex.sandboxMode"
+            ]
+        );
+        assert_eq!(keys("claude"), ["provider.claude.permissionMode"]);
+        assert_eq!(keys("copilot"), ["provider.copilot.permissions"]);
+        assert!(keys("gemini").is_empty());
+        assert_eq!(
+            other_provider_settings(&ProviderId::new("codex"))
+                .into_iter()
+                .map(|descriptor| descriptor.key)
+                .collect::<Vec<_>>(),
+            ["provider.codex.reasoningSummary"]
+        );
+    }
+
+    #[test]
+    fn availability_shows_off_and_checking_over_what_was_last_found() {
+        let mut copilot = native("copilot");
+        copilot.availability = ProviderCatalogStatus::Failed {
+            message: "boom".to_owned(),
+        };
+        assert_eq!(
+            shown_availability(&copilot, false, true).tone,
+            AvailabilityTone::Off
+        );
+        assert_eq!(
+            shown_availability(&copilot, true, true).tone,
+            AvailabilityTone::Checking
+        );
+        assert_eq!(
+            shown_availability(&copilot, true, false).tone,
+            AvailabilityTone::Failed
+        );
+    }
+
+    #[test]
+    fn an_update_says_whether_it_changed_anything_and_what_drains() {
+        let update = |changed, draining_sessions| RegistryUpdate {
+            install: install("1.5.0", None),
+            changed,
+            draining_sessions,
+        };
+        assert_eq!(update_words(&update(true, 0)), "Updated to v1.5.0.");
+        assert_eq!(
+            update_words(&update(true, 1)),
+            "Updated to v1.5.0. 1 working session finishes its turn on the provider as it was."
+        );
+        assert_eq!(
+            update_words(&update(false, 0)),
+            "Already up to date at v1.5.0."
+        );
+        assert_eq!(
+            integrity_words(&install("1.5.0", None)),
+            "Fetched by its toolchain"
+        );
+        assert!(updates_checked_words(false).is_none());
+        assert!(updates_checked_words(true).is_some());
+    }
+
+    #[test]
     fn a_refusal_reads_as_a_sentence() {
         assert_eq!(
             refusal_sentence(
@@ -612,7 +800,7 @@ mod tests {
             removal.notes(),
             [
                 REMOVAL_KEEPS_SESSIONS.to_owned(),
-                "Shaman then runs it from the registry install (v1.2.0).".to_owned()
+                "Once it's removed, Shaman runs it from the registry install (v1.2.0).".to_owned()
             ]
         );
     }
