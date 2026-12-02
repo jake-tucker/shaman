@@ -57,7 +57,6 @@ use crate::{
         MessageRole, MessageStatus, ModelAttribution, ModelId, Outlook, ProviderId, RouteDecision,
         SessionId, SessionRevision, SessionSnapshot,
     },
-    provider::provider_name,
     theme::Theme,
 };
 
@@ -226,6 +225,16 @@ fn model_name<'a>(
     names
         .and_then(|names| names.catalog.model(names.outlook, Some(provider), model))
         .unwrap_or_else(|| shaman_client_model::working::model_named(model))
+}
+
+/// What the Origin owning the Session calls `provider`: its catalog's name,
+/// else a Native Provider's own name or the identifier, as the shared model
+/// names a Provider no catalog in hand lists.
+fn provider_display_name(names: Option<TranscriptModelNames<'_>>, provider: &ProviderId) -> String {
+    names
+        .and_then(|names| names.catalog.provider(names.outlook, provider))
+        .unwrap_or_else(|| shaman_client_model::providers::name_without_catalog(provider))
+        .to_owned()
 }
 
 pub(super) fn model_display_name(
@@ -1913,7 +1922,11 @@ fn activity_fingerprint(activity: &Activity, step: FoldStep) -> u64 {
         }
         Activity::Status { .. } | Activity::Error { .. } | Activity::ModelCalls { .. } => {}
         Activity::Route { decision, .. } => {
-            decision.sentence(provider_name).hash(&mut hasher);
+            // What the catalog names its Provider moves with the catalog's
+            // revision, which the cache is keyed by beside this.
+            decision
+                .sentence(|provider| provider_display_name(None, provider))
+                .hash(&mut hasher);
             decision.detail().hash(&mut hasher);
         }
         Activity::Reroute { reroute, .. } => reroute.hash(&mut hasher),
@@ -2543,9 +2556,10 @@ fn render_activity_with_model_names(
             None
         }
         Activity::Reroute { reroute, .. } => {
-            let row = reroute.sentence(provider_name, |model| {
-                model_display_name(model_names, &reroute.provider, model)
-            });
+            let row = reroute.sentence(
+                |provider| provider_display_name(model_names, provider),
+                |model| model_display_name(model_names, &reroute.provider, model),
+            );
             push_styled_prefixed_lines(
                 projection,
                 ContentGutter {
@@ -2561,6 +2575,7 @@ fn render_activity_with_model_names(
         Activity::Route { decision, .. } => push_route_row(
             projection,
             decision,
+            model_names,
             step != FoldStep::Expanded,
             theme,
             width,
@@ -4379,6 +4394,7 @@ fn push_agent_message(
 fn push_route_row(
     projection: &mut ActivityProjection<'_>,
     decision: &RouteDecision,
+    model_names: Option<TranscriptModelNames<'_>>,
     folded: bool,
     theme: &Theme,
     width: u16,
@@ -4392,7 +4408,7 @@ fn push_route_row(
         RouteDecision::Fallback { .. } | RouteDecision::Discarded { .. } => theme.feedback.warning,
         _ => theme.text.subdued,
     };
-    let sentence = decision.sentence(provider_name);
+    let sentence = decision.sentence(|provider| provider_display_name(model_names, provider));
     let RouteDecision::Verdict {
         detail: Some(account),
         ..

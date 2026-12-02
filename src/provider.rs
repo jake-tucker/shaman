@@ -120,17 +120,10 @@ impl ProviderModelDiscovery {
     }
 }
 
-/// One built-in Provider as client surfaces present it: its identity, name,
-/// and optional icon. What it can do a Client reads off its Origin's Model
-/// Catalog, as it does for every Provider.
-pub struct BuiltInProvider {
+/// One built-in Provider as the Server names it: its identity and name.
+pub(crate) struct BuiltInProvider {
     pub id: ProviderId,
     pub display_name: String,
-    /// The Nerd Font glyph this Provider uses on icon-enabled client
-    /// surfaces, as the shared Icon crate resolves it for every Client.
-    /// Optional at the generic boundary so a Provider without a suitable
-    /// glyph still has a complete text presentation.
-    pub nerd_font_icon: Option<char>,
 }
 
 /// How long a Provider keeps a Session's Prompt Cache while the Session sits
@@ -295,11 +288,12 @@ pub(crate) fn built_in_environments() -> Vec<ProviderEnvironment> {
         .collect()
 }
 
-/// The built-in Providers as a client lists them, in that same fixed order.
-/// Read off the runtimes themselves, so a surface presenting Providers can
-/// neither miss one the server hosts nor call one a name no runtime answers
-/// to. Built once, because neither the set nor a name changes while Shaman runs.
-pub fn built_in_providers() -> &'static [BuiltInProvider] {
+/// The built-in Providers, in that same fixed order. Read off the runtimes
+/// themselves, so the Server can neither miss one it hosts nor call one a name
+/// no runtime answers to. Built once, because neither the set nor a name
+/// changes while Shaman runs. A Client names a Provider from its Origin's
+/// catalog instead (`shaman_client_model::providers`).
+pub(crate) fn built_in_providers() -> &'static [BuiltInProvider] {
     static PROVIDERS: OnceLock<Vec<BuiltInProvider>> = OnceLock::new();
     PROVIDERS.get_or_init(|| {
         runtimes(None)
@@ -307,7 +301,6 @@ pub fn built_in_providers() -> &'static [BuiltInProvider] {
             .map(|runtime| BuiltInProvider {
                 id: runtime.provider_id(),
                 display_name: runtime.display_name().to_owned(),
-                nerd_font_icon: shaman_icons::provider_glyph(runtime.provider_id().as_str()),
             })
             .collect()
     })

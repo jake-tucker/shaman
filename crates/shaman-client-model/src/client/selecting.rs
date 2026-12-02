@@ -78,7 +78,8 @@ impl ClientModel {
 
     /// What the Provider the composer in view writes to can do, as
     /// [`Self::provider_in_view`] finds it.
-    pub fn capabilities_in_view(&self) -> Option<ProviderCapabilities> {
+    #[cfg(test)]
+    pub(crate) fn capabilities_in_view(&self) -> Option<ProviderCapabilities> {
         let (origin, provider) = self.provider_in_view()?;
         Some(self.model_picker.capabilities_on(&origin, &provider))
     }

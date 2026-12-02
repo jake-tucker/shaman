@@ -2082,6 +2082,60 @@ fn a_reroute_stands_as_a_status_row_naming_both_models_and_the_reason() {
     );
 }
 
+/// An ACP Provider is named as its Origin's catalog names it, never by its
+/// identifier, in the sentences a Transcript tells of it.
+#[test]
+fn a_reroute_names_an_acp_provider_as_its_catalog_does() {
+    let workspace = workspace_dir();
+    let mut snapshot = navigable_session_snapshot(SessionId::new(), workspace.path(), 1);
+    let turn_id = snapshot.turns[0].id;
+    let reroute = Activity::Reroute {
+        id: ActivityId::new(),
+        turn_id,
+        reroute: shaman::protocol::Reroute {
+            provider: ProviderId::new("gemini"),
+            from: Some(ModelId::new("first")),
+            to: ModelId::new("second"),
+            reason: None,
+        },
+    };
+    snapshot.transcript.push(TranscriptItem::Activity {
+        activity_id: reroute.id(),
+    });
+    snapshot.activities.push(reroute);
+    let mut catalog = auto_catalog("First model", "Second model");
+    let gemini = &mut catalog.providers[0];
+    gemini.provider = ProviderId::new("gemini");
+    gemini.display_name = "Gemini CLI".to_owned();
+    gemini.kind = Some(shaman::protocol::ProviderKind::Acp);
+    for model in &mut gemini.models {
+        model.provider = ProviderId::new("gemini");
+    }
+    let mut application = connected_application(workspace.path());
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::ModelCatalog(
+            catalog,
+        )))
+        .expect("cache the Gemini catalog");
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("attach a settled session");
+
+    let words = rendered_application_rows_at(&application, 100, 24)
+        .iter()
+        .flat_map(|row| {
+            row.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        words.contains("Gemini CLI rerouted from First model to Second model"),
+        "{words}"
+    );
+}
+
 #[test]
 fn model_calls_are_absent_across_turns_even_without_an_answer() {
     let workspace = workspace_dir();

@@ -21,8 +21,8 @@ use crate::protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
     SubagentTreeSession,
 };
-use crate::provider::provider_name;
 use crate::theme::Theme;
+use shaman_client_model::providers::name_without_catalog;
 
 use super::super::{
     commands::{SemanticCommandId, SemanticInvocation},
@@ -442,7 +442,8 @@ fn session_lines(
             .flatten(),
         name: origin
             .and_then(|origin| context.catalog_names.provider(origin, provider))
-            .map_or_else(|| provider_name(provider), ToOwned::to_owned),
+            .unwrap_or_else(|| name_without_catalog(provider))
+            .to_owned(),
     });
     let model = parts.model.map(|model| {
         origin
