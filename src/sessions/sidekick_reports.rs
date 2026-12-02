@@ -15,19 +15,12 @@
 //!   in — owed once that Answer is delivered, in the same step that records
 //!   it, so an Answer that never reached the Agent is owed nothing — which is
 //!   reported when it settles;
-//! - the Subagents that Turn set working, while any works on after the
-//!   Turn itself settled: what they come to owe is reported until the whole
-//!   branch the Turn set going has settled;
-//! - and the Watches that work left running — each a Sidekick's where it
-//!   started while a Turn of the Sidekick's worked in its Session, or a
-//!   Subagent such a Turn had set working did — for as long as one is live:
-//!   a Continuation begun in the Watch's Session meanwhile, or that the last
-//!   one's settling wakes, is a Turn of the Sidekick's like the one a Prompt
-//!   of its began, reported as it settles and carrying the work on through
-//!   the Watches it leaves in its turn. Where the last of them in a Session
-//!   ends and no such Continuation comes of it — it woke no one, or settled
-//!   within a Turn someone else began — the Sidekick is told so once, unless
-//!   its own interrupt stopped them.
+//! - and, past that Turn's settling, the branch it set going: the Subagents
+//!   it set working and the Watches that work left running — each a
+//!   Sidekick's where it started while a Turn of the Sidekick's worked in its
+//!   Session, or a Subagent such a Turn had set working did — and the
+//!   Continuations they wake, followed as `followed_work` follows the work
+//!   any Agent set going, the Sidekick being owed its whole branch.
 //!
 //! A Continuation begun in the Session of such a Turn while a Subagent it set
 //! working works on — or the first begun once the last has settled, with no
@@ -48,13 +41,13 @@
 //! else it set going there. Reading, listing, interrupting, settling or
 //! unsettling a Session sets nothing going.
 //!
-//! The rule is written once, here, over what it needs to know of a Server's
-//! Sessions and where it holds the work owed in them (see [`WorkTree`]), and
-//! fed from two places: this Server's own Sessions, followed live through the
-//! store's commits (see [`SessionStoreState::follow_sidekick_reports`]), and
-//! a Remote's, replayed from a reading of it in the order the Remote stamped
-//! what happened there (see `remote_reports`). Where whether a Session still
-//! works is not known, no branch is taken to have settled.
+//! The rule is written once, over what it needs to know of a Server's
+//! Sessions and where it holds the work owed in them (see [`SidekickTree`]),
+//! and fed from two places: this Server's own Sessions, followed live
+//! through the store's commits (see
+//! [`SessionStoreState::follow_sidekick_reports`]), and a Remote's, replayed
+//! from a reading of it in the order the Remote stamped what happened there
+//! (see `remote_reports`).
 //!
 //! All of it is held in memory beside the Session: lost with everything else
 //! held when Shaman stops, so a Turn a restart settles tells no one; gone with
@@ -68,9 +61,9 @@
 //! Nothing here reaches a Transcript: a Report stands in none.
 
 use crate::protocol::{
-    Activity, ActivityId, ActivityStatus, ApprovalOutcome, Outlook, PromptId, PromptStatus,
-    QuestionnaireOutcome, SessionChange, SessionId, SessionReference, SessionSnapshot,
-    SessionTimestamp, Turn, TurnId, TurnStatus,
+    Activity, ActivityId, ApprovalOutcome, Outlook, PromptId, PromptStatus, QuestionnaireOutcome,
+    SessionChange, SessionId, SessionReference, SessionSnapshot, SessionTimestamp, Turn, TurnId,
+    TurnStatus,
 };
 use crate::provider::{
     SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome,
@@ -79,111 +72,45 @@ use crate::session_projection::agent_reading;
 
 use super::{
     SessionStoreState,
-    brokered::{delegating_session, turn_failure},
+    brokered::turn_failure,
+    followed_work::{
+        Followed, WatchEnd, Work, WorkTree, follow_watches, hold_work, is_continuation,
+        let_go_of_settled_branches, recipients_concerned, started_within, subagents_live,
+        turn_began, turns_settled, watch_ended,
+    },
 };
 
 /// One piece of work a Sidekick set going in a Session, of which it is owed
-/// Reports for as long as it lasts.
+/// Reports for as long as it lasts: the Sidekick is its recipient, by its own
+/// Session.
+pub(super) type SidekickWork = Work<SessionId>;
+
+/// A Prompt a Sidekick sent a Session, which no Turn has taken yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct SidekickWork {
+pub(super) struct SentPrompt {
     /// The Sidekick's own Session.
     pub(super) sidekick: SessionId,
-    stage: WorkStage,
+    pub(super) prompt_id: PromptId,
 }
 
-/// How far a piece of a Sidekick's work has gone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WorkStage {
-    /// A Prompt it sent, which no Turn has taken yet.
-    Sent(PromptId),
-    /// A Turn that took a Prompt it sent, or that an Answer it gave went on
-    /// in, still working.
-    Working(TurnId),
-    /// Such a Turn, settled and reported, whose Subagents work on.
-    Delegated(TurnId),
-    /// Subagents its settled Turns set working in the Session are followed
-    /// for the Continuations they wake: they work on — or have settled, the
-    /// Continuation that wakes yet to begin — and a Continuation begun
-    /// meanwhile is the Sidekick's.
-    FollowingSubagents,
-    /// Watches its work left running in the Session, of which one at least
-    /// is live — or may be, where that is not known: a Continuation begun
-    /// meanwhile is the Sidekick's.
-    Watching,
-    /// The last such Watch settled waking the Agent while no Turn was
-    /// active: the Continuation it wakes into is the Sidekick's.
-    Woken,
-}
-
-/// How a Watch ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WatchEnd {
-    /// It settled, waking its Agent.
-    Woke,
-    /// It settled waking no one: stopped, or settling as nothing to tell.
-    Silent,
-    /// It was lost with the Provider process that ran it, as was any wake
-    /// still to come of one settled before.
-    Lost,
-}
-
-impl SidekickWork {
+impl SentPrompt {
     /// The Prompt `prompt_id`, which the Sidekick of `sidekick` sent.
-    pub(super) fn sent(sidekick: SessionId, prompt_id: PromptId) -> Self {
+    pub(super) fn new(sidekick: SessionId, prompt_id: PromptId) -> Self {
         Self {
             sidekick,
-            stage: WorkStage::Sent(prompt_id),
-        }
-    }
-
-    /// The Turn `turn_id`, at work, as the work of the Sidekick of
-    /// `sidekick`.
-    pub(super) fn working(sidekick: SessionId, turn_id: TurnId) -> Self {
-        Self {
-            sidekick,
-            stage: WorkStage::Working(turn_id),
-        }
-    }
-
-    /// Whether this piece of work is a settled Turn's Subagents working
-    /// on.
-    pub(super) fn is_delegated(&self) -> bool {
-        matches!(self.stage, WorkStage::Delegated(_))
-    }
-
-    /// The Turn at work this piece of work is, where it is one.
-    pub(super) fn working_turn(&self) -> Option<TurnId> {
-        match self.stage {
-            WorkStage::Working(turn_id) => Some(turn_id),
-            _ => None,
+            prompt_id,
         }
     }
 }
 
 /// What the rule needs to know of the Sessions of one Server to follow the
-/// work Sidekicks set going in them, and where it holds that work: this
-/// Server's own Sessions as the store holds them, or a Remote's as a reading
-/// of it gives them.
-pub(super) trait WorkTree {
-    /// What the Session `session_id` holds, as far as it is known here: its
-    /// Turns and who opened each, its Prompts, its rows into Subagents.
-    fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot>;
-    /// Whether anything in the subtree of `session_id` works now: `None`
-    /// where that is not known, which never counts as its having settled.
-    fn works_now(&self, session_id: SessionId) -> Option<bool>;
-    /// Whether a Watch the work of the Sidekick of `sidekick` left running
-    /// in `session_id` is live now: `None` where that is not known, which
-    /// never counts as their having ended.
-    fn watches_live(&self, session_id: SessionId, sidekick: SessionId) -> Option<bool>;
-    /// The work Sidekicks set going in `session_id`.
-    fn works(&self, session_id: SessionId) -> &[SidekickWork];
-    fn works_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SidekickWork>>;
-    /// Whether the Sidekick's own Session `sidekick` is held still: nothing
-    /// is owed one that is not, there being no Agent left to tell.
-    fn sidekick_held(&self, sidekick: SessionId) -> bool;
-    /// How many Sessions there are: no line of delegations is longer, so
-    /// every walk through them stops within it.
-    fn bound(&self) -> usize;
+/// work Sidekicks set going in them, and where it holds that work: the work
+/// every recipient's is followed as, and the Prompts Sidekicks sent that no
+/// Turn has taken yet.
+pub(super) trait SidekickTree: WorkTree<SessionId> {
+    /// The Prompts Sidekicks sent `session_id` that no Turn has taken yet.
+    fn sent(&self, session_id: SessionId) -> &[SentPrompt];
+    fn sent_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SentPrompt>>;
 }
 
 /// One thing a Sidekick is owed a Report of, as the rule raises it, for
@@ -224,14 +151,35 @@ impl Owed {
             | Self::WatchesEnded { sidekick, .. } => sidekick,
         }
     }
+
+    /// What the rule following the Sidekicks' work raised, as owed.
+    pub(super) fn all(followed: Vec<Followed<SessionId>>) -> impl Iterator<Item = Self> {
+        followed.into_iter().map(Self::from)
+    }
 }
 
-/// Holds `work` among what Sidekicks set going in a Session, `works`, unless
-/// the same Sidekick already holds that very piece: a Turn it both steered
-/// and answered is one Turn to be told of.
-fn hold_work(works: &mut Vec<SidekickWork>, work: SidekickWork) {
-    if !works.contains(&work) {
-        works.push(work);
+impl From<Followed<SessionId>> for Owed {
+    fn from(followed: Followed<SessionId>) -> Self {
+        match followed {
+            Followed::Settled {
+                recipient,
+                session_id,
+                turn_id,
+            } => Self::Settled {
+                sidekick: recipient,
+                session_id,
+                turn_id,
+            },
+            Followed::WatchesEnded {
+                recipient,
+                session_id,
+                within_another_turn,
+            } => Self::WatchesEnded {
+                sidekick: recipient,
+                session_id,
+                within_another_turn,
+            },
+        }
     }
 }
 
@@ -239,28 +187,25 @@ fn hold_work(works: &mut Vec<SidekickWork>, work: SidekickWork) {
 /// `turn_id`, which took it: a Turn begun for it, or the working Turn its
 /// Agent took it into as a steer. Nothing else moves a Prompt on.
 pub(super) fn take_prompt(
-    tree: &mut impl WorkTree,
+    tree: &mut impl SidekickTree,
     session_id: SessionId,
     prompt_id: PromptId,
     turn_id: TurnId,
 ) {
+    let Some(sent) = tree.sent_mut(session_id) else {
+        return;
+    };
+    let taken = sent
+        .iter()
+        .filter(|sent| sent.prompt_id == prompt_id)
+        .copied()
+        .collect::<Vec<_>>();
+    sent.retain(|sent| sent.prompt_id != prompt_id);
     let Some(works) = tree.works_mut(session_id) else {
         return;
     };
-    let taken = works
-        .iter()
-        .filter(|work| work.stage == WorkStage::Sent(prompt_id))
-        .copied()
-        .collect::<Vec<_>>();
-    for work in taken {
-        works.retain(|held| *held != work);
-        hold_work(
-            works,
-            SidekickWork {
-                sidekick: work.sidekick,
-                stage: WorkStage::Working(turn_id),
-            },
-        );
+    for sent in taken {
+        hold_work(works, SidekickWork::working(sent.sidekick, turn_id));
     }
 }
 
@@ -268,46 +213,38 @@ pub(super) fn take_prompt(
 /// work, an Answer it gave having been delivered to the Agent there — unless
 /// its own Session has gone meanwhile, leaving no one to tell.
 pub(super) fn answer_delivered(
-    tree: &mut impl WorkTree,
+    tree: &mut impl SidekickTree,
     session_id: SessionId,
     sidekick: SessionId,
     turn_id: TurnId,
 ) {
-    if !tree.sidekick_held(sidekick) {
+    if !tree.recipient_held(sidekick) {
         return;
     }
     if let Some(works) = tree.works_mut(session_id) {
-        hold_work(
-            works,
-            SidekickWork {
-                sidekick,
-                stage: WorkStage::Working(turn_id),
-            },
-        );
+        hold_work(works, SidekickWork::working(sidekick, turn_id));
     }
 }
 
 /// Lets go of each Prompt a Sidekick sent `session_id` that no longer waits
 /// for a Turn, none having taken it (see [`take_prompt`]): withdrawn or
 /// failed. It set nothing going, so there is nothing to tell.
-pub(super) fn let_go_of_untaken_prompts(tree: &mut impl WorkTree, session_id: SessionId) {
+pub(super) fn let_go_of_untaken_prompts(tree: &mut impl SidekickTree, session_id: SessionId) {
     let Some(snapshot) = tree.snapshot(session_id) else {
         return;
     };
-    let untaken = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| match work.stage {
-            WorkStage::Sent(prompt_id) => !snapshot
-                .prompts
-                .iter()
-                .any(|prompt| prompt.id == prompt_id && prompt.status == PromptStatus::Pending),
-            _ => false,
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    if let Some(works) = tree.works_mut(session_id) {
-        works.retain(|work| !untaken.contains(work));
+    let untaken =
+        tree.sent(session_id)
+            .iter()
+            .filter(|sent| {
+                !snapshot.prompts.iter().any(|prompt| {
+                    prompt.id == sent.prompt_id && prompt.status == PromptStatus::Pending
+                })
+            })
+            .copied()
+            .collect::<Vec<_>>();
+    if let Some(sent) = tree.sent_mut(session_id) {
+        sent.retain(|sent| !untaken.contains(sent));
     }
 }
 
@@ -317,7 +254,7 @@ pub(super) fn let_go_of_untaken_prompts(tree: &mut impl WorkTree, session_id: Se
 /// Turn of the Sidekick's, or anywhere beneath a Subagent such a Turn had set
 /// working at that moment, while that Turn works or its branch works on.
 pub(super) fn intervention_asked(
-    tree: &impl WorkTree,
+    tree: &impl SidekickTree,
     session_id: SessionId,
     turn_id: TurnId,
     activity_id: ActivityId,
@@ -325,7 +262,7 @@ pub(super) fn intervention_asked(
     at: Option<SessionTimestamp>,
 ) -> Vec<Owed> {
     let mut owed = Vec::new();
-    for sidekick in sidekicks_concerned(tree, session_id, turn_id, at) {
+    for sidekick in recipients_concerned(tree, session_id, turn_id, at) {
         let asked = Owed::Asked {
             sidekick,
             session_id,
@@ -339,638 +276,18 @@ pub(super) fn intervention_asked(
     owed
 }
 
-/// What each Sidekick is owed of the Turns `settled` of `session_id` at the
-/// moment `at` — now, where `None` — each of which it set to work: one each
-/// as it settles. The branch each set going is held on to where its
-/// Subagents work on, and where Watches it left running are live — or where
-/// whether they do, or are, is not known.
-pub(super) fn turns_settled(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-    settled: &[TurnId],
-    at: Option<SessionTimestamp>,
-) -> Vec<Owed> {
-    let reported = tree
-        .works(session_id)
+/// The Sidekick whose Prompt began `turn` of the Session `snapshot` holds,
+/// where a Sidekick's did.
+pub(super) fn prompting_sidekick(snapshot: &SessionSnapshot, turn: &Turn) -> Option<SessionId> {
+    let prompt_id = turn.prompt_id?;
+    let prompt = snapshot
+        .prompts
         .iter()
-        .filter_map(|work| match work.stage {
-            WorkStage::Working(turn_id) if settled.contains(&turn_id) => Some((*work, turn_id)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut owed = Vec::new();
-    let mut moved = Vec::new();
-    for (work, turn_id) in reported {
-        owed.push(Owed::Settled {
-            sidekick: work.sidekick,
-            session_id,
-            turn_id,
-        });
-        let delegated = (branch_works_on(tree, session_id, turn_id, at) != Some(false))
-            .then_some(WorkStage::Delegated(turn_id));
-        // Subagents all known to have settled by then wake nothing after.
-        let delegates = (delegated.is_some()
-            && !subagents_settled_by(tree, session_id, turn_id, at))
-        .then_some(WorkStage::FollowingSubagents);
-        let watching = (tree.watches_live(session_id, work.sidekick) != Some(false))
-            .then_some(WorkStage::Watching);
-        moved.push((work, [delegated, delegates, watching]));
-    }
-    if let Some(works) = tree.works_mut(session_id) {
-        for (work, next) in moved {
-            works.retain(|held| *held != work);
-            for stage in next.into_iter().flatten() {
-                hold_work(
-                    works,
-                    SidekickWork {
-                        sidekick: work.sidekick,
-                        stage,
-                    },
-                );
-            }
-        }
-    }
-    owed
+        .find(|prompt| prompt.id == prompt_id)?;
+    prompt.author.as_ref()?.sidekick_session()
 }
 
-/// Takes up that a Watch started in `session_id` at the moment `at` — now,
-/// where `None` — while its Turn `active` worked, answering the Sidekicks
-/// whose work left it running, each of which follows the Session's Watches
-/// from then on: those whose Turn that is, or whose Turn had set that
-/// Session working, a Subagent's. A Watch heard to start with no Turn active
-/// was started in the Turn before, its Provider telling of it late, and is
-/// the Sidekick's whose Prompt began that Turn.
-pub(super) fn watch_started(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-    active: Option<TurnId>,
-    at: Option<SessionTimestamp>,
-) -> Vec<SessionId> {
-    let mut owners = Vec::new();
-    let found = match active {
-        Some(turn_id) => sidekicks_concerned(tree, session_id, turn_id, at),
-        None => tree
-            .snapshot(session_id)
-            .and_then(|snapshot| {
-                let prompt_id = snapshot.turns.last()?.prompt_id?;
-                let prompt = snapshot
-                    .prompts
-                    .iter()
-                    .find(|prompt| prompt.id == prompt_id)?;
-                prompt.author.as_ref()?.sidekick_session()
-            })
-            .filter(|sidekick| tree.sidekick_held(*sidekick))
-            .into_iter()
-            .collect(),
-    };
-    for sidekick in found {
-        if !owners.contains(&sidekick) {
-            owners.push(sidekick);
-        }
-    }
-    for sidekick in &owners {
-        follow_watches(tree, session_id, *sidekick);
-    }
-    owners
-}
-
-/// Has the Sidekick of `sidekick` follow the Watches its work left running
-/// in `session_id`, one of them being live: a wake the last to settle had
-/// yet to bring is followed with them.
-pub(super) fn follow_watches(tree: &mut impl WorkTree, session_id: SessionId, sidekick: SessionId) {
-    if let Some(works) = tree.works_mut(session_id) {
-        works.retain(|work| {
-            *work
-                != SidekickWork {
-                    sidekick,
-                    stage: WorkStage::Woken,
-                }
-        });
-        hold_work(
-            works,
-            SidekickWork {
-                sidekick,
-                stage: WorkStage::Watching,
-            },
-        );
-    }
-}
-
-/// Whether the Turn `turn_id` of `session_id` is work of the Sidekick of
-/// `sidekick`: its own Turn there, or one a Turn of its had set working, a
-/// Subagent's.
-fn is_work_of(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    sidekick: SessionId,
-) -> bool {
-    sidekicks_concerned(tree, session_id, turn_id, None).contains(&sidekick)
-}
-
-/// Takes up that the Turn `turn_id` began in `session_id` at the moment `at`
-/// — now, where `None` — for the Subagents Sidekicks' settled Turns set
-/// working there and the Watches their work left running there. A
-/// Continuation — a Turn nothing asked for, which no Delegation opened — is
-/// a Turn of each such Sidekick's, as the Turn that set them going was; one
-/// begun only to hold a Subagent's row is no Turn at all here. Any other
-/// Turn is its own beginner's, and takes what Subagents already settled, or
-/// a Watch already ended, had yet to wake the Agent with: a Sidekick whose
-/// Watches have all ended by then is owed the telling that they ended
-/// within it, unless the Turn is its own, and of its Subagents nothing is
-/// told. Either way, Subagents still working and Watches still live are
-/// followed on, and Watches not known to be are followed no further than
-/// this Turn: a Continuation carries them on in what it leaves running
-/// itself.
-pub(super) fn turn_began(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> Vec<Owed> {
-    let Some(snapshot) = tree.snapshot(session_id) else {
-        return Vec::new();
-    };
-    let Some(turn) = snapshot.turns.iter().find(|turn| turn.id == turn_id) else {
-        return Vec::new();
-    };
-    if holds_only_rows(snapshot, turn) {
-        return Vec::new();
-    }
-    let continuation = is_continuation(snapshot, turn);
-    let delegating = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| work.stage == WorkStage::FollowingSubagents)
-        .copied()
-        .collect::<Vec<_>>();
-    for work in delegating {
-        let live = subagents_live(tree, session_id, work.sidekick, at);
-        let held = tree.sidekick_held(work.sidekick);
-        let is_own = is_work_of(tree, session_id, turn_id, work.sidekick);
-        let Some(works) = tree.works_mut(session_id) else {
-            continue;
-        };
-        // A Continuation is the Sidekick's, and what its Subagents wake
-        // after it is too while they work on, or may. Any other Turn takes
-        // what Subagents already settled had to say, and a Turn of someone
-        // else's ends the following where they are not known to work on.
-        let followed_on = if continuation && held {
-            hold_work(works, SidekickWork::working(work.sidekick, turn_id));
-            live != Some(false)
-        } else if is_own {
-            live != Some(false)
-        } else {
-            live == Some(true)
-        };
-        if !followed_on {
-            works.retain(|held| *held != work);
-        }
-    }
-    let watched = tree
-        .works(session_id)
-        .iter()
-        .filter_map(|work| match work.stage {
-            WorkStage::Watching => Some((*work, tree.watches_live(session_id, work.sidekick))),
-            WorkStage::Woken => Some((*work, Some(false))),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut owed = Vec::new();
-    for (work, live) in watched {
-        let own = SidekickWork {
-            sidekick: work.sidekick,
-            stage: WorkStage::Working(turn_id),
-        };
-        let held = tree.sidekick_held(work.sidekick);
-        let is_own = is_work_of(tree, session_id, turn_id, work.sidekick);
-        let Some(works) = tree.works_mut(session_id) else {
-            continue;
-        };
-        if continuation && held {
-            hold_work(works, own);
-        } else if !is_own && live != Some(true) && held {
-            owed.push(Owed::WatchesEnded {
-                sidekick: work.sidekick,
-                session_id,
-                within_another_turn: true,
-            });
-        }
-        // Watches not known to be live are followed on through the Turn
-        // that took them up, where one did, and no further otherwise.
-        if live != Some(true) {
-            works.retain(|held| *held != work);
-        }
-    }
-    owed
-}
-
-/// Takes up that a Watch of `session_id` ended as `end`, for each Sidekick
-/// whose work left Watches running there of which none is live now. With a
-/// Turn active, the wake lands in that Turn: its own beginner's, so the
-/// Sidekick is owed the telling that its Watches ended within it, unless the
-/// Turn is the Sidekick's. With none, a Watch that woke its Agent leaves the
-/// Continuation to come the Sidekick's; one that woke no one leaves nothing
-/// to come, which the Sidekick is owed the telling of. A Sidekick among
-/// `stopped_by`, whose own interrupt was stopping that Watch, is owed no
-/// telling of its ending waking no one.
-pub(super) fn watch_ended(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-    end: WatchEnd,
-    stopped_by: &[SessionId],
-) -> Vec<Owed> {
-    let Some(snapshot) = tree.snapshot(session_id) else {
-        return Vec::new();
-    };
-    let active = snapshot
-        .turns
-        .iter()
-        .find(|turn| turn.status == TurnStatus::Active)
-        .map(|turn| turn.id);
-    let ended = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| match work.stage {
-            WorkStage::Watching => tree.watches_live(session_id, work.sidekick) == Some(false),
-            WorkStage::Woken => end == WatchEnd::Lost,
-            _ => false,
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    // Lost with its Provider process is any Continuation that Subagents
-    // already settled had yet to wake.
-    if end == WatchEnd::Lost {
-        let_go_of_settled_subagents(tree, session_id);
-    }
-    let mut owed = Vec::new();
-    for work in ended {
-        let is_own =
-            active.is_some_and(|active| is_work_of(tree, session_id, active, work.sidekick));
-        let held = tree.sidekick_held(work.sidekick);
-        let Some(works) = tree.works_mut(session_id) else {
-            continue;
-        };
-        works.retain(|held| *held != work);
-        if active.is_none() && end == WatchEnd::Woke {
-            hold_work(
-                works,
-                SidekickWork {
-                    sidekick: work.sidekick,
-                    stage: WorkStage::Woken,
-                },
-            );
-            continue;
-        }
-        let stopped = end == WatchEnd::Silent && stopped_by.contains(&work.sidekick);
-        if !is_own && held && !stopped {
-            owed.push(Owed::WatchesEnded {
-                sidekick: work.sidekick,
-                session_id,
-                within_another_turn: active.is_some(),
-            });
-        }
-    }
-    owed
-}
-
-/// Lets go of the Watches each Sidekick's work left running in `session_id`
-/// that are known to have ended, answering what each Sidekick is owed the
-/// telling of: for a tree read whole at one moment, where no Watch's ending
-/// is heard of as it happens.
-pub(super) fn let_go_of_ended_watches(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-) -> Vec<Owed> {
-    let ended = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| {
-            work.stage == WorkStage::Watching
-                && tree.watches_live(session_id, work.sidekick) == Some(false)
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    let mut owed = Vec::new();
-    for work in ended {
-        if let Some(works) = tree.works_mut(session_id) {
-            works.retain(|held| *held != work);
-        }
-        if tree.sidekick_held(work.sidekick) {
-            owed.push(Owed::WatchesEnded {
-                sidekick: work.sidekick,
-                session_id,
-                within_another_turn: false,
-            });
-        }
-    }
-    owed
-}
-
-/// Whether a Subagent the settled Turns of the Sidekick of `sidekick` set
-/// working in `session_id` worked on at the moment `at` — now, where `None`:
-/// `None` where it may have, not being known. Of a moment past, each row
-/// says first, by when it set its Subagent working and how long that
-/// worked.
-fn subagents_live(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    sidekick: SessionId,
-    at: Option<SessionTimestamp>,
-) -> Option<bool> {
-    let mut known = true;
-    for work in tree.works(session_id) {
-        let WorkStage::Delegated(turn_id) = work.stage else {
-            continue;
-        };
-        if work.sidekick != sidekick {
-            continue;
-        }
-        if subagents_settled_by(tree, session_id, turn_id, at) {
-            continue;
-        }
-        if subagent_worked_at(tree, session_id, turn_id, at) {
-            return Some(true);
-        }
-        match branch_works_on(tree, session_id, turn_id, at) {
-            Some(true) => return Some(true),
-            Some(false) => {}
-            None => known = false,
-        }
-    }
-    known.then_some(false)
-}
-
-/// Whether every Subagent the Turn `turn_id` of `session_id` set working is
-/// known to have settled by the moment `at`, each by how long its row says
-/// it worked: never known of now, where `at` is `None`, which the Sessions'
-/// own liveness says instead.
-fn subagents_settled_by(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> bool {
-    let (Some(at), Some(snapshot)) = (at, tree.snapshot(session_id)) else {
-        return false;
-    };
-    snapshot.activities.iter().all(|activity| match activity {
-        Activity::Subagent {
-            turn_id: spawned_in,
-            status,
-            duration_ms,
-            delegated_at,
-            ..
-        } if *spawned_in == turn_id => {
-            *status != ActivityStatus::Active
-                && delegated_at
-                    .zip(*duration_ms)
-                    .is_some_and(|(began, worked)| began.0.saturating_add(worked) <= at.0)
-        }
-        _ => true,
-    })
-}
-
-/// Whether a Subagent the Turn `turn_id` of `session_id` set working is
-/// known to have been working at the moment `at`, by its row: set working
-/// by then, and working still or for longer than until then. Never known of
-/// now, where `at` is `None`.
-fn subagent_worked_at(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> bool {
-    let (Some(at), Some(snapshot)) = (at, tree.snapshot(session_id)) else {
-        return false;
-    };
-    snapshot.activities.iter().any(|activity| match activity {
-        Activity::Subagent {
-            turn_id: spawned_in,
-            status,
-            duration_ms,
-            delegated_at: Some(began),
-            ..
-        } if *spawned_in == turn_id && *began <= at => match duration_ms {
-            Some(worked) => began.0.saturating_add(*worked) > at.0,
-            None => *status == ActivityStatus::Active,
-        },
-        _ => false,
-    })
-}
-
-/// Whether `turn` of the Session `snapshot` holds is a Continuation begun
-/// only to hold a Subagent's row, settled in the commit that began it:
-/// nothing was written or asked in it, so no one worked in it (as
-/// `subagents::stretches_of_work` tells them apart).
-fn holds_only_rows(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
-    turn.is_continuation()
-        && turn.settled_at.is_some()
-        && turn.started_at == turn.settled_at
-        && !snapshot
-            .messages
-            .iter()
-            .any(|message| message.turn_id == turn.id)
-        && snapshot.activities.iter().all(|activity| {
-            activity.turn_id() != Some(turn.id) || matches!(activity, Activity::Subagent { .. })
-        })
-        && snapshot.activities.iter().any(|activity| {
-            activity.turn_id() == Some(turn.id) && matches!(activity, Activity::Subagent { .. })
-        })
-}
-
-/// Lets go of the Subagents each Sidekick's settled Turns set working in
-/// `session_id` that are known to have settled whole with no Continuation
-/// begun since, answering each Sidekick that followed them: for a tree read
-/// whole at one moment, which says of no Continuation yet to begin.
-pub(super) fn let_go_of_settled_subagents(
-    tree: &mut impl WorkTree,
-    session_id: SessionId,
-) -> Vec<SessionId> {
-    let settled = tree
-        .works(session_id)
-        .iter()
-        .filter(|work| {
-            work.stage == WorkStage::FollowingSubagents
-                && subagents_live(tree, session_id, work.sidekick, None) == Some(false)
-        })
-        .copied()
-        .collect::<Vec<_>>();
-    if let Some(works) = tree.works_mut(session_id) {
-        works.retain(|work| !settled.contains(work));
-    }
-    settled.into_iter().map(|work| work.sidekick).collect()
-}
-
-/// Lets go of each branch a Sidekick's settled Turn set going, in
-/// `session_id` or a Session above it, known to have settled whole. Where a
-/// Turn is at work in the Session holding it, that Turn takes what the
-/// Subagents had to say, so no Continuation they wake is followed for.
-pub(super) fn let_go_of_settled_branches(tree: &mut impl WorkTree, session_id: SessionId) {
-    for holder in lineage(tree, session_id) {
-        let settled = tree
-            .works(holder)
-            .iter()
-            .filter(|work| match work.stage {
-                WorkStage::Delegated(turn_id) => {
-                    branch_works_on(tree, holder, turn_id, None) == Some(false)
-                }
-                _ => false,
-            })
-            .copied()
-            .collect::<Vec<_>>();
-        if let Some(works) = tree.works_mut(holder) {
-            works.retain(|work| !settled.contains(work));
-        }
-        let taken = tree.snapshot(holder).is_some_and(|snapshot| {
-            snapshot
-                .turns
-                .iter()
-                .any(|turn| turn.status == TurnStatus::Active)
-        });
-        if !taken {
-            continue;
-        }
-        let spoken = settled
-            .iter()
-            .map(|work| work.sidekick)
-            .filter(|sidekick| subagents_live(tree, holder, *sidekick, None) == Some(false))
-            .collect::<Vec<_>>();
-        if let Some(works) = tree.works_mut(holder) {
-            works.retain(|work| {
-                !(work.stage == WorkStage::FollowingSubagents && spoken.contains(&work.sidekick))
-            });
-        }
-    }
-}
-
-/// `session_id` and every Session above it, nearest first.
-fn lineage(tree: &impl WorkTree, session_id: SessionId) -> Vec<SessionId> {
-    let mut lineage = vec![session_id];
-    let mut at = session_id;
-    while let Some(parent) = tree
-        .snapshot(at)
-        .and_then(|snapshot| snapshot.session.parent)
-    {
-        if lineage.len() > tree.bound() || lineage.contains(&parent) {
-            break;
-        }
-        lineage.push(parent);
-        at = parent;
-    }
-    lineage
-}
-
-/// The Sidekicks whose work something asked in Turn `turn_id` of
-/// `session_id` at the moment `at` — now, where `None` — is part of: those
-/// whose Turn it is, and — up through each delegation that had set the
-/// Session asking working at that moment — those whose Turn set that
-/// Subagent working, while that Turn works or its branch works on.
-fn sidekicks_concerned(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> Vec<SessionId> {
-    let mut concerned = Vec::new();
-    let mut stretch = Some((session_id, turn_id));
-    let mut remaining = tree.bound();
-    while let Some((holder, turn)) = stretch {
-        concerned.extend(tree.works(holder).iter().filter_map(|work| {
-            let concerns = match work.stage {
-                WorkStage::Working(working) => working == turn,
-                WorkStage::Delegated(delegated) => {
-                    delegated == turn && branch_works_on(tree, holder, delegated, at) != Some(false)
-                }
-                WorkStage::Sent(_)
-                | WorkStage::FollowingSubagents
-                | WorkStage::Watching
-                | WorkStage::Woken => false,
-            };
-            (concerns && tree.sidekick_held(work.sidekick)).then_some(work.sidekick)
-        }));
-        remaining = match remaining.checked_sub(1) {
-            Some(remaining) => remaining,
-            None => break,
-        };
-        stretch = delegation_of(tree, holder, turn, at);
-    }
-    concerned
-}
-
-/// The Session, and its Turn, that had set `session_id` working on its Turn
-/// `turn_id` at the moment `at` — now, where `None`: the Session whose
-/// Delegation opened that Turn — or, for a Turn no Delegation opened, the
-/// latest before it that one did — else the Session it was spawned beneath;
-/// by that Session's latest row leading into it by then, which stands in the
-/// Turn that delegated. `None` for a top-level Session, which no one sets
-/// working.
-fn delegation_of(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> Option<(SessionId, TurnId)> {
-    let snapshot = tree.snapshot(session_id)?;
-    let parent = snapshot.session.parent?;
-    let through = snapshot
-        .turns
-        .iter()
-        .position(|turn| turn.id == turn_id)
-        .map_or(snapshot.turns.len(), |index| index + 1);
-    let delegator = snapshot.turns[..through]
-        .iter()
-        .rev()
-        .find_map(|turn| delegating_session(snapshot, turn.id))
-        .unwrap_or(parent);
-    [delegator, parent].into_iter().find_map(|holder| {
-        let row = spawning_turn_at(tree.snapshot(holder)?, session_id, at)?;
-        Some((holder, row))
-    })
-}
-
-/// Whether anything the Turn `turn_id` of `session_id` spawned still works
-/// on what that Turn gave it at the moment `at` — now, where `None`: a
-/// Subagent whose row there — its latest by then, so a Subagent another Turn
-/// had resumed is that Turn's — has yet to settle, or whose Session still
-/// works, a Subagent of its own included. `None` where it may, not being
-/// known.
-fn branch_works_on(
-    tree: &impl WorkTree,
-    session_id: SessionId,
-    turn_id: TurnId,
-    at: Option<SessionTimestamp>,
-) -> Option<bool> {
-    let Some(snapshot) = tree.snapshot(session_id) else {
-        return Some(false);
-    };
-    let mut known = true;
-    for activity in &snapshot.activities {
-        let Activity::Subagent {
-            session_id: subagent,
-            turn_id: spawned_in,
-            status,
-            ..
-        } = activity
-        else {
-            continue;
-        };
-        if *spawned_in != turn_id || spawning_turn_at(snapshot, *subagent, at) != Some(turn_id) {
-            continue;
-        }
-        if *status == ActivityStatus::Active {
-            return Some(true);
-        }
-        match tree.works_now(*subagent) {
-            Some(true) => return Some(true),
-            Some(false) => {}
-            None => known = false,
-        }
-    }
-    known.then_some(false)
-}
-
-impl WorkTree for SessionStoreState {
+impl WorkTree<SessionId> for SessionStoreState {
     fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
         self.sessions
             .get(&session_id)
@@ -1006,8 +323,17 @@ impl WorkTree for SessionStoreState {
             .map(|record| &mut record.sidekick_work)
     }
 
-    fn sidekick_held(&self, sidekick: SessionId) -> bool {
+    fn recipient_held(&self, sidekick: SessionId) -> bool {
         self.sessions.contains_key(&sidekick)
+    }
+
+    fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<SessionId> {
+        prompting_sidekick(&self.sessions.get(&session_id)?.snapshot, turn)
+    }
+
+    /// A Sidekick is owed its whole branch.
+    fn follows_branch(&self) -> bool {
+        true
     }
 
     fn bound(&self) -> usize {
@@ -1015,13 +341,27 @@ impl WorkTree for SessionStoreState {
     }
 }
 
+impl SidekickTree for SessionStoreState {
+    fn sent(&self, session_id: SessionId) -> &[SentPrompt] {
+        self.sessions
+            .get(&session_id)
+            .map_or(&[], |record| &record.sidekick_prompts)
+    }
+
+    fn sent_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SentPrompt>> {
+        self.sessions
+            .get_mut(&session_id)
+            .map(|record| &mut record.sidekick_prompts)
+    }
+}
+
 impl SessionStoreState {
     /// Follows the Sidekicks' work in `session_id` through a commit of
     /// `changes` there: the Prompts it had Turns take, the Answers it
     /// delivered and the Prompts it left untaken, the Turns it began, the
-    /// Interventions it asked, and the Turns it settled — reporting each owed one — and lets go of
-    /// the branches beneath that have settled. A Turn in `repaired`, which a
-    /// restart settled, raises nothing.
+    /// Interventions it asked, and the Turns it settled — reporting each
+    /// owed one — and lets go of the branches beneath that have settled. A
+    /// Turn in `repaired`, which a restart settled, raises nothing.
     pub(super) fn follow_sidekick_reports(
         &mut self,
         session_id: SessionId,
@@ -1034,7 +374,7 @@ impl SessionStoreState {
             }
         }
         for (sidekick, activity_id) in delivered_answers(changes) {
-            let turn_id = self.snapshot(session_id).and_then(|snapshot| {
+            let turn_id = WorkTree::<SessionId>::snapshot(self, session_id).and_then(|snapshot| {
                 snapshot
                     .activities
                     .iter()
@@ -1050,7 +390,9 @@ impl SessionStoreState {
         let mut owed = Vec::new();
         for change in changes {
             if let SessionChange::TurnAdded { turn } = change {
-                owed.extend(turn_began(self, session_id, turn.id, None));
+                owed.extend(Owed::all(turn_began::<SessionId>(
+                    self, session_id, turn.id, None,
+                )));
             }
         }
         for (turn_id, activity_id, intervention) in asked_interventions(changes) {
@@ -1063,19 +405,13 @@ impl SessionStoreState {
                 None,
             ));
         }
-        let settled = changes
-            .iter()
-            .filter_map(|change| match change {
-                SessionChange::TurnAdded { turn } if turn.status.is_terminal() => Some(turn.id),
-                SessionChange::TurnStatusChanged {
-                    turn_id, status, ..
-                } if status.is_terminal() => Some(*turn_id),
-                _ => None,
-            })
-            .filter(|turn_id| !repaired.contains(turn_id))
-            .collect::<Vec<_>>();
-        owed.extend(turns_settled(self, session_id, &settled, None));
-        let_go_of_settled_branches(self, session_id);
+        owed.extend(Owed::all(turns_settled::<SessionId>(
+            self,
+            session_id,
+            &settled_turns(changes, repaired),
+            None,
+        )));
+        let_go_of_settled_branches::<SessionId>(self, session_id);
         for owed in owed {
             if let Some(report) = self.local_report(owed) {
                 self.hold_report(owed.sidekick(), report);
@@ -1101,10 +437,10 @@ impl SessionStoreState {
             };
             for watch in record.watches.values_mut() {
                 if started_within(turn, watch.started_at)
-                    && !watch.sidekicks.contains(&work.sidekick)
+                    && !watch.sidekicks.contains(&work.recipient)
                 {
-                    watch.sidekicks.push(work.sidekick);
-                    adopted.push(work.sidekick);
+                    watch.sidekicks.push(work.recipient);
+                    adopted.push(work.recipient);
                 }
             }
         }
@@ -1124,7 +460,7 @@ impl SessionStoreState {
         end: WatchEnd,
         stopped_by: &[SessionId],
     ) {
-        for owed in watch_ended(self, session_id, end, stopped_by) {
+        for owed in Owed::all(watch_ended(self, session_id, end, stopped_by)) {
             if let Some(report) = self.local_report(owed) {
                 self.hold_report(owed.sidekick(), report);
             }
@@ -1137,7 +473,10 @@ impl SessionStoreState {
         for record in self.sessions.values_mut() {
             record
                 .sidekick_work
-                .retain(|work| !deleted.contains(&work.sidekick));
+                .retain(|work| !deleted.contains(&work.recipient));
+            record
+                .sidekick_prompts
+                .retain(|sent| !deleted.contains(&sent.sidekick));
         }
         self.forget_remote_sidekicks(deleted);
     }
@@ -1150,7 +489,7 @@ impl SessionStoreState {
                 session_id,
                 turn_id,
             } => {
-                let snapshot = self.snapshot(session_id)?;
+                let snapshot = WorkTree::<SessionId>::snapshot(self, session_id)?;
                 let turn = snapshot.turns.iter().find(|turn| turn.id == turn_id)?;
                 settled_report(
                     self.subject_of(session_id),
@@ -1194,6 +533,22 @@ impl SessionStoreState {
             subagent: (top_level != session_id).then_some(session_id),
         }
     }
+}
+
+/// The Turns `changes` settle that a Report may be owed of: all but those in
+/// `repaired`, which a restart settled.
+pub(super) fn settled_turns(changes: &[SessionChange], repaired: &[TurnId]) -> Vec<TurnId> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            SessionChange::TurnAdded { turn } if turn.status.is_terminal() => Some(turn.id),
+            SessionChange::TurnStatusChanged {
+                turn_id, status, ..
+            } if status.is_terminal() => Some(*turn_id),
+            _ => None,
+        })
+        .filter(|turn_id| !repaired.contains(turn_id))
+        .collect()
 }
 
 /// Each Answer a Sidekick of this Server gave that `changes` record as
@@ -1244,49 +599,6 @@ fn asked_interventions(
             _ => None,
         })
         .collect()
-}
-
-/// The Turn of `snapshot` whose row leads into `subagent` at the moment `at`
-/// — now, where `None`: the latest such row that had set it working by then,
-/// since a Subagent resumed stands in a row of each Turn that resumed it. A
-/// row stood before Shaman recorded when is taken to have stood before
-/// anything else it says.
-fn spawning_turn_at(
-    snapshot: &SessionSnapshot,
-    subagent: SessionId,
-    at: Option<SessionTimestamp>,
-) -> Option<TurnId> {
-    snapshot
-        .activities
-        .iter()
-        .rev()
-        .find_map(|activity| match activity {
-            Activity::Subagent {
-                session_id,
-                turn_id,
-                delegated_at,
-                ..
-            } if *session_id == subagent
-                && at.is_none_or(|at| delegated_at.unwrap_or(SessionTimestamp(0)) <= at) =>
-            {
-                Some(*turn_id)
-            }
-            _ => None,
-        })
-}
-
-/// Whether a Watch heard to start at `started_at` started while `turn`
-/// worked: from when it began — whenever that was, for one stood before
-/// Shaman recorded it — until it settled.
-pub(super) fn started_within(turn: &Turn, started_at: SessionTimestamp) -> bool {
-    turn.started_at.is_none_or(|began| began <= started_at)
-        && turn.settled_at.is_none_or(|settled| started_at <= settled)
-}
-
-/// Whether `turn` of the Session `snapshot` holds is a Continuation: a Turn
-/// nothing asked for, which no Delegation opened.
-fn is_continuation(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
-    turn.is_continuation() && delegating_session(snapshot, turn.id).is_none()
 }
 
 /// The Report that `turn` settled in the Session `snapshot` holds, about
@@ -1485,12 +797,27 @@ mod tests {
         id
     }
 
+    /// One thing a Sidekick is owed Reports of in a Session.
+    #[derive(Debug, PartialEq)]
+    enum Owing {
+        /// A Prompt it sent, which no Turn has taken yet.
+        Sent(SentPrompt),
+        /// Work it set going there.
+        Work(SidekickWork),
+    }
+
     /// The work Sidekicks set going in `session_id` that they are owed
-    /// Reports of.
-    fn work_in(store: &SessionStore, session_id: SessionId) -> Vec<SidekickWork> {
-        store.state.lock().unwrap().sessions[&session_id]
-            .sidekick_work
-            .clone()
+    /// Reports of: the Prompts no Turn has taken yet first.
+    fn work_in(store: &SessionStore, session_id: SessionId) -> Vec<Owing> {
+        let state = store.state.lock().unwrap();
+        let record = &state.sessions[&session_id];
+        record
+            .sidekick_prompts
+            .iter()
+            .copied()
+            .map(Owing::Sent)
+            .chain(record.sidekick_work.iter().copied().map(Owing::Work))
+            .collect()
     }
 
     /// The Reports held for the Agent of `session_id`, as it would read them.
@@ -1538,7 +865,10 @@ mod tests {
         );
         assert_eq!(
             work_in(&store, target),
-            [SidekickWork::sent(sidekick_id, admission.prompt.id)],
+            [Owing::Sent(SentPrompt::new(
+                sidekick_id,
+                admission.prompt.id
+            ))],
             "and the Prompt is owed by then, in that same step"
         );
 
@@ -1578,7 +908,10 @@ mod tests {
         let begun_id = begun.session.id;
         assert_eq!(
             work_in(&store, begun_id),
-            [SidekickWork::sent(sidekick_id, begun.prompts[0].id)]
+            [Owing::Sent(SentPrompt::new(
+                sidekick_id,
+                begun.prompts[0].id
+            ))]
         );
         let turn = deliver(&store, begun_id, begun.prompts[0].id);
         asks(&store, begun_id, turn);

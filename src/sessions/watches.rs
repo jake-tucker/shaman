@@ -15,8 +15,8 @@ use crate::provider::ProviderWatchId;
 
 use super::{
     SessionStore, SessionStoreState,
+    followed_work::{WatchEnd, watch_started},
     projection::active_turn_id,
-    sidekick_reports::{WatchEnd, watch_started},
 };
 
 /// One Watch still live in a Session.
@@ -97,7 +97,7 @@ impl SessionStore {
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
         if !record.watches.contains_key(&watch_id) {
             let active = active_turn_id(&record.snapshot)?;
-            let sidekicks = watch_started(&mut *state, session_id, active, None);
+            let sidekicks = watch_started::<SessionId>(&mut *state, session_id, active, None);
             if let Some(record) = state.sessions.get_mut(&session_id) {
                 record.watches.insert(
                     watch_id,

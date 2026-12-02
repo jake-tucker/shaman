@@ -40,6 +40,7 @@ pub(crate) use eviction::{
 #[cfg(test)]
 mod eviction_tests;
 mod file_diffs;
+mod followed_work;
 mod hydration;
 mod message_pictures;
 mod outline;
@@ -437,8 +438,8 @@ struct SessionRecord {
     /// Session of it has gone unused for the idle period.
     used_at: std::time::Instant,
     /// The work Sidekicks set going in this Session that they are owed
-    /// Sidekick Reports of, piece by piece: each Prompt one sent that no Turn
-    /// has taken yet, each Turn that took one or that an Answer one gave went
+    /// Sidekick Reports of, piece by piece, once a Turn has taken it up:
+    /// each Turn that took a Prompt one sent or that an Answer one gave went
     /// on in, each such Turn's branch of Subagents working on after it
     /// settled, and the Continuations those Subagents may wake once they
     /// have, and the Watches its work left running here, or the wake the
@@ -446,6 +447,10 @@ struct SessionRecord {
     /// [`SessionStoreState::follow_sidekick_reports`]). Never
     /// stored: a restart loses what was owed, as it loses what was held.
     sidekick_work: Vec<sidekick_reports::SidekickWork>,
+    /// The Prompts Sidekicks sent this Session that no Turn has taken yet,
+    /// each owed from its admission until a Turn takes it, when the Turn
+    /// joins [`Self::sidekick_work`]. Never stored, as that is not.
+    sidekick_prompts: Vec<sidekick_reports::SentPrompt>,
 }
 
 pub(crate) struct SessionFeed {

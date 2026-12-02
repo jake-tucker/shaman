@@ -75,7 +75,7 @@ use std::time::Duration;
 use crate::protocol::{
     ActId, Activity, ActivityId, ApprovalOutcome, Author, Outlook, PromptId, PromptStatus,
     QuestionnaireId, QuestionnaireOutcome, SessionId, SessionReference, SessionSnapshot,
-    SessionTimestamp, SessionTreeOutline, TurnId,
+    SessionTimestamp, SessionTreeOutline, Turn, TurnId,
 };
 use crate::provider::{
     SidekickIntervention, SidekickOriginLoss, SidekickReport, SidekickReportSubject,
@@ -83,11 +83,13 @@ use crate::provider::{
 
 use super::{
     SessionStore, SessionStoreState,
+    followed_work::{
+        WorkTree, follow_watches, let_go_of_ended_watches, let_go_of_settled_branches,
+        let_go_of_settled_subagents, started_within, turn_began, turns_settled, watch_started,
+    },
     sidekick_reports::{
-        Owed, SidekickWork, WorkTree, answer_delivered, follow_watches, intervention_asked,
-        let_go_of_ended_watches, let_go_of_settled_branches, let_go_of_settled_subagents,
-        let_go_of_untaken_prompts, started_within, take_prompt, turn_began, turns_settled,
-        watch_started,
+        Owed, SentPrompt, SidekickTree, SidekickWork, answer_delivered, intervention_asked,
+        let_go_of_untaken_prompts, prompting_sidekick, take_prompt,
     },
 };
 
@@ -637,6 +639,7 @@ impl SessionStore {
         let mut replay = Replay {
             snapshots: &snapshots,
             works: HashMap::new(),
+            sent: HashMap::new(),
             held: &held,
             watched: &watched,
             seen: &seen,
@@ -648,10 +651,11 @@ impl SessionStore {
         };
         let mut found = replay.run(&acts, own);
         let remaining = replay.remaining();
+        let prompting = replay.prompting();
         let subagents_working = remaining
             .iter()
             .filter(|(_, work)| work.is_delegated())
-            .map(|(session_id, work)| (work.sidekick, *session_id))
+            .map(|(session_id, work)| (work.recipient, *session_id))
             .collect::<HashSet<FollowedThere>>();
         let owned = replay.owned;
         let settled_subagents = replay.settled_subagents;
@@ -767,7 +771,8 @@ impl SessionStore {
                     && act.seq <= covered
                     && !remaining
                         .iter()
-                        .any(|(_, work)| work.sidekick == act.sidekick)
+                        .any(|(_, work)| work.recipient == act.sidekick)
+                    && !prompting.contains(&act.sidekick)
                     && !awaited.contains(&act.sidekick)
                     && evidence(&snapshots, act, own) != Evidence::Pending
             })
@@ -1357,11 +1362,13 @@ enum Happened {
 }
 
 /// A Remote's tree as one outline gives it, and the work the replay of the
-/// acts made in it holds there: the [`WorkTree`] the Sidekick Report rule
-/// follows a Remote's Sessions through.
+/// acts made in it holds there: the [`SidekickTree`] the Sidekick Report
+/// rule follows a Remote's Sessions through.
 struct Replay<'a> {
     snapshots: &'a HashMap<SessionId, &'a SessionSnapshot>,
     works: HashMap<SessionId, Vec<SidekickWork>>,
+    /// The Prompts the acts sent that no Turn has taken yet.
+    sent: HashMap<SessionId, Vec<SentPrompt>>,
     /// The Sidekicks' own Sessions this Server holds.
     held: &'a HashSet<SessionId>,
     /// Each Sidekick an earlier reading found Watches of live in a Session,
@@ -1386,7 +1393,7 @@ struct Replay<'a> {
     liveness_known: bool,
 }
 
-impl WorkTree for Replay<'_> {
+impl WorkTree<SessionId> for Replay<'_> {
     fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
         self.snapshots.get(&session_id).copied()
     }
@@ -1446,12 +1453,33 @@ impl WorkTree for Replay<'_> {
             .then(|| self.works.entry(session_id).or_default())
     }
 
-    fn sidekick_held(&self, sidekick: SessionId) -> bool {
+    fn recipient_held(&self, sidekick: SessionId) -> bool {
         self.held.contains(&sidekick)
+    }
+
+    fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<SessionId> {
+        prompting_sidekick(self.snapshots.get(&session_id)?, turn)
+    }
+
+    /// A Sidekick is owed its whole branch.
+    fn follows_branch(&self) -> bool {
+        true
     }
 
     fn bound(&self) -> usize {
         self.snapshots.len()
+    }
+}
+
+impl SidekickTree for Replay<'_> {
+    fn sent(&self, session_id: SessionId) -> &[SentPrompt] {
+        self.sent.get(&session_id).map_or(&[], Vec::as_slice)
+    }
+
+    fn sent_mut(&mut self, session_id: SessionId) -> Option<&mut Vec<SentPrompt>> {
+        self.snapshots
+            .contains_key(&session_id)
+            .then(|| self.sent.entry(session_id).or_default())
     }
 }
 
@@ -1465,11 +1493,11 @@ impl Replay<'_> {
             if let (RemoteContribution::Prompt(prompt_id), true) =
                 (act.owing.contribution, act.owing.confirmed)
                 && self.held.contains(&act.sidekick)
-                && let Some(works) = self.works_mut(act.owing.session_id)
+                && let Some(sent) = self.sent_mut(act.owing.session_id)
             {
-                let sent = SidekickWork::sent(act.sidekick, prompt_id);
-                if !works.contains(&sent) {
-                    works.push(sent);
+                let prompt = SentPrompt::new(act.sidekick, prompt_id);
+                if !sent.contains(&prompt) {
+                    sent.push(prompt);
                 }
             }
         }
@@ -1507,12 +1535,12 @@ impl Replay<'_> {
                             }
                         }
                     }
-                    found.extend(turn_began(self, session_id, turn_id, Some(at)));
+                    found.extend(Owed::all(turn_began(self, session_id, turn_id, Some(at))));
                     let taken = self
                         .works(session_id)
                         .iter()
                         .filter(|work| work.working_turn() == Some(turn_id))
-                        .map(|work| (work.sidekick, session_id, turn_id))
+                        .map(|work| (work.recipient, session_id, turn_id))
                         .collect::<Vec<_>>();
                     self.claimed.extend(taken);
                 }
@@ -1570,7 +1598,12 @@ impl Replay<'_> {
                     session_id,
                     turn_id,
                     at,
-                } => found.extend(turns_settled(self, session_id, &[turn_id], Some(at))),
+                } => found.extend(Owed::all(turns_settled(
+                    self,
+                    session_id,
+                    &[turn_id],
+                    Some(at),
+                ))),
             }
         }
         self.liveness_known = true;
@@ -1578,7 +1611,7 @@ impl Replay<'_> {
         for session_id in sessions {
             let_go_of_untaken_prompts(self, session_id);
             let_go_of_settled_branches(self, session_id);
-            found.extend(let_go_of_ended_watches(self, session_id));
+            found.extend(Owed::all(let_go_of_ended_watches(self, session_id)));
             for sidekick in let_go_of_settled_subagents(self, session_id) {
                 self.settled_subagents.push((sidekick, session_id));
             }
@@ -1602,7 +1635,7 @@ impl Replay<'_> {
             .works(session_id)
             .iter()
             .filter(|work| work.working_turn() == Some(turn_id))
-            .map(|work| work.sidekick)
+            .map(|work| work.recipient)
             .collect::<Vec<_>>();
         let mut adopted = Vec::new();
         for watch in self.owned.entry(session_id).or_default() {
@@ -1770,6 +1803,15 @@ impl Replay<'_> {
             .collect::<Vec<_>>();
         remaining.sort_by_key(|(session_id, _)| session_id.as_uuid());
         remaining
+    }
+
+    /// The Sidekicks whose Prompts the replay leaves waiting for a Turn.
+    fn prompting(&self) -> HashSet<SessionId> {
+        self.sent
+            .values()
+            .flatten()
+            .map(|sent| sent.sidekick)
+            .collect()
     }
 }
 

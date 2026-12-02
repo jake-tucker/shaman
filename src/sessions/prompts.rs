@@ -23,7 +23,7 @@ use super::{
     SESSION_UPDATE_CAPACITY, SessionRecord, SessionStore, SessionStoreState, StoreOutcome,
     compactions::{held_prompt_withdrawal, holding_turn},
     projection::{active_turn_id, owes_a_turn},
-    sidekick_reports::SidekickWork,
+    sidekick_reports::SentPrompt,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -706,8 +706,9 @@ impl SessionStore {
                 used_at: std::time::Instant::now(),
                 // The Sidekick that begins it is owed Reports of the work its
                 // first Prompt sets going, from the step that begins it.
-                sidekick_work: sidekick
-                    .map(|sidekick| SidekickWork::sent(sidekick, prompt_id))
+                sidekick_work: Vec::new(),
+                sidekick_prompts: sidekick
+                    .map(|sidekick| SentPrompt::new(sidekick, prompt_id))
                     .into_iter()
                     .collect(),
             },
@@ -898,8 +899,8 @@ impl SessionStore {
                 .sessions
                 .get_mut(&session_id)
                 .expect("Session existence was checked while holding the store lock")
-                .sidekick_work
-                .push(SidekickWork::sent(sidekick, prompt.id));
+                .sidekick_prompts
+                .push(SentPrompt::new(sidekick, prompt.id));
         }
         // A commit that fails is refused rather than unwound under the lock:
         // a panic here would leave every later reader of the store failing.

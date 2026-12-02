@@ -351,7 +351,11 @@ impl SessionStoreState {
             record
                 .sidekick_work
                 .iter()
-                .any(|work| members.contains(&work.sidekick))
+                .any(|work| members.contains(&work.recipient))
+                || record
+                    .sidekick_prompts
+                    .iter()
+                    .any(|sent| members.contains(&sent.sidekick))
         }) || members
             .iter()
             .any(|session_id| self.remote_reports.owes_sidekick(*session_id))
@@ -388,6 +392,7 @@ impl SessionStoreState {
             || !record.subagent_waits.is_empty()
             || !record.held_reports.is_empty()
             || !record.sidekick_work.is_empty()
+            || !record.sidekick_prompts.is_empty()
             || !record.steer_targets.is_empty()
             || record.carried_steers.is_some()
             || !record.turn_start_admissions.is_empty()
