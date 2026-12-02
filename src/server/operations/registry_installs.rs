@@ -71,7 +71,7 @@ impl SessionOperations {
             .and_then(|pinned| pinned.enabled)
             == Some(false);
         if pinned_off {
-            self.unpin_enabled(provider).await?;
+            self.pin_enabled(provider, None).await?;
         }
         Ok(installed)
     }
@@ -102,6 +102,12 @@ impl SessionOperations {
     /// of the Config Document, so uninstalling never leaves the same ID found
     /// on `PATH` switched on unasked. Its other pins, and the Sessions it ran,
     /// stay.
+    ///
+    /// A pin turning it on goes before it is withdrawn, so what runs in its
+    /// place is never hosted switched on even for a moment — the install, on
+    /// unless pinned off, runs on as it was meanwhile — and is put back where
+    /// a Working Session refuses the withdrawal. A pin turning it off goes
+    /// only once it is withdrawn, since without it the install would come on.
     pub(crate) async fn uninstall_registry_provider(
         &self,
         provider: &ProviderId,
@@ -115,32 +121,53 @@ impl SessionOperations {
                 provider: provider.clone(),
             }));
         }
-        self.provider_removals
+        let enabled_pin = self
+            .settings
+            .borrow()
+            .settings
+            .acp_provider(provider)
+            .filter(|pinned| pinned.launch.is_none())
+            .and_then(|pinned| pinned.enabled);
+        if enabled_pin == Some(true) {
+            self.pin_enabled(provider, None).await?;
+        }
+        if let Err(working) = self
+            .provider_removals
             .withdraw_unless_working(ProviderSource::Registry, provider)
-            .map_err(|working| RegistryRefusal::Working {
+        {
+            if enabled_pin == Some(true)
+                && let Err(error) = self.pin_enabled(provider, Some(true)).await
+            {
+                tracing::warn!(
+                    %provider,
+                    "could not put back the pin turning on a Provider left installed: {error}"
+                );
+            }
+            return Err(RegistryRefusal::Working {
                 provider: working.provider,
-            })?;
+            });
+        }
         self.acp_installs
             .forget(&held)
             .await
             .map_err(RegistryRefusal::Installs)?;
         drop(held);
-        let pins_enabled_alone = self
-            .settings
-            .borrow()
-            .settings
-            .acp_provider(provider)
-            .is_some_and(|pinned| pinned.launch.is_none() && pinned.enabled.is_some());
-        if pins_enabled_alone {
-            self.unpin_enabled(provider).await?;
+        if enabled_pin == Some(false) {
+            self.pin_enabled(provider, None).await?;
         }
         Ok(())
     }
 
-    async fn unpin_enabled(&self, provider: &ProviderId) -> Result<(), RegistryRefusal> {
+    /// Pins `provider.<id>.enabled` to `enabled`, or takes the pin out where
+    /// that is `None`.
+    async fn pin_enabled(
+        &self,
+        provider: &ProviderId,
+        enabled: Option<bool>,
+    ) -> Result<(), RegistryRefusal> {
         self.change_setting(SettingMutation::ProviderAcp {
             provider: provider.clone(),
-            pin: AcpProviderPin::Enabled(None),
+            pin: AcpProviderPin::Enabled(enabled),
         })
         .await
         .map(drop)
@@ -344,6 +371,74 @@ mod tests {
             ),
             "{refused:?}"
         );
+        timeout(DEADLINE, server.shutdown())
+            .await
+            .expect("the Server stops in time")
+            .expect("the Server stops");
+    }
+
+    /// Uninstalling a Provider pinned on, where the same ID is found on `PATH`, never hosts the
+    /// one found switched on, even for a moment: the pin goes before the install is withdrawn.
+    #[tokio::test]
+    async fn uninstalling_never_hosts_the_same_id_found_on_path_switched_on() {
+        let (_home, config) = Home::new(
+            json!({ "tool": package("tool") }),
+            json!({ "provider": { "tool": { "enabled": true } } }),
+        );
+        let server = spawn(config).await;
+        let operations = server.operations();
+        operations.registry.offer(crate::provider::AcpProvider::new(
+            id("tool"),
+            crate::protocol::ProviderSource::AutoDetected,
+            "Tool",
+            "tool",
+        ));
+        assert_eq!(
+            operations.registry.runtime(&id("tool")).unwrap().source(),
+            crate::protocol::ProviderSource::Registry,
+            "the install shadows what was found"
+        );
+
+        // Every Provider hosted as the registry changes, under the Settings then in force.
+        let surprised = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut hosted = operations.registry.subscribe();
+        let watching = tokio::spawn({
+            let surprised = surprised.clone();
+            let settings = operations.settings.clone();
+            async move {
+                while hosted.changed().await.is_ok() {
+                    let found_on =
+                        hosted
+                            .borrow_and_update()
+                            .get(&id("tool"))
+                            .is_some_and(|runtime| {
+                                runtime.source() == crate::protocol::ProviderSource::AutoDetected
+                                    && runtime.is_enabled(&settings.borrow().settings)
+                            });
+                    if found_on {
+                        surprised.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        operations
+            .uninstall_registry_provider(&id("tool"))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+
+        let runtime = operations.registry.runtime(&id("tool")).unwrap();
+        assert_eq!(
+            runtime.source(),
+            crate::protocol::ProviderSource::AutoDetected
+        );
+        assert!(!runtime.is_enabled(&operations.settings.borrow().settings));
+        assert!(
+            !surprised.load(std::sync::atomic::Ordering::SeqCst),
+            "what was found was hosted switched on"
+        );
+        watching.abort();
         timeout(DEADLINE, server.shutdown())
             .await
             .expect("the Server stops in time")
