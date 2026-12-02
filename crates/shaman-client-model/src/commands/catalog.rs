@@ -3772,7 +3772,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserPrevious,
-        title: "Previous registry entry",
+        title: "Previous ACP registry entry",
         reach: SemanticReach::Client,
         description: "Focus the entry above in the ACP registry browser",
         only: None,
@@ -3783,7 +3783,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserNext,
-        title: "Next registry entry",
+        title: "Next ACP registry entry",
         reach: SemanticReach::Client,
         description: "Focus the entry below in the ACP registry browser",
         only: None,
@@ -3794,7 +3794,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserSearchInsert,
-        title: "Search the registry",
+        title: "Search the ACP registry",
         reach: SemanticReach::Client,
         description: "Add typed text to what the ACP registry browser searches for",
         only: None,
@@ -3805,7 +3805,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserSearchDeleteBackward,
-        title: "Delete registry search character",
+        title: "Delete ACP registry search character",
         reach: SemanticReach::Client,
         description: "Take the last character off what the ACP registry browser searches for",
         only: None,
@@ -3827,7 +3827,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserRefresh,
-        title: "Refresh the registry",
+        title: "Refresh the ACP registry",
         reach: SemanticReach::Client,
         description: "Read the ACP registry afresh rather than what was read last",
         only: None,
@@ -3838,7 +3838,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserInstall,
-        title: "Install from the registry",
+        title: "Install from the ACP registry",
         reach: SemanticReach::Client,
         description: "Install the focused entry, or update it where an update is available",
         only: None,
@@ -3849,7 +3849,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
     },
     SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserClose,
-        title: "Close the registry browser",
+        title: "Close the ACP registry browser",
         reach: SemanticReach::Client,
         description: "Close the ACP registry browser, letting installs under way finish",
         only: None,
