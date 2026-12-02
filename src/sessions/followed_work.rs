@@ -537,6 +537,21 @@ pub(super) fn let_go_of_spent_moves<R: Recipient>(
     }
 }
 
+/// Whether a Turn of `recipient`'s work in `session_id` asked for a Move
+/// that is still to wake its Agent into a Continuation of that work.
+pub(super) fn moving_for<R: Recipient>(
+    tree: &impl WorkTree<R>,
+    session_id: SessionId,
+    recipient: R,
+) -> bool {
+    tree.works(session_id).iter().any(|work| match work.stage {
+        Stage::Moving(turn_id) => {
+            work.recipient == recipient && wakes_after_move::<R>(tree, session_id, turn_id)
+        }
+        _ => false,
+    })
+}
+
 /// Whether more is owed of the work recipients set going in `session_id`:
 /// a Turn of it working, or anything it left going — Subagents, Watches, a
 /// wake or a Move — that may yet bring a Continuation.

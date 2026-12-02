@@ -42,8 +42,8 @@ use super::{
     brokered::{delegating_session, latest_agent_message, turn_failure},
     followed_work::{
         Ending, Followed, Recipient, WatchEnd, Work, WorkTree, hold_work, is_continuation,
-        let_go_of_settled_branches, let_go_of_spent_moves, owes_more, subagents_working_for,
-        turn_began, turns_settled, watch_ended,
+        let_go_of_settled_branches, let_go_of_spent_moves, moving_for, owes_more,
+        subagents_working_for, turn_began, turns_settled, watch_ended,
     },
     sidekick_reports::settled_turns,
 };
@@ -304,6 +304,7 @@ impl SessionStoreState {
                 LeftRunning {
                     watches: self.delegated_watches(child, delegating),
                     subagents: subagents_working,
+                    moving: moving_for(self, child, delegating),
                 },
             ),
         )
@@ -334,5 +335,159 @@ impl SessionStoreState {
                     .map(|record| record.snapshot.title.clone())
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ansi::NormalizedText;
+    use crate::protocol::{
+        ActivityId, AgentId, AgentIdentity, AgentSelection, CreateSessionRequest,
+        ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId,
+    };
+    use crate::provider::{Report, SubagentStretch};
+    use crate::sessions::{
+        BrokeredSpawn, DeliveredTurnStatus, ProviderTurnOutcome, SessionStore, StoreOutcome,
+        TrailingCommandOutput, session_moves::AgentMove,
+    };
+    use crate::storage::{StorageRepository, StorageWriter};
+
+    fn codex() -> AgentSelection {
+        AgentSelection {
+            provider: ProviderId::new("codex"),
+            model: ModelId::new("gpt-5.5"),
+            options: Vec::new(),
+        }
+    }
+
+    /// The Subagent Reports held for `session_id`'s Agent.
+    fn held(store: &SessionStore, session_id: crate::protocol::SessionId) -> Vec<Report> {
+        store.take_held_reports(session_id)
+    }
+
+    /// A Turn of a brokered Subagent's that asked to move its Session says
+    /// another Report follows, and the Continuation the Move wakes it into
+    /// is reported as the same work.
+    #[tokio::test]
+    async fn the_report_of_a_turn_that_asked_to_move_promises_the_continuation_it_wakes() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(data_dir.path()).await.unwrap();
+        let (writer, storage) = StorageWriter::spawn(repository);
+        let store = SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
+        let StoreOutcome::Created(caller) = store
+            .create(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Plan the work".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .unwrap()
+        else {
+            panic!("a fresh Prompt creates a Session");
+        };
+        let caller_id = caller.session.id;
+        store
+            .deliver_prompt(
+                caller_id,
+                caller.prompts[0].id,
+                None,
+                DeliveredTurnStatus::Active,
+            )
+            .unwrap();
+        let child = store
+            .spawn_brokered_subagent(
+                caller_id,
+                BrokeredSpawn {
+                    selection: codex(),
+                    name: "Researcher".to_owned(),
+                    description: "Survey the seams".to_owned(),
+                    delegation: NormalizedText {
+                        content: "Survey the seams.".to_owned(),
+                        truncated: false,
+                    },
+                    location: None,
+                },
+            )
+            .unwrap();
+        store.state.lock().unwrap().agent_moves.insert(
+            child.session_id,
+            AgentMove::Asked {
+                activity: ActivityId::new(),
+                turn: Some(child.turn_id),
+            },
+        );
+        let completes = |turn_id| {
+            store
+                .finish_provider_turn(
+                    child.session_id,
+                    turn_id,
+                    ProviderTurnOutcome::Completed {
+                        trailing_output: TrailingCommandOutput::new(),
+                    },
+                )
+                .unwrap();
+        };
+
+        completes(child.turn_id);
+        let reports = held(&store, caller_id);
+        let [Report::Subagent(report)] = reports.as_slice() else {
+            panic!("one Subagent Report: {reports:?}");
+        };
+        assert!(report.left_running.moving, "{report:?}");
+        assert!(report.promises_another());
+        assert!(
+            store
+                .read_brokered_subagent(caller_id, child.session_id)
+                .unwrap()
+                .owes_more,
+            "the Continuation the Move wakes is owed"
+        );
+
+        store
+            .state
+            .lock()
+            .unwrap()
+            .agent_moves
+            .insert(child.session_id, AgentMove::Continues);
+        let continuation = store
+            .begin_continuation(
+                child.session_id,
+                AgentIdentity {
+                    agent: AgentId::new("codex-agent"),
+                    selection: codex(),
+                },
+            )
+            .unwrap();
+        store
+            .state
+            .lock()
+            .unwrap()
+            .agent_moves
+            .remove(&child.session_id);
+        completes(continuation);
+        let reports = held(&store, caller_id);
+        let [Report::Subagent(report)] = reports.as_slice() else {
+            panic!("one Subagent Report: {reports:?}");
+        };
+        assert_eq!(report.stretch, SubagentStretch::Continuation);
+        assert!(!report.promises_another(), "{report:?}");
+        assert!(
+            !store
+                .read_brokered_subagent(caller_id, child.session_id)
+                .unwrap()
+                .owes_more
+        );
+
+        writer.shutdown().await.unwrap();
     }
 }

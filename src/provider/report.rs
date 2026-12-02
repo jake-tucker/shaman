@@ -186,12 +186,15 @@ pub struct LeftRunning {
     /// The names of the Subagents the Subagent delegated to that are still
     /// working.
     pub subagents: Vec<String>,
+    /// Whether the stretch asked for a Move of the Subagent's own Session,
+    /// which wakes it into a Continuation once it applies.
+    pub moving: bool,
 }
 
 impl LeftRunning {
     /// Whether nothing of the work runs on.
     pub fn is_empty(&self) -> bool {
-        self.watches.is_empty() && self.subagents.is_empty()
+        self.watches.is_empty() && self.subagents.is_empty() && !self.moving
     }
 }
 
@@ -286,7 +289,11 @@ impl fmt::Display for SubagentReport {
         )?;
         if self.promises_another() {
             formatter.write_str("\n\nIts work is not yet done.")?;
-            let LeftRunning { watches, subagents } = &self.left_running;
+            let LeftRunning {
+                watches,
+                subagents,
+                moving,
+            } = &self.left_running;
             if !watches.is_empty() {
                 formatter.write_str(" It left Watches running, which may wake it:")?;
                 quoted(formatter, watches)?;
@@ -297,13 +304,21 @@ impl fmt::Display for SubagentReport {
                 quoted(formatter, subagents)?;
                 formatter.write_str(".")?;
             }
-            formatter.write_str(
-                " Another Report follows when a Continuation they wake it into settles",
-            )?;
-            if !watches.is_empty() {
-                formatter.write_str(", or when its Watches end waking no one")?;
+            if !watches.is_empty() || !subagents.is_empty() {
+                formatter.write_str(
+                    " Another Report follows when a Continuation they wake it into settles",
+                )?;
+                if !watches.is_empty() {
+                    formatter.write_str(", or when its Watches end waking no one")?;
+                }
+                formatter.write_str(".")?;
             }
-            formatter.write_str(".")?;
+            if *moving {
+                formatter.write_str(
+                    " It asked to move its session, and Shaman wakes it there once the move \
+                     applies. Another report follows when that continuation settles.",
+                )?;
+            }
         } else if self.stretch == SubagentStretch::Continuation {
             formatter.write_str(
                 "\n\nNothing of that work is still running, so no further Report of it follows.",
@@ -592,6 +607,7 @@ mod tests {
             LeftRunning {
                 watches: vec!["cargo build".to_owned(), "npm test".to_owned()],
                 subagents: vec!["Reviewer".to_owned()],
+                moving: false,
             },
         );
         assert!(report.promises_another());
@@ -660,6 +676,30 @@ mod tests {
                     "It left Watches running, which may wake it: \"tail -f deploy.log\"."
                 )
                 && !text.contains("Nothing of that work"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_report_of_a_stretch_that_asked_to_move_says_another_follows() {
+        let report = report(
+            SubagentReportOutcome::Completed,
+            Some("Moving to the worktree."),
+        )
+        .left_working(
+            SubagentStretch::Delegated,
+            LeftRunning {
+                moving: true,
+                ..LeftRunning::default()
+            },
+        );
+        assert!(report.promises_another());
+        let text = report.to_string();
+        assert!(
+            text.contains(
+                "It asked to move its session, and Shaman wakes it there once the move applies. \
+                 Another report follows when that continuation settles."
+            ),
             "{text}"
         );
     }
