@@ -109,7 +109,7 @@ pub(crate) use workspaces::{Rerooting, Sighting};
 
 pub(crate) use brokered::{
     BrokeredLocation, BrokeredReadError, BrokeredResumeError, BrokeredSpawn, BrokeredSpawnCap,
-    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent, StillRunning,
+    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent,
 };
 pub(crate) use output::{
     command_output_changes, message_content_changes, reasoning_content_changes,
@@ -127,6 +127,7 @@ pub(crate) use settlement::{
     InterruptSessionError, InterruptTarget, OpenInterventions, ProviderTurnOutcome,
     TrailingCommandOutput,
 };
+pub(crate) use subagent_reports::StillRunning;
 pub(crate) use subagents::{DeliveredDelegation, StoredSubagent, opening_subagent_row};
 pub(crate) use title::{Derivation, ProposalRefusal, SetIconError, SetTitleError};
 pub(crate) use viewed::ViewSessionError;

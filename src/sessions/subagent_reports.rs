@@ -52,6 +52,37 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) struct DelegatingSession(pub(super) SessionId);
 
+/// What of the work delegating Agents set going in a brokered Subagent's
+/// Session still runs there, as a Report of a stretch of it and the Broker's
+/// reading of the Subagent alike tell it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StillRunning {
+    /// What each Watch of that work, live still, is doing, in its
+    /// Provider's own words, earliest first.
+    pub(crate) watches: Vec<String>,
+    /// Each Subagent a stretch of that work set working that still works,
+    /// by its own Session and the name its row gives it, in the order they
+    /// were set working.
+    pub(crate) subagents: Vec<(SessionId, String)>,
+    /// Whether a stretch of it asked for a Move of the Subagent's own
+    /// Session that is still to wake it into a Continuation.
+    pub(crate) moving: bool,
+}
+
+impl From<StillRunning> for LeftRunning {
+    fn from(running: StillRunning) -> Self {
+        Self {
+            watches: running.watches,
+            subagents: running
+                .subagents
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect(),
+            moving: running.moving,
+        }
+    }
+}
+
 /// One piece of work a Delegation set going in a brokered Subagent's
 /// Session, of which its delegating Agent is owed Reports for as long as it
 /// lasts.
@@ -176,33 +207,86 @@ impl SessionStoreState {
         self.hold_delegated_reports(owed, &[]);
     }
 
-    /// Whether more is owed of the work Delegations set going in the brokered
-    /// Subagent `session_id`: a Turn of it working, or anything it left
-    /// going that may yet bring a Continuation.
-    pub(super) fn owes_delegated_work(&self, session_id: SessionId) -> bool {
-        owes_more::<DelegatingSession>(self, session_id)
+    /// The delegating Agents whose work in the brokered Subagent `subagent`
+    /// the Agent of `reader` reads of through the Broker: its own, where it
+    /// delegated any of the work there, and otherwise — as for an Agent
+    /// reading a Subagent beneath one it delegated to — every delegating
+    /// Agent's.
+    pub(super) fn delegators_read_by(
+        &self,
+        subagent: SessionId,
+        reader: SessionId,
+    ) -> Vec<DelegatingSession> {
+        let Some(record) = self.sessions.get(&subagent) else {
+            return Vec::new();
+        };
+        let mut delegators = record
+            .snapshot
+            .turns
+            .iter()
+            .filter_map(|turn| delegating_session(&record.snapshot, turn.id))
+            .map(DelegatingSession)
+            .chain(record.delegated_work.iter().map(|work| work.recipient))
+            .collect::<Vec<_>>();
+        let reader = DelegatingSession(reader);
+        if delegators.contains(&reader) {
+            return vec![reader];
+        }
+        delegators.sort_by_key(|delegating| delegating.0.as_uuid());
+        delegators.dedup();
+        delegators
     }
 
-    /// What each Watch the work `delegating` set going left running in
-    /// `session_id`, live still, is doing, earliest first.
-    fn delegated_watches(
+    /// Whether more is owed to any of `delegators` of the work they set
+    /// going in the brokered Subagent `session_id`: a Turn of it working, or
+    /// anything it left going that may yet bring a Continuation.
+    pub(super) fn owes_delegated_work(
         &self,
         session_id: SessionId,
-        delegating: DelegatingSession,
-    ) -> Vec<String> {
-        let Some(record) = self.sessions.get(&session_id) else {
-            return Vec::new();
+        delegators: &[DelegatingSession],
+    ) -> bool {
+        owes_more(self, session_id, delegators)
+    }
+
+    /// What of the work `delegators` set going in the brokered Subagent
+    /// `subagent` still runs: what the Report of a stretch of it says it left
+    /// running, and what the Broker reads of it.
+    pub(super) fn still_running(
+        &self,
+        subagent: SessionId,
+        delegators: &[DelegatingSession],
+    ) -> StillRunning {
+        let mut running = StillRunning::default();
+        let Some(record) = self.sessions.get(&subagent) else {
+            return running;
         };
         let mut watches = record
             .watches
             .values()
-            .filter(|watch| watch.delegators.owners.contains(&delegating))
+            .filter(|watch| {
+                watch
+                    .delegators
+                    .owners
+                    .iter()
+                    .any(|owner| delegators.contains(owner))
+            })
             .collect::<Vec<_>>();
         watches.sort_by_key(|watch| watch.started_at);
-        watches
+        running.watches = watches
             .into_iter()
             .map(|watch| watch.description.clone())
-            .collect()
+            .collect();
+        for delegating in delegators {
+            for working in subagents_working_for(self, subagent, *delegating) {
+                if !running.subagents.iter().any(|(held, _)| *held == working) {
+                    running
+                        .subagents
+                        .push((working, self.subagent_name(subagent, working)));
+                }
+            }
+            running.moving |= moving_for(self, subagent, *delegating);
+        }
+        running
     }
 
     /// Holds the Report each of `owed` is told in for its delegating Agent.
@@ -282,10 +366,6 @@ impl SessionStoreState {
                 latest_agent_message(snapshot, turn.id).map(|message| message.content.as_str()),
             )
         };
-        let subagents_working = subagents_working_for(self, child, delegating)
-            .into_iter()
-            .map(|subagent| self.subagent_name(child, subagent))
-            .collect();
         Some(
             SubagentReport::new(
                 child,
@@ -301,11 +381,7 @@ impl SessionStoreState {
                 } else {
                     SubagentStretch::Delegated
                 },
-                LeftRunning {
-                    watches: self.delegated_watches(child, delegating),
-                    subagents: subagents_working,
-                    moving: moving_for(self, child, delegating),
-                },
+                self.still_running(child, &[delegating]).into(),
             ),
         )
     }

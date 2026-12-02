@@ -676,13 +676,14 @@ once settled, and null where Shaman never learned when it ended; and \
 \"failed\" stretch also carries \"error\": what it failed with, as its \
 Transcript says, where anything says why. \"still_running\", of the shape \
 {\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
-\"name\": \"...\"}, ...]}, says what of the work you delegated still runs \
-whatever \"status\" says: each Watch the Subagent left running, such as a \
-background command, in its Provider's own words, and each Subagent it \
-delegated to that still works. While any runs, more of that work may follow, \
-and a Subagent Report reaches you of each further stretch it wakes the \
-Subagent into. An id naming no Subagent spawned with spawn_subagent by you or \
-by a Subagent beneath you is refused.";
+\"name\": \"...\"}, ...], \"moving\": ...}, says what of the work you \
+delegated still runs whatever \"status\" says: each watch it left running, \
+such as a background command, in its provider's own words; each subagent it \
+delegated to that still works; and, as \"moving\", whether it asked to move \
+its session, which wakes it there once the move applies. While any of that \
+runs, more of the work may follow, and a report reaches you of each further \
+stretch it wakes the Subagent into. An id naming no Subagent spawned with \
+spawn_subagent by you or by a Subagent beneath you is refused.";
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
 Send more work to a Subagent spawned with spawn_subagent — by you, or by a \
@@ -722,9 +723,10 @@ to wait on — ones you spawned, or ones a Subagent beneath you spawned — and 
 less than 10 nor more than 600, a timeout outside those kept at the nearest. \
 Leave \"ids\" out to wait on every Subagent you spawned with spawn_subagent \
 that is working or has work you delegated still running. A Subagent counts as \
-settled only once its latest stretch has settled and nothing it left running \
-— a Watch, a Subagent it delegated to — may still wake it into more of that \
-work, so a Watch that never ends keeps the wait waiting until its timeout. \
+settled only once its latest stretch has settled and nothing of the work you \
+delegated to it — a watch it left running, a subagent it delegated to, a move \
+of its session — may still wake it into more of that work, so a watch that \
+never ends keeps the wait waiting until its timeout. \
 Answers as soon as any Subagent waited on has settled — at once, when one \
 already has — with JSON of the shape {\"settled\": [subagent, \
 ...], \"timed_out\": false, \"timeout_seconds\": ...}: one entry for every \
@@ -1239,6 +1241,9 @@ struct StillRunningReadout {
     /// What each live Watch is doing, in its Provider's own words.
     watches: Vec<String>,
     subagents: Vec<RunningSubagent>,
+    /// Whether it asked to move its Session, which wakes it there once the
+    /// move applies.
+    moving: bool,
 }
 
 /// A Subagent a Subagent delegated to that still works.
@@ -1257,6 +1262,7 @@ impl From<StillRunning> for StillRunningReadout {
                 .into_iter()
                 .map(|(session_id, name)| RunningSubagent { session_id, name })
                 .collect(),
+            moving: running.moving,
         }
     }
 }

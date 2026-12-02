@@ -46,6 +46,7 @@ use super::{
     posture::brokered_subagent_posture,
     projection::active_turn_id,
     settlement::{OpenInterventions, TrailingCommandOutput, fail_turn_changes},
+    subagent_reports::{DelegatingSession, StillRunning},
     subagents::{
         ChildSession, DeliveredDelegation, SubagentRoute, delegator, opening_brokered_subagent_row,
         stretches_of_work, subagent_title,
@@ -165,27 +166,15 @@ pub(crate) struct BrokeredSubagentReading {
     /// still working or settled any other way, and for a failure nothing
     /// explained.
     pub(crate) error: Option<String>,
-    /// What of the work Delegations set going in it still runs, whatever
-    /// its latest stretch's outcome.
+    /// What of the work the reading Agent delegated to it still runs,
+    /// whatever its latest stretch's outcome: as a Report of that work says
+    /// (see [`SessionStoreState::delegators_read_by`]).
     pub(crate) still_running: StillRunning,
     /// Whether more is owed of that work: its latest stretch still working,
     /// or anything that stretch or an earlier one left going that may yet
     /// wake it into a Continuation (CONTEXT.md: Subagent Report). A wait on
     /// it answers only once nothing more is.
     pub(crate) owes_more: bool,
-}
-
-/// What of the work Delegations set going in a brokered Subagent's Session
-/// still runs there: its live Watches and the Subagents it delegated to that
-/// still work.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StillRunning {
-    /// What each Watch live in the Subagent's own Session is doing, in its
-    /// Provider's own words, earliest first.
-    pub(crate) watches: Vec<String>,
-    /// Each Subagent it delegated to that still works, by its own Session
-    /// and the name its row gives it, in the order they were set working.
-    pub(crate) subagents: Vec<(SessionId, String)>,
 }
 
 /// Why a brokered Subagent could not be read for the Agent asking.
@@ -423,7 +412,7 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         state.reach_brokered_subagent(caller, subagent)?;
-        Ok(state.brokered_subagent_reading(subagent, SessionTimestamp::now()))
+        Ok(state.brokered_subagent_reading(caller, subagent, SessionTimestamp::now()))
     }
 
     /// Whether the Agent of `caller` may reach `subagent` through the Broker —
@@ -464,7 +453,8 @@ impl SessionStore {
             .filter(|(session_id, record)| {
                 record.snapshot.session.parent == Some(caller)
                     && record.is_brokered_subagent()
-                    && (record.is_at_work_itself() || state.owes_delegated_work(**session_id))
+                    && (record.is_at_work_itself()
+                        || state.owes_delegated_work(**session_id, &[DelegatingSession(caller)]))
             })
             .map(|(session_id, record)| (record.summary.created_at, *session_id))
             .collect::<Vec<_>>();
@@ -908,10 +898,13 @@ impl SessionStoreState {
     /// for.
     fn brokered_subagent_reading(
         &self,
+        reader: SessionId,
         subagent: SessionId,
         now: SessionTimestamp,
     ) -> BrokeredSubagentReading {
         let snapshot = &self.sessions[&subagent].snapshot;
+        let delegators = self.delegators_read_by(subagent, reader);
+        let still_running = self.still_running(subagent, &delegators);
         let Some(latest) = stretches_of_work(snapshot)
             .last()
             .copied()
@@ -923,7 +916,7 @@ impl SessionStoreState {
                 duration_ms: None,
                 message: None,
                 error: None,
-                still_running: self.still_running(subagent),
+                still_running,
                 owes_more: true,
             };
         };
@@ -943,39 +936,9 @@ impl SessionStoreState {
             message: latest_agent_message(snapshot, latest.id)
                 .map(|message| message.content.clone()),
             error: turn_failure(snapshot, latest).map(str::to_owned),
-            still_running: self.still_running(subagent),
-            owes_more: latest.status == TurnStatus::Active || self.owes_delegated_work(subagent),
-        }
-    }
-
-    /// What still runs in the brokered Subagent `subagent`'s own Session:
-    /// see [`StillRunning`].
-    fn still_running(&self, subagent: SessionId) -> StillRunning {
-        let snapshot = &self.sessions[&subagent].snapshot;
-        let mut subagents: Vec<(SessionId, String)> = Vec::new();
-        for activity in snapshot.activities.iter().rev() {
-            let Activity::Subagent {
-                session_id, name, ..
-            } = activity
-            else {
-                continue;
-            };
-            let works = self
-                .sessions
-                .get(session_id)
-                .is_some_and(|record| record.summary.session.working_since.is_some());
-            if works && !subagents.iter().any(|(held, _)| held == session_id) {
-                subagents.push((*session_id, name.clone()));
-            }
-        }
-        subagents.reverse();
-        StillRunning {
-            watches: self
-                .own_watches(subagent)
-                .into_iter()
-                .map(|watch| watch.description)
-                .collect(),
-            subagents,
+            still_running,
+            owes_more: latest.status == TurnStatus::Active
+                || self.owes_delegated_work(subagent, &delegators),
         }
     }
 

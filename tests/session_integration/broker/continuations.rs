@@ -554,7 +554,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
     );
     assert_eq!(
         reading["still_running"],
-        json!({ "watches": ["cargo test"], "subagents": [] }),
+        json!({ "watches": ["cargo test"], "subagents": [], "moving": false }),
         "and what of the work still runs is read beside it: {reading}"
     );
 
@@ -597,7 +597,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
     );
     assert_eq!(
         answer["settled"][0]["still_running"],
-        json!({ "watches": [], "subagents": [] }),
+        json!({ "watches": [], "subagents": [], "moving": false }),
         "{answer}"
     );
     assert_eq!(
@@ -661,6 +661,7 @@ async fn a_subagent_its_subagent_delegates_to_once_its_turn_settled_carries_the_
         json!({
             "watches": [],
             "subagents": [{ "session_id": grandchild_id, "name": "Researcher" }],
+            "moving": false,
         }),
         "the Subagent it delegated to is the work's"
     );
@@ -816,6 +817,100 @@ async fn watches_an_interrupt_of_the_parent_stops_are_told_of_to_no_one() {
     )
     .await;
     next_report_is_a_later_subagents(&mut delegating).await;
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
+
+/// Takes up the steer a Report delivers into `provider`'s working Turn.
+async fn steered(provider: &mut ControlledProviderSession, what: &str) {
+    timeout(PROGRESS_DEADLINE, provider.next_steer())
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+        .succeed();
+}
+
+#[tokio::test]
+async fn a_subagent_reads_and_is_waited_on_by_each_delegating_agent_as_its_own_work_stands() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut delegating = delegating(state_dir.path(), "broker-continuation-readers", None).await;
+    let descriptor = delegating.descriptor.clone();
+    delegating
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (mut child_provider, child_handoff) =
+        run_handed_child(&mut delegating.hosted.codex, codex_selection("high")).await;
+    let mut child_client = McpClient::handed(&child_handoff);
+    child_client.initialize().await;
+    let grandchild_id = child_client
+        .spawn_subagent(researcher("claude", "haiku", json!({})))
+        .await;
+    let (mut grandchild_provider, _) =
+        run_child(&mut delegating.hosted.claude, haiku_selection()).await;
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    steered(
+        &mut child_provider,
+        "the grandchild's Report steers the Subagent",
+    )
+    .await;
+    settled_turn(&descriptor, grandchild_id, 0).await;
+
+    // The top-level Agent resumes the grandchild itself, and that stretch
+    // leaves a Watch running: its work, not the Subagent's that spawned it.
+    let answer = delegating
+        .client
+        .send_to_subagent(grandchild_id, "Now run the tests.")
+        .await;
+    assert_eq!(answer["delivered"], json!("resumed"), "{answer}");
+    timeout(PROGRESS_DEADLINE, grandchild_provider.next_turn())
+        .await
+        .expect("the resume reaches the grandchild")
+        .succeed();
+    grandchild_provider
+        .emit_and_wait_until_observed(watch_started("watch-tests", "cargo test"))
+        .await;
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    steered(
+        &mut delegating.caller_provider,
+        "the resume's Report steers the top-level Agent",
+    )
+    .await;
+    settled_turn(&descriptor, grandchild_id, 1).await;
+
+    assert_eq!(
+        delegating.client.read_subagent(grandchild_id).await["still_running"]["watches"],
+        json!(["cargo test"]),
+        "the Agent whose work left the Watch reads it"
+    );
+    assert_eq!(
+        child_client.read_subagent(grandchild_id).await["still_running"]["watches"],
+        json!([]),
+        "the one whose work it is not reads nothing of it"
+    );
+    assert_eq!(
+        child_client
+            .wait_subagents(json!({ "ids": [grandchild_id], "timeout_seconds": 10 }))
+            .await["settled"][0]["session_id"],
+        json!(grandchild_id),
+        "nor waits on it"
+    );
+    assert_eq!(
+        delegating
+            .client
+            .wait_subagents(json!({ "ids": [grandchild_id], "timeout_seconds": 10 }))
+            .await["timed_out"],
+        json!(true),
+        "while the Agent owed it does"
+    );
 
     delegating
         .hosted
