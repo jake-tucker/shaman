@@ -34,16 +34,16 @@
 use crate::protocol::{Activity, SessionChange, SessionId, Turn, TurnId, TurnStatus};
 use crate::provider::{
     LeftRunning, Report, SubagentReport, SubagentReportOutcome, SubagentStretch, SubagentWorkEnded,
-    SubagentWorkEnding,
 };
 
 use super::{
-    SessionStoreState,
+    SessionStore, SessionStoreState,
     brokered::{delegating_session, latest_agent_message, turn_failure},
     followed_work::{
-        Ending, Followed, HeldWork, Recipient, WatchEnd, Work, WorkTree, is_continuation,
-        let_go_of_settled_branches, let_go_of_spent_moves, moving_for, owes_more,
-        subagents_working_for, turn_began, turns_settled, wake_waits, watch_ended,
+        Followed, HeldWork, Recipient, WatchEnd, Work, WorkTree, is_continuation,
+        let_go_of_moves_given_up, let_go_of_settled_branches, moving_for, owes_more,
+        reports_woke_no_continuation, subagents_working_for, turn_began, turns_settled,
+        watch_ended,
     },
     sidekick_reports::settled_turns,
 };
@@ -85,10 +85,12 @@ impl From<StillRunning> for LeftRunning {
 
 /// A delegating Agent is owed only its Subagent's own Session's work — a
 /// Subagent that Subagent delegated to reports to it in turn — and the
-/// Continuation a Move its Subagent asked for wakes it into.
+/// Continuation a Move its Subagent asked for wakes it into, and is told
+/// when the Subagents its work set working end with none to come of them.
 impl Recipient for DelegatingSession {
     const FOLLOWS_BRANCH: bool = false;
     const OWED_MOVES: bool = true;
+    const TOLD_SUBAGENTS_ENDED: bool = true;
 }
 
 impl WorkTree<DelegatingSession> for SessionStoreState {
@@ -120,6 +122,23 @@ impl WorkTree<DelegatingSession> for SessionStoreState {
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<DelegatingSession> {
         delegating_session(&self.sessions.get(&session_id)?.snapshot, turn.id)
             .map(DelegatingSession)
+    }
+}
+
+impl SessionStore {
+    /// Takes up that the Reports held for `session_id`'s Agent woke it into
+    /// no Continuation — a Turn already open there takes them, or nothing
+    /// running will begin one before its next Turn — so what the Subagents
+    /// a brokered Subagent delegated to had to say brings no Continuation of
+    /// the work: each delegating Agent owed nothing more of it there is told
+    /// so once, as it ended (CONTEXT.md: Subagent Report).
+    pub(crate) fn reports_woke_no_continuation(&self, session_id: SessionId) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let owed = reports_woke_no_continuation::<DelegatingSession>(&mut *state, session_id);
+        state.hold_delegated_reports(owed, &[]);
     }
 }
 
@@ -181,10 +200,29 @@ impl SessionStoreState {
             owed.extend(turns_settled::<DelegatingSession>(
                 self, session_id, &settling, None,
             ));
-            let_go_of_spent_moves::<DelegatingSession>(self, session_id);
+            owed.extend(let_go_of_moves_given_up::<DelegatingSession>(
+                self, session_id,
+            ));
             self.hold_delegated_reports(owed, repaired);
         }
-        let_go_of_settled_branches::<DelegatingSession>(self, session_id);
+        let owed = let_go_of_settled_branches::<DelegatingSession>(self, session_id);
+        self.hold_delegated_reports(owed, repaired);
+    }
+
+    /// Lets go of each Move a Turn of delegated work in `session_id` asked
+    /// for that an interrupt has ended, telling no one: whoever stopped it
+    /// is not answered with what it stopped.
+    pub(super) fn let_go_of_moves_unheard(&mut self, session_id: SessionId) {
+        let _ = let_go_of_moves_given_up::<DelegatingSession>(self, session_id);
+    }
+
+    /// Follows the work Delegations set going in `session_id` through a Move
+    /// its Agent asked for that will not wake it after all — replaced,
+    /// cancelled or failed, or its wake given up on — which no commit tells
+    /// of: each delegating Agent owed nothing more there is told so.
+    pub(super) fn follow_moves_given_up(&mut self, session_id: SessionId) {
+        let owed = let_go_of_moves_given_up::<DelegatingSession>(self, session_id);
+        self.hold_delegated_reports(owed, &[]);
     }
 
     /// Follows the work Delegations set going in `session_id` through a
@@ -235,16 +273,6 @@ impl SessionStoreState {
         delegators.sort_by_key(|delegating| delegating.0.as_uuid());
         delegators.dedup();
         delegators
-    }
-
-    /// Takes up that the Reports held for the brokered Subagent
-    /// `session_id`'s Agent wait for its next Turn, nothing running to wake
-    /// it: what the Subagents it delegated to had to say wakes no
-    /// Continuation, so each delegating Agent owed nothing more of the work
-    /// there is told so once.
-    pub(super) fn delegated_wake_waits(&mut self, session_id: SessionId) {
-        let owed = wake_waits::<DelegatingSession>(self, session_id);
-        self.hold_delegated_reports(owed, &[]);
     }
 
     /// Whether more is owed to any of `delegators` of the work they set
@@ -325,13 +353,7 @@ impl SessionStoreState {
                     Some(Report::from(SubagentWorkEnded {
                         subagent: session_id,
                         name: self.subagent_name(recipient.0, session_id),
-                        ending: match ending {
-                            Ending::WatchesWokeNoOne => SubagentWorkEnding::WatchesWokeNoOne,
-                            Ending::WithinAnotherTurn => {
-                                SubagentWorkEnding::WatchesSettledWithinAnotherTurn
-                            }
-                            Ending::WakeWaits => SubagentWorkEnding::WakeWaitsForNextTurn,
-                        },
+                        ending,
                     })),
                 ),
             };
@@ -432,7 +454,7 @@ mod tests {
         ActivityId, AgentId, AgentIdentity, AgentSelection, CreateSessionRequest,
         ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId,
     };
-    use crate::provider::{Report, SubagentStretch};
+    use crate::provider::{Report, SubagentStretch, SubagentWorkEnded, WorkEnding};
     use crate::sessions::{
         BrokeredSpawn, DeliveredTurnStatus, ProviderTurnOutcome, SessionStore, StoreOutcome,
         TrailingCommandOutput, session_moves::AgentMove,
@@ -447,11 +469,18 @@ mod tests {
         }
     }
 
-    /// A Turn of a brokered Subagent's that asked to move its Session says
-    /// another Report follows, and the Continuation the Move wakes it into
-    /// is reported as the same work.
-    #[tokio::test]
-    async fn the_report_of_a_turn_that_asked_to_move_promises_the_continuation_it_wakes() {
+    /// A store holding a top-level Session at work and the brokered
+    /// Subagent it spawned, whose first Turn — its Delegation's — works and
+    /// has asked to move its Session: the store's writer, the store, the
+    /// Session and the Subagent's spawn.
+    async fn moving_subagent() -> (
+        StorageWriter,
+        SessionStore,
+        crate::protocol::SessionId,
+        crate::sessions::brokered::SpawnedBrokeredSubagent,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
         let data_dir = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let repository = StorageRepository::open(data_dir.path()).await.unwrap();
@@ -508,19 +537,34 @@ mod tests {
                 turn: Some(child.turn_id),
             },
         );
-        let completes = |turn_id| {
-            store
-                .finish_provider_turn(
-                    child.session_id,
-                    turn_id,
-                    ProviderTurnOutcome::Completed {
-                        trailing_output: TrailingCommandOutput::new(),
-                    },
-                )
-                .unwrap();
-        };
+        (writer, store, caller_id, child, data_dir, workspace)
+    }
 
-        completes(child.turn_id);
+    /// Settles `turn_id` of `child` as completed.
+    fn completes(
+        store: &SessionStore,
+        child: crate::protocol::SessionId,
+        turn_id: crate::protocol::TurnId,
+    ) {
+        store
+            .finish_provider_turn(
+                child,
+                turn_id,
+                ProviderTurnOutcome::Completed {
+                    trailing_output: TrailingCommandOutput::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    /// A Turn of a brokered Subagent's that asked to move its Session says
+    /// another Report follows, and the Continuation the Move wakes it into
+    /// is reported as the same work.
+    #[tokio::test]
+    async fn the_report_of_a_turn_that_asked_to_move_promises_the_continuation_it_wakes() {
+        let (writer, store, caller_id, child, _data, _workspace) = moving_subagent().await;
+
+        completes(&store, child.session_id, child.turn_id);
         let reports = store.take_held_reports(caller_id);
         let [Report::Subagent(report)] = reports.as_slice() else {
             panic!("one Subagent Report: {reports:?}");
@@ -556,13 +600,51 @@ mod tests {
             .unwrap()
             .agent_moves
             .remove(&child.session_id);
-        completes(continuation);
+        completes(&store, child.session_id, continuation);
         let reports = store.take_held_reports(caller_id);
         let [Report::Subagent(report)] = reports.as_slice() else {
             panic!("one Subagent Report: {reports:?}");
         };
         assert_eq!(report.stretch, SubagentStretch::Continuation);
         assert!(!report.promises_another(), "{report:?}");
+        assert!(
+            !store
+                .read_brokered_subagent(caller_id, child.session_id)
+                .unwrap()
+                .owes_more
+        );
+
+        writer.shutdown().await.unwrap();
+    }
+
+    /// A Move whose wake cannot begin breaks the promise its Turn's Report
+    /// made, so the delegating Agent is told once that nothing more is owed,
+    /// and a wait answers.
+    #[tokio::test]
+    async fn a_move_whose_wake_cannot_begin_leaves_nothing_more_owed() {
+        let (writer, store, caller_id, child, _data, _workspace) = moving_subagent().await;
+        completes(&store, child.session_id, child.turn_id);
+        let reports = store.take_held_reports(caller_id);
+        assert!(
+            matches!(reports.as_slice(), [Report::Subagent(report)] if report.left_running.moving),
+            "{reports:?}"
+        );
+
+        store
+            .state
+            .lock()
+            .unwrap()
+            .agent_moves
+            .insert(child.session_id, AgentMove::Continues);
+        store.forgo_move_continuation(child.session_id);
+        assert_eq!(
+            store.take_held_reports(caller_id),
+            [Report::from(SubagentWorkEnded {
+                subagent: child.session_id,
+                name: "Researcher".to_owned(),
+                ending: WorkEnding::MoveWakesNoOne,
+            })]
+        );
         assert!(
             !store
                 .read_brokered_subagent(caller_id, child.session_id)

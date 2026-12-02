@@ -66,7 +66,7 @@ use crate::protocol::{
     TurnStatus,
 };
 use crate::provider::{
-    SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome,
+    SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome, WorkEnding,
 };
 use crate::session_projection::agent_reading;
 
@@ -74,10 +74,9 @@ use super::{
     SessionStoreState,
     brokered::turn_failure,
     followed_work::{
-        Ending, Followed, HeldWork, Recipient, SessionTree, WatchEnd, Work, WorkTree,
-        follow_watches, hold_work, is_continuation, let_go_of_settled_branches,
-        recipients_concerned, started_within, subagents_live, turn_began, turns_settled,
-        watch_ended,
+        Followed, HeldWork, Recipient, SessionTree, WatchEnd, Work, WorkTree, follow_watches,
+        hold_work, is_continuation, let_go_of_settled_branches, recipients_concerned,
+        started_within, subagents_live, turn_began, turns_settled, watch_ended,
     },
 };
 
@@ -132,14 +131,12 @@ pub(crate) enum Owed {
         activity_id: ActivityId,
         intervention: SidekickIntervention,
     },
-    /// The Watches the Sidekick's work left running in `session_id` ended
-    /// with no Continuation of the Sidekick's to come of them: the last
-    /// settling within a Turn someone else began, where
-    /// `within_another_turn`, and waking no one otherwise.
-    WatchesEnded {
+    /// What the Sidekick's work left going in `session_id` ended as
+    /// `ending` says, with no Continuation of the Sidekick's to come of it.
+    WorkEnded {
         sidekick: SessionId,
         session_id: SessionId,
-        within_another_turn: bool,
+        ending: WorkEnding,
     },
 }
 
@@ -149,7 +146,7 @@ impl Owed {
         match self {
             Self::Settled { sidekick, .. }
             | Self::Asked { sidekick, .. }
-            | Self::WatchesEnded { sidekick, .. } => sidekick,
+            | Self::WorkEnded { sidekick, .. } => sidekick,
         }
     }
 
@@ -175,10 +172,10 @@ impl From<Followed<SessionId>> for Owed {
                 recipient,
                 session_id,
                 ending,
-            } => Self::WatchesEnded {
+            } => Self::WorkEnded {
                 sidekick: recipient,
                 session_id,
-                within_another_turn: ending == Ending::WithinAnotherTurn,
+                ending,
             },
         }
     }
@@ -289,10 +286,13 @@ pub(super) fn prompting_sidekick(snapshot: &SessionSnapshot, turn: &Turn) -> Opt
 }
 
 /// A Sidekick, by its own Session, is owed its whole branch, and no
-/// Continuation a Move wakes its work's Agent into.
+/// Continuation a Move wakes its work's Agent into, and is told nothing of
+/// its Subagents ending with none to come of them (CONTEXT.md: Sidekick
+/// Report).
 impl Recipient for SessionId {
     const FOLLOWS_BRANCH: bool = true;
     const OWED_MOVES: bool = false;
+    const TOLD_SUBAGENTS_ENDED: bool = false;
 }
 
 impl WorkTree<SessionId> for SessionStoreState {
@@ -396,7 +396,9 @@ impl SessionStoreState {
             &settled_turns(changes, repaired),
             None,
         )));
-        let_go_of_settled_branches::<SessionId>(self, session_id);
+        owed.extend(Owed::all(let_go_of_settled_branches::<SessionId>(
+            self, session_id,
+        )));
         for owed in owed {
             if let Some(report) = self.local_report(owed) {
                 self.hold_report(owed.sidekick(), report);
@@ -484,13 +486,11 @@ impl SessionStoreState {
                     subagents_live(self, session_id, sidekick, None) == Some(true),
                 )
             }
-            Owed::WatchesEnded {
-                session_id,
-                within_another_turn,
-                ..
-            } => Some(SidekickReport::watches_ended(
+            Owed::WorkEnded {
+                session_id, ending, ..
+            } => Some(SidekickReport::work_ended(
                 self.subject_of(session_id),
-                within_another_turn,
+                ending,
             )),
             Owed::Asked {
                 session_id,

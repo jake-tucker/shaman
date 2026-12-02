@@ -702,14 +702,15 @@ impl SessionStore {
         let mut awaited = HashSet::new();
         let mut over = Vec::new();
         found.retain(|owed| {
-            let Owed::WatchesEnded {
+            let Owed::WorkEnded {
                 sidekick,
                 session_id,
-                within_another_turn,
+                ending,
             } = *owed
             else {
                 return true;
             };
+            let within_another_turn = ending.is_within_another_turn();
             let left = (sidekick, session_id);
             let promised = kept.promised.contains(&left);
             if settling.contains(&left) || !(promised || kept.seen.contains_key(&left)) {
@@ -826,7 +827,7 @@ impl SessionStore {
                 // That Watches ended is told while the Sidekick is still
                 // promised it, and never kept as told: it may be owed again.
                 let closing = told.iter().find_map(|told| match *told {
-                    Owed::WatchesEnded {
+                    Owed::WorkEnded {
                         sidekick,
                         session_id,
                         ..
@@ -1106,14 +1107,13 @@ impl TreeKept {
                         told: vec![owed],
                     });
                 }
-                Owed::WatchesEnded {
+                Owed::WorkEnded {
                     sidekick,
                     session_id,
-                    within_another_turn,
-                    ..
+                    ending,
                 } => raises.push(RemoteRaise::Report {
                     sidekick,
-                    report: SidekickReport::watches_ended(subject(session_id), within_another_turn),
+                    report: SidekickReport::work_ended(subject(session_id), ending),
                     told: vec![owed],
                 }),
             }
@@ -1613,7 +1613,7 @@ impl Replay<'_> {
         let sessions = self.snapshots.keys().copied().collect::<Vec<_>>();
         for session_id in sessions {
             let_go_of_untaken_prompts(self, session_id);
-            let_go_of_settled_branches(self, session_id);
+            found.extend(Owed::all(let_go_of_settled_branches(self, session_id)));
             found.extend(Owed::all(let_go_of_ended_watches(self, session_id)));
             for sidekick in let_go_of_settled_subagents(self, session_id) {
                 self.settled_subagents.push((sidekick, session_id));

@@ -14,7 +14,7 @@
 
 use shaman::provider::{
     LeftRunning, ProviderWatchId, ProviderWatchOutcome, Report, SubagentReport,
-    SubagentReportOutcome, SubagentStretch, SubagentWorkEnded, SubagentWorkEnding,
+    SubagentReportOutcome, SubagentStretch, SubagentWorkEnded, WorkEnding,
 };
 
 use super::reports::{ANSWER, report_of};
@@ -205,7 +205,7 @@ async fn a_continuation_a_watch_wakes_is_reported_and_adds_no_row() {
 
 /// The Report that nothing more is owed of `child_id`'s delegated work, its
 /// last ending as `ending` says.
-fn work_ended(child_id: SessionId, ending: SubagentWorkEnding) -> Report {
+fn work_ended(child_id: SessionId, ending: WorkEnding) -> Report {
     SubagentWorkEnded {
         subagent: child_id,
         name: "Researcher".to_owned(),
@@ -253,7 +253,7 @@ async fn watches_ending_waking_no_one_are_told_once_as_nothing_more_owed() {
             "the Report of the Watches' ending wakes the parent"
         )
         .await,
-        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
+        [work_ended(child_id, WorkEnding::WatchesWokeNoOne)]
     );
     next_report_is_a_later_subagents(&mut delegating).await;
 
@@ -528,7 +528,7 @@ async fn a_watch_heard_of_after_its_turn_settled_is_that_turns_delegated_work() 
             "the Report of the Watch's ending wakes the parent"
         )
         .await,
-        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)],
+        [work_ended(child_id, WorkEnding::WatchesWokeNoOne)],
         "the Watch was the settled Turn's, and so the parent's to be told of"
     );
 
@@ -606,7 +606,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
             "the Report of the Watch's ending wakes the parent"
         )
         .await,
-        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
+        [work_ended(child_id, WorkEnding::WatchesWokeNoOne)]
     );
     assert_eq!(
         delegating
@@ -775,7 +775,7 @@ async fn a_watch_heard_of_once_a_continuation_of_the_work_settled_is_the_works()
             "the Report of the Watch's ending wakes the parent"
         )
         .await,
-        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
+        [work_ended(child_id, WorkEnding::WatchesWokeNoOne)]
     );
 
     delegating
@@ -967,10 +967,7 @@ async fn a_grandchilds_report_that_can_wake_no_one_leaves_nothing_more_owed() {
         .await;
     assert_eq!(
         woken_with(&mut delegating, "the parent is told nothing more is owed").await,
-        [work_ended(
-            child_id,
-            SubagentWorkEnding::WakeWaitsForNextTurn
-        )]
+        [work_ended(child_id, WorkEnding::SubagentsWakeNoOne)]
     );
     assert_eq!(
         delegating

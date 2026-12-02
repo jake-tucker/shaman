@@ -9,7 +9,7 @@
 //! what follows is the rest of the tree's Watches.
 
 use shaman::provider::{
-    ProviderWatchId, ProviderWatchOutcome, Report, SubagentWorkEnded, SubagentWorkEnding,
+    ProviderWatchId, ProviderWatchOutcome, Report, SubagentWorkEnded, WorkEnding,
 };
 
 use super::stops::interrupt;
@@ -134,7 +134,7 @@ async fn a_watch_a_brokered_subagent_started_is_stopped_through_its_own_provider
         [Report::from(SubagentWorkEnded {
             subagent: child_id,
             name: "Researcher".to_owned(),
-            ending: SubagentWorkEnding::WatchesWokeNoOne,
+            ending: WorkEnding::WatchesWokeNoOne,
         })]
     );
     woken.succeed();

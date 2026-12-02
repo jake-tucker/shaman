@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use super::{bounded, duration};
+use super::{WorkEnding, bounded, duration};
 use crate::protocol::{SessionId, SessionReference};
 use crate::session_projection::agent_reading::{self, EntryNumber};
 
@@ -74,13 +74,12 @@ pub enum SidekickReportOccasion {
         /// reported as it settles.
         subagents_work_on: bool,
     },
-    /// The Watches the Sidekick's work left running in the Session ended
-    /// with no Continuation of the Sidekick's to come of them, so nothing
-    /// more is owed of it.
-    WatchesEnded {
-        /// Whether the last of them settled within a Turn someone else
-        /// began, which is theirs; otherwise they ended waking no one.
-        within_another_turn: bool,
+    /// What the Sidekick's work left going in the Session ended with no
+    /// Continuation of the Sidekick's to come of it, so nothing more is
+    /// owed of it.
+    WorkEnded {
+        /// What ended, and how.
+        ending: WorkEnding,
     },
     /// The Session came to owe an Intervention, which leaves its work
     /// waiting — or, told only once it was settled, did.
@@ -262,16 +261,13 @@ impl SidekickReport {
         )
     }
 
-    /// The Report that the Watches the Sidekick's work left running in
-    /// `subject` ended with no Continuation of its own to come of them —
-    /// the last settling within a Turn someone else began, where
-    /// `within_another_turn` — so nothing more is owed of it.
-    pub(crate) fn watches_ended(subject: SidekickReportSubject, within_another_turn: bool) -> Self {
+    /// The Report that what the Sidekick's work left going in `subject`
+    /// ended as `ending` says, with no Continuation of its own to come of
+    /// it, so nothing more is owed of it.
+    pub(crate) fn work_ended(subject: SidekickReportSubject, ending: WorkEnding) -> Self {
         Self::Session {
             subject,
-            occasion: SidekickReportOccasion::WatchesEnded {
-                within_another_turn,
-            },
+            occasion: SidekickReportOccasion::WorkEnded { ending },
         }
     }
 
@@ -519,19 +515,39 @@ fn session_report(
                  read_session says how it was settled."
             )
         }
-        SidekickReportOccasion::WatchesEnded {
-            within_another_turn,
-        } => {
-            let ended = if *within_another_turn {
-                "settled within a Turn someone else began there, which is theirs and is not \
-                 reported to you"
-            } else {
-                "ended without waking its Agent"
+        SidekickReportOccasion::WorkEnded { ending } => {
+            let theirs = "within a turn someone else began there, which is theirs and is not \
+                          reported to you";
+            let ended = match ending {
+                WorkEnding::WatchesWokeNoOne => format!(
+                    "the Watches left running in {session} ended without waking its Agent, so no \
+                     further Report"
+                ),
+                WorkEnding::WatchesSettledWithinAnotherTurn => format!(
+                    "the Watches left running in {session} settled within a Turn someone else \
+                     began there, which is theirs and is not reported to you, so no further Report"
+                ),
+                WorkEnding::SubagentsWakeNoOne => format!(
+                    "the subagents the work set working in {session} have settled, but its agent \
+                     has no provider process running to wake, so their reports wait for its next \
+                     turn and no further report"
+                ),
+                WorkEnding::SubagentsReportedWithinAnotherTurn => format!(
+                    "the subagents the work set working in {session} reported {theirs}, so no \
+                     further report"
+                ),
+                WorkEnding::MoveWakesNoOne => format!(
+                    "the move of {session} its agent asked for will not wake it after all, so no \
+                     further report"
+                ),
+                WorkEnding::MoveTakenWithinAnotherTurn => format!(
+                    "the move of {session} its agent asked for was taken up {theirs}, so no \
+                     further report"
+                ),
             };
             write!(
                 formatter,
-                "the Watches left running in {session} {ended}, so no further Report of that \
-                 work follows. {ids}: read_session says how it stands."
+                "{ended} of that work follows. {ids}: read_session says how it stands."
             )
         }
         SidekickReportOccasion::PastFollowing => write!(
@@ -736,12 +752,12 @@ mod tests {
     #[test]
     fn watches_that_ended_say_how_and_that_no_report_follows() {
         let session_id = SessionId::new();
-        let ended = |within| {
-            SidekickReport::watches_ended(subject(session_id, "Fix the flaky test", None), within)
+        let ended = |ending| {
+            SidekickReport::work_ended(subject(session_id, "Fix the flaky test", None), ending)
                 .to_string()
         };
         assert_eq!(
-            ended(false),
+            ended(WorkEnding::WatchesWokeNoOne),
             format!(
                 "Sidekick Report from Shaman: the Watches left running in the Session \"Fix the \
                  flaky test\" you set to work ended without waking its Agent, so no further \
@@ -750,7 +766,18 @@ mod tests {
             )
         );
         assert_eq!(
-            ended(true),
+            ended(WorkEnding::SubagentsWakeNoOne),
+            format!(
+                "Sidekick Report from Shaman: the subagents the work set working in the Session \
+                 \"Fix the flaky test\" you set to work have settled, but its agent has no \
+                 provider process running to wake, so their reports wait for its next turn and \
+                 no further report of that work follows. Its session_id is {session_id}: \
+                 read_session says how it stands."
+            ),
+            "the wake-waits ending is told as itself, not as Watches waking no one"
+        );
+        assert_eq!(
+            ended(WorkEnding::WatchesSettledWithinAnotherTurn),
             format!(
                 "Sidekick Report from Shaman: the Watches left running in the Session \"Fix the \
                  flaky test\" you set to work settled within a Turn someone else began there, \

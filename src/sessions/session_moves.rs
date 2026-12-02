@@ -519,10 +519,13 @@ impl SessionStore {
     /// since none could begin: the note of the Move, where it is still owed,
     /// waits for the head of the Session's next Turn as any does.
     pub(crate) fn forgo_move_continuation(&self, session_id: SessionId) {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .expect("Session store lock is not poisoned")
-            .take_move_continuation(session_id);
+            .expect("Session store lock is not poisoned");
+        if state.take_move_continuation(session_id) {
+            state.follow_moves_given_up(session_id);
+        }
     }
 
     /// Says whether the Provider is about to wake `session_id`'s Agent with a
@@ -883,6 +886,7 @@ impl SessionStoreState {
             self.agent_moves.insert(session_id, AgentMove::Continues);
         } else {
             self.agent_moves.remove(&session_id);
+            self.follow_moves_given_up(session_id);
         }
     }
 
@@ -891,6 +895,7 @@ impl SessionStoreState {
     fn forget_asked_move(&mut self, session_id: SessionId) {
         if let Some(AgentMove::Asked { .. }) = self.agent_moves.get(&session_id) {
             self.agent_moves.remove(&session_id);
+            self.follow_moves_given_up(session_id);
         }
     }
 
@@ -909,6 +914,8 @@ impl SessionStoreState {
     /// stopped it is not answered with the Agent at work again.
     pub(super) fn forget_agent_move(&mut self, session_id: SessionId) {
         self.agent_moves.remove(&session_id);
+        // Nor is the Agent that delegated the work told of it.
+        self.let_go_of_moves_unheard(session_id);
     }
 
     /// Whether the Session's own Provider process has anything left to do for

@@ -49,6 +49,8 @@ use crate::protocol::{
     TurnStatus,
 };
 
+use crate::provider::WorkEnding;
+
 use super::{SessionStoreState, brokered::delegating_session, session_moves::AgentMove};
 
 /// One piece of work a recipient set going in a Session, of which it is
@@ -178,6 +180,11 @@ pub(super) trait Recipient: Copy + Eq {
     /// Whether it is owed the Continuation a Move its work's Agent asked for
     /// wakes that Agent into.
     const OWED_MOVES: bool;
+    /// Whether it is told when the Subagents its work set working end with
+    /// no Continuation of that work to come of them: what they had to say
+    /// went into a Turn someone else began, or waits for a next Turn that
+    /// nothing running will begin.
+    const TOLD_SUBAGENTS_ENDED: bool;
 }
 
 /// What the rule reads of the Sessions of one Server, whoever is owed.
@@ -248,22 +255,30 @@ pub(super) enum Followed<R> {
     Ended {
         recipient: R,
         session_id: SessionId,
-        ending: Ending,
+        ending: WorkEnding,
     },
 }
 
-/// How the last of a recipient's work in a Session ended, with no
-/// Continuation of it to come.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Ending {
-    /// The last of the Watches it left running ended waking no one.
-    WatchesWokeNoOne,
-    /// The last of them settled within a Turn someone else began, which
-    /// takes what it had to say.
-    WithinAnotherTurn,
-    /// The Subagents it set working settled, but what they had to say waits
-    /// for the Agent's next Turn, there being nothing running to wake it.
-    WakeWaits,
+/// Raises, where `recipient` is still held and nothing more of its work in
+/// `session_id` is owed, that its work there ended as `ending`.
+fn ended_if_done<R: Recipient>(
+    tree: &impl WorkTree<R>,
+    session_id: SessionId,
+    recipient: R,
+    ending: WorkEnding,
+    owed: &mut Vec<Followed<R>>,
+) {
+    let told = Followed::Ended {
+        recipient,
+        session_id,
+        ending,
+    };
+    if tree.recipient_held(recipient)
+        && !owes_more(tree, session_id, &[recipient])
+        && !owed.contains(&told)
+    {
+        owed.push(told);
+    }
 }
 
 /// Holds `work` among what recipients set going in a Session, `works`,
@@ -473,6 +488,7 @@ pub(super) fn turn_began<R: Recipient>(
         .filter(|work| work.stage == Stage::FollowingSubagents)
         .copied()
         .collect::<Vec<_>>();
+    let mut owed = Vec::new();
     for work in delegating {
         let live = subagents_live(tree, session_id, work.recipient, at);
         let held = tree.recipient_held(work.recipient);
@@ -494,6 +510,15 @@ pub(super) fn turn_began<R: Recipient>(
         };
         if !followed_on {
             works.retain(|held| *held != work);
+            if R::TOLD_SUBAGENTS_ENDED && !continuation && !is_own && live == Some(false) {
+                ended_if_done(
+                    tree,
+                    session_id,
+                    work.recipient,
+                    WorkEnding::SubagentsReportedWithinAnotherTurn,
+                    &mut owed,
+                );
+            }
         }
     }
     let watched = tree
@@ -505,7 +530,6 @@ pub(super) fn turn_began<R: Recipient>(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut owed = Vec::new();
     for (work, live) in watched {
         let own = Work::working(work.recipient, turn_id);
         let held = tree.recipient_held(work.recipient);
@@ -519,7 +543,7 @@ pub(super) fn turn_began<R: Recipient>(
             owed.push(Followed::Ended {
                 recipient: work.recipient,
                 session_id,
-                ending: Ending::WithinAnotherTurn,
+                ending: WorkEnding::WatchesSettledWithinAnotherTurn,
             });
         }
         // Watches not known to be live are followed on through the Turn
@@ -538,25 +562,35 @@ pub(super) fn turn_began<R: Recipient>(
         .collect::<Vec<_>>();
     for work in moving {
         let held = tree.recipient_held(work.recipient);
+        let is_own = is_work_of(tree, session_id, turn_id, work.recipient);
         let Some(works) = tree.works_mut(session_id) else {
             continue;
         };
         works.retain(|held| *held != work);
         if continuation && held {
             hold_work(works, Work::working(work.recipient, turn_id));
+        } else if !is_own {
+            ended_if_done(
+                tree,
+                session_id,
+                work.recipient,
+                WorkEnding::MoveTakenWithinAnotherTurn,
+                &mut owed,
+            );
         }
     }
     owed
 }
 
 /// Lets go of each Move a recipient's settled Turn in `session_id` asked for
-/// that is no longer to wake its Agent: replaced, cancelled, failed, or
-/// given up on. Nothing comes of it, so nothing is told.
-pub(super) fn let_go_of_spent_moves<R: Recipient>(
+/// that is no longer to wake its Agent: replaced, cancelled, failed, or its
+/// wake given up on. No Continuation comes of it, so each recipient owed
+/// nothing more there is owed the telling that its work ended so.
+pub(super) fn let_go_of_moves_given_up<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
-) {
-    let spent = tree
+) -> Vec<Followed<R>> {
+    let given_up = tree
         .works(session_id)
         .iter()
         .filter(|work| match work.stage {
@@ -566,8 +600,19 @@ pub(super) fn let_go_of_spent_moves<R: Recipient>(
         .copied()
         .collect::<Vec<_>>();
     if let Some(works) = tree.works_mut(session_id) {
-        works.retain(|work| !spent.contains(work));
+        works.retain(|work| !given_up.contains(work));
     }
+    let mut owed = Vec::new();
+    for work in given_up {
+        ended_if_done(
+            tree,
+            session_id,
+            work.recipient,
+            WorkEnding::MoveWakesNoOne,
+            &mut owed,
+        );
+    }
+    owed
 }
 
 /// Whether a Turn of `recipient`'s work in `session_id` asked for a Move
@@ -667,9 +712,9 @@ pub(super) fn watch_ended<R: Recipient>(
                 recipient: work.recipient,
                 session_id,
                 ending: if active.is_some() {
-                    Ending::WithinAnotherTurn
+                    WorkEnding::WatchesSettledWithinAnotherTurn
                 } else {
-                    Ending::WatchesWokeNoOne
+                    WorkEnding::WatchesWokeNoOne
                 },
             });
         }
@@ -703,7 +748,7 @@ pub(super) fn let_go_of_ended_watches<R: Recipient>(
             owed.push(Followed::Ended {
                 recipient: work.recipient,
                 session_id,
-                ending: Ending::WatchesWokeNoOne,
+                ending: WorkEnding::WatchesWokeNoOne,
             });
         }
     }
@@ -865,23 +910,33 @@ fn holds_only_rows(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
         })
 }
 
-/// Takes up that what Subagents had to say waits for the next Turn of
-/// `session_id`'s Agent, there being nothing running to wake it into a
-/// Continuation: each recipient that followed Subagents there all settled
-/// lets go of them, and where nothing more of its work is owed there, it is
-/// owed the telling that the work ended so.
-pub(super) fn wake_waits<R: Recipient>(
+/// Takes up that the Reports held for `session_id`'s Agent woke it into no
+/// Continuation: a Turn already open there takes them, or — with none open
+/// — nothing running will begin one before its next Turn. Each recipient
+/// that followed Subagents there, all settled, lets go of them, and where
+/// nothing more of its work is owed there it is owed the telling that its
+/// work ended so — but for one whose work the open Turn is, which carries
+/// that work on.
+pub(super) fn reports_woke_no_continuation<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
 ) -> Vec<Followed<R>> {
+    let open = tree.snapshot(session_id).and_then(|snapshot| {
+        snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.status == TurnStatus::Active)
+            .map(|turn| turn.id)
+    });
     let mut owed = Vec::new();
     for recipient in let_go_of_settled_subagents(tree, session_id) {
-        if tree.recipient_held(recipient) && !owes_more(tree, session_id, &[recipient]) {
-            owed.push(Followed::Ended {
-                recipient,
-                session_id,
-                ending: Ending::WakeWaits,
-            });
+        let ending = match open {
+            Some(turn_id) if is_work_of(tree, session_id, turn_id, recipient) => continue,
+            Some(_) => WorkEnding::SubagentsReportedWithinAnotherTurn,
+            None => WorkEnding::SubagentsWakeNoOne,
+        };
+        if R::TOLD_SUBAGENTS_ENDED {
+            ended_if_done(tree, session_id, recipient, ending, &mut owed);
         }
     }
     owed
@@ -913,11 +968,14 @@ pub(super) fn let_go_of_settled_subagents<R: Recipient>(
 /// Lets go of each branch a recipient's settled Turn set going, in
 /// `session_id` or a Session above it, known to have settled whole. Where a
 /// Turn is at work in the Session holding it, that Turn takes what the
-/// Subagents had to say, so no Continuation they wake is followed for.
+/// Subagents had to say, so no Continuation they wake is followed for: a
+/// recipient whose work that Turn is not is owed the telling that its work
+/// there ended so, where nothing more of it is owed.
 pub(super) fn let_go_of_settled_branches<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
-) {
+) -> Vec<Followed<R>> {
+    let mut owed = Vec::new();
     for holder in lineage(tree, session_id) {
         let settled = tree
             .works(holder)
@@ -933,15 +991,16 @@ pub(super) fn let_go_of_settled_branches<R: Recipient>(
         if let Some(works) = tree.works_mut(holder) {
             works.retain(|work| !settled.contains(work));
         }
-        let taken = tree.snapshot(holder).is_some_and(|snapshot| {
+        let taken = tree.snapshot(holder).and_then(|snapshot| {
             snapshot
                 .turns
                 .iter()
-                .any(|turn| turn.status == TurnStatus::Active)
+                .find(|turn| turn.status == TurnStatus::Active)
+                .map(|turn| turn.id)
         });
-        if !taken {
+        let Some(taken) = taken else {
             continue;
-        }
+        };
         let spoken = settled
             .iter()
             .map(|work| work.recipient)
@@ -952,7 +1011,19 @@ pub(super) fn let_go_of_settled_branches<R: Recipient>(
                 !(work.stage == Stage::FollowingSubagents && spoken.contains(&work.recipient))
             });
         }
+        for recipient in spoken {
+            if R::TOLD_SUBAGENTS_ENDED && !is_work_of(tree, holder, taken, recipient) {
+                ended_if_done(
+                    tree,
+                    holder,
+                    recipient,
+                    WorkEnding::SubagentsReportedWithinAnotherTurn,
+                    &mut owed,
+                );
+            }
+        }
     }
+    owed
 }
 
 /// `session_id` and every Session above it, nearest first.
@@ -1197,6 +1268,7 @@ mod tests {
     impl Recipient for Agent {
         const FOLLOWS_BRANCH: bool = false;
         const OWED_MOVES: bool = true;
+        const TOLD_SUBAGENTS_ENDED: bool = true;
     }
 
     impl SessionTree for Tree {
@@ -1273,6 +1345,23 @@ mod tests {
         }
 
         /// A Turn `agent` asked for in `session_id`, begun and held as its
+        /// work, answering it and what its beginning raised.
+        fn push_turn_by(
+            &mut self,
+            session_id: SessionId,
+            agent: Agent,
+        ) -> (TurnId, Vec<Followed<Agent>>) {
+            let turn_id = self.push_turn(session_id, true);
+            self.openers.insert(turn_id, agent);
+            hold_work(
+                self.works_mut(session_id).unwrap(),
+                Work::working(agent, turn_id),
+            );
+            let owed = turn_began(self, session_id, turn_id, None);
+            (turn_id, owed)
+        }
+
+        /// A Turn `agent` asked for in `session_id`, begun and held as its
         /// work, as each kind of Report says what sets work going.
         fn asks(&mut self, session_id: SessionId, agent: Agent) -> TurnId {
             let turn_id = self.push_turn(session_id, true);
@@ -1303,8 +1392,8 @@ mod tests {
                 .unwrap();
             turn.status = TurnStatus::Completed;
             self.working.remove(&session_id);
-            let owed = turns_settled(self, session_id, &[turn_id], None);
-            let_go_of_settled_branches(self, session_id);
+            let mut owed = turns_settled(self, session_id, &[turn_id], None);
+            owed.extend(let_go_of_settled_branches(self, session_id));
             owed
         }
 
@@ -1356,8 +1445,13 @@ mod tests {
             subagent
         }
 
-        /// Settles the row of `session_id` leading into `subagent`.
-        fn subagent_settles(&mut self, session_id: SessionId, subagent: SessionId) {
+        /// Settles the row of `session_id` leading into `subagent`, answering
+        /// what its settling raised.
+        fn subagent_settles(
+            &mut self,
+            session_id: SessionId,
+            subagent: SessionId,
+        ) -> Vec<Followed<Agent>> {
             self.working.remove(&subagent);
             for activity in &mut self.snapshots.get_mut(&session_id).unwrap().activities {
                 if let Activity::Subagent {
@@ -1370,7 +1464,7 @@ mod tests {
                     *status = ActivityStatus::Completed;
                 }
             }
-            let_go_of_settled_branches(self, subagent);
+            let_go_of_settled_branches(self, subagent)
         }
     }
 
@@ -1387,9 +1481,9 @@ mod tests {
             recipient,
             session_id,
             ending: if within {
-                Ending::WithinAnotherTurn
+                WorkEnding::WatchesSettledWithinAnotherTurn
             } else {
-                Ending::WatchesWokeNoOne
+                WorkEnding::WatchesWokeNoOne
             },
         }
     }
@@ -1669,8 +1763,92 @@ mod tests {
         tree.settles(session, turn);
         tree.moves.clear();
         assert!(!tree.owes(session));
-        let_go_of_spent_moves(&mut tree, session);
+        let_go_of_moves_given_up(&mut tree, session);
         assert_eq!(tree.works(session), []);
+    }
+
+    fn ending(recipient: Agent, session_id: SessionId, ending: WorkEnding) -> Followed<Agent> {
+        Followed::Ended {
+            recipient,
+            session_id,
+            ending,
+        }
+    }
+
+    #[test]
+    fn subagents_whose_reports_wake_no_continuation_end_the_work_as_they_were_taken() {
+        let mut tree = Tree::default();
+        let session = tree.session(None);
+        let turn = tree.asks(session, ASKER);
+        let subagent = tree.delegates(session, turn);
+        tree.settles(session, turn);
+        tree.subagent_settles(session, subagent);
+        assert_eq!(
+            reports_woke_no_continuation(&mut tree, session),
+            [ending(ASKER, session, WorkEnding::SubagentsWakeNoOne)],
+            "with no Turn open, nothing running wakes the Agent"
+        );
+        assert!(!tree.owes(session));
+
+        let turn = tree.asks(session, ASKER);
+        let subagent = tree.delegates(session, turn);
+        tree.settles(session, turn);
+        let other = tree.asks(session, OTHER);
+        assert_eq!(
+            tree.subagent_settles(session, subagent),
+            [ending(
+                ASKER,
+                session,
+                WorkEnding::SubagentsReportedWithinAnotherTurn
+            )],
+            "a Turn of another's open there takes what they had to say"
+        );
+        assert_eq!(reports_woke_no_continuation(&mut tree, session), []);
+        tree.settles(session, other);
+
+        let turn = tree.asks(session, ASKER);
+        let subagent = tree.delegates(session, turn);
+        tree.settles(session, turn);
+        tree.subagent_settles(session, subagent);
+        let (_, owed) = tree.push_turn_by(session, OTHER);
+        assert_eq!(
+            owed,
+            [ending(
+                ASKER,
+                session,
+                WorkEnding::SubagentsReportedWithinAnotherTurn
+            )],
+            "and so does one of another's that begins after they settled"
+        );
+    }
+
+    #[test]
+    fn a_move_that_will_not_wake_the_agent_ends_the_work_once() {
+        let mut tree = Tree::default();
+        let session = tree.session(None);
+        let turn = tree.asks(session, ASKER);
+        tree.moves.insert((session, turn));
+        tree.settles(session, turn);
+        tree.moves.clear();
+        assert_eq!(
+            let_go_of_moves_given_up(&mut tree, session),
+            [ending(ASKER, session, WorkEnding::MoveWakesNoOne)]
+        );
+        assert_eq!(let_go_of_moves_given_up(&mut tree, session), []);
+
+        let turn = tree.asks(session, ASKER);
+        tree.moves.insert((session, turn));
+        tree.settles(session, turn);
+        let (_, owed) = tree.push_turn_by(session, OTHER);
+        assert_eq!(
+            owed,
+            [ending(
+                ASKER,
+                session,
+                WorkEnding::MoveTakenWithinAnotherTurn
+            )],
+            "another's Turn takes the Move's note up in its place"
+        );
     }
 
     #[test]

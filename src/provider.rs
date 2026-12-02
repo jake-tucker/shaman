@@ -70,7 +70,7 @@ pub use report::{
     FinalMessage, LeftRunning, MoveNote, Report, SettledMessage, SidekickIntervention,
     SidekickOriginLoss, SidekickOriginLost, SidekickReport, SidekickReportOccasion,
     SidekickReportSubject, SidekickTurnOutcome, SubagentReport, SubagentReportOutcome,
-    SubagentStretch, SubagentWorkEnded, SubagentWorkEnding,
+    SubagentStretch, SubagentWorkEnded, WorkEnding,
 };
 
 /// What one successful Provider catalog discovery found. Models are the

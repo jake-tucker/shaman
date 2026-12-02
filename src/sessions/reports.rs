@@ -102,17 +102,6 @@ impl SessionStore {
         }
     }
 
-    /// Takes up that the Reports held for `session_id` wait for the head of
-    /// its next Turn, no Provider process running to wake its Agent with
-    /// them: a Continuation they would have woken comes of none of them
-    /// (CONTEXT.md: Subagent Report).
-    pub(crate) fn reports_wait_for_next_turn(&self, session_id: SessionId) {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .delegated_wake_waits(session_id);
-    }
-
     /// Brings `session_id` back from being set aside — and every Session above
     /// it, since the one a tree is listed by is its top-level Session — now
     /// that its Provider has taken Reports for its Agent, which is working on
@@ -164,7 +153,7 @@ impl SessionStore {
         let nothing_waits = record.held_reports.is_empty();
         let note_owed = record.moved_from.is_some();
         if active_turn_id(&record.snapshot)?.is_some() {
-            return Ok(ReportContinuation::NotBegun);
+            return Ok(ReportContinuation::TurnOpen);
         }
         if record.snapshot.session.execution_directory.path != working_in {
             return Ok(ReportContinuation::WorksElsewhere);
@@ -173,7 +162,7 @@ impl SessionStore {
         // there is nothing to begin one with.
         let continues = state.take_move_continuation(session_id) && note_owed;
         if nothing_waits && !continues {
-            return Ok(ReportContinuation::NotBegun);
+            return Ok(ReportContinuation::NothingWaits);
         }
         let turn = Turn::unprompted(Some(agent));
         let turn_id = turn.id;
@@ -199,9 +188,10 @@ impl SessionStore {
 pub(crate) enum ReportContinuation {
     /// It is open, and these Reports are the whole of its input.
     Began(TurnId, Vec<Report>),
-    /// None began: nothing waits to begin one with, or a Turn already open
-    /// takes what does.
-    NotBegun,
+    /// None began, nothing waiting to begin one with.
+    NothingWaits,
+    /// None began: a Turn already open in the Session takes what waits.
+    TurnOpen,
     /// The Session works elsewhere than the Provider connection that would
     /// take it was opened, having Moved since. Whatever waits still waits.
     WorksElsewhere,

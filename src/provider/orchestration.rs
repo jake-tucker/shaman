@@ -1847,7 +1847,7 @@ impl ProviderOrchestrator {
                 .is_ok()
         });
         if !sent {
-            self.sessions.reports_wait_for_next_turn(recipient);
+            self.sessions.reports_woke_no_continuation(recipient);
         }
     }
 
@@ -4012,7 +4012,10 @@ async fn run_provider_session(
                         // Move's note waits for the next Turn.
                         AgentWake::Waiting => {
                             sessions.forgo_move_continuation(session_id);
-                            sessions.reports_wait_for_next_turn(session_id);
+                            sessions.reports_woke_no_continuation(session_id);
+                        }
+                        AgentWake::NothingWaited => {
+                            sessions.forgo_move_continuation(session_id);
                         }
                         AgentWake::MovedMeanwhile => {}
                         AgentWake::Stopping => break 'actor,
@@ -5861,10 +5864,13 @@ enum AgentWake {
     /// actor's active Turn from here.
     Began(TurnId),
     /// They wait for the head of the Session's next Turn: no Provider
-    /// connection is open to take them, none was waiting, a Turn already
-    /// open in the Session will carry them, or the Provider failed to take
-    /// them — whose Continuation then stands settled as failed.
+    /// connection is open to take them, a Turn already open in the Session
+    /// will carry them, or the Provider failed to take them — whose
+    /// Continuation then stands settled as failed.
     Waiting,
+    /// No Report waited, and no Continuation was owed for a Move, so there
+    /// was nothing to wake the Agent with.
+    NothingWaited,
     /// The Session Moved before the Continuation could begin, so none began
     /// in the directory it left: the connection opened there has been let go
     /// of, whatever waited still waits, and a Continuation owed for a Move is
@@ -5974,7 +5980,8 @@ async fn wake_idle_agent(
     };
     let (turn_id, reports) = match begun {
         Ok(ReportContinuation::Began(turn_id, reports)) => (turn_id, reports),
-        Ok(ReportContinuation::NotBegun) => return AgentWake::Waiting,
+        Ok(ReportContinuation::NothingWaits) => return AgentWake::NothingWaited,
+        Ok(ReportContinuation::TurnOpen) => return AgentWake::Waiting,
         Ok(ReportContinuation::WorksElsewhere) => {
             connector
                 .let_go_of_connection_left_behind(provider, subagents)

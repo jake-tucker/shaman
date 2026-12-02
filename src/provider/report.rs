@@ -355,52 +355,85 @@ pub struct SubagentWorkEnded {
     /// The name its row carries, as its spawn gave it.
     pub name: String,
     /// How the last of it ended.
-    pub ending: SubagentWorkEnding,
+    pub ending: WorkEnding,
 }
 
-/// How the last of a Subagent's delegated work ended, leaving nothing more
-/// owed of it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubagentWorkEnding {
-    /// Its last Watch ended waking no one: stopped, or lost with its
-    /// Provider process.
+/// What of the work an Agent set going ended, and how, leaving nothing more
+/// owed of it: the one account a Subagent Report and a Sidekick Report each
+/// put in their own words.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WorkEnding {
+    /// The last of the Watches it left running ended waking no one: stopped,
+    /// or lost with its Provider process.
     WatchesWokeNoOne,
-    /// Its last Watch settled within a Turn another Agent's Delegation
-    /// began, which is reported to that Agent.
+    /// The last of them settled within a Turn someone else began, which
+    /// takes what it had to say and is that one's to be told of.
     WatchesSettledWithinAnotherTurn,
-    /// The Subagents it delegated to settled, but it has no Provider process
-    /// running to wake into a Continuation of the work, so their Reports
-    /// wait for the head of its next Turn.
-    WakeWaitsForNextTurn,
+    /// The Subagents it set working settled, but no Provider process is
+    /// running to wake its Agent, so what they had to say waits for the head
+    /// of its next Turn.
+    SubagentsWakeNoOne,
+    /// The Subagents it set working settled, and what they had to say went
+    /// into a Turn someone else began.
+    SubagentsReportedWithinAnotherTurn,
+    /// The Move of its own Session its Agent asked for will not wake it
+    /// after all: replaced, cancelled or failed, or its wake could not
+    /// begin.
+    MoveWakesNoOne,
+    /// The note of that Move was taken up within a Turn someone else began.
+    MoveTakenWithinAnotherTurn,
+}
+
+impl WorkEnding {
+    /// Whether what ended went on within a Turn someone else began, which
+    /// takes what it had to say.
+    pub fn is_within_another_turn(self) -> bool {
+        matches!(
+            self,
+            Self::WatchesSettledWithinAnotherTurn
+                | Self::SubagentsReportedWithinAnotherTurn
+                | Self::MoveTakenWithinAnotherTurn
+        )
+    }
 }
 
 /// The one text it is delivered as, whichever harness carries it.
 impl fmt::Display for SubagentWorkEnded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ended = match self.ending {
-            SubagentWorkEnding::WatchesSettledWithinAnotherTurn => {
-                "settled within work another agent delegated to it, which is reported to that agent"
-            }
-            SubagentWorkEnding::WatchesWokeNoOne => "ended without waking it",
-            SubagentWorkEnding::WakeWaitsForNextTurn => {
-                return write!(
-                    formatter,
-                    "Subagent report from Shaman: the subagents that the subagent \"{}\" you \
-                     delegated to through the broker delegated to have settled, but it has no \
-                     provider process running to wake, so their reports wait for its next turn \
-                     and nothing more is owed of the work you delegated. Its session_id is {}, \
-                     which read_subagent and send_to_subagent take.",
-                    one_line(&self.name),
-                    self.subagent
-                );
-            }
+        let within = "within work another agent delegated to it, which is reported to that agent";
+        let (before, after) = match self.ending {
+            WorkEnding::WatchesWokeNoOne => (
+                "the watches the subagent",
+                "left running ended without waking it".to_owned(),
+            ),
+            WorkEnding::WatchesSettledWithinAnotherTurn => (
+                "the watches the subagent",
+                format!("left running settled {within}"),
+            ),
+            WorkEnding::SubagentsWakeNoOne => (
+                "the subagents that the subagent",
+                "delegated to have settled, but it has no provider process running to wake, so \
+                 their reports wait for its next turn"
+                    .to_owned(),
+            ),
+            WorkEnding::SubagentsReportedWithinAnotherTurn => (
+                "the subagents that the subagent",
+                format!("delegated to reported {within}"),
+            ),
+            WorkEnding::MoveWakesNoOne => (
+                "the move of its session that the subagent",
+                "asked for will not wake it after all".to_owned(),
+            ),
+            WorkEnding::MoveTakenWithinAnotherTurn => (
+                "the move of its session that the subagent",
+                format!("asked for was taken up {within}"),
+            ),
         };
         write!(
             formatter,
-            "Subagent report from Shaman: the watches the subagent \"{}\" you delegated to \
-             through the broker left running {ended}, so nothing more is owed of the work you \
-             delegated and no further report of it follows. Its session_id is {}, which \
-             read_subagent and send_to_subagent take.",
+            "Subagent report from Shaman: {before} \"{}\" you delegated to through the broker \
+             {after}, so nothing more is owed of the work you delegated and no further report of \
+             it follows. Its session_id is {}, which read_subagent and send_to_subagent take.",
             one_line(&self.name),
             self.subagent
         )
@@ -721,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn watches_that_ended_say_how_and_that_nothing_more_is_owed() {
+    fn work_that_ended_says_how_and_that_nothing_more_is_owed() {
         let subagent = SessionId::new();
         let ended = |ending| {
             Report::from(SubagentWorkEnded {
@@ -731,36 +764,52 @@ mod tests {
             })
             .to_string()
         };
-        assert_eq!(
-            ended(SubagentWorkEnding::WatchesWokeNoOne),
-            format!(
-                "Subagent report from Shaman: the watches the subagent \"Researcher\" you \
-                 delegated to through the broker left running ended without waking it, so \
-                 nothing more is owed of the work you delegated and no further report of it \
-                 follows. Its session_id is {subagent}, which read_subagent and \
-                 send_to_subagent take."
-            )
+        let tail = format!(
+            ", so nothing more is owed of the work you delegated and no further report of it \
+             follows. Its session_id is {subagent}, which read_subagent and send_to_subagent take."
         );
-        assert_eq!(
-            ended(SubagentWorkEnding::WatchesSettledWithinAnotherTurn),
-            format!(
-                "Subagent report from Shaman: the watches the subagent \"Researcher\" you \
-                 delegated to through the broker left running settled within work another \
-                 agent delegated to it, which is reported to that agent, so nothing more is \
-                 owed of the work you delegated and no further report of it follows. Its \
-                 session_id is {subagent}, which read_subagent and send_to_subagent take."
-            )
-        );
-        assert_eq!(
-            ended(SubagentWorkEnding::WakeWaitsForNextTurn),
-            format!(
-                "Subagent report from Shaman: the subagents that the subagent \"Researcher\" you \
-                 delegated to through the broker delegated to have settled, but it has no \
-                 provider process running to wake, so their reports wait for its next turn and \
-                 nothing more is owed of the work you delegated. Its session_id is {subagent}, \
-                 which read_subagent and send_to_subagent take."
-            )
-        );
+        for (ending, says) in [
+            (
+                WorkEnding::WatchesWokeNoOne,
+                "the watches the subagent \"Researcher\" you delegated to through the broker left \
+                 running ended without waking it",
+            ),
+            (
+                WorkEnding::WatchesSettledWithinAnotherTurn,
+                "the watches the subagent \"Researcher\" you delegated to through the broker left \
+                 running settled within work another agent delegated to it, which is reported to \
+                 that agent",
+            ),
+            (
+                WorkEnding::SubagentsWakeNoOne,
+                "the subagents that the subagent \"Researcher\" you delegated to through the \
+                 broker delegated to have settled, but it has no provider process running to \
+                 wake, so their reports wait for its next turn",
+            ),
+            (
+                WorkEnding::SubagentsReportedWithinAnotherTurn,
+                "the subagents that the subagent \"Researcher\" you delegated to through the \
+                 broker delegated to reported within work another agent delegated to it, which \
+                 is reported to that agent",
+            ),
+            (
+                WorkEnding::MoveWakesNoOne,
+                "the move of its session that the subagent \"Researcher\" you delegated to \
+                 through the broker asked for will not wake it after all",
+            ),
+            (
+                WorkEnding::MoveTakenWithinAnotherTurn,
+                "the move of its session that the subagent \"Researcher\" you delegated to \
+                 through the broker asked for was taken up within work another agent delegated \
+                 to it, which is reported to that agent",
+            ),
+        ] {
+            assert_eq!(
+                ended(ending),
+                format!("Subagent report from Shaman: {says}{tail}"),
+                "{ending:?}"
+            );
+        }
     }
 
     #[test]
