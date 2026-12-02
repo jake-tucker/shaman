@@ -536,6 +536,12 @@ pub enum SemanticCommandId {
     /// Has the Server read what the ACP Registry offers now, which an
     /// installed Provider's update is judged by.
     SettingsProvidersCheckUpdates,
+    /// Updates the Provider in focus, installed from the ACP Registry, asking
+    /// the reader's word first where the ACP Registry quarantined what it
+    /// installs; asked again while asking, it is that word.
+    SettingsProviderUpdate,
+    /// Takes back the question updating the Provider in focus asks.
+    SettingsProviderUpdateCancel,
     SettingsValueCycle,
     /// Steps the focused setting to its previous value, stopping at the first.
     SettingsValuePrevious,
@@ -989,6 +995,8 @@ impl SemanticCommandId {
             Self::SettingsProviderToggle => "settings.provider.toggle",
             Self::SettingsProvidersRecheck => "settings.providers.recheck",
             Self::SettingsProvidersCheckUpdates => "settings.providers.updates.check",
+            Self::SettingsProviderUpdate => "settings.provider.update",
+            Self::SettingsProviderUpdateCancel => "settings.provider.update.cancel",
             Self::SettingsValueCycle => "settings.value.cycle",
             Self::SettingsValuePrevious => "settings.value.previous",
             Self::SettingsValueNext => "settings.value.next",

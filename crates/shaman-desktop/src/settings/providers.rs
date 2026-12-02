@@ -103,6 +103,8 @@ pub(crate) const SHADOWED_KEY: &str = "settings-provider-shadowed";
 pub(crate) const ENABLE_KEY: &str = "settings-provider-enable";
 pub(crate) const UPDATE_KEY: &str = "settings-provider-update";
 pub(crate) const UPDATE_BUTTON_KEY: &str = "settings-provider-update-button";
+pub(crate) const UPDATE_CONFIRM_KEY: &str = "settings-provider-update-confirm";
+pub(crate) const UPDATE_CANCEL_KEY: &str = "settings-provider-update-cancel";
 pub(crate) const NOTICE_KEY: &str = "settings-provider-notice";
 pub(crate) const AVAILABILITY_KEY: &str = "settings-provider-availability";
 pub(crate) const RECHECK_KEY: &str = "settings-provider-recheck";
@@ -238,7 +240,9 @@ pub(crate) struct ProvidersView {
     checking_updates: Option<u64>,
     rechecking: Option<u64>,
     foot_notice: Option<FootNotice>,
-    updating: Option<(u64, ProviderId)>,
+    /// Updates asked from a Provider's detail: each reads the ACP Registry's catalog first, and asks the reader's word
+    /// before installing what the ACP Registry quarantined.
+    updates: provider_management::DetailsUpdates<u64>,
     /// A note left on one Provider by the last change made to it: what draining it left, or why it failed.
     notice: Option<(ProviderId, String)>,
     pub(crate) removal: Option<RemovalDialog>,
@@ -267,7 +271,7 @@ impl Default for ProvidersView {
             checking_updates: None,
             rechecking: None,
             foot_notice: None,
-            updating: None,
+            updates: provider_management::DetailsUpdates::default(),
             notice: None,
             removal: None,
             registry: registry::RegistryBrowser::default(),
@@ -317,7 +321,7 @@ impl ProvidersView {
         self.read_owed = false;
         self.checking_updates = None;
         self.rechecking = None;
-        self.updating = None;
+        self.updates.clear();
         self.foot_notice = None;
         self.notice = None;
         self.removal = None;
@@ -354,6 +358,12 @@ impl ProvidersView {
             .expect("the inventory posed defines the provider by hand");
         self.manual = Some(form);
         self.subview = ProvidersSubview::ManualForm { editing };
+    }
+
+    /// Asks the reader whether to update `provider` to what the ACP Registry quarantined for `reason`, for a scene.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_update_question(&mut self, provider: &str, reason: &str) {
+        self.updates.arm(&ProviderId::new(provider), reason);
     }
 
     /// Notes `note` on `provider`, for a scene.
@@ -480,6 +490,18 @@ impl Window {
                 self.check_provider_updates();
                 true
             }
+            SemanticCommandId::SettingsProviderUpdate
+                if self.settings.providers.subview == ProvidersSubview::Detail =>
+            {
+                self.update_selected_provider();
+                true
+            }
+            SemanticCommandId::SettingsProviderUpdateCancel
+                if self.settings.providers.subview == ProvidersSubview::Detail =>
+            {
+                self.cancel_selected_update(tx);
+                true
+            }
             SemanticCommandId::SettingsProviderLeave => self.leave_providers_subview(tx),
             SemanticCommandId::SettingsProvidersBrowseRegistry => {
                 self.open_registry_browser(tx);
@@ -505,6 +527,9 @@ impl Window {
         let OwnAnswer::Providers(answer) = answer;
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {
+                if let Some(asks) = self.take_update_catalog(tx, request_id, &result) {
+                    return asks;
+                }
                 self.take_registry_read(request_id, result)
             }
             ProvidersAnswer::Installed {
@@ -576,13 +601,16 @@ impl Window {
                 result,
             } => {
                 let view = &mut self.settings.providers;
-                if view.updating.as_ref().map(|(id, _)| *id) != Some(request_id) {
+                if view.updates.settle(request_id).is_none() {
                     return Vec::new();
                 }
-                view.updating = None;
                 let note = match result {
                     Ok(update) => provider_management::update_words(&update),
-                    Err(failure) => provider_management::update_failed_words(&failure.message),
+                    Err(failure) => provider_management::act_failed_words(
+                        provider_management::RegistryAct::Update.verb(),
+                        &failure.message,
+                        failure.is_conflict(),
+                    ),
                 };
                 tx.announce(note.clone(), LiveRegion::Polite);
                 view.notice = Some((provider, note));
@@ -770,19 +798,93 @@ impl Window {
         })]);
     }
 
-    /// Updates `provider` to what the ACP Registry offers now.
-    fn update_provider(&mut self, provider: ProviderId) {
-        if self.settings.providers.updating.is_some() {
+    /// Updates the selected Provider to what the ACP Registry offers now, where it offers an update: the catalog is
+    /// read first, to learn whether what it installs is quarantined; where the reader is being asked, this is their
+    /// word, and it updates.
+    fn update_selected_provider(&mut self) {
+        let view = &mut self.settings.providers;
+        let Some(provider) = view
+            .selected_entry()
+            .filter(|entry| {
+                entry
+                    .registry
+                    .as_ref()
+                    .is_some_and(|install| install.update_available.is_some())
+            })
+            .map(|entry| entry.id.clone())
+        else {
             return;
+        };
+        let next_request_id = &mut view.next_request_id;
+        let step = view.updates.press(&provider, || {
+            let id = *next_request_id;
+            *next_request_id = next_request_id.wrapping_add(1).max(1);
+            id
+        });
+        view.notice = None;
+        self.take_update_step(provider, step);
+    }
+
+    /// Takes back the question updating the selected Provider asks, focusing what asked it again.
+    fn cancel_selected_update(&mut self, tx: &mut Tx) {
+        let view = &mut self.settings.providers;
+        if let Some(provider) = view.selected_entry().map(|entry| entry.id.clone()) {
+            view.updates.cancel(&provider);
+            tx.focus_when_shown(UPDATE_BUTTON_KEY, false);
         }
-        let request_id = self.settings.providers.take_request_id();
-        self.settings.providers.updating = Some((request_id, provider.clone()));
-        self.settings.providers.notice = None;
-        self.reply(vec![providers_ask(ProvidersRequest::Update {
+    }
+
+    /// Asks what `step` of updating `provider` asks: the catalog read, or the update itself; or notes why it could not
+    /// go on.
+    fn take_update_step(
+        &mut self,
+        provider: ProviderId,
+        step: provider_management::UpdateStep<u64>,
+    ) {
+        use provider_management::UpdateStep;
+        let request = match step {
+            UpdateStep::ReadCatalog(request_id) => ProvidersRequest::ReadRegistry {
+                request_id,
+                refresh: false,
+            },
+            UpdateStep::Update(request_id) => ProvidersRequest::Update {
+                request_id,
+                provider,
+                channel: None,
+            },
+            UpdateStep::Failed(note) => {
+                self.settings.providers.notice = Some((provider, note));
+                return;
+            }
+            UpdateStep::Armed | UpdateStep::Nothing => return,
+        };
+        self.reply(vec![providers_ask(request)]);
+    }
+
+    /// Takes the answer to a read of the ACP Registry, where an update asked from a Provider's detail asked it: updates
+    /// where nothing it installs is quarantined, and else asks the reader. Answers none where it was not one of these.
+    fn take_update_catalog(
+        &mut self,
+        tx: &mut Tx,
+        request_id: u64,
+        result: &Result<shaman_protocol::RegistryCatalog, ProviderFailure>,
+    ) -> Option<Vec<Ask>> {
+        let view = &mut self.settings.providers;
+        let next_request_id = &mut view.next_request_id;
+        let (provider, step) = view.updates.take_catalog(
             request_id,
-            provider,
-            channel: None,
-        })]);
+            result.as_ref().map_err(|failure| failure.message.as_str()),
+            || {
+                let id = *next_request_id;
+                *next_request_id = next_request_id.wrapping_add(1).max(1);
+                id
+            },
+        )?;
+        if step == provider_management::UpdateStep::Armed {
+            tx.focus_when_shown(UPDATE_CONFIRM_KEY, false);
+        }
+        self.take_update_step(provider, step);
+        Some(Vec::new())
     }
 
     /// Opens `subview` inside the sheet.
@@ -1410,25 +1512,24 @@ fn shadowed_callout(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     )
 }
 
-/// The update the ACP Registry offers, with what updates to it.
+/// The update the ACP Registry offers, with what updates to it; or, where the ACP Registry quarantined what it
+/// installs, the question asked before it does, in its place.
 fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     let install = entry.registry.as_ref()?;
     let next = install.update_available.as_ref()?;
     let c = &kit.c;
-    let updating = window
-        .settings
-        .providers
-        .updating
-        .as_ref()
-        .is_some_and(|(_, provider)| *provider == entry.id);
-    let button = if updating {
-        crate::controls::busy_button("Updating…", ControlSize::Small, kit)
+    let updates = &window.settings.providers.updates;
+    if let Some(reason) = updates.armed(&entry.id) {
+        return Some(update_question(next, reason, kit));
+    }
+    let update = provider_management::RegistryAct::Update;
+    let button = if updates.is_running(&entry.id) {
+        crate::controls::busy_button(update.running(), ControlSize::Small, kit)
     } else {
-        let provider = entry.id.clone();
         Button::new(format!("Update to v{next}"))
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Small)
-            .on_press(move |window: &mut Window| window.update_provider(provider.clone()))
+            .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdate))
             .build(kit)
     };
     Some(
@@ -1457,6 +1558,57 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
             )
             .child(button.key(UPDATE_BUTTON_KEY)),
     )
+}
+
+/// What asks before updating to `next`, which the ACP Registry quarantined for `reason`: why, and the reader's word.
+fn update_question(next: &str, reason: &str, kit: &Kit) -> El {
+    let c = &kit.c;
+    let update = provider_management::RegistryAct::Update;
+    registry::note_box(c.danger.bg, c.danger.border, kit)
+        .key(UPDATE_KEY)
+        .role("group")
+        .label(update.confirm_title())
+        .gap(8.0)
+        .child(
+            text(update.confirm_title())
+                .font(kit.ty.ui_medium)
+                .color(c.danger.fg),
+        )
+        .child(
+            text(format!(
+                "The ACP registry quarantined v{next}: {}",
+                provider_management::plain_text(reason)
+            ))
+            .font(kit.ty.small)
+            .color(c.text_base)
+            .wrap(),
+        )
+        .child(
+            text(update.confirm_words())
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdateCancel))
+                        .build(kit)
+                        .key(UPDATE_CANCEL_KEY),
+                )
+                .child(
+                    Button::new(update.confirm_action())
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdate))
+                        .build(kit)
+                        .key(UPDATE_CONFIRM_KEY),
+                ),
+        )
 }
 
 /// The Provider's Availability in plain words, with "Re-check" where it is on.
@@ -1980,7 +2132,7 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     if entry.source == ProviderSource::Manual {
         let provider = entry.id.clone();
         actions = actions.child(
-            Button::new("Edit configuration…")
+            Button::new(provider_management::EDIT_DEFINITION)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |window: &mut Window, tx: &mut Tx| {

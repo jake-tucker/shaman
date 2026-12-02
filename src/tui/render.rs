@@ -2633,11 +2633,14 @@ fn render_registry_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
             theme.feedback.warning,
         ),
         RegistryBanner::Failed(error) => (
-            format!("Could not read the ACP registry: {error} · Ctrl+R retry"),
+            format!(
+                "{} · Ctrl+R retry",
+                shaman_client_model::provider_management::registry_read_failed_words(error, false)
+            ),
             theme.feedback.error,
         ),
         RegistryBanner::RefreshFailed(error) => (
-            format!("Could not refresh the ACP registry: {error}"),
+            shaman_client_model::provider_management::registry_read_failed_words(error, true),
             theme.feedback.warning,
         ),
     });
@@ -2801,17 +2804,19 @@ fn registry_entry_strip(
 /// a quarantine to confirm, a platform this machine is not, or why its
 /// install failed.
 fn registry_entry_warning(entry: &RegistryEntryView<'_>) -> Option<String> {
-    if let Some(RegistryInstallState::Failed(error)) = entry.install {
-        return Some(format!("Could not install: {error}"));
+    use shaman_client_model::provider_management::{
+        RegistryEntryState, UNSUPPORTED_PLATFORM, plain_text, quarantine_question,
+    };
+    if let Some(RegistryInstallState::Failed(words)) = entry.install {
+        return Some(words.clone());
     }
     if !entry.entry.platform_supported {
-        return Some(shaman_client_model::provider_management::UNSUPPORTED_PLATFORM.to_owned());
+        return Some(UNSUPPORTED_PLATFORM.to_owned());
     }
     let reason = entry.entry.quarantine_reason.as_deref()?;
-    Some(if entry.confirming {
-        format!("Quarantined: {reason}. Press Enter again to install anyway.")
-    } else {
-        format!("Quarantined: {reason}")
+    Some(match entry.state {
+        RegistryEntryState::Armed(act) => quarantine_question(act, reason, "Press Enter"),
+        _ => format!("Quarantined: {}", plain_text(reason)),
     })
 }
 
@@ -4678,12 +4683,11 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
         .as_ref()
         .filter(|focus| !split && focus.error.is_none())
         .and_then(|focus| focus.note.as_deref());
-    let fix = note.or_else(|| {
-        focus
-            .as_ref()
-            .filter(|focus| !split && drilled.is_none() && focus.error.is_none())
-            .and_then(|focus| focus.condition.as_ref()?.fix)
-    });
+    let beneath = focus
+        .as_ref()
+        .filter(|focus| !split && drilled.is_none() && focus.error.is_none())
+        .and_then(|focus| focus.condition.as_ref()?.beneath());
+    let fix = note.or(beneath.as_deref());
     let fix = fix.map(|fix| WrappedText::new(fix, "", width.saturating_sub(2)));
     let fix_height = fix.as_ref().map_or(0, WrappedText::height);
     let listed = drilled.map_or(rows.len(), |provider| provider.settings.len() + 1);
@@ -4762,7 +4766,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
             Some(PanelFocus {
                 condition: Some(condition),
                 ..
-            }) if drilled.is_none() => (condition.message.to_owned(), theme.text.subdued),
+            }) if drilled.is_none() => (condition.headline.to_owned(), theme.text.subdued),
             Some(focus) => (focus.subject.headline(), theme.text.subdued),
             None => (String::new(), theme.text.subdued),
         };

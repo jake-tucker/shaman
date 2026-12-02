@@ -22,7 +22,7 @@ use shaman::{
     },
     tui::{
         Application, ApplicationEvent, ApplicationTransition, ProviderAsk, ProviderFailure,
-        ProviderManaged, TerminalFacts,
+        ProviderManaged, TerminalFacts, UpdatesChecked,
     },
 };
 
@@ -217,10 +217,12 @@ fn focus_row(application: &mut Application, label: &str) {
     panic!("never focused {label:?}: {}", screen(application));
 }
 
+/// A refusal as `ProviderFailure::of` tells it: what the Server said, as a
+/// sentence.
 fn failure(kind: ProviderRefusalKind, message: &str) -> ProviderFailure {
     ProviderFailure {
         kind,
-        message: message.to_owned(),
+        message: shaman_client_model::provider_management::refusal_sentence(message),
     }
 }
 
@@ -439,7 +441,7 @@ fn uninstall_asks_twice_and_a_conflict_is_said_inline() {
         .expect("hear the refusal");
     let refused = screen(&application);
     assert!(
-        refused.contains("Qwen Code is busy"),
+        refused.contains("Qwen Code: Couldn't uninstall it now. A session on qwen-code is"),
         "the conflict is said where the reader is: {refused}"
     );
 }
@@ -562,7 +564,7 @@ fn a_quarantined_entry_installs_only_once_confirmed() {
     assert!(matches!(
         press(&mut application, KeyCode::Enter),
         ApplicationTransition::ManageProvider {
-            ask: ProviderAsk::Install { channel: None },
+            ask: ProviderAsk::Install { .. },
             ..
         }
     ));
@@ -708,7 +710,7 @@ fn editing_a_definition_locks_its_id_and_check_for_updates_says_what_it_found() 
     let mut application = providers_tab(workspace.path(), mixed_inventory());
     focus_row(&mut application, "Gemini CLI");
     press(&mut application, KeyCode::Enter);
-    focus_row(&mut application, "Edit definition…");
+    focus_row(&mut application, "Edit configuration…");
     press(&mut application, KeyCode::Enter);
     let form = screen(&application);
     assert!(form.contains("Edit manual ACP provider"), "{form}");
@@ -735,7 +737,10 @@ fn editing_a_definition_locks_its_id_and_check_for_updates_says_what_it_found() 
     application
         .handle_event(ApplicationEvent::ProviderUpdatesChecked {
             request,
-            result: Ok(updated),
+            result: Ok(UpdatesChecked {
+                stale: false,
+                inventory: updated,
+            }),
         })
         .expect("hear what the check found");
     let checked = screen(&application);
@@ -1006,7 +1011,7 @@ fn an_install_that_fails_after_the_browser_closed_raises_a_notice() {
     press(&mut application, KeyCode::Esc);
     let shown = screen(&application);
     assert!(
-        shown.contains("Could not install unchecked: download timed out"),
+        shown.contains("unchecked: Couldn't install it. Download timed out."),
         "{shown}"
     );
 }
@@ -1060,5 +1065,185 @@ fn the_shared_provider_commands_act_on_the_providers_tab() {
             pin: AcpProviderPin::Enabled(Some(false)),
         }),
         "the toggle turns the provider in focus off from among its own items"
+    );
+}
+
+/// The inventory beside the Native Providers, Qwen offering an update to
+/// v2.0.0 from the ACP Registry.
+fn qwen_offering_an_update() -> ProviderInventory {
+    let mut inventory = mixed_inventory();
+    for entry in &mut inventory.providers {
+        if entry.id.as_str() == "qwen-code"
+            && let Some(install) = entry.registry.as_mut()
+        {
+            install.update_available = Some("2.0.0".to_owned());
+        }
+    }
+    inventory
+}
+
+/// Steps in to Qwen's own items and presses its update, which reads the ACP
+/// Registry's catalog first: answers the request it is read under.
+fn press_qwens_update(application: &mut Application) -> shaman::tui::ProviderRequest {
+    focus_row(application, "Qwen Code");
+    press(application, KeyCode::Enter);
+    focus_row(application, "Update to v2.0.0");
+    let ApplicationTransition::ReadAcpRegistry { request, refresh } =
+        press(application, KeyCode::Enter)
+    else {
+        panic!("updating reads the catalog first: {}", screen(application));
+    };
+    assert!(!refresh, "as the server read it lately");
+    request
+}
+
+#[test]
+fn an_update_from_a_providers_details_asks_first_where_the_registry_quarantined_it() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    let request = press_qwens_update(&mut application);
+    let mut catalog = registry(false);
+    for entry in &mut catalog.entries {
+        if entry.id.as_str() == "qwen-code" {
+            entry.quarantine_reason = Some("ships an unsigned updater".to_owned());
+        }
+    }
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AcpRegistryRead {
+                request,
+                result: Ok(catalog),
+            })
+            .expect("hear the catalog"),
+        ApplicationTransition::Continue,
+        "nothing is updated before the reader says so"
+    );
+    let asked = screen(&application);
+    assert!(
+        asked.contains("Quarantined: ships an unsigned updater. Press Enter again to update"),
+        "{asked}"
+    );
+    assert!(asked.contains("Enter to confirm"), "{asked}");
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::ManageProvider {
+                ask: ProviderAsk::Update { channel: None },
+                ref provider,
+                ..
+            } if provider.as_str() == "qwen-code"
+        ),
+        "asking again is the reader's word, through the channel installed from"
+    );
+
+    // Walking away takes the question back, so the next press reads again.
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    let request = press_qwens_update(&mut application);
+    let mut catalog = registry(false);
+    catalog.entries[1].quarantine_reason = Some("ships an unsigned updater".to_owned());
+    application
+        .handle_event(ApplicationEvent::AcpRegistryRead {
+            request,
+            result: Ok(catalog),
+        })
+        .expect("hear the catalog");
+    press(&mut application, KeyCode::Up);
+    press(&mut application, KeyCode::Down);
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::ReadAcpRegistry { .. }
+        ),
+        "{}",
+        screen(&application)
+    );
+}
+
+#[test]
+fn an_update_from_a_providers_details_goes_ahead_where_the_registry_quarantined_nothing() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    let request = press_qwens_update(&mut application);
+    assert!(
+        matches!(
+            application
+                .handle_event(ApplicationEvent::AcpRegistryRead {
+                    request,
+                    result: Ok(registry(false)),
+                })
+                .expect("hear the catalog"),
+            ApplicationTransition::ManageProvider {
+                ask: ProviderAsk::Update { channel: None },
+                ..
+            }
+        ),
+        "nothing quarantined updates at once"
+    );
+    assert!(
+        screen(&application).contains("Updating Qwen Code…"),
+        "{}",
+        screen(&application)
+    );
+
+    // The shared command updates the Provider in focus too.
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    focus_row(&mut application, "Qwen Code");
+    assert!(matches!(
+        application
+            .handle_event(ApplicationEvent::Command(
+                shaman::tui::CommandId::InvokeSemantic(
+                    shaman::tui::SemanticCommandId::SettingsProviderUpdate,
+                ),
+            ))
+            .expect("update"),
+        ApplicationTransition::ReadAcpRegistry { refresh: false, .. }
+    ));
+}
+
+#[test]
+fn an_update_from_the_registry_browser_goes_through_the_channel_cycled_to() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    open_browser(&mut application, registry(false));
+    type_text(&mut application, "qwen");
+    press(&mut application, KeyCode::Tab);
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::ManageProvider {
+                ask: ProviderAsk::Update {
+                    channel: Some(AcpChannel::Binary),
+                },
+                ..
+            }
+        ),
+        "the update goes through binary, cycled to from npx: {}",
+        screen(&application)
+    );
+}
+
+#[test]
+fn a_check_for_updates_made_offline_says_so() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    let ApplicationTransition::CheckProviderUpdates(request) =
+        press(&mut application, KeyCode::Char('u'))
+    else {
+        panic!("u checks for updates");
+    };
+    application
+        .handle_event(ApplicationEvent::ProviderUpdatesChecked {
+            request,
+            result: Ok(UpdatesChecked {
+                stale: true,
+                inventory: mixed_inventory(),
+            }),
+        })
+        .expect("hear what the check found");
+    let checked = wide(&application);
+    assert!(
+        checked.contains("Offline: updates are judged by what the ACP registry")
+            && !checked.contains("│ Every installed provider"),
+        "the offline note leads what the check found: {checked}"
     );
 }

@@ -4252,11 +4252,11 @@ pub enum ApplicationEvent {
         request: ProviderRequest,
         result: std::result::Result<crate::protocol::RegistryCatalog, ProviderFailure>,
     },
-    /// The inventory the Client's own Server told once it read the ACP
-    /// Registry afresh for the update check `request`, or why it could not.
+    /// What the Client's own Server told once it read the ACP Registry afresh
+    /// for the update check `request`, or why it could not.
     ProviderUpdatesChecked {
         request: ProviderRequest,
-        result: std::result::Result<crate::protocol::ProviderInventory, ProviderFailure>,
+        result: std::result::Result<super::provider_management::UpdatesChecked, ProviderFailure>,
     },
     /// What the Client's own Server made of the act `request` on `provider`.
     ProviderManaged {
@@ -5313,17 +5313,28 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::AcpRegistryRead { request, result } => {
+                // A read an update from a Provider's details asked is the
+                // panel's, which updates or asks the reader as it finds.
+                if let Some(opened) = self.state.settings_panel.take_update_catalog(
+                    request,
+                    result.as_ref(),
+                    &self.state.provider_inventory,
+                ) {
+                    return Ok(self.carry_out_provider_act(opened));
+                }
                 self.state.registry_browser.adopt_catalog(request, result);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ProviderUpdatesChecked { request, result } => {
-                if let Ok(inventory) = &result {
-                    self.state.provider_inventory.adopt_told(inventory.clone());
+                if let Ok(checked) = &result {
+                    self.state
+                        .provider_inventory
+                        .adopt_told(checked.inventory.clone());
                     self.state.share_inventory();
                 }
                 self.state.settings_panel.settle_update_check(
                     request,
-                    result.as_ref().map(|_| ()),
+                    result.as_ref().map(|checked| checked.stale),
                     &self.state.provider_inventory,
                 );
                 Ok(ApplicationTransition::Continue)
@@ -10859,7 +10870,9 @@ impl Application {
             | SemanticCommandId::SettingsProvidersAddManual
             | SemanticCommandId::SettingsProviderToggle
             | SemanticCommandId::SettingsProvidersRecheck
-            | SemanticCommandId::SettingsProvidersCheckUpdates) => {
+            | SemanticCommandId::SettingsProvidersCheckUpdates
+            | SemanticCommandId::SettingsProviderUpdate
+            | SemanticCommandId::SettingsProviderUpdateCancel) => {
                 Ok(self.handle_settings_panel_command(command))
             }
             command @ (SemanticCommandId::RegistryBrowserPrevious
@@ -11789,16 +11802,8 @@ impl Application {
                     Some(RowOpened::Providers(action)) => {
                         return self.take_providers_action(action);
                     }
-                    Some(RowOpened::Act {
-                        request,
-                        provider,
-                        ask,
-                    }) => {
-                        return ApplicationTransition::ManageProvider {
-                            request,
-                            provider,
-                            ask,
-                        };
+                    Some(opened @ (RowOpened::Act { .. } | RowOpened::ReadRegistry(_))) => {
+                        return self.carry_out_provider_act(opened);
                     }
                     Some(RowOpened::Edit {
                         provider,
@@ -11888,6 +11893,22 @@ impl Application {
             }
             SemanticCommandId::SettingsProvidersCheckUpdates => {
                 return self.take_providers_action(ProvidersAction::CheckForUpdates);
+            }
+            SemanticCommandId::SettingsProviderUpdate => {
+                return match self
+                    .state
+                    .settings_panel
+                    .update_focused(&self.state.provider_inventory)
+                {
+                    Some(opened) => self.carry_out_provider_act(opened),
+                    None => ApplicationTransition::Continue,
+                };
+            }
+            SemanticCommandId::SettingsProviderUpdateCancel => {
+                self.state
+                    .settings_panel
+                    .cancel_update(&self.state.provider_inventory);
+                None
             }
             SemanticCommandId::SettingsProviderToggle => self
                 .state
@@ -12028,6 +12049,27 @@ impl Application {
                 ApplicationTransition::ListModels(request)
             }
             AvailabilityRead::None => ApplicationTransition::Continue,
+        }
+    }
+
+    /// Asks the Server for what an act on a Provider the panel took needs:
+    /// the act itself, or the catalog an update reads first.
+    fn carry_out_provider_act(&mut self, opened: RowOpened) -> ApplicationTransition {
+        match opened {
+            RowOpened::Act {
+                request,
+                provider,
+                ask,
+            } => ApplicationTransition::ManageProvider {
+                request,
+                provider,
+                ask,
+            },
+            RowOpened::ReadRegistry(request) => ApplicationTransition::ReadAcpRegistry {
+                request,
+                refresh: false,
+            },
+            _ => ApplicationTransition::Continue,
         }
     }
 

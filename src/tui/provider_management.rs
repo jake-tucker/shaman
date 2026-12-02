@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+use shaman_client_model::provider_management::refusal_sentence;
+
 /// One request of the Provider routes, by which its answer is known.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ProviderRequest(uuid::Uuid);
@@ -40,8 +42,9 @@ pub enum ProviderAsk {
     /// Install it from the ACP Registry, through `channel` where the reader
     /// chose one over the default.
     Install { channel: Option<AcpChannel> },
-    /// Update it, installed from the ACP Registry, through the channel kept.
-    Update,
+    /// Update it, installed from the ACP Registry, through `channel` where the
+    /// reader chose one, else through the channel it was installed from.
+    Update { channel: Option<AcpChannel> },
     /// Uninstall it, installed from the ACP Registry.
     Uninstall,
     /// Define it by hand, or edit the reader's definition of it.
@@ -70,14 +73,15 @@ pub struct ProviderFailure {
 
 impl ProviderFailure {
     /// The failure an answer of the Provider routes came to: a refusal by
-    /// the kind its status said, and anything else as Shaman's own failure.
+    /// the kind its status said, and anything else as Shaman's own failure,
+    /// what it said told as a sentence.
     pub fn of(error: &anyhow::Error) -> Self {
         let kind = error
             .downcast_ref::<ProviderRefusal>()
             .map_or(ProviderRefusalKind::Failed, |refusal| refusal.kind);
         Self {
             kind,
-            message: format!("{error:#}"),
+            message: refusal_sentence(&format!("{error:#}")),
         }
     }
 
@@ -176,6 +180,15 @@ impl InventoryHold {
     pub(super) fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
+}
+
+/// What the Client's own Server told once it read the ACP Registry afresh
+/// for an update check: whether it could only offer what it read before,
+/// being offline, and every Provider it hosts as that read left them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdatesChecked {
+    pub stale: bool,
+    pub inventory: ProviderInventory,
 }
 
 /// What a Provider is called among those the Server hosts: the inventory's

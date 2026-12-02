@@ -14,7 +14,6 @@
 //! goes as the reader leaves it by any way. The definition a save sends holds the values as plain strings, as the
 //! Server takes them, until the request is carried out.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use rune::{El, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
@@ -23,10 +22,7 @@ use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::provider_management::{
     self, ManualDraft, ManualDraftRefusal, ManualField,
 };
-use shaman_protocol::{
-    AcpEnv, AcpLaunchRefusal, ManualAcpProvider, ManualAcpProviderSaved, ProviderId,
-    ProviderInventory,
-};
+use shaman_protocol::{ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory};
 
 use super::{
     FOOTER_HEIGHT, Geometry, ProvidersSubject, ProvidersView, SUBVIEW_KEY, providers_ask, runs,
@@ -123,10 +119,6 @@ impl VariableRow {
             revealed,
             ..Self::new(name, value)
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.name.text.is_empty() && self.value.text.is_empty()
     }
 }
 
@@ -238,9 +230,9 @@ impl ManualForm {
         }
     }
 
-    /// The Provider and definition the form makes, or why it makes none. The ID, the command and the arguments are
-    /// judged by the shared draft; the environment is built from its rows as they stand, so a refusal names the row at
-    /// fault; and a new definition under an ID the user defined by hand already is refused.
+    /// The Provider and definition the form makes, or why it makes none. The shared draft judges it whole, the
+    /// environment from its rows as they stand so a refusal names the row at fault; and a new definition under an ID
+    /// the user defined by hand already is refused.
     fn definition(
         &self,
         inventory: Option<&ProviderInventory>,
@@ -252,48 +244,12 @@ impl ManualForm {
             args: self.args.iter().map(|arg| arg.text.clone()).collect(),
             env: Vec::new(),
         };
-        let (provider, mut definition) = draft.definition()?;
-        let refuse = |row: Option<usize>, message: String| ManualDraftRefusal {
-            field: ManualField::Environment,
-            row,
-            message,
-        };
-        let mut env = BTreeMap::new();
-        for (row, variable) in self.env.iter().enumerate() {
-            if variable.is_empty() {
-                continue;
-            }
-            let name = variable.name.text.as_str();
-            if name.is_empty() {
-                return Err(refuse(Some(row), "Name this variable".to_owned()));
-            }
-            if env
-                .insert(name.to_owned(), variable.value.text.clone())
-                .is_some()
-            {
-                return Err(refuse(Some(row), format!("{name} is set twice")));
-            }
-        }
-        definition.acp.env = AcpEnv::new(env);
-        if let Some(refusal) = definition.acp.refusal() {
-            let name = match &refusal {
-                AcpLaunchRefusal::EmptyEnvName { place }
-                | AcpLaunchRefusal::EnvNameMalformed { place } => definition
-                    .acp
-                    .env
-                    .names()
-                    .nth(place.saturating_sub(1))
-                    .map(str::to_owned),
-                AcpLaunchRefusal::EnvValueHoldsNul { name } => Some(name.clone()),
-                _ => None,
-            };
-            let row = name.and_then(|name| {
-                self.env
-                    .iter()
-                    .position(|variable| variable.name.text == name)
-            });
-            return Err(refuse(row, format!("Not usable: {refusal}")));
-        }
+        let env = self
+            .env
+            .iter()
+            .map(|variable| (variable.name.text.as_str(), variable.value.text.as_str()))
+            .collect::<Vec<_>>();
+        let (provider, definition) = draft.definition_with_env(&env)?;
         if let Some(refusal) =
             provider_management::defined_already(inventory, self.editing.as_ref(), &provider)
         {
@@ -612,11 +568,8 @@ fn fields(window: &Window, form: &ManualForm, narrow: bool, kit: &Kit) -> El {
         .gap(16.0)
         .min_w(0.0);
     if let Some(failure) = &form.failure {
-        let words = if failure.is_conflict() {
-            format!("Couldn't save it now. {}", failure.message)
-        } else {
-            format!("Couldn't save it. {}", failure.message)
-        };
+        let words =
+            provider_management::act_failed_words("save", &failure.message, failure.is_conflict());
         fields = fields.child(
             row()
                 .key(BANNER_KEY)

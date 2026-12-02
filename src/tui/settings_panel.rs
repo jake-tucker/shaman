@@ -55,17 +55,18 @@
 use std::{borrow::Cow, cell::RefCell, ops::Range};
 
 use shaman_client_model::provider_management::{
-    ProviderGroup, REMOVAL_KEEPS_SESSIONS, RemovalKind, UNVERIFIED_CHECKSUM,
-    acp_permissions_change, acp_permissions_reset, checksum_unverified, enabled_in,
+    AvailabilityWords, DetailsUpdates, EDIT_DEFINITION, ProviderGroup, REMOVAL_KEEPS_SESSIONS,
+    RegistryAct, RemovalKind, UNVERIFIED_CHECKSUM, UpdateStep, acp_permissions_change,
+    acp_permissions_reset, act_failed_words, availability_words, checksum_unverified, enabled_in,
     enablement_change, env_names_line, launch_line, listed_with_natives, next_acp_permissions,
-    read_failed_words, refusal_sentence, removal, shadowed_words, source_words,
-    update_failed_words, update_words, updates_check_failed_words,
+    quarantine_question, read_failed_words, refusal_sentence, removal, shadowed_words,
+    source_words, update_words, updates_check_failed_words, updates_checked_words,
 };
 
 use crate::protocol::{
     ClientKind, EffectiveSettings, ManualAcpProvider, ModelCatalog, ProviderCatalogStatus,
     ProviderId, ProviderInventoryEntry, ProviderKind, ProviderSource, ProviderUnavailability,
-    SettingMutation,
+    RegistryCatalog, SettingMutation,
     settings::{
         AcpProviderSetting, NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor,
         SettingGroup, TextListSettingChoice, provider_enablement, provider_settings,
@@ -193,8 +194,13 @@ pub(super) struct SettingsPanel {
     /// The act asked once that asking again confirms, on the Provider it
     /// would act on. Any move takes it back.
     armed: Option<(ProviderId, ServerAct)>,
-    /// The acts on Providers asked from here and not yet answered.
+    /// The acts on Providers asked from here and not yet answered, but
+    /// updates.
     acts: Vec<PendingAct>,
+    /// The updates asked from a Provider's own items: each reads the ACP
+    /// Registry's catalog first, and asks the reader's word before installing
+    /// what the ACP Registry quarantined.
+    updates: DetailsUpdates<ProviderRequest>,
     /// The update check asked from here and not yet answered.
     update_check: Option<ProviderRequest>,
     /// Where the frame in force drew the tab bar and the rows, which is what a
@@ -439,6 +445,10 @@ pub(super) enum RowOpened {
     Choice(SettingChoiceSurface),
     /// One of the ways to add or update Providers at the foot of the tab.
     Providers(ProvidersAction),
+    /// Ask the Server for the ACP Registry's catalog, as it read it lately,
+    /// under `request`: an update reads it first to learn whether what it
+    /// installs is quarantined.
+    ReadRegistry(ProviderRequest),
     /// Ask the Server to act on a Provider under `request`.
     Act {
         request: ProviderRequest,
@@ -510,7 +520,7 @@ impl ServerAct {
     /// What the panel asks the Server for it.
     fn ask(self) -> ProviderAsk {
         match self {
-            Self::Update => ProviderAsk::Update,
+            Self::Update => ProviderAsk::Update { channel: None },
             Self::Removal(RemovalKind::Uninstall) => ProviderAsk::Uninstall,
             Self::Removal(RemovalKind::Remove) => ProviderAsk::Remove,
         }
@@ -525,12 +535,11 @@ impl ServerAct {
         }
     }
 
-    /// What the act is, in words following "Could not".
+    /// What the act is, in words following "Couldn't".
     fn verb(self) -> &'static str {
         match self {
-            Self::Update => "update",
-            Self::Removal(RemovalKind::Uninstall) => "uninstall",
-            Self::Removal(RemovalKind::Remove) => "remove",
+            Self::Update => RegistryAct::Update.verb(),
+            Self::Removal(kind) => kind.verb(),
         }
     }
 }
@@ -588,9 +597,9 @@ impl Eq for OwnItem {}
 struct ProviderReading {
     provider: ProviderId,
     availability: RowAvailability,
-    /// What the Provider or the read itself said, whole. `None` where there is
-    /// nothing to say beyond the row.
-    message: Option<String>,
+    /// How what the Provider or the read itself said reads, whole. `None`
+    /// where there is nothing to say beyond the row.
+    words: Option<AvailabilityWords>,
 }
 
 /// What arriving on a tab asks of Shaman. Availability is a fact about the
@@ -619,11 +628,8 @@ pub(super) enum RowAvailability {
     /// Usable, with a compatibility condition worth fixing.
     Warning,
     /// Unusable until the reader fixes `reason` outside Shaman, which they do
-    /// as the Provider's own `fix` says.
-    Unavailable {
-        reason: ProviderUnavailability,
-        fix: String,
-    },
+    /// as the Provider's own fix, among what the read said, tells them.
+    Unavailable { reason: ProviderUnavailability },
     /// The read itself failed, which is Shaman's problem to report rather than a
     /// condition of the Provider.
     Failed,
@@ -710,12 +716,22 @@ impl FocusSubject {
 
 /// A Provider's condition as the read in force found it, whole.
 pub(super) struct Condition<'a> {
-    pub(super) message: &'a str,
+    /// What the condition comes to, in a few words.
+    pub(super) headline: &'a str,
+    /// What the Provider or the read said of it, and what fixes it where the
+    /// Provider named a fix, a line each, whole and plain.
+    pub(super) detail: &'a [String],
     /// Whether the read itself failed, which is Shaman's problem to report
     /// rather than a condition the reader fixes.
     pub(super) failed: bool,
-    /// What fixes the condition, where the Provider named a fix.
-    pub(super) fix: Option<&'a str>,
+}
+
+impl Condition<'_> {
+    /// What it says beneath its headline, in one run of words, where it says
+    /// anything.
+    pub(super) fn beneath(&self) -> Option<String> {
+        (!self.detail.is_empty()).then(|| self.detail.join(" "))
+    }
 }
 
 /// The Provider focus stands on, as a panel showing the Providers accounts
@@ -1296,42 +1312,32 @@ impl SettingsPanel {
                 .find(|listed| listed.provider == reading.provider)
             else {
                 reading.availability = RowAvailability::Failed;
-                reading.message = Some(UNANSWERED_PROVIDER.to_owned());
+                reading.words = Some(availability_words(&ProviderCatalogStatus::Failed {
+                    message: UNANSWERED_PROVIDER.to_owned(),
+                }));
                 continue;
             };
-            let (availability, message) = match &found.status {
+            reading.availability = match &found.status {
                 // A refresh the server armed is this read still running, so
                 // the row keeps its Spinner until the settled answer lands.
-                ProviderCatalogStatus::Refreshing => (RowAvailability::Reading, None),
-                ProviderCatalogStatus::Warning { message } => {
-                    (RowAvailability::Warning, Some(message.clone()))
+                ProviderCatalogStatus::Refreshing => RowAvailability::Reading,
+                ProviderCatalogStatus::Warning { .. } => RowAvailability::Warning,
+                ProviderCatalogStatus::Unavailable { reason, .. } => {
+                    RowAvailability::Unavailable { reason: *reason }
                 }
-                ProviderCatalogStatus::Unavailable {
-                    reason,
-                    message,
-                    fix,
-                } => (
-                    RowAvailability::Unavailable {
-                        reason: *reason,
-                        fix: fix.clone(),
-                    },
-                    Some(message.clone()),
-                ),
-                ProviderCatalogStatus::Failed { message } => {
-                    (RowAvailability::Failed, Some(message.clone()))
+                ProviderCatalogStatus::Failed { .. } | ProviderCatalogStatus::Unknown => {
+                    RowAvailability::Failed
                 }
                 // A catalog still serving what it last read asks nothing of
                 // the reader, whether or not the newest refresh went through.
                 ProviderCatalogStatus::Fresh
                 | ProviderCatalogStatus::Stale { .. }
-                | ProviderCatalogStatus::Disabled => (RowAvailability::Quiet, None),
-                ProviderCatalogStatus::Unknown => (
-                    RowAvailability::Failed,
-                    Some("Its Models stand in a way this Shaman does not know".to_owned()),
-                ),
+                | ProviderCatalogStatus::Disabled => RowAvailability::Quiet,
             };
-            reading.availability = availability;
-            reading.message = message;
+            reading.words = match reading.availability {
+                RowAvailability::Quiet | RowAvailability::Reading => None,
+                _ => Some(availability_words(&found.status)),
+            };
         }
     }
 
@@ -1342,9 +1348,12 @@ impl SettingsPanel {
         if self.awaited_listing.as_ref() != Some(request) {
             return;
         }
+        let words = availability_words(&ProviderCatalogStatus::Failed {
+            message: error.to_owned(),
+        });
         for reading in &mut self.availability {
             reading.availability = RowAvailability::Failed;
-            reading.message = Some(error.to_owned());
+            reading.words = Some(words.clone());
         }
     }
 
@@ -1359,6 +1368,7 @@ impl SettingsPanel {
     ) -> bool {
         self.lists_providers()
             && (!self.acts.is_empty()
+                || self.updates.any_running()
                 || self.update_check.is_some()
                 || listed_providers(inventory).iter().any(|provider| {
                     self.reading(provider, settings)
@@ -1384,7 +1394,7 @@ impl SettingsPanel {
     pub(super) fn settle_update_check(
         &mut self,
         request: ProviderRequest,
-        result: Result<(), &ProviderFailure>,
+        result: Result<bool, &ProviderFailure>,
         inventory: &InventoryHold,
     ) {
         if self.update_check != Some(request) {
@@ -1392,7 +1402,7 @@ impl SettingsPanel {
         }
         self.update_check = None;
         match result {
-            Ok(()) => {
+            Ok(stale) => {
                 let updates = inventory
                     .latest()
                     .into_iter()
@@ -1402,15 +1412,54 @@ impl SettingsPanel {
                         Some(format!("{} v{version}", entry.display_name))
                     })
                     .collect::<Vec<_>>();
-                self.say(if updates.is_empty() {
+                let found = if updates.is_empty() {
                     "Every installed provider is up to date.".to_owned()
                 } else {
                     format!("Updates available: {}.", updates.join(", "))
+                };
+                // Offline, what it found is only what the ACP Registry
+                // offered when last read, and it says so first.
+                self.say(match updates_checked_words(stale) {
+                    Some(offline) => format!("{offline} {found}"),
+                    None => found,
                 });
             }
-            Err(failure) => self.report_failure(updates_check_failed_words(&refusal_sentence(
-                &failure.message,
-            ))),
+            Err(failure) => self.report_failure(updates_check_failed_words(&failure.message)),
+        }
+    }
+
+    /// Takes the catalog read `request` came to, where an update from a
+    /// Provider's own items asked it: answers the update to ask now where
+    /// nothing it installs is quarantined, and else asks the reader, or says
+    /// why it could not be read.
+    pub(super) fn take_update_catalog(
+        &mut self,
+        request: ProviderRequest,
+        result: Result<&RegistryCatalog, &ProviderFailure>,
+        inventory: &InventoryHold,
+    ) -> Option<RowOpened> {
+        let (provider, step) = self.updates.take_catalog(
+            request,
+            result.map_err(|failure| failure.message.as_str()),
+            ProviderRequest::new,
+        )?;
+        match step {
+            UpdateStep::Update(request) => Some(RowOpened::Act {
+                request,
+                provider,
+                ask: ProviderAsk::Update { channel: None },
+            }),
+            // The question stands where the note did, on the update's row.
+            UpdateStep::Armed => {
+                self.note = None;
+                None
+            }
+            UpdateStep::Failed(words) => {
+                let name = super::provider_management::provider_name(inventory.latest(), &provider);
+                self.report_failure(format!("{name}: {words}"));
+                None
+            }
+            UpdateStep::ReadCatalog(_) | UpdateStep::Nothing => None,
         }
     }
 
@@ -1423,11 +1472,16 @@ impl SettingsPanel {
         result: &Result<ProviderManaged, ProviderFailure>,
         inventory: &InventoryHold,
     ) {
-        let Some(place) = self.acts.iter().position(|act| act.request == request) else {
-            return;
+        let (provider, verb) = if let Some(provider) = self.updates.settle(request) {
+            (provider, ServerAct::Update.verb())
+        } else {
+            let Some(place) = self.acts.iter().position(|act| act.request == request) else {
+                return;
+            };
+            let act = self.acts.remove(place);
+            (act.provider, act.act.verb())
         };
-        let act = self.acts.remove(place);
-        let name = super::provider_management::provider_name(inventory.latest(), &act.provider);
+        let name = super::provider_management::provider_name(inventory.latest(), &provider);
         match result {
             Ok(ProviderManaged::Updated(update)) => {
                 self.say(format!("{name}: {}", update_words(update)));
@@ -1437,18 +1491,9 @@ impl SettingsPanel {
                 self.say(format!("Removed your definition of {name}."));
             }
             Ok(_) => {}
-            Err(failure) if failure.is_conflict() => self.report_failure(format!(
-                "{name} is busy: {}. Try again once its sessions have finished their turns.",
-                failure.message
-            )),
-            Err(failure) if act.act == ServerAct::Update => self.report_failure(format!(
-                "{name}: {}",
-                update_failed_words(&refusal_sentence(&failure.message))
-            )),
             Err(failure) => self.report_failure(format!(
-                "Could not {} {name}: {}",
-                act.act.verb(),
-                failure.message
+                "{name}: {}",
+                act_failed_words(verb, &failure.message, failure.is_conflict())
             )),
         }
     }
@@ -1491,6 +1536,17 @@ impl SettingsPanel {
             ) if armed == listed.id() && act == item => {
                 Some(Cow::Owned(listed.confirmation(*kind)))
             }
+            (_, Selected::Own(listed, OwnItem::Act(ServerAct::Update)))
+                if self.updates.armed(listed.id()).is_some() =>
+            {
+                self.updates.armed(listed.id()).map(|reason| {
+                    Cow::Owned(quarantine_question(
+                        RegistryAct::Update,
+                        reason,
+                        "Press Enter",
+                    ))
+                })
+            }
             _ => self.note.as_deref().map(Cow::Borrowed),
         };
         // A Providers tab whose inventory could not be read says so rather
@@ -1508,16 +1564,11 @@ impl SettingsPanel {
             condition: self
                 .selected_reading(settings, inventory)
                 .and_then(|reading| {
+                    let words = reading.words.as_ref()?;
                     Some(Condition {
-                        message: reading.message.as_deref()?,
+                        headline: &words.headline,
+                        detail: &words.detail,
                         failed: reading.availability == RowAvailability::Failed,
-                        fix: match &reading.availability {
-                            RowAvailability::Unavailable { fix, .. } => Some(fix.as_str()),
-                            RowAvailability::Quiet
-                            | RowAvailability::Reading
-                            | RowAvailability::Warning
-                            | RowAvailability::Failed => None,
-                        },
                     })
                 }),
             subject,
@@ -1790,12 +1841,20 @@ impl SettingsPanel {
                 availability: RowAvailability::Quiet,
             },
             OwnItem::Enable | OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck => {
-                let busy = matches!(item, OwnItem::Act(act) if self
-                    .acts
-                    .iter()
-                    .any(|pending| pending.provider == *provider.id() && pending.act == act));
-                let armed = matches!(item, OwnItem::Act(act)
-                    if self.armed.as_ref() == Some(&(provider.id().clone(), act)));
+                let id = provider.id();
+                let busy = match item {
+                    OwnItem::Act(ServerAct::Update) => self.updates.is_running(id),
+                    OwnItem::Act(act) => self
+                        .acts
+                        .iter()
+                        .any(|pending| pending.provider == *id && pending.act == act),
+                    _ => false,
+                };
+                let armed = match item {
+                    OwnItem::Act(ServerAct::Update) => self.updates.armed(id).is_some(),
+                    OwnItem::Act(act) => self.armed.as_ref() == Some(&(id.clone(), act)),
+                    _ => false,
+                };
                 SettingRow {
                     label: own_label(provider, item),
                     provider: None,
@@ -1877,6 +1936,9 @@ impl SettingsPanel {
     /// it cannot be taken back and was not asked already. An act already out
     /// on the Provider is not asked again.
     fn act(&mut self, provider: &ListedProvider, act: ServerAct) -> Option<RowOpened> {
+        if act == ServerAct::Update {
+            return self.update(provider);
+        }
         let id = provider.id();
         if self
             .acts
@@ -1904,6 +1966,52 @@ impl SettingsPanel {
             provider: id.clone(),
             ask: act.ask(),
         })
+    }
+
+    /// Updates `provider`: reads the ACP Registry's catalog first, or, where
+    /// the reader is being asked whether to install what it quarantined, takes
+    /// asking again as their word. An update already under way is not asked
+    /// again.
+    fn update(&mut self, provider: &ListedProvider) -> Option<RowOpened> {
+        let id = provider.id().clone();
+        let opened = match self.updates.press(&id, ProviderRequest::new) {
+            UpdateStep::ReadCatalog(request) => RowOpened::ReadRegistry(request),
+            UpdateStep::Update(request) => RowOpened::Act {
+                request,
+                provider: id,
+                ask: ProviderAsk::Update { channel: None },
+            },
+            UpdateStep::Armed | UpdateStep::Failed(_) | UpdateStep::Nothing => return None,
+        };
+        self.error = None;
+        self.armed = None;
+        self.note = Some(ServerAct::Update.doing(provider.name()));
+        Some(opened)
+    }
+
+    /// The Provider focus stands on, on its row or among its own items.
+    fn focused_provider(&self, inventory: &InventoryHold) -> Option<ListedProvider> {
+        match self.selected(inventory)? {
+            Selected::Row(PanelEntry::Provider(provider)) | Selected::Own(provider, _) => {
+                Some(*provider)
+            }
+            Selected::Row(_) => None,
+        }
+    }
+
+    /// Updates the Provider focus stands on, where it was installed from the
+    /// ACP Registry, as its own Update item does.
+    pub(super) fn update_focused(&mut self, inventory: &InventoryHold) -> Option<RowOpened> {
+        let provider = self.focused_provider(inventory)?;
+        provider.entry.registry.as_ref()?;
+        self.update(&provider)
+    }
+
+    /// Takes back the question updating the Provider focus stands on asks.
+    pub(super) fn cancel_update(&mut self, inventory: &InventoryHold) {
+        if let Some(provider) = self.focused_provider(inventory) {
+            self.updates.cancel(provider.id());
+        }
     }
 
     /// Moves the focused Setting one choice on from the value in force,
@@ -2059,6 +2167,7 @@ impl SettingsPanel {
         self.error = None;
         self.note = None;
         self.armed = None;
+        self.updates.cancel_all();
     }
 
     /// Walks focus through whichever list holds the keys, wrapping at either
@@ -2199,7 +2308,7 @@ impl SettingsPanel {
             .map(|provider| ProviderReading {
                 provider: provider.entry.id,
                 availability: RowAvailability::Reading,
-                message: None,
+                words: None,
             })
             .collect();
     }
@@ -2243,7 +2352,7 @@ fn own_label(provider: &ListedProvider, item: OwnItem) -> String {
             |version| format!("Update to v{version}"),
         ),
         OwnItem::Act(ServerAct::Removal(kind)) => kind.action().to_owned(),
-        OwnItem::Edit => "Edit definition…".to_owned(),
+        OwnItem::Edit => EDIT_DEFINITION.to_owned(),
         OwnItem::Recheck => "Re-check availability".to_owned(),
     }
 }

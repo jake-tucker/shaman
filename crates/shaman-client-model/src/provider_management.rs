@@ -399,6 +399,14 @@ impl RemovalKind {
         }
     }
 
+    /// The act, in words following "Couldn't".
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Uninstall => "uninstall",
+            Self::Remove => "remove",
+        }
+    }
+
     /// The confirmation's title.
     pub const fn title(self) -> &'static str {
         match self {
@@ -490,10 +498,29 @@ pub fn update_words(update: &RegistryUpdate) -> String {
     }
 }
 
-/// The note an update the Server refused leaves, `message` saying why.
-pub fn update_failed_words(message: &str) -> String {
-    format!("Couldn't update. {message}")
+/// What an act on a Provider the Server refused says, `verb` naming the act
+/// as it follows "Couldn't" (`install`, `update`, `uninstall`, `remove`,
+/// `save`) and `message` saying why, a sentence. A conflict — a Session on the
+/// Provider at work, or another act on it under way — is one the reader may
+/// ask again once that has settled, and says it couldn't be done now.
+pub fn act_failed_words(verb: &str, message: &str, conflict: bool) -> String {
+    let now = if conflict { " now" } else { "" };
+    format!("Couldn't {verb} it{now}. {message}")
 }
+
+/// What a browser says where the ACP Registry could not be read: in place of
+/// the list before any was read, or above the one shown, which stays.
+pub fn registry_read_failed_words(message: &str, shown_before: bool) -> String {
+    if shown_before {
+        format!("Couldn't refresh the ACP registry. {message}")
+    } else {
+        format!("Couldn't read the ACP registry. {message}")
+    }
+}
+
+/// The action opening the form on the user's definition of a Provider by
+/// hand.
+pub const EDIT_DEFINITION: &str = "Edit configuration…";
 
 /// The footer's note after a check for updates: none where the ACP Registry
 /// answered afresh, and where Shaman could only offer what it read before,
@@ -757,6 +784,356 @@ pub fn download_unverified(entry: &RegistryCatalogEntry, channel: Option<AcpChan
 /// Why an entry cannot be installed on this machine, as a browser says it.
 pub const UNSUPPORTED_PLATFORM: &str = "Not available for this platform";
 
+/// Whether an act on an entry of the ACP Registry installs it afresh or
+/// updates the install of it there is already.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryAct {
+    Install,
+    Update,
+}
+
+impl RegistryAct {
+    /// The act, in words following "Couldn't".
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+        }
+    }
+
+    /// What its button says while it runs.
+    pub const fn running(self) -> &'static str {
+        match self {
+            Self::Install => "Installing…",
+            Self::Update => "Updating…",
+        }
+    }
+
+    /// What asks before what the ACP Registry quarantined is installed.
+    pub const fn confirm_title(self) -> &'static str {
+        match self {
+            Self::Install => "Install it anyway?",
+            Self::Update => "Update it anyway?",
+        }
+    }
+
+    /// What that question says beneath its title.
+    pub const fn confirm_words(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "Install it only if you trust this release despite why the ACP registry quarantined it."
+            }
+            Self::Update => {
+                "Update to it only if you trust this release despite why the ACP registry quarantined it."
+            }
+        }
+    }
+
+    /// What answers that question yes.
+    pub const fn confirm_action(self) -> &'static str {
+        match self {
+            Self::Install => "Install anyway",
+            Self::Update => "Update anyway",
+        }
+    }
+
+    /// The channel it goes through, as the Server is asked for it: an install
+    /// through [`registry_channel`], and an update through the channel the
+    /// reader `chosen` where `entry` offers it, else none, which keeps to the
+    /// channel installed from.
+    pub fn channel(
+        self,
+        entry: &RegistryCatalogEntry,
+        chosen: Option<AcpChannel>,
+        inventory: Option<&ProviderInventory>,
+    ) -> Option<AcpChannel> {
+        match self {
+            Self::Install => registry_channel(entry, chosen, inventory),
+            Self::Update => chosen.filter(|channel| entry.available_channels.contains(channel)),
+        }
+    }
+}
+
+/// What the reader confirming a quarantined install is told, in a line: why
+/// the ACP Registry quarantined it, and that `press` asking again confirms.
+pub fn quarantine_question(act: RegistryAct, reason: &str, press: &str) -> String {
+    format!(
+        "Quarantined: {}. {press} again to {}.",
+        plain_text(reason).trim_end_matches('.'),
+        act.confirm_action().to_lowercase()
+    )
+}
+
+/// What an entry of the ACP Registry offers the reader now, which its row,
+/// its details and what installing it asks all read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryEntryState {
+    /// An install or update of it is under way.
+    Running(RegistryAct),
+    /// No build of it runs on this machine.
+    Unsupported,
+    /// Installed at the version offered.
+    UpToDate,
+    /// Quarantined, its install or update waiting on the reader's word.
+    Armed(RegistryAct),
+    /// Installed afresh, or updated, at the reader's press.
+    Offered(RegistryAct),
+}
+
+impl RegistryEntryState {
+    /// How `entry` stands, `running` naming the act on it under way and
+    /// `armed` whether the reader asked once to install it while quarantined.
+    pub fn of(entry: &RegistryCatalogEntry, running: Option<RegistryAct>, armed: bool) -> Self {
+        if let Some(act) = running {
+            return Self::Running(act);
+        }
+        if !entry.platform_supported {
+            return Self::Unsupported;
+        }
+        let act = match RegistryBadge::of(entry) {
+            Some(RegistryBadge::Installed) => return Self::UpToDate,
+            Some(RegistryBadge::UpdateAvailable) => RegistryAct::Update,
+            None => RegistryAct::Install,
+        };
+        if entry.quarantine_reason.is_some() && armed {
+            Self::Armed(act)
+        } else {
+            Self::Offered(act)
+        }
+    }
+
+    /// Whether the reader may still choose the channel it goes through.
+    pub fn chooses_channel(self) -> bool {
+        matches!(self, Self::Armed(_) | Self::Offered(_))
+    }
+
+    /// What pressing to install `entry`, standing so, asks: the reader's word
+    /// first where it is quarantined and not yet given, the act through the
+    /// channel it goes through, or nothing where there is nothing to do.
+    pub fn press(
+        self,
+        entry: &RegistryCatalogEntry,
+        chosen: Option<AcpChannel>,
+        inventory: Option<&ProviderInventory>,
+    ) -> RegistryPress {
+        match self {
+            Self::Offered(_) if entry.quarantine_reason.is_some() => RegistryPress::Arm,
+            Self::Offered(act) | Self::Armed(act) => RegistryPress::Ask {
+                act,
+                channel: act.channel(entry, chosen, inventory),
+            },
+            Self::Running(_) | Self::Unsupported | Self::UpToDate => RegistryPress::Nothing,
+        }
+    }
+}
+
+/// What pressing to install an entry of the ACP Registry asks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryPress {
+    /// Ask the reader first: the ACP Registry quarantined it.
+    Arm,
+    /// Ask the Server for `act` through `channel`, none keeping to the one it
+    /// would take.
+    Ask {
+        act: RegistryAct,
+        channel: Option<AcpChannel>,
+    },
+    Nothing,
+}
+
+/// Why the ACP Registry quarantined what updating `provider` installs, where
+/// `catalog` says it has.
+pub fn update_quarantine<'a>(
+    catalog: &'a RegistryCatalog,
+    provider: &ProviderId,
+) -> Option<&'a str> {
+    catalog
+        .entries
+        .iter()
+        .find(|entry| entry.id == *provider)?
+        .quarantine_reason
+        .as_deref()
+}
+
+/// The updates of installed Providers a reader asks from a Provider's
+/// details, `R` being what a Client knows a request's answer by. Updating
+/// installs what the ACP Registry offers now, which it may have quarantined,
+/// and the details hold no catalog saying so; so each press first reads the
+/// catalog as the Server read it lately, then updates at once where nothing
+/// is quarantined and asks the reader's word first where it is, as the ACP
+/// Registry browser asks before it installs.
+#[derive(Clone, Debug)]
+pub struct DetailsUpdates<R> {
+    updates: Vec<(ProviderId, UpdateStage<R>)>,
+}
+
+impl<R> Default for DetailsUpdates<R> {
+    fn default() -> Self {
+        Self {
+            updates: Vec::new(),
+        }
+    }
+}
+
+/// Where one update asked from a Provider's details stands.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UpdateStage<R> {
+    /// Reading the catalog under this request.
+    Reading(R),
+    /// Waiting on the reader's word, the ACP Registry having quarantined what
+    /// it installs for this reason.
+    Armed(String),
+    /// Updating under this request.
+    Updating(R),
+}
+
+/// What pressing to update, or a catalog read for it landing, asks of the
+/// Client.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UpdateStep<R> {
+    /// Read the ACP Registry's catalog, as the Server read it lately, under
+    /// this request.
+    ReadCatalog(R),
+    /// Update the Provider under this request, through the channel it is
+    /// installed from.
+    Update(R),
+    /// The ACP Registry quarantined what it installs: the reader is asked.
+    Armed,
+    /// The catalog could not be read, so nothing is updated: what to say.
+    Failed(String),
+    Nothing,
+}
+
+impl<R: Copy + Eq> DetailsUpdates<R> {
+    /// Where the update of `provider` stands, where one was asked.
+    pub fn stage(&self, provider: &ProviderId) -> Option<&UpdateStage<R>> {
+        self.updates
+            .iter()
+            .find(|(asked, _)| asked == provider)
+            .map(|(_, stage)| stage)
+    }
+
+    /// Whether the update of `provider` is under way, its catalog being read
+    /// or the update itself running.
+    pub fn is_running(&self, provider: &ProviderId) -> bool {
+        matches!(
+            self.stage(provider),
+            Some(UpdateStage::Reading(_) | UpdateStage::Updating(_))
+        )
+    }
+
+    /// Whether any update is under way.
+    pub fn any_running(&self) -> bool {
+        self.updates
+            .iter()
+            .any(|(_, stage)| !matches!(stage, UpdateStage::Armed(_)))
+    }
+
+    /// Why the ACP Registry quarantined what updating `provider` installs,
+    /// where the reader is being asked.
+    pub fn armed(&self, provider: &ProviderId) -> Option<&str> {
+        match self.stage(provider)? {
+            UpdateStage::Armed(reason) => Some(reason),
+            UpdateStage::Reading(_) | UpdateStage::Updating(_) => None,
+        }
+    }
+
+    /// The reader pressed to update `provider`: where they are being asked,
+    /// that is their word and it updates; where it is under way already,
+    /// nothing; else the catalog is read first. `request` makes the request
+    /// asked under.
+    pub fn press(&mut self, provider: &ProviderId, request: impl FnOnce() -> R) -> UpdateStep<R> {
+        match self.stage(provider) {
+            Some(UpdateStage::Reading(_) | UpdateStage::Updating(_)) => UpdateStep::Nothing,
+            Some(UpdateStage::Armed(_)) => {
+                let request = request();
+                self.set(provider, UpdateStage::Updating(request));
+                UpdateStep::Update(request)
+            }
+            None => {
+                let request = request();
+                self.set(provider, UpdateStage::Reading(request));
+                UpdateStep::ReadCatalog(request)
+            }
+        }
+    }
+
+    /// Asks the reader about `provider`'s update as a catalog quarantining
+    /// what it installs for `reason` would, for a scene picturing the
+    /// question.
+    pub fn arm(&mut self, provider: &ProviderId, reason: &str) {
+        self.set(provider, UpdateStage::Armed(reason.to_owned()));
+    }
+
+    /// Takes back the question `provider`'s update asks.
+    pub fn cancel(&mut self, provider: &ProviderId) {
+        if self.armed(provider).is_some() {
+            self.updates.retain(|(asked, _)| asked != provider);
+        }
+    }
+
+    /// Takes back every question asked, as the reader turns elsewhere.
+    pub fn cancel_all(&mut self) {
+        self.updates
+            .retain(|(_, stage)| !matches!(stage, UpdateStage::Armed(_)));
+    }
+
+    /// Forgets every update, as nothing asked will answer.
+    pub fn clear(&mut self) {
+        self.updates.clear();
+    }
+
+    /// Takes the catalog read `request` came to, where it was read for an
+    /// update, `Err` saying why it could not be: answers the Provider it was
+    /// read for beside what to do next, and none where it was not one of
+    /// these. `request` makes the request an update is asked under.
+    pub fn take_catalog(
+        &mut self,
+        read: R,
+        result: Result<&RegistryCatalog, &str>,
+        request: impl FnOnce() -> R,
+    ) -> Option<(ProviderId, UpdateStep<R>)> {
+        let provider = self
+            .updates
+            .iter()
+            .find(|(_, stage)| *stage == UpdateStage::Reading(read))
+            .map(|(provider, _)| provider.clone())?;
+        let step = match result {
+            Ok(catalog) => match update_quarantine(catalog, &provider) {
+                Some(reason) => {
+                    self.set(&provider, UpdateStage::Armed(reason.to_owned()));
+                    UpdateStep::Armed
+                }
+                None => {
+                    let request = request();
+                    self.set(&provider, UpdateStage::Updating(request));
+                    UpdateStep::Update(request)
+                }
+            },
+            Err(message) => {
+                self.updates.retain(|(asked, _)| *asked != provider);
+                UpdateStep::Failed(act_failed_words(RegistryAct::Update.verb(), message, false))
+            }
+        };
+        Some((provider, step))
+    }
+
+    /// Takes the answer to the update `request`, answering the Provider it
+    /// updated, where it was one of these.
+    pub fn settle(&mut self, request: R) -> Option<ProviderId> {
+        let place = self
+            .updates
+            .iter()
+            .position(|(_, stage)| *stage == UpdateStage::Updating(request))?;
+        Some(self.updates.remove(place).0)
+    }
+
+    fn set(&mut self, provider: &ProviderId, stage: UpdateStage<R>) {
+        self.updates.retain(|(asked, _)| asked != provider);
+        self.updates.push((provider.clone(), stage));
+    }
+}
+
 /// The channel after `current` among those `entry` offers, wrapping past the
 /// last, or its default where `current` is none it offers.
 pub fn next_channel(
@@ -871,8 +1248,34 @@ impl ManualDraft {
     /// The Provider and definition this draft makes, or why it makes none.
     /// The ID is judged as an ACP Provider's, and the launch by the rules the
     /// Server holds a definition to, so a draft this accepts is refused by
-    /// the Server only for what this machine alone can tell.
+    /// the Server only for what this machine alone can tell. Its environment
+    /// is its rows, each `KEY=VALUE`.
     pub fn definition(&self) -> Result<(ProviderId, ManualAcpProvider), ManualDraftRefusal> {
+        let mut env = Vec::with_capacity(self.env.len());
+        for (row, entry) in self.env.iter().enumerate() {
+            if entry.is_empty() {
+                env.push(("", ""));
+                continue;
+            }
+            let Some(variable) = entry.split_once('=') else {
+                return Err(ManualDraftRefusal {
+                    field: ManualField::Environment,
+                    row: Some(row),
+                    message: "Write each variable as KEY=VALUE".to_owned(),
+                });
+            };
+            env.push(variable);
+        }
+        self.definition_with_env(&env)
+    }
+
+    /// [`Self::definition`] for a form holding each variable's name and value
+    /// apart: `env` is its rows, one `(name, value)` to a row, a row with
+    /// neither no variable at all. `self.env` is not read.
+    pub fn definition_with_env(
+        &self,
+        env: &[(&str, &str)],
+    ) -> Result<(ProviderId, ManualAcpProvider), ManualDraftRefusal> {
         let refuse = |field, row, message: String| ManualDraftRefusal {
             field,
             row,
@@ -883,19 +1286,22 @@ impl ManualDraft {
             return Err(refuse(ManualField::Id, None, refusal));
         }
         let args = rows_of(&self.args);
-        let mut env = std::collections::BTreeMap::new();
-        for (row, entry) in self.env.iter().enumerate() {
-            if entry.is_empty() {
+        let mut variables = std::collections::BTreeMap::new();
+        for (row, (name, value)) in env.iter().enumerate() {
+            if name.is_empty() && value.is_empty() {
                 continue;
             }
-            let Some((name, value)) = entry.split_once('=') else {
+            if name.is_empty() {
                 return Err(refuse(
                     ManualField::Environment,
                     Some(row),
-                    "Write each variable as KEY=VALUE".to_owned(),
+                    "Name this variable".to_owned(),
                 ));
-            };
-            if env.insert(name.to_owned(), value.to_owned()).is_some() {
+            }
+            if variables
+                .insert((*name).to_owned(), (*value).to_owned())
+                .is_some()
+            {
                 return Err(refuse(
                     ManualField::Environment,
                     Some(row),
@@ -906,10 +1312,13 @@ impl ManualDraft {
         let acp = AcpLaunch {
             command: self.command.trim().to_owned(),
             args: args.iter().map(|(_, arg)| (*arg).to_owned()).collect(),
-            env: AcpEnv::new(env),
+            env: AcpEnv::new(variables),
         };
         if let Some(refusal) = acp.refusal() {
             use shaman_protocol::AcpLaunchRefusal as Refusal;
+            let env_row = |name: Option<&str>| {
+                name.and_then(|name| env.iter().position(|(row_name, _)| *row_name == name))
+            };
             let (field, row) = match &refusal {
                 Refusal::EmptyCommand | Refusal::CommandBreaksALine | Refusal::RelativeCommand => {
                     (ManualField::Command, None)
@@ -918,9 +1327,13 @@ impl ManualDraft {
                     ManualField::Arguments,
                     args.get(place - 1).map(|(row, _)| *row),
                 ),
-                Refusal::EmptyEnvName { .. }
-                | Refusal::EnvNameMalformed { .. }
-                | Refusal::EnvValueHoldsNul { .. } => (ManualField::Environment, None),
+                Refusal::EmptyEnvName { place } | Refusal::EnvNameMalformed { place } => (
+                    ManualField::Environment,
+                    env_row(acp.env.names().nth(place.saturating_sub(1))),
+                ),
+                Refusal::EnvValueHoldsNul { name } => {
+                    (ManualField::Environment, env_row(Some(name)))
+                }
             };
             return Err(refuse(field, row, format!("Not usable: {refusal}")));
         }
@@ -1579,6 +1992,188 @@ mod tests {
             defined_already(inventory, None, &ProviderId::new("opencode")),
             None
         );
+    }
+
+    #[test]
+    fn an_entry_offers_an_install_or_an_update_and_asks_first_where_quarantined() {
+        let mut entry = catalog_entry("beta", true);
+        let state = RegistryEntryState::of(&entry, None, false);
+        assert_eq!(state, RegistryEntryState::Offered(RegistryAct::Install));
+        assert_eq!(
+            state.press(&entry, Some(AcpChannel::Npx), None),
+            RegistryPress::Ask {
+                act: RegistryAct::Install,
+                channel: Some(AcpChannel::Npx),
+            }
+        );
+
+        entry.installed_version = Some("0.9.0".to_owned());
+        entry.quarantine_reason = Some("Pulled upstream".to_owned());
+        let state = RegistryEntryState::of(&entry, None, false);
+        assert_eq!(state, RegistryEntryState::Offered(RegistryAct::Update));
+        assert_eq!(state.press(&entry, None, None), RegistryPress::Arm);
+        let armed = RegistryEntryState::of(&entry, None, true);
+        assert_eq!(armed, RegistryEntryState::Armed(RegistryAct::Update));
+        assert_eq!(
+            armed.press(&entry, Some(AcpChannel::Npx), None),
+            RegistryPress::Ask {
+                act: RegistryAct::Update,
+                channel: Some(AcpChannel::Npx),
+            },
+            "an update goes through the channel the reader chose"
+        );
+        assert_eq!(
+            armed.press(&entry, None, None),
+            RegistryPress::Ask {
+                act: RegistryAct::Update,
+                channel: None,
+            },
+            "and else keeps to the one installed from"
+        );
+        assert_eq!(
+            RegistryEntryState::of(&entry, Some(RegistryAct::Update), true)
+                .press(&entry, None, None),
+            RegistryPress::Nothing
+        );
+
+        entry.installed_version = Some("1.0.0".to_owned());
+        assert_eq!(
+            RegistryEntryState::of(&entry, None, false),
+            RegistryEntryState::UpToDate
+        );
+        assert_eq!(
+            RegistryEntryState::of(&catalog_entry("alpha", false), None, false),
+            RegistryEntryState::Unsupported
+        );
+        assert_eq!(
+            quarantine_question(RegistryAct::Update, "Pulled upstream.", "Press Enter"),
+            "Quarantined: Pulled upstream. Press Enter again to update anyway."
+        );
+    }
+
+    #[test]
+    fn an_update_from_the_details_reads_the_catalog_and_asks_first_where_quarantined() {
+        let provider = ProviderId::new("beta");
+        let mut catalog = RegistryCatalog {
+            entries: vec![catalog_entry("beta", true)],
+            stale: false,
+            fetched_at_millis: 0,
+        };
+        let mut next = 0_u64;
+        let mut request = || {
+            next += 1;
+            next
+        };
+        let mut updates = DetailsUpdates::default();
+
+        assert_eq!(
+            updates.press(&provider, &mut request),
+            UpdateStep::ReadCatalog(1)
+        );
+        assert!(updates.is_running(&provider));
+        assert_eq!(updates.press(&provider, &mut request), UpdateStep::Nothing);
+        assert_eq!(
+            updates.take_catalog(1, Ok(&catalog), &mut request),
+            Some((provider.clone(), UpdateStep::Update(2))),
+            "nothing quarantined updates at once"
+        );
+        assert_eq!(updates.settle(2), Some(provider.clone()));
+        assert!(!updates.any_running());
+
+        catalog.entries[0].quarantine_reason = Some("Pulled upstream".to_owned());
+        assert_eq!(
+            updates.press(&provider, &mut request),
+            UpdateStep::ReadCatalog(3)
+        );
+        assert_eq!(updates.take_catalog(99, Ok(&catalog), &mut request), None);
+        assert_eq!(
+            updates.take_catalog(3, Ok(&catalog), &mut request),
+            Some((provider.clone(), UpdateStep::Armed))
+        );
+        assert_eq!(updates.armed(&provider), Some("Pulled upstream"));
+        assert!(!updates.is_running(&provider));
+        updates.cancel(&provider);
+        assert_eq!(updates.stage(&provider), None, "cancelling asks again");
+
+        assert_eq!(
+            updates.press(&provider, &mut request),
+            UpdateStep::ReadCatalog(4)
+        );
+        updates.take_catalog(4, Ok(&catalog), &mut request);
+        assert_eq!(
+            updates.press(&provider, &mut request),
+            UpdateStep::Update(5),
+            "pressing again is the reader's word"
+        );
+
+        assert_eq!(
+            updates.press(&ProviderId::new("gamma"), &mut request),
+            UpdateStep::ReadCatalog(6)
+        );
+        assert_eq!(
+            updates.take_catalog(6, Err("The registry is offline."), &mut request),
+            Some((
+                ProviderId::new("gamma"),
+                UpdateStep::Failed("Couldn't update it. The registry is offline.".to_owned())
+            ))
+        );
+        assert_eq!(updates.stage(&ProviderId::new("gamma")), None);
+    }
+
+    #[test]
+    fn a_refused_act_says_what_it_couldnt_do_and_a_conflict_that_it_couldnt_now() {
+        assert_eq!(
+            act_failed_words("uninstall", "A session of it is working.", true),
+            "Couldn't uninstall it now. A session of it is working."
+        );
+        assert_eq!(
+            act_failed_words("save", "Nope.", false),
+            "Couldn't save it. Nope."
+        );
+        assert_eq!(
+            registry_read_failed_words("Offline.", true),
+            "Couldn't refresh the ACP registry. Offline."
+        );
+    }
+
+    #[test]
+    fn a_form_holding_names_and_values_apart_names_the_row_at_fault() {
+        let draft = ManualDraft {
+            id: "my-acp".to_owned(),
+            command: "my-acp".to_owned(),
+            ..ManualDraft::default()
+        };
+        let (_, definition) = draft
+            .definition_with_env(&[("", ""), ("TOKEN", "x")])
+            .unwrap();
+        assert_eq!(
+            definition.acp.env.variables().collect::<Vec<_>>(),
+            [("TOKEN", "x")]
+        );
+        let row = |env: &[(&str, &str)]| {
+            let refusal = draft.definition_with_env(env).unwrap_err();
+            (refusal.field, refusal.row)
+        };
+        assert_eq!(
+            row(&[("A", "1"), ("", "orphan")]),
+            (ManualField::Environment, Some(1))
+        );
+        assert_eq!(
+            row(&[("A", "1"), ("A", "2")]),
+            (ManualField::Environment, Some(1))
+        );
+        assert_eq!(
+            row(&[("", ""), ("BAD=NAME", "1")]),
+            (ManualField::Environment, Some(1)),
+            "a name the Server refuses is the row holding it"
+        );
+        let refusal = ManualDraft {
+            env: vec!["=orphan".to_owned()],
+            ..draft.clone()
+        }
+        .definition()
+        .unwrap_err();
+        assert_eq!(refusal.message, "Name this variable");
     }
 
     #[test]

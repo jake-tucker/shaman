@@ -1318,6 +1318,14 @@ pub(crate) const SCENES: &[Scene] = &[
     ("settings-providers", |w| {
         pose_providers(w, "opencode");
     }),
+    // Updating a Provider from its detail where the ACP Registry quarantined what it installs: the question stands in
+    // the update button's place.
+    ("settings-provider-update-quarantine", |w| {
+        pose_providers(w, "opencode");
+        w.settings
+            .providers
+            .pose_update_question("opencode", "Ships an unsigned updater.");
+    }),
     // The Providers tab on a Native Provider: its Approval Posture as plain words beside each spelling, and Codex's
     // reasoning summary changed from its default.
     ("settings-providers-native", |w| {

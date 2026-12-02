@@ -7,7 +7,7 @@
 use rune::{El, LiveRegion, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use shaman_client_model::chord::Key as ModelKey;
-use shaman_client_model::provider_management::{Removal, RemovalKind};
+use shaman_client_model::provider_management::{self, Removal, RemovalKind};
 use shaman_protocol::ProviderId;
 
 use super::{ProvidersRequest, RemovalDialog, providers_ask};
@@ -153,13 +153,17 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .child(notes);
     if let Some(failure) = &dialog.failure {
         body = body.child(
-            text(failure.message.clone())
-                .key(ERROR_KEY)
-                .role("status")
-                .live_region(LiveRegion::Polite)
-                .font(kit.ty.small)
-                .color(c.danger.fg)
-                .wrap(),
+            text(provider_management::act_failed_words(
+                dialog.removal.kind.verb(),
+                &failure.message,
+                failure.is_conflict(),
+            ))
+            .key(ERROR_KEY)
+            .role("status")
+            .live_region(LiveRegion::Polite)
+            .font(kit.ty.small)
+            .color(c.danger.fg)
+            .wrap(),
         );
     }
 

@@ -84,7 +84,9 @@ pub use metrics::{
     MetricsReadRefusal, MetricsTab, calendar::MetricsRange, chart::MetricsMeasure,
     insights::InsightsPanel,
 };
-pub use provider_management::{ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest};
+pub use provider_management::{
+    ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest, UpdatesChecked,
+};
 pub use relay_overlay::{RelayLoginFollow, RelayRequest};
 pub use serve_overlay::ServeRequest;
 pub use shaman_client_model::listing::{

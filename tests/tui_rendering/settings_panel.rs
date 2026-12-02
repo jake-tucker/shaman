@@ -2328,16 +2328,16 @@ fn an_unavailable_provider_names_its_reason_and_the_headline_carries_it_and_its_
     );
     let rows = rendered_application_rows(&application);
     let panel = rows.join("\n");
-    let message = rows
+    let headline = rows
         .iter()
-        .position(|line| line.contains("holds no credentials"))
+        .position(|line| line.contains("│Not signed in"))
         .unwrap_or_else(|| {
-            panic!("the headline carries the whole message while that row is selected: {panel}")
+            panic!("the headline names the condition while that row is selected: {panel}")
         });
     assert!(
-        rows[message + 1].contains("run `codex login`")
-            && !is_row_for(&rows[message + 1], panel_left(&rows), "Codex"),
-        "and what fixes it on the line beneath: {panel}"
+        rows[headline + 1].contains("The codex CLI holds no credentials run codex login")
+            && !is_row_for(&rows[headline + 1], panel_left(&rows), "Codex"),
+        "and what it said and what fixes it on the line beneath, as plain text: {panel}"
     );
 }
 
@@ -5305,7 +5305,8 @@ fn a_wide_panel_leads_its_pane_with_a_providers_condition_and_its_whole_fix() {
     press(&mut application, KeyCode::Down, KeyModifiers::NONE);
 
     let details = pane(&application);
-    let message = pane_row(&details, "could not launch `copilot`");
+    pane_row(&details, "Not installed");
+    let message = pane_row(&details, "could not launch copilot");
     assert_eq!(
         details[message + 1],
         "install the Copilot CLI from",
@@ -5707,7 +5708,7 @@ fn the_pane_scrolls_the_setting_the_keys_are_on_into_view_with_all_its_detail() 
     assert_eq!(details.len(), 16, "{details:#?}");
     assert_eq!(details[0], "Codex enabled");
     pane_row(&details, "The codex CLI holds no credentials");
-    pane_row(&details, "run `codex login`");
+    pane_row(&details, "run codex login");
     assert_eq!(
         details.last().map(String::as_str),
         Some("…"),
@@ -6163,8 +6164,8 @@ fn the_pane_packs_its_detail_before_it_scrolls_anything_out_of_view() {
     let text = pane_text(&application);
     assert!(
         text.starts_with(
-            "Codex enabled provider.codex.enabled The codex CLI holds no credentials run \
-             `codex login` › Reasoning summary auto"
+            "Codex enabled provider.codex.enabled Not signed in The codex CLI holds no \
+             credentials run codex login › Reasoning summary auto"
         ),
         "the condition and its fix stay above the Provider's own Settings: {details:#?}"
     );

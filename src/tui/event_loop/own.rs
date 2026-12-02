@@ -22,7 +22,9 @@ use crate::{
     },
 };
 
-use super::super::provider_management::{ProviderAsk, ProviderFailure, ProviderManaged};
+use super::super::provider_management::{
+    ProviderAsk, ProviderFailure, ProviderManaged, UpdatesChecked,
+};
 use super::super::state::{
     ApplicationEvent, ApplicationTransition, ModelListRequest, SettingRequest,
 };
@@ -372,8 +374,11 @@ impl TuiClient {
                 spawn_provider_answer(
                     async move {
                         let result = async {
-                            commands.acp_registry_catalog(true).await?;
-                            commands.provider_inventory().await
+                            let catalog = commands.acp_registry_catalog(true).await?;
+                            anyhow::Ok(UpdatesChecked {
+                                stale: catalog.stale,
+                                inventory: commands.provider_inventory().await?,
+                            })
                         }
                         .await
                         .map_err(|error| ProviderFailure::of(&error));
@@ -1209,9 +1214,9 @@ async fn manage_provider(
                 .install_registry_provider(provider, &RegistryInstallRequest { channel })
                 .await?,
         ),
-        ProviderAsk::Update => ProviderManaged::Updated(
+        ProviderAsk::Update { channel } => ProviderManaged::Updated(
             commands
-                .update_registry_provider(provider, &RegistryInstallRequest::default())
+                .update_registry_provider(provider, &RegistryInstallRequest { channel })
                 .await?,
         ),
         ProviderAsk::Uninstall => {

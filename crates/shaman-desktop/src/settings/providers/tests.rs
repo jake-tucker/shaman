@@ -61,6 +61,32 @@ pub(super) fn providers_requests(asks: &[Ask<Desktop>]) -> Vec<ProvidersRequest>
         .collect()
 }
 
+/// The catalog read an update pressed from a Provider's detail asks first, answered with `catalog`: answers what the
+/// window asked once it heard it.
+pub(super) fn answer_update_catalog(
+    rt: &mut Runtime<Window>,
+    replies: &mut Replies<Desktop>,
+    catalog: shaman_protocol::RegistryCatalog,
+) -> Vec<ProvidersRequest> {
+    let request_id = match providers_requests(&asked(replies)).as_slice() {
+        [
+            ProvidersRequest::ReadRegistry {
+                request_id,
+                refresh: false,
+            },
+        ] => *request_id,
+        other => panic!("updating reads the catalog as the server read it lately: {other:?}"),
+    };
+    hand_own(
+        rt,
+        OwnAnswer::Providers(ProvidersAnswer::RegistryRead {
+            request_id,
+            result: Ok(catalog),
+        }),
+    );
+    providers_requests(&asked(replies))
+}
+
 /// The Setting changes among what the window asked.
 fn mutations(asks: &[Ask<Desktop>]) -> Vec<(u64, SettingMutation)> {
     asks.iter()
@@ -539,7 +565,7 @@ fn removal_confirms_in_a_dialog_that_says_what_stays_and_surfaces_a_conflict_inl
     );
     assert_eq!(
         text_of(&rt, removal::ERROR_KEY),
-        "A session of goose is working; remove it once that has finished."
+        "Couldn't remove it now. A session of goose is working; remove it once that has finished."
     );
     assert!(
         rt.state.settings.providers.removal.is_some(),
@@ -610,16 +636,19 @@ fn an_update_reports_what_drains_on_the_provider_as_it_was() {
     select(&mut rt, "opencode");
 
     press(&mut rt, UPDATE_BUTTON_KEY);
-    let request_id = match providers_requests(&asked(&mut replies)).as_slice() {
-        [
-            ProvidersRequest::Update {
-                request_id,
-                provider,
-                channel: None,
-            },
-        ] if provider.as_str() == "opencode" => *request_id,
-        other => panic!("opencode is updated: {other:?}"),
-    };
+    let request_id =
+        match answer_update_catalog(&mut rt, &mut replies, fixtures::registry_catalog(false))
+            .as_slice()
+        {
+            [
+                ProvidersRequest::Update {
+                    request_id,
+                    provider,
+                    channel: None,
+                },
+            ] if provider.as_str() == "opencode" => *request_id,
+            other => panic!("opencode is updated: {other:?}"),
+        };
     hand_own(
         &mut rt,
         OwnAnswer::Providers(ProvidersAnswer::Updated {
@@ -879,10 +908,13 @@ fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_not
     );
 
     press(&mut rt, UPDATE_BUTTON_KEY);
-    let request_id = match providers_requests(&asked(&mut replies)).as_slice() {
-        [ProvidersRequest::Update { request_id, .. }] => *request_id,
-        other => panic!("opencode is updated: {other:?}"),
-    };
+    let request_id =
+        match answer_update_catalog(&mut rt, &mut replies, fixtures::registry_catalog(true))
+            .as_slice()
+        {
+            [ProvidersRequest::Update { request_id, .. }] => *request_id,
+            other => panic!("opencode is updated: {other:?}"),
+        };
     hand_own(
         &mut rt,
         OwnAnswer::Providers(ProvidersAnswer::Updated {
@@ -903,4 +935,95 @@ fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_not
         }),
     );
     assert_eq!(text_of(&rt, NOTICE_KEY), "Already up to date at v1.4.2.");
+}
+
+/// The ACP Registry's catalog, `opencode`'s update quarantined.
+fn opencode_quarantined() -> shaman_protocol::RegistryCatalog {
+    let mut catalog = fixtures::registry_catalog(false);
+    for entry in &mut catalog.entries {
+        if entry.id.as_str() == "opencode" {
+            entry.quarantine_reason = Some("Ships an unsigned updater.".to_owned());
+        }
+    }
+    catalog
+}
+
+#[test]
+fn an_update_the_registry_quarantined_asks_in_the_update_buttons_place_first() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "opencode");
+
+    press(&mut rt, UPDATE_BUTTON_KEY);
+    assert_eq!(
+        answer_update_catalog(&mut rt, &mut replies, opencode_quarantined()),
+        [],
+        "nothing is updated before the reader says so"
+    );
+    settled(&mut rt);
+    assert!(find(&rt, UPDATE_BUTTON_KEY).is_none());
+    let question = text_of(&rt, UPDATE_KEY);
+    assert!(
+        question.contains("Update it anyway?")
+            && question.contains("The ACP registry quarantined v1.5.0: Ships an unsigned updater."),
+        "{question:?}"
+    );
+    let confirm = element(&rt, UPDATE_CONFIRM_KEY);
+    assert_eq!(confirm.label.as_deref(), Some("Update anyway"));
+
+    press(&mut rt, UPDATE_CANCEL_KEY);
+    settled(&mut rt);
+    assert!(
+        find(&rt, UPDATE_CONFIRM_KEY).is_none(),
+        "cancel takes it back"
+    );
+    assert!(find(&rt, UPDATE_BUTTON_KEY).is_some());
+
+    press(&mut rt, UPDATE_BUTTON_KEY);
+    answer_update_catalog(&mut rt, &mut replies, opencode_quarantined());
+    settled(&mut rt);
+    press(&mut rt, UPDATE_CONFIRM_KEY);
+    match providers_requests(&asked(&mut replies)).as_slice() {
+        [
+            ProvidersRequest::Update {
+                provider,
+                channel: None,
+                ..
+            },
+        ] if provider.as_str() == "opencode" => {}
+        other => panic!("the reader's word updates it: {other:?}"),
+    }
+    settled(&mut rt);
+    assert!(find(&rt, UPDATE_CONFIRM_KEY).is_none());
+}
+
+#[test]
+fn an_update_whose_catalog_cannot_be_read_says_so_on_the_provider() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "opencode");
+
+    rt.update(|window, tx| {
+        assert!(window.run_settings_command(SemanticCommandId::SettingsProviderUpdate, tx));
+    });
+    rt.frame(0.0);
+    let request_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::ReadRegistry { request_id, .. }] => *request_id,
+        other => panic!("the shared command reads the catalog first: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::RegistryRead {
+            request_id,
+            result: Err(ProviderFailure {
+                kind: None,
+                message: "The ACP registry could not be reached.".to_owned(),
+            }),
+        }),
+    );
+    assert!(providers_requests(&asked(&mut replies)).is_empty());
+    assert_eq!(
+        text_of(&rt, NOTICE_KEY),
+        "Couldn't update it. The ACP registry could not be reached."
+    );
 }

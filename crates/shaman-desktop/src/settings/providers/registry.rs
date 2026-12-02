@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use rune::{Cursor, El, KeyEvent, LiveRegion, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::provider_management::{self, RegistryBadge};
+use shaman_client_model::provider_management::{self, RegistryBadge, RegistryPress};
 use shaman_protocol::{
     AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry, RegistryInstall, RegistryUpdate,
 };
@@ -94,56 +94,9 @@ pub(crate) const QUARANTINED: &str = "Quarantined";
 pub(crate) const UNVERIFIED_EXPLAINED: &str = "The ACP registry publishes no checksum for this build, so Shaman can't \
      check the download. You can still install it.";
 
-/// Whether an act from the browser installs an entry afresh or updates one installed already.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InstallKind {
-    Install,
-    Update,
-}
-
-impl InstallKind {
-    /// What the busy button says while it runs.
-    const fn running(self) -> &'static str {
-        match self {
-            Self::Install => "Installing…",
-            Self::Update => "Updating…",
-        }
-    }
-
-    /// The verb a failure is told with.
-    const fn verb(self) -> &'static str {
-        match self {
-            Self::Install => "install",
-            Self::Update => "update",
-        }
-    }
-
-    /// What asks before a quarantined entry is installed or updated, and what answers yes.
-    pub(crate) const fn confirm_title(self) -> &'static str {
-        match self {
-            Self::Install => "Install it anyway?",
-            Self::Update => "Update it anyway?",
-        }
-    }
-
-    const fn confirm_words(self) -> &'static str {
-        match self {
-            Self::Install => {
-                "Install it only if you trust this release despite why the ACP registry quarantined it."
-            }
-            Self::Update => {
-                "Update to it only if you trust this release despite why the ACP registry quarantined it."
-            }
-        }
-    }
-
-    pub(crate) const fn confirm_action(self) -> &'static str {
-        match self {
-            Self::Install => "Install anyway",
-            Self::Update => "Update anyway",
-        }
-    }
-}
+/// Whether an act from the browser installs an entry afresh or updates one installed already, as the shared model has
+/// it.
+pub(crate) use provider_management::RegistryAct as InstallKind;
 
 /// An install or an update in flight, under the request it was asked with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,27 +105,9 @@ struct InFlight {
     kind: InstallKind,
 }
 
-/// What an entry offers the reader now, which its row, its details and the install command all read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EntryState {
-    /// An install or update of it is in flight.
-    Running(InstallKind),
-    /// No build of it runs on this machine.
-    Unsupported,
-    /// Installed at the version offered.
-    UpToDate,
-    /// Quarantined, its install or update waiting on the reader's word.
-    Armed(InstallKind),
-    /// Installed afresh, or updated, at the reader's press.
-    Offered(InstallKind),
-}
-
-impl EntryState {
-    /// Whether the reader may still choose the channel it goes through.
-    fn chooses_channel(self) -> bool {
-        matches!(self, Self::Armed(_) | Self::Offered(_))
-    }
-}
+/// What an entry offers the reader now, which its row, its details and the install command all read, as the shared
+/// model has it.
+pub(crate) use provider_management::RegistryEntryState as EntryState;
 
 /// How an install or an update the reader started from the browser ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -254,33 +189,15 @@ impl RegistryBrowser {
         self.selected_in(&self.listed())
     }
 
-    /// The entry the catalog lists by `provider`, whatever the search.
-    fn entry(&self, provider: &ProviderId) -> Option<&RegistryCatalogEntry> {
-        self.catalog
-            .as_ref()?
-            .entries
-            .iter()
-            .find(|entry| entry.id == *provider)
-    }
-
     /// What `entry` offers the reader now.
     pub(crate) fn state_of(&self, entry: &RegistryCatalogEntry) -> EntryState {
-        if let Some(in_flight) = self.installing.get(&entry.id) {
-            return EntryState::Running(in_flight.kind);
-        }
-        if !entry.platform_supported {
-            return EntryState::Unsupported;
-        }
-        let kind = match RegistryBadge::of(entry) {
-            Some(RegistryBadge::Installed) => return EntryState::UpToDate,
-            Some(RegistryBadge::UpdateAvailable) => InstallKind::Update,
-            None => InstallKind::Install,
-        };
-        if entry.quarantine_reason.is_some() && self.armed.as_ref() == Some(&entry.id) {
-            EntryState::Armed(kind)
-        } else {
-            EntryState::Offered(kind)
-        }
+        EntryState::of(
+            entry,
+            self.installing
+                .get(&entry.id)
+                .map(|in_flight| in_flight.kind),
+            self.armed.as_ref() == Some(&entry.id),
+        )
     }
 
     /// Asks for what the ACP Registry offers, afresh where `refresh` asks; where a read is in flight already, it owes
@@ -504,35 +421,32 @@ impl Window {
     /// What the selected entry's primary action does: installs it, or updates it where an update is offered; where
     /// the ACP Registry has quarantined it, the first press asks and the second, the reader's word, goes ahead.
     fn install_selected_entry(&mut self) {
-        let browser = &self.settings.providers.registry;
-        let Some(entry) = browser.selected_entry() else {
+        let view = &self.settings.providers;
+        let Some(entry) = view.registry.selected_entry() else {
             return;
         };
         let provider = entry.id.clone();
-        match browser.state_of(entry) {
-            EntryState::Offered(_) if entry.quarantine_reason.is_some() => {
-                self.settings.providers.registry.armed = Some(provider);
+        let press = view.registry.state_of(entry).press(
+            entry,
+            view.registry.channels.get(&provider).copied(),
+            view.inventory.as_ref(),
+        );
+        match press {
+            RegistryPress::Arm => self.settings.providers.registry.armed = Some(provider),
+            RegistryPress::Ask { act, channel } => {
+                self.install_registry_entry(provider, act, channel);
             }
-            EntryState::Offered(_) | EntryState::Armed(_) => self.install_registry_entry(provider),
-            EntryState::Running(_) | EntryState::Unsupported | EntryState::UpToDate => {}
+            RegistryPress::Nothing => {}
         }
     }
 
-    /// Installs `provider`, or updates it where it is installed already, through the channel it goes through.
-    fn install_registry_entry(&mut self, provider: ProviderId) {
-        let view = &self.settings.providers;
-        let Some(entry) = view.registry.entry(&provider) else {
-            return;
-        };
-        let (EntryState::Offered(kind) | EntryState::Armed(kind)) = view.registry.state_of(entry)
-        else {
-            return;
-        };
-        let channel = match kind {
-            // An update keeps to the channel installed from unless the reader chose another.
-            InstallKind::Update => view.registry.channels.get(&provider).copied(),
-            InstallKind::Install => view.registry_channel(entry),
-        };
+    /// Installs `provider`, or updates it where it is installed already, through `channel`.
+    fn install_registry_entry(
+        &mut self,
+        provider: ProviderId,
+        kind: InstallKind,
+        channel: Option<AcpChannel>,
+    ) {
         let request_id = self.settings.providers.take_request_id();
         let browser = &mut self.settings.providers.registry;
         browser.armed = None;
@@ -858,12 +772,14 @@ fn list_rows(
                 .py(8.0)
                 .gap(8.0)
                 .child(
-                    text(format!("Couldn't read the ACP registry. {failure}"))
-                        .role("status")
-                        .live_region(LiveRegion::Polite)
-                        .font(kit.ty.small)
-                        .color(c.danger.fg)
-                        .wrap(),
+                    text(provider_management::registry_read_failed_words(
+                        failure, false,
+                    ))
+                    .role("status")
+                    .live_region(LiveRegion::Polite)
+                    .font(kit.ty.small)
+                    .color(c.danger.fg)
+                    .wrap(),
                 )
                 .child(
                     Button::new("Try again")
@@ -890,15 +806,17 @@ fn list_rows(
     }
     if let Some(failure) = &browser.read_failure {
         rows = rows.child(
-            text(format!("Couldn't refresh the ACP registry. {failure}"))
-                .key(STATUS_KEY)
-                .role("status")
-                .live_region(LiveRegion::Polite)
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .wrap()
-                .px(8.0)
-                .pb(4.0),
+            text(provider_management::registry_read_failed_words(
+                failure, true,
+            ))
+            .key(STATUS_KEY)
+            .role("status")
+            .live_region(LiveRegion::Polite)
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .wrap()
+            .px(8.0)
+            .pb(4.0),
         );
     }
     if listed.is_empty() {
@@ -1056,7 +974,7 @@ fn list_row(
 }
 
 /// A box a note stands in, in the tone of its colours.
-fn note_box(fill: rune::Color, border: rune::Color, kit: &Kit) -> El {
+pub(super) fn note_box(fill: rune::Color, border: rune::Color, kit: &Kit) -> El {
     col()
         .w_full()
         .px(12.0)
@@ -1220,12 +1138,16 @@ fn detail_content(window: &Window, selected: Option<&RegistryCatalogEntry>, kit:
                 note_box(c.danger.bg, c.danger.border, kit)
                     .key(OUTCOME_KEY)
                     .child(
-                        text(format!("Couldn't {} it. {}", kind.verb(), failure.message))
-                            .role("status")
-                            .live_region(LiveRegion::Polite)
-                            .font(kit.ty.small)
-                            .color(c.danger.fg)
-                            .wrap(),
+                        text(provider_management::act_failed_words(
+                            kind.verb(),
+                            &failure.message,
+                            failure.is_conflict(),
+                        ))
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
+                        .font(kit.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
                     ),
             );
         }

@@ -186,7 +186,8 @@ enum Tone {
     Error,
     /// Something the reader would do well to fix.
     Warning,
-    /// What fixes the condition above it, which it stands beneath unparted.
+    /// What the condition above it says of itself and what fixes it, which
+    /// stands beneath it unparted.
     Fix,
 }
 
@@ -241,15 +242,15 @@ impl<'a> DetailsPane<'a> {
         }
         if let Some(condition) = condition {
             leads.push(Lead {
-                text: Cow::Borrowed(condition.message),
+                text: Cow::Borrowed(condition.headline),
                 tone: if condition.failed {
                     Tone::Error
                 } else {
                     Tone::Warning
                 },
             });
-            leads.extend(condition.fix.map(|fix| Lead {
-                text: Cow::Borrowed(fix),
+            leads.extend(condition.detail.iter().map(|line| Lead {
+                text: Cow::Borrowed(line.as_str()),
                 tone: Tone::Fix,
             }));
         }

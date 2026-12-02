@@ -12,7 +12,8 @@
 //! itself what it refuses that only that machine can tell.
 
 use shaman_client_model::provider_management::{
-    ManualDraft, ManualDraftRefusal, ManualField, defined_already, draining_note, masked_env_row,
+    ManualDraft, ManualDraftRefusal, ManualField, act_failed_words, defined_already, draining_note,
+    masked_env_row,
 };
 
 use crate::protocol::{ManualAcpProvider, ProviderId, ProviderInventory};
@@ -204,7 +205,11 @@ impl ManualForm {
             }
             Ok(_) => None,
             Err(failure) => {
-                form.error = Some(failure.message.clone());
+                form.error = Some(act_failed_words(
+                    "save",
+                    &failure.message,
+                    failure.is_conflict(),
+                ));
                 None
             }
         }

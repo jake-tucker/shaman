@@ -22,7 +22,8 @@ use crate::protocol::{
 };
 
 use shaman_client_model::provider_management::{
-    RegistryBadge, browse, checksum_unverified, download_unverified, next_channel, registry_channel,
+    RegistryAct, RegistryBadge, RegistryEntryState, RegistryPress, act_failed_words, browse,
+    checksum_unverified, download_unverified, next_channel, registry_channel,
 };
 
 use super::{
@@ -67,6 +68,7 @@ pub(super) struct RegistryBrowser {
 struct Install {
     request: ProviderRequest,
     provider: ProviderId,
+    act: RegistryAct,
     state: InstallState,
 }
 
@@ -79,6 +81,7 @@ pub(super) enum InstallState {
         version: String,
         checksum_unverified: bool,
     },
+    /// What its failure says, whole.
     Failed(String),
 }
 
@@ -127,8 +130,10 @@ pub(super) struct EntryView<'a> {
     /// The channel an install goes through.
     pub(super) channel: Option<AcpChannel>,
     pub(super) install: Option<&'a InstallState>,
-    /// Whether the reader asked once to install it while quarantined.
-    pub(super) confirming: bool,
+    /// What it offers the reader now, as the shared model has it: waiting on
+    /// the reader's word where they asked once to install it while
+    /// quarantined.
+    pub(super) state: RegistryEntryState,
 }
 
 impl EntryView<'_> {
@@ -284,45 +289,42 @@ impl RegistryBrowser {
     }
 
     /// Asks to install the focused entry, or to update it where an update is
-    /// available. A quarantined entry needs asking twice; one this machine
-    /// cannot run, one installing already, and one up to date ask nothing.
+    /// available, through the channel the reader cycled to, if any. A
+    /// quarantined entry needs asking twice; one this machine cannot run, one
+    /// installing already, and one up to date ask nothing.
     pub(super) fn install(&mut self, inventory: Option<&ProviderInventory>) -> InstallAsked {
         let Some(entry) = self.focused() else {
             return InstallAsked::Nothing;
         };
         let provider = entry.id.clone();
-        if !entry.platform_supported {
-            self.said = Some(format!("{} is not available for this platform", entry.name));
+        // Installed from here since the catalog was read: what the catalog
+        // says of it is out of date until it is read again.
+        if let Some(InstallState::Installed { .. }) = self.install_of(&provider) {
+            self.said = Some(format!("{} is installed", entry.name));
             return InstallAsked::Nothing;
         }
-        match self.install_of(&provider) {
-            Some(InstallState::Installing) => return InstallAsked::Nothing,
-            // Installed from here since the catalog was read: what the catalog
-            // says of it is out of date until it is read again.
-            Some(InstallState::Installed { .. }) => {
-                self.said = Some(format!("{} is installed", entry.name));
+        let state = self.state_of(entry);
+        let press = state.press(entry, self.chosen_channel(&provider), inventory);
+        let (act, channel) = match press {
+            RegistryPress::Nothing => {
+                self.said = match state {
+                    RegistryEntryState::Unsupported => {
+                        Some(format!("{} is not available for this platform", entry.name))
+                    }
+                    RegistryEntryState::UpToDate => {
+                        Some(format!("{} is installed and up to date", entry.name))
+                    }
+                    _ => None,
+                };
                 return InstallAsked::Nothing;
             }
-            Some(InstallState::Failed(_)) | None => {}
-        }
-        let ask = match RegistryBadge::of(entry) {
-            Some(RegistryBadge::Installed) => {
-                self.said = Some(format!("{} is installed and up to date", entry.name));
+            RegistryPress::Arm => {
+                self.confirming = Some(provider);
+                self.said = None;
                 return InstallAsked::Nothing;
             }
-            Some(RegistryBadge::UpdateAvailable) => ProviderAsk::Update,
-            None => {
-                let channel = self.channel_of(entry, inventory);
-                ProviderAsk::Install {
-                    channel: channel.filter(|channel| Some(*channel) != entry.default_channel),
-                }
-            }
+            RegistryPress::Ask { act, channel } => (act, channel),
         };
-        if entry.quarantine_reason.is_some() && self.confirming.as_ref() != Some(&provider) {
-            self.confirming = Some(provider);
-            self.said = None;
-            return InstallAsked::Nothing;
-        }
         self.confirming = None;
         self.said = None;
         let request = ProviderRequest::new();
@@ -330,13 +332,30 @@ impl RegistryBrowser {
         self.installs.push(Install {
             request,
             provider: provider.clone(),
+            act,
             state: InstallState::Installing,
         });
+        let ask = match act {
+            RegistryAct::Install => ProviderAsk::Install { channel },
+            RegistryAct::Update => ProviderAsk::Update { channel },
+        };
         InstallAsked::Ask {
             request,
             provider,
             ask,
         }
+    }
+
+    /// What `entry` offers the reader now.
+    fn state_of(&self, entry: &RegistryCatalogEntry) -> RegistryEntryState {
+        let running = self
+            .installs
+            .iter()
+            .find(|install| {
+                install.provider == entry.id && install.state == InstallState::Installing
+            })
+            .map(|install| install.act);
+        RegistryEntryState::of(entry, running, self.confirming.as_ref() == Some(&entry.id))
     }
 
     /// Takes what the Server made of the act `request`, where the browser
@@ -362,7 +381,11 @@ impl RegistryBrowser {
                 checksum_unverified: checksum_unverified(&update.install),
             },
             Ok(_) => return None,
-            Err(failure) => InstallState::Failed(failure.message.clone()),
+            Err(failure) => InstallState::Failed(act_failed_words(
+                install.act.verb(),
+                &failure.message,
+                failure.is_conflict(),
+            )),
         };
         let landed = matches!(install.state, InstallState::Installed { .. });
         // A failure no one is shown, the browser having closed, is the
@@ -392,7 +415,7 @@ impl RegistryBrowser {
                 badge: RegistryBadge::of(entry),
                 channel: self.channel_of(entry, inventory),
                 install: self.install_of(&entry.id),
-                confirming: self.confirming.as_ref() == Some(&entry.id),
+                state: self.state_of(entry),
             })
             .collect();
         let banner = match (&self.catalog, &self.failure, self.reading) {
@@ -445,12 +468,15 @@ impl RegistryBrowser {
         entry: &RegistryCatalogEntry,
         inventory: Option<&ProviderInventory>,
     ) -> Option<AcpChannel> {
-        let chosen = self
-            .channels
+        registry_channel(entry, self.chosen_channel(&entry.id), inventory)
+    }
+
+    /// The channel the reader cycled `provider` to, where they did.
+    fn chosen_channel(&self, provider: &ProviderId) -> Option<AcpChannel> {
+        self.channels
             .iter()
-            .find(|(provider, _)| *provider == entry.id)
-            .map(|(_, channel)| *channel);
-        registry_channel(entry, chosen, inventory)
+            .find(|(cycled, _)| cycled == provider)
+            .map(|(_, channel)| *channel)
     }
 
     fn install_of(&self, provider: &ProviderId) -> Option<&InstallState> {

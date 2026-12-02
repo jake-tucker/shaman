@@ -194,18 +194,14 @@ impl ApplicationNotice {
     /// raised it is neither raised again while it shows nor after it is
     /// dismissed, however many more such changes that Remote sends.
     /// Reports that installing `provider` from the ACP Registry failed after
-    /// the browser that asked for it closed, so no one saw it there. Each is
-    /// its own condition.
+    /// the browser that asked for it closed, so no one saw it there,
+    /// `failure` saying so whole. Each is its own condition.
     pub(super) fn receive_install_failure(&mut self, provider: &str, failure: &str) {
         self.install_failures += 1;
         self.raise(
             NoticeIdentity::InstallFailed(self.install_failures),
             SettingsDiagnosticSeverity::Error,
-            format!(
-                "Could not install {}: {}",
-                shown(provider, 40),
-                shown(failure, 80)
-            ),
+            format!("{}: {}", shown(provider, 40), shown(failure, 80)),
         );
     }
 

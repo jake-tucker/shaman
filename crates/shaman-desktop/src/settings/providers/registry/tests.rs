@@ -373,7 +373,7 @@ fn an_update_keeps_to_the_channel_installed_from_and_a_conflict_is_said_on_the_e
     settled(&mut rt);
     assert_eq!(
         text_of(&rt, OUTCOME_KEY),
-        "Couldn't update it. An update of opencode is under way already."
+        "Couldn't update it now. An update of opencode is under way already."
     );
     assert!(find(&rt, INSTALL_KEY).is_some(), "it may be asked again");
 }
