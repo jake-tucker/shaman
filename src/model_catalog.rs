@@ -116,10 +116,10 @@ struct CatalogState {
     /// Whether the discovery running answers for Settings no longer in force,
     /// and so is to be followed by another.
     rediscover: bool,
-    /// Whether the catalog was made for a Provider newly hosted whose runtime
-    /// [`ProviderRuntime::discovers_when_read`], and waits for a client to
-    /// read the catalog before its Provider is asked what it offers. Any
-    /// discovery beginning answers it.
+    /// Whether the catalog is of a runtime that
+    /// [`ProviderRuntime::discovers_when_read`], as it is from the moment it is
+    /// made, and still waits for a client to read the catalog before its
+    /// Provider is asked what it offers. Any discovery beginning answers it.
     awaiting_reader: bool,
 }
 
@@ -250,6 +250,11 @@ impl ModelCatalogService {
                 candidate
             })
             .map_or_else(CatalogState::default, CatalogState::remembered);
+        // Made under the catalogs' lock, so no reader finds it before it waits for one.
+        let state = CatalogState {
+            awaiting_reader: runtime.discovers_when_read(),
+            ..state
+        };
         let in_force = self.settings.borrow();
         let followed = FollowedSettings {
             enabled: runtime.is_enabled(&in_force.settings),
@@ -359,12 +364,11 @@ impl ModelCatalogService {
         drop(catalogs);
         // A Provider newly hosted, or edited, is asked at once what it offers
         // now, where it is on — but one that would be launched for the asking
-        // waits for a client to read the catalog, so neither a Server starting
-        // nor what it hosts changing launches it by itself.
+        // was made waiting for a client to read the catalog
+        // ([`Self::catalog_for`]), so neither a Server starting nor what it
+        // hosts changing launches it by itself.
         for catalog in fresh {
-            if catalog.runtime.discovers_when_read() {
-                catalog.await_reader();
-            } else if catalog.is_enabled() {
+            if !catalog.runtime.discovers_when_read() && catalog.is_enabled() {
                 catalog.begin_refresh();
             }
         }
@@ -432,8 +436,22 @@ impl ModelCatalogService {
     /// only what it remembered is what calls this; a Provider already
     /// discovered live is left alone, so reconnecting clients cost nothing.
     pub(crate) fn warm(&self) {
-        for catalog in self.read().iter() {
-            if !catalog.is_enabled() {
+        Self::warm_among(&self.read(), |_| true);
+    }
+
+    /// Warms the catalog as [`Self::warm`] does, for the Server acting on its
+    /// own with no client reading — about to wake for a scheduled Compaction,
+    /// say — so a Provider that would be launched for the asking
+    /// ([`ProviderRuntime::discovers_when_read`]) is left to wait for a client.
+    pub(crate) fn warm_unread(&self) {
+        Self::warm_among(&self.reconcile_and_begin_discovery(), |catalog| {
+            !catalog.runtime.discovers_when_read()
+        });
+    }
+
+    fn warm_among(catalogs: &[ProviderCatalog], asks: impl Fn(&ProviderCatalog) -> bool) {
+        for catalog in catalogs {
+            if !catalog.is_enabled() || !asks(catalog) {
                 continue;
             }
             let mut state = catalog
@@ -846,15 +864,6 @@ impl ProviderCatalog {
                 return self.current();
             }
         }
-    }
-
-    /// Leaves this catalog's Provider to be asked what it offers once a
-    /// client reads the catalog, where nothing asks it sooner.
-    fn await_reader(&self) {
-        self.state
-            .lock()
-            .expect("Model catalog lock is not poisoned")
-            .awaiting_reader = true;
     }
 
     /// Asks this catalog's Provider what it offers where its catalog waits
@@ -3111,5 +3120,52 @@ mod tests {
             1,
             "reading again asks nothing more"
         );
+    }
+
+    /// An ACP Provider hosted from the start, and the Server warming the catalog on its own —
+    /// to wake for a scheduled Compaction, say — launch nothing: only a client reading does.
+    /// A Native Provider the Server warms is asked as before.
+    #[tokio::test]
+    async fn the_server_warming_on_its_own_asks_no_acp_provider() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let lazy: Arc<dyn ProviderRuntime> = Arc::new(ReadLazily {
+            provider: crate::provider::AcpProvider::new(
+                ProviderId::new("lazy"),
+                ProviderSource::Manual,
+                "Lazy",
+                "lazy-acp",
+            ),
+            asked: asked.clone(),
+        });
+        let native = Arc::new(FailingAfterFirstRuntime::new());
+        let (_settings, settings_rx) = watch::channel(SettingsSnapshot::default());
+        let service = ModelCatalogService::new(
+            ProviderRegistry::new(vec![native.clone() as Arc<dyn ProviderRuntime>, lazy]),
+            settings_rx,
+            CatalogMemory::none(),
+        );
+
+        service.warm_unread();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while native.calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the Native Provider is asked in time");
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "the ACP Provider is never launched for the Server alone"
+        );
+
+        service.warm();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a client's read asks the ACP Provider in time");
     }
 }

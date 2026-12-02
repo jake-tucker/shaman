@@ -45,8 +45,9 @@ impl SessionOperations {
 
     /// Every Provider this Server hosts now, without looking at this machine
     /// again. How each stands is what the Model Catalog holds of it; reading
-    /// that begins discovery for a Provider newly hosted and on, as every
-    /// read of the Model Catalog does.
+    /// that begins discovery for a Provider on that waits for a client to ask
+    /// it, an ACP Provider not yet asked, as every client's read of the Model
+    /// Catalog does.
     pub(crate) fn provider_inventory_now(&self) -> ProviderInventory {
         let settings = self.settings.borrow().settings.clone();
         let mut availability: HashMap<ProviderId, ProviderCatalogStatus> = self

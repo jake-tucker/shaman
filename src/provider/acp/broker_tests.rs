@@ -560,17 +560,12 @@ async fn run_relaunching(home: &Home) -> Running {
     .await
 }
 
-/// Waits until `count` of the fake's processes have closed their stdin. With no Title derived,
-/// nothing but its Sessions launches the fake: no Errand, and no catalog read resolving one.
+/// Waits until `count` of the fake's Sessions' processes have closed their stdin. With no Title
+/// derived, nothing else launches the fake but the catalog probe a Client's read asks for, which
+/// is not counted.
 async fn stopped(fake: &Fake, count: usize) {
     timeout(DEADLINE, async {
-        while fake
-            .logged()
-            .iter()
-            .filter(|line| line.get("stdin_closed").is_some())
-            .count()
-            < count
-        {
+        while fake.stopped_outside_probes() < count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

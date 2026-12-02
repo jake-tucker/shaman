@@ -290,6 +290,26 @@ impl Fake {
         }
     }
 
+    /// How many of the fake's processes not launched as a catalog probe have closed their
+    /// stdin. A probe runs in `acp-probe`, whichever reader of the catalog asked for it.
+    pub(in crate::provider) fn stopped_outside_probes(&self) -> usize {
+        let logged = self.logged();
+        let probes: Vec<&Value> = logged
+            .iter()
+            .filter(|line| {
+                line.get("started").is_some()
+                    && line["cwd"].as_str().is_some_and(|cwd| {
+                        cwd.contains(crate::provider::registry::ACP_PROBE_DIRECTORY)
+                    })
+            })
+            .map(|line| &line["pid"])
+            .collect();
+        logged
+            .iter()
+            .filter(|line| line.get("stdin_closed").is_some() && !probes.contains(&&line["pid"]))
+            .count()
+    }
+
     /// The opening line each fake process logged, one for each launch.
     pub(in crate::provider) fn launches(&self) -> Vec<Value> {
         self.logged()
@@ -468,7 +488,7 @@ fn serve(mut script: Script, log: &Path) {
             std::process::exit(3);
         }
     }
-    append(&json!({ "stdin_closed": true }));
+    append(&json!({ "stdin_closed": true, "pid": std::process::id() }));
     if script.linger_after_eof {
         std::thread::sleep(LINGER_LIMIT);
     }
