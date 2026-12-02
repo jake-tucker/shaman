@@ -354,6 +354,9 @@ fn two_spellings_of_one_command_launch_as_one() {
     assert!(spelled("bin/my-agent").launches_as(&native));
     assert!(spelled("bin//my-agent").launches_as(&native));
     assert!(!spelled("bin/other-agent").launches_as(&native));
+    // A bare name is looked for on `PATH`; `my-agent/` is a path.
+    assert!(!spelled("my-agent/").launches_as(&spelled("my-agent")));
+    assert!(spelled("my-agent").launches_as(&spelled("my-agent")));
 }
 
 #[test]

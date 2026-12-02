@@ -168,12 +168,13 @@ impl AcpProvider {
     /// by the same program with the same arguments and environment and told the same fix. The
     /// name a reader knows it by is no part of that, so a
     /// [`ProviderRegistry`](super::ProviderRegistry) renames a Provider without relaunching it.
-    /// The program is compared as a path, so two spellings of one, as `C:\bin/x` and
-    /// `C:\bin\x` on Windows, are the same program.
+    /// Two programs each named by a path are compared as paths, so two spellings of one, as
+    /// `C:\bin/x` and `C:\bin\x` on Windows, are the same program; a bare name, looked for on
+    /// `PATH`, is never the same as a path, `agent/` included.
     pub fn launches_as(&self, other: &Self) -> bool {
         self.id == other.id
             && self.source == other.source
-            && std::path::Path::new(&self.command) == std::path::Path::new(&other.command)
+            && same_program(&self.command, &other.command)
             && self.args == other.args
             && self.env == other.env
             && self.install_fix == other.install_fix
@@ -276,6 +277,22 @@ impl AcpProvider {
 /// What the user does where the command launching `name` is not there to launch: install the
 /// toolchain an `npx` or `uvx` launch runs through, or else the Provider itself. Plain text, which
 /// every Client shows as it is.
+/// Whether `one` and `other` name the same program: as paths where both hold a separator, and
+/// as they are spelled otherwise, since a name without one is looked for on `PATH`.
+fn same_program(one: &std::ffi::OsStr, other: &std::ffi::OsStr) -> bool {
+    let is_path = |command: &std::ffi::OsStr| {
+        command
+            .to_string_lossy()
+            .chars()
+            .any(std::path::is_separator)
+    };
+    if is_path(one) && is_path(other) {
+        std::path::Path::new(one) == std::path::Path::new(other)
+    } else {
+        one == other
+    }
+}
+
 fn install_fix(name: &str, command: &OsString) -> String {
     toolchain_install_fix(name, command).unwrap_or_else(|| {
         format!("install {name}, or correct the command Shaman launches it with")

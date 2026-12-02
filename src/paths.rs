@@ -86,7 +86,8 @@ pub(crate) fn create_dir_beneath(root: &Path, name: &str) -> io::Result<PathBuf>
 /// What follows the `~` is joined to the home part by part, so the path is
 /// spelled with this platform's separator: `~/bin/x` is `C:\Users\a\bin\x` on
 /// Windows, not `C:\Users\a\bin/x`, and reads the same as the path a caller
-/// joins itself.
+/// joins itself. Joined so, it loses what names no part: a trailing separator,
+/// a `.` within it, and a separator doubled, as `~/a/./b//c/` is `~/a/b/c`.
 pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     if !path.starts_with('~') {
         return Some(PathBuf::from(path));
