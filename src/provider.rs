@@ -69,7 +69,7 @@ pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, Runtime
 pub use report::{
     FinalMessage, MoveNote, Report, SettledMessage, SidekickIntervention, SidekickOriginLoss,
     SidekickOriginLost, SidekickReport, SidekickReportOccasion, SidekickReportSubject,
-    SidekickTurnOutcome, SubagentReport, SubagentReportOutcome,
+    SidekickTurnOutcome, SubagentReport, SubagentReportOutcome, SubagentWatchesEnded,
 };
 
 /// What one successful Provider catalog discovery found. Models are the
