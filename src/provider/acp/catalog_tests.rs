@@ -84,6 +84,26 @@ fn probing(fake: &Fake, script: &Script, directory: &tempfile::TempDir) -> AcpRu
 
 // --- the catalog probe --------------------------------------------------------------------------
 
+/// A probe answers only once the process it launched has exited, ended after its exit grace
+/// where it lingers, so nothing of it still holds the probe's directory for the next to empty.
+#[tokio::test]
+async fn a_probe_answers_only_once_its_process_has_exited() {
+    let fake = Fake::new();
+    let script = Script::acp(json!({}))
+        .rule(Rule::on("session/new").result(opened_with(vec![model_option("pro")])))
+        .linger_after_eof();
+    let directory = tempfile::tempdir().unwrap();
+    let runtime =
+        probing(&fake, &script, &directory).with_process_exit_grace(Duration::from_millis(50));
+
+    discover(&runtime).await.expect("discovery succeeds");
+
+    assert!(
+        runtime.processes.is_idle(),
+        "the probed process is gone as the probe answers"
+    );
+}
+
 #[tokio::test]
 async fn the_probe_opens_a_session_in_its_own_directory_and_offers_what_it_offers() {
     let fake = Fake::new();

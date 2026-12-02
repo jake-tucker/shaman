@@ -90,8 +90,9 @@ pub(super) struct Probed {
 
 /// Launches the Provider in `directory`, an empty one of Shaman's own, agrees protocol 1 with it
 /// and opens a session there, to learn that it can be started and signed in to at all and what
-/// it offers; then deletes that session where the Provider offers that, else closes it, and lets
-/// the process go.
+/// it offers; then deletes that session where the Provider offers that, else closes it, and stops
+/// the process, answering only once it has exited — ended after its exit grace where it will not
+/// — so nothing of it still holds `directory` open for the next probe to empty.
 pub(super) async fn probe(
     provider: &AcpProvider,
     processes: ProcessRegistry,
@@ -126,6 +127,10 @@ pub(super) async fn probe(
     .await;
     process.begin_shutdown();
     transport.close().await;
+    if let Err(error) = process.wait_until_stopped().await {
+        tracing::debug!("ACP Provider probed did not stop in time: {error}");
+        process.terminate();
+    }
     probed
 }
 
