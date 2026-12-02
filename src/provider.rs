@@ -1148,6 +1148,12 @@ pub enum ProviderEvent {
     ContextFill {
         report: ContextFillReport,
     },
+    /// An ordered, Session-local Context Breakdown measured for the owning
+    /// Session, kept in storage so a Session whose Provider is not running can
+    /// still answer from what it last measured.
+    ContextBreakdown {
+        report: ContextBreakdownReport,
+    },
     /// The Provider began a new native Turn without a Prompt. Unlike late
     /// output alone, this Turn has its own interrupt and terminal boundary.
     ContinuationStarted {
@@ -1613,6 +1619,15 @@ pub struct ContextFillReport {
     pub turn_id: Option<crate::protocol::TurnId>,
     pub sequence: u64,
     pub fill: crate::protocol::ContextFill,
+}
+
+/// Ordered Context Breakdown measurement reported by a Provider after a Turn
+/// or Compaction, gated by Turn ID and sequence like [`ContextFillReport`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextBreakdownReport {
+    pub turn_id: Option<crate::protocol::TurnId>,
+    pub sequence: u64,
+    pub breakdown: crate::protocol::ContextBreakdown,
 }
 
 /// A Cost one Provider event carries, together with the Basis that says how

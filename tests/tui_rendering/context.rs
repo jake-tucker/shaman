@@ -104,6 +104,7 @@ fn breakdown() -> ContextBreakdown {
                 items: vec![item("Tool results", 40_000), item("User messages", 5_000)],
             },
         ],
+        recorded: false,
     }
 }
 
@@ -304,6 +305,54 @@ fn a_provider_that_attributes_nothing_is_explained_beside_the_fill_it_does_repor
     assert!(
         shown.contains("does not say what fills"),
         "the reader learns why there is no breakdown: {shown}"
+    );
+}
+
+#[test]
+fn a_recorded_breakdown_notes_that_it_was_last_measured_while_provider_ran() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    let session_id = enter_idle_session(&mut application, workspace.path(), None);
+    let request_id = ask(&mut application, session_id);
+    let mut recorded = breakdown();
+    recorded.recorded = true;
+    answer(&mut application, request_id, Ok(recorded));
+
+    let shown = screen(&application);
+    assert!(shown.contains("50K of 200K tokens (25%)"), "{shown}");
+    assert!(
+        shown.contains("Last measured · provider not running"),
+        "{shown}"
+    );
+    assert!(shown.contains("System prompt"), "{shown}");
+}
+
+#[test]
+fn an_unavailable_breakdown_shows_the_sessions_fill_beside_the_reason() {
+    let workspace = workspace_dir();
+    let mut application = Application::new(workspace.path(), Default::default());
+    let session_id = enter_idle_session(
+        &mut application,
+        workspace.path(),
+        Some(ContextFill {
+            occupied_tokens: 12_400,
+            capacity_tokens: Some(200_000),
+        }),
+    );
+    let request_id = ask(&mut application, session_id);
+    answer(
+        &mut application,
+        request_id,
+        Err(ContextBreakdownRefusal::Unavailable(
+            "This session's provider is not running and no breakdown was recorded yet".to_owned(),
+        )),
+    );
+
+    let shown = screen(&application);
+    assert!(shown.contains("12.4K of 200K tokens (6%)"), "{shown}");
+    assert!(
+        shown.contains("no breakdown was recorded") && shown.contains("yet"),
+        "{shown}"
     );
 }
 

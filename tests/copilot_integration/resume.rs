@@ -222,7 +222,10 @@ async fn a_reopened_session_resumes_its_persisted_copilot_session_after_a_restar
         copilot
             .methods()
             .into_iter()
-            .filter(|method| method.starts_with("session.") || method == "connect")
+            .filter(|method| {
+                (method.starts_with("session.") || method == "connect")
+                    && method != "session.metadata.getContextAttribution"
+            })
             .collect::<Vec<_>>(),
         [
             "connect",

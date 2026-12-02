@@ -142,6 +142,26 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                     .wrap(),
             );
         }
+        ContextBreakdownView::Unavailable { reason, fill } => {
+            if let Some(fill) = fill {
+                content = content.child(
+                    text(fill)
+                        .key("context-dialog-fill")
+                        .font(kit.ty.body_medium)
+                        .color(c.text_base)
+                        .selectable(true)
+                        .wrap(),
+                );
+            }
+            content = content.child(
+                text(reason.to_owned())
+                    .key("context-dialog-unavailable")
+                    .font(kit.ty.body)
+                    .color(c.text_muted)
+                    .selectable(true)
+                    .wrap(),
+            );
+        }
         ContextBreakdownView::Rows(rows) => {
             let mut part_index = 0usize;
             let mut item_index = 0usize;
@@ -155,6 +175,17 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                                 .key("context-dialog-fill")
                                 .font(kit.ty.body_medium)
                                 .color(c.text_base)
+                                .selectable(true)
+                                .wrap(),
+                        );
+                    }
+                    ContextRow::Note(note) => {
+                        prev_blank = false;
+                        content = content.child(
+                            text(note)
+                                .key("context-dialog-note")
+                                .font(kit.ty.small)
+                                .color(c.text_muted)
                                 .selectable(true)
                                 .wrap(),
                         );

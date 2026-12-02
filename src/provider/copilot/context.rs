@@ -50,5 +50,6 @@ pub(super) fn context_breakdown(
         },
         reserved_tokens: None,
         parts,
+        recorded: false,
     })
 }

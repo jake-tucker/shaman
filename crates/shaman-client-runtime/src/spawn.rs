@@ -494,13 +494,17 @@ pub(crate) fn usage_metrics_refusal(error: &anyhow::Error) -> MetricsReadRefusal
     }
 }
 
-/// Why the server gave no Context Breakdown: a Provider that attributes
-/// nothing is told apart, since the overlay explains it beside the Context
-/// Fill the Provider does report; anything else is the server's own words.
+/// Why the server gave no Context Breakdown: an unsupported Provider and an
+/// unavailable breakdown (e.g. Provider not running with no recorded snapshot)
+/// are told apart so surfaces can show the Session's Context Fill beside the
+/// explanation instead of a red error.
 pub(crate) fn context_breakdown_refusal(error: &anyhow::Error) -> ContextBreakdownRefusal {
     match error.downcast_ref::<SessionError>() {
         Some(refusal) if refusal.code == SessionErrorCode::ContextBreakdownUnsupported => {
             ContextBreakdownRefusal::Unsupported
+        }
+        Some(refusal) if refusal.code == SessionErrorCode::ContextBreakdownUnavailable => {
+            ContextBreakdownRefusal::Unavailable(refusal.message.clone())
         }
         Some(refusal) => ContextBreakdownRefusal::Failed(refusal.message.clone()),
         None => ContextBreakdownRefusal::Failed(format!("{error:#}")),

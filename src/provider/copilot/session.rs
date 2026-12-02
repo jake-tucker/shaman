@@ -239,6 +239,14 @@ pub(super) async fn start_copilot_session(
     );
     let question_lifecycle = questionnaires.clone();
     let approval_lifecycle = approvals.clone();
+    let breakdown_capture = Arc::new(BreakdownCapture::new(
+        native.clone(),
+        handle.clone(),
+        correlation.clone(),
+        local_events.clone(),
+        interrupt_request_timeout,
+    ));
+    let capture_on_settle = breakdown_capture.clone();
     let events = futures_util::StreamExt::inspect(events, move |event| {
         if let Ok(crate::provider::AttributedProviderEvent { attribution, event }) = event
             && matches!(
@@ -257,12 +265,25 @@ pub(super) async fn start_copilot_session(
                 event: crate::provider::ProviderEvent::TurnCompleted
                     | crate::provider::ProviderEvent::TurnInterrupted
                     | crate::provider::ProviderEvent::TurnFailed { .. }
+                    | crate::provider::ProviderEvent::CompactionCompleted { .. }
+            })
+        ) {
+            capture_on_settle.request();
+        }
+        if matches!(
+            event,
+            Ok(crate::provider::AttributedProviderEvent {
+                attribution: crate::provider::ProviderEventAttribution::OwningSession,
+                event: crate::provider::ProviderEvent::TurnCompleted
+                    | crate::provider::ProviderEvent::TurnInterrupted
+                    | crate::provider::ProviderEvent::TurnFailed { .. }
             })
         ) || event.is_err()
         {
             question_lifecycle.cancel();
             if event.is_err() {
                 approval_lifecycle.clear();
+                capture_on_settle.shutdown();
             }
         }
     });
@@ -297,6 +318,7 @@ pub(super) async fn start_copilot_session(
         interrupt_request_timeout,
         local_events,
         answers,
+        breakdown_capture,
         session_models_listed: tokio::sync::OnceCell::new(),
     });
     Ok(ProviderSessionConnection::new(
@@ -735,6 +757,133 @@ struct CopilotSession {
         tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
     /// Where Copilot's answers to a manual compaction and to a steer join the Session's timeline.
     answers: TimelineAnswers,
+    /// Captures a best-effort Context Breakdown after each owning Turn or Compaction settles so
+    /// the Session keeps its last measured breakdown across restarts.
+    breakdown_capture: Arc<BreakdownCapture>,
+}
+
+struct BreakdownCapture {
+    native: Arc<NativeSession>,
+    handle: Arc<SharedHarnessHandle<CopilotConnection>>,
+    correlation: Arc<StdMutex<CopilotCorrelation>>,
+    events: tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
+    request_timeout: Duration,
+    state: StdMutex<BreakdownCaptureState>,
+}
+
+#[derive(Default)]
+struct BreakdownCaptureState {
+    turn_id: Option<crate::protocol::TurnId>,
+    sequence: u64,
+    in_flight: Option<tokio::task::AbortHandle>,
+    shutdown: bool,
+}
+
+impl BreakdownCapture {
+    fn new(
+        native: Arc<NativeSession>,
+        handle: Arc<SharedHarnessHandle<CopilotConnection>>,
+        correlation: Arc<StdMutex<CopilotCorrelation>>,
+        events: tokio::sync::mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>,
+        request_timeout: Duration,
+    ) -> Self {
+        Self {
+            native,
+            handle,
+            correlation,
+            events,
+            request_timeout,
+            state: StdMutex::new(BreakdownCaptureState::default()),
+        }
+    }
+
+    fn begin_turn(&self, turn_id: crate::protocol::TurnId) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Copilot breakdown capture lock is not poisoned");
+        state.turn_id = Some(turn_id);
+        if let Some(previous) = state.in_flight.take() {
+            previous.abort();
+        }
+    }
+
+    fn request(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Copilot breakdown capture lock is not poisoned");
+        if state.shutdown {
+            return;
+        }
+        if let Some(previous) = state.in_flight.take() {
+            previous.abort();
+        }
+        state.sequence += 1;
+        let sequence = state.sequence;
+        let turn_id = state.turn_id;
+        let native = self.native.clone();
+        let handle = self.handle.clone();
+        let correlation = self.correlation.clone();
+        let events = self.events.clone();
+        let request_timeout = self.request_timeout;
+        let task = tokio::spawn(async move {
+            if let Ok(breakdown) =
+                read_context_breakdown(&native, &handle, &correlation, request_timeout).await
+            {
+                let _ = events.send(Ok(AttributedProviderEvent {
+                    attribution: crate::provider::ProviderEventAttribution::OwningSession,
+                    event: crate::provider::ProviderEvent::ContextBreakdown {
+                        report: crate::provider::ContextBreakdownReport {
+                            turn_id,
+                            sequence,
+                            breakdown,
+                        },
+                    },
+                }));
+            }
+        });
+        state.in_flight = Some(task.abort_handle());
+    }
+
+    fn shutdown(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Copilot breakdown capture lock is not poisoned");
+        state.shutdown = true;
+        if let Some(previous) = state.in_flight.take() {
+            previous.abort();
+        }
+    }
+}
+
+async fn read_context_breakdown(
+    native: &NativeSession,
+    handle: &SharedHarnessHandle<CopilotConnection>,
+    correlation: &StdMutex<CopilotCorrelation>,
+    request_timeout: Duration,
+) -> Result<crate::protocol::ContextBreakdown, ProviderError> {
+    const CONTEXT: &str = "Copilot Context Breakdown failed";
+    let rpc = native.rpc();
+    let metadata = rpc.metadata();
+    let read = until_crash(handle, CONTEXT, metadata.get_context_attribution());
+    let result = timeout(request_timeout, read).await.map_err(|_| {
+        copilot_error(format!(
+            "{CONTEXT}: {COPILOT_HARNESS_NAME} timed out handling \
+             `session.metadata.getContextAttribution`"
+        ))
+    })??;
+    let attribution = result.context_attribution.ok_or_else(|| {
+        copilot_error(format!(
+            "{CONTEXT}: Copilot has not measured this Session's context yet"
+        ))
+    })?;
+    let window = correlation
+        .lock()
+        .expect("Copilot correlation lock is not poisoned")
+        .served_window();
+    super::context::context_breakdown(&attribution, window)
 }
 
 impl CopilotSession {
@@ -1149,6 +1298,7 @@ impl ProviderSession for CopilotSession {
             }
             // The interrupt still at work on the Turn before must stop nothing of this one.
             let resolved = self.interrupter.resolved().await;
+            self.breakdown_capture.begin_turn(input.turn_id);
             self.correlation
                 .lock()
                 .expect("Copilot correlation lock is not poisoned")
@@ -1220,29 +1370,13 @@ impl ProviderSession for CopilotSession {
 
     fn context_breakdown(&self) -> ProviderFuture<'_, crate::protocol::ContextBreakdown> {
         Box::pin(async move {
-            const CONTEXT: &str = "Copilot Context Breakdown failed";
-            let rpc = self.native.rpc();
-            let metadata = rpc.metadata();
-            let read = until_crash(&self.handle, CONTEXT, metadata.get_context_attribution());
-            let result = timeout(self.interrupt_request_timeout, read)
-                .await
-                .map_err(|_| {
-                    copilot_error(format!(
-                        "{CONTEXT}: {COPILOT_HARNESS_NAME} timed out handling \
-                         `session.metadata.getContextAttribution`"
-                    ))
-                })??;
-            let attribution = result.context_attribution.ok_or_else(|| {
-                copilot_error(format!(
-                    "{CONTEXT}: Copilot has not measured this Session's context yet"
-                ))
-            })?;
-            let window = self
-                .correlation
-                .lock()
-                .expect("Copilot correlation lock is not poisoned")
-                .served_window();
-            super::context::context_breakdown(&attribution, window)
+            read_context_breakdown(
+                &self.native,
+                &self.handle,
+                &self.correlation,
+                self.interrupt_request_timeout,
+            )
+            .await
         })
     }
 
@@ -1258,6 +1392,7 @@ impl ProviderSession for CopilotSession {
         Box::pin(async move {
             // The interrupt still at work on the Turn before must stop nothing of this one.
             let resolved = self.interrupter.resolved().await;
+            self.breakdown_capture.begin_turn(input.turn_id);
             self.correlation
                 .lock()
                 .expect("Copilot correlation lock is not poisoned")
@@ -1447,6 +1582,7 @@ impl ProviderSession for CopilotSession {
             {
                 tracing::warn!("{error}");
             }
+            self.breakdown_capture.shutdown();
             self.native.stop_event_loop().await;
             Ok(())
         })

@@ -820,6 +820,53 @@ impl CheckedRevision {
     }
 }
 
+/// Whether `changes` starts or rebinds a Turn onto a different Model than the
+/// Session's previous Turn ran under — the same condition that clears
+/// `context_fill` in `session_projection::apply`.
+fn turn_model_changed(snapshot: &SessionSnapshot, changes: &[SessionChange]) -> bool {
+    let mut last_model = snapshot
+        .turns
+        .last()
+        .and_then(|turn| turn.agent.as_ref())
+        .map(|agent| (&agent.selection.provider, &agent.selection.model));
+    let mut added_turns: Vec<(TurnId, Option<&crate::protocol::AgentIdentity>)> = Vec::new();
+    for change in changes {
+        match change {
+            SessionChange::TurnAdded { turn } => {
+                let new_model = turn
+                    .agent
+                    .as_ref()
+                    .map(|agent| (&agent.selection.provider, &agent.selection.model));
+                if last_model != new_model {
+                    return true;
+                }
+                last_model = new_model;
+                added_turns.push((turn.id, turn.agent.as_ref()));
+            }
+            SessionChange::TurnAgentChanged { turn_id, agent }
+            | SessionChange::SubagentAgentChanged { turn_id, agent } => {
+                let previous = snapshot
+                    .turns
+                    .iter()
+                    .find(|turn| turn.id == *turn_id)
+                    .and_then(|turn| turn.agent.as_ref())
+                    .or_else(|| {
+                        added_turns
+                            .iter()
+                            .find(|(id, _)| id == turn_id)
+                            .and_then(|(_, agent)| *agent)
+                    });
+                if previous.is_some_and(|current| current.selection.model != agent.selection.model)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The Session's next revision while it is being committed: its changes stand
 /// applied to the snapshot in place, and what the server derives from them
 /// joins it, until [`SessionRecord::close_revision`] moves the snapshot to it.
@@ -838,6 +885,9 @@ struct OpenRevision {
     /// already counted to refuse a second.
     turn_running: bool,
     next_prompt_order: PromptOrder,
+    /// Whether this revision moved a Turn onto another Model, invalidating any
+    /// previously recorded Context Breakdown.
+    clear_context_breakdown: bool,
 }
 
 impl SessionRecord {
@@ -849,9 +899,25 @@ impl SessionRecord {
         revision: OpenRevision,
         updated_at: SessionTimestamp,
     ) -> anyhow::Result<SessionUpdate> {
+        let clear_breakdown = revision.clear_context_breakdown;
+        let session_id = revision.session_id;
         let update = self.close_revision(revision);
         self.summary.updated_at = updated_at;
-        self.store_and_broadcast(storage, update)
+        let update = self.store_and_broadcast(storage, update)?;
+        if clear_breakdown {
+            self.clear_context_breakdown(storage, session_id);
+        }
+        Ok(update)
+    }
+
+    /// Clears any recorded Context Breakdown when a Turn moves the Session onto
+    /// another Model, keeping memory and storage in step.
+    fn clear_context_breakdown(&mut self, storage: &StorageSink, session_id: SessionId) {
+        self.context_breakdown_order = None;
+        if !matches!(self.context_breakdown, super::HeldContextBreakdown::Absent) {
+            self.context_breakdown = super::HeldContextBreakdown::Absent;
+            storage.save_context_breakdown(None, session_id, None);
+        }
     }
 
     /// Commits changes the server derived rather than a Provider or a reader
@@ -970,6 +1036,7 @@ impl SessionRecord {
             // count, so the count never falls back below what was taken.
             .map(|derived| derived.max(self.next_prompt_order))
             .ok_or_else(|| anyhow!("Prompt admission order space is exhausted"))?;
+        let clear_context_breakdown = turn_model_changed(&self.snapshot, &changes);
         Ok(CheckedRevision {
             validated,
             revision: OpenRevision {
@@ -980,6 +1047,7 @@ impl SessionRecord {
                 landed: Vec::new(),
                 turn_running,
                 next_prompt_order,
+                clear_context_breakdown,
             },
         })
     }

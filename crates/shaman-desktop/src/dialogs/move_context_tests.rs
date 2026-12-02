@@ -899,6 +899,7 @@ fn context_breakdown_opens_reads_once_shows_rows_and_unsupported_fallback() {
                     },
                 ],
                 reserved_tokens: Some(33_000),
+                recorded: false,
             }),
         },
     );
@@ -1006,6 +1007,81 @@ fn context_breakdown_opens_reads_once_shows_rows_and_unsupported_fallback() {
     assert_eq!(
         text_of(&rt, "context-dialog-unsupported"),
         "Codex does not say what fills its context."
+    );
+    send_key(&mut rt, Key::Escape, BARE);
+
+    // Unavailable breakdown: shows persisted Context Fill beside muted reason.
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::SessionContext, tx);
+    });
+    settle(&mut rt);
+    let req3 = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ReadContextBreakdown { request_id, .. }) => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("third ReadContextBreakdown");
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req3,
+            result: Err(ContextBreakdownRefusal::Unavailable(
+                "This session's provider is not running".to_owned(),
+            )),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(
+        text_of(&rt, "context-dialog-fill"),
+        "42.5K of 128K tokens (33%)"
+    );
+    assert_eq!(
+        text_of(&rt, "context-dialog-unavailable"),
+        "This session's provider is not running"
+    );
+    assert!(find(&rt, "context-dialog-error").is_none());
+    send_key(&mut rt, Key::Escape, BARE);
+
+    // Recorded breakdown: displays the recorded caption right beneath the fill.
+    rt.update(|w, tx| {
+        let _ = w.run_command(SemanticCommandId::SessionContext, tx);
+    });
+    settle(&mut rt);
+    let req4 = asked(&mut replies)
+        .into_iter()
+        .find_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::ReadContextBreakdown { request_id, .. }) => {
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("fourth ReadContextBreakdown");
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req4,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 42_500,
+                    capacity_tokens: Some(128_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 42_500,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: true,
+            }),
+        },
+    );
+    settle(&mut rt);
+    assert_eq!(
+        text_of(&rt, "context-dialog-note"),
+        "Last measured · provider not running"
     );
 }
 

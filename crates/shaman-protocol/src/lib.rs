@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 132;
+pub const PROTOCOL_VERSION: u32 = 133;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -5756,10 +5756,10 @@ mod lapse_penalty_tests {
     }
 }
 
-/// What occupies a Session's context, as its Provider attributes it when
-/// asked: the Context Fill it measures, split by where the tokens came from.
-/// It is read on request and never stored, so it describes the context only
-/// at the moment it was asked for.
+/// What occupies a Session's context, as its Provider attributes it: the
+/// Context Fill it measures, split by where the tokens came from. Answered live
+/// while the Provider is running, or from the Session's last recorded breakdown
+/// when it is not.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContextBreakdown {
@@ -5769,6 +5769,11 @@ pub struct ContextBreakdown {
     pub reserved_tokens: Option<u64>,
     /// The occupied context by source, in the Provider's own order.
     pub parts: Vec<ContextPart>,
+    /// True when answered from the Session's last recorded breakdown because
+    /// its Provider is not running now, rather than read live from the
+    /// Provider. Absent on older wires, which only ever answered live.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
 }
 
 /// One source's share of a [`ContextBreakdown`], with the items it is made

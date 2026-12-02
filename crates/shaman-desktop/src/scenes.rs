@@ -3157,6 +3157,7 @@ fn pose_context_breakdown(window: &mut Window) {
                 },
             ],
             reserved_tokens: Some(33_000),
+            recorded: false,
         }),
     );
 }
@@ -3353,6 +3354,7 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
                     },
                 ],
                 reserved_tokens: Some(33_000),
+                recorded: false,
             },
             Some(1),
         );

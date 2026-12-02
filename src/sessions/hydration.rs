@@ -478,6 +478,8 @@ pub(super) fn restored_record(
     let (updates, _) = tokio::sync::broadcast::channel(SESSION_UPDATE_CAPACITY);
     let record = SessionRecord {
         context_fill_order: None,
+        context_breakdown_order: None,
+        context_breakdown: super::HeldContextBreakdown::Unloaded,
         prompt_cache_write: None,
         unstaged_declarations: Vec::new(),
         lapse_rates: None,
@@ -525,6 +527,8 @@ impl SessionRecord {
     fn keep_runtime_of(&mut self, held: SessionRecord) {
         let SessionRecord {
             context_fill_order,
+            context_breakdown_order,
+            context_breakdown,
             prompt_cache_write,
             // Read for one commit alone, and cleared by it.
             unstaged_declarations: _,
@@ -555,6 +559,8 @@ impl SessionRecord {
             sidekick_work,
         } = held;
         self.context_fill_order = context_fill_order;
+        self.context_breakdown_order = context_breakdown_order;
+        self.context_breakdown = context_breakdown;
         self.prompt_cache_write = prompt_cache_write;
         self.lapse_rates = lapse_rates;
         self.updates = updates;

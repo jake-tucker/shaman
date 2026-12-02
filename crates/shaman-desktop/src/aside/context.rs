@@ -21,12 +21,12 @@ use shaman_client_model::client::CommandAvailability;
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::context::{
     ContextBreakdownRefusal, ContextBreakdownSummary, ContextFillReading, PromptCacheLine,
-    PromptCacheReading, SessionTelemetry, breakdown_summary,
+    PromptCacheReading, RECORDED_TEXT, SessionTelemetry, breakdown_summary,
 };
 use shaman_client_model::remotes::RemoteRenames;
 use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    ContextBreakdown, ContextFill, ContextSource, SessionReference, SessionSnapshot,
+    ContextBreakdown, ContextFill, ContextSource, SessionReference, SessionSnapshot, TurnId,
 };
 use uuid::Uuid;
 
@@ -44,6 +44,8 @@ pub(crate) const ASIDE_CONTEXT_CACHE_KEY: &str = "aside-context-cache";
 pub(crate) const ASIDE_CONTEXT_DETAILS_KEY: &str = "aside-context-details";
 pub(crate) const ASIDE_CONTEXT_TOTAL_KEY: &str = "aside-context-total";
 pub(crate) const ASIDE_CONTEXT_LOADING_KEY: &str = "aside-context-loading";
+pub(crate) const ASIDE_CONTEXT_RECORDED_KEY: &str = "aside-context-recorded";
+pub(crate) const ASIDE_CONTEXT_UNAVAILABLE_KEY: &str = "aside-context-unavailable";
 pub(crate) const ASIDE_CONTEXT_ERROR_KEY: &str = "aside-context-error";
 pub(crate) const ASIDE_CONTEXT_RETRY_KEY: &str = "aside-context-retry";
 pub(crate) const ASIDE_CONTEXT_COMPACT_KEY: &str = "aside-context-compact";
@@ -68,31 +70,53 @@ pub(crate) fn capacity_row_key(label: &str) -> String {
     format!("aside-context-capacity-{}", label.to_ascii_lowercase())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct BreakdownStamp {
+    fill: Option<ContextFill>,
+    latest_turn: Option<TurnId>,
+}
+
+impl BreakdownStamp {
+    fn of(snapshot: &SessionSnapshot) -> Self {
+        Self {
+            fill: snapshot.session.context_fill,
+            latest_turn: snapshot.turns.last().map(|turn| turn.id),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 enum BreakdownState {
     #[default]
     Idle,
     Reading {
         request_id: Uuid,
-        fill: Option<ContextFill>,
+        stamp: BreakdownStamp,
     },
     Read {
         summary: ContextBreakdownSummary,
-        fill: Option<ContextFill>,
+        stamp: BreakdownStamp,
     },
     Unsupported,
+    Unavailable {
+        message: String,
+        stamp: BreakdownStamp,
+    },
     Failed {
         message: String,
-        fill: Option<ContextFill>,
+        stamp: BreakdownStamp,
     },
 }
 
 impl BreakdownState {
-    fn is_stale_for(&self, current_fill: Option<ContextFill>) -> bool {
+    fn is_stale_for(&self, current: BreakdownStamp) -> bool {
         match self {
-            Self::Reading { fill, .. } | Self::Read { fill, .. } | Self::Failed { fill, .. } => {
-                *fill != current_fill
+            Self::Reading { stamp, .. } | Self::Failed { stamp, .. } => stamp.fill != current.fill,
+            Self::Read { summary, stamp } => {
+                stamp.fill != current.fill
+                    || (summary.recorded && stamp.latest_turn != current.latest_turn)
             }
+            Self::Unavailable { stamp, .. } => *stamp != current,
             Self::Idle | Self::Unsupported => false,
         }
     }
@@ -136,7 +160,10 @@ impl AsideContextState {
         self.expanded_source = expanded_source;
         self.breakdown = BreakdownState::Read {
             summary: breakdown_summary(&breakdown),
-            fill,
+            stamp: BreakdownStamp {
+                fill,
+                latest_turn: None,
+            },
         };
     }
 
@@ -149,15 +176,17 @@ impl AsideContextState {
         self.last_cache_line = None;
     }
 
-    fn fresh_summary(&self, current_fill: Option<ContextFill>) -> Option<&ContextBreakdownSummary> {
+    fn fresh_summary(&self, current: BreakdownStamp) -> Option<&ContextBreakdownSummary> {
         match &self.breakdown {
-            BreakdownState::Read { summary, fill } if *fill == current_fill => Some(summary),
+            BreakdownState::Read { summary, .. } if !self.breakdown.is_stale_for(current) => {
+                Some(summary)
+            }
             _ => None,
         }
     }
 
-    fn needs_fetch(&self, current_fill: Option<ContextFill>) -> bool {
-        matches!(self.breakdown, BreakdownState::Idle) || self.breakdown.is_stale_for(current_fill)
+    fn needs_fetch(&self, current: BreakdownStamp) -> bool {
+        matches!(self.breakdown, BreakdownState::Idle) || self.breakdown.is_stale_for(current)
     }
 
     pub(crate) fn expects(&self, request_id: Uuid) -> bool {
@@ -177,7 +206,7 @@ impl AsideContextState {
     ) -> bool {
         let BreakdownState::Reading {
             request_id: asked,
-            fill,
+            stamp,
         } = self.breakdown
         else {
             return false;
@@ -188,11 +217,14 @@ impl AsideContextState {
         self.breakdown = match result {
             Ok(breakdown) => BreakdownState::Read {
                 summary: breakdown_summary(&breakdown),
-                fill,
+                stamp,
             },
             Err(ContextBreakdownRefusal::Unsupported) => BreakdownState::Unsupported,
+            Err(ContextBreakdownRefusal::Unavailable(message)) => {
+                BreakdownState::Unavailable { message, stamp }
+            }
             Err(ContextBreakdownRefusal::Failed(message)) => {
-                BreakdownState::Failed { message, fill }
+                BreakdownState::Failed { message, stamp }
             }
         };
         true
@@ -229,13 +261,8 @@ impl Window {
         let Some(snapshot) = self.model.open().snapshot() else {
             return false;
         };
-        let current_fill = snapshot.session.context_fill;
-        if !self
-            .aside_state
-            .context
-            .breakdown
-            .is_stale_for(current_fill)
-        {
+        let current = BreakdownStamp::of(snapshot);
+        if !self.aside_state.context.breakdown.is_stale_for(current) {
             return false;
         }
         self.aside_state.context.breakdown = BreakdownState::Idle;
@@ -252,18 +279,19 @@ impl Window {
         if self.model.open_session_is_unreachable() {
             return;
         }
-        let current_fill = self
+        let current = self
             .model
             .open()
             .snapshot()
-            .and_then(|snapshot| snapshot.session.context_fill);
-        if !self.aside_state.context.needs_fetch(current_fill) {
+            .map(BreakdownStamp::of)
+            .unwrap_or_default();
+        if !self.aside_state.context.needs_fetch(current) {
             return;
         }
         let request_id = Uuid::new_v4();
         self.aside_state.context.breakdown = BreakdownState::Reading {
             request_id,
-            fill: current_fill,
+            stamp: current,
         };
         self.reply(vec![Ask::Runtime(RuntimeRequest::ReadContextBreakdown {
             session,
@@ -320,8 +348,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
     let c = &kit.c;
     let state = &window.aside_state.context;
     let expanded = state.detail_open;
-    let current_fill = snapshot.session.context_fill;
-    let cached_summary = state.fresh_summary(current_fill);
+    let current = BreakdownStamp::of(snapshot);
+    let cached_summary = state.fresh_summary(current);
 
     // Header: `Context 27%` on the left (matching `Subagents 2` / `Changes 1`), `Details ▾` on the right.
     let mut title_row = row().gap(5.0).center_y().child(
@@ -609,7 +637,31 @@ fn details_view(
             );
         }
         BreakdownState::Read { summary, .. } if cached_summary.is_some() => {
+            if summary.recorded {
+                block = block.child(
+                    text(RECORDED_TEXT)
+                        .key(ASIDE_CONTEXT_RECORDED_KEY)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .px(4.0)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
             block = block.child(breakdown_rows(summary, state.expanded_source, kit));
+        }
+        BreakdownState::Unavailable { message, .. } => {
+            block = block.child(
+                text(message.clone())
+                    .key(ASIDE_CONTEXT_UNAVAILABLE_KEY)
+                    .font(kit.ty.small)
+                    .color(c.text_muted)
+                    .px(4.0)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
         }
         BreakdownState::Failed { message, .. } => {
             block = block.child(

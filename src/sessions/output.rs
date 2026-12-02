@@ -5,13 +5,13 @@ use anyhow::anyhow;
 
 use crate::ansi::NormalizedText;
 use crate::protocol::{
-    Activity, ActivityId, ActivityStatus, MessageId, MessageRole, SessionChange, SessionId,
-    SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
+    Activity, ActivityId, ActivityStatus, ContextBreakdown, MessageId, MessageRole, SessionChange,
+    SessionId, SessionSnapshot, SessionUpdate, TurnId, TurnStatus,
 };
 
-use crate::storage::StorageSink;
+use crate::storage::{StorageError, StorageSink};
 
-use super::{SessionStore, SessionStoreState};
+use super::{HeldContextBreakdown, SessionStore, SessionStoreState};
 
 impl SessionStore {
     /// Unlike streamed output, measurements can complete after settlement.
@@ -29,14 +29,13 @@ impl SessionStore {
         let Some(record) = state.sessions.get_mut(&session_id) else {
             return Ok(());
         };
-        if report.turn_id.is_some_and(|origin| origin != turn_id)
-            || record.snapshot.turns.last().map(|turn| turn.id) != Some(turn_id)
-            || record
-                .context_fill_order
-                .is_some_and(|(previous_turn, sequence)| {
-                    previous_turn == turn_id && sequence >= report.sequence
-                })
-        {
+        if !accepts_ordered_report(
+            &record.snapshot,
+            record.context_fill_order,
+            turn_id,
+            report.turn_id,
+            report.sequence,
+        ) {
             return Ok(());
         }
         let mut fill = report.fill;
@@ -54,6 +53,119 @@ impl SessionStore {
             .expect("Session was just updated")
             .context_fill_order = Some((turn_id, report.sequence));
         Ok(())
+    }
+
+    /// Records an ordered Context Breakdown reported by the Session's Provider
+    /// after a Turn or Compaction, gated by Turn ID and sequence like
+    /// [`Self::report_context_fill`].
+    pub(crate) fn report_context_breakdown(
+        &self,
+        session_id: SessionId,
+        turn_id: TurnId,
+        report: crate::provider::ContextBreakdownReport,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(record) = state.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if !accepts_ordered_report(
+            &record.snapshot,
+            record.context_breakdown_order,
+            turn_id,
+            report.turn_id,
+            report.sequence,
+        ) {
+            return;
+        }
+        let breakdown = normalize_breakdown(report.breakdown);
+        record.context_breakdown_order = Some((turn_id, report.sequence));
+        record.context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
+        let save = record.take_save().ok().flatten();
+        self.storage
+            .save_context_breakdown(save, session_id, Some(breakdown));
+    }
+
+    /// The ID of `session_id`'s latest Turn, if any.
+    pub(crate) fn latest_turn_id(&self, session_id: SessionId) -> Option<TurnId> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .sessions
+            .get(&session_id)
+            .and_then(|record| record.snapshot.turns.last().map(|turn| turn.id))
+    }
+
+    /// Records a Context Breakdown read live on request from the Session's
+    /// Provider, unless the Session moved to a newer Turn while the request
+    /// was in flight.
+    pub(crate) fn record_context_breakdown(
+        &self,
+        session_id: SessionId,
+        expected_turn: Option<TurnId>,
+        breakdown: ContextBreakdown,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(record) = state.sessions.get_mut(&session_id) else {
+            return;
+        };
+        if record.snapshot.turns.last().map(|turn| turn.id) != expected_turn {
+            return;
+        }
+        let breakdown = normalize_breakdown(breakdown);
+        record.context_breakdown = HeldContextBreakdown::Recorded(breakdown.clone());
+        let save = record.take_save().ok().flatten();
+        self.storage
+            .save_context_breakdown(save, session_id, Some(breakdown));
+    }
+
+    /// The latest Context Breakdown kept for `session_id`, read from memory
+    /// when held there or from storage when unloaded. Returns `None` when none
+    /// was recorded or the Session is not held here.
+    pub(crate) async fn recorded_context_breakdown(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<ContextBreakdown>, StorageError> {
+        let repository = {
+            let state = self
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned");
+            let Some(record) = state.sessions.get(&session_id) else {
+                return Ok(None);
+            };
+            match &record.context_breakdown {
+                HeldContextBreakdown::Recorded(breakdown) => return Ok(Some(breakdown.clone())),
+                HeldContextBreakdown::Absent => return Ok(None),
+                HeldContextBreakdown::Unloaded => match state.deferred.as_ref() {
+                    Some(deferred) => deferred.repository.clone(),
+                    None => return Ok(None),
+                },
+            }
+        };
+        let loaded = repository.context_breakdown(session_id).await?;
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        if let Some(record) = state.sessions.get_mut(&session_id) {
+            match &record.context_breakdown {
+                HeldContextBreakdown::Unloaded => {
+                    record.context_breakdown = match &loaded {
+                        Some(breakdown) => HeldContextBreakdown::Recorded(breakdown.clone()),
+                        None => HeldContextBreakdown::Absent,
+                    };
+                }
+                HeldContextBreakdown::Recorded(newer) => return Ok(Some(newer.clone())),
+                HeldContextBreakdown::Absent => return Ok(None),
+            }
+        }
+        Ok(loaded)
     }
 
     pub(crate) fn publish_agent_output(
@@ -80,6 +192,29 @@ impl SessionStore {
             .expect("Session store lock is not poisoned");
         state.publish_agent_output(&self.storage, session_id, changes)
     }
+}
+
+fn accepts_ordered_report(
+    snapshot: &SessionSnapshot,
+    previous_order: Option<(TurnId, u64)>,
+    turn_id: TurnId,
+    report_turn_id: Option<TurnId>,
+    sequence: u64,
+) -> bool {
+    !(report_turn_id.is_some_and(|origin| origin != turn_id)
+        || snapshot.turns.last().map(|turn| turn.id) != Some(turn_id)
+        || previous_order.is_some_and(|(previous_turn, previous_sequence)| {
+            previous_turn == turn_id && previous_sequence >= sequence
+        }))
+}
+
+fn normalize_breakdown(mut breakdown: ContextBreakdown) -> ContextBreakdown {
+    breakdown.fill.capacity_tokens = breakdown
+        .fill
+        .capacity_tokens
+        .filter(|capacity| *capacity > 0);
+    breakdown.recorded = false;
+    breakdown
 }
 
 impl SessionStoreState {

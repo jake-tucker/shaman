@@ -13,8 +13,8 @@ use super::{
 use crate::{
     protocol::{ContextBreakdown, ContextFill, ContextItem, ContextPart, ContextSource, TurnId},
     provider::{
-        AttributedProviderEvent, ContextFillReport, ProviderError, ProviderEvent,
-        ProviderEventAttribution,
+        AttributedProviderEvent, ContextBreakdownReport, ContextFillReport, ProviderError,
+        ProviderEvent, ProviderEventAttribution,
     },
 };
 
@@ -27,7 +27,8 @@ struct QueryState {
     sequence: u64,
     continuation: bool,
     ready: bool,
-    delivered_sequence: u64,
+    delivered_fill_sequence: u64,
+    delivered_breakdown_sequence: u64,
     /// The first sequence a request issued since the loop's own conversation last reported a
     /// compaction boundary carries: a reading from it on measures the context that compaction
     /// left, and one before it the context as it was.
@@ -108,6 +109,7 @@ impl ContextQueries {
                     && !matches!(
                         event.event,
                         ProviderEvent::ContextFill { .. }
+                            | ProviderEvent::ContextBreakdown { .. }
                             | ProviderEvent::TurnCompleted
                             | ProviderEvent::TurnInterrupted
                             | ProviderEvent::TurnFailed { .. }
@@ -143,19 +145,30 @@ impl ContextQueries {
             .state
             .lock()
             .expect("Claude context lock is not poisoned");
-        if let ProviderEvent::ContextFill { report } = &mut event.event {
-            // Server ordering is per Turn; keep request ordering across implicit Continuations too.
-            if report.sequence <= state.delivered_sequence {
-                return None;
-            }
-            state.delivered_sequence = report.sequence;
-            // Late owning output creates a Continuation in orchestration without a start_turn
-            // callback. Only the ordered projection can bind a captured request to that Turn:
-            // retain the explicit ID unless its Prompt generation is still current. Starting
-            // another Prompt clears this permission before any fallible Provider work.
-            if state.ready && state.continuation && report.turn_id == state.turn_id {
-                report.turn_id = None;
-            }
+        let (delivered, sequence, turn_id) = match &mut event.event {
+            ProviderEvent::ContextFill { report } => (
+                &mut state.delivered_fill_sequence,
+                report.sequence,
+                &mut report.turn_id,
+            ),
+            ProviderEvent::ContextBreakdown { report } => (
+                &mut state.delivered_breakdown_sequence,
+                report.sequence,
+                &mut report.turn_id,
+            ),
+            _ => return Some(event),
+        };
+        // Server ordering is per Turn; keep request ordering across implicit Continuations too.
+        if sequence <= *delivered {
+            return None;
+        }
+        *delivered = sequence;
+        // Late owning output creates a Continuation in orchestration without a start_turn
+        // callback. Only the ordered projection can bind a captured request to that Turn:
+        // retain the explicit ID unless its Prompt generation is still current. Starting
+        // another Prompt clears this permission before any fallible Provider work.
+        if state.ready && state.continuation && *turn_id == state.turn_id {
+            *turn_id = None;
         }
         Some(event)
     }
@@ -200,10 +213,12 @@ impl ContextQueries {
     /// Whether `reading` was requested once the loop's own conversation reported its latest
     /// compaction boundary, and so measures the context that compaction left.
     pub(super) fn measures_compacted_context(&self, reading: &AttributedProviderEvent) -> bool {
-        let ProviderEvent::ContextFill { report } = &reading.event else {
-            return false;
+        let sequence = match &reading.event {
+            ProviderEvent::ContextFill { report } => report.sequence,
+            ProviderEvent::ContextBreakdown { report } => report.sequence,
+            _ => return false,
         };
-        report.sequence
+        sequence
             >= self
                 .state
                 .lock()
@@ -241,6 +256,20 @@ impl ContextQueries {
             let Some(fill) = context_fill(&response, &model) else {
                 return;
             };
+            // Send the full breakdown ahead of ContextFill so observing the
+            // fill update guarantees the breakdown has already been recorded.
+            if let Some(breakdown) = context_breakdown(&response) {
+                let _ = reports.send(AttributedProviderEvent {
+                    attribution: ProviderEventAttribution::OwningSession,
+                    event: ProviderEvent::ContextBreakdown {
+                        report: ContextBreakdownReport {
+                            turn_id: Some(turn_id),
+                            sequence,
+                            breakdown,
+                        },
+                    },
+                });
+            }
             let _ = reports.send(AttributedProviderEvent {
                 attribution: ProviderEventAttribution::OwningSession,
                 event: ProviderEvent::ContextFill {
@@ -298,6 +327,7 @@ fn context_breakdown(response: &Value) -> Option<ContextBreakdown> {
         fill,
         reserved_tokens,
         parts,
+        recorded: false,
     })
 }
 

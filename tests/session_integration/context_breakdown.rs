@@ -1,13 +1,16 @@
 //! A Context Breakdown asked of a Session's Provider through the server, whatever the Provider.
 use crate::session_integration::support::{
-    WorkingTurn, read_session_until, the_subagent_row, working_turn,
+    WorkingTurn, controlled_selection, read_session_until, the_subagent_row, working_turn,
 };
+use crate::support::provider::ControlledProvider;
 use shaman::{
     protocol::{
-        Activity, ContextBreakdown, ContextFill, ContextPart, ContextSource, SessionError,
-        SessionErrorCode, SessionId,
+        Activity, AdmitPromptRequest, AgentSelectionOperationId, ContextBreakdown, ContextFill,
+        ContextPart, ContextSource, InitialPrompt, PromptDelivery, PromptId, SessionError,
+        SessionErrorCode, SessionId, TurnStatus, UpdateAgentSelectionRequest,
     },
-    provider::{ProviderEvent, ProviderSubagentId},
+    provider::{ContextBreakdownReport, ProviderEvent, ProviderSubagentId},
+    server::{self, RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::task::JoinHandle;
 
@@ -23,7 +26,37 @@ fn breakdown() -> ContextBreakdown {
             tokens: 9_000,
             items: Vec::new(),
         }],
+        recorded: false,
     }
+}
+
+async fn restart_server(
+    state_dir: &std::path::Path,
+    channel: &str,
+) -> (RunningServer, ControlledProvider) {
+    let (runtime, provider) = ControlledProvider::new();
+    let config = ServerConfig::new(state_dir, channel).expect("configure restarted server");
+    let server = server::spawn_with_provider_and_timings(config, runtime, ServerTimings::default())
+        .await
+        .expect("spawn restarted server");
+    (server, provider)
+}
+
+async fn ask_server(
+    client: &reqwest::Client,
+    server: &RunningServer,
+    session_id: SessionId,
+) -> reqwest::Response {
+    let descriptor = server.descriptor();
+    client
+        .get(format!(
+            "{}/v1/sessions/{session_id}/context",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .send()
+        .await
+        .expect("send the Context Breakdown request")
 }
 
 /// Asks for `session_id`'s Context Breakdown on a task of its own, so a test
@@ -154,4 +187,206 @@ async fn an_unknown_session_is_not_found() {
 
     assert_eq!(refused.code, SessionErrorCode::SessionNotFound);
     fixture.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_reopened_after_restart_serves_its_recorded_breakdown_marked_as_recorded() {
+    let state = tempfile::tempdir().unwrap();
+    let fixture = working_turn(state.path(), "context-breakdown-recorded").await;
+    let session_id = fixture.session_id;
+    let client = fixture.client.clone();
+
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::ContextBreakdown {
+            report: ContextBreakdownReport {
+                turn_id: None,
+                sequence: 1,
+                breakdown: breakdown(),
+            },
+        })
+        .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_session_until(
+        &client,
+        fixture.server.descriptor(),
+        session_id,
+        "Turn settles",
+        |s| {
+            s.turns
+                .last()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        },
+    )
+    .await;
+    fixture.server.shutdown().await.unwrap();
+
+    let (server, _provider) = restart_server(state.path(), "context-breakdown-recorded").await;
+    let response = ask_server(&client, &server, session_id).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let mut expected = breakdown();
+    expected.recorded = true;
+    assert_eq!(response.json::<ContextBreakdown>().await.unwrap(), expected);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_live_context_breakdown_read_is_kept_across_a_restart() {
+    let state = tempfile::tempdir().unwrap();
+    let mut fixture = working_turn(state.path(), "context-breakdown-live-kept").await;
+    let session_id = fixture.session_id;
+    let client = fixture.client.clone();
+
+    let asked = ask(&fixture, session_id);
+    fixture
+        .provider_session
+        .next_context_breakdown()
+        .await
+        .answer(breakdown());
+    let live = asked
+        .await
+        .unwrap()
+        .json::<ContextBreakdown>()
+        .await
+        .unwrap();
+    assert!(!live.recorded, "live read is not marked recorded");
+    fixture.server.shutdown().await.unwrap();
+
+    let (server, _provider) = restart_server(state.path(), "context-breakdown-live-kept").await;
+    let response = ask_server(&client, &server, session_id).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    let mut expected = breakdown();
+    expected.recorded = true;
+    assert_eq!(response.json::<ContextBreakdown>().await.unwrap(), expected);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_reopened_with_no_recorded_breakdown_is_refused_as_unavailable() {
+    let state = tempfile::tempdir().unwrap();
+    let fixture = working_turn(state.path(), "context-breakdown-unrecorded").await;
+    let session_id = fixture.session_id;
+    let client = fixture.client.clone();
+
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_session_until(
+        &client,
+        fixture.server.descriptor(),
+        session_id,
+        "Turn settles",
+        |s| {
+            s.turns
+                .last()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        },
+    )
+    .await;
+    fixture.server.shutdown().await.unwrap();
+
+    let (server, _provider) = restart_server(state.path(), "context-breakdown-unrecorded").await;
+    let refused = refusal(ask_server(&client, &server, session_id).await).await;
+    assert_eq!(refused.code, SessionErrorCode::ContextBreakdownUnavailable);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn switching_to_another_model_clears_a_sessions_recorded_breakdown() {
+    let state = tempfile::tempdir().unwrap();
+    let mut fixture = working_turn(state.path(), "context-breakdown-model-change").await;
+    let session_id = fixture.session_id;
+    let client = fixture.client.clone();
+    let descriptor = fixture.server.descriptor().clone();
+
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::ContextBreakdown {
+            report: ContextBreakdownReport {
+                turn_id: None,
+                sequence: 1,
+                breakdown: breakdown(),
+            },
+        })
+        .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_session_until(
+        &client,
+        &descriptor,
+        session_id,
+        "first Turn settles",
+        |s| {
+            s.turns
+                .last()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        },
+    )
+    .await;
+
+    // Select a different Model and begin a second Turn on it, which clears the
+    // first Model's recorded breakdown.
+    let updated = client
+        .post(format!(
+            "{}/v1/sessions/{session_id}/agent-selection",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&UpdateAgentSelectionRequest {
+            operation_id: AgentSelectionOperationId::new(),
+            selection: controlled_selection("controlled-mini", "low", "fast"),
+        })
+        .send()
+        .await
+        .expect("update selection");
+    assert!(updated.status().is_success(), "{}", updated.status());
+
+    let submitted = client
+        .post(format!(
+            "{}/v1/sessions/{session_id}/prompts",
+            descriptor.base_url
+        ))
+        .bearer_auth(&descriptor.token)
+        .json(&AdmitPromptRequest {
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Second turn on another model".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            delivery: PromptDelivery::Queue,
+        })
+        .send()
+        .await
+        .expect("submit second prompt");
+    assert!(submitted.status().is_success(), "{}", submitted.status());
+    fixture.provider_session.next_turn().await.succeed();
+    read_session_until(&client, &descriptor, session_id, "second Turn opens", |s| {
+        s.turns.len() == 2
+    })
+    .await;
+    fixture
+        .provider_session
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    read_session_until(
+        &client,
+        &descriptor,
+        session_id,
+        "second Turn settles",
+        |s| s.turns.len() == 2 && s.turns[1].status == TurnStatus::Completed,
+    )
+    .await;
+    fixture.server.shutdown().await.unwrap();
+
+    let (server, _provider) = restart_server(state.path(), "context-breakdown-model-change").await;
+    let refused = refusal(ask_server(&client, &server, session_id).await).await;
+    assert_eq!(refused.code, SessionErrorCode::ContextBreakdownUnavailable);
+    server.shutdown().await.unwrap();
 }

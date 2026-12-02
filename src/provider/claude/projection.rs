@@ -397,7 +397,9 @@ impl EventReceiver {
         output
             .into_iter()
             .filter_map(|event| match event.event {
-                ProviderEvent::ContextFill { .. } => self.context.route_report(event),
+                ProviderEvent::ContextFill { .. } | ProviderEvent::ContextBreakdown { .. } => {
+                    self.context.route_report(event)
+                }
                 _ => Some(event),
             })
             .collect()

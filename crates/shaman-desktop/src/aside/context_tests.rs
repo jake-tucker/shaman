@@ -180,6 +180,7 @@ fn expanding_details_shows_total_reads_breakdown_once_and_expands_source_items()
                     },
                 ],
                 reserved_tokens: Some(33_000),
+                recorded: false,
             }),
         },
     );
@@ -387,6 +388,7 @@ fn context_fill_change_refreshes_open_details_breakdown() {
                     items: Vec::new(),
                 }],
                 reserved_tokens: None,
+                recorded: false,
             }),
         },
     );
@@ -490,5 +492,113 @@ fn compact_button_in_details_dispatches_session_compact_and_is_hidden_on_subagen
     assert!(
         find(&rt, ASIDE_CONTEXT_COMPACT_KEY).is_none(),
         "subagent sessions omit Compact context"
+    );
+}
+
+#[test]
+fn recorded_breakdown_shows_caption_beside_rows_in_aside_details() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 40_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 40_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 40_000,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: true,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(
+        text_of(&rt, ASIDE_CONTEXT_RECORDED_KEY),
+        "Last measured · provider not running"
+    );
+    assert!(find(&rt, &part_row_key(0)).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_ERROR_KEY).is_none());
+}
+
+#[test]
+fn unavailable_breakdown_shows_muted_reason_without_retry_button() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 40_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+    let _ = asked(&mut replies);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    let req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req,
+            result: Err(ContextBreakdownRefusal::Unavailable(
+                "This session's provider is not running and no breakdown was recorded yet"
+                    .to_owned(),
+            )),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(
+        text_of(&rt, ASIDE_CONTEXT_UNAVAILABLE_KEY),
+        "This session's provider is not running and no breakdown was recorded yet"
+    );
+    assert!(find(&rt, ASIDE_CONTEXT_ERROR_KEY).is_none());
+    assert!(
+        find(&rt, ASIDE_CONTEXT_RETRY_KEY).is_none(),
+        "unavailable breakdown omits useless Try again button"
+    );
+
+    // Starting a new turn refreshes an unavailable breakdown even before context_fill moves.
+    let mut updated = rt.state.model.open().snapshot().expect("snapshot").clone();
+    updated.turns.push(shaman_protocol::Turn {
+        id: shaman_protocol::TurnId::new(),
+        prompt_id: None,
+        compaction_requested: None,
+        agent: None,
+        status: shaman_protocol::TurnStatus::Active,
+        started_at: None,
+        last_output_at: None,
+        settled_at: None,
+        usage: None,
+        cost: None,
+        cost_basis: None,
+        cost_details: None,
+        model_shares: Vec::new(),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(updated))),
+    );
+    settle(&mut rt);
+    assert_eq!(
+        context_breakdown_requests(&mut replies).len(),
+        1,
+        "a new turn refreshes an unavailable breakdown automatically"
     );
 }

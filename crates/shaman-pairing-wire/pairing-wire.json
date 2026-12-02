@@ -1,5 +1,5 @@
 {
-  "protocol_version": 132,
+  "protocol_version": 133,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -2899,6 +2899,9 @@
           "items": {
             "$ref": "#/$defs/ContextPart"
           }
+        },
+        "recorded": {
+          "type": "boolean"
         }
       },
       "required": [

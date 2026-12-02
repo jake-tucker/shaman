@@ -48,6 +48,7 @@ fn cache_output(event: &ProviderEvent) -> Option<CacheOutput> {
         }
         ProviderEvent::CompactionCompleted { .. } => Some(CacheOutput::Compacted),
         ProviderEvent::ContextFill { .. }
+        | ProviderEvent::ContextBreakdown { .. }
         | ProviderEvent::ResumeStateChanged { .. }
         | ProviderEvent::TurnCompleted
         | ProviderEvent::TurnInterrupted

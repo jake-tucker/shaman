@@ -4460,8 +4460,8 @@ async fn compact_session(
     }
 }
 
-/// Asks a Session's Provider what occupies its context now. Nothing is
-/// stored: the answer describes the context only as it was when asked.
+/// Asks a Session's Provider what occupies its context now, or answers from
+/// the Session's last recorded breakdown while its Provider is not running.
 async fn context_breakdown(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<SessionId>,
@@ -4480,17 +4480,17 @@ async fn context_breakdown(
         Err(ContextBreakdownError::Unsupported) => session_error_response(
             StatusCode::CONFLICT,
             SessionErrorCode::ContextBreakdownUnsupported,
-            "This Session's Provider does not say what occupies its context",
+            "This session's provider does not say what occupies its context",
         ),
         Err(ContextBreakdownError::NotRunning) => session_error_response(
             StatusCode::CONFLICT,
             SessionErrorCode::ContextBreakdownUnavailable,
-            "This Session's Provider is not running; prompt the Session to start it",
+            "This session's provider is not running and no breakdown was recorded yet; prompt this session to measure it",
         ),
         Err(ContextBreakdownError::RidesAnotherSession) => session_error_response(
             StatusCode::CONFLICT,
             SessionErrorCode::ContextBreakdownUnavailable,
-            "This Subagent's context is held by its parent's Provider, which cannot single it out",
+            "This subagent's context is held by its parent's provider, which cannot single it out",
         ),
         Err(ContextBreakdownError::Failed(message)) => session_error_response(
             StatusCode::BAD_GATEWAY,

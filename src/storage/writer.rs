@@ -192,6 +192,14 @@ enum WriterCommand {
         state: StoredResumeState,
         durability: std_mpsc::SyncSender<Result<(), String>>,
     },
+    /// A Session's latest Context Breakdown — or `None` to clear it when a
+    /// Turn moves the Session onto another Model — landed after any save the
+    /// Session owed so its foreign key resolves. Best-effort.
+    SaveContextBreakdown {
+        save: Option<SessionSave>,
+        session_id: SessionId,
+        breakdown: Option<crate::protocol::ContextBreakdown>,
+    },
     /// A Sidekick's latest act on a Session that no change to that Session
     /// carries — every act on a Remote's Session among them.
     RecordSidekickAct(StoredSidekickAct),
@@ -534,6 +542,25 @@ impl Writer {
                     .land()
                     .and_then(|()| repository.save_resume_state(&state));
                 let _ = durability.send(result.map_err(|error| error.to_string()));
+            }
+            WriterCommand::SaveContextBreakdown {
+                save,
+                session_id,
+                breakdown,
+            } => {
+                self.hand_over(save);
+                let result = match breakdown.as_ref() {
+                    Some(breakdown) => self.land().and_then(|()| {
+                        repository.save_context_breakdown(session_id, Some(breakdown))
+                    }),
+                    None => repository.save_context_breakdown(session_id, None),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        %session_id,
+                        "could not save Session Context Breakdown: {error}"
+                    );
+                }
             }
             // Kept until it is written: it is tried at once, and again at
             // every idle flush until it lands.
@@ -1054,6 +1081,21 @@ impl StorageSink {
                 StorageError::WriterTask("writer stopped before confirming Resume State".to_owned())
             })?
             .map_err(StorageError::WriterTask)
+    }
+
+    /// Best-effort persistence (or clearing) of a Session's latest Context
+    /// Breakdown, ordered behind `save` where one is handed over.
+    pub(crate) fn save_context_breakdown(
+        &self,
+        save: Option<SessionSave>,
+        session_id: SessionId,
+        breakdown: Option<crate::protocol::ContextBreakdown>,
+    ) {
+        let _ = self.commands.send(WriterCommand::SaveContextBreakdown {
+            save,
+            session_id,
+            breakdown,
+        });
     }
 
     /// Deletes a Session's rows once `saves`, what every held Session owed

@@ -15,13 +15,13 @@ use crate::{
     model_catalog::RememberedProviderCatalog,
     protocol::{
         Activity, ActivityId, ActivityStatus, AgentId, AgentIdentity, AgentSelection,
-        AttachmentBinding, Author, Cost, CostBasis, FileChange, FileChangeDiffs, Message,
-        MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId, ModelOptionChoiceId,
-        ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook, Prompt, PromptCache,
-        PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal, ProviderId, Session,
-        SessionId, SessionRevision, SessionStandingInputs, SessionSummary, SessionTimestamp,
-        SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId, TurnStatus,
-        UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
+        AttachmentBinding, Author, ContextBreakdown, Cost, CostBasis, FileChange, FileChangeDiffs,
+        Message, MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId,
+        ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook,
+        Prompt, PromptCache, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal,
+        ProviderId, Session, SessionId, SessionRevision, SessionStandingInputs, SessionSummary,
+        SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId,
+        TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
     },
     provider::{ProviderResumeState, ProviderSubagentId},
 };
@@ -30,7 +30,8 @@ use super::{
     StorageError, StoredResumeState, StoredSidekickAct, StoredSubagentIdentity, StoredWorkspace,
     UnreadableStoredSession, WorkspacePresentation, WorkspaceProvenance, activities,
     file_change_diffs, landing_agent_selection, messages, model_catalog, onboarded, prompts,
-    provider_resume_states, provider_subagent_identities, sessions, sidekick_acts, turns,
+    provider_resume_states, provider_subagent_identities, session_context_breakdowns, sessions,
+    sidekick_acts, turns,
     unsaved::{SessionRows, UnsavedRows},
     workspaces,
 };
@@ -402,6 +403,36 @@ impl FileChangeDiffsRow {
 
     pub(super) fn into_diffs(self) -> Result<FileChangeDiffs, StorageError> {
         decode(&self.session_id, "File Change diffs", &self.payload)
+    }
+}
+
+#[derive(Insertable, Queryable, Selectable)]
+#[diesel(table_name = session_context_breakdowns)]
+pub(super) struct ContextBreakdownRow {
+    session_id: String,
+    pub(super) payload: String,
+}
+
+impl ContextBreakdownRow {
+    pub(super) fn from_breakdown(
+        session_id: SessionId,
+        breakdown: &ContextBreakdown,
+    ) -> Result<Self, StorageError> {
+        let mut stored = breakdown.clone();
+        stored.recorded = false;
+        Ok(Self {
+            session_id: session_id.to_string(),
+            payload: encode(session_id, "Context Breakdown", &stored)?,
+        })
+    }
+
+    /// Nothing for a payload this binary cannot read: a recorded Context
+    /// Breakdown is best-effort, and the Provider measures again on the next
+    /// Turn.
+    pub(super) fn into_breakdown(self) -> Option<ContextBreakdown> {
+        let mut breakdown: ContextBreakdown = serde_json::from_str(&self.payload).ok()?;
+        breakdown.recorded = false;
+        Some(breakdown)
     }
 }
 

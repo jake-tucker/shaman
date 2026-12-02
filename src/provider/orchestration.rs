@@ -1041,6 +1041,9 @@ impl SubagentRoutes {
             }
             return;
         }
+        if matches!(event, ProviderEvent::ContextBreakdown { .. }) {
+            return;
+        }
         let Some(mut route) = self.routes.remove(subagent) else {
             if let ProviderEvent::SubagentResumed {
                 subagent_id,
@@ -2377,14 +2380,16 @@ impl ProviderOrchestrator {
             .map_err(|_| anyhow::anyhow!("Session Provider actor stopped unexpectedly"))
     }
 
-    /// Asks `session_id`'s Provider what occupies its context now, refused
-    /// unless the Provider attributes context and runs for the Session, which
-    /// must own that conversation rather than ride an ancestor's.
+    /// Asks `session_id`'s Provider what occupies its context now, or answers
+    /// from the Session's last recorded breakdown when its Provider is not
+    /// running. Refused when the Provider attributes none of its context, when
+    /// the Session rides an ancestor's Provider, or when the Provider is not
+    /// running and no prior breakdown was recorded.
     pub(crate) async fn context_breakdown(
         &self,
         session_id: SessionId,
     ) -> Result<ContextBreakdown, ContextBreakdownError> {
-        if self.sessions.snapshot(session_id).is_none() {
+        if self.sessions.session(session_id).is_none() {
             return Err(ContextBreakdownError::SessionNotFound);
         }
         let attributes = self
@@ -2399,16 +2404,44 @@ impl ProviderOrchestrator {
             }
             _ => {}
         }
-        let commands = self
-            .actor_commands(session_id)
-            .ok_or(ContextBreakdownError::NotRunning)?;
-        let (response, received) = oneshot::channel();
-        commands
-            .send(ProviderCommand::ContextBreakdown { response })
-            .map_err(|_| ContextBreakdownError::NotRunning)?;
-        received
-            .await
-            .map_err(|_| ContextBreakdownError::NotRunning)?
+        let before_turn = self.sessions.latest_turn_id(session_id);
+        let live = match self.actor_commands(session_id) {
+            Some(commands) => {
+                let (response, received) = oneshot::channel();
+                match commands.send(ProviderCommand::ContextBreakdown { response }) {
+                    Ok(()) => received
+                        .await
+                        .unwrap_or(Err(ContextBreakdownError::NotRunning)),
+                    Err(_) => Err(ContextBreakdownError::NotRunning),
+                }
+            }
+            None => Err(ContextBreakdownError::NotRunning),
+        };
+        match live {
+            Ok(mut breakdown) => {
+                breakdown.recorded = false;
+                self.sessions
+                    .record_context_breakdown(session_id, before_turn, breakdown.clone());
+                Ok(breakdown)
+            }
+            Err(ContextBreakdownError::NotRunning) => {
+                match self.sessions.recorded_context_breakdown(session_id).await {
+                    Ok(Some(mut breakdown)) => {
+                        breakdown.recorded = true;
+                        Ok(breakdown)
+                    }
+                    Ok(None) => Err(ContextBreakdownError::NotRunning),
+                    Err(error) => {
+                        tracing::warn!(
+                            %session_id,
+                            "recorded Context Breakdown could not be read: {error}"
+                        );
+                        Err(ContextBreakdownError::NotRunning)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The command channel of the Provider actor that holds `session_id`'s
@@ -3537,13 +3570,23 @@ async fn run_provider_session(
                             // Provider states within the Turn that sent it.
                             ProviderEvent::PromptCacheRefreshed { .. } => {}
                             ProviderEvent::ContextFill { report } => {
-                                if let Some(turn_id) = report.turn_id.or_else(|| {
-                                    sessions.snapshot(session_id).and_then(|snapshot| {
-                                        snapshot.turns.last().map(|turn| turn.id)
-                                    })
-                                }) {
+                                if let Some(turn_id) = report
+                                    .turn_id
+                                    .or_else(|| sessions.latest_turn_id(session_id))
+                                {
                                     let _ = updates.apply(|| {
                                         sessions.report_context_fill(session_id, turn_id, report)
+                                    });
+                                }
+                            }
+                            ProviderEvent::ContextBreakdown { report } => {
+                                if let Some(turn_id) = report
+                                    .turn_id
+                                    .or_else(|| sessions.latest_turn_id(session_id))
+                                {
+                                    updates.apply(|| {
+                                        sessions
+                                            .report_context_breakdown(session_id, turn_id, report)
                                     });
                                 }
                             }
@@ -7721,6 +7764,10 @@ fn project_provider_event(
             ProviderEvent::ContextFill { report } => sessions
                 .report_context_fill(session_id, active.turn_id, report)
                 .map(|()| ProviderEventProjection::Continue),
+            ProviderEvent::ContextBreakdown { report } => {
+                sessions.report_context_breakdown(session_id, active.turn_id, report);
+                Ok(ProviderEventProjection::Continue)
+            }
             // The actor stores a revised Resume State for the owning Session
             // before anything projects, so none ever lands in a Turn.
             ProviderEvent::ResumeStateChanged { .. } => Ok(ProviderEventProjection::Continue),

@@ -147,6 +147,19 @@ async fn a_context_breakdown_that_reaches_no_server_says_why_it_failed() {
     assert!(says_why_it_was_not_sent(&reason), "{reason}");
 }
 
+#[test]
+fn an_unavailable_context_breakdown_maps_to_unavailable_not_failed() {
+    let error = anyhow::Error::new(shaman_protocol::SessionError {
+        code: shaman_protocol::SessionErrorCode::ContextBreakdownUnavailable,
+        message: "This session's provider is not running".to_owned(),
+        unreachable: None,
+    });
+    assert_eq!(
+        context_breakdown_refusal(&error),
+        ContextBreakdownRefusal::Unavailable("This session's provider is not running".to_owned())
+    );
+}
+
 #[tokio::test]
 async fn a_compaction_that_reaches_no_server_is_said_as_it_came() {
     let error = commands()

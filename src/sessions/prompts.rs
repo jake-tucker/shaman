@@ -673,6 +673,8 @@ impl SessionStore {
             session_id,
             SessionRecord {
                 context_fill_order: None,
+                context_breakdown_order: None,
+                context_breakdown: super::HeldContextBreakdown::Absent,
                 prompt_cache_write: None,
                 unstaged_declarations: Vec::new(),
                 lapse_rates: None,

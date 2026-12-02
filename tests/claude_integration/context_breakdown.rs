@@ -181,6 +181,7 @@ async fn a_running_session_breaks_its_context_down_by_source() {
                     ]
                 ),
             ],
+            recorded: false,
         }
     );
     session.server.shutdown().await.unwrap();
@@ -212,8 +213,57 @@ async fn a_refused_request_fails_with_the_providers_reason() {
 }
 
 #[tokio::test]
-async fn a_session_reopened_after_a_restart_has_no_provider_to_ask_until_it_works_again() {
+async fn a_session_reopened_after_a_restart_answers_from_its_recorded_breakdown() {
     let claude = fixture(&response(USAGE));
+    let session = Session::settled(&claude).await;
+    let id = session.id;
+    // Wait until the post-turn `get_context_usage` has landed; Claude emits
+    // ContextBreakdown ahead of ContextFill from that same reply.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if session
+            .client
+            .read_session(id)
+            .await
+            .unwrap()
+            .session
+            .context_fill
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-turn context measurement did not land"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session.server.shutdown().await.unwrap();
+    let (server, client) = hosting_runtime(
+        ClaudeRuntime::new(claude.executable()),
+        "claude-context-breakdown",
+        session.state.path(),
+    )
+    .await;
+
+    let breakdown = client
+        .context_breakdown(id)
+        .await
+        .expect("reopened Session answers from its recorded breakdown");
+
+    assert!(breakdown.recorded, "reopened answer is marked recorded");
+    assert_eq!(breakdown.fill.occupied_tokens, 9486);
+    assert_eq!(breakdown.fill.capacity_tokens, Some(1000000));
+    assert_eq!(breakdown.reserved_tokens, Some(33000));
+    assert_eq!(breakdown.parts.len(), 8);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_reopened_with_no_recorded_breakdown_is_unavailable_until_it_works_again() {
+    let claude = fixture(
+        r#"emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$request_id"'","error":"context usage is unavailable"}}'"#,
+    );
     let session = Session::settled(&claude).await;
     let id = session.id;
     session.server.shutdown().await.unwrap();
@@ -227,7 +277,7 @@ async fn a_session_reopened_after_a_restart_has_no_provider_to_ask_until_it_work
     let refused = client
         .context_breakdown(id)
         .await
-        .expect_err("no CLI runs for the Session yet");
+        .expect_err("no CLI runs and no breakdown was recorded");
 
     assert_eq!(
         refusal(&refused),

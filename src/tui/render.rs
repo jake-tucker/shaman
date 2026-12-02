@@ -1879,6 +1879,17 @@ fn render_context_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, t
                 theme.text.subdued,
             )])
             .collect(),
+        ContextOverlayView::Unavailable { reason, fill } => {
+            let width = usize::from(main.width.saturating_sub(4).min(72).saturating_sub(2));
+            fill.map(|fill| Line::styled(fill, theme.text.primary.add_modifier(Modifier::BOLD)))
+                .into_iter()
+                .chain(wrapped_lines(
+                    reason,
+                    u16::try_from(width).unwrap_or(u16::MAX),
+                    theme.text.subdued,
+                ))
+                .collect()
+        }
         ContextOverlayView::Rows(rows) => {
             let width = usize::from(main.width.saturating_sub(4).min(72).saturating_sub(2));
             rows.iter()
@@ -1923,6 +1934,7 @@ fn context_row_line(row: &ContextRow, width: usize, theme: &Theme) -> Line<'stat
             truncate_to_width(text, width),
             theme.text.primary.add_modifier(Modifier::BOLD),
         ),
+        ContextRow::Note(text) => Line::styled(truncate_to_width(text, width), theme.text.subdued),
         ContextRow::Blank => Line::default(),
         ContextRow::Part {
             label,

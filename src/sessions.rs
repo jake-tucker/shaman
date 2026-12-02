@@ -306,8 +306,21 @@ struct SessionStoreState {
     stopped_messages: message_pictures::StoppedMessages,
 }
 
+/// A Session's recorded Context Breakdown as held in memory: unloaded until
+/// first read from storage, held once recorded in this process, or explicitly
+/// absent for a fresh Session or one whose Model changed.
+#[derive(Clone, Debug, Default)]
+enum HeldContextBreakdown {
+    #[default]
+    Unloaded,
+    Recorded(crate::protocol::ContextBreakdown),
+    Absent,
+}
+
 struct SessionRecord {
     context_fill_order: Option<(TurnId, u64)>,
+    context_breakdown_order: Option<(TurnId, u64)>,
+    context_breakdown: HeldContextBreakdown,
     /// What the Turn at work has written of the Session's Prompt Cache, held
     /// until it settles. Never stored: no Turn outlives its process.
     prompt_cache_write: Option<prompt_cache::StagedWrite>,

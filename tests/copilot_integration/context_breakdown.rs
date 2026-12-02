@@ -4,11 +4,12 @@
 use std::time::Duration;
 
 use crate::copilot_integration::support::{
-    ScriptedCopilot, conversation_arms, opened_session_on, send_arm, settled_session,
+    ScriptedCopilot, conversation_arms, hosting, opened_session_on, send_arm, settled_session,
 };
 use shaman::{
     protocol::{
-        ContextBreakdown, ContextFill, ContextPart, ContextSource, SessionError, SessionErrorCode,
+        ContextBreakdown, ContextFill, ContextPart, ContextSource, CreateSessionRequest,
+        ExecutionDirectory, InitialPrompt, PromptId, SessionError, SessionErrorCode,
     },
     provider::CopilotRuntime,
 };
@@ -99,6 +100,7 @@ async fn a_running_session_breaks_its_context_down_against_its_token_limit() {
             // The attribution's buffer is measured against that default, so none is known.
             reserved_tokens: None,
             parts: parts(),
+            recorded: false,
         }
     );
     opened.server.shutdown().await.unwrap();
@@ -180,4 +182,63 @@ async fn a_cli_that_never_answers_fails_once_the_request_times_out() {
     );
     assert!(format!("{refused:#}").contains("timed out"), "{refused:#}");
     opened.server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_reopened_after_a_restart_answers_from_its_recorded_breakdown() {
+    let copilot = fixture_playing(MEASURED_TURN, &attribution_arm(ATTRIBUTION));
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (server, client) =
+        hosting(&copilot, "copilot-context-breakdown-restart", state.path()).await;
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Measure context".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .await
+        .unwrap();
+    let session_id = created.session.id;
+    settled_session(&client, session_id, 0).await;
+
+    // Wait for the automatic post-turn `getContextAttribution` to be served
+    // and recorded before shutting down (without making a live `/context` call).
+    copilot
+        .wait_for_request("session.metadata.getContextAttribution")
+        .await;
+    // Give the server's actor loop a moment to process the reply before shutdown.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.shutdown().await.unwrap();
+
+    let (restarted, restarted_client) =
+        hosting(&copilot, "copilot-context-breakdown-restart", state.path()).await;
+    let breakdown = restarted_client
+        .context_breakdown(session_id)
+        .await
+        .expect("reopened Copilot Session answers from its recorded breakdown");
+
+    assert_eq!(
+        breakdown,
+        ContextBreakdown {
+            fill: ContextFill {
+                occupied_tokens: 20500,
+                capacity_tokens: Some(200000),
+            },
+            reserved_tokens: None,
+            parts: parts(),
+            recorded: true,
+        }
+    );
+    restarted.shutdown().await.unwrap();
 }

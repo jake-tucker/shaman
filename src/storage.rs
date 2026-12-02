@@ -47,13 +47,13 @@ pub(crate) use writer::{
 };
 
 use rows::{
-    ActivityRow, FileChangeDiffsRow, LandingAgentSelectionRow, MessageRow, ModelCatalogRow,
-    MovedPayload, OnboardedRow, PromptRow, ProviderResumeStateRow, ProviderSubagentIdentityRow,
-    SessionRow, SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
+    ActivityRow, ContextBreakdownRow, FileChangeDiffsRow, LandingAgentSelectionRow, MessageRow,
+    ModelCatalogRow, MovedPayload, OnboardedRow, PromptRow, ProviderResumeStateRow,
+    ProviderSubagentIdentityRow, SessionRow, SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261128000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261202000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -212,6 +212,13 @@ diesel::table! {
 diesel::table! {
     file_change_diffs (activity_id) {
         activity_id -> Text,
+        session_id -> Text,
+        payload -> Text,
+    }
+}
+
+diesel::table! {
+    session_context_breakdowns (session_id) {
         session_id -> Text,
         payload -> Text,
     }
@@ -588,6 +595,27 @@ impl StorageRepository {
                 .optional()
                 .map_err(|error| StorageError::Read(error.to_string()))?;
             row.map(FileChangeDiffsRow::into_diffs).transpose()
+        })
+        .await
+    }
+
+    /// The latest Context Breakdown storage holds for `session_id`, where it
+    /// holds one. An unreadable payload is treated as absent rather than a
+    /// storage failure, since a breakdown is best-effort telemetry.
+    pub(crate) async fn context_breakdown(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<crate::protocol::ContextBreakdown>, StorageError> {
+        let path = self.database_path.clone();
+        on_blocking_task("read Context Breakdown", move || {
+            let mut connection = connect(&path)?;
+            let row = session_context_breakdowns::table
+                .filter(session_context_breakdowns::session_id.eq(session_id.to_string()))
+                .select(ContextBreakdownRow::as_select())
+                .first::<ContextBreakdownRow>(&mut connection)
+                .optional()
+                .map_err(|error| StorageError::Read(error.to_string()))?;
+            Ok(row.and_then(ContextBreakdownRow::into_breakdown))
         })
         .await
     }
@@ -1220,6 +1248,41 @@ impl StorageRepository {
                 session_id,
                 message: error.to_string(),
             })?;
+        Ok(())
+    }
+
+    fn save_context_breakdown(
+        &self,
+        session_id: SessionId,
+        breakdown: Option<&crate::protocol::ContextBreakdown>,
+    ) -> Result<(), StorageError> {
+        let mut connection = connect(&self.database_path)?;
+        match breakdown {
+            Some(breakdown) => {
+                let row = ContextBreakdownRow::from_breakdown(session_id, breakdown)?;
+                diesel::insert_into(session_context_breakdowns::table)
+                    .values(&row)
+                    .on_conflict(session_context_breakdowns::session_id)
+                    .do_update()
+                    .set(session_context_breakdowns::payload.eq(&row.payload))
+                    .execute(&mut connection)
+                    .map_err(|error| StorageError::Write {
+                        session_id,
+                        message: error.to_string(),
+                    })?;
+            }
+            None => {
+                diesel::delete(
+                    session_context_breakdowns::table
+                        .filter(session_context_breakdowns::session_id.eq(session_id.to_string())),
+                )
+                .execute(&mut connection)
+                .map_err(|error| StorageError::Write {
+                    session_id,
+                    message: error.to_string(),
+                })?;
+            }
+        }
         Ok(())
     }
 }

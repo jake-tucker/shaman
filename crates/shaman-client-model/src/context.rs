@@ -18,11 +18,20 @@ pub const NAMED_ITEMS: usize = 5;
 /// What the Context Breakdown says while awaiting the Provider's answer.
 pub const READING_TEXT: &str = "Asking the provider what fills this session's context…";
 
+/// Caption shown when a Context Breakdown was answered from the Session's last
+/// recorded breakdown while its Provider is not running.
+pub const RECORDED_TEXT: &str = "Last measured · provider not running";
+
 /// Why a Session's Provider gave no Context Breakdown, as the surface explains it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContextBreakdownRefusal {
     /// The Provider attributes none of its context.
     Unsupported,
+    /// The breakdown is not available right now (e.g. the Provider is not
+    /// running and no prior breakdown was recorded, or a Subagent rides its
+    /// parent's Provider). Shown beside the Session's Context Fill rather than
+    /// as an error.
+    Unavailable(String),
     /// The request failed, for the reason given.
     Failed(String),
 }
@@ -32,6 +41,8 @@ pub enum ContextBreakdownRefusal {
 pub enum ContextRow {
     /// The occupancy the breakdown divides, against its window where known.
     Fill(String),
+    /// A muted note beneath the fill (e.g. that the breakdown is recorded).
+    Note(&'static str),
     Blank,
     /// A source's share, with its percentage of the window where known.
     Part {
@@ -59,6 +70,10 @@ pub enum ContextBreakdownView<'a> {
     Rows(Vec<ContextRow>),
     Unsupported {
         provider: Option<&'a str>,
+        fill: Option<String>,
+    },
+    Unavailable {
+        reason: &'a str,
         fill: Option<String>,
     },
     Failed(&'a str),
@@ -168,6 +183,12 @@ impl<Id: Copy + Eq> ContextBreakdownDialog<Id> {
                     fill: self.fill.map(|fill| fill_text(fill, fill.capacity_tokens)),
                 }
             }
+            DialogState::Refused(ContextBreakdownRefusal::Unavailable(reason)) => {
+                ContextBreakdownView::Unavailable {
+                    reason,
+                    fill: self.fill.map(|fill| fill_text(fill, fill.capacity_tokens)),
+                }
+            }
             DialogState::Refused(ContextBreakdownRefusal::Failed(message)) => {
                 ContextBreakdownView::Failed(message)
             }
@@ -181,10 +202,11 @@ impl<Id: Copy + Eq> ContextBreakdownDialog<Id> {
 pub fn rows(breakdown: &ContextBreakdown) -> Vec<ContextRow> {
     let summary = breakdown_summary(breakdown);
     let capacity = window(breakdown.fill.capacity_tokens);
-    let mut rows = vec![
-        ContextRow::Fill(fill_text(breakdown.fill, capacity)),
-        ContextRow::Blank,
-    ];
+    let mut rows = vec![ContextRow::Fill(fill_text(breakdown.fill, capacity))];
+    if breakdown.recorded {
+        rows.push(ContextRow::Note(RECORDED_TEXT));
+    }
+    rows.push(ContextRow::Blank);
     for part in summary.parts {
         rows.push(ContextRow::Part {
             label: part.label,
@@ -321,6 +343,9 @@ pub struct ContextBreakdownSummary {
     pub free_tokens: Option<u64>,
     pub parts: Vec<ContextBreakdownPart>,
     pub capacities: Vec<ContextBreakdownCapacity>,
+    /// True when the breakdown came from the Session's last recorded snapshot
+    /// while its Provider was not running.
+    pub recorded: bool,
 }
 
 /// Builds a [`ContextBreakdownSummary`] from a Provider's [`ContextBreakdown`].
@@ -382,6 +407,7 @@ pub fn breakdown_summary(breakdown: &ContextBreakdown) -> ContextBreakdownSummar
         free_tokens,
         parts,
         capacities,
+        recorded: breakdown.recorded,
     }
 }
 
@@ -776,6 +802,7 @@ mod tests {
                 },
             ],
             reserved_tokens: Some(30_000),
+            recorded: false,
         };
         let rows = rows(&breakdown);
         assert_eq!(
@@ -841,6 +868,7 @@ mod tests {
             },
             parts: vec![],
             reserved_tokens: None,
+            recorded: false,
         };
         assert_eq!(
             rows(&breakdown),
@@ -958,6 +986,7 @@ mod tests {
                 },
             ],
             reserved_tokens: Some(33_000),
+            recorded: false,
         };
         let summary = breakdown_summary(&breakdown);
         assert_eq!(summary.total_text, "54.2K / 200K");
@@ -1062,5 +1091,59 @@ mod tests {
         let cost = sparse.cost.unwrap();
         assert_eq!(cost.compact, "$0.00");
         assert_eq!(cost.tooltip, "Session cost $0.00");
+    }
+
+    #[test]
+    fn recorded_breakdown_emits_note_row_and_marks_summary() {
+        let breakdown = ContextBreakdown {
+            fill: ContextFill {
+                occupied_tokens: 40_000,
+                capacity_tokens: Some(100_000),
+            },
+            parts: vec![ContextPart {
+                source: ContextSource::Messages,
+                tokens: 40_000,
+                items: Vec::new(),
+            }],
+            reserved_tokens: None,
+            recorded: true,
+        };
+        let rendered = rows(&breakdown);
+        assert_eq!(
+            rendered[..3],
+            [
+                ContextRow::Fill("40K of 100K tokens (40%)".to_owned()),
+                ContextRow::Note(RECORDED_TEXT),
+                ContextRow::Blank,
+            ]
+        );
+        assert!(breakdown_summary(&breakdown).recorded);
+    }
+
+    #[test]
+    fn dialog_shows_unavailable_reason_beside_persisted_fill() {
+        let mut dialog = ContextBreakdownDialog::<u64>::default();
+        dialog.open(
+            None,
+            1,
+            Some(ContextFill {
+                occupied_tokens: 18_400,
+                capacity_tokens: Some(128_000),
+            }),
+            Some("Claude".to_owned()),
+        );
+        assert!(dialog.receive(
+            1,
+            Err(ContextBreakdownRefusal::Unavailable(
+                "provider not running".to_owned(),
+            )),
+        ));
+        assert_eq!(
+            dialog.view(),
+            ContextBreakdownView::Unavailable {
+                reason: "provider not running",
+                fill: Some("18.4K of 128K tokens (14%)".to_owned()),
+            }
+        );
     }
 }
