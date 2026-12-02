@@ -12,16 +12,20 @@ use super::removal;
 use super::*;
 use crate::fixtures;
 use crate::run::Desktop;
-use crate::run::own::{OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest};
+use crate::run::own::{
+    CatalogRead, OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest,
+};
 use crate::settings::{
-    FOOT_NOTE, SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_HEADER_KEY, SETTINGS_SHEET_KEY,
-    SETTINGS_TABS_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_WIDTH, SettingsTab, tab_key,
+    FOOT_NOTE, SETTINGS_CLOSE_KEY, SETTINGS_FOOT_KEY, SETTINGS_FOOT_NOTE_KEY, SETTINGS_HEADER_KEY,
+    SETTINGS_SHEET_KEY, SETTINGS_TABS_KEY, SETTINGS_TITLE_KEY, SHEET_MAX_WIDTH, SettingsTab,
+    tab_key,
 };
 use crate::testing::{
     Opening, answered_with_onboarding, asked, element, find, hand, hand_own, land, press, rect,
     running, server, settings_as, text_of, within,
 };
 use crate::window::Window;
+use shaman_client_model::commands::SemanticCommandId;
 
 const BARE: Mods = Mods {
     shift: false,
@@ -132,7 +136,7 @@ fn the_header_switches_between_general_at_680_and_providers_at_900_by_640() {
     );
     assert_eq!(element(&rt, SETTINGS_TABS_KEY).role, "tablist");
     assert_eq!(rect(&rt, SETTINGS_SHEET_KEY).w, SHEET_MAX_WIDTH);
-    assert_eq!(text_of(&rt, FOOT_NOTE_KEY), FOOT_NOTE);
+    assert_eq!(text_of(&rt, SETTINGS_FOOT_NOTE_KEY), FOOT_NOTE);
     assert_eq!(
         FOOT_NOTE,
         "Serving, workspace roots, and derivation settings are changed in the TUI."
@@ -335,7 +339,14 @@ fn availability_reads_in_plain_text_and_rechecks_on_asking() {
             result: Ok(()),
         }),
     );
-    read_asked(&mut replies);
+    let request_id = read_asked(&mut replies);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
     assert_eq!(text_of(&rt, RECHECK_ALL_KEY), RECHECK_AVAILABILITY);
 
     // Checking for updates reads what the ACP Registry offers now, then the Providers again; a failure says so.
@@ -355,7 +366,7 @@ fn availability_reads_in_plain_text_and_rechecks_on_asking() {
         }),
     );
     assert_eq!(
-        text_of(&rt, FOOT_NOTE_KEY),
+        text_of(&rt, SETTINGS_FOOT_NOTE_KEY),
         "Couldn't check for updates. The ACP registry could not be reached."
     );
 }
@@ -400,7 +411,7 @@ fn enablement_and_approval_posture_change_through_settings_and_spring_back_on_fa
 
     // The fixtures allow Goose everything, so its posture shows "Reset", which takes the pin out.
     let permissions = AcpProviderSetting::Permissions.name();
-    press(&mut rt, &posture_choice_key(permissions, 1));
+    press(&mut rt, &setting_choice_key(permissions, 1));
     press(&mut rt, &setting_reset_key(permissions));
     assert_eq!(
         mutations(&asked(&mut replies))
@@ -419,7 +430,7 @@ fn enablement_and_approval_posture_change_through_settings_and_spring_back_on_fa
         ]
     );
     assert_eq!(
-        text_of(&rt, &posture_spelling_key(permissions, 2)),
+        text_of(&rt, &setting_spelling_key(permissions, 2)),
         "allowAll"
     );
 
@@ -427,7 +438,7 @@ fn enablement_and_approval_posture_change_through_settings_and_spring_back_on_fa
     select(&mut rt, "codex");
     press(
         &mut rt,
-        &posture_choice_key("provider.codex.approvalPolicy", 0),
+        &setting_choice_key("provider.codex.approvalPolicy", 0),
     );
     assert_eq!(
         mutations(&asked(&mut replies))
@@ -457,7 +468,7 @@ fn approval_posture_choices_stack_onto_two_lines_below_the_two_column_floor() {
     let (mut rt, mut replies) = attached();
     on_providers(&mut rt, &mut replies);
     select(&mut rt, "copilot");
-    let key = posture_choice_key("provider.copilot.permissions", 0);
+    let key = setting_choice_key("provider.copilot.permissions", 0);
     let wide = rect(&rt, &key);
     assert!(
         rect(&rt, LIST_PANE_KEY).right() <= rect(&rt, DETAIL_KEY).x + 0.5,
@@ -498,7 +509,9 @@ fn removal_confirms_in_a_dialog_that_says_what_stays_and_surfaces_a_conflict_inl
     let notes = text_of(&rt, removal::NOTES_KEY);
     assert!(notes.contains(REMOVAL_KEEPS_SESSIONS), "{notes:?}");
     assert!(
-        notes.contains("Shaman then runs it from the binary detected on this machine."),
+        notes.contains(
+            "Once it's removed, Shaman runs it from the binary detected on this machine."
+        ),
         "{notes:?}"
     );
 
@@ -658,6 +671,12 @@ fn the_providers_are_read_again_as_the_server_pushes_settings_or_its_catalog_whi
         &mut rt,
         server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
     );
+    land(
+        &mut rt,
+        server(ManagedEvent::ModelCatalog(ModelCatalog {
+            providers: Vec::new(),
+        })),
+    );
     assert!(
         providers_requests(&asked(&mut replies)).is_empty(),
         "a read in flight is not asked twice"
@@ -674,9 +693,213 @@ fn the_providers_are_read_again_as_the_server_pushes_settings_or_its_catalog_whi
         }),
     );
     assert!(find(&rt, &row_key(&ProviderId::new("goose"))).is_none());
-    land(
+    // What was pushed while it ran is read once, as it answers.
+    let owed = read_asked(&mut replies);
+    hand_own(
         &mut rt,
-        server(ManagedEvent::SettingsSnapshot(SettingsSnapshot::default())),
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: owed,
+            result: Err(ProviderFailure {
+                kind: None,
+                message: crate::run::own::NOT_ANSWERING.to_owned(),
+            }),
+        }),
     );
-    read_asked(&mut replies);
+    assert!(
+        providers_requests(&asked(&mut replies)).is_empty(),
+        "nothing more was owed"
+    );
+    assert_eq!(
+        text_of(&rt, REFRESH_FAILED_KEY),
+        "Couldn't refresh providers. Shaman's server isn't answering."
+    );
+    assert!(
+        find(&rt, &row_key(&ProviderId::new("codex"))).is_some(),
+        "the list last read stays"
+    );
+}
+
+#[test]
+fn approval_posture_choices_are_one_tab_stop_the_arrows_and_space_choose_among() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "copilot");
+    let setting = "provider.copilot.permissions";
+    // The fixtures leave Copilot at its default, `auto`, which holds the group's one Tab stop.
+    rt.update(move |_, tx| tx.focus(setting_choice_key(setting, 1), true));
+    settled(&mut rt);
+    let key = |rt: &mut Runtime<Window>, key| {
+        rt.key(KeyEvent { key, mods: BARE });
+        settled(rt);
+    };
+    key(&mut rt, Key::Down);
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused && !element.exiting)
+        .and_then(|element| element.key);
+    assert_eq!(focused, Some(setting_choice_key(setting, 2)));
+    // As a radio group does, the arrows choose as they move.
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, change)| change)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCopilotPermissions {
+            value: Some(shaman_protocol::CopilotPermissions::AllowAll),
+        }]
+    );
+    // Space chooses the choice in focus.
+    rt.update(move |_, tx| tx.focus(setting_choice_key(setting, 0), true));
+    settled(&mut rt);
+    let _ = asked(&mut replies);
+    key(&mut rt, Key::Text(" ".to_owned()));
+    assert_eq!(
+        mutations(&asked(&mut replies))
+            .into_iter()
+            .map(|(_, change)| change)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCopilotPermissions {
+            value: Some(shaman_protocol::CopilotPermissions::Ask),
+        }]
+    );
+}
+
+#[test]
+fn an_enablement_and_a_posture_change_in_flight_each_keep_their_own_answer() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "goose");
+    press(&mut rt, ENABLE_KEY);
+    press(
+        &mut rt,
+        &setting_choice_key(AcpProviderSetting::Permissions.name(), 0),
+    );
+    let changes = mutations(&asked(&mut replies));
+    assert_eq!(changes.len(), 2);
+    hand(
+        &mut rt,
+        RuntimeEvent::SettingMutationFailed {
+            request_id: changes[0].0,
+            error: "refused".to_owned(),
+        },
+    );
+    assert_eq!(
+        text_of(&rt, ERROR_KEY),
+        crate::settings::SAVE_FAILED_MESSAGE,
+        "the Enablement's failure is said though a posture change followed it"
+    );
+    assert_eq!(
+        text_of(&rt, &badge_key(&ProviderId::new("goose"))),
+        "Manual"
+    );
+}
+
+#[test]
+fn the_providers_commands_run_what_their_controls_do() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "codex");
+    let run = |rt: &mut Runtime<Window>, command| {
+        rt.update(move |window, tx| {
+            assert!(window.run_settings_command(command, tx), "{command:?}");
+        });
+        rt.frame(0.0);
+    };
+    run(&mut rt, SemanticCommandId::SettingsProvidersRecheck);
+    run(&mut rt, SemanticCommandId::SettingsProvidersCheckUpdates);
+    run(&mut rt, SemanticCommandId::SettingsProviderToggle);
+    let asks = asked(&mut replies);
+    assert!(matches!(
+        providers_requests(&asks).as_slice(),
+        [
+            ProvidersRequest::RecheckAvailability { .. },
+            ProvidersRequest::CheckForUpdates { .. }
+        ]
+    ));
+    assert_eq!(
+        mutations(&asks)
+            .into_iter()
+            .map(|(_, change)| change)
+            .collect::<Vec<_>>(),
+        [SettingMutation::ProviderCodexEnabled { value: Some(false) }]
+    );
+    rt.update(|window, tx| {
+        assert!(
+            !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx),
+            "no subview to leave"
+        );
+    });
+}
+
+#[test]
+fn edit_configuration_opens_the_manual_form_on_the_provider_it_edits() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "goose");
+    press_in_detail(&mut rt, EDIT_KEY);
+    assert_eq!(
+        rt.state.settings.providers.subview,
+        ProvidersSubview::ManualForm {
+            editing: Some(ProviderId::new("goose"))
+        }
+    );
+    assert_eq!(text_of(&rt, SETTINGS_TITLE_KEY), "Edit manual ACP provider");
+}
+
+#[test]
+fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_nothing_changed() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "opencode");
+    press(&mut rt, CHECK_UPDATES_KEY);
+    let request_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::CheckForUpdates { request_id }] => *request_id,
+        other => panic!("one check for updates is asked: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::UpdatesChecked {
+            request_id,
+            result: Ok(CatalogRead::Stale),
+        }),
+    );
+    assert_eq!(
+        text_of(&rt, SETTINGS_FOOT_NOTE_KEY),
+        provider_management::updates_checked_words(true).unwrap()
+    );
+    let read = read_asked(&mut replies);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: read,
+            result: Ok(fixtures::provider_inventory()),
+        }),
+    );
+
+    press(&mut rt, UPDATE_BUTTON_KEY);
+    let request_id = match providers_requests(&asked(&mut replies)).as_slice() {
+        [ProvidersRequest::Update { request_id, .. }] => *request_id,
+        other => panic!("opencode is updated: {other:?}"),
+    };
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Updated {
+            request_id,
+            provider: ProviderId::new("opencode"),
+            result: Ok(RegistryUpdate {
+                install: RegistryInstall {
+                    id: ProviderId::new("opencode"),
+                    name: "OpenCode".to_owned(),
+                    version: "1.4.2".to_owned(),
+                    channel: AcpChannel::Npx,
+                    checksum_verified: None,
+                    update_available: None,
+                },
+                changed: false,
+                draining_sessions: 0,
+            }),
+        }),
+    );
+    assert_eq!(text_of(&rt, NOTICE_KEY), "Already up to date at v1.4.2.");
 }

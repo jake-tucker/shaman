@@ -17,6 +17,10 @@
 //! The ACP Registry browser and the form defining an ACP Provider by hand open inside the sheet as a
 //! [`ProvidersSubview`], under a `← Providers` breadcrumb that `Esc` steps back from before it closes the sheet; what
 //! each draws is [`subview_body`]'s.
+//!
+//! What a reader does here that a key or a plugin may ask too runs through a semantic command
+//! ([`Window::run_providers_command`]): turning the Provider in focus on or off, the two checks, and stepping back out
+//! of a subview.
 
 use std::collections::HashMap;
 
@@ -25,21 +29,27 @@ use rune::{
     row, text,
 };
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Spinner, Switch};
+use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::provider_management::{
     self, AvailabilityTone, ProviderGroup, ProvidersListed,
 };
+use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::{
-    AcpPermissions, ProviderId, ProviderInventory, ProviderInventoryEntry, ProviderKind,
-    ProviderSource,
-    settings::{AcpProviderSetting, SettingDescriptor, SettingValues, provider_settings},
+    AcpPermissions, EffectiveSettings, ProviderId, ProviderInventory, ProviderInventoryEntry,
+    ProviderKind, ProviderSource, SettingMutation,
+    settings::{AcpProviderSetting, SettingDescriptor, SettingValues},
 };
 
-use super::{SAVE_FAILED_MESSAGE, choice_words};
+use super::{
+    FOOTER_HEIGHT, HEADER_HEIGHT, SAVE_FAILED_MESSAGE, SETTINGS_FOOT_NOTE_KEY, choice_words,
+};
 use crate::chords::{ListStep, list_step};
 use crate::composer::bare;
 use crate::icons;
 use crate::run::Ask;
-use crate::run::own::{OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest};
+use crate::run::own::{
+    CatalogRead, OwnAnswer, OwnRequest, ProviderFailure, ProvidersAnswer, ProvidersRequest,
+};
 use crate::window::Window;
 
 pub(crate) mod removal;
@@ -56,11 +66,6 @@ pub(crate) const TWO_COLUMN_FLOOR: f32 = 640.0;
 
 /// The list pane's width beside the detail.
 pub(crate) const LIST_PANE_WIDTH: f32 = 276.0;
-
-/// The sheet's header and footer heights, fixed so the body between them has a height of its own to bound its
-/// scroll viewports by.
-pub(crate) const HEADER_HEIGHT: f32 = 52.0;
-pub(crate) const FOOTER_HEIGHT: f32 = 48.0;
 
 /// The height the pinned add actions take beneath the list: one above the other beside the detail, side by side
 /// where the list stacks over it.
@@ -106,7 +111,7 @@ pub(crate) const POSTURE_KEY: &str = "settings-provider-posture";
 pub(crate) const EDIT_KEY: &str = "settings-provider-edit";
 pub(crate) const REMOVE_KEY: &str = "settings-provider-remove";
 pub(crate) const ERROR_KEY: &str = "settings-provider-error";
-pub(crate) const FOOT_NOTE_KEY: &str = "settings-foot-note";
+pub(crate) const REFRESH_FAILED_KEY: &str = "settings-providers-refresh-failed";
 pub(crate) const CHECK_UPDATES_KEY: &str = "settings-check-updates";
 pub(crate) const RECHECK_ALL_KEY: &str = "settings-recheck";
 pub(crate) const SUBVIEW_KEY: &str = "settings-providers-subview";
@@ -134,9 +139,9 @@ pub(crate) fn dot_key(provider: &ProviderId) -> String {
     format!("settings-provider-dot-{provider}")
 }
 
-/// Element key of one Approval Posture choice: `setting` names the Setting the choices are of.
-pub(crate) fn posture_choice_key(setting: &str, choice_index: usize) -> String {
-    format!("settings-provider-posture-{setting}-{choice_index}")
+/// Element key of one choice of a Provider Setting: `setting` names the Setting the choices are of.
+pub(crate) fn setting_choice_key(setting: &str, choice_index: usize) -> String {
+    format!("settings-provider-choice-{setting}-{choice_index}")
 }
 
 /// Element key of a Provider Setting's "Reset".
@@ -145,7 +150,7 @@ pub(crate) fn setting_reset_key(setting: &str) -> String {
 }
 
 /// Element key of a Provider Setting's spelling beside one choice.
-pub(crate) fn posture_spelling_key(setting: &str, choice_index: usize) -> String {
+pub(crate) fn setting_spelling_key(setting: &str, choice_index: usize) -> String {
     format!("settings-provider-spelling-{setting}-{choice_index}")
 }
 
@@ -179,6 +184,22 @@ enum PendingChange {
     Permissions(AcpPermissions),
 }
 
+/// Which of a Provider's Settings a change in flight is of, so a change of one leaves another's in flight alone.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum PendingSetting {
+    Enabled,
+    Permissions,
+}
+
+impl PendingChange {
+    fn setting(self) -> PendingSetting {
+        match self {
+            Self::Enabled(_) => PendingSetting::Enabled,
+            Self::Permissions(_) => PendingSetting::Permissions,
+        }
+    }
+}
+
 /// The removal confirmation while open.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RemovalDialog {
@@ -191,25 +212,37 @@ pub(crate) struct RemovalDialog {
     pub(crate) failure: Option<ProviderFailure>,
 }
 
+/// What the footer says in place of its note, after a check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FootNotice {
+    /// A check that went through, with something to say of it.
+    Note(String),
+    /// A check that failed.
+    Failure(String),
+}
+
 /// What the window holds of the Providers tab.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvidersView {
     inventory: Option<ProviderInventory>,
     /// The read in flight, while one is.
     reading: Option<u64>,
+    /// Whether another read is owed once the one in flight answers: something the Server pushed, or an act's
+    /// answer, landed while it ran. Never more than one read is in flight and one owed.
+    read_owed: bool,
     read_failure: Option<String>,
     selected: Option<ProviderId>,
     pub(crate) subview: ProvidersSubview,
     checking_updates: Option<u64>,
     rechecking: Option<u64>,
-    /// Why the footer's last check failed.
-    foot_failure: Option<String>,
+    foot_notice: Option<FootNotice>,
     updating: Option<(u64, ProviderId)>,
     /// A note left on one Provider by the last change made to it: what draining it left, or why it failed.
     notice: Option<(ProviderId, String)>,
     pub(crate) removal: Option<RemovalDialog>,
-    /// Setting changes in flight, by the Setting request each awaits, and the Provider whose last one failed.
-    pending: HashMap<ProviderId, (u64, PendingChange)>,
+    /// Setting changes in flight, by Provider and Setting, each with the Setting request it awaits; and the Provider
+    /// whose last change failed.
+    pending: HashMap<(ProviderId, PendingSetting), (u64, PendingChange)>,
     failed: Option<ProviderId>,
     next_request_id: u64,
 }
@@ -219,12 +252,13 @@ impl Default for ProvidersView {
         Self {
             inventory: None,
             reading: None,
+            read_owed: false,
             read_failure: None,
             selected: None,
             subview: ProvidersSubview::Detail,
             checking_updates: None,
             rechecking: None,
-            foot_failure: None,
+            foot_notice: None,
             updating: None,
             notice: None,
             removal: None,
@@ -242,6 +276,18 @@ impl ProvidersView {
         id
     }
 
+    /// The read of the Providers to ask now: one, where none is in flight, and else none, the one in flight owing
+    /// another as it answers.
+    fn begin_read(&mut self) -> Option<Ask> {
+        if self.reading.is_some() {
+            self.read_owed = true;
+            return None;
+        }
+        let request_id = self.take_request_id();
+        self.reading = Some(request_id);
+        Some(providers_ask(ProvidersRequest::Read { request_id }))
+    }
+
     /// The Provider the detail shows: the one chosen, else the first listed.
     pub(crate) fn selected_entry(&self) -> Option<&ProviderInventoryEntry> {
         let inventory = self.inventory.as_ref()?;
@@ -256,10 +302,11 @@ impl ProvidersView {
     /// read stays to show while the next read runs.
     pub(crate) fn clear_transient(&mut self) {
         self.reading = None;
+        self.read_owed = false;
         self.checking_updates = None;
         self.rechecking = None;
         self.updating = None;
-        self.foot_failure = None;
+        self.foot_notice = None;
         self.notice = None;
         self.removal = None;
         self.pending.clear();
@@ -283,48 +330,70 @@ impl ProvidersView {
     /// Settles the Setting change `request_id` was, where it was one of this tab's, keeping the Provider's error
     /// where `failed`. Answers whether it was.
     pub(crate) fn settle_setting(&mut self, request_id: u64, failed: bool) -> bool {
-        let Some(provider) = self
+        let Some(key) = self
             .pending
             .iter()
-            .find_map(|(provider, (id, _))| (*id == request_id).then(|| provider.clone()))
+            .find_map(|(key, (id, _))| (*id == request_id).then(|| key.clone()))
         else {
             return false;
         };
-        self.pending.remove(&provider);
+        self.pending.remove(&key);
+        let (provider, _) = key;
         if failed {
             self.failed = Some(provider);
-        } else if self.failed.as_ref() == Some(&provider) {
+        } else if self.failed.as_ref() == Some(&provider)
+            && !self.pending.keys().any(|(pending, _)| *pending == provider)
+        {
             self.failed = None;
         }
         true
     }
 
     /// Whether `entry` is on as shown now: a change in flight, else the Settings, else the inventory.
-    fn shown_enabled(&self, entry: &ProviderInventoryEntry, window: &Window) -> bool {
-        match self.pending.get(&entry.id) {
+    fn shown_enabled(&self, entry: &ProviderInventoryEntry, settings: &EffectiveSettings) -> bool {
+        match self
+            .pending
+            .get(&(entry.id.clone(), PendingSetting::Enabled))
+        {
             Some((_, PendingChange::Enabled(on))) => *on,
-            _ => provider_management::enabled_in(entry, window.model.settings()),
+            _ => provider_management::enabled_in(entry, settings),
         }
     }
 
     /// An ACP Provider's Approval Posture as shown now.
-    fn shown_permissions(&self, provider: &ProviderId, window: &Window) -> AcpPermissions {
-        match self.pending.get(provider) {
+    fn shown_permissions(
+        &self,
+        provider: &ProviderId,
+        settings: &EffectiveSettings,
+    ) -> AcpPermissions {
+        match self
+            .pending
+            .get(&(provider.clone(), PendingSetting::Permissions))
+        {
             Some((_, PendingChange::Permissions(permissions))) => *permissions,
-            _ => window.model.settings().acp_permissions(provider),
+            _ => settings.acp_permissions(provider),
         }
+    }
+
+    /// How `entry`'s Availability reads as shown now.
+    fn shown_availability(
+        &self,
+        entry: &ProviderInventoryEntry,
+        settings: &EffectiveSettings,
+    ) -> provider_management::AvailabilityWords {
+        provider_management::shown_availability(
+            entry,
+            self.shown_enabled(entry, settings),
+            self.rechecking.is_some(),
+        )
     }
 }
 
 impl Window {
-    /// Asks for the Providers afresh unless a read is in flight.
+    /// Asks for the Providers afresh, or, where a read is in flight, has it owe another.
     pub(crate) fn read_providers(&mut self) {
-        if self.settings.providers.reading.is_some() {
-            return;
-        }
-        let request_id = self.settings.providers.take_request_id();
-        self.settings.providers.reading = Some(request_id);
-        self.reply(vec![providers_ask(ProvidersRequest::Read { request_id })]);
+        let asks = self.settings.providers.begin_read().into_iter().collect();
+        self.reply(asks);
     }
 
     /// Whether the Providers tab is on show, so what the Server pushes about its Providers is read again.
@@ -335,12 +404,38 @@ impl Window {
     /// The asks owed after the Server pushed its Settings or its Model Catalog: the Providers read again, where they
     /// are on show.
     pub(crate) fn providers_follow_push(&mut self) -> Vec<Ask> {
-        if !self.providers_shown() || self.settings.providers.reading.is_some() {
+        if !self.providers_shown() {
             return Vec::new();
         }
-        let request_id = self.settings.providers.take_request_id();
-        self.settings.providers.reading = Some(request_id);
-        vec![providers_ask(ProvidersRequest::Read { request_id })]
+        self.settings.providers.begin_read().into_iter().collect()
+    }
+
+    /// Answers the Providers tab's semantic commands: turning the Provider in focus on or off, the two checks, and
+    /// stepping back out of a subview. Answers whether `command` was one of them and did anything.
+    pub(crate) fn run_providers_command(
+        &mut self,
+        command: SemanticCommandId,
+        tx: &mut Tx,
+    ) -> bool {
+        if !self.providers_shown() {
+            return false;
+        }
+        match command {
+            SemanticCommandId::SettingsProviderToggle => {
+                self.toggle_selected_provider();
+                true
+            }
+            SemanticCommandId::SettingsProvidersRecheck => {
+                self.recheck_provider_availability();
+                true
+            }
+            SemanticCommandId::SettingsProvidersCheckUpdates => {
+                self.check_provider_updates();
+                true
+            }
+            SemanticCommandId::SettingsProviderLeave => self.leave_providers_subview(tx),
+            _ => false,
+        }
     }
 
     /// Takes the answer to one of the window's own requests.
@@ -361,15 +456,22 @@ impl Window {
                     }
                     Err(failure) => view.read_failure = Some(failure.message),
                 }
+                read_again = std::mem::take(&mut view.read_owed);
             }
             ProvidersAnswer::UpdatesChecked { request_id, result } => {
                 if view.checking_updates != Some(request_id) {
                     return Vec::new();
                 }
                 view.checking_updates = None;
-                view.foot_failure = result
-                    .err()
-                    .map(|failure| format!("Couldn't check for updates. {}", failure.message));
+                view.foot_notice = match result {
+                    Ok(read) => {
+                        provider_management::updates_checked_words(read == CatalogRead::Stale)
+                            .map(|note| FootNotice::Note(note.to_owned()))
+                    }
+                    Err(failure) => Some(FootNotice::Failure(
+                        provider_management::updates_check_failed_words(&failure.message),
+                    )),
+                };
                 read_again = true;
             }
             ProvidersAnswer::AvailabilityRechecked { request_id, result } => {
@@ -377,9 +479,9 @@ impl Window {
                     return Vec::new();
                 }
                 view.rechecking = None;
-                view.foot_failure = result
-                    .err()
-                    .map(|failure| format!("Couldn't check availability. {}", failure.message));
+                view.foot_notice = result.err().map(|failure| {
+                    FootNotice::Failure(provider_management::recheck_failed_words(&failure.message))
+                });
                 read_again = true;
             }
             ProvidersAnswer::Updated {
@@ -392,21 +494,11 @@ impl Window {
                 }
                 view.updating = None;
                 let note = match result {
-                    Ok(update) => {
-                        let updated = format!("Updated to v{}.", update.install.version);
-                        Some(
-                            match provider_management::draining_note(update.draining_sessions) {
-                                Some(draining) => format!("{updated} {draining}"),
-                                None => updated,
-                            },
-                        )
-                    }
-                    Err(failure) => Some(format!("Couldn't update. {}", failure.message)),
+                    Ok(update) => provider_management::update_words(&update),
+                    Err(failure) => provider_management::update_failed_words(&failure.message),
                 };
-                if let Some(note) = note {
-                    tx.announce(note.clone(), LiveRegion::Polite);
-                    view.notice = Some((provider, note));
-                }
+                tx.announce(note.clone(), LiveRegion::Polite);
+                view.notice = Some((provider, note));
                 read_again = true;
             }
             ProvidersAnswer::Removed {
@@ -431,17 +523,13 @@ impl Window {
                         read_again = true;
                         self.focus_providers_list(tx);
                     }
-                    Err(failure) => {
-                        tx.announce(failure.message.clone(), LiveRegion::Assertive);
-                        dialog.failure = Some(failure);
-                    }
+                    // Its line in the dialog is a live region, which says it.
+                    Err(failure) => dialog.failure = Some(failure),
                 }
             }
         }
-        if read_again && self.settings.providers.reading.is_none() {
-            let request_id = self.settings.providers.take_request_id();
-            self.settings.providers.reading = Some(request_id);
-            return vec![providers_ask(ProvidersRequest::Read { request_id })];
+        if read_again {
+            return self.settings.providers.begin_read().into_iter().collect();
         }
         Vec::new()
     }
@@ -490,49 +578,71 @@ impl Window {
         self.select_provider(ids[next].clone(), tx, true);
     }
 
+    /// Shows `change` to `provider` at once and asks the Server to make it through `mutation`.
+    fn change_provider_setting(
+        &mut self,
+        provider: &ProviderId,
+        change: PendingChange,
+        mutation: SettingMutation,
+    ) {
+        let request_id = self.settings.take_request_id();
+        let view = &mut self.settings.providers;
+        view.pending
+            .insert((provider.clone(), change.setting()), (request_id, change));
+        view.failed = None;
+        self.reply(vec![Ask::Runtime(RuntimeRequest::MutateSetting {
+            request_id,
+            mutation: Box::new(mutation),
+        })]);
+    }
+
     /// Turns `provider` on or off.
     pub(crate) fn set_provider_enabled(&mut self, provider: &ProviderId, on: bool) {
-        let Some(entry) = self
+        let Some(mutation) = self
             .settings
             .providers
             .inventory
             .as_ref()
             .and_then(|inventory| inventory.entry(provider))
+            .and_then(|entry| provider_management::enablement_change(entry, on))
         else {
             return;
         };
-        let Some(mutation) = provider_management::enablement_change(entry, on) else {
+        self.change_provider_setting(provider, PendingChange::Enabled(on), mutation);
+    }
+
+    /// Turns `provider` on where it is off, and off where it is on.
+    fn toggle_provider(&mut self, provider: &ProviderId) {
+        let view = &self.settings.providers;
+        let Some(on) = view
+            .inventory
+            .as_ref()
+            .and_then(|inventory| inventory.entry(provider))
+            .map(|entry| view.shown_enabled(entry, self.model.settings()))
+        else {
             return;
         };
-        let request_id = self.settings.take_request_id();
-        let view = &mut self.settings.providers;
-        view.pending
-            .insert(provider.clone(), (request_id, PendingChange::Enabled(on)));
-        view.failed = None;
-        self.reply(vec![Ask::Runtime(
-            shaman_client_runtime::RuntimeRequest::MutateSetting {
-                request_id,
-                mutation: Box::new(mutation),
-            },
-        )]);
+        self.set_provider_enabled(provider, !on);
     }
 
     /// Turns the selected Provider on where it is off, and off where it is on.
     fn toggle_selected_provider(&mut self) {
-        let Some((provider, on)) = self.settings.providers.selected_entry().map(|entry| {
-            (
-                entry.id.clone(),
-                self.settings.providers.shown_enabled(entry, self),
-            )
-        }) else {
-            return;
-        };
-        self.set_provider_enabled(&provider, !on);
+        if let Some(provider) = self
+            .settings
+            .providers
+            .selected_entry()
+            .map(|entry| entry.id.clone())
+        {
+            self.toggle_provider(&provider);
+        }
     }
 
     /// Pins an ACP Provider's Approval Posture to `permissions`, or takes the pin out where `permissions` is none.
     fn set_acp_permissions(&mut self, provider: &ProviderId, permissions: Option<AcpPermissions>) {
-        let shown = self.settings.providers.shown_permissions(provider, self);
+        let shown = self
+            .settings
+            .providers
+            .shown_permissions(provider, self.model.settings());
         if Some(shown) == permissions {
             return;
         }
@@ -540,21 +650,11 @@ impl Window {
             Some(permissions) => provider_management::acp_permissions_change(provider, permissions),
             None => provider_management::acp_permissions_reset(provider),
         };
-        let request_id = self.settings.take_request_id();
-        self.settings.providers.pending.insert(
-            provider.clone(),
-            (
-                request_id,
-                PendingChange::Permissions(permissions.unwrap_or_default()),
-            ),
+        self.change_provider_setting(
+            provider,
+            PendingChange::Permissions(permissions.unwrap_or_default()),
+            mutation,
         );
-        self.settings.providers.failed = None;
-        self.reply(vec![Ask::Runtime(
-            shaman_client_runtime::RuntimeRequest::MutateSetting {
-                request_id,
-                mutation: Box::new(mutation),
-            },
-        )]);
     }
 
     /// Asks the Server to look at what the ACP Registry offers now, which the Providers are then read against.
@@ -564,7 +664,7 @@ impl Window {
         }
         let request_id = self.settings.providers.take_request_id();
         self.settings.providers.checking_updates = Some(request_id);
-        self.settings.providers.foot_failure = None;
+        self.settings.providers.foot_notice = None;
         self.reply(vec![providers_ask(ProvidersRequest::CheckForUpdates {
             request_id,
         })]);
@@ -577,7 +677,7 @@ impl Window {
         }
         let request_id = self.settings.providers.take_request_id();
         self.settings.providers.rechecking = Some(request_id);
-        self.settings.providers.foot_failure = None;
+        self.settings.providers.foot_notice = None;
         self.reply(vec![providers_ask(ProvidersRequest::RecheckAvailability {
             request_id,
         })]);
@@ -618,24 +718,31 @@ fn providers_ask(request: ProvidersRequest) -> Ask {
     Ask::Own(OwnRequest::Providers(request))
 }
 
+/// A handler pressing that runs `command`, as a key bound to it would.
+fn runs(command: SemanticCommandId) -> impl Fn(&mut Window, &mut Tx) + 'static {
+    move |window: &mut Window, tx: &mut Tx| {
+        window.run_providers_command(command, tx);
+    }
+}
+
 /// The list's keys: `↑`/`↓` (`⌃P`/`⌃N` on a Mac) move the selection and `Space` turns the selected Provider on or off.
 fn list_key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(step) = list_step(window.platform, ev) {
         window.step_provider(step, tx);
         return true;
     }
-    if !bare(ev.mods) {
-        return false;
-    }
-    match &ev.key {
-        RuneKey::Text(text) if text == " " => {
-            if !tx.key_repeat() {
-                window.toggle_selected_provider();
-            }
-            true
+    if is_space(ev) {
+        if !tx.key_repeat() {
+            window.run_providers_command(SemanticCommandId::SettingsProviderToggle, tx);
         }
-        _ => false,
+        return true;
     }
+    false
+}
+
+/// Whether `ev` is `Space` with no modifier.
+fn is_space(ev: &KeyEvent) -> bool {
+    bare(ev.mods) && matches!(&ev.key, RuneKey::Text(text) if text == " ")
 }
 
 /// The sizes the Providers tab is laid out at.
@@ -650,8 +757,12 @@ pub(crate) struct Geometry {
 /// The Providers tab's body: the master-detail, or the subview opened from it.
 pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
     let view = &window.settings.providers;
-    if view.subview != ProvidersSubview::Detail {
-        return subview_body(window, kit, geometry);
+    match view.subview {
+        ProvidersSubview::Detail => {}
+        ProvidersSubview::Registry => return subview_body(REGISTRY_COMING, kit, geometry),
+        ProvidersSubview::ManualForm { .. } => {
+            return subview_body(MANUAL_FORM_COMING, kit, geometry);
+        }
     }
     let c = &kit.c;
     let listed = view
@@ -754,7 +865,7 @@ fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .child(
-                    text(format!("Couldn't read providers. {failure}"))
+                    text(provider_management::read_failed_words(failure, false))
                         .font(kit.ty.small)
                         .color(c.danger.fg)
                         .wrap(),
@@ -781,6 +892,20 @@ fn list_rows(window: &Window, listed: &ProvidersListed<'_>, kit: &Kit) -> El {
                 ),
         };
         return rows.child(status);
+    }
+    if let Some(failure) = &view.read_failure {
+        // The list last read stays; that it could not be read again is said quietly above it.
+        rows = rows.child(
+            text(provider_management::read_failed_words(failure, true))
+                .key(REFRESH_FAILED_KEY)
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap()
+                .px(8.0)
+                .pb(4.0),
+        );
     }
     let selected = view.selected_entry().map(|entry| entry.id.clone());
     let total = listed.configured.len() + listed.detected.len();
@@ -831,8 +956,9 @@ fn list_row(
 ) -> El {
     let c = &kit.c;
     let view = &window.settings.providers;
-    let enabled = view.shown_enabled(entry, window);
-    let availability = shown_availability(window, entry, enabled);
+    let settings = window.model.settings();
+    let enabled = view.shown_enabled(entry, settings);
+    let availability = view.shown_availability(entry, settings);
     let dot_colour = dot_colour(availability.tone, kit);
     let badge = provider_management::list_badge(entry, enabled);
     let mut trailing = row().gap(6.0).center_y();
@@ -960,25 +1086,6 @@ fn glyph_of(entry: &ProviderInventoryEntry) -> char {
         .unwrap_or(shaman_icons::ACP_PROVIDER)
 }
 
-/// How a Provider's Availability reads as shown now: off where it is off, being checked while every Provider is.
-fn shown_availability(
-    window: &Window,
-    entry: &ProviderInventoryEntry,
-    enabled: bool,
-) -> provider_management::AvailabilityWords {
-    if !enabled {
-        return provider_management::availability_words(
-            &shaman_protocol::ProviderCatalogStatus::Disabled,
-        );
-    }
-    if window.settings.providers.rechecking.is_some() {
-        return provider_management::availability_words(
-            &shaman_protocol::ProviderCatalogStatus::Refreshing,
-        );
-    }
-    provider_management::availability_words(&entry.availability)
-}
-
 fn dot_colour(tone: AvailabilityTone, kit: &Kit) -> rune::Color {
     let c = &kit.c;
     match tone {
@@ -1004,7 +1111,7 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
             .color(c.text_muted),
         );
     };
-    let enabled = view.shown_enabled(entry, window);
+    let enabled = view.shown_enabled(entry, window.model.settings());
     let mut content = col()
         .w_full()
         .px(20.0)
@@ -1041,7 +1148,7 @@ fn detail_content(window: &Window, kit: &Kit, narrow: bool) -> El {
             ),
         );
     }
-    content = content.child(availability_card(window, entry, enabled, kit));
+    content = content.child(availability_card(window, entry, kit));
     if provider_management::group_of(entry) == ProviderGroup::Detected {
         content = content.child(
             callout(kit, CalloutTone::Neutral).key(DETECTED_KEY).child(
@@ -1094,19 +1201,7 @@ fn identity(entry: &ProviderInventoryEntry, enabled: bool, kit: &Kit) -> El {
     let switch = Switch::new(enabled)
         .label(format!("Turn on {}", entry.display_name))
         .hide_label()
-        .on_toggle(move |window: &mut Window| {
-            let Some(on) = window
-                .settings
-                .providers
-                .inventory
-                .as_ref()
-                .and_then(|inventory| inventory.entry(&id))
-                .map(|entry| window.settings.providers.shown_enabled(entry, window))
-            else {
-                return;
-            };
-            window.set_provider_enabled(&id, !on);
-        })
+        .on_toggle(move |window: &mut Window| window.toggle_provider(&id))
         .build(kit)
         .key(ENABLE_KEY);
     row()
@@ -1198,17 +1293,10 @@ fn shadowed_callout(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
                 .wrap(),
         );
     }
-    if let Some(reverts_to) =
-        provider_management::removal(entry).and_then(|removal| removal.reverts_to)
+    if let Some(reverts) =
+        provider_management::removal(entry).and_then(|removal| removal.reverts_note())
     {
-        words = words.child(
-            text(format!(
-                "Removing this definition runs it from {reverts_to} again."
-            ))
-            .font(kit.ty.small)
-            .color(c.text_muted)
-            .wrap(),
-        );
+        words = words.child(text(reverts).font(kit.ty.small).color(c.text_muted).wrap());
     }
     Some(
         callout(kit, CalloutTone::Neutral)
@@ -1279,14 +1367,12 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
 }
 
 /// The Provider's Availability in plain words, with "Re-check" where it is on.
-fn availability_card(
-    window: &Window,
-    entry: &ProviderInventoryEntry,
-    enabled: bool,
-    kit: &Kit,
-) -> El {
+fn availability_card(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) -> El {
     let c = &kit.c;
-    let words = shown_availability(window, entry, enabled);
+    let words = window
+        .settings
+        .providers
+        .shown_availability(entry, window.model.settings());
     let (fill, border, ink) = match words.tone {
         AvailabilityTone::Ready => (c.success.bg, c.success.border, c.success.fg),
         AvailabilityTone::Warning => (c.warning.bg, c.warning.border, c.warning.fg),
@@ -1320,7 +1406,7 @@ fn availability_card(
             Button::new("Re-check")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
-                .on_press(Window::recheck_provider_availability)
+                .on_press_tx(runs(SemanticCommandId::SettingsProvidersRecheck))
                 .build(kit)
                 .key(RECHECK_KEY),
         );
@@ -1426,11 +1512,7 @@ fn launch_summary(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
 /// What is installed of a Provider from the ACP Registry.
 fn install_summary(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     let install = entry.registry.as_ref()?;
-    let integrity = match install.checksum_verified {
-        Some(true) => "Checksum verified",
-        Some(false) => "Checksum not published",
-        None => "Fetched by its toolchain",
-    };
+    let integrity = provider_management::integrity_words(install);
     Some(
         summary(INSTALL_KEY, "Installed from the ACP registry", kit)
             .child(fact("Version", format!("v{}", install.version), kit))
@@ -1446,9 +1528,20 @@ struct PostureChoice {
     spelling: &'static str,
 }
 
-/// The Provider's Approval Posture: every Setting of it whose choices carry plain words, each a list of its choices.
+/// One Setting of an Approval Posture as a list of its choices draws it.
+struct PostureSetting {
+    /// The Setting's key, or for an ACP Provider its name beneath `provider.<id>`.
+    key: &'static str,
+    label: &'static str,
+    choices: Vec<PostureChoice>,
+    current: Option<usize>,
+    modified: bool,
+}
+
+/// The Provider's Approval Posture: each Setting of it, a list of its choices.
 fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool, kit: &Kit) -> El {
     let c = &kit.c;
+    let settings = window.model.settings();
     let mut section = col()
         .key(POSTURE_KEY)
         .role("group")
@@ -1475,38 +1568,38 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
     match entry.kind {
         ProviderKind::Acp => {
             let descriptor = AcpProviderSetting::Permissions.descriptor();
-            let choices = AcpPermissions::ALL
-                .iter()
-                .map(|permissions| {
-                    let plain = permissions.plain_words();
-                    PostureChoice {
-                        words: plain.map_or_else(
-                            || permissions.as_wire_value().to_owned(),
-                            |plain| plain.words.to_owned(),
-                        ),
-                        meaning: plain
-                            .map(|plain| plain.meaning.to_owned())
-                            .unwrap_or_default(),
-                        spelling: permissions.as_wire_value(),
-                    }
-                })
-                .collect::<Vec<_>>();
             let shown = window
                 .settings
                 .providers
-                .shown_permissions(&entry.id, window);
-            let current = AcpPermissions::ALL
-                .iter()
-                .position(|permissions| *permissions == shown);
-            let modified = shown != AcpPermissions::default();
+                .shown_permissions(&entry.id, settings);
+            let setting = PostureSetting {
+                key: descriptor.name,
+                label: descriptor.label,
+                choices: AcpPermissions::ALL
+                    .iter()
+                    .map(|permissions| {
+                        let plain = permissions.plain_words();
+                        PostureChoice {
+                            words: plain.map_or_else(
+                                || permissions.as_wire_value().to_owned(),
+                                |plain| plain.words.to_owned(),
+                            ),
+                            meaning: plain
+                                .map(|plain| plain.meaning.to_owned())
+                                .unwrap_or_default(),
+                            spelling: permissions.as_wire_value(),
+                        }
+                    })
+                    .collect(),
+                current: AcpPermissions::ALL
+                    .iter()
+                    .position(|permissions| *permissions == shown),
+                modified: shown != AcpPermissions::default(),
+            };
             let provider = entry.id.clone();
             let reset_provider = entry.id.clone();
             section = section.child(posture_setting(
-                descriptor.name,
-                descriptor.label,
-                &choices,
-                current,
-                modified,
+                &setting,
                 narrow,
                 kit,
                 move |window: &mut Window, choice_index: usize| {
@@ -1519,33 +1612,31 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
             ));
         }
         ProviderKind::Native | ProviderKind::Unknown => {
-            for descriptor in posture_settings(entry) {
+            for descriptor in provider_management::approval_posture_settings(&entry.id) {
                 let SettingValues::Fixed(fixed) = descriptor.values else {
                     continue;
                 };
-                let choices = fixed
-                    .iter()
-                    .map(|choice| PostureChoice {
-                        words: choice_words(choice),
-                        meaning: choice
-                            .plain
-                            .map(|plain| plain.meaning.to_owned())
-                            .unwrap_or_default(),
-                        spelling: choice.value,
-                    })
-                    .collect::<Vec<_>>();
-                let current = window
-                    .settings
-                    .displayed_choice_index(descriptor, window.model.settings());
-                let modified = window
-                    .settings
-                    .row_differs_from_default(descriptor, window.model.settings());
+                let setting = PostureSetting {
+                    key: descriptor.key,
+                    label: descriptor.label,
+                    choices: fixed
+                        .iter()
+                        .map(|choice| PostureChoice {
+                            words: choice_words(choice),
+                            meaning: choice
+                                .plain
+                                .map(|plain| plain.meaning.to_owned())
+                                .unwrap_or_default(),
+                            spelling: choice.value,
+                        })
+                        .collect(),
+                    current: window.settings.displayed_choice_index(descriptor, settings),
+                    modified: window
+                        .settings
+                        .row_differs_from_default(descriptor, settings),
+                };
                 section = section.child(posture_setting(
-                    descriptor.key,
-                    descriptor.label,
-                    &choices,
-                    current,
-                    modified,
+                    &setting,
                     narrow,
                     kit,
                     move |window: &mut Window, choice_index: usize| {
@@ -1568,56 +1659,30 @@ fn posture_section(window: &Window, entry: &ProviderInventoryEntry, narrow: bool
     section
 }
 
-/// A Native Provider's Settings whose every choice carries plain words: its Approval Posture.
-fn posture_settings(entry: &ProviderInventoryEntry) -> Vec<&'static SettingDescriptor> {
-    provider_settings(&entry.id)
-        .into_iter()
-        .filter(|descriptor| {
-            matches!(descriptor.values, SettingValues::Fixed(choices)
-                if !choices.is_empty() && choices.iter().all(|choice| choice.plain.is_some()))
-        })
-        .collect()
-}
-
-/// Every other Setting configuring a Native Provider, which takes fixed values: Codex's "Reasoning summary".
+/// Every other Setting configuring a Native Provider: Codex's "Reasoning summary".
 fn other_settings(entry: &ProviderInventoryEntry) -> Vec<&'static SettingDescriptor> {
     if entry.kind != ProviderKind::Native {
         return Vec::new();
     }
-    provider_settings(&entry.id)
+    provider_management::other_provider_settings(&entry.id)
         .into_iter()
-        .filter(|descriptor| {
-            matches!(descriptor.values, SettingValues::Fixed(choices)
-                if !choices.is_empty() && choices.iter().any(|choice| choice.plain.is_none()))
-        })
+        .filter(|descriptor| matches!(descriptor.values, SettingValues::Fixed(choices) if !choices.is_empty()))
         .collect()
 }
 
-/// One Approval Posture Setting: its label, "Reset" where it has left its default, and a row per choice of the
-/// choice's plain words, what it means and its Config Document spelling. Below the two-column floor each choice
-/// takes two lines, the meaning wrapped beneath.
-#[allow(clippy::too_many_arguments)]
-fn posture_setting(
-    setting: &str,
-    label: &str,
-    choices: &[PostureChoice],
-    current: Option<usize>,
+/// A Provider Setting's head: the dot where it has left its default, its label, and then "Reset".
+fn setting_head(
+    key: &str,
+    label: El,
     modified: bool,
-    narrow: bool,
     kit: &Kit,
-    choose: impl Fn(&mut Window, usize) + Clone + 'static,
     reset: impl Fn(&mut Window) + 'static,
 ) -> El {
-    let c = &kit.c;
-    let mut head = row().w_full().gap(6.0).center_y().px(8.0).pt(4.0);
+    let mut head = row().w_full().gap(6.0).center_y();
     if modified {
-        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.bg_accent));
+        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(kit.c.bg_accent));
     }
-    head = head.child(
-        text(label.to_owned())
-            .font(kit.ty.small)
-            .color(c.text_faint),
-    );
+    head = head.child(label);
     if modified {
         head = head.child(el().grow(1.0)).child(
             Button::new("Reset")
@@ -1625,27 +1690,56 @@ fn posture_setting(
                 .control_size(ControlSize::Mini)
                 .on_press(reset)
                 .build(kit)
-                .key(setting_reset_key(setting)),
+                .key(setting_reset_key(key)),
         );
     }
+    head
+}
+
+/// One Approval Posture Setting: its label, "Reset" where it has left its default, and a row per choice of the
+/// choice's plain words, what it means and its Config Document spelling. The choices are one Tab stop: the arrows
+/// move among them choosing as they go, as a radio group's do, and `Space` chooses the one in focus. Below the two-column floor each choice takes two lines,
+/// the meaning wrapped beneath; beside it the meaning wraps onto a second line where it must.
+fn posture_setting(
+    setting: &PostureSetting,
+    narrow: bool,
+    kit: &Kit,
+    choose: impl Fn(&mut Window, usize) + Clone + 'static,
+    reset: impl Fn(&mut Window) + 'static,
+) -> El {
+    let c = &kit.c;
+    let head = setting_head(
+        setting.key,
+        text(setting.label).font(kit.ty.small).color(c.text_faint),
+        setting.modified,
+        kit,
+        reset,
+    )
+    .px(8.0)
+    .pt(4.0);
     let mut group = col()
         .role("radiogroup")
-        .label(label.to_owned())
+        .label(setting.label)
+        .focus_group()
         .w_full()
         .gap(2.0)
         .child(head);
-    for (index, choice) in choices.iter().enumerate() {
-        let on = current == Some(index);
+    let count = setting.choices.len();
+    for (index, choice) in setting.choices.iter().enumerate() {
+        let on = setting.current == Some(index);
         let mark = row().w(16.0).justify_center().child(if on {
             icon(kit.glyph.check_small, 12.0).color(c.icon_base)
         } else {
             el()
         });
         let spelling = text(choice.spelling)
-            .key(posture_spelling_key(setting, index))
+            .key(setting_spelling_key(setting.key, index))
             .font(kit.ty.mono)
             .color(c.text_faint);
-        let choose = choose.clone();
+        let meaning = text(choice.meaning.clone())
+            .font(kit.ty.small)
+            .color(c.text_muted)
+            .wrap();
         let base = if narrow {
             col()
                 .gap(2.0)
@@ -1665,13 +1759,7 @@ fn posture_setting(
                         )
                         .child(spelling),
                 )
-                .child(
-                    text(choice.meaning.clone())
-                        .font(kit.ty.small)
-                        .color(c.text_muted)
-                        .wrap()
-                        .pl(24.0),
-                )
+                .child(meaning.pl(24.0))
         } else {
             row()
                 .min_h(28.0)
@@ -1688,28 +1776,34 @@ fn posture_setting(
                             .min_w(0.0),
                     ),
                 )
-                .child(
-                    row().grow(1.0).shrink().min_w(0.0).child(
-                        text(choice.meaning.clone())
-                            .font(kit.ty.small)
-                            .color(c.text_muted)
-                            .truncate()
-                            .min_w(0.0),
-                    ),
-                )
+                .child(meaning.max_lines(2).grow(1.0).shrink().min_w(0.0))
                 .child(spelling)
         };
+        let press = choose.clone();
+        let key = choose.clone();
         let item = base
-            .key(posture_choice_key(setting, index))
+            .key(setting_choice_key(setting.key, index))
             .role("radio")
             .label(choice.words.clone())
             .description(choice.meaning.clone())
             .checked(on)
+            .position_in_set(index + 1, count)
+            .focusable(true)
+            .focus_selected(on)
             .w_full()
             .px(8.0)
             .radius(kit.radius.sm)
             .cursor(Cursor::Pointer)
-            .on_press(move |window: &mut Window| choose(window, index));
+            .on_press(move |window: &mut Window| press(window, index))
+            .on_key(move |window: &mut Window, ev: &KeyEvent, tx: &mut Tx| {
+                if !is_space(ev) {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    key(window, index);
+                }
+                true
+            });
         group = group.child(if on {
             item.fill(c.layer_02)
         } else {
@@ -1726,31 +1820,20 @@ fn segmented_setting(window: &Window, descriptor: &'static SettingDescriptor, ki
     let SettingValues::Fixed(choices) = descriptor.values else {
         return el();
     };
-    let current = window
-        .settings
-        .displayed_choice_index(descriptor, window.model.settings());
+    let settings = window.model.settings();
+    let current = window.settings.displayed_choice_index(descriptor, settings);
     let modified = window
         .settings
-        .row_differs_from_default(descriptor, window.model.settings());
-    let mut head = row().w_full().gap(6.0).center_y();
-    if modified {
-        head = head.child(el().size(6.0, 6.0).radius(3.0).fill(c.bg_accent));
-    }
-    head = head.child(
+        .row_differs_from_default(descriptor, settings);
+    let head = setting_head(
+        descriptor.key,
         text(descriptor.label)
             .font(kit.ty.small_medium)
             .color(c.text_muted),
+        modified,
+        kit,
+        move |window: &mut Window| window.reset_descriptor(descriptor),
     );
-    if modified {
-        head = head.child(el().grow(1.0)).child(
-            Button::new("Reset")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .on_press(move |window: &mut Window| window.reset_descriptor(descriptor))
-                .build(kit)
-                .key(setting_reset_key(descriptor.key)),
-        );
-    }
     let mut buttons = row()
         .role("radiogroup")
         .label(descriptor.label)
@@ -1770,7 +1853,7 @@ fn segmented_setting(window: &Window, descriptor: &'static SettingDescriptor, ki
                     window.apply_descriptor_choice(descriptor, index);
                 })
                 .build(kit)
-                .key(posture_choice_key(descriptor.key, index)),
+                .key(setting_choice_key(descriptor.key, index)),
         );
     }
     let mut block = col()
@@ -1834,22 +1917,21 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
     Some(actions)
 }
 
-/// The footer on the Providers tab: the note of what is changed in the TUI, or why the last check failed, beside the
+/// The footer on the Providers tab: the note of what is changed in the TUI, or what the last check said, beside the
 /// checks it offers.
 pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
     let c = &kit.c;
     let view = &window.settings.providers;
-    let lead = match &view.foot_failure {
-        Some(failure) => text(failure.clone())
-            .key(FOOT_NOTE_KEY)
+    let lead = match &view.foot_notice {
+        Some(FootNotice::Failure(failure)) => text(failure.clone())
             .role("status")
             .live_region(LiveRegion::Polite)
-            .font(kit.ty.small)
             .color(c.danger.fg),
-        None => text(note)
-            .key(FOOT_NOTE_KEY)
-            .font(kit.ty.small)
+        Some(FootNotice::Note(said)) => text(said.clone())
+            .role("status")
+            .live_region(LiveRegion::Polite)
             .color(c.text_muted),
+        None => text(note).color(c.text_muted),
     };
     row()
         .key(super::SETTINGS_FOOT_KEY)
@@ -1859,7 +1941,15 @@ pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
         .gap(8.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-        .child(lead.truncate().grow(1.0).shrink().min_w(0.0))
+        .child(
+            lead.key(SETTINGS_FOOT_NOTE_KEY)
+                .font(kit.ty.small)
+                .wrap()
+                .max_lines(2)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
         .child(
             Button::new(if view.checking_updates.is_some() {
                 CHECKING_FOR_UPDATES
@@ -1869,7 +1959,7 @@ pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(view.checking_updates.is_some())
-            .on_press(Window::check_provider_updates)
+            .on_press_tx(runs(SemanticCommandId::SettingsProvidersCheckUpdates))
             .build(kit)
             .key(CHECK_UPDATES_KEY),
         )
@@ -1882,25 +1972,19 @@ pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(view.rechecking.is_some())
-            .on_press(Window::recheck_provider_availability)
+            .on_press_tx(runs(SemanticCommandId::SettingsProvidersRecheck))
             .build(kit)
             .key(RECHECK_ALL_KEY),
         )
 }
 
+/// What the subviews say until they are drawn (jake-tucker/shaman#936).
+const REGISTRY_COMING: &str = "Browsing the ACP registry here is coming soon. Until then, install from the Providers tab of Shaman's TUI.";
+const MANUAL_FORM_COMING: &str = "Defining an ACP provider by hand here is coming soon. Until then, use the Providers tab of Shaman's TUI.";
+
 /// What a subview draws inside the sheet. The ACP Registry browser and the form defining an ACP Provider by hand
 /// are not yet drawn here (jake-tucker/shaman#936): until they are, each says where to do it for now.
-fn subview_body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
-    let c = &kit.c;
-    let words = match &window.settings.providers.subview {
-        ProvidersSubview::Registry => {
-            "Browsing the ACP registry here is coming soon. Until then, install from the Providers tab of Shaman's TUI."
-        }
-        ProvidersSubview::ManualForm { .. } => {
-            "Defining an ACP provider by hand here is coming soon. Until then, use the Providers tab of Shaman's TUI."
-        }
-        ProvidersSubview::Detail => "",
-    };
+fn subview_body(words: &'static str, kit: &Kit, geometry: Geometry) -> El {
     col()
         .key(SUBVIEW_KEY)
         .w_full()
@@ -1911,7 +1995,7 @@ fn subview_body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
         .child(
             text(words)
                 .font(kit.ty.ui)
-                .color(c.text_muted)
+                .color(kit.c.text_muted)
                 .wrap()
                 .max_w(460.0),
         )
@@ -1933,9 +2017,7 @@ pub(crate) fn breadcrumb(window: &Window, kit: &Kit, close: El) -> El {
             Button::new("← Providers")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-                    window.leave_providers_subview(tx);
-                })
+                .on_press_tx(runs(SemanticCommandId::SettingsProviderLeave))
                 .build(kit)
                 .key(super::SETTINGS_BACK_KEY),
         )

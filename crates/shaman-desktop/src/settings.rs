@@ -74,6 +74,12 @@ pub(crate) const SETTINGS_ROWS_KEY: &str = "settings-rows";
 pub(crate) const SETTINGS_FOOT_KEY: &str = "settings-foot";
 pub(crate) const SETTINGS_TABS_KEY: &str = "settings-tabs";
 pub(crate) const SETTINGS_BACK_KEY: &str = "settings-back";
+pub(crate) const SETTINGS_FOOT_NOTE_KEY: &str = "settings-foot-note";
+
+/// The sheet's header height on both tabs, and its footer's on the Providers tab: fixed, so the Providers tab's body
+/// between them has a height of its own to bound its scroll viewports by.
+pub(crate) const HEADER_HEIGHT: f32 = 52.0;
+pub(crate) const FOOTER_HEIGHT: f32 = 48.0;
 
 /// The width of the header's tab switcher.
 const TABS_WIDTH: f32 = 210.0;
@@ -572,12 +578,13 @@ impl Window {
         }
     }
 
-    /// Answers the settings view's semantic commands of its own: the tab before or after the one on show, wrapping.
+    /// Answers the settings view's semantic commands of its own: the tab before or after the one on show, wrapping,
+    /// and the Providers tab's. Answers whether `command` did anything.
     pub(crate) fn run_settings_command(&mut self, command: SemanticCommandId, tx: &mut Tx) -> bool {
         let step = match command {
             SemanticCommandId::SettingsTabPrevious => SettingsTab::ALL.len() - 1,
             SemanticCommandId::SettingsTabNext => 1,
-            _ => return false,
+            _ => return self.run_providers_command(command, tx),
         };
         let next = SettingsTab::ALL[(self.settings.tab.index() + step) % SettingsTab::ALL.len()];
         self.show_settings_tab(next, tx);
@@ -778,7 +785,9 @@ impl Window {
 /// pass through to Rune's modal focus trap (keeping the list and close button as the only two Tab stops).
 fn sheet_key_preview(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == RuneKey::Escape && bare(ev.mods) {
-        if !tx.key_repeat() && !window.leave_providers_subview(tx) {
+        if !tx.key_repeat()
+            && !window.run_settings_command(SemanticCommandId::SettingsProviderLeave, tx)
+        {
             window.close_settings(tx);
         }
         return true;
@@ -930,7 +939,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
                         .child(
                             text(FOOT_NOTE)
-                                .key(providers::FOOT_NOTE_KEY)
+                                .key(SETTINGS_FOOT_NOTE_KEY)
                                 .font(kit.ty.small)
                                 .color(c.text_muted)
                                 .wrap(),
@@ -941,11 +950,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             // A fixed height, so the body between the fixed header and footer bounds its own scroll viewports.
             let sheet_height = available_height.min(providers::SHEET_HEIGHT);
             let geometry = providers::Geometry {
-                body_height: (sheet_height
-                    - providers::HEADER_HEIGHT
-                    - providers::FOOTER_HEIGHT
-                    - 2.0)
-                    .max(0.0),
+                body_height: (sheet_height - HEADER_HEIGHT - FOOTER_HEIGHT - 2.0).max(0.0),
                 narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
             };
             let panel = panel
@@ -993,7 +998,7 @@ fn header(window: &Window, kit: &Kit, close_button: El) -> El {
     row()
         .key(SETTINGS_HEADER_KEY)
         .w_full()
-        .h(providers::HEADER_HEIGHT)
+        .h(HEADER_HEIGHT)
         .px(20.0)
         .center_y()
         .gap(12.0)

@@ -1,15 +1,17 @@
 //! The window's own requests: those of surfaces whose requests have not moved to the runtime, carried out on the run's
 //! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's
 //! Providers tab is the one surface asking any: it reads and sets up the Providers its own Server hosts through the
-//! loopback `/v1/providers` routes, which no Peer may ask and the TUI asks through its own requests too.
+//! loopback `/v1/providers` routes, which are the Server's administration and no Peer may ask.
 //!
 //! A refusal keeps its kind, so a surface tells a conflict (`409`, such as a Session on the Provider Working) from
-//! anything else; what the Server said is shown as a plain sentence. A request that
-//! never reached the Server says only that it isn't answering.
+//! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
+//! request that never had an answer from the Server says it isn't answering.
 
 use shaman_client_model::provider_management::refusal_sentence;
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
-use shaman_protocol::{ProviderId, ProviderInventory, RegistryInstallRequest, RegistryUpdate};
+use shaman_protocol::{
+    ProviderId, ProviderInventory, RegistryInstallRequest, RegistryUpdate, SessionError,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// What a failed request says when the Server never answered it.
@@ -68,18 +70,33 @@ impl ProviderFailure {
         self.kind == Some(ProviderRefusalKind::Conflict)
     }
 
-    fn of(error: &anyhow::Error) -> Self {
-        match error.downcast_ref::<ProviderRefusal>() {
-            Some(refusal) => Self {
+    /// What `error` says: a Provider route's refusal with its kind, any other answer the Server gave in its own
+    /// words, and else that it never answered.
+    pub(crate) fn of(error: &anyhow::Error) -> Self {
+        if let Some(refusal) = error.downcast_ref::<ProviderRefusal>() {
+            return Self {
                 kind: Some(refusal.kind),
                 message: refusal_sentence(&refusal.to_string()),
-            },
-            None => Self {
-                kind: None,
-                message: NOT_ANSWERING.to_owned(),
-            },
+            };
+        }
+        let answered = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<SessionError>());
+        Self {
+            kind: None,
+            message: answered.map_or_else(
+                || NOT_ANSWERING.to_owned(),
+                |answer| refusal_sentence(&answer.message),
+            ),
         }
     }
+}
+
+/// How the ACP Registry was read for a check for updates: afresh, or, where it could not be reached, as last read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogRead {
+    Fresh,
+    Stale,
 }
 
 /// What a Providers request answered, under the request number it was asked with.
@@ -91,7 +108,7 @@ pub enum ProvidersAnswer {
     },
     UpdatesChecked {
         request_id: u64,
-        result: Result<(), ProviderFailure>,
+        result: Result<CatalogRead, ProviderFailure>,
     },
     AvailabilityRechecked {
         request_id: u64,
@@ -130,7 +147,13 @@ pub(crate) fn carry_out(
                 result: administration
                     .acp_registry_catalog(true)
                     .await
-                    .map(drop)
+                    .map(|catalog| {
+                        if catalog.stale {
+                            CatalogRead::Stale
+                        } else {
+                            CatalogRead::Fresh
+                        }
+                    })
                     .map_err(failure),
             },
             ProvidersRequest::RecheckAvailability { request_id } => {
@@ -175,4 +198,30 @@ pub(crate) fn carry_out(
         };
         let _ = answers.send(OwnAnswer::Providers(answer));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use shaman_protocol::SessionErrorCode;
+
+    use super::*;
+
+    #[test]
+    fn a_failure_says_what_the_server_answered_and_only_a_lost_request_says_it_isnt_answering() {
+        let answered = anyhow::Error::new(SessionError {
+            code: SessionErrorCode::Other,
+            message: "every provider is being read already".to_owned(),
+            unreachable: None,
+        })
+        .context("refreshing models");
+        assert_eq!(
+            ProviderFailure::of(&answered),
+            ProviderFailure {
+                kind: None,
+                message: "Every provider is being read already.".to_owned(),
+            }
+        );
+        let lost = anyhow::anyhow!("connection refused");
+        assert_eq!(ProviderFailure::of(&lost).message, NOT_ANSWERING);
+    }
 }
