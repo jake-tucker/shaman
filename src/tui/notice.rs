@@ -75,6 +75,8 @@ pub(super) struct ApplicationNotice {
     /// How many times a draft's Attachment labels have been demoted, which
     /// tells each demotion's Notice apart from the last.
     demotions: u64,
+    /// How many installs from the ACP Registry failed unseen so far.
+    install_failures: u64,
 }
 
 impl ApplicationNotice {
@@ -191,6 +193,22 @@ impl ApplicationNotice {
     /// not know, being newer than it. It is said once for each Remote: once
     /// raised it is neither raised again while it shows nor after it is
     /// dismissed, however many more such changes that Remote sends.
+    /// Reports that installing `provider` from the ACP Registry failed after
+    /// the browser that asked for it closed, so no one saw it there. Each is
+    /// its own condition.
+    pub(super) fn receive_install_failure(&mut self, provider: &str, failure: &str) {
+        self.install_failures += 1;
+        self.raise(
+            NoticeIdentity::InstallFailed(self.install_failures),
+            SettingsDiagnosticSeverity::Error,
+            format!(
+                "Could not install {}: {}",
+                shown(provider, 40),
+                shown(failure, 80)
+            ),
+        );
+    }
+
     pub(super) fn receive_newer_remote(&mut self, remote: &str) {
         self.raise(
             NoticeIdentity::NewerRemote(remote.to_owned()),
@@ -402,6 +420,9 @@ pub(super) enum NoticeIdentity {
     /// The Client's own Server answered as this instance, which this Client
     /// did not ask for.
     ServerRestarted(Uuid),
+    /// An install from the ACP Registry failed after the browser that asked
+    /// for it closed, the failures so far numbering this.
+    InstallFailed(u64),
 }
 
 impl NoticeIdentity {
@@ -639,6 +660,7 @@ impl Notice {
                     | NoticeIdentity::ShortCodeBurned(_)
                     | NoticeIdentity::PairBackOffered(_)
                     | NoticeIdentity::NewerRemote(_)
+                    | NoticeIdentity::InstallFailed(_)
             )
         });
         let relay = !self.relays_needing_login().is_empty();

@@ -100,7 +100,7 @@ pub(super) struct DetailsPane<'a> {
     /// Why the reader's last edit never reached the Config Document, which
     /// leads the pane and holds beneath its heading however far the rest
     /// scrolls: a wide panel has no headline to say it in instead.
-    refusal: Option<&'a str>,
+    refusal: Option<Cow<'a, str>>,
     leads: Vec<Lead<'a>>,
     account: Account,
 }
@@ -335,7 +335,7 @@ impl<'a> DetailsPane<'a> {
             Account::Provider(account) => account.draw_heading(&mut drawn, width, theme),
             Account::Described(account) => account.draw_heading(&mut drawn, width, theme),
         }
-        if let Some(refusal) = self.refusal {
+        if let Some(refusal) = &self.refusal {
             drawn.blank();
             drawn.wrap(refusal, "", width, theme.feedback.error);
         }

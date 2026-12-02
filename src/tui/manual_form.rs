@@ -12,7 +12,7 @@
 //! itself what it refuses that only that machine can tell.
 
 use shaman_client_model::provider_management::{
-    ManualDraft, ManualDraftRefusal, ManualField, masked_env_row,
+    ManualDraft, ManualDraftRefusal, ManualField, draining_note, masked_env_row,
 };
 
 use crate::protocol::{ManualAcpProvider, ProviderId};
@@ -195,14 +195,9 @@ impl ManualForm {
             Ok(ProviderManaged::Defined(saved)) => {
                 let name = saved.provider.display_name.clone();
                 self.open = None;
-                Some(match saved.draining_sessions {
-                    0 => format!("Saved {name}."),
-                    1 => format!(
-                        "Saved {name}. 1 session finishes its turn on the definition before."
-                    ),
-                    sessions => format!(
-                        "Saved {name}. {sessions} sessions finish their turn on the definition before."
-                    ),
+                Some(match draining_note(saved.draining_sessions) {
+                    Some(note) => format!("Saved {name}. {note}"),
+                    None => format!("Saved {name}."),
                 })
             }
             Ok(_) => None,
@@ -435,5 +430,28 @@ impl OpenForm {
             (ManualField::Environment, Some(row)) => self.env.refuse(row, message),
             _ => self.refusal = Some((field, message)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The form sits inside the Application's state, whose `Debug` may reach
+    /// a log, so it tells an environment by how many rows it holds alone.
+    #[test]
+    fn the_forms_debug_tells_no_env_value() {
+        let mut form = ManualForm::default();
+        form.open_new();
+        for _ in 0..4 {
+            form.select_next();
+        }
+        form.insert("TOKEN=hunter2");
+        assert!(
+            form.view()
+                .is_some_and(|view| view.env == ["TOKEN=••••••••"])
+        );
+        let told = format!("{form:?}");
+        assert!(!told.contains("hunter2"), "{told}");
     }
 }

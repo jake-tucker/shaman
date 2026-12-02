@@ -2495,10 +2495,19 @@ impl TuiState {
 
     /// Asks the Client's own Server afresh for every Provider it hosts, for
     /// the surfaces presenting them.
+    /// Reads are coalesced, so asking while one is out owes one more rather
+    /// than sending it.
     pub(super) fn read_providers(&mut self) {
         let request = self.provider_inventory.ask();
-        self.provider_asks
-            .push(ApplicationTransition::ReadProviderInventory(request));
+        self.send_inventory_read(request);
+    }
+
+    /// Sends the inventory read `request`, where one is to be sent.
+    fn send_inventory_read(&mut self, request: Option<ProviderRequest>) {
+        if let Some(request) = request {
+            self.provider_asks
+                .push(ApplicationTransition::ReadProviderInventory(request));
+        }
     }
 
     /// Whether a surface presenting the Providers is on show, which follows
@@ -2509,10 +2518,9 @@ impl TuiState {
             || self.registry_browser.is_open()
     }
 
-    /// Hands every surface presenting the Providers the inventory last told.
+    /// Lets every surface presenting the Providers follow the inventory last
+    /// told, which each reads from the one holder.
     fn share_inventory(&mut self) {
-        let inventory = self.provider_inventory.latest().cloned();
-        self.settings_panel.adopt_inventory(inventory);
         self.refresh_onboarding(Heard::Settings);
     }
 
@@ -5279,23 +5287,29 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ProviderInventoryRead { request, result } => {
-                match result {
+                let owed = match result {
                     Ok(inventory) => {
-                        if self.state.provider_inventory.adopt(request, inventory) {
+                        let (adopted, owed) =
+                            self.state.provider_inventory.adopt(request, inventory);
+                        if adopted {
                             self.state.share_inventory();
                         }
+                        owed
                     }
-                    // The inventory last told stands; a surface reading it
-                    // lists the Native Providers at the least.
+                    // The inventory last told stands, and the Providers tab
+                    // says it could not be read.
                     Err(failure) => {
-                        if self.state.provider_inventory.fail(request) {
-                            tracing::warn!(
-                                "could not read the provider inventory: {}",
-                                failure.message
-                            );
-                        }
+                        tracing::warn!(
+                            "could not read the provider inventory: {}",
+                            failure.message
+                        );
+                        self.state
+                            .provider_inventory
+                            .fail(request, failure.message)
+                            .1
                     }
-                }
+                };
+                self.state.send_inventory_read(owed);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::AcpRegistryRead { request, result } => {
@@ -5307,9 +5321,11 @@ impl Application {
                     self.state.provider_inventory.adopt_told(inventory.clone());
                     self.state.share_inventory();
                 }
-                self.state
-                    .settings_panel
-                    .settle_update_check(request, result.as_ref().map(|_| ()));
+                self.state.settings_panel.settle_update_check(
+                    request,
+                    result.as_ref().map(|_| ()),
+                    &self.state.provider_inventory,
+                );
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ProviderManaged {
@@ -6697,6 +6713,7 @@ impl Application {
                     column,
                     screen_row,
                     self.state.model.settings(),
+                    &self.state.provider_inventory,
                 );
                 Ok(self.answer_availability_read(read))
             }
@@ -10550,27 +10567,42 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersPrevious => {
-                self.state.onboarding.select_previous_provider();
+                self.state
+                    .onboarding
+                    .select_previous_provider(self.state.provider_inventory.latest());
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersNext => {
-                self.state.onboarding.select_next_provider();
+                self.state
+                    .onboarding
+                    .select_next_provider(self.state.provider_inventory.latest());
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::OnboardingProvidersToggle => Ok(self
                 .state
                 .onboarding
-                .toggle_provider(self.state.model.settings())
+                .toggle_provider(OwnServer::of(
+                    self.state.model.settings(),
+                    &self.state.model_picker,
+                    self.state.provider_inventory.latest(),
+                ))
                 .map_or(ApplicationTransition::Continue, |(mutation, request)| {
                     ApplicationTransition::MutateSetting { mutation, request }
                 })),
-            SemanticCommandId::OnboardingProvidersRecheck => Ok(self
-                .state
-                .onboarding
-                .begin_recheck(self.state.model_picker.pushes(&Outlook::Local))
-                .map_or(ApplicationTransition::Continue, |recheck| {
+            SemanticCommandId::OnboardingProvidersRecheck => {
+                let recheck = self
+                    .state
+                    .onboarding
+                    .begin_recheck(self.state.model_picker.pushes(&Outlook::Local));
+                // A Provider installed elsewhere since is listed too, as the
+                // settings panel's re-check finds it.
+                if recheck.is_some() {
+                    self.state.read_providers();
+                }
+                Ok(recheck.map_or(ApplicationTransition::Continue, |recheck| {
                     ApplicationTransition::RecheckProviders { recheck }
-                })),
+                }))
+            }
             SemanticCommandId::OnboardingIconsPrevious => {
                 self.state.onboarding.select_previous_icons_answer();
                 Ok(ApplicationTransition::Continue)
@@ -11719,32 +11751,43 @@ impl Application {
                 None
             }
             SemanticCommandId::SettingsPrevious => {
-                self.state.settings_panel.select_previous();
+                self.state
+                    .settings_panel
+                    .select_previous(&self.state.provider_inventory);
                 None
             }
             SemanticCommandId::SettingsNext => {
-                self.state.settings_panel.select_next();
+                self.state
+                    .settings_panel
+                    .select_next(&self.state.provider_inventory);
                 None
             }
             SemanticCommandId::SettingsTabPrevious => {
-                let read = self
-                    .state
-                    .settings_panel
-                    .select_previous_tab(self.state.model.settings());
+                let read = self.state.settings_panel.select_previous_tab(
+                    self.state.model.settings(),
+                    &self.state.provider_inventory,
+                );
                 return self.answer_availability_read(read);
             }
             SemanticCommandId::SettingsTabNext => {
                 let read = self
                     .state
                     .settings_panel
-                    .select_next_tab(self.state.model.settings());
+                    .select_next_tab(self.state.model.settings(), &self.state.provider_inventory);
                 return self.answer_availability_read(read);
             }
             SemanticCommandId::SettingsRowOpen => {
                 // A row opening onto a choosing surface leaves the panel where
                 // it is and shows that surface over it, so the reader lands
                 // back on the same row once they have chosen.
-                let surface = match self.state.settings_panel.open_row() {
+                let surface = match self
+                    .state
+                    .settings_panel
+                    .open_row(&self.state.provider_inventory)
+                {
+                    Some(RowOpened::Enable(mutation)) => {
+                        return ApplicationTransition::mutate_setting(mutation);
+                    }
                     Some(RowOpened::Choice(surface)) => Some(surface),
                     Some(RowOpened::Providers(action)) => {
                         return self.take_providers_action(action);
@@ -11771,7 +11814,7 @@ impl Application {
                         let read = self
                             .state
                             .settings_panel
-                            .recheck(self.state.model.settings());
+                            .recheck(self.state.model.settings(), &self.state.provider_inventory);
                         return self.answer_availability_read(read);
                     }
                     None => None,
@@ -11813,10 +11856,14 @@ impl Application {
                 self.state.settings_panel.leave_provider();
                 None
             }
-            SemanticCommandId::SettingsValueCycle => {
-                self.state.settings_panel.cycle(self.state.model.settings())
-            }
-            SemanticCommandId::SettingsReset => self.state.settings_panel.reset(),
+            SemanticCommandId::SettingsValueCycle => self
+                .state
+                .settings_panel
+                .cycle(self.state.model.settings(), &self.state.provider_inventory),
+            SemanticCommandId::SettingsReset => self
+                .state
+                .settings_panel
+                .reset(&self.state.provider_inventory),
             SemanticCommandId::SettingsClose => {
                 self.state.settings_panel.close();
                 None
@@ -12026,13 +12073,41 @@ impl Application {
         request: ProviderRequest,
         result: &std::result::Result<ProviderManaged, ProviderFailure>,
     ) -> ApplicationTransition {
-        self.state.settings_panel.settle_act(request, result);
+        self.state
+            .settings_panel
+            .settle_act(request, result, &self.state.provider_inventory);
         if let Some(note) = self.state.manual_form.settle(request, result) {
             self.state.settings_panel.say(note);
         }
         let settled = self.state.registry_browser.settle(request, result);
         if result.is_ok() {
             self.state.read_providers();
+        }
+        if let Some((provider, failure)) = settled
+            .as_ref()
+            .and_then(|settled| settled.unseen_failure.as_ref())
+        {
+            let name = super::provider_management::provider_name(
+                self.state.provider_inventory.latest(),
+                provider,
+            );
+            self.state
+                .application_notice
+                .receive_install_failure(&name, failure);
+        }
+        // What the browser badges an install landing with is the catalog's to
+        // say, read again.
+        if settled
+            .as_ref()
+            .is_some_and(|settled| settled.landed && !settled.returns_to_onboarding)
+            && let Some(request) = self.state.registry_browser.reread()
+        {
+            self.state
+                .provider_asks
+                .push(ApplicationTransition::ReadAcpRegistry {
+                    request,
+                    refresh: false,
+                });
         }
         if settled.is_some_and(|settled| settled.returns_to_onboarding) {
             self.state.registry_browser.close();
@@ -12925,7 +13000,10 @@ impl Application {
                 SelectionSurface::Models => return command_for_model_picker_event(event),
                 SelectionSurface::ModelOptions => return command_for_model_options_event(event),
                 SelectionSurface::Onboarding => {
-                    return self.state.onboarding.command_for_event(event);
+                    return self
+                        .state
+                        .onboarding
+                        .command_for_event(event, self.state.provider_inventory.latest());
                 }
                 SelectionSurface::NumericEditor => {
                     return command_for_numeric_editor_event(event);
@@ -13238,9 +13316,11 @@ impl Application {
                 .state
                 .directory_browser
                 .point_at(self.state.model.directory_browser_mut(), position),
-            Some(PointerList::Settings) => {
-                self.state.settings_panel.point_at(position.x, position.y)
-            }
+            Some(PointerList::Settings) => self.state.settings_panel.point_at(
+                position.x,
+                position.y,
+                &self.state.provider_inventory,
+            ),
             Some(PointerList::ListEditor) => self
                 .state
                 .settings_panel
@@ -13340,7 +13420,9 @@ impl Application {
     pub fn wants_spinner(&self) -> bool {
         // A Provider's Availability being read is live work like any other, and
         // the row showing it animates only while the tick is armed.
-        self.state.settings_panel.is_reading(self.state.model.settings())
+        self.state
+            .settings_panel
+            .is_reading(self.state.model.settings(), &self.state.provider_inventory)
             // So is an install from the ACP Registry, wearing a Spinner of its
             // own in the browser.
             || self.state.registry_browser.is_installing()

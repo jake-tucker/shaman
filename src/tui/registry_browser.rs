@@ -19,7 +19,9 @@
 
 use crate::protocol::{AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry};
 
-use shaman_client_model::provider_management::{RegistryBadge, browse, next_channel};
+use shaman_client_model::provider_management::{
+    RegistryBadge, browse, checksum_unverified, next_channel,
+};
 
 use super::{
     list_window::ListWindow,
@@ -40,8 +42,8 @@ pub(super) struct RegistryBrowser {
     query: String,
     /// The catalog last read, kept while a refresh is out so the list stays.
     catalog: Option<RegistryCatalog>,
-    /// The read awaited, and whether it reads the ACP Registry afresh.
-    reading: Option<(ProviderRequest, bool)>,
+    /// The read awaited.
+    reading: Option<ProviderRequest>,
     /// Why the newest read failed.
     failure: Option<String>,
     /// The entry focus stands on, among those listed for the query.
@@ -139,8 +141,12 @@ impl EntryView<'_> {
 impl RegistryBrowser {
     /// Opens the browser over `opening`, its search empty and focus on the
     /// first entry, reading the catalog: what the Server read within the last
-    /// few minutes, else afresh. Installs still running stay as they are.
+    /// few minutes, else afresh. Installs still running stay as they are;
+    /// what an earlier one came to is the catalog's to say now, since the
+    /// Provider may have been uninstalled since.
     pub(super) fn open(&mut self, opening: BrowserOpening) -> ProviderRequest {
+        self.installs
+            .retain(|install| install.state == InstallState::Installing);
         self.opening = Some(opening);
         self.query.clear();
         self.focus = 0;
@@ -150,7 +156,7 @@ impl RegistryBrowser {
         self.confirming = None;
         self.said = None;
         self.failure = None;
-        self.read(false)
+        self.read()
     }
 
     pub(super) fn close(&mut self) {
@@ -173,13 +179,19 @@ impl RegistryBrowser {
     pub(super) fn refresh(&mut self) -> Option<ProviderRequest> {
         self.is_open().then(|| {
             self.said = None;
-            self.read(true)
+            self.read()
         })
     }
 
-    fn read(&mut self, refresh: bool) -> ProviderRequest {
+    /// Reads the catalog again as the Server read it lately, so an install
+    /// landing is badged as the catalog has it; nothing while closed.
+    pub(super) fn reread(&mut self) -> Option<ProviderRequest> {
+        self.is_open().then(|| self.read())
+    }
+
+    fn read(&mut self) -> ProviderRequest {
         let request = ProviderRequest::new();
-        self.reading = Some((request, refresh));
+        self.reading = Some(request);
         request
     }
 
@@ -189,7 +201,7 @@ impl RegistryBrowser {
         request: ProviderRequest,
         result: Result<RegistryCatalog, ProviderFailure>,
     ) {
-        if self.reading.map(|(awaited, _)| awaited) != Some(request) {
+        if self.reading != Some(request) {
             return;
         }
         self.reading = None;
@@ -275,8 +287,15 @@ impl RegistryBrowser {
             self.said = Some(format!("{} is not available for this platform", entry.name));
             return InstallAsked::Nothing;
         }
-        if self.install_of(&provider) == Some(&InstallState::Installing) {
-            return InstallAsked::Nothing;
+        match self.install_of(&provider) {
+            Some(InstallState::Installing) => return InstallAsked::Nothing,
+            // Installed from here since the catalog was read: what the catalog
+            // says of it is out of date until it is read again.
+            Some(InstallState::Installed { .. }) => {
+                self.said = Some(format!("{} is installed", entry.name));
+                return InstallAsked::Nothing;
+            }
+            Some(InstallState::Failed(_)) | None => {}
         }
         let ask = match RegistryBadge::of(entry) {
             Some(RegistryBadge::Installed) => {
@@ -328,19 +347,28 @@ impl RegistryBrowser {
         install.state = match result {
             Ok(ProviderManaged::Installed(installed)) => InstallState::Installed {
                 version: installed.version.clone(),
-                checksum_unverified: installed.checksum_verified == Some(false),
+                checksum_unverified: checksum_unverified(installed),
             },
             Ok(ProviderManaged::Updated(update)) => InstallState::Installed {
                 version: update.install.version.clone(),
-                checksum_unverified: update.install.checksum_verified == Some(false),
+                checksum_unverified: checksum_unverified(&update.install),
             },
             Ok(_) => return None,
             Err(failure) => InstallState::Failed(failure.message.clone()),
         };
         let landed = matches!(install.state, InstallState::Installed { .. });
+        // A failure no one is shown, the browser having closed, is the
+        // caller's to say elsewhere.
+        let unseen_failure = match (&install.state, self.opening) {
+            (InstallState::Failed(failure), None) => {
+                Some((install.provider.clone(), failure.clone()))
+            }
+            _ => None,
+        };
         Some(Settled {
             landed,
             returns_to_onboarding: landed && self.opening == Some(BrowserOpening::Onboarding),
+            unseen_failure,
         })
     }
 
@@ -419,10 +447,12 @@ impl RegistryBrowser {
 }
 
 /// What an act the browser asked came to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Settled {
     /// Whether it installed or updated the Provider.
     pub(super) landed: bool,
     /// Whether that closes the browser, having stood over Onboarding.
     pub(super) returns_to_onboarding: bool,
+    /// The Provider whose install failed after the browser closed, and why.
+    pub(super) unseen_failure: Option<(ProviderId, String)>,
 }

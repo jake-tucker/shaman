@@ -18,7 +18,7 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::header::SessionHeader;
-use shaman_client_model::provider_management::ManualField;
+use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::working::{WorkingState, working_elapsed};
@@ -2617,11 +2617,10 @@ fn render_registry_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect, 
         picker_search_line(view.query, width),
         theme.text.subdued,
     )];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
+    // The wall clock is the Application's, which tests inject, so what the
+    // banner says of the catalog's age is read deterministically.
+    let now = state.session_now().0;
+
     let banner = view.banner.as_ref().map(|banner| match banner {
         RegistryBanner::Reading => ("Reading the ACP registry…".to_owned(), theme.text.subdued),
         RegistryBanner::Offline { fetched_at_millis } => (
@@ -2780,9 +2779,9 @@ fn registry_entry_strip(
             ""
         };
         let unverified = if entry.checksum_unverified() {
-            " · unverified checksum"
+            format!(" · {UNVERIFIED_CHECKSUM}")
         } else {
-            ""
+            String::new()
         };
         lines.push(Line::styled(
             truncate_to_width(&format!("Channel: {channel}{cycle}{unverified}"), width),
@@ -2859,7 +2858,9 @@ fn registry_entry_pane<'a>(
     }
     if entry.checksum_unverified() {
         pane.line(
-            "Checksum  unverified checksum: the ACP registry publishes none for this download",
+            &format!(
+                "Checksum  {UNVERIFIED_CHECKSUM}: the ACP registry publishes none for this download"
+            ),
             width,
             theme.text.subdued,
         );
@@ -2873,9 +2874,9 @@ fn registry_entry_pane<'a>(
             _,
         ) => {
             let unverified = if *checksum_unverified {
-                " · unverified checksum"
+                format!(" · {UNVERIFIED_CHECKSUM}")
             } else {
-                ""
+                String::new()
             };
             pane.line(
                 &format!("Installed v{version}{unverified}"),
@@ -2904,7 +2905,9 @@ fn registry_entry_pane<'a>(
 /// The manual ACP form: each field on a row of its own beneath its label,
 /// the arguments and environment as list editors, the environment's values
 /// masked until revealed, what the draft or the Server refused beside the
-/// field at fault, and the Save row and keys at the foot.
+/// field at fault, and the Save row and keys at the foot. A form taller than
+/// the screen keeps its foot and scrolls the fields above it, so the field or
+/// row focus stands on is always in view.
 fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
     let Some(form) = state.manual_form.view() else {
         return;
@@ -2918,7 +2921,6 @@ fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
             theme.form_field.text
         }
     };
-    let mut lines = Vec::new();
     let refusal = |field: ManualField| {
         form.refusal
             .filter(|(refused, _)| *refused == field)
@@ -2926,10 +2928,14 @@ fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
                 Line::styled(truncate_to_width(message, width), theme.feedback.error)
             })
     };
-    let text_field =
-        |lines: &mut Vec<Line<'static>>, field: ManualField, value: &str, hint: &str| {
+    let mut body = Vec::new();
+    // The lines of the body focus stands on, which the window keeps in view.
+    let mut focused_lines = 0..0;
+    let mut text_field =
+        |body: &mut Vec<Line<'static>>, field: ManualField, value: &str, hint: &str| {
             let focused = form.focus == FormRow::Field(field);
-            lines.push(Line::styled(field.label(), theme.text.subdued));
+            let start = body.len();
+            body.push(Line::styled(field.label(), theme.text.subdued));
             let locked = field == ManualField::Id && form.locked_id;
             let shown = if value.is_empty() && !focused {
                 hint.to_owned()
@@ -2943,43 +2949,55 @@ fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
             } else {
                 field_style(focused)
             };
-            lines.push(Line::styled(
+            body.push(Line::styled(
                 truncate_from_left_to_width(&format!("{marker}{shown}{suffix}"), width),
                 style,
             ));
-            lines.extend(refusal(field));
+            body.extend(refusal(field));
+            if focused {
+                focused_lines = start..body.len();
+            }
         };
     text_field(
-        &mut lines,
+        &mut body,
         ManualField::Id,
         form.id,
         "lowercase letters, digits, - and _",
     );
     text_field(
-        &mut lines,
+        &mut body,
         ManualField::DisplayName,
         form.display_name,
         "optional",
     );
     text_field(
-        &mut lines,
+        &mut body,
         ManualField::Command,
         form.command,
         "an absolute path, ~/…, or a name found on PATH",
     );
-    lines.push(Line::styled(
+    let mut list = |body: &mut Vec<Line<'static>>, field: ManualField, view: ListEditorView<'_>| {
+        let start = body.len();
+        body.extend(view.rows(width, view.entries.len() + 1, theme));
+        let mut end = start + view.focus + 1;
+        if let Some(error) = view.error {
+            body.push(Line::styled(
+                truncate_to_width(error, width),
+                theme.feedback.error,
+            ));
+            end = body.len();
+        }
+        if form.focus == FormRow::Field(field) {
+            focused_lines = start + view.focus..end;
+        }
+    };
+    body.push(Line::styled(
         ManualField::Arguments.label(),
         theme.text.subdued,
     ));
-    lines.extend(form.args.rows(width, form.args.entries.len() + 1, theme));
-    if let Some(error) = form.args.error {
-        lines.push(Line::styled(
-            truncate_to_width(error, width),
-            theme.feedback.error,
-        ));
-    }
+    list(&mut body, ManualField::Arguments, form.args);
     let reveal = if form.reveal { "shown" } else { "masked" };
-    lines.push(Line::styled(
+    body.push(Line::styled(
         format!("{} ({reveal} · Ctrl+R)", ManualField::Environment.label()),
         theme.text.subdued,
     ));
@@ -2987,36 +3005,36 @@ fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
         entries: &form.env,
         ..form.env_view
     };
-    lines.extend(env_view.rows(width, form.env.len() + 1, theme));
-    if let Some(error) = form.env_view.error {
-        lines.push(Line::styled(
-            truncate_to_width(error, width),
-            theme.feedback.error,
-        ));
-    }
-    lines.extend(refusal(ManualField::Environment));
-    lines.push(Line::default());
+    list(&mut body, ManualField::Environment, env_view);
+    body.extend(refusal(ManualField::Environment));
+
+    let mut foot = vec![Line::default()];
     if let Some(error) = form.error {
-        lines.push(Line::styled(
+        foot.push(Line::styled(
             truncate_to_width(error, width),
             theme.feedback.error,
         ));
     }
     let save = if form.saving { "Saving…" } else { "Save" };
     let focused = form.focus == FormRow::Save;
-    lines.push(Line::styled(
+    foot.push(Line::styled(
         format!("{}{save}", if focused { "› " } else { "  " }),
         field_style(focused),
     ));
-    lines.push(Line::styled(
+    foot.push(Line::styled(
         truncate_to_width(
             "↑↓ move · Ctrl+D remove row · Ctrl+S save · Esc cancel",
             width,
         ),
         theme.text.subdued,
     ));
-    let wanted = u16::try_from(lines.len().saturating_add(2)).unwrap_or(u16::MAX);
-    let area = centered_rect(main, width_cells, wanted.min(main.height.saturating_sub(2)));
+    let wanted = body.len() + foot.len() + 2;
+    let height = wanted.min(usize::from(main.height.saturating_sub(2)));
+    let room = height.saturating_sub(2 + foot.len());
+    let first = manual_form_window(body.len(), room, focused_lines);
+    let mut lines = body.into_iter().skip(first).take(room).collect::<Vec<_>>();
+    lines.extend(foot);
+    let area = centered_rect(main, width_cells, u16::try_from(height).unwrap_or(u16::MAX));
     let title = format!(" {} ", form.title);
     render_overlay_box(
         frame,
@@ -3027,6 +3045,20 @@ fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
         &title,
         theme,
     );
+}
+
+/// The first of `rows` lines a window `room` lines tall shows: the top while
+/// they fit, else as far down as keeps `focused` — the lines focus stands on
+/// — in view, their start first where they are taller than the window.
+fn manual_form_window(rows: usize, room: usize, focused: std::ops::Range<usize>) -> usize {
+    if rows <= room {
+        return 0;
+    }
+    focused
+        .end
+        .saturating_sub(room)
+        .min(focused.start)
+        .min(rows - room)
 }
 
 fn render_session_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
@@ -4624,8 +4656,9 @@ const SETTINGS_PANEL_SPLIT_LIST: u16 = 10;
 /// only ever click something this frame actually drew.
 fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
     let panel = &state.settings_panel;
-    let rows = panel.rows(state.settings(), state.pinned_settings());
-    let focus = panel.focus(state.settings(), state.pinned_settings());
+    let inventory = &state.provider_inventory;
+    let rows = panel.rows(state.settings(), state.pinned_settings(), inventory);
+    let focus = panel.focus(state.settings(), state.pinned_settings(), inventory);
     let split = SplitBox::fits(main);
     let width = main.width.saturating_sub(4).min(76);
     let provider = focus.as_ref().and_then(|focus| focus.provider.as_ref());
@@ -4723,7 +4756,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
         let (headline, style) = match &focus {
             Some(PanelFocus {
                 error: Some(error), ..
-            }) => ((*error).to_owned(), theme.feedback.error),
+            }) => (error.clone().into_owned(), theme.feedback.error),
             Some(PanelFocus {
                 condition: Some(condition),
                 ..

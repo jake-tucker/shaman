@@ -292,6 +292,83 @@ fn space_on_a_detected_provider_turns_it_on_and_the_inventory_promotes_it() {
         "turned on, it joins the configured providers: {}",
         rows.join("\n")
     );
+    assert!(
+        screen(&application).contains("› Goose"),
+        "focus goes with it: {}",
+        screen(&application)
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' ')),
+        MutatesSetting(SettingMutation::ProviderAcp {
+            provider: ProviderId::new("goose"),
+            pin: AcpProviderPin::Enabled(Some(false)),
+        }),
+        "so a second Space acts on the provider picked, never one that slid into its row"
+    );
+}
+
+#[test]
+fn a_failed_inventory_read_is_said_on_the_tab() {
+    let workspace = workspace_dir();
+    let mut application = connected_application(workspace.path());
+    deliver_settings(&mut application, EffectiveSettings::default());
+    press_with(&mut application, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    press(&mut application, KeyCode::Char(','));
+    press(&mut application, KeyCode::Right);
+    let request = application
+        .take_provider_asks()
+        .into_iter()
+        .find_map(|ask| match ask {
+            ApplicationTransition::ReadProviderInventory(request) => Some(request),
+            _ => None,
+        })
+        .expect("the inventory is read");
+    application
+        .handle_event(ApplicationEvent::ProviderInventoryRead {
+            request,
+            result: Err(failure(ProviderRefusalKind::Failed, "connection refused")),
+        })
+        .expect("hear the failure");
+    let shown = screen(&application);
+    assert!(
+        shown.contains("Could not read the providers this machine hosts: connection refused"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Codex"),
+        "the native providers still list: {shown}"
+    );
+}
+
+#[test]
+fn inventory_reads_are_coalesced_while_one_is_out() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    // The tab is on show, so each push asks the inventory again.
+    deliver_settings(&mut application, EffectiveSettings::default());
+    let first = application.take_provider_asks();
+    assert_eq!(first.len(), 1, "{first:?}");
+    for _ in 0..3 {
+        deliver_settings(&mut application, EffectiveSettings::default());
+    }
+    assert!(
+        application.take_provider_asks().is_empty(),
+        "no second read while one is out"
+    );
+    let ApplicationTransition::ReadProviderInventory(request) = first[0].clone() else {
+        panic!("an inventory read");
+    };
+    application
+        .handle_event(ApplicationEvent::ProviderInventoryRead {
+            request,
+            result: Ok(mixed_inventory()),
+        })
+        .expect("hear the inventory");
+    assert_eq!(
+        application.take_provider_asks().len(),
+        1,
+        "the one owed goes out once the answer lands"
+    );
 }
 
 #[test]
@@ -334,7 +411,7 @@ fn uninstall_asks_twice_and_a_conflict_is_said_inline() {
     );
     let asked = screen(&application);
     assert!(
-        asked.contains("Uninstall Qwen Code? Its sessions stay readable."),
+        asked.contains("Uninstall Qwen Code? Past sessions that used it stay readable."),
         "{asked}"
     );
     let ApplicationTransition::ManageProvider {
@@ -821,5 +898,138 @@ fn onboarding_lists_detected_providers_apart_and_space_turns_one_on() {
         }),
         "{}",
         screen(&application)
+    );
+}
+
+#[test]
+fn the_manual_form_scrolls_to_keep_focus_and_save_in_view_on_a_short_screen() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    press(&mut application, KeyCode::Char('a'));
+    type_text(&mut application, "many");
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Down);
+    type_text(&mut application, "many");
+    press(&mut application, KeyCode::Down);
+    for arg in 0..12 {
+        type_text(&mut application, &format!("--arg-{arg}"));
+        press(&mut application, KeyCode::Down);
+    }
+    let short = rendered_application_rows_at(&application, NARROW.0, 24).join("\n");
+    assert!(
+        short.contains("› Add an argument"),
+        "the row focus stands on is in view: {short}"
+    );
+    assert!(
+        short.contains("Save"),
+        "Save keeps its place at the foot: {short}"
+    );
+    assert!(short.contains("Ctrl+S save"), "{short}");
+    for _ in 0..13 {
+        press(&mut application, KeyCode::Up);
+    }
+    let top = rendered_application_rows_at(&application, NARROW.0, 24).join("\n");
+    assert!(
+        top.contains("› many"),
+        "scrolled back up to the command: {top}"
+    );
+}
+
+#[test]
+fn the_registry_browser_forgets_an_old_install_and_reads_the_catalog_again_when_one_lands() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    open_browser(&mut application, registry(false));
+    type_text(&mut application, "unchecked");
+    let ApplicationTransition::ManageProvider {
+        request, provider, ..
+    } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter installs");
+    };
+    let mut installed = install("unchecked", "Unchecked Agent", "2.0.0");
+    installed.checksum_verified = Some(false);
+    application
+        .handle_event(ApplicationEvent::ProviderManaged {
+            request,
+            provider,
+            result: Ok(ProviderManaged::Installed(installed)),
+        })
+        .expect("hear the install");
+    assert!(
+        application.take_provider_asks().iter().any(|ask| matches!(
+            ask,
+            ApplicationTransition::ReadAcpRegistry { refresh: false, .. }
+        )),
+        "the catalog is read again so its badges follow the install"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::Continue,
+        "an entry installed from here is not installed again"
+    );
+    assert!(screen(&application).contains("Unchecked Agent is installed"));
+
+    press(&mut application, KeyCode::Esc);
+    open_browser(&mut application, registry(false));
+    type_text(&mut application, "unchecked");
+    let reopened = screen(&application);
+    assert!(
+        !reopened.contains("· installed"),
+        "an install from before is the catalog's to say, which says it is not: {reopened}"
+    );
+}
+
+#[test]
+fn an_install_that_fails_after_the_browser_closed_raises_a_notice() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    open_browser(&mut application, registry(false));
+    type_text(&mut application, "unchecked");
+    let ApplicationTransition::ManageProvider {
+        request, provider, ..
+    } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter installs");
+    };
+    press(&mut application, KeyCode::Esc);
+    application
+        .handle_event(ApplicationEvent::ProviderManaged {
+            request,
+            provider,
+            result: Err(failure(
+                ProviderRefusalKind::AcpRegistry,
+                "download timed out",
+            )),
+        })
+        .expect("hear the failure");
+    press(&mut application, KeyCode::Esc);
+    let shown = screen(&application);
+    assert!(
+        shown.contains("Could not install unchecked: download timed out"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn onboarding_recheck_reads_the_inventory_again() {
+    let workspace = workspace_dir();
+    let mut application = onboarding_without_natives(workspace.path());
+    answer_inventory(
+        &mut application,
+        ProviderInventory {
+            providers: natives(),
+        },
+    );
+    assert!(matches!(
+        press(&mut application, KeyCode::Char('r')),
+        ApplicationTransition::RecheckProviders { .. }
+    ));
+    assert!(
+        application
+            .take_provider_asks()
+            .iter()
+            .any(|ask| matches!(ask, ApplicationTransition::ReadProviderInventory(_))),
+        "a provider installed elsewhere is listed too"
     );
 }

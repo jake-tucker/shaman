@@ -33,8 +33,10 @@ use super::{
     slots::{truncate_from_left_to_width, truncate_to_width},
 };
 
-/// An open list editor and the draft it holds.
-#[derive(Clone, Debug)]
+/// An open list editor and the draft it holds. Its `Debug` tells how many
+/// entries the draft holds and never what they say, since a form's list may
+/// be an environment whose values are secrets (ADR-0043).
+#[derive(Clone)]
 pub(super) struct ListEditor {
     source: ListSource,
     entries: Vec<String>,
@@ -69,6 +71,18 @@ pub(super) struct ListEditorView<'a> {
     pub(super) window: &'a ListWindow,
     /// Where a frame drew each row, by its place, for a host that records it.
     pub(super) targets: &'a PointerTargets<usize>,
+}
+
+impl std::fmt::Debug for ListEditor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ListEditor")
+            .field("source", &self.source)
+            .field("entries", &self.entries.len())
+            .field("focus", &self.focus)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a list editor edits: a Setting holding a list, or a list that is one
