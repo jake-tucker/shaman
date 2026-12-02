@@ -56,9 +56,10 @@ use std::{borrow::Cow, cell::RefCell, ops::Range};
 
 use shaman_client_model::provider_management::{
     ProviderGroup, REMOVAL_KEEPS_SESSIONS, RemovalKind, UNVERIFIED_CHECKSUM,
-    acp_permissions_change, acp_permissions_reset, checksum_unverified, draining_note, enabled_in,
+    acp_permissions_change, acp_permissions_reset, checksum_unverified, enabled_in,
     enablement_change, env_names_line, launch_line, listed_with_natives, next_acp_permissions,
-    removal, shadowed_words, source_words,
+    read_failed_words, refusal_sentence, removal, shadowed_words, source_words,
+    update_failed_words, update_words, updates_check_failed_words,
 };
 
 use crate::protocol::{
@@ -1407,9 +1408,9 @@ impl SettingsPanel {
                     format!("Updates available: {}.", updates.join(", "))
                 });
             }
-            Err(failure) => {
-                self.report_failure(format!("Could not check for updates: {}", failure.message))
-            }
+            Err(failure) => self.report_failure(updates_check_failed_words(&refusal_sentence(
+                &failure.message,
+            ))),
         }
     }
 
@@ -1428,16 +1429,8 @@ impl SettingsPanel {
         let act = self.acts.remove(place);
         let name = super::provider_management::provider_name(inventory.latest(), &act.provider);
         match result {
-            Ok(ProviderManaged::Updated(update)) if !update.changed => {
-                self.say(format!("{name} is up to date."));
-            }
             Ok(ProviderManaged::Updated(update)) => {
-                self.say(format!(
-                    "Updated {name} to v{}.{}",
-                    update.install.version,
-                    draining_note(update.draining_sessions)
-                        .map_or_else(String::new, |note| format!(" {note}"))
-                ));
+                self.say(format!("{name}: {}", update_words(update)));
             }
             Ok(ProviderManaged::Uninstalled) => self.say(format!("Uninstalled {name}.")),
             Ok(ProviderManaged::Removed) => {
@@ -1447,6 +1440,10 @@ impl SettingsPanel {
             Err(failure) if failure.is_conflict() => self.report_failure(format!(
                 "{name} is busy: {}. Try again once its sessions have finished their turns.",
                 failure.message
+            )),
+            Err(failure) if act.act == ServerAct::Update => self.report_failure(format!(
+                "{name}: {}",
+                update_failed_words(&refusal_sentence(&failure.message))
             )),
             Err(failure) => self.report_failure(format!(
                 "Could not {} {name}: {}",
@@ -1500,8 +1497,9 @@ impl SettingsPanel {
         // than quietly listing the Native Providers alone.
         let error = self.error.as_deref().map(Cow::Borrowed).or_else(|| {
             let failure = inventory.failure().filter(|_| self.lists_providers())?;
-            Some(Cow::Owned(format!(
-                "Could not read the providers this machine hosts: {failure}"
+            Some(Cow::Owned(read_failed_words(
+                &refusal_sentence(failure),
+                inventory.latest().is_some(),
             )))
         });
         Some(PanelFocus {
@@ -1936,6 +1934,22 @@ impl SettingsPanel {
             Selected::Row(PanelEntry::Heading(_) | PanelEntry::Action(_))
             | Selected::Own(_, OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck) => None,
         }
+    }
+
+    /// Turns the Provider focus stands on on or off, as Space on its row
+    /// does, wherever among its own items the keys stand; nothing where focus
+    /// stands on no Provider.
+    pub(super) fn toggle_provider(
+        &mut self,
+        settings: &EffectiveSettings,
+        inventory: &InventoryHold,
+    ) -> Option<SettingMutation> {
+        let provider = match self.selected(inventory)? {
+            Selected::Row(PanelEntry::Provider(provider)) | Selected::Own(provider, _) => provider,
+            Selected::Row(_) => return None,
+        };
+        self.forget_said();
+        provider.toggle(settings)
     }
 
     /// Takes the focused Setting's pin out of the Config Document. The reset

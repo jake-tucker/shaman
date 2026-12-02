@@ -3760,17 +3760,6 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::SettingsProvidersCheckUpdates,
-        title: "Check providers for updates",
-        reach: SemanticReach::Client,
-        description: "Read the ACP registry afresh to learn which installed providers have updates",
-        only: None,
-        listed: None,
-        slash: None,
-        terminal: None,
-        window: None,
-    },
-    SemanticCommandDescriptor {
         id: SemanticCommandId::RegistryBrowserPrevious,
         title: "Previous ACP registry entry",
         reach: SemanticReach::Client,

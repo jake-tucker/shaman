@@ -568,7 +568,6 @@ pub enum SemanticCommandId {
     /// manual ACP form, and Onboarding's way into that browser.
     SettingsProvidersBrowseRegistry,
     SettingsProvidersAddManual,
-    SettingsProvidersCheckUpdates,
     RegistryBrowserPrevious,
     RegistryBrowserNext,
     RegistryBrowserSearchInsert,
@@ -1005,7 +1004,6 @@ impl SemanticCommandId {
             Self::SettingsListCancel => "settings.list.cancel",
             Self::SettingsProvidersBrowseRegistry => "settings.providers.browse-registry",
             Self::SettingsProvidersAddManual => "settings.providers.add-manual",
-            Self::SettingsProvidersCheckUpdates => "settings.providers.check-updates",
             Self::RegistryBrowserPrevious => "registry-browser.previous",
             Self::RegistryBrowserNext => "registry-browser.next",
             Self::RegistryBrowserSearchInsert => "registry-browser.search.insert",

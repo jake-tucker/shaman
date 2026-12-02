@@ -4914,8 +4914,9 @@ fn settings_footer(
     truncate_to_width(&hints.join(SETTINGS_HINT_GAP), width)
 }
 
-/// The keys the Providers tab adds, each a row at its foot too.
-const PROVIDERS_KEYS: [&str; 3] = ["b browse", "a add", "u updates"];
+/// The keys the Providers tab adds: the first three each a row at its foot
+/// too, and re-checking every enabled Provider's Availability.
+const PROVIDERS_KEYS: [&str; 4] = ["b browse", "a add", "u updates", "r re-check"];
 
 /// What a wide settings panel lays out beneath and around its split: the box,
 /// the columns inside its border, the tab bar heading it, its rows, and the

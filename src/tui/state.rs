@@ -10137,13 +10137,6 @@ impl Application {
             // change: a thumbnail's click target reaches it, and it does
             // nothing yet.
             SemanticCommandId::AttachmentOpen => Ok(ApplicationTransition::Continue),
-            // The desktop app's Providers tab answers these; the settings panel's
-            // Providers tab here offers none of them yet, so they do nothing.
-            SemanticCommandId::SettingsProviderToggle
-            | SemanticCommandId::SettingsProvidersRecheck
-            | SemanticCommandId::SettingsProvidersCheckUpdates => {
-                Ok(ApplicationTransition::Continue)
-            }
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {
                     return Ok(ApplicationTransition::Continue);
@@ -10864,6 +10857,8 @@ impl Application {
             }
             command @ (SemanticCommandId::SettingsProvidersBrowseRegistry
             | SemanticCommandId::SettingsProvidersAddManual
+            | SemanticCommandId::SettingsProviderToggle
+            | SemanticCommandId::SettingsProvidersRecheck
             | SemanticCommandId::SettingsProvidersCheckUpdates) => {
                 Ok(self.handle_settings_panel_command(command))
             }
@@ -11891,6 +11886,17 @@ impl Application {
             }
             SemanticCommandId::SettingsProvidersCheckUpdates => {
                 return self.take_providers_action(ProvidersAction::CheckForUpdates);
+            }
+            SemanticCommandId::SettingsProviderToggle => self
+                .state
+                .settings_panel
+                .toggle_provider(self.state.model.settings(), &self.state.provider_inventory),
+            SemanticCommandId::SettingsProvidersRecheck => {
+                let read = self
+                    .state
+                    .settings_panel
+                    .recheck(self.state.model.settings(), &self.state.provider_inventory);
+                return self.answer_availability_read(read);
             }
             _ => None,
         };

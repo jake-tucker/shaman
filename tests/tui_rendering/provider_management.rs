@@ -331,7 +331,7 @@ fn a_failed_inventory_read_is_said_on_the_tab() {
         .expect("hear the failure");
     let shown = screen(&application);
     assert!(
-        shown.contains("Could not read the providers this machine hosts: connection refused"),
+        shown.contains("Couldn't read providers. Connection refused."),
         "{shown}"
     );
     assert!(
@@ -1031,5 +1031,34 @@ fn onboarding_recheck_reads_the_inventory_again() {
             .iter()
             .any(|ask| matches!(ask, ApplicationTransition::ReadProviderInventory(_))),
         "a provider installed elsewhere is listed too"
+    );
+}
+
+#[test]
+fn the_shared_provider_commands_act_on_the_providers_tab() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), mixed_inventory());
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Char('r')),
+            ApplicationTransition::ListModels(_)
+        ),
+        "r re-checks every enabled provider's availability"
+    );
+    focus_row(&mut application, "Qwen Code");
+    press(&mut application, KeyCode::Enter);
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::Command(
+                shaman::tui::CommandId::InvokeSemantic(
+                    shaman::tui::SemanticCommandId::SettingsProviderToggle,
+                ),
+            ))
+            .expect("toggle"),
+        MutatesSetting(SettingMutation::ProviderAcp {
+            provider: ProviderId::new("qwen-code"),
+            pin: AcpProviderPin::Enabled(Some(false)),
+        }),
+        "the toggle turns the provider in focus off from among its own items"
     );
 }

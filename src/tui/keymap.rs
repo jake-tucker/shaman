@@ -1429,6 +1429,9 @@ pub(super) fn command_for_settings_panel_event(
         (KeyCode::Char('u'), KeyModifiers::NONE) if lists_providers && !within => {
             SemanticCommandId::SettingsProvidersCheckUpdates
         }
+        (KeyCode::Char('r'), KeyModifiers::NONE) if lists_providers && !within => {
+            SemanticCommandId::SettingsProvidersRecheck
+        }
         _ => return None,
     };
     Some(CommandId::InvokeSemantic(semantic))
