@@ -13,6 +13,7 @@ mod memories;
 mod message_markdown;
 mod model_catalog;
 pub mod open_files;
+mod outbound_tls;
 pub mod paths;
 mod pictures;
 pub mod pricing;

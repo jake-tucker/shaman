@@ -55,9 +55,10 @@ const RETAINED_KEEPER_LOG_FILES: usize = 3;
 /// rustls, wherever a dependency builds it with its logging, names the host
 /// whose certificate it is to check — a Relay's among them — at debug and
 /// trace. Their warnings and errors say what went wrong without any of that.
-/// The platform verifier rustls checks a Relay's certificate with logs
-/// nothing at all: its errors name the host the certificate was checked for,
-/// and the names the certificate holds.
+/// The platform verifier rustls checks outbound HTTPS certificates with
+/// (Relays, the ACP Registry and pricing) logs nothing at all: its errors
+/// name the host the certificate was checked for, and the names the
+/// certificate holds.
 const PAYLOAD_BEARING_TARGETS: [(&str, LevelFilter); 7] = [
     ("rmcp", LevelFilter::WARN),
     ("tungstenite", LevelFilter::WARN),

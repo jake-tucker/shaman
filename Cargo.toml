@@ -14,6 +14,11 @@ path = "tests/integration.rs"
 name = "relay_system"
 path = "tests/relay_system.rs"
 
+# Sets `SSL_CERT_FILE` and proxy variables for its whole process, so it holds its one test alone.
+[[test]]
+name = "outbound_tls_system"
+path = "tests/outbound_tls_system.rs"
+
 [workspace]
 members = [
     "crates/shaman-client",
@@ -132,6 +137,9 @@ ratatui = { version = "0.29.0", features = ["unstable-rendered-line-info"] }
 # Shaman tells it the protocol and cell size rather than letting it probe (ADR 0038).
 ratatui-image = { version = "9.0.0", default-features = false }
 rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+# Outbound HTTPS (the ACP Registry and models.dev pricing) is verified against the operating system's trust store,
+# so a company's TLS-inspecting proxy trusted there is trusted for it too. Already built for shaman-pairing.
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
 shlex = "2"

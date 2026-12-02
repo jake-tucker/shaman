@@ -71,7 +71,9 @@ fn build(loopback_fixtures: bool) -> Result<reqwest::Client, String> {
             attempt.follow()
         }
     });
-    let builder = reqwest::Client::builder().redirect(redirects);
+    let builder = reqwest::Client::builder()
+        .use_preconfigured_tls(crate::outbound_tls::platform_tls_config("the ACP Registry"))
+        .redirect(redirects);
     let builder = if loopback_fixtures {
         builder.no_proxy()
     } else {

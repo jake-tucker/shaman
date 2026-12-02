@@ -1,0 +1,69 @@
+//! TLS configuration for outbound HTTPS requests from the Server (the ACP Registry and
+//! models.dev pricing), trusting what the operating system's trust store trusts so a
+//! corporate TLS-inspecting proxy trusted by the machine is trusted by Shaman too.
+
+use std::sync::Arc;
+
+/// A `rustls::ClientConfig` verified against the operating system's trust store and
+/// negotiating HTTP/1.1. A trust store that cannot be read trusts nothing, so every HTTPS
+/// endpoint is refused rather than the Server failing.
+pub(crate) fn platform_tls_config(target: &str) -> rustls::ClientConfig {
+    use rustls_platform_verifier::BuilderVerifierExt as _;
+
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring speaks every TLS version rustls deems safe");
+    let mut tls = match builder.clone().with_platform_verifier() {
+        Ok(verified) => verified.with_no_client_auth(),
+        Err(error) => {
+            tracing::warn!(
+                "no HTTPS request to {target} is trusted: the trust store is unreadable: {error}"
+            );
+            builder
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+        }
+    };
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls
+}
+
+/// Whether `error` came of a certificate the TLS handshake refused. The TLS error lies
+/// wrapped in I/O errors, whose own `source` passes over what they wrap, so each one is
+/// looked inside as well as past.
+pub(crate) fn untrusted_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(rustls::Error::InvalidCertificate(_)) = error.downcast_ref::<rustls::Error>() {
+        return true;
+    }
+    let wrapped = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref);
+    if let Some(wrapped) = wrapped
+        && untrusted_certificate(wrapped)
+    {
+        return true;
+    }
+    error.source().is_some_and(untrusted_certificate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::untrusted_certificate;
+
+    #[test]
+    fn a_refused_certificate_is_told_apart_however_deeply_it_is_wrapped() {
+        let refused = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        ));
+        assert!(untrusted_certificate(&refused));
+        assert!(!untrusted_certificate(&std::io::Error::other(
+            "connection refused"
+        )));
+        assert!(!untrusted_certificate(&std::io::Error::other(
+            rustls::Error::HandshakeNotComplete
+        )));
+    }
+}

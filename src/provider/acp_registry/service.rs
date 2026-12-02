@@ -909,7 +909,17 @@ impl AcpInstalls {
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
-                .map_err(|error| failed(error.to_string()))?;
+                .map_err(|error| {
+                    if crate::outbound_tls::untrusted_certificate(&error) {
+                        failed(
+                            "the download server's certificate is not one this machine's trust \
+                             store trusts"
+                                .to_owned(),
+                        )
+                    } else {
+                        failed(error.to_string())
+                    }
+                })?;
             let mut total = 0_u64;
             while let Some(chunk) = response
                 .chunk()

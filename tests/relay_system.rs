@@ -33,6 +33,9 @@ use tokio::{
 #[path = "support/build_id.rs"]
 mod build_id;
 
+#[path = "support/trusted_certificate.rs"]
+mod trusted_certificate;
+
 #[allow(dead_code)]
 mod support;
 
@@ -43,6 +46,7 @@ use support::{
     relay_voice::RelayVoice,
     short_code_forms::{another_code, form_held, forms_of},
 };
+use trusted_certificate::TrustedCertificate;
 
 /// A name nothing resolves, so a Server can reach the Relay by it only
 /// through the proxy, which knows where it is.
@@ -59,7 +63,7 @@ fn a_server_reaches_its_relays_through_the_system_proxy_and_trust_and_logs_nothi
     let proxy = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("bind the system's HTTP proxy");
     proxy.set_nonblocking(true).unwrap();
-    let trust = TrustedCertificate::mint();
+    let trust = TrustedCertificate::mint("Relay test authority");
     // SAFETY: nothing else in this process reads or writes the environment
     // while it changes: the binary holds this one test, and no runtime has
     // started yet.
@@ -91,76 +95,6 @@ fn a_server_reaches_its_relays_through_the_system_proxy_and_trust_and_logs_nothi
         .build()
         .unwrap()
         .block_on(reach_the_relays(proxy, trust));
-}
-
-/// A certificate for `127.0.0.1` issued by a CA of the test's own, and the
-/// bundle holding that CA as a trust store would.
-struct TrustedCertificate {
-    _directory: tempfile::TempDir,
-    bundle: std::path::PathBuf,
-    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
-    key: Vec<u8>,
-}
-
-impl TrustedCertificate {
-    fn mint() -> Self {
-        let mut authority = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        authority.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        authority.key_usages = vec![
-            rcgen::KeyUsagePurpose::KeyCertSign,
-            rcgen::KeyUsagePurpose::DigitalSignature,
-        ];
-        authority
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "Relay test authority");
-        let authority =
-            rcgen::CertifiedIssuer::self_signed(authority, rcgen::KeyPair::generate().unwrap())
-                .unwrap();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
-            .unwrap()
-            .signed_by(&key, &*authority)
-            .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let bundle = directory.path().join("trusted.pem");
-        std::fs::write(&bundle, pem("CERTIFICATE", authority.der())).unwrap();
-        Self {
-            _directory: directory,
-            bundle,
-            chain: vec![certificate.der().clone(), authority.der().clone()],
-            key: key.serialize_der(),
-        }
-    }
-
-    /// Writes the certificate's chain and its key to `directory`, in PEM, as
-    /// a Relay serving HTTPS itself reads them: the files they are in.
-    fn write(&self, directory: &std::path::Path) -> shaman_relay::TlsFiles {
-        let (chain, key) = (directory.join("chain.pem"), directory.join("key.pem"));
-        std::fs::write(
-            &chain,
-            self.chain
-                .iter()
-                .map(|certificate| pem("CERTIFICATE", certificate))
-                .collect::<String>(),
-        )
-        .unwrap();
-        std::fs::write(&key, pem("PRIVATE KEY", &self.key)).unwrap();
-        shaman_relay::TlsFiles::new(chain, key)
-    }
-}
-
-/// `der` in PEM, under `label`.
-fn pem(label: &str, der: &[u8]) -> String {
-    use base64::Engine as _;
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
-    let lines = encoded
-        .as_bytes()
-        .chunks(64)
-        .map(|line| String::from_utf8_lossy(line).into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("-----BEGIN {label}-----\n{lines}\n-----END {label}-----\n")
 }
 
 /// Admission by the scripted provider, which admits whoever it logs in.

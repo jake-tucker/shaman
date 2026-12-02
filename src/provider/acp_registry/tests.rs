@@ -1280,3 +1280,107 @@ async fn forgetting_an_install_removes_its_record_and_its_files() {
     restarted.adopt_installed();
     assert!(registry.hosted().is_empty());
 }
+
+/// Starts a loopback TLS listener presenting a self-signed certificate no trust store holds,
+/// returning its `https://127.0.0.1:<port>` base URL, handshake count, and server task.
+async fn untrusted_https_listener() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let certificate =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
+            .expect("mint a certificate no trust store holds");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.signing_key.serialize_der().into()),
+    )
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let attempted = handshakes.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            attempted.fetch_add(1, Ordering::AcqRel);
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+    (base, handshakes, task)
+}
+
+#[tokio::test]
+async fn reading_the_registry_over_an_untrusted_certificate_names_the_trust_store() {
+    let (base, handshakes, accepting) = untrusted_https_listener().await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let (clock, _hand) = ServerClock::manual();
+    let toolchains = Arc::new(Mutex::new(vec!["npx", "uvx"]));
+    let installs = AcpInstalls::new(
+        data_dir.path(),
+        registry(),
+        access_over(&base, &toolchains),
+        clock,
+    );
+
+    let unreachable = installs
+        .catalog(true)
+        .await
+        .expect_err("a certificate the trust store does not hold is refused");
+    assert!(
+        unreachable.to_string().contains("certificate")
+            && unreachable.to_string().contains("trust store"),
+        "expected trust-store refusal, got: {unreachable}"
+    );
+    assert!(
+        handshakes.load(Ordering::Acquire) > 0,
+        "the client did dial"
+    );
+
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn downloading_a_build_over_an_untrusted_certificate_names_the_trust_store() {
+    let fixture = Fixture::new().await;
+    let (https_base, handshakes, accepting) = untrusted_https_listener().await;
+    fixture.cdn.set_manifest(
+        json!([{
+            "id": "tool",
+            "name": "Tool",
+            "version": "1.0.0",
+            "distribution": {
+                "binary": {
+                    TARGET: {
+                        "archive": format!("{https_base}/tool.tar.gz"),
+                        "cmd": "./tool"
+                    }
+                }
+            }
+        }]),
+        "v1",
+    );
+
+    let refusal = fixture
+        .install("tool")
+        .await
+        .expect_err("a download whose certificate the trust store does not hold is refused");
+    assert!(
+        matches!(refusal, InstallRefusal::Download { .. }),
+        "expected download refusal, got: {refusal:?}"
+    );
+    assert!(
+        refusal.to_string().contains("certificate") && refusal.to_string().contains("trust store"),
+        "expected trust-store refusal, got: {refusal}"
+    );
+    assert!(
+        handshakes.load(Ordering::Acquire) > 0,
+        "the client did dial"
+    );
+
+    accepting.abort();
+}

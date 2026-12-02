@@ -46,14 +46,22 @@ const MOST_QUARANTINE_BYTES: usize = 1024 * 1024;
 pub struct RegistryUnreachable {
     /// What went wrong, for the Log.
     pub detail: String,
+    /// Whether the failure came from a TLS certificate the machine's trust store refused.
+    pub untrusted_certificate: bool,
 }
 
 impl std::fmt::Display for RegistryUnreachable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "the ACP registry could not be reached, and Shaman has not read it before; try again \
-             once this machine is online",
-        )
+        if self.untrusted_certificate {
+            formatter.write_str(
+                "the ACP registry's certificate is not one this machine's trust store trusts",
+            )
+        } else {
+            formatter.write_str(
+                "the ACP registry could not be reached, and Shaman has not read it before; try \
+                 again once this machine is online",
+            )
+        }
     }
 }
 
@@ -191,6 +199,7 @@ impl RegistryFetcher {
                         .ok_or_else(|| RegistryUnreachable {
                             detail: "it said nothing changed of a manifest Shaman no longer keeps"
                                 .to_owned(),
+                            untrusted_certificate: false,
                         })?;
                 let path = self.cache_path.clone();
                 match tokio::task::spawn_blocking(move || write_document(&path, &document)).await {
@@ -204,12 +213,12 @@ impl RegistryFetcher {
                 }
                 Ok(fetched)
             }
-            Err(detail) => {
-                tracing::warn!("could not read the ACP Registry: {detail}");
+            Err(failure) => {
+                tracing::warn!("could not read the ACP Registry: {}", failure.detail);
                 self.lock_cached()
                     .as_ref()
                     .map(|cached| cached.fetched(true))
-                    .ok_or(RegistryUnreachable { detail })
+                    .ok_or(failure)
             }
         }
     }
@@ -257,30 +266,42 @@ impl RegistryFetcher {
         Some(answer)
     }
 
-    async fn fetch_manifest(&self, etag: Option<&str>) -> Result<ManifestRead, String> {
-        let http = self.http.client().await?;
+    async fn fetch_manifest(
+        &self,
+        etag: Option<&str>,
+    ) -> Result<ManifestRead, RegistryUnreachable> {
+        let failed = |detail: String| RegistryUnreachable {
+            detail,
+            untrusted_certificate: false,
+        };
+        let http = self.http.client().await.map_err(failed)?;
         let read = async {
             let mut request = http.get(&self.bounds.manifest_url);
             if let Some(etag) = etag {
                 request = request.header(header::IF_NONE_MATCH, etag);
             }
-            let response = request.send().await.map_err(|error| error.to_string())?;
+            let response = request.send().await.map_err(|error| RegistryUnreachable {
+                untrusted_certificate: crate::outbound_tls::untrusted_certificate(&error),
+                detail: error.to_string(),
+            })?;
             if response.status() == StatusCode::NOT_MODIFIED && etag.is_some() {
                 return Ok(ManifestRead::Unchanged);
             }
             let response = response
                 .error_for_status()
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| failed(error.to_string()))?;
             let etag = response
                 .headers()
                 .get(header::ETAG)
                 .and_then(|etag| etag.to_str().ok())
                 .map(str::to_owned);
-            let body = read_bounded(response, self.bounds.most_manifest_bytes).await?;
-            let value =
-                serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())?;
-            let manifest =
-                Manifest::read(&value).ok_or_else(|| "it answered no manifest".to_owned())?;
+            let body = read_bounded(response, self.bounds.most_manifest_bytes)
+                .await
+                .map_err(failed)?;
+            let value = serde_json::from_slice::<Value>(&body)
+                .map_err(|error| failed(error.to_string()))?;
+            let manifest = Manifest::read(&value)
+                .ok_or_else(|| failed("it answered no manifest".to_owned()))?;
             Ok(ManifestRead::Changed {
                 etag,
                 value,
@@ -289,7 +310,7 @@ impl RegistryFetcher {
         };
         tokio::time::timeout(self.bounds.timeout, read)
             .await
-            .unwrap_or_else(|_| Err("it did not answer in time".to_owned()))
+            .unwrap_or_else(|_| Err(failed("it did not answer in time".to_owned())))
     }
 
     /// The quarantine list, or nothing quarantined where it cannot be read.

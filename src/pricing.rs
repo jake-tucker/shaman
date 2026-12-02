@@ -558,7 +558,15 @@ impl PricingSource {
     async fn http(&self) -> Option<&reqwest::Client> {
         self.http
             .get_or_try_init(|| async {
-                match tokio::task::spawn_blocking(|| reqwest::Client::builder().build()).await {
+                match tokio::task::spawn_blocking(|| {
+                    reqwest::Client::builder()
+                        .use_preconfigured_tls(crate::outbound_tls::platform_tls_config(
+                            "models.dev pricing",
+                        ))
+                        .build()
+                })
+                .await
+                {
                     Ok(built) => built.map_err(|error| error.to_string()),
                     Err(error) => Err(error.to_string()),
                 }
@@ -586,7 +594,14 @@ impl PricingSource {
         match tokio::time::timeout(self.fetch_timeout, fetch).await {
             Ok(Ok(source)) => source,
             Ok(Err(error)) => {
-                tracing::warn!(%error, "failed to fetch models.dev pricing");
+                if crate::outbound_tls::untrusted_certificate(&error) {
+                    tracing::warn!(
+                        "models.dev pricing's certificate is not one this machine's trust store \
+                         trusts"
+                    );
+                } else {
+                    tracing::warn!(%error, "failed to fetch models.dev pricing");
+                }
                 None
             }
             Err(_) => {
