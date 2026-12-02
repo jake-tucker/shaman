@@ -140,6 +140,11 @@ pub(super) async fn probe(
     if let Err(error) = process.wait_until_stopped().await {
         tracing::debug!("ACP Provider probed did not stop in time: {error}");
         process.terminate();
+        // Bounded as the wait before it was; a tree that outlasts even this is the
+        // supervisor's to take down as it lets go of it.
+        if let Err(error) = process.wait_until_stopped().await {
+            tracing::warn!("ACP Provider probed outlived its forced end: {error}");
+        }
     }
     probed
 }
