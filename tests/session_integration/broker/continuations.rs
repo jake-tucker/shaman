@@ -784,3 +784,43 @@ async fn a_watch_heard_of_once_a_continuation_of_the_work_settled_is_the_works()
         .await
         .expect("shut down server");
 }
+
+#[tokio::test]
+async fn watches_an_interrupt_of_the_parent_stops_are_told_of_to_no_one() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut delegating =
+        delegating(state_dir.path(), "broker-continuation-interrupted", None).await;
+    let descriptor = delegating.descriptor.clone();
+    let (child_id, mut child_provider) = settled_watching(&mut delegating).await;
+
+    // The parent is Monitoring its Subagent's Watch alone, so interrupting
+    // it stops that Watch, through the Subagent's own Provider.
+    let (response, ()) = tokio::join!(
+        super::stops::interrupt(&descriptor, delegating.caller),
+        async {
+            timeout(PROGRESS_DEADLINE, child_provider.next_watches_stop())
+                .await
+                .expect("the Watch stop reaches the Subagent's own Provider")
+                .succeed();
+        }
+    );
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    child_provider
+        .emit_and_wait_until_observed(watch_settled("watch-tests", false))
+        .await;
+    read_until(
+        &descriptor,
+        child_id,
+        "the Subagent stops Monitoring",
+        |snapshot| snapshot.monitoring_since().is_none(),
+    )
+    .await;
+    next_report_is_a_later_subagents(&mut delegating).await;
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
