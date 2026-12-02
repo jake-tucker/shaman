@@ -59,8 +59,8 @@ use shaman_client_model::provider_management::{
     RegistryAct, RemovalKind, UNVERIFIED_CHECKSUM, UpdateStep, acp_permissions_change,
     acp_permissions_reset, act_failed_words, availability_words, checksum_unverified, enabled_in,
     enablement_change, env_names_line, launch_line, listed_with_natives, next_acp_permissions,
-    quarantine_question, read_failed_words, refusal_sentence, removal, shadowed_words,
-    source_words, update_words, updates_check_failed_words, updates_checked_words,
+    read_failed_words, refusal_sentence, removal, shadowed_words, source_words, update_words,
+    updates_check_failed_words, updates_checked_words,
 };
 
 use crate::protocol::{
@@ -1430,8 +1430,9 @@ impl SettingsPanel {
 
     /// Takes the catalog read `request` came to, where an update from a
     /// Provider's own items asked it: answers the update to ask now where
-    /// nothing it installs is quarantined, and else asks the reader, or says
-    /// why it could not be read.
+    /// nothing stands in the way, and else asks the reader — on the update's
+    /// own item, where the keys still stand on that Provider — or says why it
+    /// could not be read.
     pub(super) fn take_update_catalog(
         &mut self,
         request: ProviderRequest,
@@ -1441,7 +1442,7 @@ impl SettingsPanel {
         let (provider, step) = self.updates.take_catalog(
             request,
             result.map_err(|failure| failure.message.as_str()),
-            ProviderRequest::new,
+            ProviderRequest::new(),
         )?;
         match step {
             UpdateStep::Update(request) => Some(RowOpened::Act {
@@ -1449,9 +1450,22 @@ impl SettingsPanel {
                 provider,
                 ask: ProviderAsk::Update { channel: None },
             }),
-            // The question stands where the note did, on the update's row.
-            UpdateStep::Armed => {
+            // The question stands where the note did, and the keys step onto
+            // the update, where Enter is the reader's word.
+            UpdateStep::Asking => {
                 self.note = None;
+                if let Some(focused) = self
+                    .focused_provider(inventory)
+                    .filter(|focused| *focused.id() == provider)
+                    && let Some(update) = focused
+                        .own_items()
+                        .iter()
+                        .position(|item| *item == OwnItem::Act(ServerAct::Update))
+                {
+                    self.provider_place.entered = true;
+                    self.provider_place.focus = update;
+                    self.provider_place.window.reveal();
+                }
                 None
             }
             UpdateStep::Failed(words) => {
@@ -1536,16 +1550,20 @@ impl SettingsPanel {
             ) if armed == listed.id() && act == item => {
                 Some(Cow::Owned(listed.confirmation(*kind)))
             }
-            (_, Selected::Own(listed, OwnItem::Act(ServerAct::Update)))
-                if self.updates.armed(listed.id()).is_some() =>
+            // A question an update asks stands wherever the keys are on its
+            // Provider, so it is never answered unseen.
+            (_, Selected::Own(listed, _) | Selected::Row(PanelEntry::Provider(listed)))
+                if self.updates.question(&listed.entry).is_some() =>
             {
-                self.updates.armed(listed.id()).map(|reason| {
-                    Cow::Owned(quarantine_question(
-                        RegistryAct::Update,
-                        reason,
-                        "Press Enter",
-                    ))
-                })
+                let again = if matches!(selected, Selected::Own(_, OwnItem::Act(ServerAct::Update)))
+                {
+                    "Press Enter again"
+                } else {
+                    "Choose its update again"
+                };
+                self.updates
+                    .question(&listed.entry)
+                    .map(|question| Cow::Owned(question.sentence(again)))
             }
             _ => self.note.as_deref().map(Cow::Borrowed),
         };
@@ -1851,7 +1869,9 @@ impl SettingsPanel {
                     _ => false,
                 };
                 let armed = match item {
-                    OwnItem::Act(ServerAct::Update) => self.updates.armed(id).is_some(),
+                    OwnItem::Act(ServerAct::Update) => {
+                        self.updates.question(&provider.entry).is_some()
+                    }
                     OwnItem::Act(act) => self.armed.as_ref() == Some(&(id.clone(), act)),
                     _ => false,
                 };
@@ -1968,20 +1988,20 @@ impl SettingsPanel {
         })
     }
 
-    /// Updates `provider`: reads the ACP Registry's catalog first, or, where
-    /// the reader is being asked whether to install what it quarantined, takes
-    /// asking again as their word. An update already under way is not asked
-    /// again.
+    /// Updates `provider` where it is offered an update: reads the ACP
+    /// Registry's catalog first, or, where the reader is being asked about
+    /// it, takes asking again as their word. An update already under way is
+    /// not asked again.
     fn update(&mut self, provider: &ListedProvider) -> Option<RowOpened> {
         let id = provider.id().clone();
-        let opened = match self.updates.press(&id, ProviderRequest::new) {
+        let opened = match self.updates.press(&provider.entry, ProviderRequest::new()) {
             UpdateStep::ReadCatalog(request) => RowOpened::ReadRegistry(request),
             UpdateStep::Update(request) => RowOpened::Act {
                 request,
                 provider: id,
                 ask: ProviderAsk::Update { channel: None },
             },
-            UpdateStep::Armed | UpdateStep::Failed(_) | UpdateStep::Nothing => return None,
+            UpdateStep::Asking | UpdateStep::Failed(_) | UpdateStep::Nothing => return None,
         };
         self.error = None;
         self.armed = None;
@@ -1999,12 +2019,19 @@ impl SettingsPanel {
         }
     }
 
-    /// Updates the Provider focus stands on, where it was installed from the
-    /// ACP Registry, as its own Update item does.
+    /// Updates the Provider focus stands on, where it is offered an update,
+    /// as its own Update item does.
     pub(super) fn update_focused(&mut self, inventory: &InventoryHold) -> Option<RowOpened> {
         let provider = self.focused_provider(inventory)?;
-        provider.entry.registry.as_ref()?;
         self.update(&provider)
+    }
+
+    /// Takes back every question an update asks about a version the
+    /// inventory no longer offers.
+    pub(super) fn forget_withdrawn_updates(&mut self, inventory: &InventoryHold) {
+        if let Some(inventory) = inventory.latest() {
+            self.updates.forget_withdrawn(inventory);
+        }
     }
 
     /// Takes back the question updating the Provider focus stands on asks.

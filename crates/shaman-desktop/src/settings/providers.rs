@@ -362,8 +362,12 @@ impl ProvidersView {
 
     /// Asks the reader whether to update `provider` to what the ACP Registry quarantined for `reason`, for a scene.
     #[cfg(any(debug_assertions, test))]
-    pub(crate) fn pose_update_question(&mut self, provider: &str, reason: &str) {
-        self.updates.arm(&ProviderId::new(provider), reason);
+    pub(crate) fn pose_update_question(
+        &mut self,
+        provider: &str,
+        question: provider_management::UpdateQuestion,
+    ) {
+        self.updates.ask(&ProviderId::new(provider), question);
     }
 
     /// Notes `note` on `provider`, for a scene.
@@ -493,7 +497,7 @@ impl Window {
             SemanticCommandId::SettingsProviderUpdate
                 if self.settings.providers.subview == ProvidersSubview::Detail =>
             {
-                self.update_selected_provider();
+                self.update_selected_provider(tx);
                 true
             }
             SemanticCommandId::SettingsProviderUpdateCancel
@@ -557,6 +561,7 @@ impl Window {
                 view.reading = None;
                 match result {
                     Ok(inventory) => {
+                        view.updates.forget_withdrawn(&inventory);
                         view.inventory = Some(inventory);
                         view.read_failure = None;
                     }
@@ -799,30 +804,19 @@ impl Window {
     }
 
     /// Updates the selected Provider to what the ACP Registry offers now, where it offers an update: the catalog is
-    /// read first, to learn whether what it installs is quarantined; where the reader is being asked, this is their
-    /// word, and it updates.
-    fn update_selected_provider(&mut self) {
+    /// read first, to learn whether anything stands in the way; where the reader is being asked, this is their word,
+    /// and it updates.
+    fn update_selected_provider(&mut self, tx: &mut Tx) {
         let view = &mut self.settings.providers;
-        let Some(provider) = view
-            .selected_entry()
-            .filter(|entry| {
-                entry
-                    .registry
-                    .as_ref()
-                    .is_some_and(|install| install.update_available.is_some())
-            })
-            .map(|entry| entry.id.clone())
-        else {
+        let Some(entry) = view.selected_entry().cloned() else {
             return;
         };
-        let next_request_id = &mut view.next_request_id;
-        let step = view.updates.press(&provider, || {
-            let id = *next_request_id;
-            *next_request_id = next_request_id.wrapping_add(1).max(1);
-            id
-        });
-        view.notice = None;
-        self.take_update_step(provider, step);
+        let request_id = view.take_request_id();
+        let step = view.updates.press(&entry, request_id);
+        if step != provider_management::UpdateStep::Nothing {
+            view.notice = None;
+        }
+        self.take_update_step(tx, entry.id, step);
     }
 
     /// Takes back the question updating the selected Provider asks, focusing what asked it again.
@@ -834,10 +828,12 @@ impl Window {
         }
     }
 
-    /// Asks what `step` of updating `provider` asks: the catalog read, or the update itself; or notes why it could not
-    /// go on.
+    /// Asks what `step` of updating `provider` asks: the catalog read, or the update itself. Where the reader is asked,
+    /// focus goes to "Cancel", so no press meant for something else updates; where the catalog could not be read, it
+    /// says so on the Provider.
     fn take_update_step(
         &mut self,
+        tx: &mut Tx,
         provider: ProviderId,
         step: provider_management::UpdateStep<u64>,
     ) {
@@ -852,17 +848,22 @@ impl Window {
                 provider,
                 channel: None,
             },
+            UpdateStep::Asking => {
+                tx.focus_when_shown(UPDATE_CANCEL_KEY, false);
+                return;
+            }
             UpdateStep::Failed(note) => {
+                tx.announce(note.clone(), LiveRegion::Assertive);
                 self.settings.providers.notice = Some((provider, note));
                 return;
             }
-            UpdateStep::Armed | UpdateStep::Nothing => return,
+            UpdateStep::Nothing => return,
         };
         self.reply(vec![providers_ask(request)]);
     }
 
     /// Takes the answer to a read of the ACP Registry, where an update asked from a Provider's detail asked it: updates
-    /// where nothing it installs is quarantined, and else asks the reader. Answers none where it was not one of these.
+    /// where nothing stands in the way, and else asks the reader. Answers none where it was not one of these.
     fn take_update_catalog(
         &mut self,
         tx: &mut Tx,
@@ -870,20 +871,13 @@ impl Window {
         result: &Result<shaman_protocol::RegistryCatalog, ProviderFailure>,
     ) -> Option<Vec<Ask>> {
         let view = &mut self.settings.providers;
-        let next_request_id = &mut view.next_request_id;
+        let update_request = view.take_request_id();
         let (provider, step) = view.updates.take_catalog(
             request_id,
             result.as_ref().map_err(|failure| failure.message.as_str()),
-            || {
-                let id = *next_request_id;
-                *next_request_id = next_request_id.wrapping_add(1).max(1);
-                id
-            },
+            update_request,
         )?;
-        if step == provider_management::UpdateStep::Armed {
-            tx.focus_when_shown(UPDATE_CONFIRM_KEY, false);
-        }
-        self.take_update_step(provider, step);
+        self.take_update_step(tx, provider, step);
         Some(Vec::new())
     }
 
@@ -1519,8 +1513,8 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
     let next = install.update_available.as_ref()?;
     let c = &kit.c;
     let updates = &window.settings.providers.updates;
-    if let Some(reason) = updates.armed(&entry.id) {
-        return Some(update_question(next, reason, kit));
+    if let Some(question) = updates.question(entry) {
+        return Some(update_question(question, kit));
     }
     let update = provider_management::RegistryAct::Update;
     let button = if updates.is_running(&entry.id) {
@@ -1560,55 +1554,87 @@ fn update_callout(window: &Window, entry: &ProviderInventoryEntry, kit: &Kit) ->
     )
 }
 
-/// What asks before updating to `next`, which the ACP Registry quarantined for `reason`: why, and the reader's word.
-fn update_question(next: &str, reason: &str, kit: &Kit) -> El {
-    let c = &kit.c;
+/// What asks before an update goes ahead: why it asks, and the reader's word.
+fn update_question(question: &provider_management::UpdateQuestion, kit: &Kit) -> El {
     let update = provider_management::RegistryAct::Update;
-    registry::note_box(c.danger.bg, c.danger.border, kit)
-        .key(UPDATE_KEY)
+    confirm_box(
+        ConfirmBox {
+            key: UPDATE_KEY,
+            title: update.confirm_title(),
+            reasons: question.reasons(),
+            advice: question.advice(),
+            action: update.confirm_action(),
+            cancel: (
+                UPDATE_CANCEL_KEY,
+                SemanticCommandId::SettingsProviderUpdateCancel,
+            ),
+            confirm: (
+                UPDATE_CONFIRM_KEY,
+                SemanticCommandId::SettingsProviderUpdate,
+            ),
+        },
+        kit,
+    )
+}
+
+/// The question an install or update asks before it goes ahead, where the ACP Registry quarantined what it installs
+/// or could not be reached to say: in the place of the button that asked it.
+pub(crate) struct ConfirmBox {
+    pub(crate) key: &'static str,
+    pub(crate) title: &'static str,
+    /// Why it asks, a line each.
+    pub(crate) reasons: Vec<String>,
+    pub(crate) advice: &'static str,
+    /// What answers it yes.
+    pub(crate) action: &'static str,
+    /// The keys and commands of "Cancel" and of what answers yes.
+    pub(crate) cancel: (&'static str, SemanticCommandId),
+    pub(crate) confirm: (&'static str, SemanticCommandId),
+}
+
+/// `question`, drawn: a danger box whose title names it, why it asks and what it counsels, then "Cancel" before what
+/// answers yes.
+pub(crate) fn confirm_box(question: ConfirmBox, kit: &Kit) -> El {
+    let c = &kit.c;
+    let mut body = registry::note_box(c.danger.bg, c.danger.border, kit)
+        .key(question.key)
         .role("group")
-        .label(update.confirm_title())
+        .label(question.title)
         .gap(8.0)
         .child(
-            text(update.confirm_title())
+            text(question.title)
                 .font(kit.ty.ui_medium)
                 .color(c.danger.fg),
-        )
-        .child(
-            text(format!(
-                "The ACP registry quarantined v{next}: {}",
-                provider_management::plain_text(reason)
-            ))
+        );
+    for reason in question.reasons {
+        body = body.child(text(reason).font(kit.ty.small).color(c.text_base).wrap());
+    }
+    body.child(
+        text(question.advice)
             .font(kit.ty.small)
-            .color(c.text_base)
+            .color(c.text_muted)
             .wrap(),
-        )
-        .child(
-            text(update.confirm_words())
-                .font(kit.ty.small)
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdateCancel))
-                        .build(kit)
-                        .key(UPDATE_CANCEL_KEY),
-                )
-                .child(
-                    Button::new(update.confirm_action())
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(runs(SemanticCommandId::SettingsProviderUpdate))
-                        .build(kit)
-                        .key(UPDATE_CONFIRM_KEY),
-                ),
-        )
+    )
+    .child(
+        row()
+            .gap(8.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(runs(question.cancel.1))
+                    .build(kit)
+                    .key(question.cancel.0),
+            )
+            .child(
+                Button::new(question.action)
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(runs(question.confirm.1))
+                    .build(kit)
+                    .key(question.confirm.0),
+            ),
+    )
 }
 
 /// The Provider's Availability in plain words, with "Re-check" where it is on.

@@ -955,13 +955,21 @@ pub fn update_quarantine<'a>(
         .as_deref()
 }
 
+/// The version of an update `entry`, installed from the ACP Registry, is
+/// offered, where it is offered one.
+pub fn offered_update(entry: &ProviderInventoryEntry) -> Option<&str> {
+    entry.registry.as_ref()?.update_available.as_deref()
+}
+
 /// The updates of installed Providers a reader asks from a Provider's
 /// details, `R` being what a Client knows a request's answer by. Updating
 /// installs what the ACP Registry offers now, which it may have quarantined,
 /// and the details hold no catalog saying so; so each press first reads the
 /// catalog as the Server read it lately, then updates at once where nothing
-/// is quarantined and asks the reader's word first where it is, as the ACP
-/// Registry browser asks before it installs.
+/// stands in the way, and asks the reader's word first where the ACP Registry
+/// quarantined what it installs or could not be reached to say, as the ACP
+/// Registry browser asks before it installs. A question is the reader's about
+/// one version: it stands only while the Provider is still offered that one.
 #[derive(Clone, Debug)]
 pub struct DetailsUpdates<R> {
     updates: Vec<(ProviderId, UpdateStage<R>)>,
@@ -978,13 +986,65 @@ impl<R> Default for DetailsUpdates<R> {
 /// Where one update asked from a Provider's details stands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateStage<R> {
-    /// Reading the catalog under this request.
-    Reading(R),
-    /// Waiting on the reader's word, the ACP Registry having quarantined what
-    /// it installs for this reason.
-    Armed(String),
+    /// Reading the catalog under `request`, for an update to `version`.
+    Reading { request: R, version: String },
+    /// Waiting on the reader's word.
+    Asking(UpdateQuestion),
     /// Updating under this request.
     Updating(R),
+}
+
+/// What asks the reader before an update from a Provider's details goes
+/// ahead: the version offered, why the ACP Registry quarantined it where it
+/// did, and whether the catalog it was judged by is only what was read when
+/// the ACP Registry was last reached.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateQuestion {
+    pub version: String,
+    pub quarantine: Option<String>,
+    pub offline: bool,
+}
+
+impl UpdateQuestion {
+    /// Why it asks, a sentence each: that it is offline, then why the ACP
+    /// Registry quarantined the version.
+    pub fn reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.offline {
+            reasons.push(format!(
+                "Offline: whether v{} is quarantined is judged by what the ACP registry said when \
+                 last read.",
+                self.version
+            ));
+        }
+        if let Some(reason) = &self.quarantine {
+            reasons.push(format!(
+                "The ACP registry quarantined v{}: {}",
+                self.version,
+                refusal_sentence(reason)
+            ));
+        }
+        reasons
+    }
+
+    /// What it counsels before the reader answers.
+    pub fn advice(&self) -> &'static str {
+        if self.quarantine.is_some() {
+            RegistryAct::Update.confirm_words()
+        } else {
+            "Update to it only if you trust this release."
+        }
+    }
+
+    /// The question in a line, `again` saying how the reader gives their
+    /// word, as "Press Enter again".
+    pub fn sentence(&self, again: &str) -> String {
+        format!(
+            "{} {again} to {}.",
+            self.reasons().join(" "),
+            RegistryAct::Update.confirm_action().to_lowercase()
+        )
+    }
 }
 
 /// What pressing to update, or a catalog read for it landing, asks of the
@@ -997,16 +1057,15 @@ pub enum UpdateStep<R> {
     /// Update the Provider under this request, through the channel it is
     /// installed from.
     Update(R),
-    /// The ACP Registry quarantined what it installs: the reader is asked.
-    Armed,
+    /// Something stands in the way: the reader is asked.
+    Asking,
     /// The catalog could not be read, so nothing is updated: what to say.
     Failed(String),
     Nothing,
 }
 
 impl<R: Copy + Eq> DetailsUpdates<R> {
-    /// Where the update of `provider` stands, where one was asked.
-    pub fn stage(&self, provider: &ProviderId) -> Option<&UpdateStage<R>> {
+    fn stage(&self, provider: &ProviderId) -> Option<&UpdateStage<R>> {
         self.updates
             .iter()
             .find(|(asked, _)| asked == provider)
@@ -1018,7 +1077,7 @@ impl<R: Copy + Eq> DetailsUpdates<R> {
     pub fn is_running(&self, provider: &ProviderId) -> bool {
         matches!(
             self.stage(provider),
-            Some(UpdateStage::Reading(_) | UpdateStage::Updating(_))
+            Some(UpdateStage::Reading { .. } | UpdateStage::Updating(_))
         )
     }
 
@@ -1026,56 +1085,75 @@ impl<R: Copy + Eq> DetailsUpdates<R> {
     pub fn any_running(&self) -> bool {
         self.updates
             .iter()
-            .any(|(_, stage)| !matches!(stage, UpdateStage::Armed(_)))
+            .any(|(_, stage)| !matches!(stage, UpdateStage::Asking(_)))
     }
 
-    /// Why the ACP Registry quarantined what updating `provider` installs,
-    /// where the reader is being asked.
-    pub fn armed(&self, provider: &ProviderId) -> Option<&str> {
-        match self.stage(provider)? {
-            UpdateStage::Armed(reason) => Some(reason),
-            UpdateStage::Reading(_) | UpdateStage::Updating(_) => None,
+    /// What the reader is being asked before `entry` is updated, where they
+    /// are and it is still offered the version asked about.
+    pub fn question(&self, entry: &ProviderInventoryEntry) -> Option<&UpdateQuestion> {
+        match self.stage(&entry.id)? {
+            UpdateStage::Asking(question)
+                if offered_update(entry) == Some(question.version.as_str()) =>
+            {
+                Some(question)
+            }
+            _ => None,
         }
     }
 
-    /// The reader pressed to update `provider`: where they are being asked,
-    /// that is their word and it updates; where it is under way already,
-    /// nothing; else the catalog is read first. `request` makes the request
-    /// asked under.
-    pub fn press(&mut self, provider: &ProviderId, request: impl FnOnce() -> R) -> UpdateStep<R> {
-        match self.stage(provider) {
-            Some(UpdateStage::Reading(_) | UpdateStage::Updating(_)) => UpdateStep::Nothing,
-            Some(UpdateStage::Armed(_)) => {
-                let request = request();
-                self.set(provider, UpdateStage::Updating(request));
-                UpdateStep::Update(request)
-            }
-            None => {
-                let request = request();
-                self.set(provider, UpdateStage::Reading(request));
-                UpdateStep::ReadCatalog(request)
-            }
+    /// The reader pressed to update `entry`: where they are being asked about
+    /// the version it is offered, that is their word and it updates under
+    /// `request`; where it is under way already, or offered no update,
+    /// nothing; else the catalog is read first under `request`.
+    pub fn press(&mut self, entry: &ProviderInventoryEntry, request: R) -> UpdateStep<R> {
+        let Some(version) = offered_update(entry) else {
+            return UpdateStep::Nothing;
+        };
+        if self.is_running(&entry.id) {
+            return UpdateStep::Nothing;
         }
-    }
-
-    /// Asks the reader about `provider`'s update as a catalog quarantining
-    /// what it installs for `reason` would, for a scene picturing the
-    /// question.
-    pub fn arm(&mut self, provider: &ProviderId, reason: &str) {
-        self.set(provider, UpdateStage::Armed(reason.to_owned()));
+        if self.question(entry).is_some() {
+            self.set(&entry.id, UpdateStage::Updating(request));
+            return UpdateStep::Update(request);
+        }
+        self.set(
+            &entry.id,
+            UpdateStage::Reading {
+                request,
+                version: version.to_owned(),
+            },
+        );
+        UpdateStep::ReadCatalog(request)
     }
 
     /// Takes back the question `provider`'s update asks.
     pub fn cancel(&mut self, provider: &ProviderId) {
-        if self.armed(provider).is_some() {
-            self.updates.retain(|(asked, _)| asked != provider);
-        }
+        self.updates
+            .retain(|(asked, stage)| asked != provider || !matches!(stage, UpdateStage::Asking(_)));
     }
 
     /// Takes back every question asked, as the reader turns elsewhere.
     pub fn cancel_all(&mut self) {
         self.updates
-            .retain(|(_, stage)| !matches!(stage, UpdateStage::Armed(_)));
+            .retain(|(_, stage)| !matches!(stage, UpdateStage::Asking(_)));
+    }
+
+    /// Takes back every question about a version `inventory` no longer
+    /// offers: the update withdrawn, or another offered in its place.
+    pub fn forget_withdrawn(&mut self, inventory: &ProviderInventory) {
+        self.updates.retain(|(provider, stage)| match stage {
+            UpdateStage::Asking(question) => inventory
+                .entry(provider)
+                .and_then(offered_update)
+                .is_some_and(|offered| offered == question.version),
+            UpdateStage::Reading { .. } | UpdateStage::Updating(_) => true,
+        });
+    }
+
+    /// Asks the reader `question` about `provider`'s update, as a catalog
+    /// landing would: for a scene picturing it.
+    pub fn ask(&mut self, provider: &ProviderId, question: UpdateQuestion) {
+        self.set(provider, UpdateStage::Asking(question));
     }
 
     /// Forgets every update, as nothing asked will answer.
@@ -1083,33 +1161,41 @@ impl<R: Copy + Eq> DetailsUpdates<R> {
         self.updates.clear();
     }
 
-    /// Takes the catalog read `request` came to, where it was read for an
+    /// Takes the catalog the read `read` came to, where it was read for an
     /// update, `Err` saying why it could not be: answers the Provider it was
-    /// read for beside what to do next, and none where it was not one of
-    /// these. `request` makes the request an update is asked under.
+    /// read for beside what to do next — the update under `request` where
+    /// nothing stands in the way — and none where it was not one of these.
     pub fn take_catalog(
         &mut self,
         read: R,
         result: Result<&RegistryCatalog, &str>,
-        request: impl FnOnce() -> R,
+        request: R,
     ) -> Option<(ProviderId, UpdateStep<R>)> {
-        let provider = self
-            .updates
-            .iter()
-            .find(|(_, stage)| *stage == UpdateStage::Reading(read))
-            .map(|(provider, _)| provider.clone())?;
+        let (provider, version) =
+            self.updates
+                .iter()
+                .find_map(|(provider, stage)| match stage {
+                    UpdateStage::Reading { request, version } if *request == read => {
+                        Some((provider.clone(), version.clone()))
+                    }
+                    _ => None,
+                })?;
         let step = match result {
-            Ok(catalog) => match update_quarantine(catalog, &provider) {
-                Some(reason) => {
-                    self.set(&provider, UpdateStage::Armed(reason.to_owned()));
-                    UpdateStep::Armed
-                }
-                None => {
-                    let request = request();
+            Ok(catalog) => {
+                let quarantine = update_quarantine(catalog, &provider).map(str::to_owned);
+                if quarantine.is_some() || catalog.stale {
+                    let question = UpdateQuestion {
+                        version,
+                        quarantine,
+                        offline: catalog.stale,
+                    };
+                    self.set(&provider, UpdateStage::Asking(question));
+                    UpdateStep::Asking
+                } else {
                     self.set(&provider, UpdateStage::Updating(request));
                     UpdateStep::Update(request)
                 }
-            },
+            }
             Err(message) => {
                 self.updates.retain(|(asked, _)| *asked != provider);
                 UpdateStep::Failed(act_failed_words(RegistryAct::Update.verb(), message, false))
@@ -2051,29 +2137,33 @@ mod tests {
         );
     }
 
+    fn offering(id: &str, version: Option<&str>) -> ProviderInventoryEntry {
+        let mut entry = acp(id, ProviderSource::Registry);
+        entry.registry = Some(install("1.0.0", version));
+        entry
+    }
+
     #[test]
     fn an_update_from_the_details_reads_the_catalog_and_asks_first_where_quarantined() {
-        let provider = ProviderId::new("beta");
+        let beta = offering("beta", Some("1.0.0"));
+        let provider = beta.id.clone();
         let mut catalog = RegistryCatalog {
             entries: vec![catalog_entry("beta", true)],
             stale: false,
             fetched_at_millis: 0,
         };
-        let mut next = 0_u64;
-        let mut request = || {
-            next += 1;
-            next
-        };
         let mut updates = DetailsUpdates::default();
 
         assert_eq!(
-            updates.press(&provider, &mut request),
-            UpdateStep::ReadCatalog(1)
+            updates.press(&offering("beta", None), 1),
+            UpdateStep::Nothing,
+            "no update offered, nothing to update"
         );
+        assert_eq!(updates.press(&beta, 1), UpdateStep::ReadCatalog(1));
         assert!(updates.is_running(&provider));
-        assert_eq!(updates.press(&provider, &mut request), UpdateStep::Nothing);
+        assert_eq!(updates.press(&beta, 9), UpdateStep::Nothing);
         assert_eq!(
-            updates.take_catalog(1, Ok(&catalog), &mut request),
+            updates.take_catalog(1, Ok(&catalog), 2),
             Some((provider.clone(), UpdateStep::Update(2))),
             "nothing quarantined updates at once"
         );
@@ -2081,43 +2171,96 @@ mod tests {
         assert!(!updates.any_running());
 
         catalog.entries[0].quarantine_reason = Some("Pulled upstream".to_owned());
+        assert_eq!(updates.press(&beta, 3), UpdateStep::ReadCatalog(3));
+        assert_eq!(updates.take_catalog(99, Ok(&catalog), 4), None);
         assert_eq!(
-            updates.press(&provider, &mut request),
-            UpdateStep::ReadCatalog(3)
+            updates.take_catalog(3, Ok(&catalog), 4),
+            Some((provider.clone(), UpdateStep::Asking))
         );
-        assert_eq!(updates.take_catalog(99, Ok(&catalog), &mut request), None);
+        let question = updates.question(&beta).expect("asked");
         assert_eq!(
-            updates.take_catalog(3, Ok(&catalog), &mut request),
-            Some((provider.clone(), UpdateStep::Armed))
+            question.sentence("Press Enter again"),
+            "The ACP registry quarantined v1.0.0: Pulled upstream. Press Enter again to update \
+             anyway."
         );
-        assert_eq!(updates.armed(&provider), Some("Pulled upstream"));
         assert!(!updates.is_running(&provider));
         updates.cancel(&provider);
-        assert_eq!(updates.stage(&provider), None, "cancelling asks again");
+        assert_eq!(updates.question(&beta), None, "cancelling takes it back");
 
+        assert_eq!(updates.press(&beta, 5), UpdateStep::ReadCatalog(5));
+        updates.take_catalog(5, Ok(&catalog), 6);
         assert_eq!(
-            updates.press(&provider, &mut request),
-            UpdateStep::ReadCatalog(4)
-        );
-        updates.take_catalog(4, Ok(&catalog), &mut request);
-        assert_eq!(
-            updates.press(&provider, &mut request),
-            UpdateStep::Update(5),
+            updates.press(&beta, 7),
+            UpdateStep::Update(7),
             "pressing again is the reader's word"
         );
 
+        let gamma = offering("gamma", Some("2.0.0"));
+        assert_eq!(updates.press(&gamma, 8), UpdateStep::ReadCatalog(8));
         assert_eq!(
-            updates.press(&ProviderId::new("gamma"), &mut request),
-            UpdateStep::ReadCatalog(6)
-        );
-        assert_eq!(
-            updates.take_catalog(6, Err("The registry is offline."), &mut request),
+            updates.take_catalog(8, Err("The registry is offline."), 9),
             Some((
-                ProviderId::new("gamma"),
+                gamma.id.clone(),
                 UpdateStep::Failed("Couldn't update it. The registry is offline.".to_owned())
             ))
         );
-        assert_eq!(updates.stage(&ProviderId::new("gamma")), None);
+        assert!(!updates.is_running(&gamma.id));
+    }
+
+    #[test]
+    fn an_update_judged_by_a_stale_catalog_says_it_is_offline_and_asks() {
+        let beta = offering("beta", Some("1.0.0"));
+        let catalog = RegistryCatalog {
+            entries: vec![catalog_entry("beta", true)],
+            stale: true,
+            fetched_at_millis: 0,
+        };
+        let mut updates = DetailsUpdates::default();
+        updates.press(&beta, 1);
+        assert_eq!(
+            updates.take_catalog(1, Ok(&catalog), 2),
+            Some((beta.id.clone(), UpdateStep::Asking)),
+            "what was read before is not taken as fresh"
+        );
+        let question = updates.question(&beta).expect("asked");
+        assert!(question.offline && question.quarantine.is_none());
+        assert_eq!(
+            question.reasons(),
+            [
+                "Offline: whether v1.0.0 is quarantined is judged by what the ACP registry said \
+              when last read."
+            ]
+        );
+        assert_eq!(
+            question.advice(),
+            "Update to it only if you trust this release."
+        );
+        assert_eq!(updates.press(&beta, 3), UpdateStep::Update(3));
+    }
+
+    #[test]
+    fn a_question_stands_only_while_the_version_asked_about_is_offered() {
+        let beta = offering("beta", Some("1.0.0"));
+        let question = UpdateQuestion {
+            version: "1.0.0".to_owned(),
+            quarantine: Some("Pulled".to_owned()),
+            offline: false,
+        };
+        let mut updates = DetailsUpdates::<u64>::default();
+        updates.ask(&beta.id, question.clone());
+        let newer = offering("beta", Some("1.1.0"));
+        assert_eq!(updates.question(&newer), None, "another version is offered");
+        assert_eq!(
+            updates.press(&newer, 1),
+            UpdateStep::ReadCatalog(1),
+            "so pressing reads the catalog for it afresh"
+        );
+
+        updates.ask(&beta.id, question);
+        updates.forget_withdrawn(&ProviderInventory {
+            providers: vec![offering("beta", None)],
+        });
+        assert_eq!(updates.question(&beta), None, "the update was withdrawn");
     }
 
     #[test]

@@ -2521,6 +2521,8 @@ impl TuiState {
     /// Lets every surface presenting the Providers follow the inventory last
     /// told, which each reads from the one holder.
     fn share_inventory(&mut self) {
+        self.settings_panel
+            .forget_withdrawn_updates(&self.provider_inventory);
         self.refresh_onboarding(Heard::Settings);
     }
 

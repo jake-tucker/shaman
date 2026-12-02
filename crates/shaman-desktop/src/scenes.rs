@@ -1322,9 +1322,14 @@ pub(crate) const SCENES: &[Scene] = &[
     // the update button's place.
     ("settings-provider-update-quarantine", |w| {
         pose_providers(w, "opencode");
-        w.settings
-            .providers
-            .pose_update_question("opencode", "Ships an unsigned updater.");
+        w.settings.providers.pose_update_question(
+            "opencode",
+            shaman_client_model::provider_management::UpdateQuestion {
+                version: "1.5.0".to_owned(),
+                quarantine: Some("Ships an unsigned updater.".to_owned()),
+                offline: false,
+            },
+        );
     }),
     // The Providers tab on a Native Provider: its Approval Posture as plain words beside each spelling, and Codex's
     // reasoning summary changed from its default.

@@ -909,7 +909,7 @@ fn a_check_for_updates_says_when_the_registry_was_offline_and_an_update_when_not
 
     press(&mut rt, UPDATE_BUTTON_KEY);
     let request_id =
-        match answer_update_catalog(&mut rt, &mut replies, fixtures::registry_catalog(true))
+        match answer_update_catalog(&mut rt, &mut replies, fixtures::registry_catalog(false))
             .as_slice()
         {
             [ProvidersRequest::Update { request_id, .. }] => *request_id,
@@ -970,6 +970,11 @@ fn an_update_the_registry_quarantined_asks_in_the_update_buttons_place_first() {
     );
     let confirm = element(&rt, UPDATE_CONFIRM_KEY);
     assert_eq!(confirm.label.as_deref(), Some("Update anyway"));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(UPDATE_CANCEL_KEY),
+        "focus is on Cancel, so a press meant for the button it replaced updates nothing"
+    );
 
     press(&mut rt, UPDATE_CANCEL_KEY);
     settled(&mut rt);
@@ -1025,5 +1030,85 @@ fn an_update_whose_catalog_cannot_be_read_says_so_on_the_provider() {
     assert_eq!(
         text_of(&rt, NOTICE_KEY),
         "Couldn't update it. The ACP registry could not be reached."
+    );
+}
+
+/// The key of the element focus stands on.
+fn focused(rt: &Runtime<Window>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.focused && !element.exiting)
+        .and_then(|element| element.key)
+}
+
+#[test]
+fn an_update_judged_by_a_registry_read_offline_says_so_and_asks_first() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "opencode");
+
+    press(&mut rt, UPDATE_BUTTON_KEY);
+    assert_eq!(
+        answer_update_catalog(&mut rt, &mut replies, fixtures::registry_catalog(true)),
+        [],
+        "what was read before is not taken as fresh"
+    );
+    settled(&mut rt);
+    let question = text_of(&rt, UPDATE_KEY);
+    assert!(
+        question.contains(
+            "Offline: whether v1.5.0 is quarantined is judged by what the ACP registry said when \
+             last read."
+        ) && question.contains("Update to it only if you trust this release."),
+        "{question:?}"
+    );
+    assert_eq!(focused(&rt).as_deref(), Some(UPDATE_CANCEL_KEY));
+    press(&mut rt, UPDATE_CONFIRM_KEY);
+    assert!(matches!(
+        providers_requests(&asked(&mut replies)).as_slice(),
+        [ProvidersRequest::Update { channel: None, .. }]
+    ));
+}
+
+#[test]
+fn a_question_goes_once_the_update_it_asks_about_is_withdrawn() {
+    let (mut rt, mut replies) = attached();
+    on_providers(&mut rt, &mut replies);
+    select(&mut rt, "opencode");
+    press(&mut rt, UPDATE_BUTTON_KEY);
+    answer_update_catalog(&mut rt, &mut replies, opencode_quarantined());
+    settled(&mut rt);
+    assert!(find(&rt, UPDATE_CONFIRM_KEY).is_some());
+
+    let mut inventory = fixtures::provider_inventory();
+    for entry in &mut inventory.providers {
+        if let Some(install) = entry.registry.as_mut() {
+            install.update_available = None;
+        }
+    }
+    rt.update(|window, _| window.read_providers());
+    let read = read_asked(&mut replies);
+    hand_own(
+        &mut rt,
+        OwnAnswer::Providers(ProvidersAnswer::Read {
+            request_id: read,
+            result: Ok(inventory),
+        }),
+    );
+    settled(&mut rt);
+    assert!(find(&rt, UPDATE_KEY).is_none(), "nothing is offered now");
+    assert!(
+        rt.state
+            .settings
+            .providers
+            .updates
+            .question(
+                &fixtures::provider_inventory()
+                    .entry(&ProviderId::new("opencode"))
+                    .unwrap()
+                    .clone()
+            )
+            .is_none(),
+        "and the question is forgotten, not merely hidden"
     );
 }

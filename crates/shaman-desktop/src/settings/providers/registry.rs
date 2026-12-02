@@ -1259,46 +1259,24 @@ fn primary_action(
             );
         }
         EntryState::Armed(kind) => {
-            return Some(
-                note_box(c.danger.bg, c.danger.border, kit)
-                    .key(CONFIRM_KEY)
-                    .role("group")
-                    .label(kind.confirm_title())
-                    .gap(8.0)
-                    .child(
-                        text(kind.confirm_title())
-                            .font(kit.ty.ui_medium)
-                            .color(c.danger.fg),
-                    )
-                    .child(
-                        text(kind.confirm_words())
-                            .font(kit.ty.small)
-                            .color(c.text_base)
-                            .wrap(),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .child(
-                                Button::new("Cancel")
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(runs(
-                                        SemanticCommandId::RegistryBrowserInstallCancel,
-                                    ))
-                                    .build(kit)
-                                    .key(CONFIRM_CANCEL_KEY),
-                            )
-                            .child(
-                                Button::new(kind.confirm_action())
-                                    .variant(ButtonVariant::Danger)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(runs(SemanticCommandId::RegistryBrowserInstall))
-                                    .build(kit)
-                                    .key(CONFIRM_INSTALL_KEY),
-                            ),
+            return Some(super::confirm_box(
+                super::ConfirmBox {
+                    key: CONFIRM_KEY,
+                    title: kind.confirm_title(),
+                    reasons: Vec::new(),
+                    advice: kind.confirm_words(),
+                    action: kind.confirm_action(),
+                    cancel: (
+                        CONFIRM_CANCEL_KEY,
+                        SemanticCommandId::RegistryBrowserInstallCancel,
                     ),
-            );
+                    confirm: (
+                        CONFIRM_INSTALL_KEY,
+                        SemanticCommandId::RegistryBrowserInstall,
+                    ),
+                },
+                kit,
+            ));
         }
         EntryState::UpToDate => Button::new("Installed")
             .variant(ButtonVariant::Outline)

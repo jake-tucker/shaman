@@ -1118,9 +1118,13 @@ fn an_update_from_a_providers_details_asks_first_where_the_registry_quarantined_
         ApplicationTransition::Continue,
         "nothing is updated before the reader says so"
     );
-    let asked = screen(&application);
+    let asked = wide(&application);
     assert!(
-        asked.contains("Quarantined: ships an unsigned updater. Press Enter again to update"),
+        asked.contains("The ACP registry quarantined v2.0.0: Ships an unsigned"),
+        "{asked}"
+    );
+    assert!(
+        asked.contains("Press Enter again to update anyway."),
         "{asked}"
     );
     assert!(asked.contains("Enter to confirm"), "{asked}");
@@ -1246,4 +1250,79 @@ fn a_check_for_updates_made_offline_says_so() {
             && !checked.contains("│ Every installed provider"),
         "the offline note leads what the check found: {checked}"
     );
+}
+
+#[test]
+fn an_update_asked_from_the_providers_row_steps_onto_its_question_rather_than_leave_it_unseen() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    focus_row(&mut application, "Qwen Code");
+    let update = || {
+        ApplicationEvent::Command(shaman::tui::CommandId::InvokeSemantic(
+            shaman::tui::SemanticCommandId::SettingsProviderUpdate,
+        ))
+    };
+    let ApplicationTransition::ReadAcpRegistry { request, .. } =
+        application.handle_event(update()).expect("update")
+    else {
+        panic!("the command reads the catalog first");
+    };
+    let mut catalog = registry(false);
+    catalog.entries[1].quarantine_reason = Some("ships an unsigned updater".to_owned());
+    application
+        .handle_event(ApplicationEvent::AcpRegistryRead {
+            request,
+            result: Ok(catalog),
+        })
+        .expect("hear the catalog");
+    let asked = wide(&application);
+    assert!(
+        asked.contains("› Update to v2.0.0"),
+        "the keys step onto the update: {asked}"
+    );
+    assert!(
+        asked.contains("The ACP registry quarantined v2.0.0")
+            && asked.contains("Press Enter again to update anyway."),
+        "and its question is on show: {asked}"
+    );
+    assert!(
+        matches!(
+            application.handle_event(update()).expect("update"),
+            ApplicationTransition::ManageProvider {
+                ask: ProviderAsk::Update { channel: None },
+                ..
+            }
+        ),
+        "asked again, seen, it is the reader's word"
+    );
+}
+
+#[test]
+fn an_update_judged_by_a_registry_read_offline_says_so_and_asks() {
+    let workspace = workspace_dir();
+    let mut application = providers_tab(workspace.path(), qwen_offering_an_update());
+    let request = press_qwens_update(&mut application);
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::AcpRegistryRead {
+                request,
+                result: Ok(registry(true)),
+            })
+            .expect("hear the catalog"),
+        ApplicationTransition::Continue,
+        "what was read before is not taken as fresh"
+    );
+    let asked = wide(&application);
+    assert!(
+        asked.contains("Offline: whether v2.0.0 is quarantined is judged by"),
+        "{asked}"
+    );
+    assert!(asked.contains("Enter to confirm"), "{asked}");
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::ManageProvider {
+            ask: ProviderAsk::Update { channel: None },
+            ..
+        }
+    ));
 }
