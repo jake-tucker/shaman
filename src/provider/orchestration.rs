@@ -346,6 +346,11 @@ impl ProviderShutdown {
         *self.server.borrow() || *self.session.borrow()
     }
 
+    /// Whether the Server is stopping, not this Session alone.
+    fn server_stopping(&self) -> bool {
+        *self.server.borrow()
+    }
+
     async fn wait(&mut self) {
         loop {
             if self.requested() {
@@ -2901,6 +2906,12 @@ impl ProviderOrchestrator {
             return;
         };
 
+        // Every runtime hears the Server is stopping before any actor still running says
+        // goodbye, so what each Session says as it stops is bounded as a Server stopping bounds
+        // it; an actor that heard the Server's signal first told its runtime itself.
+        for runtime in self.registry.every_runtime() {
+            runtime.server_stopping();
+        }
         for mut actor in actors {
             if let Some(task) = actor.task.take() {
                 let _ = task.await;
@@ -5209,6 +5220,12 @@ async fn run_provider_session(
     drop(decision_deliveries);
 
     if let Some(connected) = provider {
+        // A Server stopping is heard by every actor at once, ahead of the orchestrator's own
+        // stop, so its runtime hears it here first and bounds this goodbye as a Server stopping
+        // bounds it.
+        if shutdown.server_stopping() {
+            runtime.server_stopping();
+        }
         let _ = timeout(stop_timeout, connected.session.shutdown()).await;
     }
 }
@@ -9700,6 +9717,69 @@ running 1 test",
         );
         fixture.stop.send_replace(true);
         within("the orchestrator stops", fixture.providers.shutdown()).await;
+    }
+
+    /// A Server stopping tells its ACP runtime so before any actor says
+    /// goodbye, so the `session/close` a Session sends as it stops is bounded
+    /// by the short bound of a Server stopping, never the ordinary one.
+    #[tokio::test]
+    async fn a_server_stopping_bounds_each_acp_sessions_goodbye_by_its_short_bound() {
+        use crate::provider::acp::fake_provider::{Fake, Rule, Script};
+
+        let fake = Fake::new();
+        let (program, args, env) = fake.invocation(
+            &Script::acp(serde_json::json!({ "sessionCapabilities": { "close": {} } }))
+                .rule(Rule::on("session/prompt").hold())
+                .rule(Rule::on("session/close").hold()),
+        );
+        let runtime = crate::provider::AcpRuntime::new(
+            crate::provider::AcpProvider::new(
+                ProviderId::new("fake-acp"),
+                crate::protocol::ProviderSource::Manual,
+                "Fake ACP",
+                program,
+            )
+            .with_args(args)
+            .with_env(env),
+        )
+        // The ordinary bound outlasts the actor's own bound on its goodbye, so a goodbye
+        // bounded by it would keep the stop waiting that long.
+        .with_close_timeouts(Duration::from_secs(60), Duration::from_millis(50))
+        .with_shutdown_cancel_timeout(Duration::from_millis(50))
+        .with_process_exit_grace(Duration::from_millis(50));
+        let (_, started) = mpsc::unbounded_channel();
+        let fixture = fixture_over(
+            vec![Arc::new(runtime)],
+            started,
+            Duration::from_secs(60),
+            crate::clock::ServerClock::default(),
+            SettingsSnapshot::default(),
+        )
+        .await;
+        let created = create_session(&fixture.sessions, fixture.workspace.path(), "First");
+        let session_id = created.session.id;
+        fixture
+            .providers
+            .schedule_prompt(session_id, created.prompts[0].id)
+            .expect("schedule the first Prompt");
+        fake.wait_for("the Turn's prompt", |line| {
+            line["method"] == "session/prompt"
+        })
+        .await;
+
+        let stopping = tokio::time::Instant::now();
+        fixture.stop.send_replace(true);
+        within("the orchestrator stops", fixture.providers.shutdown()).await;
+        assert_eq!(
+            fake.received("session/close").len(),
+            1,
+            "the Session said goodbye"
+        );
+        assert!(
+            stopping.elapsed() < PROVIDER_STOP_TIMEOUT,
+            "the goodbye is bounded by the short bound, not cut off at the actor's own: {:?}",
+            stopping.elapsed()
+        );
     }
 
     /// A Session whose Provider runs a process for it alone has that

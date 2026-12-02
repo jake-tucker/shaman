@@ -2217,6 +2217,12 @@ pub trait ProviderRuntime: Send + Sync + 'static {
         false
     }
 
+    /// Takes note that the Server is stopping, ahead of every Session saying goodbye, so a
+    /// runtime that hurries what its Sessions say as they stop with the Server hurries them from
+    /// the first goodbye on, not only from [`ProviderRuntime::shutdown`], which comes after them.
+    /// Runtimes that hurry nothing need not implement it.
+    fn server_stopping(&self) {}
+
     /// Stops in-progress Session startups and releases runtime-owned resources.
     ///
     /// A stop abandoned before it finishes — its future dropped, however soon

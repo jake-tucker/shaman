@@ -706,10 +706,15 @@ impl ProviderRuntime for AcpRuntime {
         None
     }
 
+    /// Every Session stopping from now on says goodbye in a hurry, with the Server.
+    fn server_stopping(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
     /// Says goodbye to every Session still running, each in a hurry, then stops every process.
     fn shutdown(&self) -> ProviderFuture<'_, ()> {
         Box::pin(async move {
-            self.stopping.store(true, Ordering::Release);
+            self.server_stopping();
             let _forced = TerminateAllOnDrop(&self.processes);
             let live = self
                 .live
