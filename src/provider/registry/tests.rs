@@ -344,6 +344,19 @@ fn a_definition_by_hand_launches_as_it_says_with_its_command_beneath_home() {
 }
 
 #[test]
+fn two_spellings_of_one_command_launch_as_one() {
+    let spelled = |command: &str| {
+        AcpProvider::new(id("my-agent"), ProviderSource::Manual, "my-agent", command)
+    };
+    let joined = Path::new("bin").join("my-agent");
+    let native = spelled(joined.to_str().unwrap());
+    // `bin/my-agent` is `bin\my-agent` on Windows; `bin//my-agent` is it everywhere.
+    assert!(spelled("bin/my-agent").launches_as(&native));
+    assert!(spelled("bin//my-agent").launches_as(&native));
+    assert!(!spelled("bin/other-agent").launches_as(&native));
+}
+
+#[test]
 fn what_may_not_start_a_provider_and_what_only_the_settings_offer_are_passed_over() {
     let (registry, launches, _) = registry(&["claude"]);
     let mut defined = settings(&["relative"], &[]);

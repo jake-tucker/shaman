@@ -168,10 +168,12 @@ impl AcpProvider {
     /// by the same program with the same arguments and environment and told the same fix. The
     /// name a reader knows it by is no part of that, so a
     /// [`ProviderRegistry`](super::ProviderRegistry) renames a Provider without relaunching it.
+    /// The program is compared as a path, so two spellings of one, as `C:\bin/x` and
+    /// `C:\bin\x` on Windows, are the same program.
     pub fn launches_as(&self, other: &Self) -> bool {
         self.id == other.id
             && self.source == other.source
-            && self.command == other.command
+            && std::path::Path::new(&self.command) == std::path::Path::new(&other.command)
             && self.args == other.args
             && self.env == other.env
             && self.install_fix == other.install_fix

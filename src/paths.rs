@@ -80,12 +80,23 @@ pub(crate) fn create_dir_beneath(root: &Path, name: &str) -> io::Result<PathBuf>
 /// The path `path` names: beneath `home` where it begins with `~`, and as it
 /// is spelled otherwise. `None` for one beginning with `~` where no home is
 /// known, or naming another user's, which is never this Server's to read. A
-/// Workspace Root and a Clone's destination are read so.
+/// Workspace Root, a Clone's destination and the command of a Provider
+/// defined by hand are read so.
+///
+/// What follows the `~` is joined to the home part by part, so the path is
+/// spelled with this platform's separator: `~/bin/x` is `C:\Users\a\bin\x` on
+/// Windows, not `C:\Users\a\bin/x`, and reads the same as the path a caller
+/// joins itself.
 pub(crate) fn expand_home(path: &str, home: Option<&Path>) -> Option<PathBuf> {
     if !path.starts_with('~') {
         return Some(PathBuf::from(path));
     }
-    Some(home?.join(beneath_home(path)?))
+    let beneath = beneath_home(path)?;
+    let mut expanded = home?.to_owned();
+    for part in beneath.components() {
+        expanded.push(part);
+    }
+    Some(expanded)
 }
 
 /// What a path beginning with `~` names beneath the home: what follows the
@@ -121,6 +132,26 @@ pub(crate) fn percent_decoded(text: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_path_beneath_the_home_is_spelled_as_this_platform_spells_it() {
+        let home = if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\Users\someone")
+        } else {
+            std::path::PathBuf::from("/home/someone")
+        };
+        let expanded = super::expand_home("~/bin/my-agent", Some(&home)).expect("a home");
+        assert_eq!(
+            expanded.as_os_str(),
+            home.join("bin").join("my-agent").as_os_str()
+        );
+        assert_eq!(
+            super::expand_home("~", Some(&home))
+                .expect("a home")
+                .as_os_str(),
+            home.as_os_str()
+        );
+    }
+
     #[test]
     fn a_canonical_reading_resolves_the_waypoints_a_spelling_took() {
         let directory = tempfile::tempdir().expect("create a directory to read");
