@@ -1505,7 +1505,7 @@ mod windows_tests {
     }
 
     /// Launches the shim as a tree's root, and answers the tree with a handle to every process
-    /// in it but its root, once both of the shim's `ping`s are among them.
+    /// in it, `cmd.exe` running the shim among them, once both of the shim's `ping`s are too.
     async fn shim_tree(directory: &tempfile::TempDir) -> (ProcessTree, Vec<(u32, OwnedHandle)>) {
         let shim = directory.path().join("agent.cmd");
         std::fs::write(&shim, SHIM).expect("write the shim");
@@ -1520,28 +1520,29 @@ mod windows_tests {
         let root = tree.id().expect("the shim runs");
         let started = Instant::now();
         loop {
-            let descendants: Vec<(u32, OwnedHandle)> = processes_in(&tree)
+            let processes: Vec<(u32, OwnedHandle)> = processes_in(&tree)
                 .into_iter()
-                .filter(|&id| id != root)
                 .filter_map(|id| open(id).map(|handle| (id, handle)))
                 .collect();
-            let pings = descendants
+            let pings = processes
                 .iter()
                 .filter(|(_, handle)| runs_ping(handle))
                 .count();
-            if pings >= 2 {
-                return (tree, descendants);
+            let holds_root = processes.iter().any(|&(id, _)| id == root);
+            if holds_root && pings >= 2 {
+                return (tree, processes);
             }
             assert!(
                 started.elapsed() < DEADLINE,
-                "the shim starts both its pings in its tree: {pings} found"
+                "the shim runs in its tree and starts both its pings there: \
+                 root {holds_root}, {pings} pings found"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
-    fn assert_ended(descendants: &[(u32, OwnedHandle)]) {
-        for (id, handle) in descendants {
+    fn assert_ended(processes: &[(u32, OwnedHandle)]) {
+        for (id, handle) in processes {
             let waited =
                 unsafe { WaitForSingleObject(handle.as_raw_handle(), DEADLINE.as_millis() as u32) };
             assert_eq!(waited, WAIT_OBJECT_0, "process {id} was left running");
@@ -1551,20 +1552,20 @@ mod windows_tests {
     #[tokio::test]
     async fn terminating_a_tree_launched_as_a_cmd_shim_ends_what_the_shim_started() {
         let directory = tempfile::tempdir().expect("create a directory");
-        let (tree, descendants) = shim_tree(&directory).await;
+        let (tree, processes) = shim_tree(&directory).await;
 
         tree.terminate().expect("end the tree");
 
-        assert_ended(&descendants);
+        assert_ended(&processes);
     }
 
     #[tokio::test]
     async fn dropping_a_tree_launched_as_a_cmd_shim_ends_what_the_shim_started() {
         let directory = tempfile::tempdir().expect("create a directory");
-        let (tree, descendants) = shim_tree(&directory).await;
+        let (tree, processes) = shim_tree(&directory).await;
 
         drop(tree);
 
-        assert_ended(&descendants);
+        assert_ended(&processes);
     }
 }
