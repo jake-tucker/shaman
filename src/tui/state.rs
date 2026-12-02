@@ -80,10 +80,11 @@ use super::{
         command_for_connect_overlay_event, command_for_context_overlay_event,
         command_for_directory_browser_event, command_for_icon_picker_event,
         command_for_interrupt_confirmation_event, command_for_leader_event,
-        command_for_list_editor_event, command_for_metrics_view_event,
-        command_for_model_options_event, command_for_model_picker_event,
-        command_for_monitoring_subagent_view_event, command_for_numeric_editor_event,
-        command_for_queued_prompt_event, command_for_relay_overlay_event,
+        command_for_list_editor_event, command_for_manual_form_event,
+        command_for_metrics_view_event, command_for_model_options_event,
+        command_for_model_picker_event, command_for_monitoring_subagent_view_event,
+        command_for_numeric_editor_event, command_for_queued_prompt_event,
+        command_for_registry_browser_event, command_for_relay_overlay_event,
         command_for_rename_dialog_event, command_for_serve_overlay_event,
         command_for_session_picker_event, command_for_settings_panel_event,
         command_for_sidebar_event, command_for_sidebar_menu_event,
@@ -92,6 +93,7 @@ use super::{
         command_for_theme_picker_event, command_for_workspace_description_editor_event,
         command_for_workspace_picker_event, command_for_workspace_picker_menu_event,
     },
+    manual_form::ManualForm,
     metrics::{
         BucketMove, FocusMove, MetricsReadRefusal, MetricsTab, MetricsView, Offered,
         Receipt as MetricsReceipt,
@@ -104,6 +106,10 @@ use super::{
     notice::{ApplicationNotice, AttachmentDemotion, Notice, PasteFailure},
     onboarding::{Advance, DerivationMove, Heard, Onboarding, Opening, OwnServer, RootsEdit},
     pair_back::{OfferFix, PairBackOption},
+    provider_management::{
+        InventoryHold, ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest,
+    },
+    registry_browser::{BrowserOpening, InstallAsked, RegistryBrowser},
     relay_overlay::{
         ListingLanded, RedemptionLoginLead, RelayLoginAct, RelayLoginFollow, RelayLoginLead,
         RelayOverlay, RelayRequest, RelaySurface,
@@ -115,7 +121,7 @@ use super::{
     },
     serve_overlay::{ServeOverlay, ServeRequest, ServeWays, WayAction},
     session_picker::{SessionPicker, SessionPickerListing},
-    settings_panel::{AvailabilityRead, SettingsPanel},
+    settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
     slots::RenderSlots,
     subagent_picker::{SubagentPicker, working_subagents},
@@ -640,6 +646,18 @@ pub struct TuiState {
     /// cut off, waiting for the Client to take it beside the transition
     /// that event answered.
     asked_again: Vec<ApplicationTransition>,
+    /// What the surfaces presenting the Providers asked of the Client's own
+    /// Server's Provider routes beside the transition an event answered —
+    /// the inventory read afresh as one of them arrives or hears the Server
+    /// change — waiting for the Client to take it.
+    provider_asks: Vec<ApplicationTransition>,
+    /// The Providers the Client's own Server hosts, as its inventory last
+    /// told them.
+    pub(super) provider_inventory: InventoryHold,
+    /// The ACP Registry browser, over the settings panel or Onboarding.
+    pub(super) registry_browser: RegistryBrowser,
+    /// The manual ACP form, over the settings panel.
+    pub(super) manual_form: ManualForm,
     pub(super) connect_overlay: ConnectOverlay,
     pub(super) serve_overlay: ServeOverlay,
     /// How the Server's Serving listener stands, as it last pushed it, which
@@ -775,6 +793,10 @@ impl TuiState {
             remote_icons: HashMap::new(),
             opening_led: None,
             asked_again: Vec::new(),
+            provider_asks: Vec::new(),
+            provider_inventory: InventoryHold::default(),
+            registry_browser: RegistryBrowser::default(),
+            manual_form: ManualForm::default(),
             connect_overlay: ConnectOverlay::default(),
             serve_overlay: ServeOverlay::default(),
             serving_listener: ListenerState::default(),
@@ -2262,6 +2284,12 @@ impl TuiState {
             ManagedEvent::SettingsSnapshot(_) => {
                 self.adopt_settings(applied.diagnostics.clone().unwrap_or_default());
                 self.offer_onboarding();
+                // An Enablement or a definition by hand may have moved a
+                // Provider between the groups it is listed in, or another
+                // Client may have changed it.
+                if self.presents_providers() {
+                    self.read_providers();
+                }
             }
             // Within a connection a Server only ever comes to be onboarded, so
             // the stream's opening word that it has not, read before this
@@ -2277,6 +2305,11 @@ impl TuiState {
             ManagedEvent::ModelCatalog(catalog) => {
                 self.model_picker.adopt_catalog(Outlook::Local, catalog);
                 self.refresh_onboarding(Heard::Catalog);
+                // The Providers hosted changed, by another Client's install or
+                // this one's: every surface presenting them reads them anew.
+                if self.presents_providers() {
+                    self.read_providers();
+                }
             }
             ManagedEvent::SkillCatalogUpdated(catalog) => {
                 let request = SkillCatalogRequest {
@@ -2451,8 +2484,36 @@ impl TuiState {
     fn open_onboarding(&mut self, opening: Opening) {
         self.onboarding.open(
             opening,
-            OwnServer::of(self.model.settings(), &self.model_picker),
+            OwnServer::of(
+                self.model.settings(),
+                &self.model_picker,
+                self.provider_inventory.latest(),
+            ),
         );
+        self.read_providers();
+    }
+
+    /// Asks the Client's own Server afresh for every Provider it hosts, for
+    /// the surfaces presenting them.
+    pub(super) fn read_providers(&mut self) {
+        let request = self.provider_inventory.ask();
+        self.provider_asks
+            .push(ApplicationTransition::ReadProviderInventory(request));
+    }
+
+    /// Whether a surface presenting the Providers is on show, which follows
+    /// the Server's inventory as the Server changes.
+    fn presents_providers(&self) -> bool {
+        self.settings_panel.lists_providers()
+            || self.onboarding.shows_providers()
+            || self.registry_browser.is_open()
+    }
+
+    /// Hands every surface presenting the Providers the inventory last told.
+    fn share_inventory(&mut self) {
+        let inventory = self.provider_inventory.latest().cloned();
+        self.settings_panel.adopt_inventory(inventory);
+        self.refresh_onboarding(Heard::Settings);
     }
 
     /// Lets an open Onboarding follow what the Client has `heard` of its own
@@ -2462,7 +2523,11 @@ impl TuiState {
     /// is offered again.
     fn refresh_onboarding(&mut self, heard: Heard) {
         self.onboarding.adopt(
-            OwnServer::of(self.model.settings(), &self.model_picker),
+            OwnServer::of(
+                self.model.settings(),
+                &self.model_picker,
+                self.provider_inventory.latest(),
+            ),
             heard,
         );
         if self.model_options.owner() != ModelOptionsOwner::OnboardingDerivation {
@@ -3318,6 +3383,8 @@ impl TuiState {
             Some(SelectionSurface::ModelOptions)
         } else if self.model.directory_browser().opened_from_onboarding() {
             Some(SelectionSurface::DirectoryBrowser)
+        } else if self.registry_browser.is_open() {
+            Some(SelectionSurface::RegistryBrowser)
         } else if self.onboarding.is_open() {
             Some(SelectionSurface::Onboarding)
         } else if self.model.directory_browser().opened_from_list_editor() {
@@ -3326,6 +3393,8 @@ impl TuiState {
             Some(SelectionSurface::NumericEditor)
         } else if self.settings_panel.list_editor_is_open() {
             Some(SelectionSurface::ListEditor)
+        } else if self.manual_form.is_open() {
+            Some(SelectionSurface::ManualForm)
         } else if self.settings_panel.is_open() {
             Some(SelectionSurface::Settings)
         } else if self.model.worktree_picker().open {
@@ -3384,6 +3453,8 @@ impl TuiState {
             || self.relay_overlay.is_open()
             || self.context_overlay.is_open()
             || self.settings_panel.is_open()
+            || self.registry_browser.is_open()
+            || self.manual_form.is_open()
             || self.model_options.is_open()
             || self.onboarding.is_open()
             || self.session_picker.is_open()
@@ -4163,6 +4234,28 @@ pub enum ApplicationEvent {
         recheck: uuid::Uuid,
         result: std::result::Result<ModelCatalog, String>,
     },
+    /// The Client's own Server's answer to the inventory read `request`.
+    ProviderInventoryRead {
+        request: ProviderRequest,
+        result: std::result::Result<crate::protocol::ProviderInventory, ProviderFailure>,
+    },
+    /// The Client's own Server's answer to the ACP Registry read `request`.
+    AcpRegistryRead {
+        request: ProviderRequest,
+        result: std::result::Result<crate::protocol::RegistryCatalog, ProviderFailure>,
+    },
+    /// The inventory the Client's own Server told once it read the ACP
+    /// Registry afresh for the update check `request`, or why it could not.
+    ProviderUpdatesChecked {
+        request: ProviderRequest,
+        result: std::result::Result<crate::protocol::ProviderInventory, ProviderFailure>,
+    },
+    /// What the Client's own Server made of the act `request` on `provider`.
+    ProviderManaged {
+        request: ProviderRequest,
+        provider: crate::protocol::ProviderId,
+        result: std::result::Result<ProviderManaged, ProviderFailure>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4521,6 +4614,28 @@ pub enum ApplicationTransition {
     /// Outlook is on screen.
     RecheckProviders {
         recheck: uuid::Uuid,
+    },
+    /// Ask the Client's own Server for every Provider it hosts, answering
+    /// with [`ApplicationEvent::ProviderInventoryRead`] under the same
+    /// request.
+    ReadProviderInventory(ProviderRequest),
+    /// Ask the Client's own Server for the ACP Registry, read afresh where
+    /// `refresh` asks, answering with [`ApplicationEvent::AcpRegistryRead`].
+    ReadAcpRegistry {
+        request: ProviderRequest,
+        refresh: bool,
+    },
+    /// Ask the Client's own Server to read the ACP Registry afresh, which is
+    /// how it learns which installs have updates, and then for every
+    /// Provider it hosts, answering with
+    /// [`ApplicationEvent::ProviderUpdatesChecked`].
+    CheckProviderUpdates(ProviderRequest),
+    /// Ask the Client's own Server to act on one Provider, answering with
+    /// [`ApplicationEvent::ProviderManaged`] under the same request.
+    ManageProvider {
+        request: ProviderRequest,
+        provider: crate::protocol::ProviderId,
+        ask: ProviderAsk,
     },
     /// Prepare the `/serve` surface: the Server turns Serving on where it was
     /// off, or asks for it again where it could not start, and says which of
@@ -5163,6 +5278,45 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            ApplicationEvent::ProviderInventoryRead { request, result } => {
+                match result {
+                    Ok(inventory) => {
+                        if self.state.provider_inventory.adopt(request, inventory) {
+                            self.state.share_inventory();
+                        }
+                    }
+                    // The inventory last told stands; a surface reading it
+                    // lists the Native Providers at the least.
+                    Err(failure) => {
+                        if self.state.provider_inventory.fail(request) {
+                            tracing::warn!(
+                                "could not read the provider inventory: {}",
+                                failure.message
+                            );
+                        }
+                    }
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::AcpRegistryRead { request, result } => {
+                self.state.registry_browser.adopt_catalog(request, result);
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::ProviderUpdatesChecked { request, result } => {
+                if let Ok(inventory) = &result {
+                    self.state.provider_inventory.adopt_told(inventory.clone());
+                    self.state.share_inventory();
+                }
+                self.state
+                    .settings_panel
+                    .settle_update_check(request, result.as_ref().map(|_| ()));
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::ProviderManaged {
+                request,
+                provider: _,
+                result,
+            } => Ok(self.settle_provider_act(request, &result)),
             ApplicationEvent::AttachmentUploadFailed { paste, reason } => {
                 if self.state.clipboard_pastes.finish(paste).is_some() {
                     self.paste_failed(paste, super::clipboard_paste::refused(reason));
@@ -10441,7 +10595,11 @@ impl Application {
                 if !self.state.onboarding.is_open() {
                     return Ok(ApplicationTransition::Continue);
                 }
-                let server = OwnServer::of(self.state.model.settings(), &self.state.model_picker);
+                let server = OwnServer::of(
+                    self.state.model.settings(),
+                    &self.state.model_picker,
+                    self.state.provider_inventory.latest(),
+                );
                 let advance = self.state.onboarding.next(server);
                 Ok(self.follow_onboarding(advance))
             }
@@ -10671,6 +10829,35 @@ impl Application {
             | SemanticCommandId::SettingsListSave
             | SemanticCommandId::SettingsListCancel) => {
                 Ok(self.handle_list_editor_command(command, invocation.subject))
+            }
+            command @ (SemanticCommandId::SettingsProvidersBrowseRegistry
+            | SemanticCommandId::SettingsProvidersAddManual
+            | SemanticCommandId::SettingsProvidersCheckUpdates) => {
+                Ok(self.handle_settings_panel_command(command))
+            }
+            command @ (SemanticCommandId::RegistryBrowserPrevious
+            | SemanticCommandId::RegistryBrowserNext
+            | SemanticCommandId::RegistryBrowserSearchInsert
+            | SemanticCommandId::RegistryBrowserSearchDeleteBackward
+            | SemanticCommandId::RegistryBrowserChannelCycle
+            | SemanticCommandId::RegistryBrowserRefresh
+            | SemanticCommandId::RegistryBrowserInstall
+            | SemanticCommandId::RegistryBrowserClose) => {
+                Ok(self.handle_registry_browser_command(command, invocation.subject))
+            }
+            command @ (SemanticCommandId::ManualFormPrevious
+            | SemanticCommandId::ManualFormNext
+            | SemanticCommandId::ManualFormInsert
+            | SemanticCommandId::ManualFormDeleteBackward
+            | SemanticCommandId::ManualFormRemoveRow
+            | SemanticCommandId::ManualFormRevealToggle
+            | SemanticCommandId::ManualFormEnter
+            | SemanticCommandId::ManualFormSave
+            | SemanticCommandId::ManualFormCancel) => {
+                Ok(self.handle_manual_form_command(command, invocation.subject))
+            }
+            SemanticCommandId::OnboardingProvidersBrowseRegistry => {
+                Ok(self.open_registry_browser_over_onboarding())
             }
             SemanticCommandId::SessionList => {
                 let listing = self.state.session_picker.open();
@@ -11557,7 +11744,39 @@ impl Application {
                 // A row opening onto a choosing surface leaves the panel where
                 // it is and shows that surface over it, so the reader lands
                 // back on the same row once they have chosen.
-                if let Some(surface) = self.state.settings_panel.open_row() {
+                let surface = match self.state.settings_panel.open_row() {
+                    Some(RowOpened::Choice(surface)) => Some(surface),
+                    Some(RowOpened::Providers(action)) => {
+                        return self.take_providers_action(action);
+                    }
+                    Some(RowOpened::Act {
+                        request,
+                        provider,
+                        ask,
+                    }) => {
+                        return ApplicationTransition::ManageProvider {
+                            request,
+                            provider,
+                            ask,
+                        };
+                    }
+                    Some(RowOpened::Edit {
+                        provider,
+                        definition,
+                    }) => {
+                        self.state.manual_form.open_editing(&provider, &definition);
+                        None
+                    }
+                    Some(RowOpened::Recheck) => {
+                        let read = self
+                            .state
+                            .settings_panel
+                            .recheck(self.state.model.settings());
+                        return self.answer_availability_read(read);
+                    }
+                    None => None,
+                };
+                if let Some(surface) = surface {
                     match surface {
                         SettingChoiceSurface::AgentSelection { current, pin } => {
                             let pinned = current(self.state.model.settings());
@@ -11616,6 +11835,15 @@ impl Application {
             SemanticCommandId::SettingsNumericCancel => {
                 self.state.settings_panel.cancel_numeric_edit();
                 None
+            }
+            SemanticCommandId::SettingsProvidersBrowseRegistry => {
+                return self.take_providers_action(ProvidersAction::BrowseRegistry);
+            }
+            SemanticCommandId::SettingsProvidersAddManual => {
+                return self.take_providers_action(ProvidersAction::AddManual);
+            }
+            SemanticCommandId::SettingsProvidersCheckUpdates => {
+                return self.take_providers_action(ProvidersAction::CheckForUpdates);
             }
             _ => None,
         };
@@ -11732,18 +11960,193 @@ impl Application {
     }
 
     /// Sends out the catalog listing an Availability read the panel has begun
-    /// is waiting on. The request is minted through the Model picker, so the
-    /// one listing answers every surface that reads the catalog rather than
-    /// each of them asking the Providers separately.
+    /// is waiting on, and reads the inventory afresh beside it. The request is
+    /// minted through the Model picker, so the one listing answers every
+    /// surface that reads the catalog rather than each of them asking the
+    /// Providers separately.
     fn answer_availability_read(&mut self, read: AvailabilityRead) -> ApplicationTransition {
         match read {
             AvailabilityRead::Begun => {
+                self.state.read_providers();
                 let request = self.state.model_picker.begin_refresh();
                 self.state.settings_panel.await_listing(request.clone());
                 ApplicationTransition::ListModels(request)
             }
             AvailabilityRead::None => ApplicationTransition::Continue,
         }
+    }
+
+    /// Opens the ACP Registry browser over Onboarding's Providers step, while
+    /// it is on show.
+    fn open_registry_browser_over_onboarding(&mut self) -> ApplicationTransition {
+        if !self.state.onboarding.shows_providers() {
+            return ApplicationTransition::Continue;
+        }
+        let request = self.state.registry_browser.open(BrowserOpening::Onboarding);
+        ApplicationTransition::ReadAcpRegistry {
+            request,
+            refresh: false,
+        }
+    }
+
+    /// Takes one of the ways to add or update Providers the Providers tab
+    /// offers at its foot, which only that tab offers.
+    fn take_providers_action(&mut self, action: ProvidersAction) -> ApplicationTransition {
+        if !self.state.settings_panel.lists_providers() {
+            return ApplicationTransition::Continue;
+        }
+        match action {
+            ProvidersAction::BrowseRegistry => {
+                let request = self.state.registry_browser.open(BrowserOpening::Settings);
+                ApplicationTransition::ReadAcpRegistry {
+                    request,
+                    refresh: false,
+                }
+            }
+            ProvidersAction::AddManual => {
+                self.state.manual_form.open_new();
+                ApplicationTransition::Continue
+            }
+            ProvidersAction::CheckForUpdates => {
+                self.state.settings_panel.begin_update_check().map_or(
+                    ApplicationTransition::Continue,
+                    ApplicationTransition::CheckProviderUpdates,
+                )
+            }
+        }
+    }
+
+    /// Hands what the Server made of an act on a Provider to whichever surface
+    /// asked it, and reads the inventory afresh where it changed anything. An
+    /// install from Onboarding that landed returns the reader to its
+    /// Providers step and re-reads every Provider's Availability, the new one
+    /// among them.
+    fn settle_provider_act(
+        &mut self,
+        request: ProviderRequest,
+        result: &std::result::Result<ProviderManaged, ProviderFailure>,
+    ) -> ApplicationTransition {
+        self.state.settings_panel.settle_act(request, result);
+        if let Some(note) = self.state.manual_form.settle(request, result) {
+            self.state.settings_panel.say(note);
+        }
+        let settled = self.state.registry_browser.settle(request, result);
+        if result.is_ok() {
+            self.state.read_providers();
+        }
+        if settled.is_some_and(|settled| settled.returns_to_onboarding) {
+            self.state.registry_browser.close();
+            if let Some(recheck) = self
+                .state
+                .onboarding
+                .begin_recheck(self.state.model_picker.pushes(&Outlook::Local))
+            {
+                return ApplicationTransition::RecheckProviders { recheck };
+            }
+        }
+        ApplicationTransition::Continue
+    }
+
+    /// Handles the ACP Registry browser's own commands while it holds the
+    /// keys.
+    fn handle_registry_browser_command(
+        &mut self,
+        command: SemanticCommandId,
+        subject: SemanticSubject,
+    ) -> ApplicationTransition {
+        let browser = &mut self.state.registry_browser;
+        if !browser.is_open() {
+            return ApplicationTransition::Continue;
+        }
+        match (command, subject) {
+            (SemanticCommandId::RegistryBrowserPrevious, _) => browser.select_previous(),
+            (SemanticCommandId::RegistryBrowserNext, _) => browser.select_next(),
+            (SemanticCommandId::RegistryBrowserSearchInsert, SemanticSubject::Text(text)) => {
+                browser.insert(&text);
+            }
+            (SemanticCommandId::RegistryBrowserSearchDeleteBackward, _) => {
+                browser.delete_backward();
+            }
+            (SemanticCommandId::RegistryBrowserChannelCycle, _) => browser.cycle_channel(),
+            (SemanticCommandId::RegistryBrowserRefresh, _) => {
+                if let Some(request) = browser.refresh() {
+                    return ApplicationTransition::ReadAcpRegistry {
+                        request,
+                        refresh: true,
+                    };
+                }
+            }
+            (SemanticCommandId::RegistryBrowserInstall, _) => {
+                if let InstallAsked::Ask {
+                    request,
+                    provider,
+                    ask,
+                } = browser.install()
+                {
+                    return ApplicationTransition::ManageProvider {
+                        request,
+                        provider,
+                        ask,
+                    };
+                }
+            }
+            // Closing lets the Server finish whatever installs are running.
+            (SemanticCommandId::RegistryBrowserClose, _) => browser.close(),
+            _ => {}
+        }
+        ApplicationTransition::Continue
+    }
+
+    /// Handles the manual ACP form's own commands while it holds the keys.
+    fn handle_manual_form_command(
+        &mut self,
+        command: SemanticCommandId,
+        subject: SemanticSubject,
+    ) -> ApplicationTransition {
+        let form = &mut self.state.manual_form;
+        if !form.is_open() {
+            return ApplicationTransition::Continue;
+        }
+        let saved = match (command, subject) {
+            (SemanticCommandId::ManualFormPrevious, _) => {
+                form.select_previous();
+                None
+            }
+            (SemanticCommandId::ManualFormNext, _) => {
+                form.select_next();
+                None
+            }
+            (SemanticCommandId::ManualFormInsert, SemanticSubject::Text(text)) => {
+                form.insert(&text);
+                None
+            }
+            (SemanticCommandId::ManualFormDeleteBackward, _) => {
+                form.delete_backward();
+                None
+            }
+            (SemanticCommandId::ManualFormRemoveRow, _) => {
+                form.remove_row();
+                None
+            }
+            (SemanticCommandId::ManualFormRevealToggle, _) => {
+                form.toggle_reveal();
+                None
+            }
+            (SemanticCommandId::ManualFormEnter, _) => form.enter(),
+            (SemanticCommandId::ManualFormSave, _) => form.save(),
+            (SemanticCommandId::ManualFormCancel, _) => {
+                form.close();
+                None
+            }
+            _ => None,
+        };
+        saved.map_or(ApplicationTransition::Continue, |saved| {
+            ApplicationTransition::ManageProvider {
+                request: saved.request,
+                provider: saved.provider,
+                ask: saved.ask,
+            }
+        })
     }
 
     /// Handles the Icon Picker commands routed here. Guarded by `is_open`
@@ -12243,6 +12646,13 @@ impl Application {
         std::mem::take(&mut self.state.asked_again)
     }
 
+    /// What the surfaces presenting the Providers asked of the Client's own
+    /// Server beside the transition the event answered: the inventory, read
+    /// afresh. Each is asked once.
+    pub fn take_provider_asks(&mut self) -> Vec<ApplicationTransition> {
+        std::mem::take(&mut self.state.provider_asks)
+    }
+
     /// Every Remote out of reach for want of a login at a Relay the Client
     /// has since heard is logged in at again, tried again at once — each
     /// once, and only while it still is out of reach — and the redemption
@@ -12525,8 +12935,13 @@ impl Application {
                     return command_for_settings_panel_event(
                         event,
                         self.state.settings_panel.keys(),
+                        self.state.settings_panel.lists_providers(),
                     );
                 }
+                SelectionSurface::RegistryBrowser => {
+                    return command_for_registry_browser_event(event);
+                }
+                SelectionSurface::ManualForm => return command_for_manual_form_event(event),
                 SelectionSurface::Worktrees => {
                     return super::keymap::command_for_worktree_picker_event(event);
                 }
@@ -12926,6 +13341,9 @@ impl Application {
         // A Provider's Availability being read is live work like any other, and
         // the row showing it animates only while the tick is armed.
         self.state.settings_panel.is_reading(self.state.model.settings())
+            // So is an install from the ACP Registry, wearing a Spinner of its
+            // own in the browser.
+            || self.state.registry_browser.is_installing()
             // So is another Session's Turn, drawn in a Sidebar row whose
             // Working duration has to be seen rising.
             || self

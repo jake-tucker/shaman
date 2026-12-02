@@ -22,6 +22,7 @@ use crate::{
     },
 };
 
+use super::super::provider_management::{ProviderAsk, ProviderFailure, ProviderManaged};
 use super::super::state::{
     ApplicationEvent, ApplicationTransition, ModelListRequest, SettingRequest,
 };
@@ -96,7 +97,8 @@ pub(super) enum TuiAnswer {
     Renamed(ApplicationEvent),
     /// What the Client's own Server answered about its Relays and offers.
     Relay(ApplicationEvent),
-    /// What the Client's own Server read of every Provider for Onboarding.
+    /// What the Client's own Server read of every Provider for Onboarding,
+    /// and what its Provider routes answered the settings surfaces.
     Providers(ApplicationEvent),
 }
 
@@ -336,6 +338,67 @@ impl TuiClient {
                 spawn_providers_recheck(
                     managed.session_commands(),
                     recheck,
+                    Answers::to(context, TuiAnswer::Providers),
+                );
+            }
+            ApplicationTransition::ReadProviderInventory(request) => {
+                let commands = managed.administration();
+                spawn_provider_answer(
+                    async move {
+                        let result = commands
+                            .provider_inventory()
+                            .await
+                            .map_err(|error| ProviderFailure::of(&error));
+                        ApplicationEvent::ProviderInventoryRead { request, result }
+                    },
+                    Answers::to(context, TuiAnswer::Providers),
+                );
+            }
+            ApplicationTransition::ReadAcpRegistry { request, refresh } => {
+                let commands = managed.administration();
+                spawn_provider_answer(
+                    async move {
+                        let result = commands
+                            .acp_registry_catalog(refresh)
+                            .await
+                            .map_err(|error| ProviderFailure::of(&error));
+                        ApplicationEvent::AcpRegistryRead { request, result }
+                    },
+                    Answers::to(context, TuiAnswer::Providers),
+                );
+            }
+            ApplicationTransition::CheckProviderUpdates(request) => {
+                let commands = managed.administration();
+                spawn_provider_answer(
+                    async move {
+                        let result = async {
+                            commands.acp_registry_catalog(true).await?;
+                            commands.provider_inventory().await
+                        }
+                        .await
+                        .map_err(|error| ProviderFailure::of(&error));
+                        ApplicationEvent::ProviderUpdatesChecked { request, result }
+                    },
+                    Answers::to(context, TuiAnswer::Providers),
+                );
+            }
+            ApplicationTransition::ManageProvider {
+                request,
+                provider,
+                ask,
+            } => {
+                let commands = managed.administration();
+                spawn_provider_answer(
+                    async move {
+                        let result = manage_provider(&commands, &provider, ask)
+                            .await
+                            .map_err(|error| ProviderFailure::of(&error));
+                        ApplicationEvent::ProviderManaged {
+                            request,
+                            provider,
+                            result,
+                        }
+                    },
                     Answers::to(context, TuiAnswer::Providers),
                 );
             }
@@ -1131,6 +1194,53 @@ fn spawn_relay_notice_claim(
 /// same refresh of them all the Model picker's listings end with. It runs to
 /// its answer apart from those listings, superseding none of them, and the
 /// Application keeps only the answer to its newest ask.
+/// Carries out one act on `provider` the settings surfaces asked of the
+/// Client's own Server, on a task of its own, so closing the surface that
+/// asked lets the Server finish it.
+async fn manage_provider(
+    commands: &Administration,
+    provider: &crate::protocol::ProviderId,
+    ask: ProviderAsk,
+) -> Result<ProviderManaged> {
+    use crate::protocol::RegistryInstallRequest;
+    Ok(match ask {
+        ProviderAsk::Install { channel } => ProviderManaged::Installed(
+            commands
+                .install_registry_provider(provider, &RegistryInstallRequest { channel })
+                .await?,
+        ),
+        ProviderAsk::Update => ProviderManaged::Updated(
+            commands
+                .update_registry_provider(provider, &RegistryInstallRequest::default())
+                .await?,
+        ),
+        ProviderAsk::Uninstall => {
+            commands.uninstall_registry_provider(provider).await?;
+            ProviderManaged::Uninstalled
+        }
+        ProviderAsk::Define(definition) => ProviderManaged::Defined(Box::new(
+            commands
+                .define_manual_provider(provider, &definition)
+                .await?,
+        )),
+        ProviderAsk::Remove => {
+            commands.remove_manual_provider(provider).await?;
+            ProviderManaged::Removed
+        }
+    })
+}
+
+/// Answers what `answer` comes to once it has, as one of the Provider
+/// routes' answers.
+fn spawn_provider_answer(
+    answer: impl Future<Output = ApplicationEvent> + Send + 'static,
+    answers: Answers<ApplicationEvent>,
+) {
+    tokio::spawn(async move {
+        let _ = answers.send(answer.await);
+    });
+}
+
 fn spawn_providers_recheck(
     commands: SessionCommands,
     recheck: uuid::Uuid,

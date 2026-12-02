@@ -1385,6 +1385,7 @@ pub(super) fn command_for_model_options_event(event: InputEvent) -> Option<Comma
 pub(super) fn command_for_settings_panel_event(
     event: InputEvent,
     keys: PanelKeys,
+    lists_providers: bool,
 ) -> Option<CommandId> {
     if let InputEvent::Mouse(mouse) = &event {
         return matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)).then_some(
@@ -1418,6 +1419,106 @@ pub(super) fn command_for_settings_panel_event(
         (KeyCode::Char(' '), KeyModifiers::NONE) => SemanticCommandId::SettingsValueCycle,
         (KeyCode::Char('d'), KeyModifiers::CONTROL) => SemanticCommandId::SettingsReset,
         (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::SettingsClose,
+        // The Providers tab's own keys, each also a row at its foot.
+        (KeyCode::Char('b'), KeyModifiers::NONE) if lists_providers && !within => {
+            SemanticCommandId::SettingsProvidersBrowseRegistry
+        }
+        (KeyCode::Char('a'), KeyModifiers::NONE) if lists_providers && !within => {
+            SemanticCommandId::SettingsProvidersAddManual
+        }
+        (KeyCode::Char('u'), KeyModifiers::NONE) if lists_providers && !within => {
+            SemanticCommandId::SettingsProvidersCheckUpdates
+        }
+        _ => return None,
+    };
+    Some(CommandId::InvokeSemantic(semantic))
+}
+
+/// The ACP Registry browser has the keys while it stands over the settings
+/// panel or Onboarding: what the reader types or pastes searches, the arrows
+/// walk the entries, Tab cycles the focused entry's channel, Enter installs
+/// it, Ctrl+R reads the ACP Registry afresh, and Esc closes the browser.
+pub(super) fn command_for_registry_browser_event(event: InputEvent) -> Option<CommandId> {
+    let key = match event {
+        InputEvent::Key(key) => key,
+        InputEvent::Paste(text) => {
+            return Some(CommandId::InvokeSemanticText(
+                SemanticCommandId::RegistryBrowserSearchInsert,
+                text,
+            ));
+        }
+        _ => return None,
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let semantic = match (key.code, key.modifiers) {
+        (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+            SemanticCommandId::RegistryBrowserPrevious
+        }
+        (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+            SemanticCommandId::RegistryBrowserNext
+        }
+        (KeyCode::Tab, KeyModifiers::NONE) => SemanticCommandId::RegistryBrowserChannelCycle,
+        (KeyCode::Char('r'), KeyModifiers::CONTROL) => SemanticCommandId::RegistryBrowserRefresh,
+        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::RegistryBrowserInstall,
+        (KeyCode::Backspace, KeyModifiers::NONE) => {
+            SemanticCommandId::RegistryBrowserSearchDeleteBackward
+        }
+        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::RegistryBrowserClose,
+        (KeyCode::Char(character), modifiers)
+            if !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            return Some(CommandId::InvokeSemanticText(
+                SemanticCommandId::RegistryBrowserSearchInsert,
+                character.to_string(),
+            ));
+        }
+        _ => return None,
+    };
+    Some(CommandId::InvokeSemantic(semantic))
+}
+
+/// The manual ACP form has the keys while it stands over the settings panel:
+/// the arrows and Tab walk its fields and rows, what the reader types or
+/// pastes lands on the focused one, Backspace takes a character back, Ctrl+D
+/// removes the focused argument or variable, Ctrl+R reveals or masks the
+/// environment's values, Enter moves on or saves from the Save row, Ctrl+S
+/// saves from anywhere, and Esc closes the form without saving.
+pub(super) fn command_for_manual_form_event(event: InputEvent) -> Option<CommandId> {
+    let key = match event {
+        InputEvent::Key(key) => key,
+        InputEvent::Paste(text) => {
+            return Some(CommandId::InvokeSemanticText(
+                SemanticCommandId::ManualFormInsert,
+                text,
+            ));
+        }
+        _ => return None,
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let semantic = match (key.code, key.modifiers) {
+        (KeyCode::Up, KeyModifiers::NONE)
+        | (KeyCode::BackTab, _)
+        | (KeyCode::Char('p'), KeyModifiers::CONTROL) => SemanticCommandId::ManualFormPrevious,
+        (KeyCode::Down | KeyCode::Tab, KeyModifiers::NONE)
+        | (KeyCode::Char('n'), KeyModifiers::CONTROL) => SemanticCommandId::ManualFormNext,
+        (KeyCode::Backspace, KeyModifiers::NONE) => SemanticCommandId::ManualFormDeleteBackward,
+        (KeyCode::Char('d'), KeyModifiers::CONTROL) => SemanticCommandId::ManualFormRemoveRow,
+        (KeyCode::Char('r'), KeyModifiers::CONTROL) => SemanticCommandId::ManualFormRevealToggle,
+        (KeyCode::Char('s'), KeyModifiers::CONTROL) => SemanticCommandId::ManualFormSave,
+        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::ManualFormEnter,
+        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::ManualFormCancel,
+        (KeyCode::Char(character), modifiers)
+            if !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+        {
+            return Some(CommandId::InvokeSemanticText(
+                SemanticCommandId::ManualFormInsert,
+                character.to_string(),
+            ));
+        }
         _ => return None,
     };
     Some(CommandId::InvokeSemantic(semantic))
@@ -1907,6 +2008,7 @@ mod tests {
         command_for_settings_panel_event(
             InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)),
             keys,
+            true,
         )
     }
 

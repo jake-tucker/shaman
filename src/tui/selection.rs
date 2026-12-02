@@ -158,6 +158,10 @@ pub(super) enum SelectionSurface {
     Settings,
     NumericEditor,
     ListEditor,
+    /// The ACP Registry browser, over the settings panel or Onboarding.
+    RegistryBrowser,
+    /// The manual ACP form, over the settings panel.
+    ManualForm,
     Serve,
     Context,
     Connect,

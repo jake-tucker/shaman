@@ -6,30 +6,43 @@
 //! the server is what moves a row — the panel never shows a value the Config
 //! Document does not yet carry.
 //!
-//! Five tabs split the listing. Appearance, General, Source Control and Experimental are the
-//! schema filtered to their own group, so a Setting added to any appears with
-//! no work, save one governing the desktop app alone: a TUI lists and offers
-//! only the Settings that govern it. Providers is hand-built from the built-in
-//! Provider list rather than from the schema: one row per Provider, always and
-//! in the built-in order, each row standing for that Provider's Enablement. Which tab a Setting lands
-//! on is the Setting's own declaration in the schema, so the panel maps groups
-//! to tabs and invents no grouping of its own.
+//! Six tabs split the listing. All but Providers are the schema filtered to
+//! their own group, so a Setting added to any appears with no work, save one
+//! governing the desktop app alone: a TUI lists and offers only the Settings
+//! that govern it. Which tab a Setting lands on is the Setting's own
+//! declaration in the schema, so the panel maps groups to tabs and invents no
+//! grouping of its own.
+//!
+//! Providers is built from the Providers the Client's own Server hosts, as
+//! its inventory last told them (ADR-0091): one row per Provider, each row
+//! standing for that Provider's Enablement. The Providers the reader has set
+//! up come first — the Native Providers in their fixed order, always, then
+//! every ACP Provider installed from the ACP Registry or defined by hand, by
+//! ID — and those Shaman only found on this machine wait apart beneath them
+//! until turned on. At the foot stand the ways to add more: browsing the ACP
+//! Registry, defining a Provider by hand, and checking the ACP Registry for
+//! updates, which is the one thing here that reaches past this machine, so
+//! opening the tab never does.
 //!
 //! Everything else a Provider is configured by is the Provider's own, so it
 //! never joins the list: the reader steps in from the Provider's row onto its
-//! Settings and back out again, and the list of Providers stays one line
-//! apiece. Where the keys stand is view state and nothing more — the panel
-//! forgets it on close — and it is one state however the panel is drawn: a
-//! wide panel lists the Provider's Settings in the pane beside the Providers,
-//! and a narrow one, with no pane to spare, lists them in the Providers' place.
+//! Settings and the acts its source allows — updating or uninstalling an
+//! install, editing or removing a definition by hand, re-checking it — and
+//! back out again, and the list of Providers stays one line apiece. An act
+//! that cannot be taken back asks twice. Where the keys stand is view state
+//! and nothing more — the panel forgets it on close — and it is one state
+//! however the panel is drawn: a wide panel lists the Provider's Settings in
+//! the pane beside the Providers, and a narrow one, with no pane to spare,
+//! lists them in the Providers' place.
 //!
 //! The Providers tab is a surface presenting the Providers themselves, so
 //! arriving on it re-reads their Availability through the same Model catalog
-//! listing the picker asks for. What that read finds is the panel's own to
-//! keep, alongside the rest of its ephemeral state: a Provider row reads it,
-//! and each arrival asks again rather than trusting the last answer. Enablement
-//! decides who is asked — a Provider the reader turned off is never consulted,
-//! so its row reports the choice and never a condition Shaman did not look for.
+//! listing the picker asks for, and their inventory beside it. What that read
+//! finds is the panel's own to keep, alongside the rest of its ephemeral
+//! state: a Provider row reads it, and each arrival asks again rather than
+//! trusting the last answer. Enablement decides who is asked — a Provider the
+//! reader turned off is never consulted, so its row reports the choice and
+//! never a condition Shaman did not look for.
 //!
 //! The reader may also point at the panel. Drawing is the only thing that knows
 //! how tall the box came out and which rows the window put on screen, so the
@@ -41,16 +54,19 @@
 
 use std::{borrow::Cow, cell::RefCell, ops::Range};
 
-use crate::{
-    protocol::{
-        ClientKind, EffectiveSettings, ModelCatalog, ProviderCatalogStatus, ProviderId,
-        ProviderUnavailability, SettingMutation,
-        settings::{
-            NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor, SettingGroup,
-            TextListSettingChoice, provider_enablement, provider_settings,
-        },
+use shaman_client_model::provider_management::{
+    GroupedProviders, ProviderGroup, checksum_unverified, env_names_line, launch_line,
+    registry_label, shadow_labels, source_label,
+};
+
+use crate::protocol::{
+    AcpPermissions, AcpProviderPin, ClientKind, EffectiveSettings, ManualAcpProvider, ModelCatalog,
+    NATIVE_PROVIDER_IDS, ProviderCatalogStatus, ProviderId, ProviderInventory,
+    ProviderInventoryEntry, ProviderKind, ProviderSource, ProviderUnavailability, SettingMutation,
+    settings::{
+        AcpProviderSetting, NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor,
+        SettingGroup, TextListSettingChoice, provider_enablement, provider_settings,
     },
-    provider::built_in_providers,
 };
 
 mod rows;
@@ -62,6 +78,7 @@ use super::{
     commands::NumericDigit,
     list_editor::{ListEditor, ListEditorView},
     list_window::ListWindow,
+    provider_management::{ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest},
 };
 
 /// What a row reports about a Provider the read in force asked about and the
@@ -74,6 +91,9 @@ const UNANSWERED_PROVIDER: &str = "the model catalog answered for no such provid
 /// neither name nor spell, so a row says what it knows rather than claiming a
 /// wrong value.
 const UNNAMED_VALUE: &str = "unknown";
+
+/// What an act asking twice says in its row's value column once asked once.
+const CONFIRM: &str = "Enter to confirm";
 
 /// One tab of the panel, which is one group of Settings under the name the
 /// reader picks it out by.
@@ -158,16 +178,39 @@ pub(super) struct SettingsPanel {
     /// listing are somebody else's: a reader who left the tab and came back has
     /// asked again, and the older answer must not settle the newer question.
     awaited_listing: Option<ModelListRequest>,
+    /// The Providers the Client's own Server hosts, as its inventory last
+    /// told them, which the Providers tab lists. Kept across closing, since
+    /// it is the Server's word rather than view state; until one is heard the
+    /// tab lists the Native Providers alone.
+    inventory: Option<ProviderInventory>,
     /// Why the last edit never reached the Config Document. Cleared by the
     /// next edit, so a stale complaint never outlives the attempt that earned
     /// it.
     error: Option<String>,
+    /// What the last act on a Provider came to, said as the error is and
+    /// cleared as it is.
+    note: Option<String>,
+    /// The act asked once that asking again confirms, on the Provider it
+    /// would act on. Any move takes it back.
+    armed: Option<(ProviderId, Lifecycle)>,
+    /// The acts on Providers asked from here and not yet answered.
+    acts: Vec<PendingAct>,
+    /// The update check asked from here and not yet answered.
+    update_check: Option<ProviderRequest>,
     /// Where the frame in force drew the tab bar and the rows, which is what a
     /// pointer resolves against. Rendering leaves it here, so it is held behind
     /// a cell rather than taken by an edit.
     layout: RefCell<PanelLayout>,
     numeric_editor: Option<NumericEditor>,
     list_editor: Option<ListEditor>,
+}
+
+/// One act on a Provider asked from the panel, under `request`.
+#[derive(Clone, Debug)]
+struct PendingAct {
+    request: ProviderRequest,
+    provider: ProviderId,
+    act: Lifecycle,
 }
 
 /// Where the reader stands on one tab: the row focus is on, and the window
@@ -358,12 +401,12 @@ impl RowWindow {
 /// whether that value is the reader's own choice or the built-in default.
 #[derive(Clone, Debug)]
 pub(super) struct SettingRow {
-    pub(super) label: &'static str,
+    pub(super) label: String,
     /// The Provider this row presents, where the row is a Provider rather
-    /// than one of its Settings. Rendering uses the identity for Provider
-    /// presentation such as an optional icon without inferring it from the
-    /// display name.
-    pub(super) provider: Option<&'static ProviderId>,
+    /// than one of its Settings, and its kind where known. Rendering uses the
+    /// identity for Provider presentation such as an optional icon without
+    /// inferring it from the display name.
+    pub(super) provider: Option<(ProviderId, Option<ProviderKind>)>,
     pub(super) value: RowValue,
     pub(super) pinned: bool,
     /// Whether this is the row focus stands on in its list, which is the one
@@ -377,13 +420,125 @@ pub(super) struct SettingRow {
 }
 
 /// What opening a row leads to: nothing, a surface where its value is chosen,
-/// or the Provider's own Settings it stands at the head of.
+/// the Provider's own Settings it stands at the head of, or an act.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RowOpens {
     Nothing,
     Choice,
     ProviderSettings,
+    Act,
 }
+
+/// What a row does once opened, beyond what the panel does itself, for the
+/// caller to carry out.
+pub(super) enum RowOpened {
+    /// Show the surface the focused Setting's value is chosen at.
+    Choice(SettingChoiceSurface),
+    /// One of the ways to add or update Providers at the foot of the tab.
+    Providers(ProvidersAction),
+    /// Ask the Server to act on a Provider under `request`.
+    Act {
+        request: ProviderRequest,
+        provider: ProviderId,
+        ask: ProviderAsk,
+    },
+    /// Open the manual form on the reader's definition of `provider`.
+    Edit {
+        provider: ProviderId,
+        definition: ManualAcpProvider,
+    },
+    /// Re-read every enabled Provider's Availability.
+    Recheck,
+}
+
+/// One of the rows at the foot of the Providers tab, each also a key of its
+/// own there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProvidersAction {
+    BrowseRegistry,
+    AddManual,
+    CheckForUpdates,
+}
+
+impl ProvidersAction {
+    const ALL: [Self; 3] = [Self::BrowseRegistry, Self::AddManual, Self::CheckForUpdates];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::BrowseRegistry => "Browse ACP registry…",
+            Self::AddManual => "Add manual ACP provider…",
+            Self::CheckForUpdates => "Check for updates",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::BrowseRegistry => {
+                "Search the ACP registry for a provider to install on this machine"
+            }
+            Self::AddManual => "Define an ACP provider by hand, by the command that starts it",
+            Self::CheckForUpdates => {
+                "Read the ACP registry afresh to learn which installed providers have updates"
+            }
+        }
+    }
+}
+
+/// One act on a Provider its source allows, which the reader steps in to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Lifecycle {
+    /// Update an install from the ACP Registry.
+    Update,
+    /// Edit the reader's definition by hand.
+    Edit,
+    /// Uninstall an install from the ACP Registry, asked twice.
+    Uninstall,
+    /// Remove the reader's definition by hand, asked twice.
+    Remove,
+    /// Re-read every enabled Provider's Availability.
+    Recheck,
+}
+
+impl Lifecycle {
+    /// Whether the act cannot be taken back, so the reader asks twice.
+    fn asks_twice(self) -> bool {
+        matches!(self, Self::Uninstall | Self::Remove)
+    }
+
+    /// What the act is doing while the Server carries it out.
+    fn doing(self) -> &'static str {
+        match self {
+            Self::Update => "Updating",
+            Self::Uninstall => "Uninstalling",
+            Self::Remove => "Removing",
+            Self::Edit | Self::Recheck => "Working on",
+        }
+    }
+}
+
+/// What the reader may do with one Provider beyond turning it on or off:
+/// a Native Provider's own Settings, or an ACP Provider's Approval Posture
+/// and the acts its source allows.
+#[derive(Clone, Copy)]
+pub(super) enum OwnItem {
+    Setting(&'static SettingDescriptor),
+    AcpPermissions,
+    Lifecycle(Lifecycle),
+}
+
+impl PartialEq for OwnItem {
+    /// A Setting is the one its key names.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Setting(this), Self::Setting(other)) => this.key == other.key,
+            (Self::AcpPermissions, Self::AcpPermissions) => true,
+            (Self::Lifecycle(this), Self::Lifecycle(other)) => this == other,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for OwnItem {}
 
 /// What one Provider's Availability read has come to, held beside the message
 /// the reader gets in full when the row is theirs to act on.
@@ -416,7 +571,8 @@ pub(super) enum RowAvailability {
     /// Nothing to report: a catalog that answered, a Provider nothing has been
     /// read about, and every row that is not a Provider's.
     Quiet,
-    /// Being read right now, which is live work and so wears a Spinner.
+    /// Being read right now, which is live work and so wears a Spinner. An
+    /// act the Server is carrying out wears it too.
     Reading,
     /// Usable, with a compatibility condition worth fixing.
     Warning,
@@ -432,7 +588,8 @@ pub(super) enum RowAvailability {
 }
 
 /// What a row says it is worth, which reads differently for a Setting the
-/// reader cycles through values and for a Provider whose row is its Enablement.
+/// reader cycles through values, a Provider whose row is its Enablement, a
+/// heading, and an act.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum RowValue {
     /// The Setting's value, spelled the way the Setting itself spells it —
@@ -445,6 +602,11 @@ pub(super) enum RowValue {
     /// A Provider the reader turned off — the one thing a row may claim about
     /// a Provider Shaman has not consulted.
     ProviderDisabled,
+    /// A line heading a group of Providers, which focus passes over.
+    Heading,
+    /// An act, with what its value column says: nothing, or that it waits on
+    /// confirming.
+    Act(&'static str),
 }
 
 /// What the panel says about where focus stands beyond the rows listing it:
@@ -453,18 +615,54 @@ pub(super) enum RowValue {
 pub(super) struct PanelFocus<'a> {
     /// Why the last edit never reached the Config Document.
     pub(super) error: Option<&'a str>,
+    /// What the last act on a Provider came to, or what confirming the act
+    /// asked once would do.
+    pub(super) note: Option<Cow<'a, str>>,
     /// What the focused Provider's Availability read found, where it found
     /// anything to say.
     pub(super) condition: Option<Condition<'a>>,
-    /// The Setting an edit acts on, and whether the reader pinned it.
-    pub(super) setting: &'static SettingDescriptor,
+    /// What focus stands on, as the headline names it.
+    pub(super) subject: FocusSubject,
     pub(super) pinned: bool,
     /// The Provider focus stands on, on the tab presenting the Providers.
     pub(super) provider: Option<ProviderFocus>,
     /// The keys of every Setting focus speaks for: the focused Setting, or a
     /// Provider's Enablement and every Setting the Provider holds. A Config
     /// Document's diagnostic naming any of them is focus's to report.
-    pub(super) speaks_for: Vec<&'static str>,
+    pub(super) speaks_for: Vec<String>,
+}
+
+/// What focus stands on, as the pane accounts for it and a narrow panel's
+/// headline names it.
+pub(super) enum FocusSubject {
+    /// A Setting of the schema, which the pane details whole.
+    Setting(&'static SettingDescriptor),
+    /// Anything else: an ACP Provider's Setting, an act, or a way to add
+    /// Providers, named by its key where it has one and said in a line.
+    Described {
+        title: String,
+        key: Option<String>,
+        description: Cow<'static, str>,
+    },
+}
+
+impl FocusSubject {
+    /// What a narrow panel's headline says of it.
+    pub(super) fn headline(&self) -> String {
+        match self {
+            Self::Setting(descriptor) => format!("{} · {}", descriptor.key, descriptor.description),
+            Self::Described {
+                key: Some(key),
+                description,
+                ..
+            } => format!("{key} · {description}"),
+            Self::Described {
+                key: None,
+                description,
+                ..
+            } => description.clone().into_owned(),
+        }
+    }
 }
 
 /// A Provider's condition as the read in force found it, whole.
@@ -478,60 +676,335 @@ pub(super) struct Condition<'a> {
 }
 
 /// The Provider focus stands on, as a panel showing the Providers accounts
-/// for it: its own row, the Enablement that row stands for, and its further
-/// Settings valued from the snapshot, the one the pane picks out marked as
-/// selected among them.
+/// for it: its own row, the Enablement that row stands for, where it runs
+/// from, and its further Settings and acts valued from the snapshot, the one
+/// the pane picks out marked as selected among them.
 pub(super) struct ProviderFocus {
     pub(super) row: SettingRow,
-    pub(super) enablement: &'static SettingDescriptor,
+    /// The key a Config Document turns it on or off by.
+    pub(super) enablement: String,
     pub(super) enabled: bool,
+    /// What the inventory tells of it, labelled: where it runs from, what it
+    /// overrides, how it is started and the names of its variables, and what
+    /// is installed of it. Never a variable's value.
+    pub(super) facts: Vec<(&'static str, String)>,
     pub(super) settings: Vec<SettingRow>,
-    /// The Setting among them the pane picks out, which it details.
-    pub(super) picked: Option<&'static SettingDescriptor>,
+    /// The item among them the pane picks out, which it details.
+    pub(super) picked: Option<FocusSubject>,
     /// Whether the keys have stepped in onto the Provider's own Settings.
     pub(super) holds_keys: bool,
 }
 
-/// One row of a tab before a snapshot values it: what it is called, the Setting
-/// an edit of it acts on, and whether it stands for a Provider rather than for
-/// a value to read.
-struct PanelEntry {
-    label: &'static str,
-    descriptor: &'static SettingDescriptor,
-    provider: Option<&'static ProviderId>,
+/// A Provider as the Providers tab lists it.
+#[derive(Clone, Debug)]
+struct ListedProvider {
+    id: ProviderId,
+    name: String,
+    kind: ProviderKind,
+    /// What the inventory tells of it, where one has been heard.
+    entry: Option<ProviderInventoryEntry>,
+}
+
+impl ListedProvider {
+    /// A Native Provider as Shaman knows it with no inventory to say.
+    fn native(id: &str) -> Self {
+        let id = ProviderId::new(id);
+        Self {
+            name: shaman_client_model::providers::name_without_catalog(&id).to_owned(),
+            id,
+            kind: ProviderKind::Native,
+            entry: None,
+        }
+    }
+
+    fn told(entry: &ProviderInventoryEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            name: entry.display_name.clone(),
+            kind: entry.kind,
+            entry: Some(entry.clone()),
+        }
+    }
+
+    fn is_native(&self) -> bool {
+        self.id.is_native()
+    }
+
+    /// Where it runs from, so far as whether it is on goes.
+    fn source(&self) -> ProviderSource {
+        self.entry.as_ref().map_or_else(
+            || ProviderSource::of_catalogued(&self.id),
+            |entry| entry.source,
+        )
+    }
+
+    fn enabled(&self, settings: &EffectiveSettings) -> bool {
+        settings.provider_enabled(&self.id, self.source())
+    }
+
+    /// The key a Config Document turns it on or off by.
+    fn enablement_key(&self) -> String {
+        if self.is_native() {
+            provider_enablement(&self.id).map_or_else(
+                || format!("provider.{}.enabled", self.id),
+                |descriptor| descriptor.key.to_owned(),
+            )
+        } else {
+            AcpProviderSetting::Enabled.key(&self.id)
+        }
+    }
+
+    fn enablement_description(&self) -> Cow<'static, str> {
+        match provider_enablement(&self.id) {
+            Some(descriptor) if self.is_native() => Cow::Borrowed(descriptor.description),
+            _ => Cow::Borrowed(AcpProviderSetting::Enabled.descriptor().description),
+        }
+    }
+
+    /// The edit turning it off where it is on and on where it is off.
+    fn toggle(&self, settings: &EffectiveSettings) -> Option<SettingMutation> {
+        if self.is_native() {
+            Some(
+                provider_enablement(&self.id)?
+                    .next_choice(settings)?
+                    .mutation(),
+            )
+        } else {
+            Some(SettingMutation::ProviderAcp {
+                provider: self.id.clone(),
+                pin: AcpProviderPin::Enabled(Some(!self.enabled(settings))),
+            })
+        }
+    }
+
+    /// The edit taking its Enablement's pin out.
+    fn reset_enablement(&self) -> Option<SettingMutation> {
+        if self.is_native() {
+            Some(provider_enablement(&self.id)?.reset.clone())
+        } else {
+            Some(AcpProviderSetting::Enabled.reset(&self.id))
+        }
+    }
+
+    /// What the reader may do with it beyond turning it on or off.
+    fn own_items(&self) -> Vec<OwnItem> {
+        if self.is_native() {
+            return provider_settings(&self.id)
+                .into_iter()
+                .map(OwnItem::Setting)
+                .collect();
+        }
+        let mut items = vec![OwnItem::AcpPermissions];
+        if let Some(entry) = &self.entry {
+            if entry.registry.is_some() {
+                items.push(OwnItem::Lifecycle(Lifecycle::Update));
+            }
+            if entry.manual.is_some() {
+                items.push(OwnItem::Lifecycle(Lifecycle::Edit));
+                items.push(OwnItem::Lifecycle(Lifecycle::Remove));
+            }
+            if entry.registry.is_some() {
+                items.push(OwnItem::Lifecycle(Lifecycle::Uninstall));
+            }
+        }
+        items.push(OwnItem::Lifecycle(Lifecycle::Recheck));
+        items
+    }
+
+    /// What the inventory tells of it, labelled for its details.
+    fn facts(&self) -> Vec<(&'static str, String)> {
+        let Some(entry) = &self.entry else {
+            return Vec::new();
+        };
+        let mut facts = vec![("Source", source_label(entry))];
+        facts.extend(
+            shadow_labels(entry)
+                .into_iter()
+                .map(|overrides| ("", overrides)),
+        );
+        if let Some(launch) = &entry.launch {
+            facts.push(("Command", launch_line(launch)));
+            if let Some(names) = env_names_line(launch) {
+                facts.push(("Env", names));
+            }
+        }
+        if let Some(install) = &entry.registry {
+            if entry.source != ProviderSource::Registry {
+                facts.push(("Installed", registry_label(install)));
+            }
+            if let Some(version) = &install.update_available {
+                facts.push(("Update", format!("v{version} available")));
+            }
+            if checksum_unverified(install) {
+                facts.push(("Checksum", "unverified checksum".to_owned()));
+            }
+        }
+        facts
+    }
+
+    /// Where it runs from and what it overrides, on one line, for a narrow
+    /// panel's headline.
+    fn source_line(&self) -> Option<String> {
+        let entry = self.entry.as_ref().filter(|_| !self.is_native())?;
+        Some(
+            std::iter::once(source_label(entry))
+                .chain(shadow_labels(entry))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        )
+    }
+
+    /// What confirming `act` on it does, as asked once.
+    fn confirmation(&self, act: Lifecycle) -> String {
+        let name = &self.name;
+        let reverts = |entry: &ProviderInventoryEntry, act| match act {
+            Lifecycle::Remove => entry.shadowed.first().map(|source| match source {
+                ProviderSource::Registry => entry.registry.as_ref().map_or_else(
+                    || "Shaman goes back to its registry install".to_owned(),
+                    |install| format!("Shaman goes back to registry v{}", install.version),
+                ),
+                _ => "Shaman goes back to the detected binary".to_owned(),
+            }),
+            _ => (entry.source == ProviderSource::Registry)
+                .then(|| {
+                    entry
+                        .shadowed
+                        .contains(&ProviderSource::AutoDetected)
+                        .then(|| "Shaman goes back to the detected binary".to_owned())
+                })
+                .flatten(),
+        };
+        let then = self
+            .entry
+            .as_ref()
+            .and_then(|entry| reverts(entry, act))
+            .map_or_else(String::new, |reverts| format!(" {reverts}."));
+        let what = match act {
+            Lifecycle::Remove => format!("Remove your definition of {name}?"),
+            _ => format!("Uninstall {name}?"),
+        };
+        format!(
+            "{what} Its sessions stay readable.{then} Press Enter again to {}.",
+            if act == Lifecycle::Remove {
+                "remove it"
+            } else {
+                "uninstall it"
+            }
+        )
+    }
+}
+
+/// The Providers the Providers tab lists, in listing order, beside the group
+/// each is listed in: every Native Provider, whatever the inventory says, and
+/// every ACP Provider it tells.
+fn listed_providers(inventory: Option<&ProviderInventory>) -> Vec<(ListedProvider, ProviderGroup)> {
+    let Some(inventory) = inventory else {
+        return NATIVE_PROVIDER_IDS
+            .iter()
+            .map(|id| (ListedProvider::native(id), ProviderGroup::Configured))
+            .collect();
+    };
+    let grouped = GroupedProviders::of(inventory);
+    let natives = NATIVE_PROVIDER_IDS.iter().map(|id| {
+        grouped
+            .configured
+            .iter()
+            .find(|entry| entry.id.as_str() == *id)
+            .map_or_else(
+                || ListedProvider::native(id),
+                |entry| ListedProvider::told(entry),
+            )
+    });
+    natives
+        .map(|provider| (provider, ProviderGroup::Configured))
+        .chain(
+            grouped
+                .configured
+                .iter()
+                .filter(|entry| !entry.id.is_native())
+                .map(|entry| (ListedProvider::told(entry), ProviderGroup::Configured)),
+        )
+        .chain(
+            grouped
+                .detected
+                .iter()
+                .map(|entry| (ListedProvider::told(entry), ProviderGroup::Detected)),
+        )
+        .collect()
+}
+
+/// One row of a tab before a snapshot values it.
+#[derive(Clone)]
+enum PanelEntry {
+    /// A Setting of the schema.
+    Setting(&'static SettingDescriptor),
+    /// A Provider, whose row stands for its Enablement.
+    Provider(Box<ListedProvider>),
+    /// A line heading a group of Providers, which focus passes over.
+    Heading(&'static str),
+    /// A way to add or update Providers, at the foot of the tab.
+    Action(ProvidersAction),
 }
 
 impl PanelEntry {
-    /// Where this row's value is chosen, for a row that leads to such a
-    /// surface at all. A Provider's row stands for its Enablement, which is
-    /// cycled rather than chosen, so it leads nowhere however the Setting
-    /// behind it is declared.
-    fn choice_surface(&self) -> Option<SettingChoiceSurface> {
-        self.provider
-            .is_none()
-            .then(|| self.descriptor.chosen_at())?
+    /// Whether focus may stand on it.
+    fn focusable(&self) -> bool {
+        !matches!(self, Self::Heading(_))
     }
 
-    /// What opening this row leads to: a Provider's row to the Settings the
-    /// Provider holds beyond its Enablement, where it holds any, and any other
-    /// row to the surface its value is chosen at, where it has one.
+    /// Where this row's value is chosen, for a row that leads to such a
+    /// surface at all. A Provider's row stands for its Enablement, which is
+    /// cycled rather than chosen, so it leads nowhere.
+    fn choice_surface(&self) -> Option<SettingChoiceSurface> {
+        match self {
+            Self::Setting(descriptor) => descriptor.chosen_at(),
+            _ => None,
+        }
+    }
+
+    /// What opening this row leads to: a Provider's row to what the Provider
+    /// holds beyond its Enablement, where it holds anything, an action to its
+    /// act, and any other row to the surface its value is chosen at, where it
+    /// has one.
     fn opens(&self) -> RowOpens {
-        match self.provider {
-            Some(provider) if !provider_settings(provider).is_empty() => RowOpens::ProviderSettings,
-            Some(_) => RowOpens::Nothing,
-            None if self.choice_surface().is_some() => RowOpens::Choice,
-            None => RowOpens::Nothing,
+        match self {
+            Self::Provider(provider) if !provider.own_items().is_empty() => {
+                RowOpens::ProviderSettings
+            }
+            Self::Action(_) => RowOpens::Act,
+            Self::Setting(_) if self.choice_surface().is_some() => RowOpens::Choice,
+            Self::Provider(_) | Self::Setting(_) | Self::Heading(_) => RowOpens::Nothing,
+        }
+    }
+
+    /// The key of the Setting an edit of this row acts on, where it acts on
+    /// one.
+    fn key(&self) -> Option<String> {
+        match self {
+            Self::Setting(descriptor) => Some(descriptor.key.to_owned()),
+            Self::Provider(provider) => Some(provider.enablement_key()),
+            Self::Heading(_) | Self::Action(_) => None,
         }
     }
 }
 
+/// What focus stands on, owned, for an edit to act on.
+#[derive(Clone)]
+enum Selected {
+    Row(PanelEntry),
+    Own(Box<ListedProvider>, OwnItem),
+}
+
 impl SettingsPanel {
     /// Opens the panel fresh every time: the first tab, its top row, and no
-    /// complaint carried over from the last time the reader was here.
+    /// complaint carried over from the last time the reader was here. The
+    /// inventory last heard stays, being the Server's word.
     pub(super) fn open(&mut self) {
+        let inventory = self.inventory.take();
         *self = Self {
             open: true,
             provider_place: ProviderPlace::fresh(),
+            inventory,
             ..Self::default()
         };
         for place in &self.places {
@@ -540,11 +1013,32 @@ impl SettingsPanel {
     }
 
     pub(super) fn close(&mut self) {
-        *self = Self::default();
+        let inventory = self.inventory.take();
+        *self = Self {
+            inventory,
+            ..Self::default()
+        };
     }
 
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Whether the panel is showing the Providers tab, whose rows follow the
+    /// Server's inventory and answer the keys that add Providers.
+    pub(super) fn lists_providers(&self) -> bool {
+        self.open && self.tab == SettingsTab::Providers
+    }
+
+    /// Takes the inventory the Client's own Server last told.
+    pub(super) fn adopt_inventory(&mut self, inventory: Option<ProviderInventory>) {
+        self.inventory = inventory;
+    }
+
+    /// Says what an act on a Provider came to, as an edit's failure is said.
+    pub(super) fn say(&mut self, note: String) {
+        self.error = None;
+        self.note = Some(note);
     }
 
     pub(super) fn open_numeric_editor(
@@ -642,6 +1136,7 @@ impl SettingsPanel {
     /// Takes the reason an edit never landed, so the reader learns the Config
     /// Document did not change rather than watching a row silently refuse.
     pub(super) fn report_failure(&mut self, error: String) {
+        self.note = None;
         self.error = Some(error);
     }
 
@@ -689,7 +1184,7 @@ impl SettingsPanel {
     /// complaint away as they do; keys already on the rows stay there.
     pub(super) fn leave_provider(&mut self) {
         if self.keys() == PanelKeys::ProviderSettings {
-            self.error = None;
+            self.forget_said();
             self.provider_place.entered = false;
         }
     }
@@ -762,7 +1257,9 @@ impl SettingsPanel {
         let hit = self.layout.borrow().hit(column, row);
         match hit {
             Some(PanelHit::Row(row)) => {
-                if self.places[self.tab.position()].focus == row && !self.provider_place.entered {
+                if (self.places[self.tab.position()].focus == row && !self.provider_place.entered)
+                    || !self.entries().get(row).is_some_and(PanelEntry::focusable)
+                {
                     return false;
                 }
                 self.focus_row(row);
@@ -853,16 +1350,114 @@ impl SettingsPanel {
         }
     }
 
-    /// Whether a read is still out on the tab showing it, which is what keeps
-    /// the Spinner animating. A reader who has walked away from the Providers
-    /// is watching nothing spin, whatever is still in flight for them.
+    /// Whether a read or an act is still out on the tab showing it, which is
+    /// what keeps the Spinner animating. A reader who has walked away from the
+    /// Providers is watching nothing spin, whatever is still in flight for
+    /// them.
     pub(super) fn is_reading(&self, settings: &EffectiveSettings) -> bool {
-        self.open
-            && self.tab == SettingsTab::Providers
-            && built_in_providers().iter().any(|provider| {
-                self.reading(&provider.id, settings)
-                    .is_some_and(|reading| reading.availability == RowAvailability::Reading)
-            })
+        self.lists_providers()
+            && (!self.acts.is_empty()
+                || self.update_check.is_some()
+                || listed_providers(self.inventory.as_ref())
+                    .iter()
+                    .any(|(provider, _)| {
+                        self.reading(provider, settings)
+                            .is_some_and(|reading| reading.availability == RowAvailability::Reading)
+                    }))
+    }
+
+    /// Asks the Server to read the ACP Registry afresh and say which installs
+    /// have updates, answering the request it is asked under; nothing while
+    /// one is out already.
+    pub(super) fn begin_update_check(&mut self) -> Option<ProviderRequest> {
+        if !self.lists_providers() || self.update_check.is_some() {
+            return None;
+        }
+        let request = ProviderRequest::new();
+        self.update_check = Some(request);
+        self.forget_said();
+        Some(request)
+    }
+
+    /// Takes how the update check `request` came out, where it is the one
+    /// asked from here, saying which installs have updates.
+    pub(super) fn settle_update_check(
+        &mut self,
+        request: ProviderRequest,
+        result: Result<(), &ProviderFailure>,
+    ) {
+        if self.update_check != Some(request) {
+            return;
+        }
+        self.update_check = None;
+        match result {
+            Ok(()) => {
+                let updates = self
+                    .inventory
+                    .iter()
+                    .flat_map(|inventory| &inventory.providers)
+                    .filter_map(|entry| {
+                        let version = entry.registry.as_ref()?.update_available.as_ref()?;
+                        Some(format!("{} v{version}", entry.display_name))
+                    })
+                    .collect::<Vec<_>>();
+                self.say(if updates.is_empty() {
+                    "Every installed provider is up to date.".to_owned()
+                } else {
+                    format!("Updates available: {}.", updates.join(", "))
+                });
+            }
+            Err(failure) => {
+                self.report_failure(format!("Could not check for updates: {}", failure.message))
+            }
+        }
+    }
+
+    /// Takes what the Server made of the act `request` on `provider`, where
+    /// it was asked from here: a note of what it came to, or why it was
+    /// refused, said inline — a Session at work on the Provider included.
+    pub(super) fn settle_act(
+        &mut self,
+        request: ProviderRequest,
+        result: &Result<ProviderManaged, ProviderFailure>,
+    ) {
+        let Some(place) = self.acts.iter().position(|act| act.request == request) else {
+            return;
+        };
+        let act = self.acts.remove(place);
+        let name =
+            super::provider_management::provider_name(self.inventory.as_ref(), &act.provider);
+        match result {
+            Ok(ProviderManaged::Updated(update)) if !update.changed => {
+                self.say(format!("{name} is up to date."));
+            }
+            Ok(ProviderManaged::Updated(update)) => {
+                self.say(format!(
+                    "Updated {name} to v{}.{}",
+                    update.install.version,
+                    draining(update.draining_sessions, "the version before")
+                ));
+            }
+            Ok(ProviderManaged::Uninstalled) => self.say(format!("Uninstalled {name}.")),
+            Ok(ProviderManaged::Removed) => {
+                self.say(format!("Removed your definition of {name}."));
+            }
+            Ok(_) => {}
+            Err(failure) if failure.is_conflict() => self.report_failure(format!(
+                "{name} is busy: {}. Try again once its sessions have finished their turns.",
+                failure.message
+            )),
+            Err(failure) => self.report_failure(format!(
+                "Could not {} {name}: {}",
+                match act.act {
+                    Lifecycle::Update => "update",
+                    Lifecycle::Uninstall => "uninstall",
+                    Lifecycle::Remove => "remove",
+                    Lifecycle::Edit | Lifecycle::Recheck => "change",
+                },
+                failure.message
+            )),
+        }
     }
 
     /// Everything the panel says about where focus stands beyond the rows, and
@@ -873,22 +1468,39 @@ impl SettingsPanel {
         settings: &EffectiveSettings,
         pinned: &[String],
     ) -> Option<PanelFocus<'_>> {
-        let setting = self.selected_descriptor()?;
+        let selected = self.selected()?;
         let provider = self.provider_focus(settings, pinned);
-        let speaks_for = match &provider {
-            Some(focus) => {
-                let mut keys = vec![focus.enablement.key];
-                keys.extend(
-                    self.focused_provider_settings()
-                        .iter()
-                        .map(|setting| setting.key),
-                );
+        let (subject, key) = self.subject_of(&selected, settings);
+        let focused_provider = match &selected {
+            Selected::Row(PanelEntry::Provider(listed)) => Some(&**listed),
+            Selected::Own(listed, _) => Some(&**listed),
+            Selected::Row(_) => None,
+        };
+        let speaks_for = match (&provider, focused_provider) {
+            (Some(focus), Some(listed)) => {
+                let mut keys = vec![focus.enablement.clone()];
+                keys.extend(listed.own_items().iter().filter_map(|item| match item {
+                    OwnItem::Setting(descriptor) => Some(descriptor.key.to_owned()),
+                    OwnItem::AcpPermissions => {
+                        Some(AcpProviderSetting::Permissions.key(&listed.id))
+                    }
+                    OwnItem::Lifecycle(_) => None,
+                }));
                 keys
             }
-            None => vec![setting.key],
+            _ => key.clone().into_iter().collect(),
+        };
+        let note = match (&self.armed, &selected) {
+            (Some((armed, act)), Selected::Own(listed, OwnItem::Lifecycle(item)))
+                if armed == &listed.id && act == item =>
+            {
+                Some(Cow::Owned(listed.confirmation(*act)))
+            }
+            _ => self.note.as_deref().map(Cow::Borrowed),
         };
         Some(PanelFocus {
             error: self.error.as_deref(),
+            note,
             condition: self.selected_reading(settings).and_then(|reading| {
                 Some(Condition {
                     message: reading.message.as_deref()?,
@@ -902,11 +1514,69 @@ impl SettingsPanel {
                     },
                 })
             }),
-            setting,
-            pinned: pinned.iter().any(|key| key == setting.key),
+            subject,
+            pinned: key.is_some_and(|key| pinned.contains(&key)),
             provider,
             speaks_for,
         })
+    }
+
+    /// What `selected` is as the headline names it, beside the key of the
+    /// Setting an edit of it acts on.
+    fn subject_of(
+        &self,
+        selected: &Selected,
+        settings: &EffectiveSettings,
+    ) -> (FocusSubject, Option<String>) {
+        match selected {
+            Selected::Row(PanelEntry::Setting(descriptor)) => (
+                FocusSubject::Setting(descriptor),
+                Some(descriptor.key.to_owned()),
+            ),
+            Selected::Row(PanelEntry::Provider(provider)) => {
+                let key = provider.enablement_key();
+                // A narrow panel's headline is all it has to say where an ACP
+                // Provider runs from.
+                let description = provider
+                    .source_line()
+                    .map_or_else(|| provider.enablement_description(), Cow::Owned);
+                (
+                    FocusSubject::Described {
+                        title: provider.name.clone(),
+                        key: provider.is_native().then(|| key.clone()),
+                        description,
+                    },
+                    Some(key),
+                )
+            }
+            Selected::Row(PanelEntry::Heading(heading)) => (
+                FocusSubject::Described {
+                    title: (*heading).to_owned(),
+                    key: None,
+                    description: Cow::Borrowed(*heading),
+                },
+                None,
+            ),
+            Selected::Row(PanelEntry::Action(action)) => (
+                FocusSubject::Described {
+                    title: action.label().to_owned(),
+                    key: None,
+                    description: Cow::Borrowed(action.description()),
+                },
+                None,
+            ),
+            Selected::Own(provider, item) => {
+                let subject = own_subject(provider, *item, settings);
+                let key = match item {
+                    OwnItem::Setting(descriptor) => Some(descriptor.key.to_owned()),
+                    OwnItem::AcpPermissions => {
+                        Some(AcpProviderSetting::Permissions.key(&provider.id))
+                    }
+                    OwnItem::Lifecycle(_) => None,
+                };
+                (subject, key)
+            }
+        }
     }
 
     /// What the read in force found about the Provider focus stands on.
@@ -915,7 +1585,9 @@ impl SettingsPanel {
             return None;
         }
         let entries = self.entries();
-        let provider = entries.get(self.selected_row(entries.len()))?.provider?;
+        let PanelEntry::Provider(provider) = entries.get(self.selected_row(&entries))? else {
+            return None;
+        };
         self.reading(provider, settings)
     }
 
@@ -931,30 +1603,44 @@ impl SettingsPanel {
             .collect()
     }
 
-    /// The Setting an edit acts on: the focused row of an open panel, or the
-    /// focused Provider's own Setting the keys have stepped in onto, and
-    /// nothing at all while the panel is closed. Every edit runs through here,
-    /// so a command invoked from somewhere the panel is not — a plugin, a
-    /// click — cannot reach a Setting the reader never focused.
-    fn selected_descriptor(&self) -> Option<&'static SettingDescriptor> {
+    /// What an edit acts on: the focused row of an open panel, or the focused
+    /// Provider's own item the keys have stepped in onto, and nothing at all
+    /// while the panel is closed. Every edit runs through here, so a command
+    /// invoked from somewhere the panel is not — a plugin, a click — cannot
+    /// reach a Setting the reader never focused.
+    fn selected(&self) -> Option<Selected> {
         if !self.open {
             return None;
         }
-        match self.keys() {
-            PanelKeys::Rows => {
-                let entries = self.entries();
-                entries
-                    .get(self.selected_row(entries.len()))
-                    .map(|entry| entry.descriptor)
+        let entries = self.entries();
+        let entry = entries.get(self.selected_row(&entries))?.clone();
+        match (self.keys(), entry) {
+            (PanelKeys::ProviderSettings, PanelEntry::Provider(provider)) => {
+                let items = provider.own_items();
+                let item = *items.get(self.picked_row(items.len()))?;
+                Some(Selected::Own(provider, item))
             }
-            PanelKeys::ProviderSettings => self.picked_provider_setting(),
+            (_, entry) => Some(Selected::Row(entry)),
+        }
+    }
+
+    /// The key of the Setting an edit acts on, where focus stands on one.
+    #[cfg(test)]
+    fn selected_key(&self) -> Option<String> {
+        match self.selected()? {
+            Selected::Row(entry) => entry.key(),
+            Selected::Own(_, OwnItem::Setting(descriptor)) => Some(descriptor.key.to_owned()),
+            Selected::Own(provider, OwnItem::AcpPermissions) => {
+                Some(AcpProviderSetting::Permissions.key(&provider.id))
+            }
+            Selected::Own(_, OwnItem::Lifecycle(_)) => None,
         }
     }
 
     /// The active tab's rows, valued from the snapshot.
     pub(super) fn rows(&self, settings: &EffectiveSettings, pinned: &[String]) -> Vec<SettingRow> {
         let entries = self.entries();
-        let selected = self.selected_row(entries.len());
+        let selected = self.selected_row(&entries);
         entries
             .iter()
             .enumerate()
@@ -963,40 +1649,37 @@ impl SettingsPanel {
     }
 
     /// The Provider focus stands on, for a panel showing the Providers, with
-    /// its own further Settings; none on any other tab.
+    /// its own further Settings and acts; none on any other tab.
     fn provider_focus(
         &self,
         settings: &EffectiveSettings,
         pinned: &[String],
     ) -> Option<ProviderFocus> {
-        if !self.open || self.tab != SettingsTab::Providers {
+        if !self.lists_providers() {
             return None;
         }
         let entries = self.entries();
-        let entry = entries.get(self.selected_row(entries.len()))?;
-        let provider = entry.provider?;
-        let further = provider_settings(provider);
-        let picked = self.picked_row(further.len());
+        let entry = entries.get(self.selected_row(&entries))?;
+        let PanelEntry::Provider(provider) = entry else {
+            return None;
+        };
+        let items = provider.own_items();
+        let picked = self.picked_row(items.len());
         Some(ProviderFocus {
             row: self.row(entry, true, settings, pinned),
-            enablement: entry.descriptor,
-            enabled: settings.provider_enabled(
-                provider,
-                crate::protocol::ProviderSource::of_catalogued(provider),
-            ),
-            settings: further
+            enablement: provider.enablement_key(),
+            enabled: provider.enabled(settings),
+            facts: provider.facts(),
+            settings: items
                 .iter()
                 .enumerate()
-                .map(|(index, descriptor)| {
-                    let entry = PanelEntry {
-                        label: descriptor.label,
-                        descriptor,
-                        provider: None,
-                    };
-                    self.row(&entry, index == picked, settings, pinned)
+                .map(|(index, item)| {
+                    self.own_row(provider, *item, index == picked, settings, pinned)
                 })
                 .collect(),
-            picked: further.get(picked).copied(),
+            picked: items
+                .get(picked)
+                .map(|item| own_subject(provider, *item, settings)),
             holds_keys: self.keys() == PanelKeys::ProviderSettings,
         })
     }
@@ -1009,103 +1692,240 @@ impl SettingsPanel {
         settings: &EffectiveSettings,
         pinned: &[String],
     ) -> SettingRow {
-        let (value, availability) = match entry.provider {
-            Some(provider)
-                if settings.provider_enabled(
-                    provider,
-                    crate::protocol::ProviderSource::of_catalogued(provider),
-                ) =>
-            {
-                (
-                    RowValue::ProviderEnabled,
-                    self.reading(provider, settings)
-                        .map_or(RowAvailability::Quiet, |reading| {
-                            reading.availability.clone()
-                        }),
-                )
-            }
+        let (label, provider, value, availability) = match entry {
+            PanelEntry::Provider(listed) if listed.enabled(settings) => (
+                listed.name.clone(),
+                Some((listed.id.clone(), Some(listed.kind))),
+                RowValue::ProviderEnabled,
+                self.reading(listed, settings)
+                    .map_or(RowAvailability::Quiet, |reading| {
+                        reading.availability.clone()
+                    }),
+            ),
             // A Provider the reader turned off is one Shaman leaves entirely
             // alone, so its row reports that choice and never a condition
             // nothing looked for.
-            Some(_) => (RowValue::ProviderDisabled, RowAvailability::Quiet),
+            PanelEntry::Provider(listed) => (
+                listed.name.clone(),
+                Some((listed.id.clone(), Some(listed.kind))),
+                RowValue::ProviderDisabled,
+                RowAvailability::Quiet,
+            ),
             // A Setting that can put no words to what it holds is a schema
             // that fell behind its own types, not a reason to refuse the
             // reader the rest of the panel.
-            None => (
+            PanelEntry::Setting(descriptor) => (
+                descriptor.label.to_owned(),
+                None,
                 RowValue::Choice(
-                    entry
-                        .descriptor
+                    descriptor
                         .spelling(settings)
                         .unwrap_or(Cow::Borrowed(UNNAMED_VALUE)),
                 ),
                 RowAvailability::Quiet,
             ),
+            PanelEntry::Heading(heading) => (
+                (*heading).to_owned(),
+                None,
+                RowValue::Heading,
+                RowAvailability::Quiet,
+            ),
+            PanelEntry::Action(action) => (
+                action.label().to_owned(),
+                None,
+                RowValue::Act(""),
+                if *action == ProvidersAction::CheckForUpdates && self.update_check.is_some() {
+                    RowAvailability::Reading
+                } else {
+                    RowAvailability::Quiet
+                },
+            ),
         };
         SettingRow {
-            label: entry.label,
-            provider: entry.provider,
+            label,
+            provider,
             value,
-            pinned: pinned.iter().any(|key| key == entry.descriptor.key),
+            pinned: entry.key().is_some_and(|key| pinned.contains(&key)),
             selected,
             opens: entry.opens(),
             availability,
         }
     }
 
-    /// Opens what focus stands on. That is one meaning rather than two: a
-    /// Provider stands for the further Settings it holds, so opening it steps
-    /// the keys in onto them; a Setting whose value is chosen rather than
-    /// cycled stands for the surface that chooses it, so opening it answers
-    /// with that surface for the caller to show — the focused row's, or the
-    /// Provider's own Setting the keys have stepped in onto. Anything standing
-    /// for neither is left exactly as it was.
+    /// One of a Provider's own items as a row, valued from the snapshot.
+    fn own_row(
+        &self,
+        provider: &ListedProvider,
+        item: OwnItem,
+        selected: bool,
+        settings: &EffectiveSettings,
+        pinned: &[String],
+    ) -> SettingRow {
+        match item {
+            OwnItem::Setting(descriptor) => {
+                let mut row =
+                    self.row(&PanelEntry::Setting(descriptor), selected, settings, pinned);
+                row.selected = selected;
+                row
+            }
+            OwnItem::AcpPermissions => SettingRow {
+                label: AcpProviderSetting::Permissions
+                    .descriptor()
+                    .label
+                    .to_owned(),
+                provider: None,
+                value: RowValue::Choice(Cow::Borrowed(
+                    settings.acp_permissions(&provider.id).as_wire_value(),
+                )),
+                pinned: settings
+                    .acp_provider(&provider.id)
+                    .is_some_and(|pinned| pinned.permissions.is_some()),
+                selected,
+                opens: RowOpens::Nothing,
+                availability: RowAvailability::Quiet,
+            },
+            OwnItem::Lifecycle(act) => {
+                let busy = self
+                    .acts
+                    .iter()
+                    .any(|pending| pending.provider == provider.id && pending.act == act);
+                let armed = self.armed.as_ref() == Some(&(provider.id.clone(), act));
+                SettingRow {
+                    label: lifecycle_label(provider, act),
+                    provider: None,
+                    value: RowValue::Act(if armed { CONFIRM } else { "" }),
+                    pinned: false,
+                    selected,
+                    opens: RowOpens::Act,
+                    availability: if busy {
+                        RowAvailability::Reading
+                    } else {
+                        RowAvailability::Quiet
+                    },
+                }
+            }
+        }
+    }
+
+    /// Opens what focus stands on. A Provider stands for what it holds beyond
+    /// its Enablement, so opening it steps the keys in onto that; a Setting
+    /// whose value is chosen rather than cycled stands for the surface that
+    /// chooses it; an act stands for doing it, asked twice where it cannot be
+    /// taken back. Anything standing for none of these is left exactly as it
+    /// was.
     ///
     /// Like an edit, this reaches a row only through the focus, so a command
     /// arriving while the panel is closed opens nothing.
-    pub(super) fn open_row(&mut self) -> Option<SettingChoiceSurface> {
-        if !self.open {
-            return None;
-        }
+    pub(super) fn open_row(&mut self) -> Option<RowOpened> {
         // The complaint is cleared only once the key has something to do, so
         // a row Enter passes over does not quietly take away the complaint the
         // reader is reading.
-        match self.keys() {
-            PanelKeys::Rows => {
-                let entries = self.entries();
-                let entry = entries.get(self.selected_row(entries.len()))?;
-                match entry.opens() {
-                    RowOpens::Nothing => None,
-                    RowOpens::Choice => {
-                        self.error = None;
-                        entry.choice_surface()
-                    }
-                    RowOpens::ProviderSettings => {
-                        self.error = None;
-                        self.provider_place.entered = true;
-                        self.provider_place.window.reveal();
-                        None
-                    }
+        match self.selected()? {
+            Selected::Row(entry) => match entry.opens() {
+                RowOpens::Nothing => None,
+                RowOpens::Choice => {
+                    self.forget_said();
+                    entry.choice_surface().map(RowOpened::Choice)
                 }
+                RowOpens::ProviderSettings => {
+                    self.forget_said();
+                    self.provider_place.entered = true;
+                    self.provider_place.window.reveal();
+                    None
+                }
+                RowOpens::Act => match entry {
+                    PanelEntry::Action(action) => {
+                        self.forget_said();
+                        Some(RowOpened::Providers(action))
+                    }
+                    _ => None,
+                },
+            },
+            Selected::Own(_, OwnItem::Setting(descriptor)) => {
+                let surface = descriptor.chosen_at()?;
+                self.forget_said();
+                Some(RowOpened::Choice(surface))
             }
-            PanelKeys::ProviderSettings => {
-                let surface = self.picked_provider_setting()?.chosen_at()?;
-                self.error = None;
-                Some(surface)
-            }
+            Selected::Own(_, OwnItem::AcpPermissions) => None,
+            Selected::Own(provider, OwnItem::Lifecycle(act)) => self.act(&provider, act),
         }
+    }
+
+    /// Does `act` on `provider`, or asks for it to be confirmed first where
+    /// it cannot be taken back and was not asked already. An act already out
+    /// on the Provider is not asked again.
+    fn act(&mut self, provider: &ListedProvider, act: Lifecycle) -> Option<RowOpened> {
+        if self
+            .acts
+            .iter()
+            .any(|pending| pending.provider == provider.id && pending.act == act)
+        {
+            return None;
+        }
+        self.error = None;
+        self.note = None;
+        if act.asks_twice() && self.armed.as_ref() != Some(&(provider.id.clone(), act)) {
+            self.armed = Some((provider.id.clone(), act));
+            return None;
+        }
+        self.armed = None;
+        let ask = match act {
+            Lifecycle::Recheck => return Some(RowOpened::Recheck),
+            Lifecycle::Edit => {
+                let definition = provider.entry.as_ref()?.manual.clone()?;
+                return Some(RowOpened::Edit {
+                    provider: provider.id.clone(),
+                    definition,
+                });
+            }
+            Lifecycle::Update => ProviderAsk::Update,
+            Lifecycle::Uninstall => ProviderAsk::Uninstall,
+            Lifecycle::Remove => ProviderAsk::Remove,
+        };
+        let request = ProviderRequest::new();
+        self.acts.push(PendingAct {
+            request,
+            provider: provider.id.clone(),
+            act,
+        });
+        self.note = Some(format!("{} {}…", act.doing(), provider.name));
+        Some(RowOpened::Act {
+            request,
+            provider: provider.id.clone(),
+            ask,
+        })
     }
 
     /// Moves the focused Setting one choice on from the value in force,
     /// wrapping past the last, and pins where it lands. On a Provider's row
     /// that Setting is its Enablement, so the same key that changes a value
-    /// turns a Provider on or off. The step is measured against the snapshot
-    /// rather than anything staged, because a Setting is not a transaction:
-    /// each press is a whole edit that the server answers with the snapshot the
-    /// next press steps from.
+    /// turns a Provider on or off — a Provider found on this machine among
+    /// them, which turning on promotes among the Providers set up. The step is
+    /// measured against the snapshot rather than anything staged, because a
+    /// Setting is not a transaction: each press is a whole edit that the
+    /// server answers with the snapshot the next press steps from.
     pub(super) fn cycle(&mut self, settings: &EffectiveSettings) -> Option<SettingMutation> {
-        self.error = None;
-        let descriptor = self.selected_descriptor()?;
-        Some(descriptor.next_choice(settings)?.mutation())
+        self.forget_said();
+        match self.selected()? {
+            Selected::Row(PanelEntry::Setting(descriptor))
+            | Selected::Own(_, OwnItem::Setting(descriptor)) => {
+                Some(descriptor.next_choice(settings)?.mutation())
+            }
+            Selected::Row(PanelEntry::Provider(provider)) => provider.toggle(settings),
+            Selected::Own(provider, OwnItem::AcpPermissions) => {
+                let now = settings.acp_permissions(&provider.id);
+                let place = AcpPermissions::ALL
+                    .iter()
+                    .position(|value| *value == now)
+                    .map_or(0, |place| (place + 1) % AcpPermissions::ALL.len());
+                Some(SettingMutation::ProviderAcp {
+                    provider: provider.id.clone(),
+                    pin: AcpProviderPin::Permissions(Some(AcpPermissions::ALL[place])),
+                })
+            }
+            Selected::Row(PanelEntry::Heading(_) | PanelEntry::Action(_))
+            | Selected::Own(_, OwnItem::Lifecycle(_)) => None,
+        }
     }
 
     /// Takes the focused Setting's pin out of the Config Document. The reset
@@ -1114,14 +1934,24 @@ impl SettingsPanel {
     /// pin list would silently refuse the one thing the reader asked for. An
     /// unset of something never pinned leaves the document untouched anyway.
     pub(super) fn reset(&mut self) -> Option<SettingMutation> {
-        self.error = None;
-        Some(self.selected_descriptor()?.reset.clone())
+        self.forget_said();
+        match self.selected()? {
+            Selected::Row(PanelEntry::Setting(descriptor))
+            | Selected::Own(_, OwnItem::Setting(descriptor)) => Some(descriptor.reset.clone()),
+            Selected::Row(PanelEntry::Provider(provider)) => provider.reset_enablement(),
+            Selected::Own(provider, OwnItem::AcpPermissions) => {
+                Some(AcpProviderSetting::Permissions.reset(&provider.id))
+            }
+            Selected::Row(PanelEntry::Heading(_) | PanelEntry::Action(_))
+            | Selected::Own(_, OwnItem::Lifecycle(_)) => None,
+        }
     }
 
     /// The rows of the tab being shown. A tab presenting Settings alone is the
     /// schema filtered to its group and to the Settings offered a TUI;
-    /// Providers is built from the built-in Provider list so that every
-    /// Provider holds its place whatever the reader has done to it.
+    /// Providers is built from the inventory, the Native Providers holding
+    /// their places whatever the reader has done to them, the ways to add more
+    /// at its foot.
     fn entries(&self) -> Vec<PanelEntry> {
         let tab = self.tab;
         match tab {
@@ -1134,77 +1964,89 @@ impl SettingsPanel {
                 .filter(|descriptor| {
                     descriptor.group == tab.group() && descriptor.scope.offered_to(ClientKind::Tui)
                 })
-                .map(|descriptor| PanelEntry {
-                    label: descriptor.label,
-                    descriptor,
-                    provider: None,
-                })
+                .map(PanelEntry::Setting)
                 .collect(),
-            // A Provider whose Enablement the schema does not define has no
-            // row to offer, because the row is that Setting's surface. The
-            // guard beside the Provider list is what keeps that from
-            // shipping.
-            SettingsTab::Providers => built_in_providers()
-                .iter()
-                .filter_map(|provider| {
-                    Some(PanelEntry {
-                        label: provider.display_name.as_str(),
-                        descriptor: provider_enablement(&provider.id)?,
-                        provider: Some(&provider.id),
-                    })
-                })
-                .collect(),
+            SettingsTab::Providers => {
+                let listed = listed_providers(self.inventory.as_ref());
+                let headed = listed
+                    .iter()
+                    .any(|(_, group)| *group == ProviderGroup::Detected);
+                let mut entries = Vec::new();
+                let mut group_in_force = None;
+                for (provider, group) in listed {
+                    // A Native Provider whose Enablement the schema does not
+                    // define has no row to offer, because the row is that
+                    // Setting's surface.
+                    if provider.is_native() && provider_enablement(&provider.id).is_none() {
+                        continue;
+                    }
+                    // The groups are headed only where there is more than one.
+                    if headed && group_in_force != Some(group) {
+                        entries.push(PanelEntry::Heading(group.heading()));
+                        group_in_force = Some(group);
+                    }
+                    entries.push(PanelEntry::Provider(Box::new(provider)));
+                }
+                entries.extend(ProvidersAction::ALL.map(PanelEntry::Action));
+                entries
+            }
         }
     }
 
-    /// Where the focus sits on the tab being shown, held inside a listing of
-    /// `rows`. The focus is clamped where it is read rather than only where it
-    /// is moved, so a listing that ever grows shorter under it lands the
-    /// reader on its last row instead of on nothing at all.
-    fn selected_row(&self, rows: usize) -> usize {
-        self.places[self.tab.position()]
+    /// Where the focus sits on the tab being shown, held inside `entries`.
+    /// The focus is clamped where it is read rather than only where it is
+    /// moved, so a listing that ever grows shorter under it lands the reader on
+    /// its last row instead of on nothing at all; and a heading is passed over
+    /// to the row beneath it.
+    fn selected_row(&self, entries: &[PanelEntry]) -> usize {
+        let focus = self.places[self.tab.position()]
             .focus
-            .min(rows.saturating_sub(1))
+            .min(entries.len().saturating_sub(1));
+        (focus..entries.len())
+            .chain((0..focus).rev())
+            .find(|index| entries[*index].focusable())
+            .unwrap_or(focus)
     }
 
-    /// Which of the focused Provider's `rows` own Settings the pane picks
-    /// out, clamped as [`Self::selected_row`] clamps.
+    /// Which of the focused Provider's `rows` own items the pane picks out,
+    /// clamped as [`Self::selected_row`] clamps.
     fn picked_row(&self, rows: usize) -> usize {
         self.provider_place.focus.min(rows.saturating_sub(1))
     }
 
-    /// The focused Provider's own Setting the pane picks out, which is the
-    /// one an edit acts on once the keys have stepped in.
-    fn picked_provider_setting(&self) -> Option<&'static SettingDescriptor> {
-        let further = self.focused_provider_settings();
-        further.get(self.picked_row(further.len())).copied()
-    }
-
-    /// The focused Provider's own further Settings, and none where focus
-    /// stands on no Provider.
-    fn focused_provider_settings(&self) -> Vec<&'static SettingDescriptor> {
+    /// The focused Provider's own items, and none where focus stands on no
+    /// Provider.
+    fn focused_own_items(&self) -> Vec<OwnItem> {
         if self.tab != SettingsTab::Providers {
             return Vec::new();
         }
         let entries = self.entries();
-        entries
-            .get(self.selected_row(entries.len()))
-            .and_then(|entry| entry.provider)
-            .map(provider_settings)
-            .unwrap_or_default()
+        match entries.get(self.selected_row(&entries)) {
+            Some(PanelEntry::Provider(provider)) => provider.own_items(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes away whatever the panel said of the last edit or act, and any
+    /// act asked once, as every move does.
+    fn forget_said(&mut self) {
+        self.error = None;
+        self.note = None;
+        self.armed = None;
     }
 
     /// Walks focus through whichever list holds the keys, wrapping at either
-    /// end: the tab's rows, or the focused Provider's own Settings, which the
-    /// keys never walk out of — stepping out is a key of its own. Walking off
-    /// one Provider onto another starts the next one's Settings afresh.
+    /// end and passing over headings: the tab's rows, or the focused
+    /// Provider's own items, which the keys never walk out of — stepping out
+    /// is a key of its own. Walking off one Provider onto another starts the
+    /// next one's afresh.
     fn move_selection(&mut self, distance: isize) {
-        self.error = None;
+        self.forget_said();
         let step = |focus: usize, rows: usize| {
             (focus as isize + distance).rem_euclid(rows as isize) as usize
         };
         if self.keys() == PanelKeys::ProviderSettings {
-            let rows = self.focused_provider_settings().len();
+            let rows = self.focused_own_items().len();
             if rows > 0 {
                 let place = &mut self.provider_place;
                 place.focus = step(place.focus, rows);
@@ -1212,15 +2054,20 @@ impl SettingsPanel {
             }
             return;
         }
-        let rows = self.entries().len();
-        if rows == 0 {
+        let entries = self.entries();
+        let rows = entries.len();
+        if !entries.iter().any(PanelEntry::focusable) {
             return;
         }
-        let before = self.selected_row(rows);
+        let before = self.selected_row(&entries);
+        let mut focus = step(before, rows);
+        while !entries[focus].focusable() {
+            focus = step(focus, rows);
+        }
         let place = &mut self.places[self.tab.position()];
-        place.focus = step(before, rows);
+        place.focus = focus;
         place.window.reveal();
-        if self.tab == SettingsTab::Providers && place.focus != before {
+        if self.tab == SettingsTab::Providers && focus != before {
             self.provider_place = ProviderPlace::fresh();
         }
     }
@@ -1249,7 +2096,7 @@ impl SettingsPanel {
     /// The keys come back out of a Provider's own Settings when the reader
     /// leaves the Providers, so whatever brings them back meets the list.
     fn show_tab(&mut self, tab: SettingsTab, settings: &EffectiveSettings) -> AvailabilityRead {
-        self.error = None;
+        self.forget_said();
         if tab != self.tab {
             self.provider_place.entered = false;
         }
@@ -1261,14 +2108,28 @@ impl SettingsPanel {
         AvailabilityRead::Begun
     }
 
+    /// Re-reads every enabled Provider's Availability, as re-checking one
+    /// asks, for the caller to send the listing it begins.
+    pub(super) fn recheck(&mut self, settings: &EffectiveSettings) -> AvailabilityRead {
+        if !self.lists_providers() {
+            return AvailabilityRead::None;
+        }
+        self.begin_availability_read(settings);
+        AvailabilityRead::Begun
+    }
+
     /// Focuses one row of the tab being shown, which is a move like Up and Down
     /// and takes the standing complaint away as they do. It is the rows the
     /// reader pointed at, so the keys go to them, out of any Provider's own
     /// Settings; and a Provider other than the one focused starts its
-    /// Settings afresh, as walking onto it would.
+    /// Settings afresh, as walking onto it would. A heading takes no focus.
     fn focus_row(&mut self, row: usize) {
-        self.error = None;
-        let before = self.selected_row(self.entries().len());
+        let entries = self.entries();
+        if !entries.get(row).is_some_and(PanelEntry::focusable) {
+            return;
+        }
+        self.forget_said();
+        let before = self.selected_row(&entries);
         self.places[self.tab.position()].focus = row;
         self.provider_place.entered = false;
         if self.tab == SettingsTab::Providers && row != before {
@@ -1279,7 +2140,7 @@ impl SettingsPanel {
     /// Focuses one of the focused Provider's own Settings, stepping the keys
     /// in onto them as Enter would, with the Setting pointed at picked out.
     fn focus_provider_setting(&mut self, row: usize) {
-        self.error = None;
+        self.forget_said();
         self.provider_place.entered = true;
         self.provider_place.focus = row;
     }
@@ -1289,16 +2150,11 @@ impl SettingsPanel {
     /// leaves entirely alone, so nothing is asked on its behalf and its row has
     /// nothing to wait for.
     fn begin_availability_read(&mut self, settings: &EffectiveSettings) {
-        self.availability = built_in_providers()
-            .iter()
-            .filter(|provider| {
-                settings.provider_enabled(
-                    &provider.id,
-                    crate::protocol::ProviderSource::of_catalogued(&provider.id),
-                )
-            })
-            .map(|provider| ProviderReading {
-                provider: provider.id.clone(),
+        self.availability = listed_providers(self.inventory.as_ref())
+            .into_iter()
+            .filter(|(provider, _)| provider.enabled(settings))
+            .map(|(provider, _)| ProviderReading {
+                provider: provider.id,
                 availability: RowAvailability::Reading,
                 message: None,
             })
@@ -1312,18 +2168,83 @@ impl SettingsPanel {
     /// Provider has anything to say.
     fn reading(
         &self,
-        provider: &ProviderId,
+        provider: &ListedProvider,
         settings: &EffectiveSettings,
     ) -> Option<&ProviderReading> {
-        if !settings.provider_enabled(
-            provider,
-            crate::protocol::ProviderSource::of_catalogued(provider),
-        ) {
+        if !provider.enabled(settings) {
             return None;
         }
         self.availability
             .iter()
-            .find(|reading| &reading.provider == provider)
+            .find(|reading| reading.provider == provider.id)
+    }
+}
+
+/// What an act's row is called on `provider`.
+fn lifecycle_label(provider: &ListedProvider, act: Lifecycle) -> String {
+    let update = provider
+        .entry
+        .as_ref()
+        .and_then(|entry| entry.registry.as_ref()?.update_available.as_ref());
+    match act {
+        Lifecycle::Update => update.map_or_else(
+            || "Update".to_owned(),
+            |version| format!("Update to v{version}"),
+        ),
+        Lifecycle::Edit => "Edit definition…".to_owned(),
+        Lifecycle::Uninstall => "Uninstall".to_owned(),
+        Lifecycle::Remove => "Remove definition".to_owned(),
+        Lifecycle::Recheck => "Re-check availability".to_owned(),
+    }
+}
+
+/// What one of `provider`'s own items is, as the pane and headline name it.
+fn own_subject(
+    provider: &ListedProvider,
+    item: OwnItem,
+    settings: &EffectiveSettings,
+) -> FocusSubject {
+    match item {
+        OwnItem::Setting(descriptor) => FocusSubject::Setting(descriptor),
+        OwnItem::AcpPermissions => {
+            let setting = AcpProviderSetting::Permissions.descriptor();
+            FocusSubject::Described {
+                title: setting.label.to_owned(),
+                key: Some(AcpProviderSetting::Permissions.key(&provider.id)),
+                description: Cow::Owned(format!(
+                    "{} · {} now; ask, dontAsk or allowAll",
+                    setting.description,
+                    settings.acp_permissions(&provider.id).as_wire_value()
+                )),
+            }
+        }
+        OwnItem::Lifecycle(act) => FocusSubject::Described {
+            title: lifecycle_label(provider, act),
+            key: None,
+            description: Cow::Borrowed(match act {
+                Lifecycle::Update => {
+                    "Install what the ACP registry offers now beside the version in use, through the same channel"
+                }
+                Lifecycle::Edit => "Edit the command, arguments and environment that start it",
+                Lifecycle::Uninstall => {
+                    "Delete what was installed from the ACP registry; its sessions stay readable"
+                }
+                Lifecycle::Remove => {
+                    "Take your definition out of the config document; its sessions stay readable"
+                }
+                Lifecycle::Recheck => "Ask every enabled provider afresh whether it is available",
+            }),
+        },
+    }
+}
+
+/// What a note adds of the Sessions still finishing a Turn on what was
+/// replaced, where any are.
+fn draining(sessions: u32, before: &str) -> String {
+    match sessions {
+        0 => String::new(),
+        1 => format!(" 1 session finishes its turn on {before}."),
+        sessions => format!(" {sessions} sessions finish their turn on {before}."),
     }
 }
 
@@ -1354,12 +2275,15 @@ mod tests {
                 ..SettingsPanel::default()
             };
             for entry in panel.entries() {
+                let PanelEntry::Setting(descriptor) = entry else {
+                    continue;
+                };
                 assert_eq!(
-                    entry.descriptor.group,
+                    descriptor.group,
                     tab.group(),
                     "the {} tab lists {}, which declares another group",
                     tab.title(),
-                    entry.descriptor.key
+                    descriptor.key
                 );
             }
         }
@@ -1375,11 +2299,10 @@ mod tests {
 
     /// The key of the Setting an edit would act on, which is how these tests
     /// read where the keys stand.
-    fn editing(panel: &SettingsPanel) -> &'static str {
+    fn editing(panel: &SettingsPanel) -> String {
         panel
-            .selected_descriptor()
+            .selected_key()
             .expect("an open panel always has a setting an edit would act on")
-            .key
     }
 
     /// A Provider-scoped Setting reaches the reader as the Provider's own row
@@ -1391,7 +2314,7 @@ mod tests {
     fn every_provider_setting_is_reached_exactly_once_from_the_providers() {
         let mut panel = on_the_providers();
         let mut keys = Vec::new();
-        for _ in built_in_providers() {
+        for _ in NATIVE_PROVIDER_IDS {
             keys.push(editing(&panel));
             let further = panel
                 .provider_focus(&EffectiveSettings::default(), &[])
@@ -1413,7 +2336,7 @@ mod tests {
             .filter(|descriptor| descriptor.group == SettingGroup::Providers)
         {
             assert_eq!(
-                keys.iter().filter(|key| **key == descriptor.key).count(),
+                keys.iter().filter(|key| *key == descriptor.key).count(),
                 1,
                 "{} is not reached exactly once from the providers tab: {keys:?}",
                 descriptor.key
@@ -1421,18 +2344,28 @@ mod tests {
         }
     }
 
-    /// The Providers tab lists one row per built-in Provider and nothing else:
-    /// a Provider's own Settings are stepped into, never listed among them.
+    /// With no inventory heard, the Providers tab lists one row per Native
+    /// Provider and the ways to add more beneath them: a Provider's own
+    /// Settings are stepped into, never listed among them.
     #[test]
-    fn the_providers_tab_lists_one_row_per_built_in_provider_in_order() {
+    fn the_providers_tab_lists_one_row_per_native_provider_in_order_then_its_actions() {
         let panel = on_the_providers();
         let rows = panel.rows(&EffectiveSettings::default(), &[]);
         assert_eq!(
-            rows.iter().map(|row| row.provider).collect::<Vec<_>>(),
-            built_in_providers()
-                .iter()
-                .map(|provider| Some(&provider.id))
+            rows.iter()
+                .map(|row| row
+                    .provider
+                    .as_ref()
+                    .map_or_else(|| row.label.clone(), |(id, _)| id.as_str().to_owned()))
                 .collect::<Vec<_>>(),
+            [
+                "codex",
+                "copilot",
+                "claude",
+                "Browse ACP registry…",
+                "Add manual ACP provider…",
+                "Check for updates"
+            ],
         );
     }
 
@@ -1476,7 +2409,10 @@ mod tests {
             panel
                 .provider_focus(&EffectiveSettings::default(), &[])
                 .and_then(|focus| focus.picked)
-                .map(|descriptor| descriptor.key),
+                .map(|picked| match picked {
+                    FocusSubject::Setting(descriptor) => descriptor.key,
+                    FocusSubject::Described { .. } => "",
+                }),
             Some("provider.codex.approvalPolicy"),
             "with the setting left still picked out"
         );
@@ -1656,5 +2592,129 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["provider.copilot.permissions"]
         );
+    }
+
+    fn inventory_entry(
+        id: &str,
+        kind: ProviderKind,
+        source: ProviderSource,
+        enabled: bool,
+    ) -> ProviderInventoryEntry {
+        ProviderInventoryEntry {
+            id: ProviderId::new(id),
+            display_name: id.to_owned(),
+            kind,
+            source,
+            shadowed: Vec::new(),
+            enabled,
+            availability: ProviderCatalogStatus::Fresh,
+            launch: None,
+            registry: None,
+            manual: None,
+        }
+    }
+
+    fn with_acp_providers(panel: &mut SettingsPanel) {
+        let mut providers = NATIVE_PROVIDER_IDS
+            .iter()
+            .map(|id| {
+                let mut entry =
+                    inventory_entry(id, ProviderKind::Native, ProviderSource::Native, true);
+                entry.display_name =
+                    shaman_client_model::providers::name_without_catalog(&entry.id).to_owned();
+                entry
+            })
+            .collect::<Vec<_>>();
+        let mut manual = inventory_entry("zed", ProviderKind::Acp, ProviderSource::Manual, true);
+        manual.manual = Some(ManualAcpProvider {
+            display_name: None,
+            acp: crate::protocol::AcpLaunch {
+                command: "zed".to_owned(),
+                args: Vec::new(),
+                env: crate::protocol::AcpEnv::default(),
+            },
+        });
+        providers.push(manual);
+        providers.push(inventory_entry(
+            "goose",
+            ProviderKind::Acp,
+            ProviderSource::AutoDetected,
+            false,
+        ));
+        panel.adopt_inventory(Some(ProviderInventory { providers }));
+    }
+
+    /// An ACP Provider set up joins the Providers by ID, one only found waits
+    /// beneath a heading of its own, and focus passes over each heading.
+    #[test]
+    fn a_detected_provider_waits_beneath_its_own_heading_which_focus_passes_over() {
+        let mut panel = on_the_providers();
+        with_acp_providers(&mut panel);
+        let rows = panel.rows(&EffectiveSettings::default(), &[]);
+        let labels = rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels[..7],
+            [
+                "Configured providers",
+                "Codex",
+                "Copilot",
+                "Claude",
+                "zed",
+                "Detected on this machine",
+                "goose"
+            ]
+        );
+        assert_eq!(editing(&panel), "provider.codex.enabled");
+        for _ in 0..4 {
+            panel.select_next();
+        }
+        assert_eq!(
+            editing(&panel),
+            "provider.goose.enabled",
+            "walking down passes over the heading"
+        );
+        assert_eq!(
+            panel.cycle(&EffectiveSettings::default()),
+            Some(SettingMutation::ProviderAcp {
+                provider: ProviderId::new("goose"),
+                pin: AcpProviderPin::Enabled(Some(true)),
+            }),
+            "Space turns a provider found here on"
+        );
+    }
+
+    /// Removing a definition by hand is asked twice, and any move takes the
+    /// first asking back.
+    #[test]
+    fn removing_a_definition_is_asked_twice() {
+        let mut panel = on_the_providers();
+        with_acp_providers(&mut panel);
+        for _ in 0..3 {
+            panel.select_next();
+        }
+        assert_eq!(editing(&panel), "provider.zed.enabled");
+        let _ = panel.open_row();
+        let remove = panel
+            .focused_own_items()
+            .iter()
+            .position(|item| *item == OwnItem::Lifecycle(Lifecycle::Remove))
+            .expect("a definition by hand can be removed");
+        for _ in 0..remove {
+            panel.select_next();
+        }
+        assert!(panel.open_row().is_none(), "asking once asks to confirm");
+        panel.select_next();
+        panel.select_previous();
+        assert!(
+            panel.open_row().is_none(),
+            "a move took the first asking back"
+        );
+        let Some(RowOpened::Act { provider, ask, .. }) = panel.open_row() else {
+            panic!("asking again removes it");
+        };
+        assert_eq!((provider.as_str(), ask), ("zed", ProviderAsk::Remove));
     }
 }

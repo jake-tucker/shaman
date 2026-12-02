@@ -18,6 +18,7 @@ use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
 use shaman_client_model::header::SessionHeader;
+use shaman_client_model::provider_management::ManualField;
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::working::{WorkingState, working_elapsed};
@@ -54,13 +55,19 @@ use super::{
     found_machines::{FoundMachine, FoundMachines, GroupState, MachineGroup, MachineState},
     icon_picker,
     keymap::binding_label,
+    list_editor::ListEditorView,
     list_window::WindowEntry,
+    manual_form::FormRow,
     model_details::{self, DetailsPane},
     model_options::{ModelOptionChoiceRow, ModelOptionsTarget},
     model_picker::SelectionPart,
     onboarding::OwnServer,
     pair_back::{self, OfferFix, PairBackOption, PickerRow},
     provider_icons::glyph_label,
+    registry_browser::{
+        Banner as RegistryBanner, BrowserOpening, EntryView as RegistryEntryView,
+        InstallState as RegistryInstallState,
+    },
     relay_overlay::{ListNote, RelaySurface, serve_through_status},
     rename_dialog::RenameGeometry,
     serve_overlay::{
@@ -443,6 +450,12 @@ pub(super) fn render_with_slots(
         if state.settings_panel.list_editor_is_open() {
             render_list_editor(frame, state, main, theme);
         }
+        if state.manual_form.is_open() {
+            render_manual_form(frame, state, main, theme);
+        }
+        if state.registry_browser.opening() == Some(BrowserOpening::Settings) {
+            render_registry_browser(frame, state, main, theme);
+        }
         // Opened from the list editor, the browser stands over it.
         if state.model.directory_browser().opened_from_list_editor() {
             render_directory_browser(frame, state, main, theme);
@@ -455,6 +468,9 @@ pub(super) fn render_with_slots(
         // Opened from the Workspace Roots step, the browser stands over it.
         if state.model.directory_browser().opened_from_onboarding() {
             render_directory_browser(frame, state, main, theme);
+        }
+        if state.registry_browser.opening() == Some(BrowserOpening::Onboarding) {
+            render_registry_browser(frame, state, main, theme);
         }
     }
     // Choice pickers can be opened by a settings row, so they are drawn over
@@ -2569,6 +2585,450 @@ fn render_list_editor(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme
     );
 }
 
+/// The ACP Registry browser: a search line, a banner where the catalog is
+/// offline or could not be read, the entries — those this machine runs first,
+/// badged where installed, each being installed with a Spinner of its own,
+/// those it cannot run dimmed at the foot — and the keys. A box wide enough
+/// details the focused entry in a pane beside them; a narrow one says what
+/// matters of it beneath the list.
+fn render_registry_browser(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    let view = state.registry_browser.view();
+    let split = SplitBox::fits(main).then(|| {
+        let area = SplitBox::area(main, MODEL_PICKER_SPLIT_HEIGHT);
+        SplitBox::new(area, SplitBox::inner(area), MODEL_PICKER_SPLIT_LIST)
+    });
+    let area = split.as_ref().map_or_else(
+        || {
+            centered_rect(
+                main,
+                main.width.saturating_sub(4).min(76),
+                main.height.saturating_sub(2).min(18),
+            )
+        },
+        |split| split.area,
+    );
+    let list_area = split
+        .as_ref()
+        .map_or_else(|| SplitBox::inner(area), |split| split.list);
+    let width = usize::from(list_area.width);
+    let height = usize::from(list_area.height);
+    let focused = view.focus.and_then(|focus| view.entries.get(focus));
+    let mut lines = vec![Line::styled(
+        picker_search_line(view.query, width),
+        theme.text.subdued,
+    )];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let banner = view.banner.as_ref().map(|banner| match banner {
+        RegistryBanner::Reading => ("Reading the ACP registry…".to_owned(), theme.text.subdued),
+        RegistryBanner::Offline { fetched_at_millis } => (
+            format!(
+                "Offline — showing cached registry, read {} · Ctrl+R refresh",
+                shaman_client_model::provider_management::read_ago(*fetched_at_millis, now)
+            ),
+            theme.feedback.warning,
+        ),
+        RegistryBanner::Failed(error) => (
+            format!("Could not read the ACP registry: {error} · Ctrl+R retry"),
+            theme.feedback.error,
+        ),
+        RegistryBanner::RefreshFailed(error) => (
+            format!("Could not refresh the ACP registry: {error}"),
+            theme.feedback.warning,
+        ),
+    });
+    if let Some((banner, style)) = banner {
+        lines.push(Line::styled(truncate_to_width(&banner, width), style));
+    }
+    // What a narrow box says of the focused entry beneath the list, where a
+    // wide one has its pane.
+    let strip = if split.is_none() {
+        focused
+            .map(|entry| registry_entry_strip(entry, width, theme))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let said = view
+        .said
+        .map(|said| Line::styled(truncate_to_width(said, width), theme.feedback.warning));
+    let footer_rows = 1 + strip.len() + usize::from(said.is_some());
+    let capacity = height.saturating_sub(lines.len() + footer_rows);
+    let shown = view
+        .window
+        .settle_rows(view.entries.len(), capacity, view.focus);
+    for (index, entry) in view
+        .entries
+        .iter()
+        .enumerate()
+        .skip(shown.start)
+        .take(shown.len())
+    {
+        lines.push(registry_entry_line(
+            entry,
+            Some(index) == view.focus,
+            state.spinner_frame,
+            width,
+            theme,
+        ));
+    }
+    if view.entries.is_empty() && view.banner.is_none() {
+        lines.push(Line::styled("No providers found", theme.text.subdued));
+    }
+    lines.resize(
+        height.saturating_sub(footer_rows).max(lines.len()),
+        Line::default(),
+    );
+    lines.extend(strip);
+    lines.extend(said);
+    lines.push(Line::styled(
+        truncate_to_width(
+            "Type to search · Enter install · Tab channel · Ctrl+R refresh · Esc close",
+            width,
+        ),
+        theme.text.subdued,
+    ));
+    clear_over(frame, state, area);
+    frame.render_widget(titled_overlay_block(" ACP registry ", theme), area);
+    frame.render_widget(Paragraph::new(lines), list_area);
+    let Some(split) = split else {
+        record_overlay_selection(frame, state, area, SelectionSurface::RegistryBrowser, true);
+        return;
+    };
+    let pane_content = split.pane_content();
+    let pane = focused.map(|entry| registry_entry_pane(entry, pane_content.width, theme));
+    let (pane_lines, pane_wrapped) = pane.map_or_else(Default::default, |mut pane| {
+        pane.fit(usize::from(pane_content.height), theme);
+        (pane.lines, pane.wrapped)
+    });
+    split.draw_pane(frame, pane_lines, false, theme);
+    split.record_selection(
+        frame,
+        state,
+        SelectionSurface::RegistryBrowser,
+        SplitWrapped {
+            list: &[],
+            pane: &pane_wrapped,
+        },
+        &[],
+    );
+}
+
+/// One entry of the ACP Registry browser on its row: its name and version,
+/// then whatever badges it — installed, an update, an install under way or
+/// failed, quarantine — the row dimmed where this machine cannot run it.
+fn registry_entry_line(
+    entry: &RegistryEntryView<'_>,
+    focused: bool,
+    spinner_frame: usize,
+    width: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let marker = if focused { "› " } else { "  " };
+    let mut badges = Vec::new();
+    match entry.install {
+        Some(RegistryInstallState::Installing) => {
+            badges.push(format!("{} installing", spinner::frame(spinner_frame / 3)));
+        }
+        Some(RegistryInstallState::Installed { .. }) => badges.push("installed".to_owned()),
+        Some(RegistryInstallState::Failed(_)) => badges.push("install failed".to_owned()),
+        None => {
+            if let Some(badge) = entry.badge {
+                badges.push(badge.label().to_owned());
+            }
+        }
+    }
+    if entry.entry.quarantine_reason.is_some() {
+        badges.push("quarantined".to_owned());
+    }
+    if !entry.entry.platform_supported {
+        badges.push("not available here".to_owned());
+    }
+    let badges = if badges.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", badges.join(" · "))
+    };
+    let text = format!(
+        "{marker}{} v{}{badges}",
+        entry.entry.name, entry.entry.version
+    );
+    let style = match (focused, entry.entry.platform_supported) {
+        (true, _) => theme.selection.focused,
+        (false, false) => theme.text.subdued,
+        (false, true) => theme.text.primary,
+    };
+    Line::styled(truncate_to_width(&text, width), style)
+}
+
+/// What a narrow ACP Registry browser says of the focused entry beneath its
+/// list: the channel it installs through, and whatever asks something of the
+/// reader before installing it.
+fn registry_entry_strip(
+    entry: &RegistryEntryView<'_>,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if let Some(channel) = entry.channel {
+        let cycle = if entry.entry.available_channels.len() > 1 {
+            " (Tab to change)"
+        } else {
+            ""
+        };
+        let unverified = if entry.checksum_unverified() {
+            " · unverified checksum"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(
+            truncate_to_width(&format!("Channel: {channel}{cycle}{unverified}"), width),
+            theme.text.subdued,
+        ));
+    }
+    if let Some(warning) = registry_entry_warning(entry) {
+        let wrapped = WrappedText::new(&warning, "", u16::try_from(width).unwrap_or(u16::MAX));
+        lines.extend(wrapped.lines(theme.feedback.warning));
+    }
+    lines
+}
+
+/// What asks something of the reader about an entry before they install it:
+/// a quarantine to confirm, a platform this machine is not, or why its
+/// install failed.
+fn registry_entry_warning(entry: &RegistryEntryView<'_>) -> Option<String> {
+    if let Some(RegistryInstallState::Failed(error)) = entry.install {
+        return Some(format!("Could not install: {error}"));
+    }
+    if !entry.entry.platform_supported {
+        return Some(shaman_client_model::provider_management::UNSUPPORTED_PLATFORM.to_owned());
+    }
+    let reason = entry.entry.quarantine_reason.as_deref()?;
+    Some(if entry.confirming {
+        format!("Quarantined: {reason}. Press Enter again to install anyway.")
+    } else {
+        format!("Quarantined: {reason}")
+    })
+}
+
+/// The pane a wide ACP Registry browser details the focused entry in.
+fn registry_entry_pane<'a>(
+    entry: &RegistryEntryView<'a>,
+    width: u16,
+    theme: &Theme,
+) -> DrawnPane<'a> {
+    let mut pane = DrawnPane::default();
+    pane.line(
+        &entry.entry.name,
+        width,
+        theme.text.primary.add_modifier(Modifier::BOLD),
+    );
+    pane.line(
+        &format!("{} · v{}", entry.entry.id, entry.entry.version),
+        width,
+        theme.text.subdued,
+    );
+    if let Some(warning) = registry_entry_warning(entry) {
+        pane.blank();
+        pane.line(&warning, width, theme.feedback.warning);
+    }
+    pane.blank();
+    pane.wrap(&entry.entry.description, "", width, theme.text.primary);
+    pane.blank();
+    if let Some(channel) = entry.channel {
+        let others = entry
+            .entry
+            .available_channels
+            .iter()
+            .filter(|offered| **offered != channel)
+            .map(|offered| offered.as_str())
+            .collect::<Vec<_>>();
+        let others = if others.is_empty() {
+            String::new()
+        } else {
+            format!(" (Tab for {})", others.join(", "))
+        };
+        pane.line(
+            &format!("Channel   {channel}{others}"),
+            width,
+            theme.text.primary,
+        );
+    }
+    if entry.checksum_unverified() {
+        pane.line(
+            "Checksum  unverified checksum: the ACP registry publishes none for this download",
+            width,
+            theme.text.subdued,
+        );
+    }
+    match (&entry.install, &entry.entry.installed_version) {
+        (
+            Some(RegistryInstallState::Installed {
+                version,
+                checksum_unverified,
+            }),
+            _,
+        ) => {
+            let unverified = if *checksum_unverified {
+                " · unverified checksum"
+            } else {
+                ""
+            };
+            pane.line(
+                &format!("Installed v{version}{unverified}"),
+                width,
+                theme.text.primary,
+            );
+        }
+        (_, Some(version)) => {
+            pane.line(&format!("Installed v{version}"), width, theme.text.primary);
+        }
+        _ => {}
+    }
+    if let Some(website) = &entry.entry.website {
+        pane.line(&format!("Website   {website}"), width, theme.text.subdued);
+    }
+    if let Some(repository) = &entry.entry.repository {
+        pane.line(
+            &format!("Source    {repository}"),
+            width,
+            theme.text.subdued,
+        );
+    }
+    pane
+}
+
+/// The manual ACP form: each field on a row of its own beneath its label,
+/// the arguments and environment as list editors, the environment's values
+/// masked until revealed, what the draft or the Server refused beside the
+/// field at fault, and the Save row and keys at the foot.
+fn render_manual_form(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    let Some(form) = state.manual_form.view() else {
+        return;
+    };
+    let width_cells = main.width.saturating_sub(4).min(72);
+    let width = usize::from(width_cells.saturating_sub(2));
+    let field_style = |focused: bool| {
+        if focused {
+            theme.selection.focused
+        } else {
+            theme.form_field.text
+        }
+    };
+    let mut lines = Vec::new();
+    let refusal = |field: ManualField| {
+        form.refusal
+            .filter(|(refused, _)| *refused == field)
+            .map(|(_, message)| {
+                Line::styled(truncate_to_width(message, width), theme.feedback.error)
+            })
+    };
+    let text_field =
+        |lines: &mut Vec<Line<'static>>, field: ManualField, value: &str, hint: &str| {
+            let focused = form.focus == FormRow::Field(field);
+            lines.push(Line::styled(field.label(), theme.text.subdued));
+            let locked = field == ManualField::Id && form.locked_id;
+            let shown = if value.is_empty() && !focused {
+                hint.to_owned()
+            } else {
+                value.to_owned()
+            };
+            let marker = if focused { "› " } else { "  " };
+            let suffix = if locked { "  (locked)" } else { "" };
+            let style = if locked || (value.is_empty() && !focused) {
+                theme.text.subdued
+            } else {
+                field_style(focused)
+            };
+            lines.push(Line::styled(
+                truncate_from_left_to_width(&format!("{marker}{shown}{suffix}"), width),
+                style,
+            ));
+            lines.extend(refusal(field));
+        };
+    text_field(
+        &mut lines,
+        ManualField::Id,
+        form.id,
+        "lowercase letters, digits, - and _",
+    );
+    text_field(
+        &mut lines,
+        ManualField::DisplayName,
+        form.display_name,
+        "optional",
+    );
+    text_field(
+        &mut lines,
+        ManualField::Command,
+        form.command,
+        "an absolute path, ~/…, or a name found on PATH",
+    );
+    lines.push(Line::styled(
+        ManualField::Arguments.label(),
+        theme.text.subdued,
+    ));
+    lines.extend(form.args.rows(width, form.args.entries.len() + 1, theme));
+    if let Some(error) = form.args.error {
+        lines.push(Line::styled(
+            truncate_to_width(error, width),
+            theme.feedback.error,
+        ));
+    }
+    let reveal = if form.reveal { "shown" } else { "masked" };
+    lines.push(Line::styled(
+        format!("{} ({reveal} · Ctrl+R)", ManualField::Environment.label()),
+        theme.text.subdued,
+    ));
+    let env_view = ListEditorView {
+        entries: &form.env,
+        ..form.env_view
+    };
+    lines.extend(env_view.rows(width, form.env.len() + 1, theme));
+    if let Some(error) = form.env_view.error {
+        lines.push(Line::styled(
+            truncate_to_width(error, width),
+            theme.feedback.error,
+        ));
+    }
+    lines.extend(refusal(ManualField::Environment));
+    lines.push(Line::default());
+    if let Some(error) = form.error {
+        lines.push(Line::styled(
+            truncate_to_width(error, width),
+            theme.feedback.error,
+        ));
+    }
+    let save = if form.saving { "Saving…" } else { "Save" };
+    let focused = form.focus == FormRow::Save;
+    lines.push(Line::styled(
+        format!("{}{save}", if focused { "› " } else { "  " }),
+        field_style(focused),
+    ));
+    lines.push(Line::styled(
+        truncate_to_width(
+            "↑↓ move · Ctrl+D remove row · Ctrl+S save · Esc cancel",
+            width,
+        ),
+        theme.text.subdued,
+    ));
+    let wanted = u16::try_from(lines.len().saturating_add(2)).unwrap_or(u16::MAX);
+    let area = centered_rect(main, width_cells, wanted.min(main.height.saturating_sub(2)));
+    let title = format!(" {} ", form.title);
+    render_overlay_box(
+        frame,
+        state,
+        SelectionSurface::ManualForm,
+        area,
+        lines,
+        &title,
+        theme,
+    );
+}
+
 fn render_session_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
     let area = centered_rect(
         main,
@@ -4176,10 +4636,19 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
     // beneath the headline: its row has room for none of it. A split panel's
     // pane carries it instead, and a panel listing the Provider's own
     // Settings is about those.
-    let fix = focus
+    // What the last act on a Provider came to, or what confirming one would
+    // do, goes there whole too, ahead of any fix, and whether or not the
+    // Provider's own Settings are listed, since an act is taken from them.
+    let note = focus
         .as_ref()
-        .filter(|focus| !split && drilled.is_none() && focus.error.is_none())
-        .and_then(|focus| focus.condition.as_ref()?.fix);
+        .filter(|focus| !split && focus.error.is_none())
+        .and_then(|focus| focus.note.as_deref());
+    let fix = note.or_else(|| {
+        focus
+            .as_ref()
+            .filter(|focus| !split && drilled.is_none() && focus.error.is_none())
+            .and_then(|focus| focus.condition.as_ref()?.fix)
+    });
     let fix = fix.map(|fix| WrappedText::new(fix, "", width.saturating_sub(2)));
     let fix_height = fix.as_ref().map_or(0, WrappedText::height);
     let listed = drilled.map_or(rows.len(), |provider| provider.settings.len() + 1);
@@ -4214,7 +4683,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
         (content_height >= 4).then(|| settings_tab_bar(state, content_left, content_top, theme));
     let footer_rows = usize::from(content_height >= 3);
     let footer = Line::styled(
-        settings_footer(&rows, provider, content_width),
+        settings_footer(&rows, provider, panel.lists_providers(), content_width),
         theme.text.subdued,
     );
     if split {
@@ -4259,10 +4728,7 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
                 condition: Some(condition),
                 ..
             }) if drilled.is_none() => (condition.message.to_owned(), theme.text.subdued),
-            Some(focus) => (
-                format!("{} · {}", focus.setting.key, focus.setting.description),
-                theme.text.subdued,
-            ),
+            Some(focus) => (focus.subject.headline(), theme.text.subdued),
             None => (String::new(), theme.text.subdued),
         };
         lines.push(Line::styled(
@@ -4341,21 +4807,29 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
 /// The controls the settings panel teaches at its foot: only the keys that do
 /// something wherever the keys stand, in the order they are given up where
 /// the box is too narrow for all of them — the way out last, and never.
-fn settings_footer(rows: &[SettingRow], provider: Option<&ProviderFocus>, width: usize) -> String {
+fn settings_footer(
+    rows: &[SettingRow],
+    provider: Option<&ProviderFocus>,
+    lists_providers: bool,
+    width: usize,
+) -> String {
     // Enter is taught only where it does something, so a reader focused on a
     // row that opens onto nothing is never offered a dead key.
-    let chooses = |rows: &[SettingRow]| {
+    let opens = |rows: &[SettingRow]| {
         rows.iter()
             .find(|row| row.selected)
-            .is_some_and(|row| row.opens == RowOpens::Choice)
+            .map_or(RowOpens::Nothing, |row| row.opens)
     };
     let mut hints = Vec::new();
     let way_out = match provider {
         Some(provider) if provider.holds_keys => {
-            if chooses(&provider.settings) {
-                hints.push(Cow::Borrowed("Enter choose"));
+            match opens(&provider.settings) {
+                RowOpens::Choice => hints.push(Cow::Borrowed("Enter choose")),
+                RowOpens::Act => hints.push(Cow::Borrowed("Enter do")),
+                RowOpens::Nothing | RowOpens::ProviderSettings => {
+                    hints.extend(["Space change", "Ctrl+D reset"].map(Cow::Borrowed));
+                }
             }
-            hints.extend(["Space change", "Ctrl+D reset"].map(Cow::Borrowed));
             "Esc back"
         }
         Some(provider) => {
@@ -4371,13 +4845,32 @@ fn settings_footer(rows: &[SettingRow], provider: Option<&ProviderFocus>, width:
                 )));
             }
             hints.extend(["Left/Right tabs", "Ctrl+D reset"].map(Cow::Borrowed));
+            if lists_providers {
+                hints.extend(PROVIDERS_KEYS.map(Cow::Borrowed));
+            }
             "Esc close"
         }
         None => {
-            if chooses(rows) {
-                hints.push(Cow::Borrowed("Enter choose"));
+            match opens(rows) {
+                RowOpens::Choice => {
+                    hints.push(Cow::Borrowed("Enter choose"));
+                    hints.extend(
+                        ["Left/Right tabs", "Space change", "Ctrl+D reset"].map(Cow::Borrowed),
+                    );
+                }
+                RowOpens::Act => {
+                    hints.push(Cow::Borrowed("Enter open"));
+                    hints.push(Cow::Borrowed("Left/Right tabs"));
+                }
+                RowOpens::Nothing | RowOpens::ProviderSettings => {
+                    hints.extend(
+                        ["Left/Right tabs", "Space change", "Ctrl+D reset"].map(Cow::Borrowed),
+                    );
+                }
             }
-            hints.extend(["Left/Right tabs", "Space change", "Ctrl+D reset"].map(Cow::Borrowed));
+            if lists_providers {
+                hints.extend(PROVIDERS_KEYS.map(Cow::Borrowed));
+            }
             "Esc close"
         }
     };
@@ -4387,6 +4880,9 @@ fn settings_footer(rows: &[SettingRow], provider: Option<&ProviderFocus>, width:
     }
     truncate_to_width(&hints.join(SETTINGS_HINT_GAP), width)
 }
+
+/// The keys the Providers tab adds, each a row at its foot too.
+const PROVIDERS_KEYS: [&str; 3] = ["b browse", "a add", "u updates"];
 
 /// What a wide settings panel lays out beneath and around its split: the box,
 /// the columns inside its border, the tab bar heading it, its rows, and the
@@ -4557,7 +5053,11 @@ fn settings_tab_bar(
 }
 
 fn render_onboarding(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
-    let server = OwnServer::of(state.settings(), &state.model_picker);
+    let server = OwnServer::of(
+        state.settings(),
+        &state.model_picker,
+        state.provider_inventory.latest(),
+    );
     let width = main.width.saturating_sub(4).min(76);
     // The box keeps one height from step to step, and grows past it only for
     // a step with more to draw — every Provider's fix beneath its row — as

@@ -493,6 +493,11 @@ impl RunLoop {
     /// the Application asks it, reading off the Application whatever the
     /// asking names that the transition does not.
     fn asks_for(&mut self, transition: ApplicationTransition, asks: &mut Vec<TuiAsk>) {
+        // What the surfaces presenting the Providers asked beside the
+        // transition goes out with it, whichever event it answered.
+        for ask in self.application.take_provider_asks() {
+            self.asks_for(ask, asks);
+        }
         use ApplicationTransition as Transition;
         let runtime = |request| Ask::Runtime(request);
         match transition {

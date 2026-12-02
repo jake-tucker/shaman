@@ -5,8 +5,10 @@
 //! with the one in force and the built-in default marked, and where it applies
 //! and what a Sidekick may do with it. A Provider's row stands for more than
 //! its Enablement, so on the Providers tab the pane accounts for the Provider
-//! instead: whether it is on, its own Settings at a glance, and the one among
-//! them focus picks out, in the same detail. A wide panel draws all of it in a
+//! instead: whether it is on, where it runs from and what it overrides, how it
+//! is started — its variables by their names alone, never a value — its own
+//! Settings and acts at a glance, and the one among them focus picks out, in
+//! the same detail. A wide panel draws all of it in a
 //! pane beside its rows; a narrow one keeps a headline above them instead.
 
 use std::{borrow::Cow, ops::Range};
@@ -28,7 +30,7 @@ use crate::{
 
 use super::{
     drawn_pane::DrawnPane,
-    settings_panel::{PanelFocus, ProviderFocus, RowList, SettingRow},
+    settings_panel::{FocusSubject, PanelFocus, ProviderFocus, RowList, SettingRow},
     slots::truncate_to_width,
 };
 
@@ -48,6 +50,16 @@ const DEFAULT_TAG_GAP: usize = 3;
 /// many columns as it has bytes.
 const APPLIES: &str = "Applies";
 const SIDEKICKS: &str = "Sidekicks";
+
+/// The labels of what a Provider's inventory tells of it.
+const PROVIDER_FACT_LABELS: [&str; 6] = [
+    "Source",
+    "Command",
+    "Env",
+    "Installed",
+    "Update",
+    "Checksum",
+];
 
 /// The columns standing a fact's value off the widest label.
 const FACT_GAP: usize = 2;
@@ -97,22 +109,38 @@ pub(super) struct DetailsPane<'a> {
 enum Account {
     Setting(SettingAccount),
     Provider(ProviderAccount),
+    Described(DescribedAccount),
 }
 
-/// What the pane says of a Provider: its name and whether it is on, its own
-/// Settings listed as the panel lists rows, and the one among them focus
-/// picks out, detailed as any Setting is.
+/// What the pane says of anything focus stands on that is no Setting of the
+/// schema: its name, its key where it has one, and what it does.
+struct DescribedAccount {
+    title: String,
+    key: Option<String>,
+    description: String,
+}
+
+/// What the pane picks out among a Provider's own items, in detail.
+enum Picked {
+    Setting(SettingAccount),
+    Described(DescribedAccount),
+}
+
+/// What the pane says of a Provider: its name and whether it is on, what its
+/// inventory tells of it, its own Settings and acts listed as the panel lists
+/// rows, and the one among them focus picks out, detailed as any Setting is.
 struct ProviderAccount {
-    name: &'static str,
-    enablement: &'static SettingDescriptor,
+    name: String,
+    enablement: String,
     enabled: bool,
+    facts: Vec<(&'static str, String)>,
     /// What a disabled Provider's pane says of it before its Settings.
     disabled: Option<String>,
     settings: Vec<SettingRow>,
     /// Whether the keys have stepped in onto those Settings, which is what
     /// the pane draws as focus.
     holds_keys: bool,
-    picked: Option<SettingAccount>,
+    picked: Option<Picked>,
 }
 
 /// What a pane drew, and where among its rows it listed a Provider's own
@@ -152,6 +180,8 @@ struct Lead<'a> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Tone {
+    /// What an act on a Provider came to, or what confirming one does.
+    Note,
     /// Something went wrong: Shaman's read of a Provider.
     Error,
     /// Something the reader would do well to fix.
@@ -195,13 +225,20 @@ impl<'a> DetailsPane<'a> {
     ) -> Self {
         let PanelFocus {
             error,
+            note,
             condition,
-            setting,
+            subject,
             pinned,
             provider,
             speaks_for,
         } = focus;
         let mut leads = Vec::new();
+        if let Some(note) = note {
+            leads.push(Lead {
+                text: note,
+                tone: Tone::Note,
+            });
+        }
         if let Some(condition) = condition {
             leads.push(Lead {
                 text: Cow::Borrowed(condition.message),
@@ -223,7 +260,7 @@ impl<'a> DetailsPane<'a> {
                     diagnostic
                         .key
                         .as_deref()
-                        .is_some_and(|key| speaks_for.contains(&key))
+                        .is_some_and(|key| speaks_for.iter().any(|spoken| spoken == key))
                 })
                 .map(|diagnostic| Lead {
                     text: Cow::Owned(format!(
@@ -234,9 +271,12 @@ impl<'a> DetailsPane<'a> {
                     tone: Tone::Warning,
                 }),
         );
-        let account = match provider {
-            Some(provider) => Account::Provider(ProviderAccount::new(provider, settings)),
-            None => Account::Setting(SettingAccount::new(setting, settings, pinned)),
+        let account = match (provider, subject) {
+            (Some(provider), _) => Account::Provider(ProviderAccount::new(provider, settings)),
+            (None, FocusSubject::Setting(setting)) => {
+                Account::Setting(SettingAccount::new(setting, settings, pinned))
+            }
+            (None, subject) => Account::Described(DescribedAccount::of(subject)),
         };
         Self {
             refusal: error,
@@ -293,6 +333,7 @@ impl<'a> DetailsPane<'a> {
         match &self.account {
             Account::Setting(account) => account.draw_heading(&mut drawn, width, theme),
             Account::Provider(account) => account.draw_heading(&mut drawn, width, theme),
+            Account::Described(account) => account.draw_heading(&mut drawn, width, theme),
         }
         if let Some(refusal) = self.refusal {
             drawn.blank();
@@ -305,6 +346,7 @@ impl<'a> DetailsPane<'a> {
                 drawn.blank();
             }
             let style = match lead.tone {
+                Tone::Note => theme.text.primary,
                 Tone::Error => theme.feedback.error,
                 Tone::Warning => theme.feedback.warning,
                 Tone::Fix => theme.text.primary,
@@ -313,6 +355,10 @@ impl<'a> DetailsPane<'a> {
         }
         let (listed, keep) = match &self.account {
             Account::Setting(account) => {
+                account.draw(&mut drawn, width, theme);
+                (None, 0..0)
+            }
+            Account::Described(account) => {
                 account.draw(&mut drawn, width, theme);
                 (None, 0..0)
             }
@@ -354,25 +400,31 @@ impl ProviderAccount {
             row,
             enablement,
             enabled,
+            facts,
             settings: rows,
             picked,
             holds_keys,
         } = provider;
         let picked_pinned = rows.iter().any(|row| row.selected && row.pinned);
         Self {
-            name: row.label,
-            enablement,
-            enabled,
             disabled: (!enabled).then(|| {
                 format!(
                     "Shaman leaves {} entirely alone until you enable it.",
                     row.label
                 )
             }),
+            name: row.label,
+            enablement,
+            enabled,
+            facts,
             settings: rows,
             holds_keys,
-            picked: picked
-                .map(|descriptor| SettingAccount::new(descriptor, settings, picked_pinned)),
+            picked: picked.map(|subject| match subject {
+                FocusSubject::Setting(descriptor) => {
+                    Picked::Setting(SettingAccount::new(descriptor, settings, picked_pinned))
+                }
+                subject => Picked::Described(DescribedAccount::of(subject)),
+            }),
         }
     }
 
@@ -383,7 +435,7 @@ impl ProviderAccount {
     fn draw_heading(&self, drawn: &mut DrawnPane<'_>, width: u16, theme: &Theme) {
         let state = if self.enabled { "enabled" } else { "disabled" };
         let name = truncate_to_width(
-            self.name,
+            &self.name,
             usize::from(width).saturating_sub(state.width() + 1),
         );
         let gap = usize::from(width).saturating_sub(name.width() + state.width());
@@ -397,7 +449,7 @@ impl ProviderAccount {
             Span::raw(" ".repeat(gap)),
             Span::styled(state, theme.text.subdued),
         ]));
-        drawn.line(self.enablement.key, width, theme.text.subdued);
+        drawn.line(&self.enablement, width, theme.text.subdued);
     }
 
     /// What a disabled Provider is left as, then its own Settings, each on a
@@ -419,6 +471,14 @@ impl ProviderAccount {
             drawn.blank();
             drawn.wrap(disabled, "", width, theme.text.subdued);
         }
+        if !self.facts.is_empty() {
+            drawn.blank();
+            let indent = blanks(widest(&PROVIDER_FACT_LABELS) + FACT_GAP);
+            for (label, value) in &self.facts {
+                let label = format!("{label:<0$}", indent.len());
+                drawn.wrap_labelled(&label, value, indent, width, theme.text.primary);
+            }
+        }
         drawn.blank();
         let first = drawn.lines.len();
         drawn.lines.extend(
@@ -430,16 +490,63 @@ impl ProviderAccount {
         // Whether the picked Setting's value is a pin is already its row's
         // mark, so its detail goes straight from its values to where it
         // applies.
-        if let Some(picked) = &self.picked {
-            space(drawn);
-            drawn.line(picked.descriptor.key, width, theme.text.subdued);
-            drawn.wrap(picked.descriptor.description, "", width, theme.text.primary);
-            space(drawn);
-            picked.draw_values(drawn, width, theme);
-            space(drawn);
-            picked.draw_reach(drawn, width, theme);
+        match &self.picked {
+            Some(Picked::Setting(picked)) => {
+                space(drawn);
+                drawn.line(picked.descriptor.key, width, theme.text.subdued);
+                drawn.wrap(picked.descriptor.description, "", width, theme.text.primary);
+                space(drawn);
+                picked.draw_values(drawn, width, theme);
+                space(drawn);
+                picked.draw_reach(drawn, width, theme);
+            }
+            Some(Picked::Described(picked)) => {
+                space(drawn);
+                if let Some(key) = &picked.key {
+                    drawn.line(key, width, theme.text.subdued);
+                }
+                drawn.wrap(&picked.description, "", width, theme.text.primary);
+            }
+            None => {}
         }
         listed
+    }
+}
+
+impl DescribedAccount {
+    fn of(subject: FocusSubject) -> Self {
+        match subject {
+            FocusSubject::Setting(descriptor) => Self {
+                title: descriptor.label.to_owned(),
+                key: Some(descriptor.key.to_owned()),
+                description: descriptor.description.to_owned(),
+            },
+            FocusSubject::Described {
+                title,
+                key,
+                description,
+            } => Self {
+                title,
+                key,
+                description: description.into_owned(),
+            },
+        }
+    }
+
+    fn draw_heading(&self, drawn: &mut DrawnPane<'_>, width: u16, theme: &Theme) {
+        drawn.line(
+            &self.title,
+            width,
+            theme.text.primary.add_modifier(Modifier::BOLD),
+        );
+        if let Some(key) = &self.key {
+            drawn.line(key, width, theme.text.subdued);
+        }
+    }
+
+    fn draw<'a>(&'a self, drawn: &mut DrawnPane<'a>, width: u16, theme: &Theme) {
+        drawn.blank();
+        drawn.wrap(&self.description, "", width, theme.text.primary);
     }
 }
 

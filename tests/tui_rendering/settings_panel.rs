@@ -3163,8 +3163,8 @@ fn each_provider_row_ends_on_its_condition_in_the_value_column() {
         .collect::<Vec<_>>();
     assert_eq!(
         listed.len(),
-        3,
-        "one row per built-in provider and nothing else: {rows:#?}"
+        6,
+        "one row per native provider and the three ways to add more: {rows:#?}"
     );
     assert_eq!(shown(&application, "Codex"), "disabled ●");
     assert_eq!(
@@ -3266,7 +3266,8 @@ fn a_wide_panel_accounts_for_the_focused_provider_and_its_own_settings() {
     let footer = rendered_application_rows_at(&application, WIDE.0, WIDE.1).join("\n");
     assert!(
         footer.contains(
-            "Space disable · Enter Codex's settings · Left/Right tabs · Ctrl+D reset · Esc close"
+            "Space disable · Enter Codex's settings · Left/Right tabs · Ctrl+D reset · b browse · \
+             a add · u updates · Esc close"
         ),
         "{footer}"
     );

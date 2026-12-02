@@ -13,6 +13,11 @@
 //! A list whose entries name directories on the Server is also edited by
 //! browsing: a directory chosen in the Directory Browser stands in the focused
 //! entry's place, or, chosen from the row past the last entry, is added there.
+//!
+//! A form editing a list as one part of a draft of its own — the manual ACP
+//! form's arguments and environment — opens the editor on that list alone,
+//! with no Setting behind it: it reads the entries back when it saves the
+//! whole draft, and says which entry it refuses through the editor.
 
 use ratatui::{layout::Position, text::Line};
 use unicode_width::UnicodeWidthStr;
@@ -31,7 +36,7 @@ use super::{
 /// An open list editor and the draft it holds.
 #[derive(Clone, Debug)]
 pub(super) struct ListEditor {
-    choice: TextListSettingChoice,
+    source: ListSource,
     entries: Vec<String>,
     /// The row typing lands on: an entry, or the row past the last of them,
     /// where a new entry is added.
@@ -64,6 +69,17 @@ pub(super) struct ListEditorView<'a> {
     pub(super) window: &'a ListWindow,
     /// Where a frame drew each row, by its place, for a host that records it.
     pub(super) targets: &'a PointerTargets<usize>,
+}
+
+/// What a list editor edits: a Setting holding a list, or a list that is one
+/// part of a form's draft.
+#[derive(Clone, Copy, Debug)]
+enum ListSource {
+    Setting(TextListSettingChoice),
+    Draft {
+        label: &'static str,
+        placeholder: &'static str,
+    },
 }
 
 impl ListEditorView<'_> {
@@ -122,7 +138,7 @@ impl ListEditor {
         let window = ListWindow::default();
         window.open();
         Self {
-            choice,
+            source: ListSource::Setting(choice),
             entries: choice.seed(settings),
             focus: 0,
             error: None,
@@ -131,19 +147,63 @@ impl ListEditor {
         }
     }
 
+    /// Opens on `entries`, one part of a form's draft that no Setting holds,
+    /// focused on the first row.
+    pub(super) fn draft(
+        label: &'static str,
+        placeholder: &'static str,
+        entries: Vec<String>,
+    ) -> Self {
+        let window = ListWindow::default();
+        window.open();
+        Self {
+            source: ListSource::Draft { label, placeholder },
+            entries,
+            focus: 0,
+            error: None,
+            window,
+            targets: PointerTargets::default(),
+        }
+    }
+
+    /// The entries the draft holds, a row emptied among them.
+    pub(super) fn entries(&self) -> &[String] {
+        &self.entries
+    }
+
+    /// Moves focus onto the entry at `row` and says why it is refused, as a
+    /// form judging the whole draft does.
+    pub(super) fn refuse(&mut self, row: usize, reason: String) {
+        self.focus = row.min(self.entries.len());
+        self.window.reveal();
+        self.error = Some(reason);
+    }
+
+    /// Takes away whatever was said of the draft.
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
     /// Takes the entries in force as the draft once more, for a draft no one
     /// has edited that follows what the Setting holds; focus stays on its
     /// row where the list still reaches it.
     pub(super) fn follow(&mut self, settings: &EffectiveSettings) {
-        self.entries = self.choice.seed(settings);
+        let ListSource::Setting(choice) = self.source else {
+            return;
+        };
+        self.entries = choice.seed(settings);
         self.focus = self.focus.min(self.entries.len());
         self.error = None;
     }
 
     pub(super) fn view(&self) -> ListEditorView<'_> {
+        let (label, placeholder) = match self.source {
+            ListSource::Setting(choice) => (choice.label(), choice.placeholder()),
+            ListSource::Draft { label, placeholder } => (label, placeholder),
+        };
         ListEditorView {
-            label: self.choice.label(),
-            placeholder: self.choice.placeholder(),
+            label,
+            placeholder,
             names_directories: self.names_directories(),
             entries: &self.entries,
             focus: self.focus,
@@ -172,7 +232,10 @@ impl ListEditor {
     /// Whether each entry names a directory, which the Directory Browser
     /// may choose.
     pub(super) fn names_directories(&self) -> bool {
-        self.choice.names_directories()
+        match self.source {
+            ListSource::Setting(choice) => choice.names_directories(),
+            ListSource::Draft { .. } => false,
+        }
     }
 
     /// Puts the directory the reader chose in the Directory Browser in the
@@ -256,16 +319,22 @@ impl ListEditor {
     /// Whether the draft holds just the entries `settings` hold, so saving
     /// it would change nothing.
     pub(super) fn holds(&self, settings: &EffectiveSettings) -> bool {
+        let ListSource::Setting(choice) = self.source else {
+            return false;
+        };
         self.entries
             .iter()
             .filter(|entry| !entry.is_empty())
-            .eq(self.choice.seed(settings).iter())
+            .eq(choice.seed(settings).iter())
     }
 
     /// The one mutation pinning every entry the draft holds, or nothing where
     /// the Setting refuses one of them — in which case focus moves to that
-    /// entry and the editor says why.
+    /// entry and the editor says why. A form's list is saved with the form.
     pub(super) fn save(&mut self) -> Option<SettingMutation> {
+        let ListSource::Setting(choice) = self.source else {
+            return None;
+        };
         let kept = self
             .entries
             .iter()
@@ -273,7 +342,7 @@ impl ListEditor {
             .filter(|(_, entry)| !entry.is_empty())
             .collect::<Vec<_>>();
         let list = kept.iter().map(|(_, entry)| (*entry).clone()).collect();
-        match self.choice.accept(list) {
+        match choice.accept(list) {
             Ok(mutation) => Some(mutation),
             Err(refused) => {
                 self.focus = kept[refused.index].0;

@@ -1,0 +1,428 @@
+//! The ACP Registry browser: a searchable list of what the ACP Registry
+//! offers, opened over the settings panel's Providers tab and over
+//! Onboarding's Providers step alike, beside a pane detailing the entry
+//! focus stands on where the box is wide enough.
+//!
+//! It lists the entries that run on this machine first, badged where one is
+//! installed already, and those that do not dimmed at the foot. Each entry
+//! installs through its default channel unless the reader cycles to another
+//! it offers. A quarantined entry installs only once the reader confirms it,
+//! and one whose download publishes no checksum says so, without standing
+//! in the way. A catalog read while the ACP Registry could not be reached is
+//! offered as what was read last, under a banner saying how old it is.
+//!
+//! An install runs on the Server however long its download takes, and the
+//! browser goes on answering meanwhile: each entry being installed wears a
+//! Spinner of its own, and closing the browser leaves the Server to finish.
+//! An install begun from Onboarding that lands closes the browser, returning
+//! the reader to the step with the new Provider on.
+
+use crate::protocol::{AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry};
+
+use shaman_client_model::provider_management::{RegistryBadge, browse, next_channel};
+
+use super::{
+    list_window::ListWindow,
+    provider_management::{ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest},
+};
+
+/// Which surface opened the browser, which is where it returns the reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BrowserOpening {
+    Settings,
+    Onboarding,
+}
+
+/// The browser, open or not, and the installs it began, which outlive it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RegistryBrowser {
+    opening: Option<BrowserOpening>,
+    query: String,
+    /// The catalog last read, kept while a refresh is out so the list stays.
+    catalog: Option<RegistryCatalog>,
+    /// The read awaited, and whether it reads the ACP Registry afresh.
+    reading: Option<(ProviderRequest, bool)>,
+    /// Why the newest read failed.
+    failure: Option<String>,
+    /// The entry focus stands on, among those listed for the query.
+    focus: usize,
+    window: ListWindow,
+    /// The channel the reader cycled each entry to, where not its default.
+    channels: Vec<(ProviderId, AcpChannel)>,
+    /// The quarantined entry whose install the reader asked for once, which
+    /// asking again confirms.
+    confirming: Option<ProviderId>,
+    /// What the newest key said that did nothing, such as an entry this
+    /// machine cannot run.
+    said: Option<String>,
+    installs: Vec<Install>,
+}
+
+/// One install or update the browser asked for.
+#[derive(Clone, Debug)]
+struct Install {
+    request: ProviderRequest,
+    provider: ProviderId,
+    state: InstallState,
+}
+
+/// Where one install stands.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InstallState {
+    Installing,
+    /// Installed, at this version, its checksum checked or not.
+    Installed {
+        version: String,
+        checksum_unverified: bool,
+    },
+    Failed(String),
+}
+
+/// What asking to install the focused entry came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum InstallAsked {
+    /// Ask the Server to act on the entry under this request.
+    Ask {
+        request: ProviderRequest,
+        provider: ProviderId,
+        ask: ProviderAsk,
+    },
+    /// Nothing is asked yet: the reader must confirm, or the key does nothing.
+    Nothing,
+}
+
+/// What the browser offers of the catalog, as a frame draws it.
+pub(super) struct BrowserView<'a> {
+    pub(super) query: &'a str,
+    pub(super) entries: Vec<EntryView<'a>>,
+    /// Where focus stands among `entries`.
+    pub(super) focus: Option<usize>,
+    pub(super) window: &'a ListWindow,
+    pub(super) banner: Option<Banner<'a>>,
+    pub(super) said: Option<&'a str>,
+}
+
+/// What the browser says above its list of how it read the catalog.
+pub(super) enum Banner<'a> {
+    Reading,
+    /// What it offers was read when the ACP Registry was last reached, at
+    /// `fetched_at_millis`.
+    Offline {
+        fetched_at_millis: u64,
+    },
+    /// It could read nothing at all.
+    Failed(&'a str),
+    /// A refresh failed; what was read before is still offered.
+    RefreshFailed(&'a str),
+}
+
+/// One entry as a frame draws it.
+pub(super) struct EntryView<'a> {
+    pub(super) entry: &'a RegistryCatalogEntry,
+    pub(super) badge: Option<RegistryBadge>,
+    /// The channel an install goes through.
+    pub(super) channel: Option<AcpChannel>,
+    pub(super) install: Option<&'a InstallState>,
+    /// Whether the reader asked once to install it while quarantined.
+    pub(super) confirming: bool,
+}
+
+impl EntryView<'_> {
+    /// Whether its download goes unchecked through the channel chosen: a
+    /// `binary` build publishing no checksum. A package a toolchain fetches is
+    /// that toolchain's to check.
+    pub(super) fn checksum_unverified(&self) -> bool {
+        self.channel == Some(AcpChannel::Binary) && self.entry.checksum_published == Some(false)
+    }
+}
+
+impl RegistryBrowser {
+    /// Opens the browser over `opening`, its search empty and focus on the
+    /// first entry, reading the catalog: what the Server read within the last
+    /// few minutes, else afresh. Installs still running stay as they are.
+    pub(super) fn open(&mut self, opening: BrowserOpening) -> ProviderRequest {
+        self.opening = Some(opening);
+        self.query.clear();
+        self.focus = 0;
+        self.window = ListWindow::default();
+        self.window.open();
+        self.channels.clear();
+        self.confirming = None;
+        self.said = None;
+        self.failure = None;
+        self.read(false)
+    }
+
+    pub(super) fn close(&mut self) {
+        self.opening = None;
+        self.reading = None;
+        self.confirming = None;
+        self.said = None;
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.opening.is_some()
+    }
+
+    pub(super) fn opening(&self) -> Option<BrowserOpening> {
+        self.opening
+    }
+
+    /// Reads the catalog afresh from the ACP Registry, as Refresh and Retry
+    /// ask, answering the request it is read under.
+    pub(super) fn refresh(&mut self) -> Option<ProviderRequest> {
+        self.is_open().then(|| {
+            self.said = None;
+            self.read(true)
+        })
+    }
+
+    fn read(&mut self, refresh: bool) -> ProviderRequest {
+        let request = ProviderRequest::new();
+        self.reading = Some((request, refresh));
+        request
+    }
+
+    /// Takes what the read `request` found, where it is the one awaited.
+    pub(super) fn adopt_catalog(
+        &mut self,
+        request: ProviderRequest,
+        result: Result<RegistryCatalog, ProviderFailure>,
+    ) {
+        if self.reading.map(|(awaited, _)| awaited) != Some(request) {
+            return;
+        }
+        self.reading = None;
+        match result {
+            Ok(catalog) => {
+                self.catalog = Some(catalog);
+                self.failure = None;
+            }
+            Err(failure) => self.failure = Some(failure.message),
+        }
+    }
+
+    /// Searches for `text` typed after what is searched for already.
+    pub(super) fn insert(&mut self, text: &str) {
+        let text = text.replace(['\r', '\n'], "");
+        if text.is_empty() {
+            return;
+        }
+        self.query.push_str(&text);
+        self.searched();
+    }
+
+    pub(super) fn delete_backward(&mut self) {
+        if self.query.pop().is_some() {
+            self.searched();
+        }
+    }
+
+    fn searched(&mut self) {
+        self.focus = 0;
+        self.confirming = None;
+        self.said = None;
+        self.window.reveal();
+    }
+
+    pub(super) fn select_previous(&mut self) {
+        self.move_focus(-1);
+    }
+
+    pub(super) fn select_next(&mut self) {
+        self.move_focus(1);
+    }
+
+    fn move_focus(&mut self, distance: isize) {
+        let listed = self.listed().len();
+        if listed == 0 {
+            return;
+        }
+        self.focus =
+            (self.focus.min(listed - 1) as isize + distance).rem_euclid(listed as isize) as usize;
+        self.confirming = None;
+        self.said = None;
+        self.window.reveal();
+    }
+
+    /// Cycles the focused entry to the next channel it offers, wrapping.
+    pub(super) fn cycle_channel(&mut self) {
+        let Some(entry) = self.focused() else {
+            return;
+        };
+        if entry.available_channels.len() < 2 {
+            return;
+        }
+        let id = entry.id.clone();
+        let Some(next) = next_channel(entry, self.channel_of(entry)) else {
+            return;
+        };
+        self.channels.retain(|(provider, _)| *provider != id);
+        self.channels.push((id, next));
+        self.confirming = None;
+        self.said = None;
+    }
+
+    /// Asks to install the focused entry, or to update it where an update is
+    /// available. A quarantined entry needs asking twice; one this machine
+    /// cannot run, one installing already, and one up to date ask nothing.
+    pub(super) fn install(&mut self) -> InstallAsked {
+        let Some(entry) = self.focused() else {
+            return InstallAsked::Nothing;
+        };
+        let provider = entry.id.clone();
+        if !entry.platform_supported {
+            self.said = Some(format!("{} is not available for this platform", entry.name));
+            return InstallAsked::Nothing;
+        }
+        if self.install_of(&provider) == Some(&InstallState::Installing) {
+            return InstallAsked::Nothing;
+        }
+        let ask = match RegistryBadge::of(entry) {
+            Some(RegistryBadge::Installed) => {
+                self.said = Some(format!("{} is installed and up to date", entry.name));
+                return InstallAsked::Nothing;
+            }
+            Some(RegistryBadge::UpdateAvailable) => ProviderAsk::Update,
+            None => {
+                let channel = self.channel_of(entry);
+                ProviderAsk::Install {
+                    channel: channel.filter(|channel| Some(*channel) != entry.default_channel),
+                }
+            }
+        };
+        if entry.quarantine_reason.is_some() && self.confirming.as_ref() != Some(&provider) {
+            self.confirming = Some(provider);
+            self.said = None;
+            return InstallAsked::Nothing;
+        }
+        self.confirming = None;
+        self.said = None;
+        let request = ProviderRequest::new();
+        self.installs.retain(|install| install.provider != provider);
+        self.installs.push(Install {
+            request,
+            provider: provider.clone(),
+            state: InstallState::Installing,
+        });
+        InstallAsked::Ask {
+            request,
+            provider,
+            ask,
+        }
+    }
+
+    /// Takes what the Server made of the act `request`, where the browser
+    /// asked it, answering whether it was an install that landed while the
+    /// browser stood over Onboarding — which closes it, the reader's errand
+    /// there done.
+    pub(super) fn settle(
+        &mut self,
+        request: ProviderRequest,
+        result: &Result<ProviderManaged, ProviderFailure>,
+    ) -> Option<Settled> {
+        let install = self
+            .installs
+            .iter_mut()
+            .find(|install| install.request == request)?;
+        install.state = match result {
+            Ok(ProviderManaged::Installed(installed)) => InstallState::Installed {
+                version: installed.version.clone(),
+                checksum_unverified: installed.checksum_verified == Some(false),
+            },
+            Ok(ProviderManaged::Updated(update)) => InstallState::Installed {
+                version: update.install.version.clone(),
+                checksum_unverified: update.install.checksum_verified == Some(false),
+            },
+            Ok(_) => return None,
+            Err(failure) => InstallState::Failed(failure.message.clone()),
+        };
+        let landed = matches!(install.state, InstallState::Installed { .. });
+        Some(Settled {
+            landed,
+            returns_to_onboarding: landed && self.opening == Some(BrowserOpening::Onboarding),
+        })
+    }
+
+    /// The browser as a frame draws it.
+    pub(super) fn view(&self) -> BrowserView<'_> {
+        let listed = self.listed();
+        let focus = (!listed.is_empty()).then(|| self.focus.min(listed.len() - 1));
+        let entries = listed
+            .into_iter()
+            .map(|entry| EntryView {
+                entry,
+                badge: RegistryBadge::of(entry),
+                channel: self.channel_of(entry),
+                install: self.install_of(&entry.id),
+                confirming: self.confirming.as_ref() == Some(&entry.id),
+            })
+            .collect();
+        let banner = match (&self.catalog, &self.failure, self.reading) {
+            (None, _, Some(_)) => Some(Banner::Reading),
+            (None, Some(failure), None) => Some(Banner::Failed(failure)),
+            (Some(_), Some(failure), None) => Some(Banner::RefreshFailed(failure)),
+            (Some(catalog), _, _) if catalog.stale => Some(Banner::Offline {
+                fetched_at_millis: catalog.fetched_at_millis,
+            }),
+            _ => None,
+        };
+        BrowserView {
+            query: &self.query,
+            entries,
+            focus,
+            window: &self.window,
+            banner,
+            said: self.said.as_deref(),
+        }
+    }
+
+    /// Whether some install is still running, which keeps the Spinner going.
+    pub(super) fn is_installing(&self) -> bool {
+        self.is_open()
+            && self
+                .installs
+                .iter()
+                .any(|install| install.state == InstallState::Installing)
+    }
+
+    /// The entries listed for the query, in listing order.
+    fn listed(&self) -> Vec<&RegistryCatalogEntry> {
+        self.catalog
+            .as_ref()
+            .map(|catalog| browse(catalog, &self.query))
+            .unwrap_or_default()
+    }
+
+    fn focused(&self) -> Option<&RegistryCatalogEntry> {
+        let listed = self.listed();
+        let focus = self.focus.min(listed.len().checked_sub(1)?);
+        listed.get(focus).copied()
+    }
+
+    /// The channel an install of `entry` goes through: the one the reader
+    /// cycled to, else its default.
+    fn channel_of(&self, entry: &RegistryCatalogEntry) -> Option<AcpChannel> {
+        self.channels
+            .iter()
+            .find(|(provider, _)| *provider == entry.id)
+            .map(|(_, channel)| *channel)
+            .or(entry.default_channel)
+    }
+
+    fn install_of(&self, provider: &ProviderId) -> Option<&InstallState> {
+        self.installs
+            .iter()
+            .find(|install| install.provider == *provider)
+            .map(|install| &install.state)
+    }
+}
+
+/// What an act the browser asked came to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Settled {
+    /// Whether it installed or updated the Provider.
+    pub(super) landed: bool,
+    /// Whether that closes the browser, having stood over Onboarding.
+    pub(super) returns_to_onboarding: bool,
+}

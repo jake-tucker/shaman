@@ -112,7 +112,9 @@ impl<'a> RowList<'a> {
             .rows
             .iter()
             .map(|row| {
-                let marker = if row.selected && self.holds_keys {
+                let marker = if row.value == RowValue::Heading {
+                    ""
+                } else if row.selected && self.holds_keys {
                     FOCUS
                 } else {
                     UNFOCUSED
@@ -156,6 +158,9 @@ impl<'a> RowList<'a> {
                 .take(shown.len())
                 .map(|(row, (name, value))| {
                     let style = match (row.selected, self.holds_keys, &row.value) {
+                        (_, _, RowValue::Heading) => {
+                            theme.text.subdued.add_modifier(Modifier::BOLD)
+                        }
                         (true, true, _) => theme.selection.focused,
                         (true, false, _) => theme.selection.unfocused,
                         (false, _, RowValue::ProviderDisabled) => theme.text.subdued,
@@ -178,10 +183,11 @@ impl<'a> RowList<'a> {
     /// What a row is called: its Setting's label, or the Provider it stands
     /// for, with that Provider's icon where the reader has icons on.
     fn label(&self, row: &SettingRow) -> String {
-        row.provider.map_or_else(
-            || row.label.to_owned(),
-            // Its rows are the Native Providers', each with a glyph of its own.
-            |provider| provider_label(self.show_icons, provider, None, row.label),
+        row.provider.as_ref().map_or_else(
+            || row.label.clone(),
+            // A Native Provider wears a glyph of its own, an ACP Provider the
+            // one every ACP Provider shares.
+            |(provider, kind)| provider_label(self.show_icons, provider, *kind, &row.label),
         )
     }
 
@@ -194,6 +200,11 @@ impl<'a> RowList<'a> {
     fn value<'r>(&self, row: &'r SettingRow) -> Cow<'r, str> {
         match (&row.value, &row.availability) {
             (RowValue::Choice(value), _) => Cow::Borrowed(value),
+            (RowValue::Heading, _) => Cow::Borrowed(""),
+            (RowValue::Act(_), RowAvailability::Reading) => {
+                Cow::Owned(spinner::frame(self.spinner_frame / 3).to_owned())
+            }
+            (RowValue::Act(value), _) => Cow::Borrowed(value),
             (RowValue::ProviderDisabled, _) => Cow::Borrowed("disabled"),
             (RowValue::ProviderEnabled, RowAvailability::Quiet) => Cow::Borrowed(""),
             (RowValue::ProviderEnabled, RowAvailability::Reading) => {

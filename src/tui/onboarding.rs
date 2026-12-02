@@ -30,13 +30,15 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use shaman_client_model::provider_management::{GroupedProviders, ProviderGroup};
+
 use crate::{
     protocol::{
-        AgentSelection, DerivationErrand, EffectiveSettings, ModelDescriptor, ModelId, Outlook,
-        ProviderCatalogStatus, ProviderId, ProviderUnavailability, SettingMutation,
+        AcpProviderPin, AgentSelection, DerivationErrand, EffectiveSettings, ModelDescriptor,
+        ModelId, NATIVE_PROVIDER_IDS, Outlook, ProviderCatalogStatus, ProviderId,
+        ProviderInventory, ProviderKind, ProviderSource, ProviderUnavailability, SettingMutation,
         settings::{WORKSPACE_ROOTS_LIST, provider_enablement},
     },
-    provider::{BuiltInProvider, built_in_providers},
     theme::Theme,
 };
 
@@ -152,7 +154,8 @@ pub(super) enum Advance {
 }
 
 /// What the flow reads of the Client's own Server, of which it keeps no copy:
-/// the Settings in force there and the Model Catalog last heard from it.
+/// the Settings in force there, the Model Catalog last heard from it, and the
+/// inventory of the Providers it hosts, as last told.
 /// Onboarding is that Server's whichever Outlook is turned, so the catalog is
 /// the Local Outlook's.
 #[derive(Clone, Copy, Debug)]
@@ -164,17 +167,96 @@ pub(super) struct OwnServer<'a> {
     /// How many catalogs that Server has pushed, which a re-check asked of it
     /// now is answered against.
     pushes: u64,
+    inventory: Option<&'a ProviderInventory>,
 }
 
 impl<'a> OwnServer<'a> {
-    pub(super) fn of(settings: &'a EffectiveSettings, model_picker: &'a ModelPicker) -> Self {
+    pub(super) fn of(
+        settings: &'a EffectiveSettings,
+        model_picker: &'a ModelPicker,
+        inventory: Option<&'a ProviderInventory>,
+    ) -> Self {
         Self {
             settings,
             catalog: model_picker.catalog_statuses(&Outlook::Local),
             providers: model_picker.catalog_of(&Outlook::Local),
             pushes: model_picker.pushes(&Outlook::Local),
+            inventory,
         }
     }
+}
+
+/// A Provider as the Providers step lists it.
+#[derive(Clone, Debug)]
+struct StepProvider {
+    id: ProviderId,
+    name: String,
+    source: ProviderSource,
+    group: ProviderGroup,
+}
+
+impl StepProvider {
+    fn enabled(&self, settings: &EffectiveSettings) -> bool {
+        settings.provider_enabled(&self.id, self.source)
+    }
+
+    /// The edit turning it off where it is on and on where it is off.
+    fn toggle(&self, settings: &EffectiveSettings) -> Option<SettingMutation> {
+        if self.id.is_native() {
+            Some(
+                provider_enablement(&self.id)?
+                    .next_choice(settings)?
+                    .mutation(),
+            )
+        } else {
+            Some(SettingMutation::ProviderAcp {
+                provider: self.id.clone(),
+                pin: AcpProviderPin::Enabled(Some(!self.enabled(settings))),
+            })
+        }
+    }
+}
+
+/// The Providers the step lists, in listing order: every Native Provider
+/// whose Enablement the schema defines, as on the settings panel, then every
+/// ACP Provider the reader has set up by ID, then those only found on this
+/// machine.
+fn step_providers(inventory: Option<&ProviderInventory>) -> Vec<StepProvider> {
+    let native = |id: &str| {
+        let id = ProviderId::new(id);
+        let entry = inventory.and_then(|inventory| inventory.entry(&id));
+        StepProvider {
+            name: entry.map_or_else(
+                || shaman_client_model::providers::name_without_catalog(&id).to_owned(),
+                |entry| entry.display_name.clone(),
+            ),
+            id,
+            source: ProviderSource::Native,
+            group: ProviderGroup::Configured,
+        }
+    };
+    let mut providers = NATIVE_PROVIDER_IDS
+        .iter()
+        .filter(|id| provider_enablement(&ProviderId::new(**id)).is_some())
+        .map(|id| native(id))
+        .collect::<Vec<_>>();
+    if let Some(inventory) = inventory {
+        let grouped = GroupedProviders::of(inventory);
+        providers.extend(
+            grouped
+                .configured
+                .into_iter()
+                .chain(grouped.detected)
+                .filter(|entry| entry.kind != ProviderKind::Native && !entry.id.is_native())
+                .map(|entry| StepProvider {
+                    id: entry.id.clone(),
+                    name: entry.display_name.clone(),
+                    source: entry.source,
+                    group: ProviderGroup::of(entry),
+                }),
+        );
+    }
+    providers
 }
 
 /// What the Client heard of its own Server, which the flow follows.
@@ -331,13 +413,18 @@ impl Saving {
     }
 }
 
-/// The Providers step: one row for each built-in Provider, in their fixed
-/// order, ticked by its Enablement and beside its Availability, and a Confirm
-/// row at the foot. Space or Enter writes the Enablement of the Provider under
-/// the cursor at once, and the step draws only what the Server answers, so a
-/// row is never ticked that the Config Document does not say is. From the
-/// Confirm row they pass the step, which is passed only while some Provider
-/// is enabled and not found unavailable.
+/// The Providers step: one row for each Native Provider, in their fixed
+/// order, then each ACP Provider the reader has set up, then — beneath a
+/// heading of their own — those Shaman only found on this machine, each
+/// ticked by its Enablement and beside its Availability; then a row opening
+/// the ACP Registry browser, and a Confirm row at the foot. Space or Enter
+/// writes the Enablement of the Provider under the cursor at once, and the
+/// step draws only what the Server answers, so a row is never ticked that the
+/// Config Document does not say is. From the Confirm row they pass the step,
+/// which is passed only while some Provider is enabled and not found
+/// unavailable, whichever kind it is — so a reader with no Native Provider
+/// passes it on an ACP Provider alone. An install from the browser that lands
+/// brings the reader back here with the new Provider on.
 ///
 /// A screen too short for every row with what goes beneath it shows them
 /// through a window that follows the cursor, so the Provider Space would
@@ -369,16 +456,21 @@ struct ProvidersStep {
     toggles: Vec<Toggle>,
     /// The Provider whose toggle the Server refused newest, and why it never
     /// landed, said until that Provider's next toggle lands.
-    refusal: Option<(&'static ProviderId, String)>,
+    refusal: Option<(ProviderId, String)>,
+    /// The inventory of the Providers the Client's own Server hosts, as last
+    /// told, which the rows list.
+    inventory: Option<ProviderInventory>,
 }
 
 /// One Provider's Enablement, sent under `request` and not yet settled.
 #[derive(Clone, Debug)]
 struct Toggle {
     request: SettingRequest,
-    provider: &'static ProviderId,
+    provider: ProviderId,
+    /// Where the Provider runs from, which its Enablement's default follows.
+    source: ProviderSource,
     /// The Provider's name as the reader reads it.
-    name: &'static str,
+    name: String,
     /// Whether it turns the Provider on rather than off.
     enabling: bool,
     /// Whether the Server has said it landed, after which it waits only on
@@ -422,6 +514,9 @@ impl ProvidersStep {
             (KeyCode::Char(' ') | KeyCode::Enter, KeyModifiers::NONE) if self.confirming() => {
                 SemanticCommandId::OnboardingNext
             }
+            (KeyCode::Char(' ') | KeyCode::Enter, KeyModifiers::NONE) if self.installing() => {
+                SemanticCommandId::OnboardingProvidersBrowseRegistry
+            }
             (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
                 SemanticCommandId::OnboardingProvidersPrevious
             }
@@ -439,24 +534,29 @@ impl ProvidersStep {
         Some(CommandId::InvokeSemantic(command))
     }
 
-    /// The Providers the step lists. A Provider whose Enablement the schema
-    /// does not define has no row, as on the settings panel, because the row
-    /// is that Setting's surface.
-    fn providers() -> impl Iterator<Item = &'static BuiltInProvider> {
-        built_in_providers()
-            .iter()
-            .filter(|provider| provider_enablement(&provider.id).is_some())
+    /// What the row opening the ACP Registry browser reads.
+    const INSTALL: &'static str = "Install from ACP registry…";
+
+    /// The Providers the step lists.
+    fn providers(&self) -> Vec<StepProvider> {
+        step_providers(self.inventory.as_ref())
     }
 
-    /// Whether the cursor stands on the Confirm row, past every Provider's.
+    /// Whether the cursor stands on the row opening the ACP Registry
+    /// browser, past every Provider's.
+    fn installing(&self) -> bool {
+        self.cursor == self.providers().len()
+    }
+
+    /// Whether the cursor stands on the Confirm row, past every other.
     fn confirming(&self) -> bool {
-        self.cursor == Self::providers().count()
+        self.cursor == self.providers().len() + 1
     }
 
-    /// Moves the cursor `distance` rows, the Confirm row among them,
-    /// wrapping past either end.
+    /// Moves the cursor `distance` rows, the install and Confirm rows among
+    /// them, wrapping past either end.
     fn move_cursor(&mut self, distance: isize) {
-        let rows = Self::providers().count() + 1;
+        let rows = self.providers().len() + 2;
         self.cursor = (self.cursor as isize + distance).rem_euclid(rows as isize) as usize;
         self.window.reveal();
     }
@@ -483,27 +583,22 @@ impl ProvidersStep {
         if !self.cursor_seen() {
             return None;
         }
-        let provider = Self::providers().nth(self.cursor)?;
+        let provider = self.providers().into_iter().nth(self.cursor)?;
         if self
             .toggling(&provider.id)
             .is_some_and(|toggle| !toggle.answered)
         {
             return None;
         }
-        let mutation = provider_enablement(&provider.id)?
-            .next_choice(settings)?
-            .mutation();
+        let mutation = provider.toggle(settings)?;
         let request = SettingRequest::new();
-        self.toggles
-            .retain(|toggle| toggle.provider != &provider.id);
+        self.toggles.retain(|toggle| toggle.provider != provider.id);
         self.toggles.push(Toggle {
             request,
-            provider: &provider.id,
-            name: &provider.display_name,
-            enabling: !settings.provider_enabled(
-                &provider.id,
-                crate::protocol::ProviderSource::of_catalogued(&provider.id),
-            ),
+            enabling: !provider.enabled(settings),
+            provider: provider.id,
+            source: provider.source,
+            name: provider.name,
             answered: false,
         });
         Some((mutation, request))
@@ -513,7 +608,7 @@ impl ProvidersStep {
     fn toggling(&self, provider: &ProviderId) -> Option<&Toggle> {
         self.toggles
             .iter()
-            .find(|toggle| toggle.provider == provider)
+            .find(|toggle| toggle.provider == *provider)
     }
 
     /// Whether some toggle is not yet settled, while which Next waits.
@@ -568,18 +663,17 @@ impl ProvidersStep {
     fn follow(&mut self, settings: &EffectiveSettings) {
         self.toggles.retain(|toggle| {
             !toggle.answered
-                || settings.provider_enabled(
-                    toggle.provider,
-                    crate::protocol::ProviderSource::of_catalogued(toggle.provider),
-                ) != toggle.enabling
+                || settings.provider_enabled(&toggle.provider, toggle.source) != toggle.enabling
         });
     }
 
     /// Why the step may not be passed yet, or nothing where some Provider is
     /// enabled and not found unavailable.
-    fn lock(server: OwnServer<'_>) -> Option<&'static str> {
-        let standings = Self::providers()
-            .map(|provider| Standing::of(&provider.id, server))
+    fn lock(&self, server: OwnServer<'_>) -> Option<&'static str> {
+        let providers = self.providers();
+        let standings = providers
+            .iter()
+            .map(|provider| Standing::of(provider, server))
             .collect::<Vec<_>>();
         if standings.iter().any(|standing| standing.functions()) {
             None
@@ -601,11 +695,13 @@ impl ProvidersStep {
         theme: &Theme,
         server: OwnServer<'a>,
     ) -> Vec<ProviderEntry<'a>> {
-        Self::providers()
+        let providers = self.providers();
+        let mut entries = providers
+            .iter()
             .enumerate()
             .map(|(row, provider)| {
                 let selected = row == self.cursor;
-                let standing = Standing::of(&provider.id, server);
+                let standing = Standing::of(provider, server);
                 // A Provider turning says so until the Server answers, and is
                 // ticked as the Server says meanwhile.
                 let label = match self.toggling(&provider.id) {
@@ -623,7 +719,7 @@ impl ProvidersStep {
                 };
                 let line = Line::styled(
                     truncate_to_width(
-                        &format!("{marker}{tick} {} · {label}", provider.display_name),
+                        &format!("{marker}{tick} {} · {label}", provider.name),
                         width,
                     ),
                     match (selected, standing) {
@@ -661,9 +757,42 @@ impl ProvidersStep {
                     | Standing::Available
                     | Standing::Refreshing => Beneath::Nothing,
                 };
-                ProviderEntry { line, beneath }
+                // The first Provider only found on this machine heads its
+                // group.
+                let heading = (provider.group == ProviderGroup::Detected
+                    && providers
+                        .get(row.wrapping_sub(1))
+                        .is_none_or(|before| before.group != ProviderGroup::Detected))
+                .then(|| {
+                    Line::styled(
+                        truncate_to_width(ProviderGroup::Detected.heading(), width),
+                        theme.text.subdued.add_modifier(Modifier::BOLD),
+                    )
+                });
+                ProviderEntry {
+                    heading,
+                    line,
+                    beneath,
+                }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let selected = self.installing();
+        entries.push(ProviderEntry {
+            heading: None,
+            line: Line::styled(
+                truncate_to_width(
+                    &format!("{}{}", if selected { "› " } else { "  " }, Self::INSTALL),
+                    width,
+                ),
+                if selected {
+                    theme.selection.focused
+                } else {
+                    theme.text.primary
+                },
+            ),
+            beneath: Beneath::Nothing,
+        });
+        entries
     }
 
     /// What the step says beneath its rows, each line laid out within
@@ -690,7 +819,7 @@ impl ProvidersStep {
             Recheck::Awaiting { .. } => Some(("Re-checking every provider…", theme.text.subdued)),
             Recheck::Failed(failure) => Some((failure.as_str(), theme.feedback.error)),
         };
-        Self::lock(server)
+        self.lock(server)
             .map(|lock| (lock, theme.feedback.warning))
             .into_iter()
             .chain(refusal)
@@ -795,6 +924,9 @@ impl ProvidersStep {
                 break;
             }
             drawn.push(row);
+            if let Some(heading) = entry.heading {
+                lines.push(heading);
+            }
             lines.push(entry.line);
             match entry.beneath {
                 Beneath::Fix(fix, style) => {
@@ -818,7 +950,7 @@ impl ProvidersStep {
             }
         }
         if confirm {
-            drawn.push(Self::providers().count());
+            drawn.push(self.providers().len() + 1);
             push_confirm(
                 &mut lines,
                 foot,
@@ -830,20 +962,23 @@ impl ProvidersStep {
     }
 }
 
-/// One Provider's row as the step lays it out, and what goes beneath it.
+/// One Provider's row as the step lays it out, the heading above it where it
+/// heads a group, and what goes beneath it.
 struct ProviderEntry<'a> {
+    heading: Option<Line<'static>>,
     line: Line<'static>,
     beneath: Beneath<'a>,
 }
 
 impl ProviderEntry<'_> {
-    /// The lines the row takes with what goes beneath it.
+    /// The lines the row takes with its heading and what goes beneath it.
     fn rows(&self) -> usize {
-        1 + match &self.beneath {
-            Beneath::Nothing => 0,
-            Beneath::Fix(fix, _) => fix.height(),
-            Beneath::Message(_) => 1,
-        }
+        1 + usize::from(self.heading.is_some())
+            + match &self.beneath {
+                Beneath::Nothing => 0,
+                Beneath::Fix(fix, _) => fix.height(),
+                Beneath::Message(_) => 1,
+            }
     }
 }
 
@@ -881,14 +1016,11 @@ enum Standing<'a> {
 }
 
 impl<'a> Standing<'a> {
-    fn of(provider: &ProviderId, server: OwnServer<'a>) -> Self {
-        if !server.settings.provider_enabled(
-            provider,
-            crate::protocol::ProviderSource::of_catalogued(provider),
-        ) {
+    fn of(provider: &StepProvider, server: OwnServer<'a>) -> Self {
+        if !provider.enabled(server.settings) {
             return Self::Disabled;
         }
-        match server.catalog.status(provider) {
+        match server.catalog.status(&provider.id) {
             None | Some(ProviderCatalogStatus::Disabled) => Self::Checking,
             Some(ProviderCatalogStatus::Fresh | ProviderCatalogStatus::Stale { .. }) => {
                 Self::Available
@@ -1611,18 +1743,21 @@ impl IconsStep {
     }
 
     /// The sample as drawn: a handful of Icon Catalog glyphs, then the fixed
-    /// glyphs of the Providers, the folder, and the branch, two columns apart
+    /// glyphs of the Native Providers, the plug every ACP Provider shares, the
+    /// folder, and the branch, two columns apart
     /// so a glyph a font draws wider than its cell covers none of the next.
     fn sample() -> String {
         let glyphs = Self::SAMPLE_ICONS
             .iter()
             .filter_map(|name| shaman_icons::glyph(name))
-            .chain(
-                built_in_providers()
-                    .iter()
-                    .filter_map(|provider| provider.nerd_font_icon),
-            )
-            .chain([shaman_icons::FOLDER, shaman_icons::GIT_BRANCH])
+            .chain(NATIVE_PROVIDER_IDS.iter().filter_map(|id| {
+                shaman_icons::provider_glyph_for(&ProviderId::new(*id), Some(ProviderKind::Native))
+            }))
+            .chain([
+                shaman_icons::ACP_PROVIDER,
+                shaman_icons::FOLDER,
+                shaman_icons::GIT_BRANCH,
+            ])
             .map(String::from)
             .collect::<Vec<_>>();
         // Stood in past the answers' focus marker, in line with their text.
@@ -1745,6 +1880,7 @@ impl Onboarding {
             opening,
             ..Self::default()
         };
+        self.providers.inventory = server.inventory.cloned();
         self.derivation.open(server);
         self.roots.open(server.settings);
         self.icons.open(opening, server.settings);
@@ -1754,6 +1890,7 @@ impl Onboarding {
     /// the flow is open.
     pub(super) fn adopt(&mut self, server: OwnServer<'_>, heard: Heard) {
         if self.is_open() {
+            self.providers.inventory = server.inventory.cloned();
             self.providers.follow(server.settings);
             self.derivation.adopt(server, heard);
             self.roots.adopt(server.settings);
@@ -1782,7 +1919,7 @@ impl Onboarding {
             // Nor is a step passed whose rows the screen had no room for, or
             // while a toggle is unanswered.
             Some(Step::Providers)
-                if ProvidersStep::lock(server).is_some()
+                if self.providers.lock(server).is_some()
                     || !self.providers.cursor_seen()
                     || self.providers.is_saving() =>
             {
@@ -1924,7 +2061,7 @@ impl Onboarding {
 
     /// Whether the Providers step is on show, which is where its own commands
     /// act and nowhere else.
-    fn shows_providers(&self) -> bool {
+    pub(super) fn shows_providers(&self) -> bool {
         self.step == Some(Step::Providers)
     }
 
@@ -2159,6 +2296,7 @@ impl Onboarding {
     /// confirmed from its Confirm row, what it does to the row under focus.
     fn enter(&self, step: Step) -> &'static str {
         match step {
+            Step::Providers if self.providers.installing() => "Install",
             Step::Providers if !self.providers.confirming() => "Toggle",
             Step::Roots if !self.roots.confirming => "Browse",
             _ if step.next().is_none() => "Finish",

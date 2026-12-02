@@ -815,11 +815,18 @@ fn space_writes_the_provider_under_the_cursor_through_its_enablement_at_once() {
     press(&mut application, KeyCode::Down);
     press(&mut application, KeyCode::Down);
     assert!(
-        screen(&application).contains("› Confirm"),
-        "the Confirm row stands beneath the last provider: {}",
+        screen(&application).contains("› Install from ACP registry…"),
+        "the row opening the ACP registry stands beneath the last provider: {}",
         screen(&application)
     );
     press(&mut application, KeyCode::Down);
+    assert!(
+        screen(&application).contains("› Confirm"),
+        "and the Confirm row beneath it: {}",
+        screen(&application)
+    );
+    press(&mut application, KeyCode::Down);
+    press(&mut application, KeyCode::Up);
     press(&mut application, KeyCode::Up);
     press(&mut application, KeyCode::Up);
     assert_eq!(
@@ -828,6 +835,7 @@ fn space_writes_the_provider_under_the_cursor_through_its_enablement_at_once() {
         "the cursor wraps past either end, through the Confirm row: {}",
         screen(&application)
     );
+    press(&mut application, KeyCode::Down);
     press(&mut application, KeyCode::Down);
     press(&mut application, KeyCode::Down);
     assert_eq!(
@@ -1375,10 +1383,11 @@ fn space_after_a_move_no_frame_has_shown_toggles_nothing() {
 
     press(&mut application, KeyCode::Up);
     press(&mut application, KeyCode::Up);
+    press(&mut application, KeyCode::Up);
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
         ApplicationTransition::Continue,
-        "the cursor moved past the Confirm row to Claude, which no frame has drawn"
+        "the cursor moved past the Confirm and install rows to Claude, which no frame has drawn"
     );
 
     let shown = rendered_application_rows_at(&application, 80, 16).join("\n");
@@ -1461,8 +1470,14 @@ fn a_short_screen_keeps_the_lock_line_and_keys_and_follows_the_cursor() {
 
     press(&mut application, KeyCode::Down);
     assert!(
+        short(&application).contains("› Install from ACP registry…"),
+        "the row opening the ACP registry beneath them takes the cursor next: {}",
+        short(&application)
+    );
+    press(&mut application, KeyCode::Down);
+    assert!(
         short(&application).contains("› Confirm"),
-        "the Confirm row beneath them takes the cursor next: {}",
+        "then the Confirm row: {}",
         short(&application)
     );
     press(&mut application, KeyCode::Down);
@@ -3063,8 +3078,9 @@ fn an_unrelated_settings_snapshot_leaves_row_focus_on_a_retry_row_and_the_window
 /// The glyphs the Icons step's sample draws, in order: Icon Catalog glyphs
 /// from both font families the Catalog draws on — Material Design's bug,
 /// rocket, and flask, Devicons' Rust and Python — then the fixed Codex,
-/// Copilot, and Claude glyphs, the folder, and the branch.
-const SAMPLE_GLYPHS: [char; 10] = [
+/// Copilot, and Claude glyphs, the plug every ACP Provider wears
+/// (`cod-plug`), the folder, and the branch.
+const SAMPLE_GLYPHS: [char; 11] = [
     '\u{f00e4}',
     '\u{f14de}',
     '\u{f0093}',
@@ -3073,6 +3089,7 @@ const SAMPLE_GLYPHS: [char; 10] = [
     '\u{ec81}',
     '\u{ec1e}',
     '\u{ec82}',
+    '\u{eb2d}',
     '\u{ea83}',
     '\u{ec6f}',
 ];

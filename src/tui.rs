@@ -28,6 +28,7 @@ mod icon_picker;
 mod keymap;
 mod list_editor;
 mod list_window;
+mod manual_form;
 mod markdown;
 mod metrics;
 mod model_details;
@@ -38,7 +39,9 @@ mod onboarding;
 mod pair_back;
 mod pointer_targets;
 mod provider_icons;
+mod provider_management;
 mod questionnaire;
+mod registry_browser;
 mod relay_overlay;
 mod rename_dialog;
 mod render;
@@ -81,6 +84,7 @@ pub use metrics::{
     MetricsReadRefusal, MetricsTab, calendar::MetricsRange, chart::MetricsMeasure,
     insights::InsightsPanel,
 };
+pub use provider_management::{ProviderAsk, ProviderFailure, ProviderManaged, ProviderRequest};
 pub use relay_overlay::{RelayLoginFollow, RelayRequest};
 pub use serve_overlay::ServeRequest;
 pub use shaman_client_model::listing::{
