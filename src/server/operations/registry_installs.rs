@@ -106,8 +106,11 @@ impl SessionOperations {
     /// A pin turning it on goes before it is withdrawn, so what runs in its
     /// place is never hosted switched on even for a moment — the install, on
     /// unless pinned off, runs on as it was meanwhile — and is put back where
-    /// a Working Session refuses the withdrawal. A pin turning it off goes
-    /// only once it is withdrawn, since without it the install would come on.
+    /// a Working Session refuses the withdrawal: a Session found Working
+    /// before the pin goes refuses it with the Config Document untouched, and
+    /// only one whose Prompt is admitted in between sees the pin put back. A
+    /// pin turning it off goes only once it is withdrawn, since without it the
+    /// install would come on.
     pub(crate) async fn uninstall_registry_provider(
         &self,
         provider: &ProviderId,
@@ -128,6 +131,11 @@ impl SessionOperations {
             .acp_provider(provider)
             .filter(|pinned| pinned.launch.is_none())
             .and_then(|pinned| pinned.enabled);
+        self.provider_removals
+            .refusal(ProviderSource::Registry, provider)
+            .map_err(|working| RegistryRefusal::Working {
+                provider: working.provider,
+            })?;
         if enabled_pin == Some(true) {
             self.pin_enabled(provider, None).await?;
         }
@@ -323,6 +331,7 @@ mod tests {
                 approval_posture: None,
             })
             .unwrap();
+        let written = std::fs::read_to_string(home.document_path()).unwrap();
         let refused = operations.uninstall_registry_provider(&id("busy")).await;
         assert!(
             matches!(refused, Err(RegistryRefusal::Working { .. })),
@@ -332,6 +341,11 @@ mod tests {
         assert!(operations.registry.runtime(&id("busy")).is_some());
         assert!(data_dir.join("acp-providers").join("busy").exists());
         assert_eq!(home.document()["provider"]["busy"]["enabled"], true);
+        assert_eq!(
+            std::fs::read_to_string(home.document_path()).unwrap(),
+            written,
+            "a refusal found before the pin goes leaves the Config Document untouched"
+        );
 
         operations
             .uninstall_registry_provider(&id("tool"))
