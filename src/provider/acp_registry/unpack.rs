@@ -6,7 +6,10 @@
 //! executable.
 //!
 //! Nothing an archive holds may land outside the directory it is unpacked into:
-//! - an entry naming an absolute path or climbing out with `..` refuses the whole archive;
+//! - an entry naming an absolute path or climbing out with `..` refuses the whole archive, and
+//!   so does one with a part no platform could hold within it: a drive or stream (`C:`, `a:b`),
+//!   a `\`, which Windows reads as a separator, or, on Windows, a device (`CON`, `com1.txt`) or
+//!   a name ending in `.` or a space, which Windows writes under another name;
 //! - nothing is ever written through a link, nor over one: an entry whose path passes through a
 //!   link already unpacked, or ends on one, refuses the whole archive;
 //! - a link's target may climb no higher than the directory holding it, and only before it
@@ -19,9 +22,11 @@
 //! Windows makes a link only for a user allowed to, so no link is made there, but neither is
 //! an archive holding one refused: archives published for Windows hold some, as a Python
 //! environment's `lib64 -> lib`, beside an executable that needs none of them. A link is checked
-//! as on any platform and where it would be is remembered, so an archive is refused on Windows
-//! exactly where it is refused elsewhere: written through or over where a link would be. An
-//! executable reached through a link is not found there.
+//! as on any platform and where it would be is remembered, compared without regard to case as
+//! Windows compares names, so an archive is refused on Windows where it is refused elsewhere:
+//! written through or over where a link would be. An executable reached through a link is not
+//! found there, and a link unpacked over a file unpacked before it takes the file away, as it
+//! does elsewhere, but leaves nothing in its place.
 //!
 //! Unpacking is bounded: by how many bytes it writes, how many entries it holds, and when it
 //! must be done, so an archive that expands without end refuses itself rather than filling the
@@ -256,7 +261,7 @@ pub(crate) fn relative_command(cmd: &str) -> Option<PathBuf> {
         match part {
             "" | "." => {}
             ".." => return None,
-            part if part.contains(':') || part.contains('\0') => return None,
+            part if !names_a_file(part, cfg!(windows)) => return None,
             part => relative.push(part),
         }
     }
@@ -273,17 +278,64 @@ pub(crate) fn command_key(relative: &Path) -> String {
 }
 
 /// `path`, an entry of an archive, as a path within the directory it is unpacked into, with
-/// every `.` dropped; `None` where it is absolute or climbs out with `..`.
+/// every `.` dropped; `None` where it is absolute, climbs out with `..`, or holds a part that
+/// [`names_a_file`] refuses. A part naming a drive would otherwise take the place of all before
+/// it on Windows: `pkg/C:/x` pushed part by part is `C:x`, beneath the Server's own directory on
+/// that drive.
 fn contained(path: &Path) -> Option<PathBuf> {
     let mut inside = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(part) => inside.push(part),
+            Component::Normal(part) if names_a_file(&part.to_string_lossy(), cfg!(windows)) => {
+                inside.push(part);
+            }
             Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::Normal(_)
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => return None,
         }
     }
     Some(inside)
+}
+
+/// Whether `part`, one name within a path, names a file in the directory holding it, on Windows
+/// where `windows` says so: never a drive or a stream (`:`), a `\`, which Windows reads as a
+/// separator, or a NUL; and on Windows never a device, nor a name ending in `.` or a space,
+/// which Windows writes as the name without them.
+fn names_a_file(part: &str, windows: bool) -> bool {
+    if part.is_empty() || part.contains([':', '\\', '\0']) {
+        return false;
+    }
+    if !windows {
+        return true;
+    }
+    if part.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+    !is_windows_device(stem)
+}
+
+/// Whether Windows takes `stem`, a name with its extensions dropped, for a device in every
+/// directory: `CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9` and `LPT0` to `LPT9`, superscript
+/// digits included, in any case.
+fn is_windows_device(stem: &str) -> bool {
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(number) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    matches!(number, "¹" | "²" | "³")
+        || (number.len() == 1 && number.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
 /// Whether a link at `entry`, a path within the directory unpacked into, may lead to
@@ -309,11 +361,21 @@ fn link_target_stays_inside(entry: &Path, target: &str) -> bool {
     climbs <= depth
 }
 
+/// `inside`, a path within the directory unpacked into, as [`Tree`] remembers a link at it:
+/// lowercase on Windows, which names `lib64` and `LIB64` alike.
+fn link_spot(inside: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(inside.to_string_lossy().to_lowercase())
+    } else {
+        inside.to_owned()
+    }
+}
+
 /// The directory an archive is unpacked into, written so nothing passes through a link.
 struct Tree<'a> {
     root: &'a Path,
     /// Every path within `root` a link was unpacked at, including those Windows makes no link
-    /// at, refused as the link itself would be.
+    /// at, refused as the link itself would be; each as [`link_spot`] spells it.
     links: RefCell<HashSet<PathBuf>>,
 }
 
@@ -327,7 +389,7 @@ impl<'a> Tree<'a> {
 
     /// Whether a link was unpacked at `inside`, a path within the root.
     fn is_link(&self, inside: &Path) -> bool {
-        self.links.borrow().contains(inside)
+        self.links.borrow().contains(&link_spot(inside))
     }
 
     /// Makes `inside` and every directory above it, refusing any that is a link or a file.
@@ -418,14 +480,16 @@ impl<'a> Tree<'a> {
         if !link_target_stays_inside(inside, target) {
             return Err(UnpackFailure::Escapes(named.to_owned()));
         }
+        // A file unpacked here before is taken away.
         let placed = self.place(inside, named)?;
-        // Windows makes a link only for a user allowed to, so none is made there; where it
-        // would be is remembered all the same, as the module's docs say.
+        // Windows makes a link only for a user allowed to, so none is made there, and nothing
+        // stands in place of a file taken away; where the link would be is remembered all the
+        // same, as the module's docs say.
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, &placed).map_err(io_failure)?;
         #[cfg(not(unix))]
         let _ = placed;
-        self.links.borrow_mut().insert(inside.to_owned());
+        self.links.borrow_mut().insert(link_spot(inside));
         Ok(())
     }
 
@@ -737,7 +801,7 @@ mod tests {
 
     use super::{
         ArchiveKind, UnpackBounds, UnpackFailure, archive_kind, command_key, fixtures,
-        fixtures::Item, link_target_stays_inside, relative_command, unpack,
+        fixtures::Item, link_target_stays_inside, names_a_file, relative_command, unpack,
     };
 
     const BOUNDS: UnpackBounds = UnpackBounds {
@@ -955,6 +1019,125 @@ mod tests {
                 );
                 assert!(!unpacked.wrote_outside(), "{kind:?} {path} wrote outside");
             }
+        }
+    }
+
+    /// A part naming a drive would take the place of everything before it on Windows, so
+    /// `pkg/C:/x` would land beneath the Server's own directory on that drive.
+    #[test]
+    fn an_entry_with_a_part_naming_no_file_refuses_the_whole_archive() {
+        for path in [
+            "pkg/C:/x",
+            "pkg/C:",
+            "pkg/a:b",
+            "pkg/C:x",
+            "pkg\\..\\..\\escape",
+        ] {
+            let items = [Item::File("pkg/tool", PROGRAM), Item::File(path, b"x")];
+            for (kind, bytes) in [
+                (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+                (ArchiveKind::Zip, fixtures::zip(&items)),
+            ] {
+                let unpacked = unpacked(kind, &bytes, "pkg/tool");
+                assert!(
+                    matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+                    "{kind:?} {path}: {:?}",
+                    unpacked.result
+                );
+                assert!(!unpacked.wrote_outside(), "{kind:?} {path} wrote outside");
+            }
+        }
+        let copied = [
+            Item::File("pkg/tool", PROGRAM),
+            Item::HardLink("pkg/copy", "pkg/C:/tool"),
+        ];
+        let unpacked = unpacked(ArchiveKind::TarGz, &fixtures::tar_gz(&copied), "pkg/tool");
+        assert!(
+            matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+            "{:?}",
+            unpacked.result
+        );
+        assert_eq!(relative_command("pkg/C:/tool"), None);
+    }
+
+    #[test]
+    fn a_part_names_a_file_unless_some_platform_would_read_it_otherwise() {
+        for windows in [false, true] {
+            for part in [
+                "tool", "tool.exe", "lib64", ".hidden", "CONSOLE", "com10", "lpt",
+            ] {
+                assert!(names_a_file(part, windows), "{part} on Windows: {windows}");
+            }
+            for part in ["", "C:", "a:b", "a\\b", "\\", "a\0b"] {
+                assert!(!names_a_file(part, windows), "{part} on Windows: {windows}");
+            }
+        }
+        // What Windows reads as a device, or writes under another name, is a file elsewhere.
+        for part in [
+            "CON",
+            "con",
+            "con.txt",
+            "NUL.tar.gz",
+            "aux ",
+            "prn",
+            "COM1",
+            "com9.log",
+            "LPT0",
+            "COM\u{b9}",
+            "conin$",
+            "tool.",
+            "tool ",
+            "...",
+        ] {
+            assert!(names_a_file(part, false), "{part} off Windows");
+            assert!(!names_a_file(part, true), "{part} on Windows");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_windows_would_read_as_a_device_or_another_name_refuses_the_whole_archive() {
+        for path in [
+            "pkg/CON",
+            "pkg/aux.txt",
+            "pkg/com1/x",
+            "pkg/tool.",
+            "pkg/tool ",
+        ] {
+            let items = [Item::File("pkg/tool.exe", PROGRAM), Item::File(path, b"x")];
+            for (kind, bytes) in [
+                (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+                (ArchiveKind::Zip, fixtures::zip(&items)),
+            ] {
+                let unpacked = unpacked(kind, &bytes, "pkg/tool.exe");
+                assert!(
+                    matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+                    "{kind:?} {path}: {:?}",
+                    unpacked.result
+                );
+            }
+        }
+    }
+
+    /// Windows names `lib64` and `LIB64` alike, so where a link would be is too.
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_written_through_a_link_spelled_in_another_case_on_windows() {
+        let items = [
+            Item::File("pkg/tool.exe", PROGRAM),
+            Item::Symlink("pkg/lib64", "lib"),
+            Item::File("pkg/LIB64/x", b"x"),
+        ];
+        for (kind, bytes) in [
+            (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+            (ArchiveKind::Zip, fixtures::zip(&items)),
+        ] {
+            let unpacked = unpacked(kind, &bytes, "pkg/tool.exe");
+            assert!(
+                matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+                "{kind:?}: {:?}",
+                unpacked.result
+            );
         }
     }
 
