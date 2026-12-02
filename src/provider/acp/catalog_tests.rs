@@ -970,6 +970,94 @@ async fn a_session_resumed_saying_nothing_has_its_selection_applied_against_what
     resumed.session.shutdown().await.expect("the Session stops");
 }
 
+/// A Server restarting forgets what its runtime remembered of a session, so a session resumed
+/// after it, saying nothing of its Models and options, has its Selection applied against what
+/// its Resume State carried of them.
+#[tokio::test]
+async fn a_session_resumed_saying_nothing_after_a_restart_has_its_selection_applied_all_the_same() {
+    let fake = Fake::new();
+    let script = resuming_silently(Some(offering(vec![
+        model_option("flash"),
+        mode_option("yolo"),
+    ])));
+    let workspace = Workspace::new();
+    let opened = open(&runtime(&fake, &script), workspace.request(None)).await;
+    let stored = crate::provider::ProviderResumeState::new(opened.resume_state.clone());
+    opened.session.shutdown().await.expect("the Session stops");
+
+    // A runtime of its own, as the restarted Server's is.
+    let restarted = runtime(&fake, &script);
+    let mut resumed = open(&restarted, workspace.request(Some(stored))).await;
+    resumed
+        .session
+        .start_turn(turn_under(selecting(
+            "pro",
+            vec![choose("mode", "default")],
+        )))
+        .await
+        .unwrap();
+    let events = settled(&mut resumed).await;
+
+    assert_eq!(
+        sets(&fake),
+        [set("model", json!("pro")), set("mode", json!("default"))],
+        "the Selection is applied, never silently lost"
+    );
+    assert!(
+        events.contains(&ProviderEvent::AgentSelectionChanged {
+            selection: selecting("flash", vec![choose("mode", "yolo")]),
+        }),
+        "the Turn is told what the Provider says it runs: {events:?}"
+    );
+    resumed.session.shutdown().await.expect("the Session stops");
+}
+
+/// Which Models and options a session offers is carried in its Resume State as the session
+/// says it changes, none of them set to anything.
+#[tokio::test]
+async fn what_a_session_offers_is_carried_in_its_resume_state_as_it_changes() {
+    let fake = Fake::new();
+    let script = resuming_silently(Some(offering(vec![
+        select("model", "model", "flash", &["pro", "flash", "lite"]),
+        mode_option("default"),
+    ])));
+    let workspace = Workspace::new();
+    let mut opened = open(&runtime(&fake, &script), workspace.request(None)).await;
+    let carried = |resume_state: &Value| -> Vec<String> {
+        resume_state["surface"]["configOptions"][0]["options"]
+            .as_array()
+            .expect("the model option is carried")
+            .iter()
+            .map(|choice| choice["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(carried(&opened.resume_state), ["pro", "flash"]);
+    assert_eq!(
+        opened.resume_state["surface"]["configOptions"][0]["currentValue"],
+        Value::Null,
+        "what it is set to is not carried"
+    );
+
+    opened
+        .session
+        .start_turn(turn_under(selecting("flash", Vec::new())))
+        .await
+        .unwrap();
+    let events = settled(&mut opened).await;
+
+    let changed = events
+        .iter()
+        .find_map(|event| match event {
+            ProviderEvent::ResumeStateChanged { resume_state } => {
+                Some(resume_state.clone().into_payload())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the Resume State is reported again: {events:?}"));
+    assert_eq!(carried(&changed), ["pro", "flash", "lite"]);
+    opened.session.shutdown().await.expect("the Session stops");
+}
+
 #[tokio::test]
 async fn a_selection_the_session_cannot_confirm_is_said_so_in_the_turn() {
     let fake = Fake::new();

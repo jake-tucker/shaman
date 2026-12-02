@@ -34,7 +34,7 @@ const JSONRPC: &str = "2.0";
 
 /// Decodes a `T` from whatever the field holds, falling back to `T::default()` where it does not
 /// decode, so one oddly spelled field never fails the message around it.
-fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(super) fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned + Default,
@@ -435,7 +435,7 @@ pub(super) struct SessionSetupResponse {
     pub(super) models: Option<SessionModelState>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModeState {
     #[serde(default)]
@@ -444,7 +444,7 @@ pub(super) struct SessionModeState {
     pub(super) available_modes: Vec<SessionMode>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct SessionMode {
     pub(super) id: String,
     #[serde(default)]
@@ -453,7 +453,7 @@ pub(super) struct SessionMode {
     pub(super) description: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModelState {
     #[serde(default)]
@@ -462,7 +462,7 @@ pub(super) struct SessionModelState {
     pub(super) available_models: Vec<SessionModel>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionModel {
     pub(super) model_id: String,
@@ -474,7 +474,7 @@ pub(super) struct SessionModel {
 
 /// One `configOptions` entry. Its kind and category are open strings, and its value whatever the
 /// Provider sent, since only the kind says how to read it.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SessionConfigOption {
     pub(super) id: String,
@@ -493,7 +493,7 @@ pub(super) struct SessionConfigOption {
     pub(super) options: Vec<ConfigSelectEntry>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ConfigOptionKind {
     Select,
@@ -503,11 +503,7 @@ pub(super) enum ConfigOptionKind {
     Unknown,
 }
 
-#[expect(
-    dead_code,
-    reason = "read and sent by the Model Catalog's mapping of models, modes and config options"
-)]
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum ConfigSelectEntry {
     Group {
@@ -522,7 +518,7 @@ pub(super) enum ConfigSelectEntry {
     Unknown(Value),
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ConfigSelectOption {
     pub(super) value: String,
     #[serde(default)]

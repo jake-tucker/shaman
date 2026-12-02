@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     broker::BrokerHold,
+    catalog::Surface,
     session::AcpResumeState,
     wire::{
         CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk,
@@ -71,6 +72,9 @@ pub(super) enum SessionMark {
     /// An interrupt found no Turn running: a Continuation the Provider began compacting, where
     /// what was read before the interrupt began one, is interrupted.
     ContinuationInterrupted,
+    /// Which Models and options the session offers changed, none of them set to anything: the
+    /// Resume State carries them from now on.
+    SurfaceKept(Surface),
 }
 
 /// How a Turn's `session/prompt` ended, as the Session hands it to the projection behind every
@@ -308,6 +312,10 @@ impl Projection {
             }
             SessionMark::TurnEnded(ending) => self.turn_ended(ending),
             SessionMark::ContinuationInterrupted => self.continuation_interrupted(),
+            SessionMark::SurfaceKept(surface) => {
+                self.resume.surface = Some(surface);
+                vec![self.resume_state_changed()]
+            }
         }
     }
 
@@ -717,17 +725,22 @@ impl Projection {
             return events;
         }
         self.resume.cost = self.cost.carried;
-        events.push(ProviderEvent::ResumeStateChanged {
-            resume_state: ProviderResumeState::new(
-                serde_json::to_value(&self.resume).expect("ACP Resume State serializes"),
-            ),
-        });
+        events.push(self.resume_state_changed());
         // A cost reported between Turns waits for the next to carry it, rather than opening a
         // Continuation of its own.
         if matches!(self.work, Work::Turn { .. }) {
             events.push(self.usage_event(Usage::default()));
         }
         events
+    }
+
+    /// The Resume State as it now stands, replacing what was reported before.
+    fn resume_state_changed(&self) -> ProviderEvent {
+        ProviderEvent::ResumeStateChanged {
+            resume_state: ProviderResumeState::new(
+                serde_json::to_value(&self.resume).expect("ACP Resume State serializes"),
+            ),
+        }
     }
 
     /// The Turn's Usage reading, carrying the running cost where the Provider reports one.
@@ -960,6 +973,7 @@ mod tests {
                 cwd: "/w".to_owned(),
                 resumable: true,
                 cost: None,
+                surface: None,
             },
             AgentSelection {
                 provider: ProviderId::new("fake-acp"),

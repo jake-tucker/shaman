@@ -40,7 +40,7 @@ use super::{
     memory::SessionMemory,
     permission::{Handling, PermissionRequests, Reply},
     projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
-    selection::{Belonging, SelectionApplier},
+    selection::{Belonging, ResumeKeeping, SelectionApplier},
     setup_failure, sign_in_fix,
     skills::SkillPlaces,
     transport::{AcpIncoming, AcpLaunch, AcpTransport, PendingReply, RequestKind, RpcFailure},
@@ -79,6 +79,16 @@ pub(super) struct AcpResumeState {
     /// The cost the Provider has reported over its session, where it has reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cost: Option<CarriedCost>,
+    /// The Models and options the session last said it offers, none of them set to anything
+    /// ([`Surface::recalled`]), for a process whose Provider says nothing of them as it resumes
+    /// after the Server restarted: what the runtime keeps in memory is gone by then, and a Turn's
+    /// Selection is applied only against what a session offers.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::wire::lenient"
+    )]
+    pub(super) surface: Option<Surface>,
 }
 
 /// What the catalog probe learned of a Provider: what it advertised, and what a session of its
@@ -342,7 +352,7 @@ pub(super) async fn start(
         capabilities.session_capabilities.system_prompt.0,
         stored.is_some(),
     );
-    let (acp_session_id, cost, setup) = match stored {
+    let (acp_session_id, cost, stored_surface, setup) = match stored {
         Some(stored) => {
             let setup = restore(
                 &transport,
@@ -357,7 +367,7 @@ pub(super) async fn start(
                 timings,
             )
             .await?;
-            (stored.acp_session_id, stored.cost, setup)
+            (stored.acp_session_id, stored.cost, stored.surface, setup)
         }
         None => {
             let setup = open(
@@ -370,7 +380,7 @@ pub(super) async fn start(
             )
             .await?;
             let session_id = setup.session_id.clone().unwrap_or_default();
-            (session_id, None, setup)
+            (session_id, None, None, setup)
         }
     };
     let applier = SelectionApplier::new(
@@ -381,6 +391,10 @@ pub(super) async fn start(
             session_id: request.session_id,
             memory: memory.clone(),
             learned,
+            resume: Some(ResumeKeeping {
+                incoming: transport.incoming(),
+                stored: stored_surface,
+            }),
         },
         Surface::from_setup(&setup),
     );
@@ -410,6 +424,7 @@ pub(super) async fn start(
         cwd,
         resumable,
         cost,
+        surface: applier.kept_for_resume(),
     };
     let resume_state = ProviderResumeState::new(
         serde_json::to_value(&resume).expect("ACP Resume State serializes"),

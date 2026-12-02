@@ -95,6 +95,8 @@ pub(super) async fn run(
             session_id: None,
             memory: SessionMemory::default(),
             learned,
+            // An Errand's session is discarded as it ends, and keeps no Resume State.
+            resume: None,
         },
         Surface::from_setup(&setup),
     );

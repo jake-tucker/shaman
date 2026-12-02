@@ -24,6 +24,7 @@
 //!   that could be mistaken for such an escape: those take [`ESCAPE`] ahead of them, and each is
 //!   set at the Provider by its own ID, which its [`OptionSetter`] keeps.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::wire::{
@@ -104,11 +105,18 @@ pub(super) struct Effective {
 }
 
 /// The latest a session has said of its Models and their options.
-#[derive(Clone, Debug, Default)]
+///
+/// It is written as the setup answering `session/new` is, so a session's Resume State can carry
+/// it ([`Self::recalled`]) into a process started after the Server restarts.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
 pub(super) struct Surface {
     /// Its config options, where it sends any; `None` where it never has.
+    #[serde(skip_serializing_if = "Option::is_none")]
     config_options: Option<Vec<SessionConfigOption>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     models: Option<SessionModelState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     modes: Option<SessionModeState>,
 }
 

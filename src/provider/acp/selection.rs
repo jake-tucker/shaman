@@ -17,17 +17,23 @@
 //! a `config_option_update` or `current_mode_update` — is taught to the Model Catalog: every
 //! option of the Model it runs now, and the session's own options for every other. It is kept,
 //! too, in the runtime's memory of the Shaman Session ([`SessionMemory`]), for a later process
-//! of the session whose Provider says nothing of it as it resumes.
+//! of the session whose Provider says nothing of it as it resumes; and which Models and options
+//! there are is carried in the session's Resume State, for such a process started after the
+//! Server restarted, when that memory is gone.
 
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::{Value, json};
-use tokio::{sync::broadcast, time::Duration};
+use tokio::{
+    sync::{broadcast, mpsc},
+    time::Duration,
+};
 
 use super::{
     catalog::{Effective, ModelSetter, OptionSetter, Surface},
     memory::SessionMemory,
-    transport::AcpTransport,
+    projection::SessionMark,
+    transport::{AcpIncoming, AcpTransport},
     wire::{
         SessionNotification, SessionUpdate, SetConfigOptionParams, SetConfigOptionResponse,
         SetModeParams, SetModelParams,
@@ -54,6 +60,19 @@ pub(super) struct SelectionApplier {
     /// Where the surface is kept for the Shaman Session, where the session is one's.
     memory: SessionMemory,
     session_id: Option<SessionId>,
+    /// Where the session's Resume State is told which Models and options there are, and what
+    /// it carries of them now; none for a session that keeps no Resume State, an Errand's.
+    resume: Option<StdMutex<ResumeKeeping>>,
+}
+
+/// How a session's Resume State is kept carrying which Models and options the session offers.
+pub(super) struct ResumeKeeping {
+    /// Where the Session's own word is placed in line, for its projection to carry into the
+    /// Resume State it reports.
+    pub(super) incoming: mpsc::UnboundedSender<AcpIncoming>,
+    /// What the Resume State the session began with carried, which stands in for what the
+    /// session says where it says nothing.
+    pub(super) stored: Option<Surface>,
 }
 
 /// Who a session's selection belongs to and where what it learns goes.
@@ -64,12 +83,14 @@ pub(super) struct Belonging {
     pub(super) session_id: Option<SessionId>,
     pub(super) memory: SessionMemory,
     pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
+    pub(super) resume: Option<ResumeKeeping>,
 }
 
 impl SelectionApplier {
     /// The selection of a session whose setup said `surface`. Where it said nothing of its Models
     /// and options, as a Provider resuming a session may not, what an earlier process of the
-    /// same Shaman Session said stands in for it, every value unknown ([`Surface::recalled`]).
+    /// same Shaman Session said stands in for it, every value unknown ([`Surface::recalled`]):
+    /// as this runtime remembers it, or failing that as the session's Resume State carried it.
     pub(super) fn new(belonging: Belonging, surface: Surface) -> Arc<Self> {
         let Belonging {
             provider,
@@ -78,13 +99,19 @@ impl SelectionApplier {
             session_id,
             memory,
             learned,
+            mut resume,
         } = belonging;
-        let surface = match session_id {
-            Some(session_id) if !surface.says_anything() => memory
-                .surface(session_id)
-                .map_or(surface, Surface::recalled),
-            _ => surface,
+        let surface = if surface.says_anything() {
+            surface
+        } else {
+            session_id
+                .and_then(|session_id| memory.surface(session_id))
+                .or_else(|| resume.as_ref()?.stored.clone())
+                .map_or(surface, Surface::recalled)
         };
+        if let Some(resume) = &mut resume {
+            resume.stored = surface.says_anything().then(|| surface.clone().recalled());
+        }
         let applier = Arc::new(Self {
             provider,
             name,
@@ -94,9 +121,21 @@ impl SelectionApplier {
             taught: StdMutex::new(None),
             memory,
             session_id,
+            resume: resume.map(StdMutex::new),
         });
         applier.changed();
         applier
+    }
+
+    /// Which Models and options the session offers, none set to anything, as its Resume State
+    /// carries them now.
+    pub(super) fn kept_for_resume(&self) -> Option<Surface> {
+        self.resume
+            .as_ref()?
+            .lock()
+            .expect("ACP selection lock is not poisoned")
+            .stored
+            .clone()
     }
 
     fn surface(&self) -> std::sync::MutexGuard<'_, Surface> {
@@ -138,15 +177,35 @@ impl SelectionApplier {
         self.surface().effective(requested)
     }
 
-    /// What the session says changed: it is kept for the Shaman Session, and taught.
+    /// What the session says changed: it is kept for the Shaman Session, carried in its Resume
+    /// State where which Models and options there are changed, and taught.
     fn changed(&self) {
         let surface = self.surface().clone();
-        if let Some(session_id) = self.session_id
-            && surface.says_anything()
-        {
-            self.memory.keep_surface(session_id, &surface);
+        if surface.says_anything() {
+            if let Some(session_id) = self.session_id {
+                self.memory.keep_surface(session_id, &surface);
+            }
+            self.keep_for_resume(&surface);
         }
         self.teach(&surface);
+    }
+
+    /// Carries which Models and options `surface` says there are in the session's Resume State,
+    /// where that is not what it carries already.
+    fn keep_for_resume(&self, surface: &Surface) {
+        let Some(resume) = &self.resume else {
+            return;
+        };
+        let recalled = surface.clone().recalled();
+        let mut resume = resume.lock().expect("ACP selection lock is not poisoned");
+        if resume.stored.as_ref() == Some(&recalled) {
+            return;
+        }
+        resume.stored = Some(recalled.clone());
+        // A connection gone reports its own end.
+        let _ = resume
+            .incoming
+            .send(AcpIncoming::Session(SessionMark::SurfaceKept(recalled)));
     }
 
     /// Teaches the Model Catalog what the session says of its Models now, where it names any,
