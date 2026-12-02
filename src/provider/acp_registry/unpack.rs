@@ -16,12 +16,21 @@
 //! one, so a target climbing no higher than its depth stays inside; and since every link stays
 //! inside, a target descending through another link does too.
 //!
+//! Windows makes a link only for a user allowed to, so no link is made there, but neither is
+//! an archive holding one refused: archives published for Windows hold some, as a Python
+//! environment's `lib64 -> lib`, beside an executable that needs none of them. A link is checked
+//! as on any platform and where it would be is remembered, so an archive is refused on Windows
+//! exactly where it is refused elsewhere: written through or over where a link would be. An
+//! executable reached through a link is not found there.
+//!
 //! Unpacking is bounded: by how many bytes it writes, how many entries it holds, and when it
 //! must be done, so an archive that expands without end refuses itself rather than filling the
 //! disk. The executable an entry names is found within the directory once everything is
 //! unpacked, through any links inside it, and refused where it leads outside.
 
 use std::{
+    cell::RefCell,
+    collections::HashSet,
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -303,14 +312,34 @@ fn link_target_stays_inside(entry: &Path, target: &str) -> bool {
 /// The directory an archive is unpacked into, written so nothing passes through a link.
 struct Tree<'a> {
     root: &'a Path,
+    /// Every path within `root` a link was unpacked at, including those Windows makes no link
+    /// at, refused as the link itself would be.
+    links: RefCell<HashSet<PathBuf>>,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            links: RefCell::default(),
+        }
+    }
+
+    /// Whether a link was unpacked at `inside`, a path within the root.
+    fn is_link(&self, inside: &Path) -> bool {
+        self.links.borrow().contains(inside)
+    }
+
     /// Makes `inside` and every directory above it, refusing any that is a link or a file.
     fn directories(&self, inside: &Path, named: &str) -> Result<(), UnpackFailure> {
         let mut at = self.root.to_owned();
+        let mut within = PathBuf::new();
         for component in inside.components() {
             at.push(component);
+            within.push(component);
+            if self.is_link(&within) {
+                return Err(UnpackFailure::Escapes(named.to_owned()));
+            }
             match fs::symlink_metadata(&at) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(UnpackFailure::Escapes(named.to_owned()));
@@ -335,6 +364,9 @@ impl Tree<'_> {
     fn place(&self, inside: &Path, named: &str) -> Result<PathBuf, UnpackFailure> {
         if let Some(parent) = inside.parent() {
             self.directories(parent, named)?;
+        }
+        if self.is_link(inside) {
+            return Err(UnpackFailure::Escapes(named.to_owned()));
         }
         let placed = self.root.join(inside);
         match fs::symlink_metadata(&placed) {
@@ -387,12 +419,13 @@ impl Tree<'_> {
             return Err(UnpackFailure::Escapes(named.to_owned()));
         }
         let placed = self.place(inside, named)?;
-        // Windows makes a link only for a user allowed to, so none is made there: an archive
-        // for Windows names its executable as a file.
+        // Windows makes a link only for a user allowed to, so none is made there; where it
+        // would be is remembered all the same, as the module's docs say.
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, &placed).map_err(io_failure)?;
         #[cfg(not(unix))]
         let _ = placed;
+        self.links.borrow_mut().insert(inside.to_owned());
         Ok(())
     }
 
@@ -407,8 +440,13 @@ impl Tree<'_> {
     ) -> Result<(), UnpackFailure> {
         let source = contained(target).ok_or_else(|| UnpackFailure::Escapes(named.to_owned()))?;
         let mut at = self.root.to_owned();
+        let mut within = PathBuf::new();
         for component in source.components() {
             at.push(component);
+            within.push(component);
+            if self.is_link(&within) {
+                return Err(UnpackFailure::Escapes(named.to_owned()));
+            }
             let metadata = fs::symlink_metadata(&at).map_err(|_| {
                 UnpackFailure::Unreadable(format!("`{named}` links to nothing unpacked before it"))
             })?;
@@ -450,7 +488,7 @@ pub(crate) fn unpack(
     command: &Path,
     bounds: UnpackBounds,
 ) -> Result<PathBuf, UnpackFailure> {
-    let tree = Tree { root: into };
+    let tree = Tree::new(into);
     let mut budget = Budget::new(bounds);
     let open = || {
         fs::File::open(download)
@@ -983,8 +1021,44 @@ mod tests {
             "{:?}",
             unpacked.result
         );
-        #[cfg(unix)]
         assert_eq!(std::fs::read(unpacked.into.join("tool")).unwrap(), PROGRAM);
+    }
+
+    #[test]
+    fn nothing_is_copied_through_a_link() {
+        let items = [
+            Item::File("pkg/real/tool", PROGRAM),
+            Item::Symlink("pkg/alias", "real"),
+            Item::HardLink("pkg/tool", "pkg/alias/tool"),
+        ];
+        let unpacked = unpacked(ArchiveKind::TarGz, &fixtures::tar_gz(&items), "pkg/tool");
+        assert!(
+            matches!(unpacked.result, Err(UnpackFailure::Escapes(_))),
+            "{:?}",
+            unpacked.result
+        );
+    }
+
+    /// Windows makes no link, but unpacks what else the archive holds.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_staying_inside_is_not_made_on_windows() {
+        let items = [
+            Item::File("pkg/tool.exe", PROGRAM),
+            Item::Symlink("pkg/lib64", "lib"),
+        ];
+        for (kind, bytes) in [
+            (ArchiveKind::TarGz, fixtures::tar_gz(&items)),
+            (ArchiveKind::Zip, fixtures::zip(&items)),
+        ] {
+            let unpacked = unpacked(kind, &bytes, "pkg/tool.exe");
+            assert!(unpacked.result.is_ok(), "{kind:?}: {:?}", unpacked.result);
+            let link = unpacked.into.join("pkg").join("lib64");
+            assert!(
+                std::fs::symlink_metadata(&link).is_err(),
+                "{kind:?} made a link"
+            );
+        }
     }
 
     #[cfg(unix)]
