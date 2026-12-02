@@ -19,7 +19,7 @@
 //!   that Subagent delegated to in turn reports to it, not past it;
 //! - and the words: a [`SubagentReport`] of each stretch that settles,
 //!   saying whether it was a Continuation and what of the work it left
-//!   running, and a [`SubagentWatchesEnded`] where the last Watch of that
+//!   running, and a [`SubagentWorkEnded`] where the last Watch of that
 //!   work ends with nothing more to come of it — unless the delegating
 //!   Agent's own stop or interrupt ended it.
 //!
@@ -31,20 +31,20 @@
 //! Nothing here is stored: like everything else held beside a Session, it is
 //! lost when Shaman stops.
 
-use crate::protocol::{
-    Activity, SessionChange, SessionId, SessionSnapshot, Turn, TurnId, TurnStatus,
+use crate::protocol::{Activity, SessionChange, SessionId, Turn, TurnId, TurnStatus};
+use crate::provider::{
+    LeftRunning, Report, SubagentReport, SubagentReportOutcome, SubagentStretch, SubagentWorkEnded,
+    SubagentWorkEnding,
 };
-use crate::provider::{Report, SubagentReport, SubagentReportOutcome, SubagentWatchesEnded};
 
 use super::{
     SessionStoreState,
     brokered::{delegating_session, latest_agent_message, turn_failure},
     followed_work::{
-        Followed, WatchEnd, Work, WorkTree, hold_work, is_continuation, let_go_of_settled_branches,
-        let_go_of_spent_moves, owes_more, subagents_working_for, turn_began, turns_settled,
-        watch_ended,
+        Ending, Followed, Recipient, WatchEnd, Work, WorkTree, hold_work, is_continuation,
+        let_go_of_settled_branches, let_go_of_spent_moves, owes_more, subagents_working_for,
+        turn_began, turns_settled, watch_ended,
     },
-    session_moves::AgentMove,
     sidekick_reports::settled_turns,
 };
 
@@ -57,27 +57,21 @@ pub(super) struct DelegatingSession(pub(super) SessionId);
 /// lasts.
 pub(super) type DelegatedWork = Work<DelegatingSession>;
 
+/// A delegating Agent is owed only its Subagent's own Session's work — a
+/// Subagent that Subagent delegated to reports to it in turn — and the
+/// Continuation a Move its Subagent asked for wakes it into.
+impl Recipient for DelegatingSession {
+    const FOLLOWS_BRANCH: bool = false;
+    const OWED_MOVES: bool = true;
+}
+
 impl WorkTree<DelegatingSession> for SessionStoreState {
-    fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
-        self.sessions
-            .get(&session_id)
-            .map(|record| &record.snapshot)
-    }
-
-    fn works_now(&self, session_id: SessionId) -> Option<bool> {
-        Some(
-            self.sessions
-                .get(&session_id)
-                .is_some_and(|record| record.summary.session.working_since.is_some()),
-        )
-    }
-
     fn watches_live(&self, session_id: SessionId, delegating: DelegatingSession) -> Option<bool> {
         Some(self.sessions.get(&session_id).is_some_and(|record| {
             record
                 .watches
                 .values()
-                .any(|watch| watch.delegators.contains(&delegating))
+                .any(|watch| watch.delegators.owners.contains(&delegating))
         }))
     }
 
@@ -100,34 +94,6 @@ impl WorkTree<DelegatingSession> for SessionStoreState {
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<DelegatingSession> {
         delegating_session(&self.sessions.get(&session_id)?.snapshot, turn.id)
             .map(DelegatingSession)
-    }
-
-    /// A Move its Agent asked for in that Turn, pending still or applied
-    /// with its Continuation yet to begin. One a native Subagent asked with
-    /// no Turn of the Session's open stands for the Session's latest Turn.
-    fn wakes_after_move(&self, session_id: SessionId, turn_id: TurnId) -> bool {
-        match self.agent_moves.get(&session_id) {
-            Some(AgentMove::Continues) => true,
-            Some(AgentMove::Asked {
-                turn: Some(asked), ..
-            }) => *asked == turn_id,
-            Some(AgentMove::Asked { turn: None, .. }) => self
-                .sessions
-                .get(&session_id)
-                .and_then(|record| record.snapshot.turns.last())
-                .is_some_and(|turn| turn.id == turn_id),
-            None => false,
-        }
-    }
-
-    /// A delegating Agent is owed only its Subagent's own Session's work: a
-    /// Subagent that Subagent delegated to reports to it in turn.
-    fn follows_branch(&self) -> bool {
-        false
-    }
-
-    fn bound(&self) -> usize {
-        self.sessions.len()
     }
 }
 
@@ -230,7 +196,7 @@ impl SessionStoreState {
         let mut watches = record
             .watches
             .values()
-            .filter(|watch| watch.delegators.contains(&delegating))
+            .filter(|watch| watch.delegators.owners.contains(&delegating))
             .collect::<Vec<_>>();
         watches.sort_by_key(|watch| watch.started_at);
         watches
@@ -256,16 +222,21 @@ impl SessionStoreState {
                     self.settled_report(recipient, session_id, turn_id, repaired)
                         .map(Report::from),
                 ),
-                Followed::WatchesEnded {
+                Followed::Ended {
                     recipient,
                     session_id,
-                    within_another_turn,
+                    ending,
                 } => (
                     recipient,
-                    Some(Report::from(SubagentWatchesEnded {
+                    Some(Report::from(SubagentWorkEnded {
                         subagent: session_id,
                         name: self.subagent_name(recipient.0, session_id),
-                        within_another_turn,
+                        ending: match ending {
+                            Ending::WatchesWokeNoOne => SubagentWorkEnding::WatchesWokeNoOne,
+                            Ending::WithinAnotherTurn => {
+                                SubagentWorkEnding::WatchesSettledWithinAnotherTurn
+                            }
+                        },
                     })),
                 ),
             };
@@ -325,9 +296,15 @@ impl SessionStoreState {
                 turn_failure(snapshot, turn),
             )
             .left_working(
-                is_continuation(snapshot, turn),
-                self.delegated_watches(child, delegating),
-                subagents_working,
+                if is_continuation(snapshot, turn) {
+                    SubagentStretch::Continuation
+                } else {
+                    SubagentStretch::Delegated
+                },
+                LeftRunning {
+                    watches: self.delegated_watches(child, delegating),
+                    subagents: subagents_working,
+                },
             ),
         )
     }

@@ -31,10 +31,9 @@ pub enum Report {
     /// Of a brokered Subagent's settled stretch of work, to the Agent that
     /// delegated it.
     Subagent(SubagentReport),
-    /// That the Watches a brokered Subagent's delegated work left running
-    /// ended with nothing more to come of them, to the Agent that delegated
-    /// it.
-    SubagentWatchesEnded(SubagentWatchesEnded),
+    /// That nothing more is owed of a brokered Subagent's delegated work,
+    /// to the Agent that delegated it.
+    SubagentWorkEnded(SubagentWorkEnded),
     /// Of a Session a Sidekick set to work, to that Sidekick.
     Sidekick(SidekickReport),
     /// Of the Session's own Move, to its Agent, ahead of everything else its
@@ -48,9 +47,9 @@ impl From<SubagentReport> for Report {
     }
 }
 
-impl From<SubagentWatchesEnded> for Report {
-    fn from(report: SubagentWatchesEnded) -> Self {
-        Self::SubagentWatchesEnded(report)
+impl From<SubagentWorkEnded> for Report {
+    fn from(report: SubagentWorkEnded) -> Self {
+        Self::SubagentWorkEnded(report)
     }
 }
 
@@ -70,7 +69,7 @@ impl fmt::Display for Report {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Subagent(report) => report.fmt(formatter),
-            Self::SubagentWatchesEnded(report) => report.fmt(formatter),
+            Self::SubagentWorkEnded(report) => report.fmt(formatter),
             Self::Sidekick(report) => report.fmt(formatter),
             Self::Move(note) => note.fmt(formatter),
         }
@@ -158,15 +157,42 @@ pub struct SubagentReport {
     pub excerpt: Option<String>,
     /// Whether the excerpt stops short of the whole Message.
     pub truncated: bool,
-    /// Whether the stretch was a Continuation of the work the delegating
-    /// Agent set going, rather than the Turn a Delegation began.
-    pub continuation: bool,
-    /// What each Watch of that work the stretch left running, live still,
-    /// is doing, in its Provider's own words, earliest first.
+    /// Which stretch of the work the delegating Agent set going it was.
+    pub stretch: SubagentStretch,
+    /// What of that work the stretch left running.
+    pub left_running: LeftRunning,
+}
+
+/// Which stretch of the work a Delegation set going a Subagent Report tells
+/// of.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SubagentStretch {
+    /// The Turn the Delegation began: a spawn's, or a resume's.
+    #[default]
+    Delegated,
+    /// A Continuation of the work it set going, which something that work
+    /// left running woke the Subagent into.
+    Continuation,
+}
+
+/// What of the work a Delegation set going a settled stretch left running,
+/// each piece of which may wake its Subagent into a Continuation that
+/// another Report tells of.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LeftRunning {
+    /// What each Watch of that work, live still, is doing, in its
+    /// Provider's own words, earliest first.
     pub watches: Vec<String>,
     /// The names of the Subagents the Subagent delegated to that are still
     /// working.
-    pub subagents_working: Vec<String>,
+    pub subagents: Vec<String>,
+}
+
+impl LeftRunning {
+    /// Whether nothing of the work runs on.
+    pub fn is_empty(&self) -> bool {
+        self.watches.is_empty() && self.subagents.is_empty()
+    }
 }
 
 impl SubagentReport {
@@ -203,32 +229,24 @@ impl SubagentReport {
             error,
             excerpt,
             truncated,
-            continuation: false,
-            watches: Vec::new(),
-            subagents_working: Vec::new(),
+            stretch: SubagentStretch::Delegated,
+            left_running: LeftRunning::default(),
         }
     }
 
-    /// This Report, saying besides whether its stretch was a `continuation`,
-    /// what each of the `watches` it left running is doing, and which of the
-    /// Subagents it delegated to, by name, work on.
+    /// This Report of `stretch`, saying besides what of the work it
+    /// `left_running`.
     #[must_use]
-    pub fn left_working(
-        mut self,
-        continuation: bool,
-        watches: Vec<String>,
-        subagents_working: Vec<String>,
-    ) -> Self {
-        self.continuation = continuation;
-        self.watches = watches;
-        self.subagents_working = subagents_working;
+    pub fn left_working(mut self, stretch: SubagentStretch, left_running: LeftRunning) -> Self {
+        self.stretch = stretch;
+        self.left_running = left_running;
         self
     }
 
     /// Whether this Report says another follows: anything of the work it
     /// tells of runs on.
     pub fn promises_another(&self) -> bool {
-        !self.watches.is_empty() || !self.subagents_working.is_empty()
+        !self.left_running.is_empty()
     }
 }
 
@@ -250,7 +268,7 @@ impl fmt::Display for SubagentReport {
             "Subagent Report from Shaman: the Subagent \"{}\" you delegated to through the Broker ",
             one_line(&self.name),
         )?;
-        if self.continuation {
+        if self.stretch == SubagentStretch::Continuation {
             write!(
                 formatter,
                 "has settled a Continuation of the work you delegated to it, which {settled}"
@@ -268,24 +286,25 @@ impl fmt::Display for SubagentReport {
         )?;
         if self.promises_another() {
             formatter.write_str("\n\nIts work is not yet done.")?;
-            if !self.watches.is_empty() {
+            let LeftRunning { watches, subagents } = &self.left_running;
+            if !watches.is_empty() {
                 formatter.write_str(" It left Watches running, which may wake it:")?;
-                quoted(formatter, &self.watches)?;
+                quoted(formatter, watches)?;
                 formatter.write_str(".")?;
             }
-            if !self.subagents_working.is_empty() {
+            if !subagents.is_empty() {
                 formatter.write_str(" Subagents it delegated to are still working:")?;
-                quoted(formatter, &self.subagents_working)?;
+                quoted(formatter, subagents)?;
                 formatter.write_str(".")?;
             }
             formatter.write_str(
                 " Another Report follows when a Continuation they wake it into settles",
             )?;
-            if !self.watches.is_empty() {
+            if !watches.is_empty() {
                 formatter.write_str(", or when its Watches end waking no one")?;
             }
             formatter.write_str(".")?;
-        } else if self.continuation {
+        } else if self.stretch == SubagentStretch::Continuation {
             formatter.write_str(
                 "\n\nNothing of that work is still running, so no further Report of it follows.",
             )?;
@@ -310,30 +329,40 @@ impl fmt::Display for SubagentReport {
     }
 }
 
-/// The account a delegating Agent is given that the Watches its brokered
-/// Subagent's work left running have all ended with no Continuation of that
-/// work to come of them — waking no one, or settling within work another
-/// Agent delegated — so nothing more is owed of it (CONTEXT.md: Subagent
-/// Report).
+/// The account a delegating Agent is given that nothing more is owed of the
+/// work its Delegation set going in a brokered Subagent: what it left running
+/// ended with no Continuation of that work to come of it (CONTEXT.md:
+/// Subagent Report).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SubagentWatchesEnded {
+pub struct SubagentWorkEnded {
     /// The Subagent's own Session, which is the id every Broker Tool takes.
     pub subagent: SessionId,
     /// The name its row carries, as its spawn gave it.
     pub name: String,
-    /// Whether the last of them settled within a Turn another Agent's
-    /// Delegation began, which is reported to that Agent, rather than
-    /// waking no one.
-    pub within_another_turn: bool,
+    /// How the last of it ended.
+    pub ending: SubagentWorkEnding,
+}
+
+/// How the last of a Subagent's delegated work ended, leaving nothing more
+/// owed of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubagentWorkEnding {
+    /// Its last Watch ended waking no one: stopped, or lost with its
+    /// Provider process.
+    WatchesWokeNoOne,
+    /// Its last Watch settled within a Turn another Agent's Delegation
+    /// began, which is reported to that Agent.
+    WatchesSettledWithinAnotherTurn,
 }
 
 /// The one text it is delivered as, whichever harness carries it.
-impl fmt::Display for SubagentWatchesEnded {
+impl fmt::Display for SubagentWorkEnded {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ended = if self.within_another_turn {
-            "settled within work another Agent delegated to it, which is reported to that Agent"
-        } else {
-            "ended without waking it"
+        let ended = match self.ending {
+            SubagentWorkEnding::WatchesSettledWithinAnotherTurn => {
+                "settled within work another Agent delegated to it, which is reported to that Agent"
+            }
+            SubagentWorkEnding::WatchesWokeNoOne => "ended without waking it",
         };
         write!(
             formatter,
@@ -559,9 +588,11 @@ mod tests {
     #[test]
     fn a_report_of_a_stretch_that_left_work_running_names_it_and_says_another_follows() {
         let report = report(SubagentReportOutcome::Completed, Some("Build started.")).left_working(
-            false,
-            vec!["cargo build".to_owned(), "npm test".to_owned()],
-            vec!["Reviewer".to_owned()],
+            SubagentStretch::Delegated,
+            LeftRunning {
+                watches: vec!["cargo build".to_owned(), "npm test".to_owned()],
+                subagents: vec!["Reviewer".to_owned()],
+            },
         );
         assert!(report.promises_another());
         assert_eq!(
@@ -590,19 +621,18 @@ mod tests {
 
     fn report_with_subagents_only() -> SubagentReport {
         report(SubagentReportOutcome::Completed, Some("Delegated.")).left_working(
-            false,
-            Vec::new(),
-            vec!["Reviewer".to_owned()],
+            SubagentStretch::Delegated,
+            LeftRunning {
+                subagents: vec!["Reviewer".to_owned()],
+                ..LeftRunning::default()
+            },
         )
     }
 
     #[test]
     fn a_continuations_report_says_it_is_one_and_whether_any_of_the_work_still_runs() {
-        let done = report(SubagentReportOutcome::Completed, Some("The tests pass.")).left_working(
-            true,
-            Vec::new(),
-            Vec::new(),
-        );
+        let done = report(SubagentReportOutcome::Completed, Some("The tests pass."))
+            .left_working(SubagentStretch::Continuation, LeftRunning::default());
         assert!(!done.promises_another());
         assert_eq!(
             done.to_string(),
@@ -616,9 +646,11 @@ mod tests {
             )
         );
         let watching = report(SubagentReportOutcome::Completed, None).left_working(
-            true,
-            vec!["tail -f deploy.log".to_owned()],
-            Vec::new(),
+            SubagentStretch::Continuation,
+            LeftRunning {
+                watches: vec!["tail -f deploy.log".to_owned()],
+                ..LeftRunning::default()
+            },
         );
         assert!(watching.promises_another());
         let text = watching.to_string();
@@ -635,16 +667,16 @@ mod tests {
     #[test]
     fn watches_that_ended_say_how_and_that_nothing_more_is_owed() {
         let subagent = SessionId::new();
-        let ended = |within_another_turn| {
-            Report::from(SubagentWatchesEnded {
+        let ended = |ending| {
+            Report::from(SubagentWorkEnded {
                 subagent,
                 name: "Researcher".to_owned(),
-                within_another_turn,
+                ending,
             })
             .to_string()
         };
         assert_eq!(
-            ended(false),
+            ended(SubagentWorkEnding::WatchesWokeNoOne),
             format!(
                 "Subagent Report from Shaman: the Watches the Subagent \"Researcher\" you \
                  delegated to through the Broker left running ended without waking it, so \
@@ -654,7 +686,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ended(true),
+            ended(SubagentWorkEnding::WatchesSettledWithinAnotherTurn),
             format!(
                 "Subagent Report from Shaman: the Watches the Subagent \"Researcher\" you \
                  delegated to through the Broker left running settled within work another \

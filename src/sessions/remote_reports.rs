@@ -84,7 +84,7 @@ use crate::provider::{
 use super::{
     SessionStore, SessionStoreState,
     followed_work::{
-        WorkTree, follow_watches, let_go_of_ended_watches, let_go_of_settled_branches,
+        SessionTree, WorkTree, follow_watches, let_go_of_ended_watches, let_go_of_settled_branches,
         let_go_of_settled_subagents, started_within, turn_began, turns_settled, watch_started,
     },
     sidekick_reports::{
@@ -1393,7 +1393,7 @@ struct Replay<'a> {
     liveness_known: bool,
 }
 
-impl WorkTree<SessionId> for Replay<'_> {
+impl SessionTree for Replay<'_> {
     fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
         self.snapshots.get(&session_id).copied()
     }
@@ -1409,6 +1409,17 @@ impl WorkTree<SessionId> for Replay<'_> {
         )
     }
 
+    /// No reading of a Remote says what Moves its Agents asked for.
+    fn move_wakes(&self, _: SessionId, _: TurnId) -> bool {
+        false
+    }
+
+    fn bound(&self) -> usize {
+        self.snapshots.len()
+    }
+}
+
+impl WorkTree<SessionId> for Replay<'_> {
     /// A Watch live as the outline was read has been live ever since it
     /// started. Of one no longer live, no outline says when it ended: so
     /// where something shows one ran on — the Sidekick was told of it by an
@@ -1459,20 +1470,6 @@ impl WorkTree<SessionId> for Replay<'_> {
 
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<SessionId> {
         prompting_sidekick(self.snapshots.get(&session_id)?, turn)
-    }
-
-    /// A Sidekick is owed no Continuation a Move wakes its Agent into.
-    fn wakes_after_move(&self, _: SessionId, _: TurnId) -> bool {
-        false
-    }
-
-    /// A Sidekick is owed its whole branch.
-    fn follows_branch(&self) -> bool {
-        true
-    }
-
-    fn bound(&self) -> usize {
-        self.snapshots.len()
     }
 }
 

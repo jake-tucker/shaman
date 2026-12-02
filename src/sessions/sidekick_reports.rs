@@ -74,9 +74,9 @@ use super::{
     SessionStoreState,
     brokered::turn_failure,
     followed_work::{
-        Followed, WatchEnd, Work, WorkTree, follow_watches, hold_work, is_continuation,
-        let_go_of_settled_branches, recipients_concerned, started_within, subagents_live,
-        turn_began, turns_settled, watch_ended,
+        Ending, Followed, Recipient, SessionTree, WatchEnd, Work, WorkTree, follow_watches,
+        hold_work, is_continuation, let_go_of_settled_branches, recipients_concerned,
+        started_within, subagents_live, turn_began, turns_settled, watch_ended,
     },
 };
 
@@ -170,14 +170,14 @@ impl From<Followed<SessionId>> for Owed {
                 session_id,
                 turn_id,
             },
-            Followed::WatchesEnded {
+            Followed::Ended {
                 recipient,
                 session_id,
-                within_another_turn,
+                ending,
             } => Self::WatchesEnded {
                 sidekick: recipient,
                 session_id,
-                within_another_turn,
+                within_another_turn: ending == Ending::WithinAnotherTurn,
             },
         }
     }
@@ -287,27 +287,20 @@ pub(super) fn prompting_sidekick(snapshot: &SessionSnapshot, turn: &Turn) -> Opt
     prompt.author.as_ref()?.sidekick_session()
 }
 
+/// A Sidekick, by its own Session, is owed its whole branch, and no
+/// Continuation a Move wakes its work's Agent into.
+impl Recipient for SessionId {
+    const FOLLOWS_BRANCH: bool = true;
+    const OWED_MOVES: bool = false;
+}
+
 impl WorkTree<SessionId> for SessionStoreState {
-    fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
-        self.sessions
-            .get(&session_id)
-            .map(|record| &record.snapshot)
-    }
-
-    fn works_now(&self, session_id: SessionId) -> Option<bool> {
-        Some(
-            self.sessions
-                .get(&session_id)
-                .is_some_and(|record| record.summary.session.working_since.is_some()),
-        )
-    }
-
     fn watches_live(&self, session_id: SessionId, sidekick: SessionId) -> Option<bool> {
         Some(self.sessions.get(&session_id).is_some_and(|record| {
             record
                 .watches
                 .values()
-                .any(|watch| watch.sidekicks.contains(&sidekick))
+                .any(|watch| watch.sidekicks.owners.contains(&sidekick))
         }))
     }
 
@@ -329,20 +322,6 @@ impl WorkTree<SessionId> for SessionStoreState {
 
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<SessionId> {
         prompting_sidekick(&self.sessions.get(&session_id)?.snapshot, turn)
-    }
-
-    /// A Sidekick is owed no Continuation a Move wakes its Agent into.
-    fn wakes_after_move(&self, _: SessionId, _: TurnId) -> bool {
-        false
-    }
-
-    /// A Sidekick is owed its whole branch.
-    fn follows_branch(&self) -> bool {
-        true
-    }
-
-    fn bound(&self) -> usize {
-        self.sessions.len()
     }
 }
 
@@ -379,7 +358,7 @@ impl SessionStoreState {
             }
         }
         for (sidekick, activity_id) in delivered_answers(changes) {
-            let turn_id = WorkTree::<SessionId>::snapshot(self, session_id).and_then(|snapshot| {
+            let turn_id = SessionTree::snapshot(self, session_id).and_then(|snapshot| {
                 snapshot
                     .activities
                     .iter()
@@ -442,9 +421,9 @@ impl SessionStoreState {
             };
             for watch in record.watches.values_mut() {
                 if started_within(turn, watch.started_at)
-                    && !watch.sidekicks.contains(&work.recipient)
+                    && !watch.sidekicks.owners.contains(&work.recipient)
                 {
-                    watch.sidekicks.push(work.recipient);
+                    watch.sidekicks.owners.push(work.recipient);
                     adopted.push(work.recipient);
                 }
             }
@@ -459,7 +438,7 @@ impl SessionStoreState {
     /// whose Watches there have all ended, with no Continuation of its own to
     /// come of them, that they did — but for those among `stopped_by`, whose
     /// own interrupt was stopping it.
-    pub(super) fn follow_ended_watch(
+    pub(super) fn follow_sidekick_watch_end(
         &mut self,
         session_id: SessionId,
         end: WatchEnd,
@@ -494,7 +473,7 @@ impl SessionStoreState {
                 session_id,
                 turn_id,
             } => {
-                let snapshot = WorkTree::<SessionId>::snapshot(self, session_id)?;
+                let snapshot = SessionTree::snapshot(self, session_id)?;
                 let turn = snapshot.turns.iter().find(|turn| turn.id == turn_id)?;
                 settled_report(
                     self.subject_of(session_id),

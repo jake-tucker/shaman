@@ -30,9 +30,9 @@
 //! Delegation — and holds that Turn here as at work ([`Work::working`]);
 //! each puts what it is owed in its own words. Only a delegating Agent is
 //! owed the Continuation a Move wakes its Subagent into (see
-//! [`WorkTree::wakes_after_move`]). A Sidekick is owed its whole branch, the Turns of
+//! [`Recipient::OWED_MOVES`]). A Sidekick is owed its whole branch, the Turns of
 //! the Subagents its Turn set working included, while a delegating Agent is
-//! owed only its Subagent's own Session's (see [`WorkTree::follows_branch`]).
+//! owed only its Subagent's own Session's (see [`Recipient::FOLLOWS_BRANCH`]).
 //!
 //! The rule reads what it needs of a Server's Sessions, and holds the work
 //! owed in them, through a [`WorkTree`]: this Server's own Sessions as the
@@ -49,7 +49,7 @@ use crate::protocol::{
     TurnStatus,
 };
 
-use super::brokered::delegating_session;
+use super::{SessionStoreState, brokered::delegating_session, session_moves::AgentMove};
 
 /// One piece of work a recipient set going in a Session, of which it is
 /// owed Reports for as long as it lasts.
@@ -82,7 +82,7 @@ enum Stage {
     /// The Turn `TurnId`, settled and reported, asked for a Move of its own
     /// Session that is to wake its Agent into a Continuation once it
     /// applies: that Continuation is the recipient's, where the recipient is
-    /// owed one (see [`WorkTree::wakes_after_move`]).
+    /// owed one (see [`Recipient::OWED_MOVES`]).
     Moving(TurnId),
 }
 
@@ -121,15 +121,38 @@ impl<R> Work<R> {
     }
 }
 
-/// What the rule needs to know of the Sessions of one Server to follow the
-/// work recipients `R` set going in them, and where it holds that work.
-pub(super) trait WorkTree<R> {
+/// Who is owed Reports of the work it set going, and what of it the rule
+/// owes each kind of recipient.
+pub(super) trait Recipient: Copy + Eq {
+    /// Whether it is owed its whole branch — the work of each Subagent a
+    /// Turn of its set working, as well as that Turn's own Session's — or
+    /// only what happens in the Session the work is held in.
+    const FOLLOWS_BRANCH: bool;
+    /// Whether it is owed the Continuation a Move its work's Agent asked for
+    /// wakes that Agent into.
+    const OWED_MOVES: bool;
+}
+
+/// What the rule reads of the Sessions of one Server, whoever is owed.
+pub(super) trait SessionTree {
     /// What the Session `session_id` holds, as far as it is known here: its
     /// Turns and who opened each, its Prompts, its rows into Subagents.
     fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot>;
     /// Whether anything in the subtree of `session_id` works now: `None`
     /// where that is not known, which never counts as its having settled.
     fn works_now(&self, session_id: SessionId) -> Option<bool>;
+    /// Whether the Agent of `session_id` is still to be woken into a
+    /// Continuation for a Move it asked for in its Turn `turn_id`: a Move
+    /// pending, or applied with the Continuation yet to begin.
+    fn move_wakes(&self, session_id: SessionId, turn_id: TurnId) -> bool;
+    /// How many Sessions there are: no line of delegations is longer, so
+    /// every walk through them stops within it.
+    fn bound(&self) -> usize;
+}
+
+/// Where the rule holds the work recipients `R` set going in the Sessions of
+/// one Server, and what it needs to know of them beside those Sessions.
+pub(super) trait WorkTree<R: Recipient>: SessionTree {
     /// Whether a Watch the work of `recipient` left running in `session_id`
     /// is live now: `None` where that is not known, which never counts as
     /// their having ended.
@@ -143,18 +166,16 @@ pub(super) trait WorkTree<R> {
     /// The recipient whose act opened `turn` of `session_id` — the Prompt
     /// or Delegation it began for — where one did.
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<R>;
-    /// Whether the Agent of `session_id` is still to be woken into a
-    /// Continuation for a Move it asked for in its Turn `turn_id`, and the
-    /// recipient owed that Continuation as its work: a Move pending, or
-    /// applied with the Continuation yet to begin.
-    fn wakes_after_move(&self, session_id: SessionId, turn_id: TurnId) -> bool;
-    /// Whether a recipient is owed its whole branch — the work of each
-    /// Subagent a Turn of its set working, as well as that Turn's own
-    /// Session's — or only what happens in the Session the work is held in.
-    fn follows_branch(&self) -> bool;
-    /// How many Sessions there are: no line of delegations is longer, so
-    /// every walk through them stops within it.
-    fn bound(&self) -> usize;
+}
+
+/// Whether a recipient `R` is owed the Continuation a Move the Agent of
+/// `session_id` asked for in its Turn `turn_id` is still to wake it into.
+fn wakes_after_move<R: Recipient>(
+    tree: &impl SessionTree,
+    session_id: SessionId,
+    turn_id: TurnId,
+) -> bool {
+    R::OWED_MOVES && tree.move_wakes(session_id, turn_id)
 }
 
 /// One thing a recipient is owed a Report of, as the rule raises it, for
@@ -167,15 +188,24 @@ pub(super) enum Followed<R> {
         session_id: SessionId,
         turn_id: TurnId,
     },
-    /// The Watches the recipient's work left running in `session_id` ended
-    /// with no Continuation of the recipient's to come of them: the last
-    /// settling within a Turn someone else began, where
-    /// `within_another_turn`, and waking no one otherwise.
-    WatchesEnded {
+    /// The work the recipient set going in `session_id` ended, nothing
+    /// more owed of it, as `ending` says.
+    Ended {
         recipient: R,
         session_id: SessionId,
-        within_another_turn: bool,
+        ending: Ending,
     },
+}
+
+/// How the last of a recipient's work in a Session ended, with no
+/// Continuation of it to come.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Ending {
+    /// The last of the Watches it left running ended waking no one.
+    WatchesWokeNoOne,
+    /// The last of them settled within a Turn someone else began, which
+    /// takes what it had to say.
+    WithinAnotherTurn,
 }
 
 /// Holds `work` among what recipients set going in a Session, `works`,
@@ -192,7 +222,7 @@ pub(super) fn hold_work<R: PartialEq>(works: &mut Vec<Work<R>>, work: Work<R>) {
 /// it settles. The branch each set going is held on to where its Subagents
 /// work on, and where Watches it left running are live — or where whether
 /// they do, or are, is not known.
-pub(super) fn turns_settled<R: Copy + Eq>(
+pub(super) fn turns_settled<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
     settled: &[TurnId],
@@ -222,9 +252,8 @@ pub(super) fn turns_settled<R: Copy + Eq>(
         .then_some(Stage::FollowingSubagents);
         let watching = (tree.watches_live(session_id, work.recipient) != Some(false))
             .then_some(Stage::Watching);
-        let moving = tree
-            .wakes_after_move(session_id, turn_id)
-            .then_some(Stage::Moving(turn_id));
+        let moving =
+            wakes_after_move::<R>(tree, session_id, turn_id).then_some(Stage::Moving(turn_id));
         moved.push((work, [delegated, delegates, watching, moving]));
     }
     if let Some(works) = tree.works_mut(session_id) {
@@ -250,7 +279,7 @@ pub(super) fn turns_settled<R: Copy + Eq>(
 /// from then on: those whose work that Turn is. A Watch heard to start with
 /// no Turn active was started in the Turn before, its Provider telling of it
 /// late, and is the work of whoever opened that Turn.
-pub(super) fn watch_started<R: Copy + Eq>(
+pub(super) fn watch_started<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
     active: Option<TurnId>,
@@ -281,7 +310,7 @@ pub(super) fn watch_started<R: Copy + Eq>(
 /// Has `recipient` follow the Watches its work left running in `session_id`,
 /// one of them being live: a wake the last to settle had yet to bring is
 /// followed with them.
-pub(super) fn follow_watches<R: Copy + Eq>(
+pub(super) fn follow_watches<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
     recipient: R,
@@ -305,7 +334,7 @@ pub(super) fn follow_watches<R: Copy + Eq>(
 }
 
 /// Whether the Turn `turn_id` of `session_id` is work of `recipient`.
-fn is_work_of<R: Copy + Eq>(
+fn is_work_of<R: Recipient>(
     tree: &impl WorkTree<R>,
     session_id: SessionId,
     turn_id: TurnId,
@@ -328,7 +357,7 @@ fn is_work_of<R: Copy + Eq>(
 /// followed on, and Watches not known to be are followed no further than
 /// this Turn: a Continuation carries them on in what it leaves running
 /// itself.
-pub(super) fn turn_began<R: Copy + Eq>(
+pub(super) fn turn_began<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
     turn_id: TurnId,
@@ -393,10 +422,10 @@ pub(super) fn turn_began<R: Copy + Eq>(
         if continuation && held {
             hold_work(works, own);
         } else if !is_own && live != Some(true) && held {
-            owed.push(Followed::WatchesEnded {
+            owed.push(Followed::Ended {
                 recipient: work.recipient,
                 session_id,
-                within_another_turn: true,
+                ending: Ending::WithinAnotherTurn,
             });
         }
         // Watches not known to be live are followed on through the Turn
@@ -429,7 +458,7 @@ pub(super) fn turn_began<R: Copy + Eq>(
 /// Lets go of each Move a recipient's settled Turn in `session_id` asked for
 /// that is no longer to wake its Agent: replaced, cancelled, failed, or
 /// given up on. Nothing comes of it, so nothing is told.
-pub(super) fn let_go_of_spent_moves<R: Copy + Eq>(
+pub(super) fn let_go_of_spent_moves<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
 ) {
@@ -437,7 +466,7 @@ pub(super) fn let_go_of_spent_moves<R: Copy + Eq>(
         .works(session_id)
         .iter()
         .filter(|work| match work.stage {
-            Stage::Moving(turn_id) => !tree.wakes_after_move(session_id, turn_id),
+            Stage::Moving(turn_id) => !wakes_after_move::<R>(tree, session_id, turn_id),
             _ => false,
         })
         .copied()
@@ -450,11 +479,11 @@ pub(super) fn let_go_of_spent_moves<R: Copy + Eq>(
 /// Whether more is owed of the work recipients set going in `session_id`:
 /// a Turn of it working, or anything it left going — Subagents, Watches, a
 /// wake or a Move — that may yet bring a Continuation.
-pub(super) fn owes_more<R: Copy + Eq>(tree: &impl WorkTree<R>, session_id: SessionId) -> bool {
+pub(super) fn owes_more<R: Recipient>(tree: &impl WorkTree<R>, session_id: SessionId) -> bool {
     tree.works(session_id).iter().any(|work| {
         tree.recipient_held(work.recipient)
             && match work.stage {
-                Stage::Moving(turn_id) => tree.wakes_after_move(session_id, turn_id),
+                Stage::Moving(turn_id) => wakes_after_move::<R>(tree, session_id, turn_id),
                 _ => true,
             }
     })
@@ -469,7 +498,7 @@ pub(super) fn owes_more<R: Copy + Eq>(tree: &impl WorkTree<R>, session_id: Sessi
 /// nothing to come, which the recipient is owed the telling of. A recipient
 /// among `stopped_by`, whose own stop was stopping that Watch, is owed no
 /// telling of its ending waking no one.
-pub(super) fn watch_ended<R: Copy + Eq>(
+pub(super) fn watch_ended<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
     end: WatchEnd,
@@ -519,10 +548,14 @@ pub(super) fn watch_ended<R: Copy + Eq>(
         }
         let stopped = end == WatchEnd::Silent && stopped_by.contains(&work.recipient);
         if !is_own && held && !stopped {
-            owed.push(Followed::WatchesEnded {
+            owed.push(Followed::Ended {
                 recipient: work.recipient,
                 session_id,
-                within_another_turn: active.is_some(),
+                ending: if active.is_some() {
+                    Ending::WithinAnotherTurn
+                } else {
+                    Ending::WatchesWokeNoOne
+                },
             });
         }
     }
@@ -533,7 +566,7 @@ pub(super) fn watch_ended<R: Copy + Eq>(
 /// `session_id` that are known to have ended, answering what each recipient
 /// is owed the telling of: for a tree read whole at one moment, where no
 /// Watch's ending is heard of as it happens.
-pub(super) fn let_go_of_ended_watches<R: Copy + Eq>(
+pub(super) fn let_go_of_ended_watches<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
 ) -> Vec<Followed<R>> {
@@ -552,10 +585,10 @@ pub(super) fn let_go_of_ended_watches<R: Copy + Eq>(
             works.retain(|held| *held != work);
         }
         if tree.recipient_held(work.recipient) {
-            owed.push(Followed::WatchesEnded {
+            owed.push(Followed::Ended {
                 recipient: work.recipient,
                 session_id,
-                within_another_turn: false,
+                ending: Ending::WatchesWokeNoOne,
             });
         }
     }
@@ -566,7 +599,7 @@ pub(super) fn let_go_of_ended_watches<R: Copy + Eq>(
 /// in `session_id` worked on at the moment `at` — now, where `None`: `None`
 /// where it may have, not being known. Of a moment past, each row says
 /// first, by when it set its Subagent working and how long that worked.
-pub(super) fn subagents_live<R: Copy + Eq>(
+pub(super) fn subagents_live<R: Recipient>(
     tree: &impl WorkTree<R>,
     session_id: SessionId,
     recipient: R,
@@ -599,7 +632,7 @@ pub(super) fn subagents_live<R: Copy + Eq>(
 /// `session_id` that work on now, in the order their rows stand: each whose
 /// latest row there stands in such a Turn, still open, or its Session still
 /// working.
-pub(super) fn subagents_working_for<R: Copy + Eq>(
+pub(super) fn subagents_working_for<R: Recipient>(
     tree: &impl WorkTree<R>,
     session_id: SessionId,
     recipient: R,
@@ -641,8 +674,8 @@ pub(super) fn subagents_working_for<R: Copy + Eq>(
 /// known to have settled by the moment `at`, each by how long its row says
 /// it worked: never known of now, where `at` is `None`, which the Sessions'
 /// own liveness says instead.
-fn subagents_settled_by<R>(
-    tree: &impl WorkTree<R>,
+fn subagents_settled_by(
+    tree: &impl SessionTree,
     session_id: SessionId,
     turn_id: TurnId,
     at: Option<SessionTimestamp>,
@@ -671,8 +704,8 @@ fn subagents_settled_by<R>(
 /// known to have been working at the moment `at`, by its row: set working
 /// by then, and working still or for longer than until then. Never known of
 /// now, where `at` is `None`.
-fn subagent_worked_at<R>(
-    tree: &impl WorkTree<R>,
+fn subagent_worked_at(
+    tree: &impl SessionTree,
     session_id: SessionId,
     turn_id: TurnId,
     at: Option<SessionTimestamp>,
@@ -719,7 +752,7 @@ fn holds_only_rows(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
 /// `session_id` that are known to have settled whole with no Continuation
 /// begun since, answering each recipient that followed them: for a tree
 /// read whole at one moment, which says of no Continuation yet to begin.
-pub(super) fn let_go_of_settled_subagents<R: Copy + Eq>(
+pub(super) fn let_go_of_settled_subagents<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
 ) -> Vec<R> {
@@ -742,7 +775,7 @@ pub(super) fn let_go_of_settled_subagents<R: Copy + Eq>(
 /// `session_id` or a Session above it, known to have settled whole. Where a
 /// Turn is at work in the Session holding it, that Turn takes what the
 /// Subagents had to say, so no Continuation they wake is followed for.
-pub(super) fn let_go_of_settled_branches<R: Copy + Eq>(
+pub(super) fn let_go_of_settled_branches<R: Recipient>(
     tree: &mut impl WorkTree<R>,
     session_id: SessionId,
 ) {
@@ -784,7 +817,7 @@ pub(super) fn let_go_of_settled_branches<R: Copy + Eq>(
 }
 
 /// `session_id` and every Session above it, nearest first.
-fn lineage<R>(tree: &impl WorkTree<R>, session_id: SessionId) -> Vec<SessionId> {
+fn lineage(tree: &impl SessionTree, session_id: SessionId) -> Vec<SessionId> {
     let mut lineage = vec![session_id];
     let mut at = session_id;
     while let Some(parent) = tree
@@ -806,7 +839,7 @@ fn lineage<R>(tree: &impl WorkTree<R>, session_id: SessionId) -> Vec<SessionId> 
 /// branch, up through each delegation that had set the Session asking
 /// working at that moment — those whose Turn set that Subagent working,
 /// while that Turn works or its branch works on.
-pub(super) fn recipients_concerned<R: Copy + Eq>(
+pub(super) fn recipients_concerned<R: Recipient>(
     tree: &impl WorkTree<R>,
     session_id: SessionId,
     turn_id: TurnId,
@@ -828,7 +861,7 @@ pub(super) fn recipients_concerned<R: Copy + Eq>(
             };
             (concerns && tree.recipient_held(work.recipient)).then_some(work.recipient)
         }));
-        if !tree.follows_branch() {
+        if !R::FOLLOWS_BRANCH {
             break;
         }
         remaining = match remaining.checked_sub(1) {
@@ -847,8 +880,8 @@ pub(super) fn recipients_concerned<R: Copy + Eq>(
 /// by that Session's latest row leading into it by then, which stands in the
 /// Turn that delegated. `None` for a top-level Session, which no one sets
 /// working.
-fn delegation_of<R>(
-    tree: &impl WorkTree<R>,
+fn delegation_of(
+    tree: &impl SessionTree,
     session_id: SessionId,
     turn_id: TurnId,
     at: Option<SessionTimestamp>,
@@ -877,8 +910,8 @@ fn delegation_of<R>(
 /// had resumed is that Turn's — has yet to settle, or whose Session still
 /// works, a Subagent of its own included. `None` where it may, not being
 /// known.
-fn branch_works_on<R>(
-    tree: &impl WorkTree<R>,
+fn branch_works_on(
+    tree: &impl SessionTree,
     session_id: SessionId,
     turn_id: TurnId,
     at: Option<SessionTimestamp>,
@@ -955,6 +988,45 @@ pub(super) fn is_continuation(snapshot: &SessionSnapshot, turn: &Turn) -> bool {
     turn.is_continuation() && delegating_session(snapshot, turn.id).is_none()
 }
 
+/// This Server's own Sessions, as the store holds them.
+impl SessionTree for SessionStoreState {
+    fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
+        self.sessions
+            .get(&session_id)
+            .map(|record| &record.snapshot)
+    }
+
+    fn works_now(&self, session_id: SessionId) -> Option<bool> {
+        Some(
+            self.sessions
+                .get(&session_id)
+                .is_some_and(|record| record.summary.session.working_since.is_some()),
+        )
+    }
+
+    /// A Move its Agent asked for in that Turn, pending still or applied
+    /// with its Continuation yet to begin. One a native Subagent asked with
+    /// no Turn of the Session's open stands for the Session's latest Turn.
+    fn move_wakes(&self, session_id: SessionId, turn_id: TurnId) -> bool {
+        match self.agent_moves.get(&session_id) {
+            Some(AgentMove::Continues) => true,
+            Some(AgentMove::Asked {
+                turn: Some(asked), ..
+            }) => *asked == turn_id,
+            Some(AgentMove::Asked { turn: None, .. }) => self
+                .sessions
+                .get(&session_id)
+                .and_then(|record| record.snapshot.turns.last())
+                .is_some_and(|turn| turn.id == turn_id),
+            None => false,
+        }
+    }
+
+    fn bound(&self) -> usize {
+        self.sessions.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
@@ -981,7 +1053,14 @@ mod tests {
         departed: HashSet<Agent>,
     }
 
-    impl WorkTree<Agent> for Tree {
+    /// As a delegating Agent is: owed only what happens in the Session its
+    /// work is held in, and the Continuation a Move wakes.
+    impl Recipient for Agent {
+        const FOLLOWS_BRANCH: bool = false;
+        const OWED_MOVES: bool = true;
+    }
+
+    impl SessionTree for Tree {
         fn snapshot(&self, session_id: SessionId) -> Option<&SessionSnapshot> {
             self.snapshots.get(&session_id)
         }
@@ -990,6 +1069,16 @@ mod tests {
             Some(self.working.contains(&session_id))
         }
 
+        fn move_wakes(&self, session_id: SessionId, turn_id: TurnId) -> bool {
+            self.moves.contains(&(session_id, turn_id))
+        }
+
+        fn bound(&self) -> usize {
+            self.snapshots.len()
+        }
+    }
+
+    impl WorkTree<Agent> for Tree {
         fn watches_live(&self, session_id: SessionId, recipient: Agent) -> Option<bool> {
             Some(
                 self.watches
@@ -1014,20 +1103,6 @@ mod tests {
 
         fn opened_by(&self, _: SessionId, turn: &Turn) -> Option<Agent> {
             self.openers.get(&turn.id).copied()
-        }
-
-        fn wakes_after_move(&self, session_id: SessionId, turn_id: TurnId) -> bool {
-            self.moves.contains(&(session_id, turn_id))
-        }
-
-        /// As a delegating Agent is, owed only what happens in the Session
-        /// its work is held in.
-        fn follows_branch(&self) -> bool {
-            false
-        }
-
-        fn bound(&self) -> usize {
-            self.snapshots.len()
         }
     }
 
@@ -1164,10 +1239,14 @@ mod tests {
     }
 
     fn ended(recipient: Agent, session_id: SessionId, within: bool) -> Followed<Agent> {
-        Followed::WatchesEnded {
+        Followed::Ended {
             recipient,
             session_id,
-            within_another_turn: within,
+            ending: if within {
+                Ending::WithinAnotherTurn
+            } else {
+                Ending::WatchesWokeNoOne
+            },
         }
     }
 
@@ -1292,9 +1371,7 @@ mod tests {
         assert_eq!(owed, []);
         let mut owed = tree.settles(session, continuation);
         owed.sort_by_key(|owed| match owed {
-            Followed::Settled { recipient, .. } | Followed::WatchesEnded { recipient, .. } => {
-                *recipient
-            }
+            Followed::Settled { recipient, .. } | Followed::Ended { recipient, .. } => *recipient,
         });
         assert_eq!(
             owed,

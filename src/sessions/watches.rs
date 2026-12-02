@@ -15,7 +15,7 @@ use crate::provider::ProviderWatchId;
 
 use super::{
     SessionStore, SessionStoreState,
-    followed_work::{WatchEnd, watch_started},
+    followed_work::{Recipient, WatchEnd, watch_started},
     projection::active_turn_id,
     subagent_reports::DelegatingSession,
 };
@@ -32,17 +32,38 @@ pub(super) struct LiveWatch {
     pub(super) started_at: SessionTimestamp,
     /// The Sidekicks whose work left it running, each owed Sidekick Reports
     /// of what comes of it (CONTEXT.md: Sidekick Report).
-    pub(super) sidekicks: Vec<SessionId>,
-    /// Those of them whose own interrupt is stopping it, owed no telling
-    /// that it ended.
-    pub(super) stopped_by: Vec<SessionId>,
+    pub(super) sidekicks: WatchFollowers<SessionId>,
     /// The delegating Agents whose Delegations' work left it running in a
     /// brokered Subagent's Session, each owed Subagent Reports of what comes
     /// of it (CONTEXT.md: Subagent Report).
-    pub(super) delegators: Vec<DelegatingSession>,
+    pub(super) delegators: WatchFollowers<DelegatingSession>,
+}
+
+/// Those of one kind of recipient whose work left a Watch running, and so
+/// follow it for the Reports its ending owes them.
+#[derive(Debug)]
+pub(super) struct WatchFollowers<R> {
+    /// Each recipient whose work left it running.
+    pub(super) owners: Vec<R>,
     /// Those of them whose own stop or interrupt is stopping it, owed no
     /// telling that it ended.
-    pub(super) stopped_by_delegators: Vec<DelegatingSession>,
+    pub(super) stopped_by: Vec<R>,
+}
+
+impl<R: Recipient> WatchFollowers<R> {
+    fn new(owners: Vec<R>) -> Self {
+        Self {
+            owners,
+            stopped_by: Vec::new(),
+        }
+    }
+
+    /// Marks `recipient`, where it follows the Watch, as stopping it.
+    fn stopping(&mut self, recipient: R) {
+        if self.owners.contains(&recipient) && !self.stopped_by.contains(&recipient) {
+            self.stopped_by.push(recipient);
+        }
+    }
 }
 
 impl SessionStore {
@@ -105,24 +126,9 @@ impl SessionStore {
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
         if !record.watches.contains_key(&watch_id) {
             let active = active_turn_id(&record.snapshot)?;
-            let sidekicks = watch_started::<SessionId>(&mut *state, session_id, active, None);
-            // The Delegation's Turn it started in is its delegating Agent's
-            // work from its first moment, a commit having yet to tell of it.
-            state.hold_delegations(session_id, &[]);
-            let delegators =
-                watch_started::<DelegatingSession>(&mut *state, session_id, active, None);
+            let watch = state.follow_started_watch(session_id, active, description, started_at);
             if let Some(record) = state.sessions.get_mut(&session_id) {
-                record.watches.insert(
-                    watch_id,
-                    LiveWatch {
-                        description,
-                        started_at,
-                        sidekicks,
-                        stopped_by: Vec::new(),
-                        delegators,
-                        stopped_by_delegators: Vec::new(),
-                    },
-                );
+                record.watches.insert(watch_id, watch);
             }
         }
         state.reconcile_liveness(&self.storage, session_id);
@@ -159,8 +165,7 @@ impl SessionStore {
         } else {
             WatchEnd::Silent
         };
-        state.follow_ended_watch(session_id, end, &settled.stopped_by);
-        state.follow_delegated_watch_end(session_id, end, &settled.stopped_by_delegators);
+        state.follow_ended_watch(session_id, end, Some(&settled));
         Some(settled.description)
     }
 
@@ -196,8 +201,7 @@ impl SessionStore {
         }
         state.announce_subagent_tree(owner);
         for current in riding {
-            state.follow_ended_watch(current, WatchEnd::Lost, &[]);
-            state.follow_delegated_watch_end(current, WatchEnd::Lost, &[]);
+            state.follow_ended_watch(current, WatchEnd::Lost, None);
         }
     }
 
@@ -216,9 +220,7 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                if watch.sidekicks.contains(&sidekick) && !watch.stopped_by.contains(&sidekick) {
-                    watch.stopped_by.push(sidekick);
-                }
+                watch.sidekicks.stopping(sidekick);
             }
         }
     }
@@ -241,10 +243,9 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                for delegating in watch.delegators.clone() {
-                    let own = stopped.contains(&delegating.0) || by == Some(delegating.0);
-                    if own && !watch.stopped_by_delegators.contains(&delegating) {
-                        watch.stopped_by_delegators.push(delegating);
+                for delegating in watch.delegators.owners.clone() {
+                    if stopped.contains(&delegating.0) || by == Some(delegating.0) {
+                        watch.delegators.stopping(delegating);
                     }
                 }
             }
@@ -264,7 +265,7 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                watch.stopped_by_delegators.clear();
+                watch.delegators.stopped_by.clear();
             }
         }
     }
@@ -282,13 +283,59 @@ impl SessionStore {
                 continue;
             };
             for watch in record.watches.values_mut() {
-                watch.stopped_by.retain(|held| *held != sidekick);
+                watch.sidekicks.stopped_by.retain(|held| *held != sidekick);
             }
         }
     }
 }
 
 impl SessionStoreState {
+    /// The Watch whose Agent `session_id`'s just left running, doing
+    /// `description` since `started_at` while its Turn `active` worked,
+    /// followed by each recipient whose work left it running: Sidekicks and
+    /// delegating Agents alike.
+    fn follow_started_watch(
+        &mut self,
+        session_id: SessionId,
+        active: Option<crate::protocol::TurnId>,
+        description: String,
+        started_at: SessionTimestamp,
+    ) -> LiveWatch {
+        let sidekicks = watch_started::<SessionId>(self, session_id, active, None);
+        // The Delegation's Turn it started in is its delegating Agent's work
+        // from its first moment, a commit having yet to tell of it.
+        self.hold_delegations(session_id, &[]);
+        let delegators = watch_started::<DelegatingSession>(self, session_id, active, None);
+        LiveWatch {
+            description,
+            started_at,
+            sidekicks: WatchFollowers::new(sidekicks),
+            delegators: WatchFollowers::new(delegators),
+        }
+    }
+
+    /// Follows the work recipients set going in `session_id` through a Watch
+    /// of its ending as `end` — `settled`, where one settled, and a loss of
+    /// every Watch there otherwise — which no commit tells of: telling each
+    /// recipient whose Watches there have all ended, with no Continuation of
+    /// its work to come of them, that nothing more is owed, but for those
+    /// whose own stop was stopping it.
+    fn follow_ended_watch(
+        &mut self,
+        session_id: SessionId,
+        end: WatchEnd,
+        settled: Option<&LiveWatch>,
+    ) {
+        let (sidekicks, delegators) = settled.map_or((&[][..], &[][..]), |watch| {
+            (
+                watch.sidekicks.stopped_by.as_slice(),
+                watch.delegators.stopped_by.as_slice(),
+            )
+        });
+        self.follow_sidekick_watch_end(session_id, end, sidekicks);
+        self.follow_delegated_watch_end(session_id, end, delegators);
+    }
+
     /// The Watches the Session's own Agent left running that are live,
     /// earliest first: none of those of the Sessions below it.
     pub(super) fn own_watches(&self, session_id: SessionId) -> Vec<WatchSummary> {
@@ -323,7 +370,7 @@ impl SessionStoreState {
             .into_iter()
             .filter_map(|current| self.sessions.get(&current))
             .flat_map(|record| record.watches.values())
-            .filter(|watch| watch.sidekicks.contains(&sidekick))
+            .filter(|watch| watch.sidekicks.owners.contains(&sidekick))
             .collect::<Vec<_>>();
         watches.sort_by_key(|watch| watch.started_at);
         watches

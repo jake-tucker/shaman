@@ -8,7 +8,9 @@
 //! `stops::interrupting_a_monitoring_parent_stops_the_watches_its_brokered_subagent_left_running_through_the_subagents_own_provider`;
 //! what follows is the rest of the tree's Watches.
 
-use shaman::provider::{ProviderWatchId, ProviderWatchOutcome, Report, SubagentWatchesEnded};
+use shaman::provider::{
+    ProviderWatchId, ProviderWatchOutcome, Report, SubagentWorkEnded, SubagentWorkEnding,
+};
 
 use super::stops::interrupt;
 use super::*;
@@ -129,10 +131,10 @@ async fn a_watch_a_brokered_subagent_started_is_stopped_through_its_own_provider
         .expect("the Report wakes the parent");
     assert_eq!(
         woken.reports(),
-        [Report::from(SubagentWatchesEnded {
+        [Report::from(SubagentWorkEnded {
             subagent: child_id,
             name: "Researcher".to_owned(),
-            within_another_turn: false,
+            ending: SubagentWorkEnding::WatchesWokeNoOne,
         })]
     );
     woken.succeed();

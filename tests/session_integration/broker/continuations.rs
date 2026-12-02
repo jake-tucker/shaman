@@ -13,8 +13,8 @@
 //! Agent would read.
 
 use shaman::provider::{
-    ProviderWatchId, ProviderWatchOutcome, Report, SubagentReport, SubagentReportOutcome,
-    SubagentWatchesEnded,
+    LeftRunning, ProviderWatchId, ProviderWatchOutcome, Report, SubagentReport,
+    SubagentReportOutcome, SubagentStretch, SubagentWorkEnded, SubagentWorkEnding,
 };
 
 use super::reports::{ANSWER, report_of};
@@ -84,9 +84,11 @@ fn continuation_report(
         None,
     )
     .left_working(
-        true,
-        watches.iter().map(|watch| (*watch).to_owned()).collect(),
-        Vec::new(),
+        SubagentStretch::Continuation,
+        LeftRunning {
+            watches: watches.iter().map(|watch| (*watch).to_owned()).collect(),
+            ..LeftRunning::default()
+        },
     )
     .into()
 }
@@ -138,9 +140,11 @@ async fn settled_watching(delegating: &mut Delegating) -> (SessionId, Controlled
     assert_eq!(
         reports,
         [Report::from(expected.left_working(
-            false,
-            vec!["cargo test".to_owned()],
-            Vec::new()
+            SubagentStretch::Delegated,
+            LeftRunning {
+                watches: vec!["cargo test".to_owned()],
+                ..LeftRunning::default()
+            }
         ))],
         "the Report of a Turn that left a Watch running names it and says another follows"
     );
@@ -199,13 +203,13 @@ async fn a_continuation_a_watch_wakes_is_reported_and_adds_no_row() {
         .expect("shut down server");
 }
 
-/// The Report that the Watches `child_id`'s delegated work left running
-/// ended with nothing more to come of them.
-fn watches_ended(child_id: SessionId, within_another_turn: bool) -> Report {
-    SubagentWatchesEnded {
+/// The Report that nothing more is owed of `child_id`'s delegated work, its
+/// last ending as `ending` says.
+fn work_ended(child_id: SessionId, ending: SubagentWorkEnding) -> Report {
+    SubagentWorkEnded {
         subagent: child_id,
         name: "Researcher".to_owned(),
-        within_another_turn,
+        ending,
     }
     .into()
 }
@@ -249,7 +253,7 @@ async fn watches_ending_waking_no_one_are_told_once_as_nothing_more_owed() {
             "the Report of the Watches' ending wakes the parent"
         )
         .await,
-        [watches_ended(child_id, false)]
+        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
     );
     next_report_is_a_later_subagents(&mut delegating).await;
 
@@ -325,9 +329,9 @@ async fn a_continuation_a_grandchilds_report_wakes_is_reported() {
     .await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     let report = as_subagent(&reports[0]);
-    assert!(!report.continuation);
+    assert_eq!(report.stretch, SubagentStretch::Delegated);
     assert_eq!(
-        report.subagents_working,
+        report.left_running.subagents,
         ["Researcher"],
         "the Report names the Subagent it delegated to, still working"
     );
@@ -430,9 +434,11 @@ async fn a_resume_while_the_earlier_delegations_watch_runs_on_reports_it_and_its
     assert_eq!(
         reports,
         [Report::from(expected.left_working(
-            false,
-            vec!["cargo test".to_owned()],
-            Vec::new()
+            SubagentStretch::Delegated,
+            LeftRunning {
+                watches: vec!["cargo test".to_owned()],
+                ..LeftRunning::default()
+            }
         ))],
         "the Watch the earlier Delegation left runs on, and is named"
     );
@@ -522,7 +528,7 @@ async fn a_watch_heard_of_after_its_turn_settled_is_that_turns_delegated_work() 
             "the Report of the Watch's ending wakes the parent"
         )
         .await,
-        [watches_ended(child_id, false)],
+        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)],
         "the Watch was the settled Turn's, and so the parent's to be told of"
     );
 
@@ -600,7 +606,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
             "the Report of the Watch's ending wakes the parent"
         )
         .await,
-        [watches_ended(child_id, false)]
+        [work_ended(child_id, SubagentWorkEnding::WatchesWokeNoOne)]
     );
     assert_eq!(
         delegating
