@@ -14,13 +14,13 @@
 //! windows stay in step. A Setting it changes goes through the same administration call every Setting does, shown at
 //! once and sprung back with the settings view's own failure words where the Server refuses it.
 //!
-//! The ACP Registry browser and the form defining an ACP Provider by hand open inside the sheet as a
-//! [`ProvidersSubview`], under a `← Providers` breadcrumb that `Esc` steps back from before it closes the sheet; what
-//! each draws is [`subview_body`]'s.
+//! The ACP Registry browser ([`registry`]) and the form defining an ACP Provider by hand ([`manual`]) open inside the
+//! sheet as a [`ProvidersSubview`], under a `← Providers / <subview>` breadcrumb that `Esc` steps back from before it
+//! closes the sheet: no dialog stands over another.
 //!
 //! What a reader does here that a key or a plugin may ask too runs through a semantic command
-//! ([`Window::run_providers_command`]): turning the Provider in focus on or off, the two checks, and stepping back out
-//! of a subview.
+//! ([`Window::run_providers_command`]): turning the Provider in focus on or off, the two checks, opening either
+//! subview and stepping back out of it, and what each subview's buttons do.
 
 use std::collections::HashMap;
 
@@ -52,6 +52,8 @@ use crate::run::own::{
 };
 use crate::window::Window;
 
+pub(crate) mod manual;
+pub(crate) mod registry;
 pub(crate) mod removal;
 
 #[cfg(test)]
@@ -240,6 +242,10 @@ pub(crate) struct ProvidersView {
     /// A note left on one Provider by the last change made to it: what draining it left, or why it failed.
     notice: Option<(ProviderId, String)>,
     pub(crate) removal: Option<RemovalDialog>,
+    /// The ACP Registry browser's state, kept while the reader steps back to the Providers.
+    pub(crate) registry: registry::RegistryBrowser,
+    /// The form defining an ACP Provider by hand, while it is open.
+    pub(crate) manual: Option<manual::ManualForm>,
     /// Setting changes in flight, by Provider and Setting, each with the Setting request it awaits; and the Provider
     /// whose last change failed.
     pending: HashMap<(ProviderId, PendingSetting), (u64, PendingChange)>,
@@ -262,6 +268,8 @@ impl Default for ProvidersView {
             updating: None,
             notice: None,
             removal: None,
+            registry: registry::RegistryBrowser::default(),
+            manual: None,
             pending: HashMap::new(),
             failed: None,
             next_request_id: 1,
@@ -309,6 +317,8 @@ impl ProvidersView {
         self.foot_notice = None;
         self.notice = None;
         self.removal = None;
+        self.registry.clear_transient();
+        self.manual = None;
         self.pending.clear();
         self.failed = None;
         self.subview = ProvidersSubview::Detail;
@@ -319,6 +329,25 @@ impl ProvidersView {
     pub(crate) fn pose(&mut self, inventory: ProviderInventory, selected: Option<&str>) {
         self.inventory = Some(inventory);
         self.selected = selected.map(ProviderId::new);
+    }
+
+    /// Opens the manual form, for a scene: a new definition, or the one of `editing` in the inventory posed.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_manual_form(&mut self, editing: Option<ProviderId>) {
+        let form = match &editing {
+            Some(provider) => {
+                let definition = self
+                    .inventory
+                    .as_ref()
+                    .and_then(|inventory| inventory.entry(provider))
+                    .and_then(|entry| entry.manual.as_ref())
+                    .expect("the inventory posed defines the provider by hand");
+                manual::ManualForm::editing(provider, definition)
+            }
+            None => manual::ManualForm::new(),
+        };
+        self.manual = Some(form);
+        self.subview = ProvidersSubview::ManualForm { editing };
     }
 
     /// Notes `note` on `provider`, for a scene.
@@ -410,8 +439,9 @@ impl Window {
         self.settings.providers.begin_read().into_iter().collect()
     }
 
-    /// Answers the Providers tab's semantic commands: turning the Provider in focus on or off, the two checks, and
-    /// stepping back out of a subview. Answers whether `command` was one of them and did anything.
+    /// Answers the Providers tab's semantic commands: turning the Provider in focus on or off, the two checks, opening
+    /// either subview and stepping back out of it, and, while a subview is open, its own. Answers whether `command`
+    /// was one of them and did anything.
     pub(crate) fn run_providers_command(
         &mut self,
         command: SemanticCommandId,
@@ -434,13 +464,58 @@ impl Window {
                 true
             }
             SemanticCommandId::SettingsProviderLeave => self.leave_providers_subview(tx),
-            _ => false,
+            SemanticCommandId::SettingsProvidersBrowseRegistry => {
+                self.open_registry_browser(tx);
+                true
+            }
+            SemanticCommandId::SettingsProvidersAddManual => {
+                self.open_manual_form(None, tx);
+                true
+            }
+            command => match self.settings.providers.subview {
+                ProvidersSubview::Registry => self.run_registry_command(command),
+                ProvidersSubview::ManualForm { .. } => self.run_manual_form_command(command, tx),
+                ProvidersSubview::Detail => false,
+            },
         }
     }
 
     /// Takes the answer to one of the window's own requests.
     pub(crate) fn take_own(&mut self, tx: &mut Tx, answer: OwnAnswer) -> Vec<Ask> {
         let OwnAnswer::Providers(answer) = answer;
+        // What the ACP Registry browser and the manual form asked is theirs to take.
+        let answer = match answer {
+            ProvidersAnswer::RegistryRead { request_id, result } => {
+                self.take_registry_read(request_id, result);
+                return Vec::new();
+            }
+            ProvidersAnswer::Installed {
+                request_id,
+                provider,
+                result,
+            } => {
+                return self
+                    .take_registry_install(tx, request_id, provider, registry::install_note(result))
+                    .unwrap_or_default();
+            }
+            ProvidersAnswer::Updated {
+                request_id,
+                provider,
+                result,
+            } if self.registry_update_in_flight(request_id, &provider) => {
+                return self
+                    .take_registry_install(tx, request_id, provider, registry::update_note(result))
+                    .unwrap_or_default();
+            }
+            ProvidersAnswer::ManualDefined {
+                request_id, result, ..
+            } => {
+                return self
+                    .take_manual_defined(tx, request_id, result)
+                    .unwrap_or_default();
+            }
+            answer => answer,
+        };
         let view = &mut self.settings.providers;
         let mut read_again = false;
         match answer {
@@ -527,6 +602,9 @@ impl Window {
                     Err(failure) => dialog.failure = Some(failure),
                 }
             }
+            ProvidersAnswer::RegistryRead { .. }
+            | ProvidersAnswer::Installed { .. }
+            | ProvidersAnswer::ManualDefined { .. } => {}
         }
         if read_again {
             return self.settings.providers.begin_read().into_iter().collect();
@@ -694,6 +772,7 @@ impl Window {
         self.reply(vec![providers_ask(ProvidersRequest::Update {
             request_id,
             provider,
+            channel: None,
         })]);
     }
 
@@ -703,12 +782,14 @@ impl Window {
         tx.focus_when_shown(super::SETTINGS_BACK_KEY, false);
     }
 
-    /// Steps back from a subview to the Providers, answering whether there was one to step back from.
+    /// Steps back from a subview to the Providers, answering whether there was one to step back from. The manual form
+    /// goes with it, and the secrets it held; what the ACP Registry browser has under way goes on.
     pub(crate) fn leave_providers_subview(&mut self, tx: &mut Tx) -> bool {
         if self.settings.providers.subview == ProvidersSubview::Detail {
             return false;
         }
         self.settings.providers.subview = ProvidersSubview::Detail;
+        self.settings.providers.manual = None;
         self.focus_providers_list(tx);
         true
     }
@@ -759,10 +840,8 @@ pub(crate) fn body(window: &Window, kit: &Kit, geometry: Geometry) -> El {
     let view = &window.settings.providers;
     match view.subview {
         ProvidersSubview::Detail => {}
-        ProvidersSubview::Registry => return subview_body(REGISTRY_COMING, kit, geometry),
-        ProvidersSubview::ManualForm { .. } => {
-            return subview_body(MANUAL_FORM_COMING, kit, geometry);
-        }
+        ProvidersSubview::Registry => return registry::body(window, kit, geometry),
+        ProvidersSubview::ManualForm { .. } => return manual::body(window, kit, geometry),
     }
     let c = &kit.c;
     let listed = view
@@ -1057,9 +1136,7 @@ fn list_actions(kit: &Kit, narrow: bool, height: f32) -> El {
             Button::new(BROWSE_REGISTRY)
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-                    window.open_providers_subview(ProvidersSubview::Registry, tx);
-                })
+                .on_press_tx(runs(SemanticCommandId::SettingsProvidersBrowseRegistry))
                 .build(kit)
                 .key(BROWSE_KEY)
                 .grid_cell(0)
@@ -1069,10 +1146,7 @@ fn list_actions(kit: &Kit, narrow: bool, height: f32) -> El {
             Button::new(ADD_MANUAL)
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press_tx(|window: &mut Window, tx: &mut Tx| {
-                    window
-                        .open_providers_subview(ProvidersSubview::ManualForm { editing: None }, tx);
-                })
+                .on_press_tx(runs(SemanticCommandId::SettingsProvidersAddManual))
                 .build(kit)
                 .key(ADD_MANUAL_KEY)
                 .grid_cell(1)
@@ -1891,12 +1965,7 @@ fn lifecycle_actions(entry: &ProviderInventoryEntry, kit: &Kit) -> Option<El> {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                    window.open_providers_subview(
-                        ProvidersSubview::ManualForm {
-                            editing: Some(provider.clone()),
-                        },
-                        tx,
-                    );
+                    window.open_manual_form(Some(provider.clone()), tx);
                 })
                 .build(kit)
                 .key(EDIT_KEY),
@@ -1975,29 +2044,6 @@ pub(crate) fn footer(window: &Window, kit: &Kit, note: &'static str) -> El {
             .on_press_tx(runs(SemanticCommandId::SettingsProvidersRecheck))
             .build(kit)
             .key(RECHECK_ALL_KEY),
-        )
-}
-
-/// What the subviews say until they are drawn (jake-tucker/shaman#936).
-const REGISTRY_COMING: &str = "Browsing the ACP registry here is coming soon. Until then, install from the Providers tab of Shaman's TUI.";
-const MANUAL_FORM_COMING: &str = "Defining an ACP provider by hand here is coming soon. Until then, use the Providers tab of Shaman's TUI.";
-
-/// What a subview draws inside the sheet. The ACP Registry browser and the form defining an ACP Provider by hand
-/// are not yet drawn here (jake-tucker/shaman#936): until they are, each says where to do it for now.
-fn subview_body(words: &'static str, kit: &Kit, geometry: Geometry) -> El {
-    col()
-        .key(SUBVIEW_KEY)
-        .w_full()
-        .h(geometry.body_height + FOOTER_HEIGHT)
-        .min_h(0.0)
-        .padding(40.0)
-        .center()
-        .child(
-            text(words)
-                .font(kit.ty.ui)
-                .color(kit.c.text_muted)
-                .wrap()
-                .max_w(460.0),
         )
 }
 

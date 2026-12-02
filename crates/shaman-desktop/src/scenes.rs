@@ -1364,6 +1364,76 @@ pub(crate) const SCENES: &[Scene] = &[
             }),
         );
     }),
+    // The ACP Registry browser inside the Providers tab: an entry whose binary build publishes no checksum selected,
+    // another installing, one quarantined, one installed with an update offered, and one with no build for this machine
+    // dimmed at the foot.
+    ("settings-registry", |w| {
+        pose_registry(w, false, Some("kimi-code"));
+        w.settings.providers.registry.pose_installing("auggie");
+    }),
+    // The ACP Registry browser offline: what was read of it three hours ago under a banner offering "Refresh", a search
+    // typed, and an installed entry with an update offered selected.
+    ("settings-registry-offline", |w| {
+        pose_registry(w, true, Some("opencode"));
+        w.settings.providers.registry.pose_search("code");
+    }),
+    // Installing a quarantined entry: the question it asks first, standing where the install button stood.
+    ("settings-registry-quarantine", |w| {
+        pose_registry(w, false, Some("cline"));
+        w.settings.providers.registry.pose_armed("cline");
+    }),
+    // The ACP Registry browser below the sheet's two-column floor: the list over the details, `npx` chosen.
+    ("settings-registry-narrow", |w| {
+        pose_registry(w, false, Some("kimi-code"));
+        w.settings
+            .providers
+            .registry
+            .pose_channel("kimi-code", shaman_protocol::AcpChannel::Npx);
+        w.settings.narrow_preview = true;
+    }),
+    // Adding an ACP Provider by hand: a draft whose command is a relative path refused beneath its field, one argument,
+    // and two variables, the second revealed.
+    ("settings-manual-form", |w| {
+        pose_manual_form(w, None);
+        let form = w
+            .settings
+            .providers
+            .manual
+            .as_mut()
+            .expect("the form is open");
+        form.id = rune::TextEdit::new("my-provider");
+        form.command = rune::TextEdit::new("./bin/my-provider");
+        form.args = vec![rune::TextEdit::new("--acp")];
+        form.env = vec![
+            crate::settings::providers::manual::VariableRow::for_scene(
+                "API_TOKEN",
+                "sk-live-1234",
+                false,
+            ),
+            crate::settings::providers::manual::VariableRow::for_scene("REGION", "eu-west-1", true),
+        ];
+        form.pose_refused();
+    }),
+    // Editing the definition of `goose` by hand: its ID locked, its variables masked, and the Server's 409 Conflict in
+    // the banner over the form.
+    ("settings-manual-form-edit", |w| {
+        pose_manual_form(w, Some("goose"));
+        let form = w
+            .settings
+            .providers
+            .manual
+            .as_mut()
+            .expect("the form is open");
+        form.pose_failure(crate::run::own::ProviderFailure {
+            kind: Some(shaman_managed_client::ProviderRefusalKind::Conflict),
+            message: "A session of goose is working; save once that has finished.".to_owned(),
+        });
+    }),
+    // The manual form below the sheet's two-column floor: the ID over the display name.
+    ("settings-manual-form-narrow", |w| {
+        pose_manual_form(w, Some("goose"));
+        w.settings.narrow_preview = true;
+    }),
     // Rename dialog open over the open Session, with character count and "Derive a title" offered.
     ("rename-dialog", |w| {
         working(w, Platform::current());
@@ -3089,6 +3159,23 @@ fn pose_providers(w: &mut Window, selected: &str) {
         .apply(fixtures::settings_event(fixtures::provider_settings));
     w.settings
         .pose_providers(fixtures::provider_inventory(), Some(selected));
+}
+
+/// The ACP Registry browser open over the Providers tab, reading [`fixtures::registry_catalog`] with `selected` chosen.
+fn pose_registry(w: &mut Window, stale: bool, selected: Option<&str>) {
+    pose_providers(w, "opencode");
+    w.settings.providers.subview = crate::settings::providers::ProvidersSubview::Registry;
+    w.settings
+        .providers
+        .registry
+        .pose(fixtures::registry_catalog(stale), selected);
+}
+
+/// The manual form open over the Providers tab: a new definition, or the one of `editing` in the fixtures.
+fn pose_manual_form(w: &mut Window, editing: Option<&str>) {
+    pose_providers(w, editing.unwrap_or("goose"));
+    let editing = editing.map(shaman_protocol::ProviderId::new);
+    w.settings.providers.pose_manual_form(editing);
 }
 
 /// The removal confirmation open on `provider`, refused with `failure` where one is given.

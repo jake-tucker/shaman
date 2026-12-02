@@ -1422,3 +1422,98 @@ pub(crate) fn provider_settings(settings: &mut EffectiveSettings) {
     );
     settings.provider.codex.reasoning_summary = ReasoningSummaryDetail::Concise;
 }
+
+/// What the ACP Registry offers as `GET /v1/providers/registry` answers it, one entry of each kind the browser draws:
+/// one installed with an update offered (`opencode`, against [`provider_inventory`]'s install), one installed at the
+/// version offered (`qwen-code`), one offering a `binary` build whose checksum the ACP Registry does not publish
+/// (`kimi-code`), one the ACP Registry has quarantined (`cline`), a plain one (`auggie`), and one with no build for this
+/// machine (`vtcode`). It was read three hours ago, and `stale` says whether the ACP Registry could be reached since.
+pub(crate) fn registry_catalog(stale: bool) -> shaman_protocol::RegistryCatalog {
+    use shaman_protocol::{AcpChannel, ProviderId, RegistryCatalog, RegistryCatalogEntry};
+    let entry = |id: &str, name: &str, version: &str, description: &str| RegistryCatalogEntry {
+        id: ProviderId::new(id),
+        name: name.to_owned(),
+        version: version.to_owned(),
+        description: description.to_owned(),
+        website: None,
+        repository: None,
+        available_channels: vec![AcpChannel::Npx],
+        default_channel: Some(AcpChannel::Npx),
+        platform_supported: true,
+        quarantine_reason: None,
+        installed_version: None,
+        checksum_published: None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    RegistryCatalog {
+        entries: vec![
+            RegistryCatalogEntry {
+                installed_version: Some("1.4.2".to_owned()),
+                available_channels: vec![AcpChannel::Binary, AcpChannel::Npx],
+                default_channel: Some(AcpChannel::Binary),
+                checksum_published: Some(true),
+                ..entry(
+                    "opencode",
+                    "OpenCode",
+                    "1.5.0",
+                    "The open source coding agent, over ACP.",
+                )
+            },
+            RegistryCatalogEntry {
+                installed_version: Some("0.9.1".to_owned()),
+                available_channels: vec![AcpChannel::Binary],
+                default_channel: Some(AcpChannel::Binary),
+                checksum_published: Some(false),
+                ..entry(
+                    "qwen-code",
+                    "Qwen Code",
+                    "0.9.1",
+                    "Qwen's command-line coding agent.",
+                )
+            },
+            RegistryCatalogEntry {
+                available_channels: vec![AcpChannel::Binary, AcpChannel::Npx, AcpChannel::Uvx],
+                default_channel: Some(AcpChannel::Binary),
+                checksum_published: Some(false),
+                ..entry(
+                    "kimi-code",
+                    "Kimi Code",
+                    "2.1.0",
+                    "Moonshot's Kimi coding agent in the terminal.",
+                )
+            },
+            RegistryCatalogEntry {
+                quarantine_reason: Some(
+                    "Version 3.2.0 sends telemetry before the user agrees to it.".to_owned(),
+                ),
+                ..entry(
+                    "cline",
+                    "Cline",
+                    "3.2.0",
+                    "Autonomous coding agent with plans and checkpoints.",
+                )
+            },
+            entry(
+                "auggie",
+                "Auggie",
+                "0.6.3",
+                "Augment Code's context engine as a command-line agent.",
+            ),
+            RegistryCatalogEntry {
+                available_channels: Vec::new(),
+                default_channel: None,
+                platform_supported: false,
+                ..entry(
+                    "vtcode",
+                    "VT Code",
+                    "0.40.1",
+                    "A Rust coding agent built on tree-sitter.",
+                )
+            },
+        ],
+        stale,
+        fetched_at_millis: now.saturating_sub(3 * 3_600_000),
+    }
+}

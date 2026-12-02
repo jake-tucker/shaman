@@ -27,7 +27,7 @@ use crate::testing::{
 use crate::window::Window;
 use shaman_client_model::commands::SemanticCommandId;
 
-const BARE: Mods = Mods {
+pub(super) const BARE: Mods = Mods {
     shift: false,
     ctrl: false,
     alt: false,
@@ -35,14 +35,14 @@ const BARE: Mods = Mods {
     logo: false,
 };
 
-fn settled(rt: &mut Runtime<Window>) {
+pub(super) fn settled(rt: &mut Runtime<Window>) {
     for _ in 0..8 {
         rt.frame(0.25);
     }
 }
 
 /// A headless window attached to a Server whose Settings are the fixtures' for its Providers.
-fn attached() -> (Runtime<Window>, Replies<Desktop>) {
+pub(super) fn attached() -> (Runtime<Window>, Replies<Desktop>) {
     let mut rt = Opening::new().open().rt;
     let mut replies = running(&mut rt);
     land(&mut rt, settings_as(fixtures::provider_settings));
@@ -52,7 +52,7 @@ fn attached() -> (Runtime<Window>, Replies<Desktop>) {
 }
 
 /// The window's own Providers requests among what it asked.
-fn providers_requests(asks: &[Ask<Desktop>]) -> Vec<ProvidersRequest> {
+pub(super) fn providers_requests(asks: &[Ask<Desktop>]) -> Vec<ProvidersRequest> {
     asks.iter()
         .filter_map(|ask| match ask {
             Ask::Own(OwnRequest::Providers(request)) => Some(request.clone()),
@@ -75,7 +75,7 @@ fn mutations(asks: &[Ask<Desktop>]) -> Vec<(u64, SettingMutation)> {
 }
 
 /// The request number of the one read of the Providers among what the window asked.
-fn read_asked(replies: &mut Replies<Desktop>) -> u64 {
+pub(super) fn read_asked(replies: &mut Replies<Desktop>) -> u64 {
     let reads = providers_requests(&asked(replies))
         .into_iter()
         .filter_map(|request| match request {
@@ -92,7 +92,7 @@ fn read_asked(replies: &mut Replies<Desktop>) -> u64 {
 }
 
 /// The settings view opened, its Providers tab pressed, and the fixtures' inventory answering the read it asks.
-fn on_providers(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>) {
+pub(super) fn on_providers(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>) {
     rt.update(|window, tx| window.open_settings(tx));
     rt.frame(0.0);
     press(rt, tab_key(SettingsTab::Providers));
@@ -108,13 +108,13 @@ fn on_providers(rt: &mut Runtime<Window>, replies: &mut Replies<Desktop>) {
 }
 
 /// Presses what is keyed `key` in the detail, scrolled into view first.
-fn press_in_detail(rt: &mut Runtime<Window>, key: &'static str) {
+pub(super) fn press_in_detail(rt: &mut Runtime<Window>, key: &'static str) {
     rt.update(move |_, tx| tx.scroll_into_view_in(DETAIL_KEY, key));
     settled(rt);
     press(rt, key);
 }
 
-fn select(rt: &mut Runtime<Window>, provider: &str) {
+pub(super) fn select(rt: &mut Runtime<Window>, provider: &str) {
     press(rt, &row_key(&ProviderId::new(provider)));
     settled(rt);
 }
@@ -615,6 +615,7 @@ fn an_update_reports_what_drains_on_the_provider_as_it_was() {
             ProvidersRequest::Update {
                 request_id,
                 provider,
+                channel: None,
             },
         ] if provider.as_str() == "opencode" => *request_id,
         other => panic!("opencode is updated: {other:?}"),

@@ -1,7 +1,8 @@
 //! The window's own requests: those of surfaces whose requests have not moved to the runtime, carried out on the run's
 //! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's
 //! Providers tab is the one surface asking any: it reads and sets up the Providers its own Server hosts through the
-//! loopback `/v1/providers` routes, which are the Server's administration and no Peer may ask.
+//! loopback `/v1/providers` routes, which are the Server's administration and no Peer may ask: the inventory, the ACP
+//! Registry and installs from it, and definitions by hand.
 //!
 //! A refusal keeps its kind, so a surface tells a conflict (`409`, such as a Session on the Provider Working) from
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
@@ -10,7 +11,8 @@
 use shaman_client_model::provider_management::refusal_sentence;
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    ProviderId, ProviderInventory, RegistryInstallRequest, RegistryUpdate, SessionError,
+    AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
+    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, SessionError,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -39,10 +41,27 @@ pub enum ProvidersRequest {
     CheckForUpdates { request_id: u64 },
     /// Every Provider's Availability looked at again, as the Model picker's refresh does.
     RecheckAvailability { request_id: u64 },
-    /// `POST /v1/providers/registry/{id}/update`, on the channel it is installed from.
+    /// `GET /v1/providers/registry`, afresh where `refresh` asks, for the ACP Registry browser.
+    ReadRegistry { request_id: u64, refresh: bool },
+    /// `POST /v1/providers/registry/{id}/install`, through `channel` where the reader chose one.
+    Install {
+        request_id: u64,
+        provider: ProviderId,
+        channel: Option<AcpChannel>,
+    },
+    /// `POST /v1/providers/registry/{id}/update`, through `channel` where the reader chose one, else on the channel
+    /// it is installed from.
     Update {
         request_id: u64,
         provider: ProviderId,
+        channel: Option<AcpChannel>,
+    },
+    /// `PUT /v1/providers/manual/{id}`: a definition by hand, new or edited. Its `env` values go to the Server
+    /// alone; this request's `Debug` names them by their names (`AcpEnv`'s own).
+    DefineManual {
+        request_id: u64,
+        provider: ProviderId,
+        definition: ManualAcpProvider,
     },
     /// `DELETE /v1/providers/registry/{id}`.
     Uninstall {
@@ -114,6 +133,20 @@ pub enum ProvidersAnswer {
         request_id: u64,
         result: Result<(), ProviderFailure>,
     },
+    RegistryRead {
+        request_id: u64,
+        result: Result<RegistryCatalog, ProviderFailure>,
+    },
+    Installed {
+        request_id: u64,
+        provider: ProviderId,
+        result: Result<RegistryInstall, ProviderFailure>,
+    },
+    ManualDefined {
+        request_id: u64,
+        provider: ProviderId,
+        result: Result<Box<ManualAcpProviderSaved>, ProviderFailure>,
+    },
     Updated {
         request_id: u64,
         provider: ProviderId,
@@ -162,14 +195,50 @@ pub(crate) fn carry_out(
                     result: commands.refresh_models().await.map(drop).map_err(failure),
                 }
             }
+            ProvidersRequest::ReadRegistry {
+                request_id,
+                refresh,
+            } => ProvidersAnswer::RegistryRead {
+                request_id,
+                result: administration
+                    .acp_registry_catalog(refresh)
+                    .await
+                    .map_err(failure),
+            },
+            ProvidersRequest::Install {
+                request_id,
+                provider,
+                channel,
+            } => ProvidersAnswer::Installed {
+                request_id,
+                result: administration
+                    .install_registry_provider(&provider, &RegistryInstallRequest { channel })
+                    .await
+                    .map_err(failure),
+                provider,
+            },
             ProvidersRequest::Update {
                 request_id,
                 provider,
+                channel,
             } => ProvidersAnswer::Updated {
                 request_id,
                 result: administration
-                    .update_registry_provider(&provider, &RegistryInstallRequest::default())
+                    .update_registry_provider(&provider, &RegistryInstallRequest { channel })
                     .await
+                    .map_err(failure),
+                provider,
+            },
+            ProvidersRequest::DefineManual {
+                request_id,
+                provider,
+                definition,
+            } => ProvidersAnswer::ManualDefined {
+                request_id,
+                result: administration
+                    .define_manual_provider(&provider, &definition)
+                    .await
+                    .map(Box::new)
                     .map_err(failure),
                 provider,
             },
