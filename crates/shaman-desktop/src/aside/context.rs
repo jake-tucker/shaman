@@ -3,13 +3,16 @@
 //! Displays live context occupancy, session cost (own vs tree total), and prompt-cache standing
 //! from [`SessionTelemetry`] (ADR-0084) using the flat, zero-box layout matching the Aside's
 //! Subagents and Changes sections:
-//! - Collapsed: `Context 27%` header + `Details ▾`, full-width fill bar (upgrading to segmented
-//!   composition once a breakdown has been read), and a flat metadata line with `Cost $0.48 ($1.42)`
-//!   on the left and compact prompt-cache status on the right (carrying the full TUI wording in its
-//!   hover tooltip).
+//! - Collapsed: `Context 27%` header + `Details ▾`, full-width fill bar (automatically fetching and
+//!   refreshing the segmented composition for Providers that offer a Context Breakdown, while
+//!   keeping a solid bar for Providers that do not), and a flat metadata line with
+//!   `Cost $0.48 ($1.42)` on the left and compact prompt-cache status on the right (carrying the
+//!   full TUI wording in its hover tooltip).
 //! - Expanded (`Details`): `Total 54.2K / 200K` at the top, followed by expandable source rows and
 //!   `Reserved` / `Free` (or `Unoccupied`) when attributed by the Provider (and no noisy persistent
-//!   boilerplate when unattributed), plus `Compact context`.
+//!   boilerplate when unattributed), plus `Compact context`. Refreshes keep the last read breakdown
+//!   visible (both segmented bar and breakdown rows) until the updated reading lands so the display
+//!   never snaps back to a solid bar or loading spinner while the Agent works.
 //! - Hidden on the Landing, Provisional Sessions, and open Sessions with no context, cost, or cache
 //!   telemetry yet.
 
@@ -39,6 +42,8 @@ pub(crate) const ASIDE_CONTEXT_HEADER_KEY: &str = "aside-context-header";
 pub(crate) const ASIDE_CONTEXT_FILL_KEY: &str = "aside-context-fill";
 pub(crate) const ASIDE_CONTEXT_TOGGLE_KEY: &str = "aside-context-details-toggle";
 pub(crate) const ASIDE_CONTEXT_BAR_KEY: &str = "aside-context-bar";
+pub(crate) const ASIDE_CONTEXT_BAR_SOLID_KEY: &str = "aside-context-bar-solid";
+pub(crate) const ASIDE_CONTEXT_BAR_SEGMENTED_KEY: &str = "aside-context-bar-segmented";
 pub(crate) const ASIDE_CONTEXT_COST_KEY: &str = "aside-context-cost";
 pub(crate) const ASIDE_CONTEXT_CACHE_KEY: &str = "aside-context-cache";
 pub(crate) const ASIDE_CONTEXT_DETAILS_KEY: &str = "aside-context-details";
@@ -85,14 +90,16 @@ impl BreakdownStamp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InFlightRead {
+    request_id: Uuid,
+    stamp: BreakdownStamp,
+}
+
 #[derive(Clone, Debug, Default)]
-enum BreakdownState {
+enum BreakdownOutcome {
     #[default]
-    Idle,
-    Reading {
-        request_id: Uuid,
-        stamp: BreakdownStamp,
-    },
+    None,
     Read {
         summary: ContextBreakdownSummary,
         stamp: BreakdownStamp,
@@ -108,17 +115,29 @@ enum BreakdownState {
     },
 }
 
-impl BreakdownState {
+impl BreakdownOutcome {
     fn is_stale_for(&self, current: BreakdownStamp) -> bool {
         match self {
-            Self::Reading { stamp, .. } | Self::Failed { stamp, .. } => stamp.fill != current.fill,
+            Self::None => true,
             Self::Read { summary, stamp } => {
                 stamp.fill != current.fill
                     || (summary.recorded && stamp.latest_turn != current.latest_turn)
             }
             Self::Unavailable { stamp, .. } => *stamp != current,
-            Self::Idle | Self::Unsupported => false,
+            Self::Failed { stamp, .. } => stamp.fill != current.fill,
+            Self::Unsupported => false,
         }
+    }
+
+    fn summary(&self) -> Option<&ContextBreakdownSummary> {
+        match self {
+            Self::Read { summary, .. } => Some(summary),
+            _ => None,
+        }
+    }
+
+    fn is_fresh_summary(&self, current: BreakdownStamp) -> bool {
+        matches!(self, Self::Read { .. }) && !self.is_stale_for(current)
     }
 }
 
@@ -127,8 +146,9 @@ impl BreakdownState {
 pub(crate) struct AsideContextState {
     session: Option<SessionReference>,
     pub(crate) detail_open: bool,
-    pub(crate) expanded_source: Option<usize>,
-    breakdown: BreakdownState,
+    pub(crate) expanded_source: Option<ContextSource>,
+    outcome: BreakdownOutcome,
+    in_flight: Option<InFlightRead>,
     pub(crate) section_h: f32,
     last_cache_line: Option<PromptCacheLine>,
 }
@@ -152,18 +172,18 @@ impl AsideContextState {
         &mut self,
         session: SessionReference,
         fill: Option<ContextFill>,
+        latest_turn: Option<TurnId>,
         breakdown: ContextBreakdown,
-        expanded_source: Option<usize>,
+        detail_open: bool,
+        expanded_source: Option<ContextSource>,
     ) {
         self.session = Some(session);
-        self.detail_open = true;
+        self.detail_open = detail_open;
         self.expanded_source = expanded_source;
-        self.breakdown = BreakdownState::Read {
+        self.in_flight = None;
+        self.outcome = BreakdownOutcome::Read {
             summary: breakdown_summary(&breakdown),
-            stamp: BreakdownStamp {
-                fill,
-                latest_turn: None,
-            },
+            stamp: BreakdownStamp { fill, latest_turn },
         };
     }
 
@@ -171,32 +191,15 @@ impl AsideContextState {
         self.session = session;
         self.detail_open = false;
         self.expanded_source = None;
-        self.breakdown = BreakdownState::Idle;
+        self.outcome = BreakdownOutcome::None;
+        self.in_flight = None;
         self.section_h = 0.0;
         self.last_cache_line = None;
     }
 
-    fn fresh_summary(&self, current: BreakdownStamp) -> Option<&ContextBreakdownSummary> {
-        match &self.breakdown {
-            BreakdownState::Read { summary, .. } if !self.breakdown.is_stale_for(current) => {
-                Some(summary)
-            }
-            _ => None,
-        }
-    }
-
-    fn needs_fetch(&self, current: BreakdownStamp) -> bool {
-        matches!(self.breakdown, BreakdownState::Idle) || self.breakdown.is_stale_for(current)
-    }
-
     pub(crate) fn expects(&self, request_id: Uuid) -> bool {
-        matches!(
-            self.breakdown,
-            BreakdownState::Reading {
-                request_id: asked,
-                ..
-            } if asked == request_id
-        )
+        self.in_flight
+            .is_some_and(|read| read.request_id == request_id)
     }
 
     pub(crate) fn receive(
@@ -204,27 +207,25 @@ impl AsideContextState {
         request_id: Uuid,
         result: Result<ContextBreakdown, ContextBreakdownRefusal>,
     ) -> bool {
-        let BreakdownState::Reading {
-            request_id: asked,
-            stamp,
-        } = self.breakdown
-        else {
+        let Some(read) = self.in_flight else {
             return false;
         };
-        if asked != request_id {
+        if read.request_id != request_id {
             return false;
         }
-        self.breakdown = match result {
-            Ok(breakdown) => BreakdownState::Read {
+        self.in_flight = None;
+        let stamp = read.stamp;
+        self.outcome = match result {
+            Ok(breakdown) => BreakdownOutcome::Read {
                 summary: breakdown_summary(&breakdown),
                 stamp,
             },
-            Err(ContextBreakdownRefusal::Unsupported) => BreakdownState::Unsupported,
+            Err(ContextBreakdownRefusal::Unsupported) => BreakdownOutcome::Unsupported,
             Err(ContextBreakdownRefusal::Unavailable(message)) => {
-                BreakdownState::Unavailable { message, stamp }
+                BreakdownOutcome::Unavailable { message, stamp }
             }
             Err(ContextBreakdownRefusal::Failed(message)) => {
-                BreakdownState::Failed { message, stamp }
+                BreakdownOutcome::Failed { message, stamp }
             }
         };
         true
@@ -233,66 +234,122 @@ impl AsideContextState {
 
 impl Window {
     /// Toggles the Aside Context section's inline Details breakdown, asking the Provider once
-    /// when opened if no fresh breakdown is already cached.
+    /// when opened if no fresh breakdown is already cached or in flight.
     pub(crate) fn toggle_aside_context_details(&mut self) {
-        self.sync_aside_context();
+        let _ = self.sync_aside_context();
         self.aside_state.context.detail_open = !self.aside_state.context.detail_open;
         if self.aside_state.context.detail_open {
-            self.request_aside_context_breakdown_if_needed();
+            let _ = self.sync_aside_context();
         }
     }
 
     /// Retries a failed Context Breakdown read inside the Aside's Details section.
     pub(crate) fn retry_aside_context_breakdown(&mut self) {
-        self.sync_aside_context();
-        self.aside_state.context.breakdown = BreakdownState::Idle;
-        self.request_aside_context_breakdown_if_needed();
+        let _ = self.sync_aside_context();
+        self.aside_state.context.outcome = BreakdownOutcome::None;
+        self.aside_state.context.in_flight = None;
+        let _ = self.sync_aside_context();
+    }
+
+    /// Whether the Aside Context section currently wants a fresh breakdown for `snapshot`.
+    fn aside_context_wants_breakdown(&self, snapshot: &SessionSnapshot) -> bool {
+        if !self.panes.aside.is_open() {
+            return false;
+        }
+        if self.model.open().opening_error().is_some() || self.model.open_session_is_unreachable() {
+            return false;
+        }
+        let capabilities = self.model.open_session_capabilities();
+        if capabilities
+            .as_ref()
+            .is_some_and(|caps| !caps.offers_context_breakdown)
+        {
+            return false;
+        }
+        if self.aside_state.context.detail_open {
+            return true;
+        }
+        let knows_breakdown = capabilities.is_some_and(|caps| caps.offers_context_breakdown)
+            || matches!(
+                self.aside_state.context.outcome,
+                BreakdownOutcome::Read { .. }
+            );
+        knows_breakdown && snapshot.session.context_fill.is_some()
     }
 
     /// Keeps the Aside's cached breakdown aligned with the open Session and its current
-    /// `context_fill`: switching Sessions resets it, and a changed `context_fill` invalidates a
-    /// stale breakdown (re-fetching immediately if Details is currently open).
+    /// `context_fill`: switching Sessions resets it, and a changed stamp starts a background
+    /// refresh while preserving any last read breakdown so neither the bar nor Details snaps.
     pub(crate) fn sync_aside_context(&mut self) -> bool {
+        let mut changed = false;
         let open_ref = self.model.open().reference().cloned();
         if open_ref != self.aside_state.context.session {
             self.aside_state.context.reset_for_session(open_ref);
-            return false;
+            changed = true;
         }
         let Some(snapshot) = self.model.open().snapshot() else {
-            return false;
+            return changed;
         };
         let current = BreakdownStamp::of(snapshot);
-        if !self.aside_state.context.breakdown.is_stale_for(current) {
-            return false;
+
+        // If context_fill was cleared (e.g. model change), drop any breakdown or in-flight read
+        // carried from the previous fill so we never display another model's segments or rows.
+        if current.fill.is_none() {
+            if self.aside_state.context.outcome.is_stale_for(current)
+                && !matches!(
+                    self.aside_state.context.outcome,
+                    BreakdownOutcome::None | BreakdownOutcome::Unsupported
+                )
+            {
+                self.aside_state.context.outcome = BreakdownOutcome::None;
+                changed = true;
+            }
+            if self
+                .aside_state
+                .context
+                .in_flight
+                .is_some_and(|read| read.stamp.fill.is_some())
+            {
+                self.aside_state.context.in_flight = None;
+                changed = true;
+            }
         }
-        self.aside_state.context.breakdown = BreakdownState::Idle;
-        if self.aside_state.context.detail_open {
-            self.request_aside_context_breakdown_if_needed();
+
+        // Drop stale Unavailable / Failed once the stamp moves so a new turn or fill update does
+        // not keep showing a stale refusal while fetching the fresh breakdown.
+        if matches!(
+            self.aside_state.context.outcome,
+            BreakdownOutcome::Unavailable { .. } | BreakdownOutcome::Failed { .. }
+        ) && self.aside_state.context.outcome.is_stale_for(current)
+        {
+            self.aside_state.context.outcome = BreakdownOutcome::None;
+            changed = true;
         }
+
+        if !self.aside_context_wants_breakdown(snapshot) {
+            return changed;
+        }
+
+        // Keep at most one breakdown read in flight; if `current` advances while it runs, the next
+        // poll after it lands dispatches one follow-up read for the latest stamp.
+        if self.aside_state.context.in_flight.is_some() {
+            return changed;
+        }
+
+        if !self.aside_state.context.outcome.is_stale_for(current) {
+            return changed;
+        }
+
+        self.start_aside_context_breakdown_read(current);
         true
     }
 
-    fn request_aside_context_breakdown_if_needed(&mut self) {
+    fn start_aside_context_breakdown_read(&mut self, stamp: BreakdownStamp) {
         let Some(session) = self.model.open().reference().cloned() else {
             return;
         };
-        if self.model.open_session_is_unreachable() {
-            return;
-        }
-        let current = self
-            .model
-            .open()
-            .snapshot()
-            .map(BreakdownStamp::of)
-            .unwrap_or_default();
-        if !self.aside_state.context.needs_fetch(current) {
-            return;
-        }
         let request_id = Uuid::new_v4();
-        self.aside_state.context.breakdown = BreakdownState::Reading {
-            request_id,
-            stamp: current,
-        };
+        self.aside_state.context.in_flight = Some(InFlightRead { request_id, stamp });
         self.reply(vec![Ask::Runtime(RuntimeRequest::ReadContextBreakdown {
             session,
             request_id,
@@ -349,7 +406,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
     let state = &window.aside_state.context;
     let expanded = state.detail_open;
     let current = BreakdownStamp::of(snapshot);
-    let cached_summary = state.fresh_summary(current);
+    let display_summary = state.outcome.summary();
+    let summary_is_fresh = state.outcome.is_fresh_summary(current);
 
     // Header: `Context 27%` on the left (matching `Subagents 2` / `Changes 1`), `Details ▾` on the right.
     let mut title_row = row().gap(5.0).center_y().child(
@@ -387,7 +445,7 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
     // Fill bar (clickable to toggle Details). Shown only when window capacity or breakdown parts
     // are known, so an unknown window never draws a fabricated percentage bar.
     if let Some(fill) = &telemetry.fill
-        && let Some(bar) = context_bar(fill, cached_summary, 6.0, kit)
+        && let Some(bar) = context_bar(fill, display_summary, 6.0, kit)
     {
         let bar_trigger = kit
             .interactive(col().w_full().py(2.0).radius(kit.radius.sm).child(bar))
@@ -448,7 +506,8 @@ pub(crate) fn view(window: &Window, kit: &Kit) -> Option<El> {
         body = body.child(details_view(
             window,
             &telemetry,
-            cached_summary,
+            display_summary,
+            summary_is_fresh,
             snapshot.session.is_subagent(),
             kit,
         ));
@@ -581,7 +640,8 @@ fn cache_badge_row(line: PromptCacheLine, dot_size: f32, kit: &Kit) -> El {
 fn details_view(
     window: &Window,
     telemetry: &SessionTelemetry,
-    cached_summary: Option<&ContextBreakdownSummary>,
+    display_summary: Option<&ContextBreakdownSummary>,
+    summary_is_fresh: bool,
     is_subagent: bool,
     kit: &Kit,
 ) -> El {
@@ -594,9 +654,19 @@ fn details_view(
         .gap(5.0);
 
     // Top `Total` line (`54.2K / 200K` or `18.4K`), shown only when Details is expanded.
-    let total_text = cached_summary
-        .map(|s| s.total_text.clone())
-        .or_else(|| telemetry.fill.as_ref().map(|f| f.total_text.clone()));
+    // Prefer the breakdown's own total when fresh, and the live Context Fill total while a
+    // background refresh is in flight so `Total` stays aligned with the header percentage.
+    let total_text = if summary_is_fresh {
+        display_summary
+            .map(|s| s.total_text.clone())
+            .or_else(|| telemetry.fill.as_ref().map(|f| f.total_text.clone()))
+    } else {
+        telemetry
+            .fill
+            .as_ref()
+            .map(|f| f.total_text.clone())
+            .or_else(|| display_summary.map(|s| s.total_text.clone()))
+    };
     if let Some(total) = total_text {
         block = block.child(
             row()
@@ -618,8 +688,23 @@ fn details_view(
         );
     }
 
-    match &state.breakdown {
-        BreakdownState::Reading { .. } => {
+    match &state.outcome {
+        BreakdownOutcome::Read { summary, .. } => {
+            if summary.recorded {
+                block = block.child(
+                    text(RECORDED_TEXT)
+                        .key(ASIDE_CONTEXT_RECORDED_KEY)
+                        .font(kit.ty.small)
+                        .color(c.text_muted)
+                        .px(4.0)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            block = block.child(breakdown_rows(summary, state.expanded_source.as_ref(), kit));
+        }
+        BreakdownOutcome::None if state.in_flight.is_some() => {
             block = block.child(
                 row()
                     .key(ASIDE_CONTEXT_LOADING_KEY)
@@ -636,22 +721,7 @@ fn details_view(
                     ),
             );
         }
-        BreakdownState::Read { summary, .. } if cached_summary.is_some() => {
-            if summary.recorded {
-                block = block.child(
-                    text(RECORDED_TEXT)
-                        .key(ASIDE_CONTEXT_RECORDED_KEY)
-                        .font(kit.ty.small)
-                        .color(c.text_muted)
-                        .px(4.0)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                );
-            }
-            block = block.child(breakdown_rows(summary, state.expanded_source, kit));
-        }
-        BreakdownState::Unavailable { message, .. } => {
+        BreakdownOutcome::Unavailable { message, .. } => {
             block = block.child(
                 text(message.clone())
                     .key(ASIDE_CONTEXT_UNAVAILABLE_KEY)
@@ -663,7 +733,7 @@ fn details_view(
                     .min_w(0.0),
             );
         }
-        BreakdownState::Failed { message, .. } => {
+        BreakdownOutcome::Failed { message, .. } => {
             block = block.child(
                 col()
                     .w_full()
@@ -692,8 +762,8 @@ fn details_view(
                     ),
             );
         }
-        // Unsupported or Idle: stay quiet (no persistent boilerplate when provider omits breakdown).
-        BreakdownState::Unsupported | BreakdownState::Idle | BreakdownState::Read { .. } => {}
+        // Unsupported or None (idle): stay quiet (no persistent boilerplate when provider omits breakdown).
+        BreakdownOutcome::Unsupported | BreakdownOutcome::None => {}
     }
 
     // `Compact context` action (omitted on Subagent sessions; honours model command availability).
@@ -728,7 +798,7 @@ fn details_view(
 
 fn breakdown_rows(
     summary: &ContextBreakdownSummary,
-    expanded_source: Option<usize>,
+    expanded_source: Option<&ContextSource>,
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
@@ -736,7 +806,7 @@ fn breakdown_rows(
 
     for (idx, part) in summary.parts.iter().enumerate() {
         let has_items = !part.items.is_empty();
-        let expanded = expanded_source == Some(idx);
+        let expanded = expanded_source == Some(&part.source);
         let spoken = match &part.share {
             Some(share) => format!("{}, {} tokens, {share}", part.label, part.tokens),
             None => format!("{}, {} tokens", part.label, part.tokens),
@@ -801,6 +871,7 @@ fn breakdown_rows(
 
         let row_key = part_row_key(idx);
         if has_items {
+            let source = part.source.clone();
             line = kit
                 .interactive(line)
                 .key(row_key)
@@ -810,9 +881,11 @@ fn breakdown_rows(
                 .cursor(Cursor::Pointer)
                 .preserve_focus_on_press(true)
                 .on_press(move |w: &mut Window| {
-                    let cur = w.aside_state.context.expanded_source;
-                    w.aside_state.context.expanded_source =
-                        if cur == Some(idx) { None } else { Some(idx) };
+                    if w.aside_state.context.expanded_source.as_ref() == Some(&source) {
+                        w.aside_state.context.expanded_source = None;
+                    } else {
+                        w.aside_state.context.expanded_source = Some(source.clone());
+                    }
                 });
         } else {
             line = line.key(row_key).role("group").label(spoken);
@@ -962,6 +1035,7 @@ fn context_bar(
     if let Some(summary) = summary
         && !summary.parts.is_empty()
     {
+        track = track.key(ASIDE_CONTEXT_BAR_SEGMENTED_KEY);
         for part in &summary.parts {
             track = track.child(
                 el().grow(part.raw_tokens as f32)
@@ -982,6 +1056,7 @@ fn context_bar(
             track = track.child(el().grow(free as f32).min_w(0.0).h(height));
         }
     } else {
+        track = track.key(ASIDE_CONTEXT_BAR_SOLID_KEY);
         let frac = fill
             .fraction
             .max(if fill.occupied_tokens > 0 { 0.02 } else { 0.0 });

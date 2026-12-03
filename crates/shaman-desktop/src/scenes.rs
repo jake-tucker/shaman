@@ -3890,6 +3890,7 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
             compaction_due_at: None,
         });
     }
+    let latest_turn = snapshot.turns.last().map(|turn| turn.id);
     fixtures::open(window, snapshot);
 
     let open_ref = SessionReference::new(Outlook::Local, open.id);
@@ -3928,10 +3929,11 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
     };
     fixtures::subagent_tree(window, open_ref.clone(), tree);
 
-    if open_details {
+    if matches!(pose, AsideContextPose::Collapsed | AsideContextPose::Open) {
         window.aside_state.context.pose_breakdown(
             open_ref,
             Some(fill),
+            latest_turn,
             shaman_protocol::ContextBreakdown {
                 fill,
                 parts: vec![
@@ -3997,7 +3999,8 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
                 reserved_tokens: Some(33_000),
                 recorded: false,
             },
-            Some(1),
+            open_details,
+            open_details.then_some(shaman_protocol::ContextSource::Instructions),
         );
     }
 

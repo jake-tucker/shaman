@@ -9,9 +9,9 @@ use shaman_client_model::entrance::ClientTransition;
 use shaman_client_model::events::SessionEvent;
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
 use shaman_protocol::{
-    CacheWritePrice, ContextBreakdown, ContextFill, ContextItem, ContextPart, ContextSource, Cost,
-    CostTotal, LapsePenalty, ModelId, Outlook, PromptCache, SessionReference, SessionSnapshot,
-    SessionTimestamp,
+    AgentSelection, CacheWritePrice, ContextBreakdown, ContextFill, ContextItem, ContextPart,
+    ContextSource, Cost, CostTotal, LapsePenalty, ModelId, Outlook, PromptCache, ProviderId,
+    SessionReference, SessionSnapshot, SessionTimestamp,
 };
 
 use super::context::*;
@@ -409,6 +409,15 @@ fn context_fill_change_refreshes_open_details_breakdown() {
 
     assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "50%");
     assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "100K / 200K");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none(),
+        "refreshing keeps existing breakdown rows instead of snapping to a loading spinner"
+    );
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some(),
+        "refreshing keeps the segmented bar instead of snapping to a solid fill bar"
+    );
+    assert!(find(&rt, &part_row_key(0)).is_some());
     assert_eq!(
         context_breakdown_requests(&mut replies).len(),
         1,
@@ -600,5 +609,524 @@ fn unavailable_breakdown_shows_muted_reason_without_retry_button() {
         context_breakdown_requests(&mut replies).len(),
         1,
         "a new turn refreshes an unavailable breakdown automatically"
+    );
+}
+
+fn selection(provider: &str, model: &str) -> AgentSelection {
+    AgentSelection {
+        provider: ProviderId::new(provider),
+        model: ModelId::new(model),
+        options: Vec::new(),
+    }
+}
+
+#[test]
+fn breakdown_capable_provider_loads_and_keeps_segmented_bar_while_collapsed() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+    });
+
+    // Collapsed Aside eagerly asks ReadContextBreakdown for providers that offer it.
+    assert!(find(&rt, ASIDE_CONTEXT_DETAILS_KEY).is_none());
+    let first_requests = context_breakdown_requests(&mut replies);
+    assert_eq!(
+        first_requests.len(),
+        1,
+        "collapsed Aside fetches breakdown automatically for breakdown-capable providers"
+    );
+
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: first_requests[0],
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 54_200,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 4_200,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 50_000,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: Some(33_000),
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some(),
+        "collapsed bar renders segmented composition during normal usage"
+    );
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SOLID_KEY).is_none());
+
+    // Subsequent context_fill update refreshes in the background without reverting to a solid bar.
+    let mut updated = rt.state.model.open().snapshot().expect("snapshot").clone();
+    updated.session.context_fill = Some(ContextFill {
+        occupied_tokens: 80_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(updated))),
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "40%");
+    assert!(
+        find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some(),
+        "collapsed bar stays segmented while refreshing after a context_fill update"
+    );
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SOLID_KEY).is_none());
+    let refresh_requests = context_breakdown_requests(&mut replies);
+    assert_eq!(
+        refresh_requests.len(),
+        1,
+        "collapsed Aside refreshes breakdown automatically on context_fill update"
+    );
+
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: refresh_requests[0],
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 80_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 4_200,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 75_800,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: Some(33_000),
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    // Opening Details reuses the already-fresh breakdown with no extra fetch.
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "80K / 200K");
+    assert!(find(&rt, &part_row_key(0)).is_some());
+    assert!(find(&rt, &part_row_key(1)).is_some());
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "opening Details reuses the freshly fetched breakdown"
+    );
+}
+
+#[test]
+fn open_details_keeps_segmented_bar_rows_and_expanded_source_while_refreshing_and_coalesces_updates()
+ {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("copilot", "gpt-5.4"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 50_000,
+            capacity_tokens: Some(200_000),
+        });
+    });
+
+    let initial_req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: initial_req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 50_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 3_400,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Instructions,
+                        tokens: 14_800,
+                        items: vec![
+                            ContextItem {
+                                label: "AGENTS.md".to_owned(),
+                                tokens: 4_800,
+                            },
+                            ContextItem {
+                                label: "CONTEXT.md".to_owned(),
+                                tokens: 3_600,
+                            },
+                        ],
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 31_800,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    // Open Details and expand Instructions (index 1).
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    press(&mut rt, &part_row_key(1));
+    settle(&mut rt);
+    assert!(text_of(&rt, &item_row_key(1, 0)).contains("AGENTS.md"));
+    assert!(context_breakdown_requests(&mut replies).is_empty());
+
+    // First live update while Details is open.
+    let mut updated_80k = rt.state.model.open().snapshot().expect("snapshot").clone();
+    updated_80k.session.context_fill = Some(ContextFill {
+        occupied_tokens: 80_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(updated_80k))),
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "40%");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "80K / 200K");
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SOLID_KEY).is_none());
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none());
+    assert!(text_of(&rt, &item_row_key(1, 0)).contains("AGENTS.md"));
+    let req_1 = {
+        let reqs = context_breakdown_requests(&mut replies);
+        assert_eq!(reqs.len(), 1);
+        reqs[0]
+    };
+
+    // Second live update arrives before req_1 finishes: coalesced (no concurrent duplicate request).
+    let mut updated_100k = rt.state.model.open().snapshot().expect("snapshot").clone();
+    updated_100k.session.context_fill = Some(ContextFill {
+        occupied_tokens: 100_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(updated_100k))),
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_FILL_KEY), "50%");
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "100K / 200K");
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none());
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "coalesces updates while a breakdown request is already in flight"
+    );
+
+    // req_1 lands with a new MCP tools category ahead of Instructions (shifting Instructions to index 2).
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req_1,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 80_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 3_400,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::McpTools,
+                        tokens: 5_000,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Instructions,
+                        tokens: 14_800,
+                        items: vec![
+                            ContextItem {
+                                label: "AGENTS.md".to_owned(),
+                                tokens: 4_800,
+                            },
+                            ContextItem {
+                                label: "CONTEXT.md".to_owned(),
+                                tokens: 3_600,
+                            },
+                        ],
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 56_800,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    // Instructions stays expanded at its new index 2, and one follow-up fetch runs for 100K.
+    assert!(text_of(&rt, &item_row_key(2, 0)).contains("AGENTS.md"));
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none());
+    let req_2 = {
+        let reqs = context_breakdown_requests(&mut replies);
+        assert_eq!(
+            reqs.len(),
+            1,
+            "dispatches one follow-up fetch when context_fill moved while req_1 was in flight"
+        );
+        reqs[0]
+    };
+
+    // Follow-up lands and settles with no more requests.
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req_2,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 100_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![
+                    ContextPart {
+                        source: ContextSource::SystemPrompt,
+                        tokens: 3_400,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::McpTools,
+                        tokens: 5_000,
+                        items: Vec::new(),
+                    },
+                    ContextPart {
+                        source: ContextSource::Instructions,
+                        tokens: 14_800,
+                        items: vec![ContextItem {
+                            label: "AGENTS.md".to_owned(),
+                            tokens: 4_800,
+                        }],
+                    },
+                    ContextPart {
+                        source: ContextSource::Messages,
+                        tokens: 76_800,
+                        items: Vec::new(),
+                    },
+                ],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "100K / 200K");
+    assert!(text_of(&rt, &item_row_key(2, 0)).contains("AGENTS.md"));
+    assert!(context_breakdown_requests(&mut replies).is_empty());
+}
+
+#[test]
+fn provider_without_breakdown_capability_stays_solid_and_does_not_fetch_or_flash_spinner() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("codex", "gpt-5.4"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 42_500,
+            capacity_tokens: Some(128_000),
+        });
+    });
+
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SOLID_KEY).is_some());
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SEGMENTED_KEY).is_none());
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "providers without breakdown capability do not ask ReadContextBreakdown when collapsed"
+    );
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+
+    assert_eq!(text_of(&rt, ASIDE_CONTEXT_TOTAL_KEY), "42.5K / 128K");
+    assert!(find(&rt, ASIDE_CONTEXT_COMPACT_KEY).is_some());
+    assert!(
+        find(&rt, ASIDE_CONTEXT_LOADING_KEY).is_none(),
+        "providers known not to offer breakdown never flash a loading spinner"
+    );
+    assert!(find(&rt, ASIDE_CONTEXT_BAR_SOLID_KEY).is_some());
+    assert!(context_breakdown_requests(&mut replies).is_empty());
+}
+
+#[test]
+fn shut_aside_defers_eager_breakdown_fetch_until_aside_reopens() {
+    let now = Rc::new(Cell::new(NOW));
+    let mut rt = Opening::new().open().rt;
+    let mut replies = running(&mut rt);
+    land(&mut rt, settings(shaman_protocol::AppearanceMode::System));
+    let _ = asked(&mut replies);
+    rt.update(|w, _| {
+        w.session_clock = SessionClock::at(now);
+        w.panes.aside.set_open(false);
+    });
+    let session = fixtures::session();
+    let reference = SessionReference::new(Outlook::Local, session.id);
+    let mut snapshot = fixtures::snapshot(&session, "Shut aside test");
+    snapshot.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+    snapshot.session.context_fill = Some(ContextFill {
+        occupied_tokens: 54_200,
+        capacity_tokens: Some(200_000),
+    });
+    rt.update({
+        let reference = reference.clone();
+        move |window, _| window.open_session(reference)
+    });
+    rt.frame(0.0);
+    hand(
+        &mut rt,
+        RuntimeEvent::SessionAttached {
+            reference,
+            snapshot: Box::new(snapshot),
+        },
+    );
+    settle(&mut rt);
+
+    assert!(find(&rt, BAND_CONTEXT_PILL_KEY).is_some());
+    assert!(
+        context_breakdown_requests(&mut replies).is_empty(),
+        "shut Aside does not eagerly ask ReadContextBreakdown while hidden"
+    );
+
+    // Reopening the Aside triggers the eager fetch immediately.
+    press(&mut rt, BAND_CONTEXT_PILL_KEY);
+    settle(&mut rt);
+    assert_eq!(
+        context_breakdown_requests(&mut replies).len(),
+        1,
+        "reopening the Aside fetches the breakdown for a breakdown-capable provider"
+    );
+}
+
+#[test]
+fn clearing_context_fill_drops_stale_breakdown_from_previous_model() {
+    let now = Rc::new(Cell::new(NOW));
+    let (mut rt, mut replies, _) = open_session(now, |snap| {
+        snap.session.agent_selection = Some(selection("claude", "claude-sonnet-4-6"));
+        snap.session.context_fill = Some(ContextFill {
+            occupied_tokens: 54_200,
+            capacity_tokens: Some(200_000),
+        });
+        snap.total_cost = Some(CostTotal {
+            cost: Cost::from_usd(1.42).unwrap(),
+            is_partial: false,
+        });
+    });
+
+    let req = context_breakdown_requests(&mut replies)[0];
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 54_200,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 54_200,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    press(&mut rt, ASIDE_CONTEXT_TOGGLE_KEY);
+    settle(&mut rt);
+    assert!(find(&rt, &part_row_key(0)).is_some());
+
+    // Start a refresh, then clear context_fill (model switch) before that refresh lands.
+    let mut bumped = rt.state.model.open().snapshot().expect("snapshot").clone();
+    bumped.session.context_fill = Some(ContextFill {
+        occupied_tokens: 60_000,
+        capacity_tokens: Some(200_000),
+    });
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(bumped))),
+    );
+    settle(&mut rt);
+    let in_flight_req = context_breakdown_requests(&mut replies)[0];
+
+    let mut cleared = rt.state.model.open().snapshot().expect("snapshot").clone();
+    cleared.session.context_fill = None;
+    hand(
+        &mut rt,
+        RuntimeEvent::Session(SessionEvent::Snapshot(Box::new(cleared))),
+    );
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, &part_row_key(0)).is_none(),
+        "clearing context_fill drops breakdown rows from the previous model"
+    );
+
+    // A late reply from the pre-clear request must not resurrect the old model's breakdown.
+    hand(
+        &mut rt,
+        RuntimeEvent::ContextBreakdownRead {
+            request_id: in_flight_req,
+            result: Ok(ContextBreakdown {
+                fill: ContextFill {
+                    occupied_tokens: 60_000,
+                    capacity_tokens: Some(200_000),
+                },
+                parts: vec![ContextPart {
+                    source: ContextSource::Messages,
+                    tokens: 60_000,
+                    items: Vec::new(),
+                }],
+                reserved_tokens: None,
+                recorded: false,
+            }),
+        },
+    );
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, &part_row_key(0)).is_none(),
+        "late pre-clear breakdown reply is ignored after context_fill clears"
     );
 }
