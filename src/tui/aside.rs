@@ -130,6 +130,7 @@ pub(super) struct FocusEntry {
 struct StandIn {
     session: SessionReference,
     title: String,
+    title_pending: bool,
     working: bool,
 }
 
@@ -170,10 +171,17 @@ impl Aside {
     /// Stands a top-level entry in for `session` until its tree is in hand:
     /// its Title, and whether it is Working as far as the client can say.
     /// Calling it again for the same Session updates what the entry says.
-    pub(super) fn stand_in_for(&mut self, session: SessionReference, title: String, working: bool) {
+    pub(super) fn stand_in_for(
+        &mut self,
+        session: SessionReference,
+        title: String,
+        title_pending: bool,
+        working: bool,
+    ) {
         self.stand_in = Some(StandIn {
             session,
             title,
+            title_pending,
             working,
         });
     }
@@ -555,6 +563,7 @@ impl Aside {
         if let Some(stand_in) = self.stand_in_of(open) {
             return SubagentTreeView::StandIn {
                 title: &stand_in.title,
+                title_pending: stand_in.title_pending,
                 working: stand_in.working,
             };
         }
@@ -1069,6 +1078,7 @@ mod tests {
                     worked_ms: None,
                     session_id: top,
                     title: "Delegate".to_owned(),
+                    title_pending: false,
                     working_since: None,
                     monitoring_since: None,
                     needs_intervention: false,
@@ -1136,6 +1146,7 @@ mod tests {
                 worked_ms: None,
                 session_id: top,
                 title: "Delegate".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -1208,6 +1219,7 @@ mod tests {
                     worked_ms: None,
                     session_id: top,
                     title: "Delegate".to_owned(),
+                    title_pending: false,
                     working_since: None,
                     monitoring_since: None,
                     needs_intervention: false,
@@ -1268,6 +1280,7 @@ mod tests {
                     worked_ms: None,
                     session_id: top,
                     title: "Delegate".to_owned(),
+                    title_pending: false,
                     working_since: None,
                     monitoring_since: None,
                     needs_intervention: false,

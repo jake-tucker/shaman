@@ -18,9 +18,9 @@ use crate::protocol::{
     SessionCatalogChange, SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate,
     SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
     SessionRemoteSubsessionsChanged, SessionSettlementChanged, SessionStandingInputsChanged,
-    SessionTitleChanged, SessionUsageChanged, SessionWorkingChanged, SkillCatalog,
-    UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged,
-    WorkspaceListing,
+    SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
+    SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
+    WorkspaceIconChanged, WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
@@ -68,6 +68,7 @@ pub enum SessionCatalogEvent {
     CheckoutStateChanged(CheckoutStateChanged),
     SessionDeleted(SessionDeleted),
     SessionTitleChanged(SessionTitleChanged),
+    SessionTitlePendingChanged(SessionTitlePendingChanged),
     SessionSettlementChanged(SessionSettlementChanged),
     SessionWorkingChanged(SessionWorkingChanged),
     SessionMonitoringChanged(SessionMonitoringChanged),
@@ -116,6 +117,9 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             SessionCatalogEvent::SessionDeleted(deleted) => ManagedEvent::SessionDeleted(deleted),
             SessionCatalogEvent::SessionTitleChanged(changed) => {
                 ManagedEvent::SessionTitleChanged(changed)
+            }
+            SessionCatalogEvent::SessionTitlePendingChanged(changed) => {
+                ManagedEvent::SessionTitlePendingChanged(changed)
             }
             SessionCatalogEvent::SessionSettlementChanged(changed) => {
                 ManagedEvent::SessionSettlementChanged(changed)
@@ -523,6 +527,7 @@ fn apply_update(
             session_id,
             title,
             icon,
+            title_pending,
         } => {
             if !known.contains(&session_id) {
                 bail!("Session catalog retitled an unknown Session");
@@ -532,6 +537,21 @@ fn apply_update(
                     session_id,
                     title,
                     icon,
+                    title_pending,
+                },
+            ))
+        }
+        SessionCatalogChange::TitlePendingChanged {
+            session_id,
+            title_pending,
+        } => {
+            if !known.contains(&session_id) {
+                bail!("Session catalog changed title_pending on an unknown Session");
+            }
+            Ok(SessionCatalogEvent::SessionTitlePendingChanged(
+                SessionTitlePendingChanged {
+                    session_id,
+                    title_pending,
                 },
             ))
         }

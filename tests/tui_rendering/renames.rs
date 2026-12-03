@@ -374,6 +374,7 @@ fn the_field_follows_a_title_changed_elsewhere_until_it_is_written_in() {
                 ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                     session_id,
                     title: title.to_owned(),
+                    title_pending: false,
                     icon: None,
                 }),
             ))

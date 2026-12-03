@@ -111,8 +111,12 @@ impl Section for SubagentsSection {
             // replaces it in place: the open Session alone, Working as far as
             // the client can say, with no time because only the Server knows
             // when Working began.
-            SubagentTreeView::StandIn { title, working } => {
-                return Ok(self.stand_in(title, working, context));
+            SubagentTreeView::StandIn {
+                title,
+                title_pending,
+                working,
+            } => {
+                return Ok(self.stand_in(title, title_pending, working, context));
             }
         };
         let mut rows = Vec::new();
@@ -209,6 +213,7 @@ fn subagent_row(
                 guides: entry.guides(),
                 marker: Some((marker.to_owned(), marker_style)),
                 title: &subagent.title,
+                subdued: false,
             },
             open,
             width,
@@ -283,7 +288,12 @@ fn top_level_row(
     let (lines, working) = session_lines(
         &SessionParts {
             origin: None,
-            title: &top_level.title,
+            title: if top_level.title_pending {
+                shaman_client_model::header::INITIALISING_TITLE
+            } else {
+                &top_level.title
+            },
+            title_pending: top_level.title_pending,
             workspace_path: &top_level.workspace_path,
             workspace_icon: top_level.workspace_icon.as_deref(),
             provider: top_level.provider.as_ref(),
@@ -342,6 +352,7 @@ fn session_row(
         &SessionParts {
             origin: session.origin.as_deref(),
             title: &session.title,
+            title_pending: false,
             workspace_path: &session.workspace_path,
             workspace_icon: session.workspace_icon.as_deref(),
             provider: session.provider.as_ref(),
@@ -383,6 +394,7 @@ struct SessionParts<'a> {
     /// it by, where it lives on one.
     origin: Option<&'a str>,
     title: &'a str,
+    title_pending: bool,
     workspace_path: &'a std::path::Path,
     workspace_icon: Option<&'a str>,
     provider: Option<&'a ProviderId>,
@@ -467,6 +479,7 @@ fn session_lines(
                 guides: guides.first,
                 marker: marker.map(|(marker, style)| (marker.to_owned(), style)),
                 title: parts.title,
+                subdued: parts.title_pending,
             },
             open,
             width,
@@ -630,12 +643,23 @@ fn work_time(
 }
 
 impl SubagentsSection {
-    fn stand_in(&self, title: &str, working: bool, context: &SectionContext<'_>) -> SectionView {
+    fn stand_in(
+        &self,
+        title: &str,
+        title_pending: bool,
+        working: bool,
+        context: &SectionContext<'_>,
+    ) -> SectionView {
         let mut line = title_line(
             TitleParts {
                 guides: String::new(),
                 marker: working.then(|| (spinner::MARKER.to_owned(), context.theme.accent.primary)),
-                title,
+                title: if title_pending {
+                    shaman_client_model::header::INITIALISING_TITLE
+                } else {
+                    title
+                },
+                subdued: title_pending,
             },
             true,
             usize::from(context.width),
@@ -742,6 +766,7 @@ struct TitleParts<'a> {
     guides: String,
     marker: Option<(String, Style)>,
     title: &'a str,
+    subdued: bool,
 }
 
 struct DetailParts<'a> {
@@ -836,7 +861,9 @@ fn title_line(
     if let Some((marker, style)) = parts.marker {
         line.push_within(&marker, style);
     }
-    let title_style = if open {
+    let title_style = if parts.subdued {
+        theme.text.subdued
+    } else if open {
         theme.text.primary.patch(theme.selection.open_title)
     } else {
         theme.text.primary

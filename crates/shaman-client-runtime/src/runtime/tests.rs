@@ -168,6 +168,7 @@ fn snapshot_of(session_id: SessionId) -> shaman_protocol::SessionSnapshot {
     session.id = session_id;
     shaman_protocol::SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session,
         revision: shaman_protocol::SessionRevision::INITIAL,

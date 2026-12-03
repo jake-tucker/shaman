@@ -80,6 +80,7 @@ impl Sidekick {
                 worked_ms: Some(65_000),
                 session_id: self.top,
                 title: "Plan the week".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -762,6 +763,7 @@ fn opening_a_subsession_keeps_the_sidekicks_tree_and_a_session_only_acted_on_sho
                 worked_ms: None,
                 session_id: sidekick.docs,
                 title: "Tidy the docs".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -806,6 +808,7 @@ fn deleting_the_sidekick_leaves_an_open_subsession_showing_its_own_tree() {
                 worked_ms: None,
                 session_id: sidekick.subsession,
                 title: "Fix the flaky login test".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -1365,6 +1368,7 @@ fn opening_a_subsession_begun_on_a_remote_keeps_the_sidekicks_tree_here() {
         sidekick.top,
         SubagentTreeChange::TopLevelRetitled {
             title: "Plan the month".to_owned(),
+            title_pending: false,
         },
     );
     assert_eq!(

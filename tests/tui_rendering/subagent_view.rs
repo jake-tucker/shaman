@@ -100,6 +100,7 @@ fn child_session_snapshot(
     let message_id = MessageId::new();
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,

@@ -13,10 +13,10 @@
 
 use rune::{El, el, row, text};
 use rune_kit::shell::{self, Toolbar};
-use rune_kit::{IconButton, IconButtonVariant, Kit};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::header::SessionHeader;
+use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
 use shaman_client_model::subagent_tree::{BegunByReading, TrailCrumb};
 use shaman_client_model::working::WorkingState;
 
@@ -171,9 +171,12 @@ fn header(window: &Window, kit: &Kit) -> El {
             }
         }
         _ => {
-            let mut line = match window.model.listed_title() {
-                Some(listed) => line.child(title(listed, kit)),
-                None => line,
+            let mut line = if window.model.listed_title_pending() {
+                line.child(initialising_title(kit))
+            } else if let Some(listed) = window.model.listed_title() {
+                line.child(title(listed, kit))
+            } else {
+                line
             };
             if let Some(remote) = open
                 .waiting_for_remote()
@@ -285,6 +288,32 @@ fn title(said: String, kit: &Kit) -> El {
         .min_w(0.0)
 }
 
+/// What the band shows in place of a Session's Title while the Session is still being created or its initial Title is
+/// being derived: a muted rotating loader beside `"Initialising…"`.
+fn initialising_title(kit: &Kit) -> El {
+    row()
+        .key("band-title")
+        .gap(7.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .label(INITIALISING_TITLE)
+        .child(
+            Loader::new()
+                .size(13.0)
+                .color(kit.c.icon_muted)
+                .build(kit)
+                .key("band-title-loader"),
+        )
+        .child(
+            text(INITIALISING_TITLE)
+                .font(kit.ty.body)
+                .color(kit.c.text_muted)
+                .truncate()
+                .min_w(0.0),
+        )
+}
+
 /// The header the model reads of the open Session, laid out along the band.
 /// When `interactive` is true (a real open Session, not a Provisional Session) and its Origin is reachable, pressing
 /// the Icon opens the Icon Picker and pressing the Title opens the Rename dialog (spec E1 / E17).
@@ -300,7 +329,9 @@ fn session(
         .then(|| window.model.open().reference().cloned())
         .flatten();
     let unreachable = window.model.unreachable_remote().is_some();
-    if !header.title.is_empty() {
+    if header.title_pending {
+        line = line.child(initialising_title(kit));
+    } else if !header.title.is_empty() {
         if let Some(icon) = header.icon {
             if let Some(session_ref) = open_session.clone().filter(|_| !unreachable) {
                 line = line.child(
@@ -573,5 +604,83 @@ mod tests {
                 above = Some(section.rect[1]);
             }
         }
+    }
+
+    #[test]
+    fn a_session_deriving_its_title_shows_initialising_across_band_sidebar_and_aside_until_settled()
+    {
+        let mut rt = Opening::new().open().rt;
+        let _replies = crate::testing::running(&mut rt);
+        let session = crate::fixtures::session();
+        let session_id = session.id;
+        let row_key = format!("session-{session_id}");
+        let raw_prompt = "Investigate why queued prompts drop after wake";
+
+        rt.update(|window, _| {
+            window.server = crate::whole_window::ServerStanding::Attached;
+            let now = window.sidebar.clock.now();
+            let mut item = crate::fixtures::listed_at(&session, raw_prompt, now);
+            crate::fixtures::summary_of(&mut item).title_pending = true;
+            crate::fixtures::listing(window, vec![item]);
+
+            let mut snap = crate::fixtures::snapshot(&session, raw_prompt);
+            snap.title_pending = true;
+            crate::fixtures::open(window, snap);
+        });
+        rt.frame(0.0);
+
+        assert_eq!(text_of(&rt, "band-title"), INITIALISING_TITLE);
+        assert!(find(&rt, "band-title-loader").is_some());
+        assert_eq!(
+            text_of(&rt, &format!("{row_key}-title")),
+            INITIALISING_TITLE
+        );
+        assert!(find(&rt, &format!("{row_key}-loader")).is_some());
+        assert_eq!(
+            text_of(&rt, &format!("{}-title", crate::aside::OWN_ENTRY)),
+            INITIALISING_TITLE
+        );
+
+        // When derivation fails, TitlePendingChanged clears the placeholder back to the prompt text.
+        rt.update(|window, _| {
+            let moment = crate::model::moment();
+            let _ = window
+                .model
+                .apply(shaman_client_model::entrance::ClientEvent::Session {
+                    event: shaman_client_model::events::SessionEvent::Updated(
+                        shaman_protocol::SessionUpdate {
+                            session_id,
+                            revision: shaman_protocol::SessionRevision(
+                                shaman_protocol::SessionRevision::INITIAL.0 + 1,
+                            ),
+                            changes: vec![shaman_protocol::SessionChange::TitlePendingChanged {
+                                title_pending: false,
+                            }],
+                        },
+                    ),
+                    moment,
+                });
+        });
+        crate::testing::land(
+            &mut rt,
+            crate::testing::server(
+                shaman_client_model::events::ManagedEvent::SessionTitlePendingChanged(
+                    shaman_protocol::SessionTitlePendingChanged {
+                        session_id,
+                        title_pending: false,
+                    },
+                ),
+            ),
+        );
+        rt.frame(0.0);
+
+        assert_eq!(text_of(&rt, "band-title"), raw_prompt);
+        assert!(find(&rt, "band-title-loader").is_none());
+        assert_eq!(text_of(&rt, &format!("{row_key}-title")), raw_prompt);
+        assert!(find(&rt, &format!("{row_key}-loader")).is_none());
+        assert_eq!(
+            text_of(&rt, &format!("{}-title", crate::aside::OWN_ENTRY)),
+            raw_prompt
+        );
     }
 }

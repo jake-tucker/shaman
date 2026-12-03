@@ -419,6 +419,7 @@ async fn a_derived_name_names_the_worktree_and_its_branch_from_the_moment_they_a
         SessionTitleChanged {
             session_id: created.session.id,
             title: "Fix reasoning group flicker".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         }
     );

@@ -7019,9 +7019,13 @@ fn selection_style(selected: bool, focused: bool, theme: &Theme) -> Option<Style
 /// is cut, so however long the Title the reason the row cannot be opened stays
 /// on show. `width` is the columns the whole name has to spend.
 fn sidebar_title_parts(row: SidebarRow<'_>, width: usize) -> (String, Vec<String>) {
-    let title = match row.icon {
-        Some(icon) => format!("{icon} {}", row.title),
-        None => row.title.to_owned(),
+    let title = if row.title_pending {
+        shaman_client_model::header::INITIALISING_TITLE.to_owned()
+    } else {
+        match row.icon {
+            Some(icon) => format!("{icon} {}", row.title),
+            None => row.title.to_owned(),
+        }
     };
     let mut tags = row
         .remote
@@ -7101,7 +7105,8 @@ fn sidebar_row_style(row: SidebarRow<'_>, driving: bool, theme: &Theme) -> Optio
 /// block's text foreground instead of vanishing into it.
 fn sidebar_title_style(row: SidebarRow<'_>, highlight: Option<Style>, theme: &Theme) -> Style {
     let unavailable = row.unreadable || row.recovering;
-    let style = highlight.unwrap_or(if unavailable {
+    let subdued = unavailable || row.title_pending;
+    let style = highlight.unwrap_or(if subdued {
         theme.text.subdued
     } else {
         theme.text.primary
@@ -7111,7 +7116,7 @@ fn sidebar_title_style(row: SidebarRow<'_>, highlight: Option<Style>, theme: &Th
         .open_title
         .fg
         .is_some_and(|fg| style.bg == Some(fg));
-    if row.open && !unavailable && !accent_vanishes {
+    if row.open && !subdued && !accent_vanishes {
         style.patch(theme.selection.open_title)
     } else {
         style
@@ -8455,14 +8460,18 @@ fn render_session_header(
     let show_icons = state.settings().appearance.show_icons;
     let width = usize::from(area.width);
     let orientation = header_orientation_readings(state, &header, detail, show_icons);
-    let title = header.title.as_str();
+    let title = if header.title_pending {
+        shaman_client_model::header::INITIALISING_TITLE
+    } else {
+        header.title.as_str()
+    };
     // The Icon leads the Title as a span of its own, apart from the Title
     // text, so a pointer press can later target it on its own (issue #360).
     // The model offers it only beside a Title that has something to stand
     // beside: an empty Title leaves the center blank, Icon included.
     let icon_prefix = header
         .icon
-        .filter(|_| show_icons)
+        .filter(|_| show_icons && !header.title_pending)
         .map(|icon| format!("{icon} "));
     let icon_width = icon_prefix.as_deref().map(str::width).unwrap_or(0);
     // Each side may always hold a third of the header, and whatever more a
@@ -8521,13 +8530,20 @@ fn render_session_header(
             ));
             spans.push(Span::styled(icon_prefix, theme.text.primary));
         }
-        // The Title text is the way into renaming the open Session.
-        let title_x = title_area.x.saturating_add(icon_width as u16);
-        *state.header_title_area.borrow_mut() = Some(PointableSpan::new(
-            title_area.y,
-            title_x..title_x.saturating_add(title.width() as u16),
-        ));
-        spans.push(Span::styled(title, theme.text.primary));
+        // The Title text is the way into renaming the open Session (once its Title has settled).
+        if !header.title_pending {
+            let title_x = title_area.x.saturating_add(icon_width as u16);
+            *state.header_title_area.borrow_mut() = Some(PointableSpan::new(
+                title_area.y,
+                title_x..title_x.saturating_add(title.width() as u16),
+            ));
+        }
+        let title_style = if header.title_pending {
+            theme.text.subdued
+        } else {
+            theme.text.primary
+        };
+        spans.push(Span::styled(title, title_style));
         frame.render_widget(Paragraph::new(Line::from(spans)), title_area);
     }
 }
@@ -9382,6 +9398,7 @@ mod tests {
     ) -> SessionSnapshot {
         SessionSnapshot {
             title: String::new(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,
@@ -9770,6 +9787,7 @@ mod tests {
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
                     title: String::new(),
+                    title_pending: false,
                     icon: None,
                     session: Session {
                         pending_move: None,
@@ -9859,6 +9877,7 @@ mod tests {
             .handle_event(ApplicationEvent::Session(SessionEvent::snapshot(
                 SessionSnapshot {
                     title: String::new(),
+                    title_pending: false,
                     icon: None,
                     session: Session {
                         pending_move: None,

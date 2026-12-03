@@ -514,6 +514,7 @@ fn title_is_centered_in_the_view_and_updates_with_the_session() {
                 revision: SessionRevision(snapshot.revision.0 + 1),
                 changes: vec![SessionChange::TitleChanged {
                     title: "Bravo".into(),
+                    title_pending: false,
                     icon: None,
                 }],
             },

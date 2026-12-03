@@ -60,6 +60,7 @@ fn make_snapshot(
         .collect();
     SessionSnapshot {
         title: "Approval test".to_owned(),
+        title_pending: false,
         icon: None,
         session,
         revision: SessionRevision(1),

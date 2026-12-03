@@ -15,6 +15,7 @@ pub(crate) fn root() -> &'static Path {
 pub(crate) fn snapshot() -> SessionSnapshot {
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session::for_tests(Workspace::directory(root().to_path_buf())),
         revision: SessionRevision::INITIAL,

@@ -10,12 +10,20 @@ use shaman_protocol::{Outlook, SessionSnapshot, Workspace};
 use crate::checkouts_and_paths::CheckoutStateReading;
 use crate::client::ClientModel;
 
+/// What a Client shows in place of a Session's Title while the Session is
+/// still being created or its initial Title is being derived.
+pub const INITIALISING_TITLE: &str = "Initialising…";
+
 /// What the header of the open Session says.
 #[derive(Clone, Debug)]
 pub struct SessionHeader<'a> {
     /// Its Title, each run of whitespace in it one space; empty where it has
     /// none yet.
     pub title: String,
+    /// Whether the Session is still being created or its initial Title is
+    /// still being derived; Clients show [`INITIALISING_TITLE`] instead of
+    /// [`Self::title`] while true.
+    pub title_pending: bool,
     /// The glyph of the Icon beside its Title: only where the Icon Catalog
     /// still carries it and there is a Title to stand beside.
     pub icon: Option<char>,
@@ -56,6 +64,18 @@ impl ClientModel {
         (!title.is_empty()).then_some(title)
     }
 
+    /// Whether the Session currently opening (before its snapshot arrives) is
+    /// marked as still deriving its initial Title in the Sidebar listing.
+    pub fn listed_title_pending(&self) -> bool {
+        let open = self.open();
+        if open.snapshot().is_some() {
+            return false;
+        }
+        open.route()
+            .and_then(|route| self.sidebar().listed_session(route))
+            .is_some_and(|session| session.title_pending())
+    }
+
     /// The header of `snapshot`, a Session of `origin`'s: the open Session's,
     /// or the one a Provisional Session claims, drawn from its claim.
     pub fn header_of<'a>(
@@ -64,7 +84,8 @@ impl ClientModel {
         snapshot: &'a SessionSnapshot,
     ) -> SessionHeader<'a> {
         let title = one_spaced(&snapshot.title);
-        let icon = (!title.is_empty())
+        let title_pending = snapshot.title_pending;
+        let icon = (!title.is_empty() && !title_pending)
             .then_some(snapshot.icon.as_deref())
             .flatten()
             .and_then(shaman_icons::glyph);
@@ -79,6 +100,7 @@ impl ClientModel {
             .filter(|reading| reading.on_a_branch());
         SessionHeader {
             title,
+            title_pending,
             icon,
             remote: origin.remote_name().map(str::to_owned),
             workspace,
@@ -161,6 +183,7 @@ mod tests {
             checkout_state: None,
             session: session.session.clone(),
             title: "  Draw\tthe band ".to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),

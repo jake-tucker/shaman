@@ -154,6 +154,7 @@ fn a_message_streaming_moves_its_own_row_alone_and_keeps_every_key() {
         session.revision.0 + 2,
         vec![SessionChange::TitleChanged {
             title: "Greetings".to_owned(),
+            title_pending: false,
             icon: None,
         }],
     );

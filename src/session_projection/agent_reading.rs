@@ -1776,6 +1776,7 @@ mod tests {
         fn new() -> Self {
             Self(SessionSnapshot {
                 title: "Fix the flaky test".to_owned(),
+                title_pending: false,
                 icon: None,
                 session: Session::for_tests(Workspace::directory(PathBuf::from(ROOT))),
                 revision: SessionRevision::INITIAL,

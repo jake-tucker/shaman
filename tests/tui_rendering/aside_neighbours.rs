@@ -56,6 +56,7 @@ fn session_with_its_tree(
                     worked_ms: None,
                     session_id,
                     title: "Map every seam".to_owned(),
+                    title_pending: false,
                     working_since: None,
                     monitoring_since: None,
                     needs_intervention: false,

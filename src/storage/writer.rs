@@ -1436,6 +1436,7 @@ mod tests {
         let working = turn(None, TurnStatus::Active);
         let mut snapshot = SessionSnapshot {
             title: "writer fixture".to_owned(),
+            title_pending: false,
             icon: None,
             session: session.clone(),
             revision: SessionRevision(3),
@@ -1514,6 +1515,7 @@ mod tests {
                 checkout_state: None,
                 session,
                 title: snapshot.title.clone(),
+                title_pending: false,
                 icon: None,
                 settled_at: None,
                 standing_inputs: SessionStandingInputs::default(),
@@ -2420,6 +2422,7 @@ mod tests {
             vec![
                 SessionChange::TitleChanged {
                     title: "Incremental saves".to_owned(),
+                    title_pending: false,
                     icon: Some("database".to_owned()),
                 },
                 SessionChange::TurnAdded { turn: next },

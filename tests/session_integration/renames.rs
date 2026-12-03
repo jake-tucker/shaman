@@ -154,6 +154,7 @@ async fn renaming_a_session_sets_its_title_everywhere_and_keeps_its_icon() {
         SessionTitleChanged {
             session_id,
             title: "Map the Provider seam".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         },
         "renaming leaves the Icon standing"

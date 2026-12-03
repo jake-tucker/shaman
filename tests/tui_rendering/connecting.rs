@@ -652,6 +652,7 @@ fn a_remote_session_row_carries_its_origin_into_its_attach() {
                     begun_by: None,
                 },
                 title: "Remote work".to_owned(),
+                title_pending: false,
                 icon: None,
                 settled_at: None,
                 standing_inputs: Default::default(),

@@ -177,6 +177,7 @@ pub fn unreachable() -> SessionError {
 pub fn session_snapshot(session_id: SessionId, revision: u64) -> SessionSnapshot {
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,

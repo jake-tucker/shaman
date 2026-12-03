@@ -1404,6 +1404,7 @@ mod tests {
                 worked_ms: None,
                 session_id: head,
                 title: "Plan the week".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,

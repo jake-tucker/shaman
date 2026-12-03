@@ -20,6 +20,7 @@ fn top_level(session_id: SessionId) -> SubagentTreeTopLevel {
     SubagentTreeTopLevel {
         session_id,
         title: "Tidy the build".to_owned(),
+        title_pending: false,
         working_since: None,
         monitoring_since: None,
         status: Some(ActivityStatus::Completed),

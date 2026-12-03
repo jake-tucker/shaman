@@ -544,6 +544,7 @@ async fn a_derived_title_retitles_the_top_level_entry() {
         next_change(&mut updates, &mut revision).await,
         SubagentTreeChange::TopLevelRetitled {
             title: "Build the Aside tree".to_owned(),
+            title_pending: false,
         }
     );
 

@@ -29,6 +29,7 @@ fn what_moves_the_catalog_is_the_body_of_work_and_not_a_total() {
         ManagedEvent::SessionTitleChanged(SessionTitleChanged {
             session_id,
             title: "Renamed".to_owned(),
+            title_pending: false,
             icon: None,
         }),
         ManagedEvent::SessionWorkingChanged(SessionWorkingChanged {

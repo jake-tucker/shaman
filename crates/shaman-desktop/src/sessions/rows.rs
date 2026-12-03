@@ -12,10 +12,11 @@
 //! `[unreadable]` follows a Title and is never cut: the Title is cut instead.
 
 use rune::{Align, Color, El, PointerPress, Side, Tx, col, el, row, text};
-use rune_kit::{Kit, Spinner};
+use rune_kit::{Kit, Loader, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
 };
+use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::KeySurface;
 use shaman_client_model::listing::PresentedSession;
 use shaman_client_model::sidebar::SidebarListingScope;
@@ -94,6 +95,7 @@ struct Said {
     reference: SessionReference,
     key: String,
     title: String,
+    title_pending: bool,
     icon: Option<char>,
     unreadable: bool,
     unreachable: bool,
@@ -150,6 +152,7 @@ impl Said {
             reference: session.reference().clone(),
             key: row_key(session),
             title: title(session),
+            title_pending: session.title_pending(),
             icon: session.icon().and_then(shaman_icons::glyph),
             unreadable: summary.is_none(),
             unreachable: is_origin_unreachable(drawing.window, &session.reference().origin),
@@ -196,12 +199,23 @@ impl Said {
         } else {
             RowSays::Nothing
         };
-        words::row_name(&self.title, says)
+        let display_title = if self.title_pending {
+            INITIALISING_TITLE
+        } else {
+            &self.title
+        };
+        words::row_name(display_title, says)
     }
 }
 
 /// A Session's Title, cut where it must be, and after it the marker no cut takes away.
+/// While `said.title_pending` is true, renders muted `"Initialising…"` instead of the raw Prompt text.
 fn titled(said: &Said, style: rune::TextStyle, color: Color, kit: &Kit) -> El {
+    let (display, style, color) = if said.title_pending {
+        (INITIALISING_TITLE.to_owned(), kit.ty.ui, kit.c.text_muted)
+    } else {
+        (said.title.clone(), style, color)
+    };
     let mut line = row()
         .key(format!("{}-name", said.key))
         .grow(1.0)
@@ -210,7 +224,7 @@ fn titled(said: &Said, style: rune::TextStyle, color: Color, kit: &Kit) -> El {
         .center_y()
         .child(
             row().shrink().min_w(0.0).child(
-                text(said.title.clone())
+                text(display)
                     .key(format!("{}-title", said.key))
                     .font(style)
                     .color(color)
@@ -229,8 +243,22 @@ fn titled(said: &Said, style: rune::TextStyle, color: Color, kit: &Kit) -> El {
 }
 
 /// The Icon a row draws beside its Title, in a slot of its own whether or not it has one, so Titles line up.
-fn icon_slot(said: &Said, size: f32, color: Color) -> El {
+/// When `show_pending_loader` is true and `said.title_pending`, draws a muted rotating `Loader` ring in the slot.
+fn icon_slot(said: &Said, size: f32, color: Color, show_pending_loader: bool, kit: &Kit) -> El {
     let slot = row().w(size + 2.0).justify_center();
+    if said.title_pending {
+        return if show_pending_loader {
+            slot.child(
+                Loader::new()
+                    .size((size - 1.0).max(11.0))
+                    .color(kit.c.icon_muted)
+                    .build(kit)
+                    .key(format!("{}-loader", said.key)),
+            )
+        } else {
+            slot
+        };
+    }
     match said.icon {
         Some(icon) => slot.child(icons::glyph(icon, size, color)),
         None => slot,
@@ -306,7 +334,7 @@ fn detailed(said: &Said, kit: &Kit) -> El {
     let second = row()
         .gap(6.0)
         .center_y()
-        .child(icon_slot(said, 14.0, kit.c.icon_base))
+        .child(icon_slot(said, 14.0, kit.c.icon_base, true, kit))
         .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
     railed(
         said,
@@ -326,7 +354,7 @@ fn balanced(said: &Said, kit: &Kit) -> El {
     let top = row()
         .gap(6.0)
         .center_y()
-        .child(icon_slot(said, 14.0, kit.c.icon_base))
+        .child(icon_slot(said, 14.0, kit.c.icon_base, true, kit))
         .child(titled(said, kit.ty.ui_medium, kit.c.text_base, kit));
     let place = row()
         .grow(1.0)
@@ -406,7 +434,7 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
                 .a11y_hidden()
                 .child(mark),
         )
-        .child(icon_slot(said, 13.0, kit.c.icon_base))
+        .child(icon_slot(said, 13.0, kit.c.icon_base, false, kit))
         .child(titled(said, kit.ty.ui, title_color, kit));
     if drawing.ranges_past_one {
         built = built.child(
@@ -440,7 +468,7 @@ pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &
         .gap(6.0)
         .center_y()
         .radius(kit.radius.md)
-        .child(icon_slot(&said, 13.0, kit.c.icon_faint))
+        .child(icon_slot(&said, 13.0, kit.c.icon_faint, false, kit))
         .child(titled(&said, kit.ty.ui, kit.c.text_muted, kit));
     if drawing.everywhere
         && let Some(remote) = said.reference.origin.remote_name()
@@ -721,20 +749,36 @@ pub(super) fn card(drawing: &Drawing<'_>, body: &[Entry<'_>], kit: &Kit) -> Opti
     })?;
     let said = Said::of(drawing, resting_row, true);
     let c = &kit.c;
-    // The whole Title, wrapped to the card's width.
-    let mut title = row()
-        .w_full()
-        .gap(8.0)
-        .children(said.icon.map(|icon| icons::glyph(icon, 15.0, c.icon_base)))
-        .child(
-            text(said.title.clone())
-                .key("session-card-title")
-                .font(kit.ty.ui_medium)
-                .color(c.text_base)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+    // The whole Title, wrapped to the card's width — or the initialising indicator while deriving.
+    let mut title = if said.title_pending {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(Loader::new().size(13.0).color(c.icon_muted).build(kit))
+            .child(
+                text(INITIALISING_TITLE)
+                    .key("session-card-title")
+                    .font(kit.ty.ui)
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .children(said.icon.map(|icon| icons::glyph(icon, 15.0, c.icon_base)))
+            .child(
+                text(said.title.clone())
+                    .key("session-card-title")
+                    .font(kit.ty.ui_medium)
+                    .color(c.text_base)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    };
     if said.unreadable {
         title = title.child(
             text(words::UNREADABLE_MARKER)

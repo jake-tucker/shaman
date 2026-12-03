@@ -69,7 +69,11 @@ pub(in crate::tui) enum SubagentTreeView<'a> {
     /// to stand in its top-level entry: the Provisional Session, and the real
     /// Session answering it until its tree lands. Only the Server knows when
     /// Working began, so the entry carries no time.
-    StandIn { title: &'a str, working: bool },
+    StandIn {
+        title: &'a str,
+        title_pending: bool,
+        working: bool,
+    },
 }
 
 /// A Section's header: its name, how many things it holds where it knows,

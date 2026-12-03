@@ -1199,6 +1199,7 @@ impl ClientModel {
         let provisional = self.provisional()?;
         Some(SessionSnapshot {
             title: provisional.prompt().text.trim().to_owned(),
+            title_pending: matches!(provisional.state(), ClaimState::Claimed { .. }),
             icon: None,
             session: shaman_protocol::Session {
                 pending_move: None,

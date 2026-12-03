@@ -651,6 +651,7 @@ fn sidekicks_tree(sidekick: &Sidekick, subagent: SessionId, root: &Path) -> Suba
             worked_ms: None,
             session_id: sidekick.session,
             title: "Sidekick at work".to_owned(),
+            title_pending: false,
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,

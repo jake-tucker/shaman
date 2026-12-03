@@ -139,6 +139,7 @@ async fn a_session_on_claude_is_titled_by_a_print_mode_errand() {
         SessionTitleChanged {
             session_id,
             title: "Fix reasoning group flicker".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         },
         "the Errand's answer becomes the Session's Title and the Icon beside it"

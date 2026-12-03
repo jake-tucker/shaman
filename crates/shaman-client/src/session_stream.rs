@@ -460,6 +460,7 @@ mod tests {
             changes: vec![SessionChange::TitleChanged {
                 title: "Map the seams".to_owned(),
                 icon: None,
+                title_pending: false,
             }],
         };
         let response = stream_of(&[
@@ -740,6 +741,7 @@ mod tests {
             changes: vec![SessionChange::TitleChanged {
                 title: "Map the seams".to_owned(),
                 icon: None,
+                title_pending: false,
             }],
         };
         let encoded = |update: &SessionUpdate| serde_json::to_string(update).expect("encode");

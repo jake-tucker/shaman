@@ -289,6 +289,7 @@ async fn codex_derives_a_title_through_its_own_one_shot_mode() {
         SessionTitleChanged {
             session_id,
             title: "Fix reasoning group flicker".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         }
     );
@@ -381,6 +382,7 @@ async fn a_bound_skill_marker_is_plain_text_in_a_codex_title_errand() {
         SessionTitleChanged {
             session_id: created.session.id,
             title: "Fix automatic titles".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         }
     );

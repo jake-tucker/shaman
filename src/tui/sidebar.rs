@@ -164,6 +164,7 @@ pub(super) struct SidebarRow<'a> {
     /// every reader of this row draws it exactly as offered.
     pub(super) icon: Option<char>,
     pub(super) title: &'a str,
+    pub(super) title_pending: bool,
     /// The dim Origin tag following a foreign row's Title. Local rows carry
     /// none so the ordinary one-machine reading stays quiet.
     pub(super) remote: Option<&'a str>,
@@ -2156,6 +2157,7 @@ impl Sidebar {
                 .flatten()
                 .and_then(shaman_icons::glyph),
             title: session.title(),
+            title_pending: session.title_pending(),
             remote: if *listed.scope() == SidebarListingScope::Everywhere {
                 session.reference().origin.remote_name()
             } else {
@@ -4128,6 +4130,7 @@ mod tests {
                 begun_by: None,
             },
             title: title.to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),

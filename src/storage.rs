@@ -1337,6 +1337,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 crate::protocol::SessionStandingInputs::from_turns(&turns).latest_turn;
             let snapshot = SessionSnapshot {
                 title: summary.title.clone(),
+                title_pending: false,
                 icon: summary.icon.clone(),
                 session: summary.session.clone(),
                 revision,
@@ -1494,6 +1495,7 @@ fn load_session(
     };
     let snapshot = SessionSnapshot {
         title: summary.title.clone(),
+        title_pending: false,
         icon: summary.icon.clone(),
         session: summary.session.clone(),
         revision,

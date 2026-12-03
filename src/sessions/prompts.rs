@@ -355,6 +355,7 @@ impl SessionStore {
             Vec::new(),
             None,
             None,
+            false,
         )
     }
 
@@ -481,6 +482,7 @@ impl SessionStore {
         described: Vec<AttachmentDescriptor>,
         intended_session: Option<SessionId>,
         author: Option<Author>,
+        title_pending: bool,
     ) -> Result<StoreOutcome<SessionSnapshot>, CreateSessionError> {
         if request.prompt.text.trim().is_empty() {
             return Err(CreateSessionError::EmptyPrompt);
@@ -587,6 +589,7 @@ impl SessionStore {
         crate::session_projection::describe_attachments(&mut attachments, described);
         let snapshot = SessionSnapshot {
             title: title.clone(),
+            title_pending,
             // A Session begins with none: the Icon beside its Title arrives
             // only once an Errand has derived one, and a Session that never
             // gets one draws just as cleanly.
@@ -641,6 +644,7 @@ impl SessionStore {
             checkout_state: None,
             session: snapshot.session.clone(),
             title,
+            title_pending,
             icon: None,
             // And it begins active: a Session created by a Prompt is work
             // beginning, which is the opposite of work set aside.

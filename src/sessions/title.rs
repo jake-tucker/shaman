@@ -159,7 +159,45 @@ pub(crate) struct Derivation {
     worktree_naming_timeout: Duration,
 }
 
+/// Holds a Session's `title_pending` flag while its initial Title Errand is in
+/// flight, clearing it on drop unless disarmed after a successful commit — so
+/// no early return, failure, timeout, or cancelled task can leave a Session
+/// stuck showing its initialising placeholder.
+pub(crate) struct TitleDerivationGuard {
+    session: Option<(SessionStore, SessionId)>,
+}
+
+impl TitleDerivationGuard {
+    pub(crate) fn new(sessions: SessionStore, session_id: SessionId) -> Self {
+        Self {
+            session: Some((sessions, session_id)),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.session = None;
+    }
+}
+
+impl Drop for TitleDerivationGuard {
+    fn drop(&mut self) {
+        if let Some((sessions, session_id)) = self.session.take() {
+            sessions.finish_title_derivation(session_id);
+        }
+    }
+}
+
 impl Derivation {
+    /// Whether [`Self::derive`] will attempt a Title Errand for a freshly
+    /// created Session whose Agent Selection names `provider`, under the
+    /// Settings currently in force.
+    pub(crate) fn will_derive(&self, provider: Option<&ProviderId>) -> bool {
+        match &self.settings.borrow().settings.derivation.errand {
+            DerivationErrand::Off => false,
+            DerivationErrand::Pinned(_) => true,
+            DerivationErrand::FollowSession => provider.is_some(),
+        }
+    }
     pub(crate) fn new(
         errands: ErrandRunner,
         models: ModelCatalogService,
@@ -212,6 +250,7 @@ impl Derivation {
         provider: Option<ProviderId>,
         prompt: &Prompt,
         workspace: &Workspace,
+        mut title_guard: Option<TitleDerivationGuard>,
     ) {
         let Some(errand_at) = self.errand_at(session_id, provider) else {
             return;
@@ -246,7 +285,11 @@ impl Derivation {
             match errands.run(ErrandPurpose::SessionTitle, title_errand).await {
                 Ok(answer) => match derived_title(&answer) {
                     Some(title) => {
-                        if !sessions.replace_derived_title(session_id, &derived_from, title) {
+                        if sessions.replace_derived_title(session_id, &derived_from, title) {
+                            if let Some(guard) = title_guard.as_mut() {
+                                guard.disarm();
+                            }
+                        } else {
                             tracing::debug!(
                                 %session_id,
                                 "a derived Title was discarded because the Title it was derived from has since changed"
@@ -262,6 +305,9 @@ impl Derivation {
                     tracing::info!(%session_id, "Title Errand produced no Title: {failure}");
                 }
             }
+            // Clear `title_pending` before running the Workspace Errand so
+            // clients never wait on Workspace derivation to show the Title.
+            drop(title_guard);
             if let Some((workspace_id, prompt)) = workspace_errand {
                 derive_workspace(
                     &errands,
@@ -742,6 +788,7 @@ impl SessionStore {
                 vec![SessionChange::TitleChanged {
                     title: title.clone(),
                     icon: icon.clone(),
+                    title_pending: false,
                 }],
             ) {
                 tracing::warn!(%session_id, %error, "Could not commit derived Title");
@@ -753,10 +800,47 @@ impl SessionStore {
             session_id,
             title,
             icon,
+            title_pending: false,
         });
         state.follow_subsession_title(&self.storage, session_id);
         state.announce_subagent_tree(session_id);
         true
+    }
+
+    /// Clears a Session's `title_pending` flag when its initial Title Errand
+    /// ends without replacing the Title (failure, timeout, invalid reply, no
+    /// errand Model, or discarded because the Title already changed). A no-op
+    /// once `title_pending` is already clear.
+    pub(crate) fn finish_title_derivation(&self, session_id: SessionId) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        {
+            let Some(record) = state.sessions.get_mut(&session_id) else {
+                return;
+            };
+            if !record.summary.title_pending && !record.snapshot.title_pending {
+                return;
+            }
+            if let Err(error) = record.commit_derived(
+                &self.storage,
+                session_id,
+                vec![SessionChange::TitlePendingChanged {
+                    title_pending: false,
+                }],
+            ) {
+                tracing::warn!(%session_id, %error, "Could not clear pending Title state");
+                record.summary.title_pending = false;
+                record.snapshot.title_pending = false;
+                return;
+            }
+        }
+        state.publish_catalog_change(SessionCatalogChange::TitlePendingChanged {
+            session_id,
+            title_pending: false,
+        });
+        state.announce_subagent_tree(session_id);
     }
 
     /// Sets a Session's Icon to the user's own choice from the Icon Catalog,
@@ -784,11 +868,12 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let (title, summary) = {
+        let (title, title_pending, summary) = {
             let Some(record) = state.sessions.get_mut(&session_id) else {
                 return Err(SetIconError::SessionNotFound);
             };
             let title = record.summary.title.clone();
+            let title_pending = record.summary.title_pending;
             record
                 .commit_derived(
                     &self.storage,
@@ -796,15 +881,17 @@ impl SessionStore {
                     vec![SessionChange::TitleChanged {
                         title: title.clone(),
                         icon: Some(icon.clone()),
+                        title_pending,
                     }],
                 )
                 .map_err(|_| SetIconError::Storage)?;
-            (title, record.summary.clone())
+            (title, title_pending, record.summary.clone())
         };
         state.publish_catalog_change(SessionCatalogChange::TitleChanged {
             session_id,
             title,
             icon: Some(icon),
+            title_pending,
         });
         Ok(summary)
     }
@@ -841,6 +928,7 @@ impl SessionStore {
                     vec![SessionChange::TitleChanged {
                         title: title.clone(),
                         icon: icon.clone(),
+                        title_pending: false,
                     }],
                 )
                 .map_err(|_| SetTitleError::Storage)?;
@@ -851,6 +939,7 @@ impl SessionStore {
             session_id,
             title,
             icon,
+            title_pending: false,
         });
         state.follow_subsession_title(&self.storage, session_id);
         state.announce_subagent_tree(session_id);

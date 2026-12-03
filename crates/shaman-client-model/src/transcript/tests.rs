@@ -58,6 +58,7 @@ fn session(status: TurnStatus, entries: Vec<Entry>) -> SessionSnapshot {
     let turn_id = TurnId::new();
     let mut snapshot = SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session::for_tests(Workspace::directory(root().to_path_buf())),
         revision: SessionRevision::INITIAL,

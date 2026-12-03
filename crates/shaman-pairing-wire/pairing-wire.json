@@ -1,5 +1,5 @@
 {
-  "protocol_version": 133,
+  "protocol_version": 134,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -7479,6 +7479,9 @@
                 "null"
               ]
             },
+            "title_pending": {
+              "type": "boolean"
+            },
             "type": {
               "type": "string",
               "const": "title_changed"
@@ -7494,6 +7497,27 @@
             "session_id",
             "title",
             "icon"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "title_pending": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "title_pending_changed"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "title_pending"
           ]
         },
         {
@@ -7962,6 +7986,9 @@
                 "null"
               ]
             },
+            "title_pending": {
+              "type": "boolean"
+            },
             "type": {
               "type": "string",
               "const": "title_changed"
@@ -7975,6 +8002,22 @@
             "type",
             "title",
             "icon"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "title_pending": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "title_pending_changed"
+            }
+          },
+          "required": [
+            "type",
+            "title_pending"
           ]
         },
         {
@@ -9998,6 +10041,9 @@
         "title": {
           "type": "string"
         },
+        "title_pending": {
+          "type": "boolean"
+        },
         "icon": {
           "type": [
             "string",
@@ -10411,6 +10457,9 @@
         },
         "title": {
           "type": "string"
+        },
+        "title_pending": {
+          "type": "boolean"
         },
         "icon": {
           "type": [
@@ -11226,6 +11275,9 @@
             "title": {
               "type": "string"
             },
+            "title_pending": {
+              "type": "boolean"
+            },
             "type": {
               "type": "string",
               "const": "top_level_retitled"
@@ -11735,6 +11787,9 @@
         },
         "title": {
           "type": "string"
+        },
+        "title_pending": {
+          "type": "boolean"
         },
         "working_since": {
           "anyOf": [

@@ -284,6 +284,7 @@ impl SessionStoreState {
             top_level: SubagentTreeTopLevel {
                 session_id: top_level,
                 title: record.snapshot.title.clone(),
+                title_pending: record.snapshot.title_pending,
                 working_since: record.snapshot.session.working_since,
                 monitoring_since: record.snapshot.session.monitoring_since,
                 status: work.as_ref().map(|work| work.status),
@@ -662,9 +663,12 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
     {
         return None;
     }
-    if before.top_level.title != after.top_level.title {
+    if before.top_level.title != after.top_level.title
+        || before.top_level.title_pending != after.top_level.title_pending
+    {
         changes.push(SubagentTreeChange::TopLevelRetitled {
             title: after.top_level.title.clone(),
+            title_pending: after.top_level.title_pending,
         });
     }
     if before.top_level.working_since != after.top_level.working_since
@@ -873,6 +877,7 @@ pub(super) fn moves_subagent_tree(change: &SessionChange) -> bool {
             | SessionChange::SubagentDescriptionChanged { .. }
             | SessionChange::SubagentModelChanged { .. }
             | SessionChange::TitleChanged { .. }
+            | SessionChange::TitlePendingChanged { .. }
             | SessionChange::TurnAdded { .. }
             | SessionChange::TurnStatusChanged { .. }
             // What the top-level entry, and a Sidekick's tree of each Session
@@ -932,6 +937,7 @@ mod tests {
             worked_ms: None,
             session_id,
             title: title.to_owned(),
+            title_pending: false,
             working_since: Some(SessionTimestamp(500)),
             monitoring_since: None,
             needs_intervention: false,
@@ -977,6 +983,7 @@ mod tests {
             Some(vec![
                 SubagentTreeChange::TopLevelRetitled {
                     title: "Delegate the mapping".to_owned(),
+                    title_pending: false,
                 },
                 SubagentTreeChange::TopLevelWorkingChanged {
                     own_working_since: None,

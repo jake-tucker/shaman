@@ -745,6 +745,7 @@ fn title_update(snapshot: &SessionSnapshot, title: &str) -> SessionUpdate {
         revision: snapshot.revision,
         changes: vec![SessionChange::TitleChanged {
             title: title.into(),
+            title_pending: false,
             icon: None,
         }],
     }

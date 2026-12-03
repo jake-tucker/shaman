@@ -574,6 +574,7 @@ pub fn failed_session_snapshot(
     let transcript = delivered.transcript();
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,
@@ -640,6 +641,7 @@ pub fn selected_session_snapshot(
 ) -> SessionSnapshot {
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,
@@ -687,6 +689,7 @@ pub fn navigable_session_snapshot(
 ) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,
@@ -1017,6 +1020,7 @@ pub fn listed_session(
             begun_by: None,
         },
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),

@@ -43,6 +43,7 @@ fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListIt
             begun_by: None,
         },
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),
@@ -124,6 +125,7 @@ fn a_catalog_moving_has_a_shown_sidebar_catch_up_and_a_closed_one_ask_for_nothin
     let retitled = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
         session_id: kept,
         title: "After".to_owned(),
+        title_pending: false,
         icon: None,
     });
 
@@ -392,6 +394,7 @@ fn a_hidden_sidebar_under_everywhere_keeps_its_merged_listing_warm() {
     let retitled = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
         session_id: kept,
         title: "Renamed".to_owned(),
+        title_pending: false,
         icon: None,
     });
     listed.take_catalog_event(&studio(), &retitled, false);

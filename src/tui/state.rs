@@ -2356,6 +2356,7 @@ impl TuiState {
             // Both listings took these above, pending Questionnaires among
             // them, without moving the picker's selection.
             ManagedEvent::SessionTitleChanged(_)
+            | ManagedEvent::SessionTitlePendingChanged(_)
             | ManagedEvent::SessionSettlementChanged(_)
             | ManagedEvent::SessionStandingInputsChanged(_)
             | ManagedEvent::SessionRemoteSubsessionsChanged(_)
@@ -3493,7 +3494,7 @@ impl TuiState {
         };
         let title = claim.prompt().text.trim().to_owned();
         if let Some(reference) = self.model.provisional_reference() {
-            self.aside.stand_in_for(reference, title, false);
+            self.aside.stand_in_for(reference, title, false, false);
         }
     }
 
@@ -3518,7 +3519,8 @@ impl TuiState {
         };
         let title = claim.prompt().text.trim().to_owned();
         self.ensure_interaction(reference.clone());
-        self.aside.stand_in_for(reference.clone(), title, true);
+        self.aside
+            .stand_in_for(reference.clone(), title, true, true);
         // The draft's thumbnails are the claim's own Prompt's.
         self.attachment_previews
             .carry_to(PreviewScope::Session(reference));
@@ -8721,13 +8723,16 @@ impl Application {
             self.state.let_go_of_claim(claimed);
         }
         let title = snapshot.title.clone();
+        let title_pending = snapshot.title_pending;
         let answered = claim.is_some();
         self.state.apply_session(SessionEvent::snapshot(snapshot))?;
         // The Session answering a claim carries on the Aside entry the claim
         // stood in, until the per-tree subscription's tree replaces it in
         // place, so the Aside neither blanks nor says Loading between them.
         if answered && let Some(session) = self.state.model.open().reference().cloned() {
-            self.state.aside.stand_in_for(session.clone(), title, true);
+            self.state
+                .aside
+                .stand_in_for(session.clone(), title, title_pending, true);
             // So does it carry on the thumbnails the claim held.
             self.state
                 .attachment_previews
@@ -8816,7 +8821,7 @@ impl Application {
                         self.state.model.provisional(),
                     ) {
                         let title = claim.prompt().text.trim().to_owned();
-                        self.state.aside.stand_in_for(claimed, title, true);
+                        self.state.aside.stand_in_for(claimed, title, true, true);
                     }
                 } else {
                     self.state.provisional_session_begun();

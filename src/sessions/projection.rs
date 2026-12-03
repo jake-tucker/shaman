@@ -1121,6 +1121,7 @@ impl SessionRecord {
         self.used_at = std::time::Instant::now();
         self.summary.session = self.snapshot.session.clone();
         self.summary.title.clone_from(&self.snapshot.title);
+        self.summary.title_pending = self.snapshot.title_pending;
         self.summary.icon.clone_from(&self.snapshot.icon);
         self.summary
             .standing_inputs

@@ -27,6 +27,7 @@ pub fn created_session_snapshot(
 ) -> SessionSnapshot {
     SessionSnapshot {
         title: prompt.text.trim().to_owned(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,
@@ -248,7 +249,11 @@ fn a_typed_submit_replaces_the_refused_prompt() {
 
     let drawn = rendered_application_rows(&application).join("\n");
     assert!(!drawn.contains("Rename the widget"), "{drawn}");
-    assert_eq!(drawn.matches("Rename the gadget").count(), 2, "{drawn}");
+    assert_eq!(drawn.matches("Rename the gadget").count(), 1, "{drawn}");
+    assert!(
+        drawn.contains(shaman_client_model::header::INITIALISING_TITLE),
+        "{drawn}"
+    );
     assert!(drawn.contains("Working"), "{drawn}");
 }
 
@@ -532,9 +537,13 @@ fn landing_submit_draws_the_provisional_session_at_once() {
 
     let drawn = rendered_application_rows(&application).join("\n");
     assert_eq!(prompt.text, "Rename the widget");
-    // The Prompt stands as the user Message it will become, and the Title the
-    // Prompt gives it heads the view.
-    assert_eq!(drawn.matches("Rename the widget").count(), 2);
+    // The Prompt stands as the user Message it will become, while the header
+    // shows the initialising placeholder until the Session and its Title land.
+    assert_eq!(drawn.matches("Rename the widget").count(), 1);
+    assert!(
+        drawn.contains(shaman_client_model::header::INITIALISING_TITLE),
+        "{drawn}"
+    );
     // Working, with interruption guidance but no elapsed time: only the Server
     // knows when Working began. Pinned as the whole indicator, since the
     // Workspace's random temporary name is drawn too and may hold "0s".
@@ -915,6 +924,7 @@ mod aside {
                 worked_ms: None,
                 session_id: top,
                 title: "Rename the widget".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -946,7 +956,8 @@ mod aside {
         }
     }
 
-    const PROVISIONAL_ENTRY: [&str; 3] = ["Subagents 0", "⠋ Rename the widget", ""];
+    const PROVISIONAL_ENTRY: [&str; 3] = ["Subagents 0", "⠋ Initialising…", ""];
+    const CREATED_ENTRY: [&str; 3] = ["Subagents 0", "⠋ Rename the widget", ""];
 
     #[test]
     fn the_aside_appears_at_submission_with_the_provisional_sessions_one_entry() {
@@ -991,7 +1002,7 @@ mod aside {
             assert!(aside_is_drawn(&application), "the aside never leaves");
             assert_eq!(
                 aside_rows(&application)[..3],
-                PROVISIONAL_ENTRY,
+                CREATED_ENTRY,
                 "until its tree lands, the session carries on the entry the claim stood \
                  in — neither blank nor Loading, however long the tree takes"
             );

@@ -956,7 +956,10 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
         shaman_client_model::working::WorkingState::Working.label()
     );
     assert!(find(&served.rt, "working-indicator-detail").is_none());
-    assert_eq!(text_of(&served.rt, "band-title"), "Begin from the Landing");
+    assert_eq!(
+        text_of(&served.rt, "band-title"),
+        shaman_client_model::header::INITIALISING_TITLE
+    );
     assert!(
         crate::testing::said_by(&served.rt, "composer-button")
             .is_some_and(|said| said.starts_with(crate::composer::STOP))
@@ -976,13 +979,14 @@ fn a_first_prompt_from_the_landing_shows_a_provisional_session_the_server_moves_
         find(rt, "working-indicator-detail")
     });
     let row = crate::sessions::key_of(&session);
-    served.until("the Sidebar lists its row", |rt| find(rt, &row));
-    assert!(
-        crate::testing::element(&served.rt, &row)
-            .label
-            .as_deref()
-            .is_some_and(|label| label.starts_with("Begin from the Landing"))
-    );
+    served.until("the Sidebar lists its row with its settled title", |rt| {
+        find(rt, &row).filter(|element| {
+            element
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Begin from the Landing"))
+        })
+    });
     assert!(
         served
             .rt

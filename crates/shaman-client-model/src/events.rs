@@ -16,8 +16,8 @@ use shaman_protocol::{
     CheckoutStateChanged, Health, ModelCatalog, ServerShutdown, SessionCatalogSnapshot,
     SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
     SessionRemoteSubsessionsChanged, SessionSettlementChanged, SessionSnapshot,
-    SessionStandingInputsChanged, SessionTitleChanged, SessionUpdate, SessionUsageChanged,
-    SessionWorkingChanged, SettingsSnapshot, SkillCatalog, SubagentTreeChange,
+    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged, SessionUpdate,
+    SessionUsageChanged, SessionWorkingChanged, SettingsSnapshot, SkillCatalog, SubagentTreeChange,
     SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged, WorkspaceIconChanged,
 };
 
@@ -183,6 +183,8 @@ pub enum ManagedEvent {
     /// the server holds, open or not, because the picker lists Sessions this
     /// client has never opened.
     SessionTitleChanged(SessionTitleChanged),
+    /// A Session's initial Title derivation settled without replacing the Title.
+    SessionTitlePendingChanged(SessionTitlePendingChanged),
     /// A Session was set aside as done for now, or brought back. It arrives on
     /// the same terms as a Title change, and for the same reason: every client
     /// lists the Session, and only some have it open.
@@ -263,6 +265,7 @@ impl ManagedEvent {
                 | Self::SessionCreated(_)
                 | Self::SessionDeleted(_)
                 | Self::SessionTitleChanged(_)
+                | Self::SessionTitlePendingChanged(_)
                 | Self::SessionSettlementChanged(_)
                 | Self::SessionWorkingChanged(_)
                 | Self::SessionMonitoringChanged(_)

@@ -1020,6 +1020,7 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
             checkout_state: None,
             session: session.clone(),
             title: "restoration fixture".into(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: SessionStandingInputs::default(),
@@ -1031,6 +1032,7 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         },
         snapshot: SessionSnapshot {
             title: "restoration fixture".into(),
+            title_pending: false,
             icon: None,
             session,
             revision: SessionRevision(7),

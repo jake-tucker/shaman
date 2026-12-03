@@ -357,6 +357,7 @@ fn both_pickers_use_the_remote_home_even_without_a_remote_badge() {
                         checkout_state: None,
                         session: snapshot.session,
                         title: "Remote work".into(),
+                        title_pending: false,
                         icon: None,
                         settled_at: None,
                         standing_inputs: Default::default(),

@@ -745,10 +745,23 @@ impl SessionListing {
         session_id: SessionId,
         title: String,
         icon: Option<String>,
+        title_pending: bool,
     ) {
         if let Some(summary) = self.readable_mut(&outlook, session_id) {
             summary.title = title;
             summary.icon = icon;
+            summary.title_pending = title_pending;
+        }
+    }
+
+    fn set_title_pending_origin(
+        &mut self,
+        outlook: Outlook,
+        session_id: SessionId,
+        title_pending: bool,
+    ) {
+        if let Some(summary) = self.readable_mut(&outlook, session_id) {
+            summary.title_pending = title_pending;
         }
     }
 
@@ -934,7 +947,12 @@ impl SessionListing {
                     retitled.session_id,
                     retitled.title.clone(),
                     retitled.icon.clone(),
+                    retitled.title_pending,
                 );
+                ListingChange::Retitled
+            }
+            ManagedEvent::SessionTitlePendingChanged(changed) => {
+                self.set_title_pending_origin(origin, changed.session_id, changed.title_pending);
                 ListingChange::Retitled
             }
             ManagedEvent::SessionDeleted(deleted) => {
@@ -1477,6 +1495,7 @@ mod tests {
             session_id,
             "Testing".to_owned(),
             Some("md-bug".to_owned()),
+            false,
         );
 
         assert_eq!(titles(&listing), vec!["Testing"]);
@@ -1755,6 +1774,7 @@ mod tests {
         let retitle = ManagedEvent::SessionTitleChanged(SessionTitleChanged {
             session_id: kept_id,
             title: "Renamed".to_owned(),
+            title_pending: false,
             icon: None,
         });
         // Another Origin's change names a Session of its own, whatever its id.
@@ -1840,6 +1860,7 @@ mod tests {
                 begun_by: None,
             },
             title: title.to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),

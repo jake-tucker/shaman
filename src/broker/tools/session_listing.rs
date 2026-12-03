@@ -618,6 +618,7 @@ mod tests {
                 begun_by: None,
             },
             title: "Migrate".to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: SessionStandingInputs {

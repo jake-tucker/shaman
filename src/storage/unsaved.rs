@@ -560,6 +560,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::WorkspaceChanged { .. }
         | SessionChange::Moved { .. }
         | SessionChange::TitleChanged { .. }
+        | SessionChange::TitlePendingChanged { .. }
         | SessionChange::ContextFillChanged { .. }
         | SessionChange::PromptCacheChanged { .. }
         | SessionChange::AgentSelectionChanged { .. }

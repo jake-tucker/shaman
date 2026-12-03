@@ -36,6 +36,7 @@ fn summary(id: SessionId, title: &str, rooted_in: &str) -> SessionSummary {
         checkout_state: None,
         session,
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: SessionStandingInputs::default(),

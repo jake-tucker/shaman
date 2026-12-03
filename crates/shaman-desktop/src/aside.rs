@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 use rune::{
     El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, ScrollSpec, Tx, col, el, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Loader};
 use shaman_client_model::changes::{ChangedFile, ChangesReading, FileChangeMark};
+use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::sidebar::words::working_duration;
@@ -558,17 +559,14 @@ fn subagents_section(
     // Landing: empty.
     if window.model.open().route().is_none() {
         if let Some(claimed) = crate::landing::claimed(window) {
-            let title = window
-                .model
-                .header_of(window.model.outlook(), &claimed)
-                .title;
+            let header = window.model.header_of(window.model.outlook(), &claimed);
             return (
                 section_shell(
                     SectionKind::Subagents,
                     default_name,
                     Some(0),
                     0,
-                    stand_in_entry(title, kit),
+                    stand_in_entry(header.title, header.title_pending, kit),
                     cap,
                     kit,
                 ),
@@ -650,14 +648,14 @@ fn subagents_section(
         SubagentTreeStatus::Arriving { loading } => {
             // Stand in with the open Session's own entry so Provisional -> real
             // Session replaces in place without shifting layout.
-            if let Some(title) = own_entry_title(window) {
+            if let Some((title, title_pending)) = own_entry_title(window) {
                 return (
                     section_shell(
                         SectionKind::Subagents,
                         default_name,
                         Some(0),
                         0,
-                        stand_in_entry(title, kit),
+                        stand_in_entry(title, title_pending, kit),
                         cap,
                         kit,
                     ),
@@ -724,17 +722,17 @@ fn subagents_section(
     }
 }
 
-/// The open Session's Title for the stand-in entry before the tree lands.
-fn own_entry_title(window: &Window) -> Option<String> {
+/// The open Session's Title and pending-title state for the stand-in entry before the tree lands.
+fn own_entry_title(window: &Window) -> Option<(String, bool)> {
     let model = &window.model;
     model.open().route()?;
-    Some(
-        model
-            .session_header()
-            .map(|header| header.title)
-            .or_else(|| model.listed_title())
-            .unwrap_or_default(),
-    )
+    if let Some(header) = model.session_header() {
+        return Some((header.title, header.title_pending));
+    }
+    Some((
+        model.listed_title().unwrap_or_default(),
+        model.listed_title_pending(),
+    ))
 }
 
 /// An empty Section saying `"None yet"`.
@@ -847,7 +845,36 @@ fn marker_slot(standing: Option<WorkStanding>, kit: &Kit) -> El {
 }
 
 /// The Session's stand-in entry before the tree arrives.
-fn stand_in_entry(title: String, kit: &Kit) -> El {
+fn initialising_aside_title(key: String, kit: &Kit) -> El {
+    row()
+        .key(key)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(Loader::new().size(11.0).color(kit.c.icon_muted).build(kit))
+        .child(
+            text(INITIALISING_TITLE)
+                .font(kit.ty.ui)
+                .color(kit.c.text_muted)
+                .truncate()
+                .min_w(0.0),
+        )
+}
+
+fn stand_in_entry(title: String, title_pending: bool, kit: &Kit) -> El {
+    let title_key = format!("{OWN_ENTRY}-title");
+    let title_el = if title_pending {
+        initialising_aside_title(title_key, kit)
+    } else {
+        text(title)
+            .key(title_key)
+            .font(kit.ty.ui)
+            .color(kit.c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0)
+    };
     row()
         .key(OWN_ENTRY)
         .w_full()
@@ -859,15 +886,7 @@ fn stand_in_entry(title: String, kit: &Kit) -> El {
         .radius(kit.radius.sm)
         .fill(kit.c.layer_03)
         .child(marker_slot(None, kit))
-        .child(
-            text(title)
-                .key(format!("{OWN_ENTRY}-title"))
-                .font(kit.ty.ui)
-                .color(kit.c.text_base)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .child(title_el)
 }
 
 /// The top-level Session's entry in the Subagents Section.
@@ -895,6 +914,17 @@ fn top_level_row(
     let key = entry_key(reference);
     let c = &kit.c;
 
+    let title_el = if top.title_pending {
+        initialising_aside_title(format!("{key}-title"), kit)
+    } else {
+        text(top.title.clone())
+            .key(format!("{key}-title"))
+            .font(kit.ty.ui)
+            .color(c.text_base)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0)
+    };
     let line1 = row()
         .w_full()
         .min_w(0.0)
@@ -904,15 +934,7 @@ fn top_level_row(
             top.status.and_then(WorkStanding::of_status),
             kit,
         ))
-        .child(
-            text(top.title.clone())
-                .key(format!("{key}-title"))
-                .font(kit.ty.ui)
-                .color(c.text_base)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+        .child(title_el);
 
     let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
     if tree.is_sidekicks() && !top.workspace_path.as_os_str().is_empty() {

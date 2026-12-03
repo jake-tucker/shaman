@@ -72,6 +72,7 @@ pub(crate) fn listed_at(session: &Session, title: &str, now: SessionTimestamp) -
         checkout_state: None,
         session: session.clone(),
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),
@@ -175,6 +176,7 @@ pub(crate) fn unreadable(session: &Session, title: &str, now: SessionTimestamp) 
 pub(crate) fn snapshot(session: &Session, title: &str) -> SessionSnapshot {
     SessionSnapshot {
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         session: session.clone(),
         revision: SessionRevision::INITIAL,
@@ -1030,6 +1032,7 @@ pub(crate) fn tree_top_level(
     shaman_protocol::SubagentTreeTopLevel {
         session_id: session.id,
         title: title.to_owned(),
+        title_pending: false,
         working_since: (status == Some(ActivityStatus::Active)).then_some(SessionTimestamp(1_000)),
         monitoring_since: None,
         status,

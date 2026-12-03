@@ -102,9 +102,17 @@ impl ValidatedChanges {
         for (change, &target) in changes.iter().zip(&self.targets) {
             let resolved = || target.expect(RESOLVED);
             match change {
-                SessionChange::TitleChanged { title, icon } => {
+                SessionChange::TitleChanged {
+                    title,
+                    icon,
+                    title_pending,
+                } => {
                     next.title.clone_from(title);
                     next.icon.clone_from(icon);
+                    next.title_pending = *title_pending;
+                }
+                SessionChange::TitlePendingChanged { title_pending } => {
+                    next.title_pending = *title_pending;
                 }
                 SessionChange::AgentSelectionChanged { selection } => {
                     next.session.agent_selection = Some(selection.clone());
@@ -776,6 +784,7 @@ impl<'a> Validation<'a> {
     fn validate(&mut self, change: &'a SessionChange) -> Result<Option<usize>> {
         let target = match change {
             SessionChange::TitleChanged { .. }
+            | SessionChange::TitlePendingChanged { .. }
             | SessionChange::AgentSelectionChanged { .. }
             | SessionChange::AgentSelectionAvailabilityChanged { .. }
             | SessionChange::ApprovalPostureChanged { .. }
@@ -2047,6 +2056,7 @@ mod tests {
     fn empty_snapshot(session_id: SessionId) -> SessionSnapshot {
         SessionSnapshot {
             title: String::new(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,

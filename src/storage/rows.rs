@@ -952,6 +952,7 @@ impl SessionRow {
                     .map(Author::from),
             },
             title: self.title,
+            title_pending: false,
             icon: self.icon,
             settled_at: self
                 .settled_at

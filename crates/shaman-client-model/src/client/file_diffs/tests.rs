@@ -90,6 +90,7 @@ fn make_snapshot(activities: Vec<Activity>, turn_id: TurnId) -> SessionSnapshot 
         .collect();
     SessionSnapshot {
         title: "Diff test".to_owned(),
+        title_pending: false,
         icon: None,
         session,
         revision: SessionRevision(1),

@@ -885,6 +885,7 @@ mod tests {
                 Vec::new(),
                 None,
                 Some(sidekick(sidekick_id)),
+                false,
             )
             .unwrap()
         else {
@@ -1028,6 +1029,7 @@ mod tests {
                 Vec::new(),
                 None,
                 Some(sidekick(sidekick_id)),
+                false,
             )
             .unwrap()
         else {

@@ -5745,6 +5745,7 @@ mod tests {
         }
         SessionSnapshot {
             title: String::new(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,

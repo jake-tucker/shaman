@@ -514,6 +514,7 @@ impl SessionStoreState {
         };
         let snapshot = SessionSnapshot {
             title: child.title.clone(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,
@@ -567,6 +568,7 @@ impl SessionStoreState {
             checkout_state: None,
             session: snapshot.session.clone(),
             title: child.title,
+            title_pending: false,
             // A child is titled from its spawn alone: no Errand derives it a
             // Title, so no Icon ever arrives beside one.
             icon: None,

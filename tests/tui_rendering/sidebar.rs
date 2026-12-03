@@ -5194,6 +5194,7 @@ fn a_result_retitled_elsewhere_out_of_the_query_takes_the_reader_with_it() {
             ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: moved,
                 title: "Renamed away".to_owned(),
+                title_pending: false,
                 icon: None,
             }),
         ))
@@ -7123,6 +7124,7 @@ fn a_remote_catalog_change_updates_only_that_origins_rows() {
             event: ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: shared_id,
                 title: "Retitled remotely".to_owned(),
+                title_pending: false,
                 icon: None,
             }),
         })
@@ -8072,6 +8074,7 @@ fn every_catalog_change_asks_the_sidebar_for_the_listing_again() {
             ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: listed_session,
                 title: "Retitled work".to_owned(),
+                title_pending: false,
                 icon: None,
             }),
         ),
@@ -10551,6 +10554,7 @@ impl Family {
                 worked_ms: None,
                 session_id: self.top,
                 title: "The delegating work".to_owned(),
+                title_pending: false,
                 working_since: Some(SessionTimestamp(seconds_ago(90))),
                 monitoring_since: None,
                 needs_intervention: false,

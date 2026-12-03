@@ -133,6 +133,7 @@ impl Moved {
             | SessionChange::Moved { .. }
             | SessionChange::PromptSkillsRebound { .. }
             | SessionChange::TitleChanged { .. }
+            | SessionChange::TitlePendingChanged { .. }
             | SessionChange::ContextFillChanged { .. }
             | SessionChange::PromptCacheChanged { .. }
             | SessionChange::AgentSelectionChanged { .. }

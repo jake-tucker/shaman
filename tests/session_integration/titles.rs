@@ -240,6 +240,7 @@ async fn an_answered_errand_updates_the_open_session_title_and_icon() {
         SessionTitleChanged {
             session_id,
             title: "Fix reasoning group flicker".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         }
     );
@@ -267,7 +268,7 @@ async fn an_answered_errand_updates_the_open_session_title_and_icon() {
             if let shaman::managed_client::SessionEvent::Updated(update) = event
                 && update.changes.iter().any(|change| {
                     matches!(change,
-                        shaman::protocol::SessionChange::TitleChanged { title, icon }
+                        shaman::protocol::SessionChange::TitleChanged { title, icon, .. }
                             if title == "Fix reasoning group flicker"
                                 && icon.as_deref() == Some("md-bug")
                     )
@@ -459,11 +460,27 @@ async fn a_failed_errand_leaves_the_prompt_derived_title_standing() {
         .await
         .expect("create Session");
     let session_id = created.session.id;
+    assert!(
+        created.title_pending,
+        "a newly created Session with title derivation enabled reports title_pending"
+    );
 
     timeout(PROGRESS_DEADLINE, provider.next_errand())
         .await
         .expect("an Errand reaches the Provider")
         .fail("the Provider is signed out");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let session = client.read_session(session_id).await.expect("read Session");
+            if !session.title_pending {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("title_pending clears once the failed Errand finishes");
 
     assert_eq!(
         listed_title(&client, session_id).await,
@@ -597,6 +614,7 @@ async fn an_invalid_icon_name_lands_the_title_alone() {
         SessionTitleChanged {
             session_id,
             title: "Explain the Provider seam".to_owned(),
+            title_pending: false,
             icon: None,
         },
         "an unknown Icon name lands no Icon while the Title still lands"
@@ -775,6 +793,7 @@ async fn interrupting_the_first_turn_still_yields_a_derived_title() {
         SessionTitleChanged {
             session_id,
             title: "Explain the Provider seam".to_owned(),
+            title_pending: false,
             icon: Some("dev-rust".to_owned()),
         }
     );
@@ -898,6 +917,7 @@ async fn a_derived_title_outlives_a_restart_and_is_never_derived_again() {
         SessionTitleChanged {
             session_id: derived.session.id,
             title: "Explain the Provider seam".to_owned(),
+            title_pending: false,
             icon: Some("dev-rust".to_owned()),
         }
     );
@@ -1048,6 +1068,7 @@ async fn a_pinned_selection_titles_a_session_whatever_that_session_converses_at(
         SessionTitleChanged {
             session_id: created.session.id,
             title: "Explain the Provider seam".to_owned(),
+            title_pending: false,
             icon: Some("dev-rust".to_owned()),
         }
     );

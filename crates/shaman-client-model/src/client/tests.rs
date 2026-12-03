@@ -516,6 +516,7 @@ fn an_update_changing_the_agent_selection_says_so_and_one_that_does_not_is_silen
             revision: SessionRevision(session.revision.0 + 2),
             changes: vec![SessionChange::TitleChanged {
                 title: "Renamed".to_owned(),
+                title_pending: false,
                 icon: None,
             }],
         }))
@@ -1611,6 +1612,7 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
             checkout_state: None,
             session,
             title: "Task".to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),
@@ -1694,6 +1696,7 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
             checkout_state: None,
             session: existing,
             title: "Already listed".to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),
@@ -1817,6 +1820,7 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
             checkout_state: None,
             session: listed_session,
             title: "Working before restart".to_owned(),
+            title_pending: false,
             icon: None,
             settled_at: None,
             standing_inputs: Default::default(),

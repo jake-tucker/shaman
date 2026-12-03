@@ -667,6 +667,7 @@ fn session_summary_round_trips_with_discovery_metadata() {
             begun_by: None,
         },
         title: "Explain this workspace".to_owned(),
+        title_pending: false,
         icon: Some("md-bug".to_owned()),
         settled_at: Some(SessionTimestamp(1_755_497_600_999)),
         standing_inputs: Default::default(),
@@ -774,6 +775,7 @@ fn session_summary_round_trips_with_discovery_metadata() {
 fn session_snapshot_fixture() -> SessionSnapshot {
     SessionSnapshot {
         title: String::new(),
+        title_pending: false,
         icon: None,
         session: Session {
             pending_move: None,
@@ -1281,6 +1283,7 @@ fn a_sidekicks_tree_carries_the_sessions_it_has_a_hand_in_and_every_other_tree_i
             worked_ms: None,
             session_id: sidekick,
             title: "Plan the work".to_owned(),
+            title_pending: false,
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,

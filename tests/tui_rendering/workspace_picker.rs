@@ -2835,6 +2835,7 @@ fn rooted(title: &str, workspace: &Path, updated_at: u64) -> SessionListItem {
             begun_by: None,
         },
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),

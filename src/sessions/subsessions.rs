@@ -480,6 +480,7 @@ mod tests {
                 Vec::new(),
                 None,
                 Some(sidekick(sidekick_id)),
+                false,
             )
             .unwrap()
         else {
@@ -512,6 +513,7 @@ mod tests {
             Vec::new(),
             None,
             Some(sidekick(SessionId::new())),
+            false,
         );
         assert!(
             matches!(refused, Err(CreateSessionError::AuthorGone)),

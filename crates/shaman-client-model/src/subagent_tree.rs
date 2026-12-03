@@ -1247,6 +1247,7 @@ mod tests {
         SubagentTreeTopLevel {
             session_id,
             title: title.to_owned(),
+            title_pending: false,
             working_since: None,
             monitoring_since: None,
             status: None,

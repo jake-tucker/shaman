@@ -520,6 +520,7 @@ fn approval_submission_reconciled_consumes_edited_prompt() {
                 revision: SessionRevision(reconciled_snapshot.revision.0 + 1),
                 changes: vec![SessionChange::TitleChanged {
                     title: "Renamed later".to_owned(),
+                    title_pending: false,
                     icon: None,
                 }],
             }),

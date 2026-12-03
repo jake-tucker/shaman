@@ -129,7 +129,9 @@ pub(crate) use settlement::{
 };
 pub(crate) use subagent_reports::StillRunning;
 pub(crate) use subagents::{DeliveredDelegation, StoredSubagent, opening_subagent_row};
-pub(crate) use title::{Derivation, ProposalRefusal, SetIconError, SetTitleError};
+pub(crate) use title::{
+    Derivation, ProposalRefusal, SetIconError, SetTitleError, TitleDerivationGuard,
+};
 pub(crate) use viewed::ViewSessionError;
 pub(crate) use workspace_description::SetWorkspaceDescriptionError;
 pub(crate) use workspace_icon::SetWorkspaceIconError;

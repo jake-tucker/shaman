@@ -34,6 +34,7 @@ pub(crate) fn session(title: &str, workspace: &str, created: u64, moved: u64) ->
         checkout_state: None,
         session: Session::for_tests(Workspace::directory(root().join("work").join(workspace))),
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),

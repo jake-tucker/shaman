@@ -780,9 +780,20 @@ impl SessionOperations {
             (Some(plan), _) => Some(plan.intended_session),
             (None, chosen) => chosen,
         };
-        let admission =
-            self.sessions
-                .create_in(request, location, described, intended, author.clone());
+        let title_pending = self.derivation.will_derive(
+            request
+                .agent_selection
+                .as_ref()
+                .map(|selection| &selection.provider),
+        );
+        let admission = self.sessions.create_in(
+            request,
+            location,
+            described,
+            intended,
+            author.clone(),
+            title_pending,
+        );
         let mut snapshot = match admission {
             Ok(StoreOutcome::Created(snapshot)) => snapshot,
             Ok(StoreOutcome::Existing(snapshot)) => return Ok(StoreOutcome::Existing(snapshot)),
@@ -801,6 +812,9 @@ impl SessionOperations {
                 return Err(PromptRefusal::Storage);
             }
         };
+        let title_guard = title_pending.then(|| {
+            crate::sessions::TitleDerivationGuard::new(self.sessions.clone(), snapshot.session.id)
+        });
         // Cloned out first, in the lock order `SessionStore` states.
         let settings = self.settings.borrow().settings.clone();
         self.settle_actorless_posture(
@@ -860,6 +874,7 @@ impl SessionOperations {
                 .map(|selection| selection.provider.clone()),
             &snapshot.prompts[0],
             &snapshot.session.workspace,
+            title_guard,
         );
         Ok(StoreOutcome::Created(snapshot))
     }

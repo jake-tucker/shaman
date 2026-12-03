@@ -3485,6 +3485,7 @@ mod tests {
             application
                 .handle_event(ApplicationEvent::SessionAttached(SessionSnapshot {
                     title: String::new(),
+                    title_pending: false,
                     icon: None,
                     session: Session {
                         pending_move: None,
@@ -4686,6 +4687,7 @@ mod ready_event_tests {
     fn streamed_snapshot(workspace: &std::path::Path) -> SessionSnapshot {
         SessionSnapshot {
             title: String::new(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,
@@ -4750,6 +4752,7 @@ mod ready_event_tests {
                     revision: SessionRevision(revision),
                     changes: vec![SessionChange::TitleChanged {
                         title: format!("revision {revision}"),
+                        title_pending: false,
                         icon: None,
                     }],
                 })))

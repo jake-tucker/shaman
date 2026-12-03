@@ -160,6 +160,7 @@ async fn setting_an_icon_updates_the_catalog_and_the_open_session() {
         SessionTitleChanged {
             session_id,
             title: "Explain the seam".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         },
         "the choosing client sees the same TitleChanged catalog change a derivation publishes"
@@ -180,7 +181,7 @@ async fn setting_an_icon_updates_the_catalog_and_the_open_session() {
                 && update.changes.iter().any(|change| {
                     matches!(
                         change,
-                        SessionChange::TitleChanged { title, icon }
+                        SessionChange::TitleChanged { title, icon, .. }
                             if title == "Explain the seam" && icon.as_deref() == Some("md-bug")
                     )
                 })
@@ -276,6 +277,7 @@ async fn a_chosen_icon_stands_against_a_later_derivation() {
         SessionTitleChanged {
             session_id,
             title: "Explain the seam".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         },
         "the user's choice reaches the catalog before the Errand answers"
@@ -294,6 +296,7 @@ async fn a_chosen_icon_stands_against_a_later_derivation() {
         SessionTitleChanged {
             session_id,
             title: "Explain the Provider seam".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         },
         "the derived Title lands, but the chosen Icon stands against the derived one"
@@ -394,6 +397,7 @@ async fn setting_an_icon_reaches_the_catalog_stream() {
         SessionCatalogChange::TitleChanged {
             session_id,
             title: "Explain the seam".to_owned(),
+            title_pending: false,
             icon: Some("md-bug".to_owned()),
         }
     );

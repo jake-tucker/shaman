@@ -12,6 +12,7 @@ fn retitle(session_id: SessionId, revision: u64, title: &str) -> SessionUpdate {
         revision: SessionRevision(revision),
         changes: vec![SessionChange::TitleChanged {
             title: title.to_owned(),
+            title_pending: false,
             icon: None,
         }],
     }

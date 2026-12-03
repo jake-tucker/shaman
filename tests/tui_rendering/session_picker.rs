@@ -1449,6 +1449,7 @@ fn a_title_arriving_while_the_picker_is_open_lands_on_its_row() {
             ManagedEvent::SessionTitleChanged(SessionTitleChanged {
                 session_id: derived_id,
                 title: "Reasoning group flicker fixed".to_owned(),
+                title_pending: false,
                 icon: Some("md-bug".to_owned()),
             }),
         ))
@@ -1701,6 +1702,7 @@ fn session_summary(
             begun_by: None,
         },
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),

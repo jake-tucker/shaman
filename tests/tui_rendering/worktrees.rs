@@ -201,6 +201,7 @@ fn summary(context: &ResolvedWorkspace, title: &str) -> SessionListItem {
             begun_by: None,
         },
         title: title.to_owned(),
+        title_pending: false,
         icon: None,
         settled_at: None,
         standing_inputs: Default::default(),

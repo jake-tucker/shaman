@@ -657,14 +657,22 @@ impl SessionStore {
                 session_id,
                 title,
                 icon,
+                title_pending,
             } => {
                 let moved = held.get_mut(&session_id).map(|summary| {
                     summary.title.clone_from(&title);
                     summary.icon = icon;
+                    summary.title_pending = title_pending;
                 });
                 self.follow_title(&mut state, remote, session_id, &title);
                 moved
             }
+            SessionCatalogChange::TitlePendingChanged {
+                session_id,
+                title_pending,
+            } => held
+                .get_mut(&session_id)
+                .map(|summary| summary.title_pending = title_pending),
             SessionCatalogChange::SettlementChanged {
                 session_id,
                 settled_at,
@@ -1456,6 +1464,7 @@ mod tests {
             top_level: crate::protocol::SubagentTreeTopLevel {
                 session_id: sidekick,
                 title: "Plan the week".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 status: None,

@@ -168,6 +168,7 @@ async fn a_settled_tree_nothing_holds_is_evicted_once_idle_and_reads_back_as_it_
             root_id,
             vec![SessionChange::TitleChanged {
                 title: "Evicting idle trees".to_owned(),
+                title_pending: false,
                 icon: None,
             }],
         )
@@ -308,6 +309,7 @@ async fn a_tree_anything_holds_stays_until_nothing_does() {
             root_id,
             vec![SessionChange::TitleChanged {
                 title: "Unsaved".to_owned(),
+                title_pending: false,
                 icon: None,
             }],
         )
@@ -403,6 +405,7 @@ async fn a_session_owing_a_save_is_deleted_with_nothing_of_it_left_stored() {
             root_id,
             vec![SessionChange::TitleChanged {
                 title: "Doomed".to_owned(),
+                title_pending: false,
                 icon: None,
             }],
         )
@@ -443,6 +446,7 @@ impl ProviderActors for RecordingActors {
                         session_id,
                         vec![SessionChange::TitleChanged {
                             title: "A last word".to_owned(),
+                            title_pending: false,
                             icon: None,
                         }],
                     )

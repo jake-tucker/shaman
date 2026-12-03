@@ -56,6 +56,7 @@ impl Tree {
                 worked_ms: Some(65_000),
                 session_id: self.top,
                 title: "Map every seam".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -520,6 +521,7 @@ fn a_brokered_subagents_entry_shows_the_model_its_provider_confirmed_and_its_out
                 worked_ms: None,
                 session_id: top,
                 title: "Delegate the mapping".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 needs_intervention: false,
@@ -847,6 +849,7 @@ fn switching_within_a_tree_keeps_the_section_and_another_tree_does_not_borrow_it
         tree.top,
         SubagentTreeEvent::Changed(SubagentTreeChange::TopLevelRetitled {
             title: "Map every provider seam".to_owned(),
+            title_pending: false,
         }),
     );
     assert_eq!(
@@ -867,6 +870,7 @@ fn switching_within_a_tree_keeps_the_section_and_another_tree_does_not_borrow_it
         tree.top,
         SubagentTreeEvent::Changed(SubagentTreeChange::TopLevelRetitled {
             title: "Late".to_owned(),
+            title_pending: false,
         }),
     );
     assert!(
@@ -2463,6 +2467,7 @@ fn tall_tree(top: SessionId) -> (SubagentTreeSnapshot, Vec<SessionId>) {
             worked_ms: None,
             session_id: top,
             title: "Map every seam".to_owned(),
+            title_pending: false,
             working_since: None,
             monitoring_since: None,
             needs_intervention: false,

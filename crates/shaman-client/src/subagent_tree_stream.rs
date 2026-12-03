@@ -247,6 +247,7 @@ mod tests {
                 worked_ms: None,
                 session_id: SessionId::new(),
                 title: "Delegate".to_owned(),
+                title_pending: false,
                 working_since: Some(crate::protocol::SessionTimestamp(500)),
                 monitoring_since: None,
                 needs_intervention: false,

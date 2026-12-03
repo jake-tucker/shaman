@@ -647,6 +647,7 @@ mod tests {
     fn blank_snapshot(session_id: SessionId, title: &str) -> SessionSnapshot {
         SessionSnapshot {
             title: title.to_owned(),
+            title_pending: false,
             icon: None,
             session: Session {
                 pending_move: None,
@@ -725,6 +726,7 @@ mod tests {
                 top_level: SubagentTreeTopLevel {
                     session_id: top_id,
                     title: "Studio work".to_owned(),
+                    title_pending: false,
                     working_since: Some(SessionTimestamp(1_000)),
                     monitoring_since: None,
                     status: Some(ActivityStatus::Active),
@@ -807,6 +809,7 @@ mod tests {
                 top_level: SubagentTreeTopLevel {
                     session_id: sidekick_id,
                     title: "Sidekick".to_owned(),
+                    title_pending: false,
                     working_since: Some(SessionTimestamp(1_000)),
                     monitoring_since: None,
                     status: Some(ActivityStatus::Active),

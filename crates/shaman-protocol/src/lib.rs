@@ -91,7 +91,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 133;
+pub const PROTOCOL_VERSION: u32 = 134;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -5682,6 +5682,7 @@ mod newer_kind_tests {
             top_level: SubagentTreeTopLevel {
                 session_id: SessionId::new(),
                 title: "Map the seams".to_owned(),
+                title_pending: false,
                 working_since: None,
                 monitoring_since: None,
                 status: None,
@@ -6025,6 +6026,12 @@ pub struct SessionSummary {
     #[serde(flatten)]
     pub session: Session,
     pub title: String,
+    /// Whether the Server is still deriving this Session's initial Title from
+    /// its first Prompt. Ephemeral live state: clients render an initialising
+    /// placeholder instead of the raw Prompt text while true, and clear it
+    /// once derivation settles or the user renames the Session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pending: bool,
     /// The Icon Catalog name standing beside this Session's Title, derived
     /// with that Title and carried apart from it so a reader searching a
     /// listing matches the words rather than the glyph in front of them.
@@ -6126,6 +6133,15 @@ impl SessionListItem {
         match self {
             Self::Readable(summary) => &summary.title,
             Self::Unreadable(summary) => &summary.title,
+        }
+    }
+
+    /// Whether the Server is still deriving this Session's initial Title from
+    /// its first Prompt.
+    pub const fn title_pending(&self) -> bool {
+        match self {
+            Self::Readable(summary) => summary.title_pending,
+            Self::Unreadable(_) => false,
         }
     }
 
@@ -6251,6 +6267,14 @@ pub enum SessionCatalogChange {
         session_id: SessionId,
         title: String,
         icon: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        title_pending: bool,
+    },
+    /// A Session's initial Title derivation finished without replacing the
+    /// Title (or otherwise moved [`SessionSummary::title_pending`]).
+    TitlePendingChanged {
+        session_id: SessionId,
+        title_pending: bool,
     },
     /// A Session was set aside as done for now, or brought back. It rides the
     /// catalog stream for the same reason a Title does: every client lists the
@@ -6371,6 +6395,10 @@ pub struct SubagentTreeSnapshot {
 pub struct SubagentTreeTopLevel {
     pub session_id: SessionId,
     pub title: String,
+    /// Whether the top-level Session's initial Title is still being derived;
+    /// see [`SessionSummary::title_pending`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pending: bool,
     /// When the top-level Session's uninterrupted Working interval began —
     /// the reading its Sidebar row's Working duration rises from, work
     /// continued by surviving Subagents included — and `None` while nothing
@@ -6665,7 +6693,11 @@ pub enum SubagentTreeChange {
         model: ModelId,
     },
     /// The top-level Session's Title changed.
-    TopLevelRetitled { title: String },
+    TopLevelRetitled {
+        title: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        title_pending: bool,
+    },
     /// The top-level Session began or stopped Working or Monitoring, or its
     /// own work moved: its new `working_since`, `monitoring_since`, Marker and
     /// time, carried whole, so Working giving way to Monitoring is one change.
@@ -6782,7 +6814,13 @@ impl SubagentTreeSnapshot {
                     entry.model = Some(model);
                 }
             }
-            SubagentTreeChange::TopLevelRetitled { title } => self.top_level.title = title,
+            SubagentTreeChange::TopLevelRetitled {
+                title,
+                title_pending,
+            } => {
+                self.top_level.title = title;
+                self.top_level.title_pending = title_pending;
+            }
             SubagentTreeChange::TopLevelWorkingChanged {
                 working_since,
                 monitoring_since,
@@ -7705,6 +7743,10 @@ pub struct WatchSummary {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionSnapshot {
     pub title: String,
+    /// Whether the Server is still deriving this Session's initial Title; see
+    /// [`SessionSummary::title_pending`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pending: bool,
     /// The Icon Catalog name standing beside this Session's Title. See
     /// [`SessionSummary::icon`].
     #[serde(default)]
@@ -7999,6 +8041,13 @@ pub enum SessionChange {
     TitleChanged {
         title: String,
         icon: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        title_pending: bool,
+    },
+    /// The Session's initial Title derivation finished without changing its
+    /// Title text.
+    TitlePendingChanged {
+        title_pending: bool,
     },
     ContextFillChanged {
         context_fill: Option<ContextFill>,
@@ -9266,6 +9315,18 @@ pub struct SessionTitleChanged {
     pub session_id: SessionId,
     pub title: String,
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_pending: bool,
+}
+
+/// A Session's initial Title derivation settled without changing the Title
+/// itself, carried on the catalog stream so every client clears its
+/// initialising placeholder.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionTitlePendingChanged {
+    pub session_id: SessionId,
+    pub title_pending: bool,
 }
 
 /// A Workspace's Icon as a derivation — or, later, a choice — left it, carried

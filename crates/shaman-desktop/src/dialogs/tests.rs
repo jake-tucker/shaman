@@ -786,6 +786,7 @@ fn rename_untitled_session_prefills_empty_field_while_delete_falls_back_to_sessi
             shaman_protocol::SessionTitleChanged {
                 session_id: listed_ref.session_id,
                 title: String::new(),
+                title_pending: false,
                 icon: None,
             },
         )),

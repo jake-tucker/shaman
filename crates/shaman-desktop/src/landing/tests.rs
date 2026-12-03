@@ -539,8 +539,13 @@ fn the_first_prompt_shows_at_once_as_a_provisional_session_with_the_composer_at_
     assert!(text_of(&rt, "composer-button").starts_with(crate::composer::STOP));
     assert!(!shown(&rt, "landing"));
 
-    // The band holds its Title and the place it claims; the Sidebar lists and marks nothing; the Aside its entry.
-    assert_eq!(text_of(&rt, "band-title"), "Draw the landing");
+    // The band holds the initialising placeholder and the place it claims; the Sidebar lists and marks nothing; the
+    // Aside its entry with the same placeholder.
+    assert_eq!(
+        text_of(&rt, "band-title"),
+        shaman_client_model::header::INITIALISING_TITLE
+    );
+    assert!(find(&rt, "band-title-loader").is_some());
     assert_eq!(text_of(&rt, "band-workspace"), "work");
     assert!(
         find(&rt, "band-checkout").is_none(),
@@ -554,7 +559,7 @@ fn the_first_prompt_shows_at_once_as_a_provisional_session_with_the_composer_at_
     );
     assert_eq!(
         text_of(&rt, &format!("{}-title", crate::aside::OWN_ENTRY)),
-        "Draw the landing"
+        shaman_client_model::header::INITIALISING_TITLE
     );
     assert_eq!(rect(&rt, "aside-subagents").y, aside.y);
     assert!(find(&rt, "aside-subagents-none").is_none());
