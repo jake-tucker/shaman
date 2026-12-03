@@ -1,6 +1,6 @@
 # Shaman
 
-<img width="3316" height="1906" alt="image" src="https://github.com/user-attachments/assets/0792f2d3-f954-4505-8a16-415637a9f8ef" />
+<img width="1471" height="970" alt="Screenshot 2026-12-04 at 12 52 50 am" src="https://github.com/user-attachments/assets/9e69f5d7-0c1a-48cc-9e86-84255b4bc911" />
 
 Shaman is an agent orchestrator, drawing inspiration from tools like OpenCode and T3 Code.
 
