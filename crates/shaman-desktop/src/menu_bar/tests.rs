@@ -557,7 +557,6 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
         top_level: fixtures::tree_top_level(
             &session,
             "Working session",
-            false,
             Some("codex"),
             Some(ActivityStatus::Active),
         ),
@@ -570,7 +569,6 @@ fn working_subagent_queued_approval_paste_and_unreachable_remote_availability_re
             ActivityStatus::Active,
             Some("gpt-5"),
         )],
-        sessions: Vec::new(),
     };
     let ref_for_tree = reference.clone();
     rt.update(move |w, _| fixtures::subagent_tree(w, ref_for_tree, tree));

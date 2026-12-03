@@ -306,6 +306,9 @@ impl SessionStoreState {
                         .standing_inputs
                         .pending_approvals
                         .clone(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 });
             }
             reading.sort_by_key(|entry| entry.session_id.as_uuid());

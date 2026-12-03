@@ -82,7 +82,6 @@ pub fn activity_kind(activity: &Activity) -> Cow<'_, str> {
         Activity::Approval { .. } => "Approval",
         Activity::Questionnaire { .. } => "Questionnaire",
         Activity::Subagent { .. } => "Subagent",
-        Activity::Subsession { .. } => "Subsession",
         Activity::Status { .. } => "Status",
         Activity::Error { .. } => "Error",
         Activity::Compaction { .. } => "Compaction",

@@ -46,7 +46,7 @@ pub fn created_session_snapshot(
             working_since: Some(working_since),
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: vec![Prompt {
@@ -77,6 +77,7 @@ pub fn created_session_snapshot(
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 
@@ -929,11 +930,11 @@ mod aside {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: None,
                 model: None,
+                remote_parent: None,
             },
             subagents: vec![SubagentTreeEntry {
                 unanswered: false,
@@ -951,8 +952,13 @@ mod aside {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
+                brokered: false,
+                parent_origin: None,
+                provider: None,
+                queued_delegations: 0,
+                workspace_icon: None,
+                workspace_path: std::path::PathBuf::new(),
             }],
-            sessions: Vec::new(),
         }
     }
 

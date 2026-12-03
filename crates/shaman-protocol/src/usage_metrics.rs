@@ -167,11 +167,9 @@ pub struct UsageMetricsReport {
 }
 
 /// One of the top-level Sessions whose work cost the most across a report's
-/// buckets; a Sidekick's Subsession can be one. Its Cost is what its own Turns
-/// and those of the Subagents beneath it contribute there, Cost Coverage
-/// overlaps removed (ADR 0054), however much it cost outside them; a
-/// Subsession's is its own, apart from the Sidekick whose tree Cost rolls it
-/// up, since it is a Session of its own to open.
+/// buckets. Its Cost is what its own Turns and those of the Subagents beneath
+/// it contribute there, Cost Coverage overlaps removed (ADR 0054), however
+/// much it cost outside them.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UsageMetricsSession {
@@ -232,8 +230,8 @@ pub struct UsageMetricsAggregate {
     /// The part of `cost`'s amount Shaman estimated rather than the Provider
     /// reported; absent where no contribution was Estimated.
     pub estimated_cost: Option<Cost>,
-    /// How many distinct top-level Sessions — those without a parent, a
-    /// Sidekick's Subsessions among them — ran at least one of the Turns.
+    /// How many distinct top-level Sessions — those without a parent — ran
+    /// at least one of the Turns.
     /// Distinct within the aggregate alone: a key's count and the bucket's
     /// total each count a Session once, so a Session that worked under two
     /// keys counts in both and once in the total.
@@ -470,7 +468,7 @@ pub struct EstimatedSaving {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DelegationInsights {
-    /// Top-level Sessions that are neither a Sidekick's nor Subsessions.
+    /// Top-level Sessions that are not a Sidekick's.
     pub own_sessions: CountedCost,
     /// Subagents a Provider spawned of its own accord.
     pub native_subagents: CountedCost,
@@ -479,8 +477,6 @@ pub struct DelegationInsights {
     pub brokered_subagents: CountedCost,
     /// The top-level Sessions of the Sidekick Workspace.
     pub sidekicks: CountedCost,
-    /// Sessions a Sidekick began.
-    pub subsessions: CountedCost,
     /// The Errands this Server ran, Shaman's own work, which no Session
     /// does.
     pub errands: CountedCost,
@@ -494,7 +490,6 @@ impl DelegationInsights {
             self.native_subagents,
             self.brokered_subagents,
             self.sidekicks,
-            self.subsessions,
             self.errands,
         ]
         .into_iter()

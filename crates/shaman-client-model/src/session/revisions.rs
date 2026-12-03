@@ -115,8 +115,7 @@ impl Moved {
             | SessionChange::SubagentModelChanged { activity_id, .. }
             | SessionChange::SubagentStatusChanged { activity_id, .. }
             | SessionChange::CompactionSettled { activity_id, .. }
-            | SessionChange::CompactionAfterMeasured { activity_id, .. }
-            | SessionChange::SubsessionTitleChanged { activity_id, .. } => {
+            | SessionChange::CompactionAfterMeasured { activity_id, .. } => {
                 Self::Activity(*activity_id)
             }
             SessionChange::TurnAgentChanged { turn_id, .. }
@@ -156,6 +155,7 @@ impl Moved {
             | SessionChange::SessionWatchesChanged { .. }
             | SessionChange::SessionWaitingOnSubagentsChanged { .. }
             | SessionChange::SessionStatusChanged { .. }
+            | SessionChange::QueuedDelegationsChanged { .. }
             | SessionChange::Unknown => Self::NoEntry,
         }
     }

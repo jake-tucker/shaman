@@ -61,11 +61,11 @@ fn session_with_its_tree(
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
-                    sidekick: false,
                     workspace_path: std::path::PathBuf::new(),
                     workspace_icon: None,
                     provider: None,
                     model: None,
+                    remote_parent: None,
                 },
                 subagents: vec![SubagentTreeEntry {
                     unanswered: false,
@@ -83,8 +83,13 @@ fn session_with_its_tree(
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
+                    brokered: false,
+                    parent_origin: None,
+                    provider: None,
+                    queued_delegations: 0,
+                    workspace_icon: None,
+                    workspace_path: std::path::PathBuf::new(),
                 }],
-                sessions: Vec::new(),
             }),
         })
         .expect("take the session's tree");

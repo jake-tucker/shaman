@@ -298,8 +298,8 @@ fn a_paired_remotes_acp_provider_is_named_by_the_plug_as_a_local_one_is() {
     );
 }
 
-/// A catalog from a Server older than ACP Providers names no capabilities,
-/// and its Native Providers keep what they declared then.
+/// A catalog naming no capabilities leaves its Native Providers what the
+/// floor says of them.
 #[test]
 fn a_native_provider_without_declared_capabilities_falls_back_on_the_floor() {
     let mut model = model();

@@ -348,15 +348,6 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
-        SettingMutation::SidekickHideSubsessions { .. } => ServerDeclaration {
-            sidekick: SidekickAccess::ReadAndChange,
-            outside_edit: OutsideEdit::AtNextStart,
-            apply: |settings, value| {
-                apply_value(value, |hide_subsessions| {
-                    settings.sidekick.hide_subsessions = hide_subsessions;
-                })
-            },
-        },
         SettingMutation::AsideInitialVisibility { .. } => ServerDeclaration {
             sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
@@ -1330,9 +1321,6 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
             (ASIDE_INITIAL_VISIBILITY, pinned(value))
         }
         SettingMutation::AsideInitialWidth { value } => (ASIDE_INITIAL_WIDTH, pinned(value)),
-        SettingMutation::SidekickHideSubsessions { value } => {
-            (SIDEKICK_HIDE_SUBSESSIONS, pinned(value))
-        }
         SettingMutation::NotificationsEvents { value } => (NOTIFICATIONS_EVENTS, pinned(value)),
         SettingMutation::WorktreeAutoReclaim { value } => (WORKTREE_AUTO_RECLAIM, pinned(value)),
         SettingMutation::WorktreeAfterCreation { value } => {
@@ -2227,7 +2215,6 @@ mod tests {
                 "one of \"all_workspaces\", \"current_workspace\", or \"everywhere\"".to_owned(),
                 "one of \"detailed\", \"balanced\", or \"compact\"".to_owned(),
                 "one of \"off\" or a whole number of days, at least 1".to_owned(),
-                "one of false or true".to_owned(),
                 "one of \"shown\" or \"hidden\"".to_owned(),
                 "an integer of at least 24".to_owned(),
                 // A boolean Setting is diagnosed as accepting `true` or

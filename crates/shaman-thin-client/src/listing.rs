@@ -1733,7 +1733,7 @@ impl Listings {
             agent: remote
                 .agent
                 .as_ref()
-                .and_then(|agent| crate::beginning::agent_words(agent, &remote.providers)),
+                .map(|agent| crate::beginning::agent_words(agent, &remote.providers)),
             worktrees: crate::beginning::worktrees(
                 listed,
                 remote
@@ -2522,10 +2522,7 @@ async fn follow_catalog(
                 // Nothing a row shows moves with these.
                 SessionCatalogEvent::SkillCatalogUpdated(_)
                 | SessionCatalogEvent::SessionUsageChanged(_)
-                | SessionCatalogEvent::RemoteRecovered
-                // Which Sessions a Sidekick began on other Servers: the
-                // listing lists each as a row of its own wherever it lives.
-                | SessionCatalogEvent::SessionRemoteSubsessionsChanged(_) => None,
+                | SessionCatalogEvent::RemoteRecovered => None,
                 // A Worktree moved, which may be the main one the Landing
                 // names.
                 SessionCatalogEvent::CheckoutStateChanged(_) => {

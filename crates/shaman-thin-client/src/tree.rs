@@ -17,8 +17,7 @@
 //! its header names, and whether its own bar offers Stop.
 //!
 //! Every tree is headed "Subagents", a Sidekick's included, and stands the
-//! Subagents beneath its top-level Session alone: the Sessions a Server still
-//! names beneath a Sidekick's are passed over. The tree names a Subagent on
+//! Subagents beneath its top-level Session. The tree names a Subagent on
 //! another Server as the Server heading it does, and its entries are keyed by
 //! those names; the key of that other Server, which the tree carries beside
 //! its name, says which of this phone's own Pairings opens it, where the
@@ -917,10 +916,9 @@ fn live_branches(tree: &SubagentTreeSnapshot) -> HashSet<Key<'_>> {
         .subagents
         .iter()
         .map(|entry| {
-            let origin = entry.origin.as_deref();
             (
-                (origin, entry.session_id),
-                (origin, entry.parent_session_id),
+                (entry.origin.as_deref(), entry.session_id),
+                (entry.parent_origin.as_deref(), entry.parent_session_id),
             )
         })
         .collect::<HashMap<_, _>>();
@@ -947,14 +945,13 @@ fn live_branches(tree: &SubagentTreeSnapshot) -> HashSet<Key<'_>> {
 /// own after it. Among siblings a branch with work going anywhere in it comes
 /// first, and within each the most recently spawned, so the hierarchy is
 /// never broken to bring work forward. An entry hanging beneath no Session
-/// of the tree, as one beneath a Session a Server still names beside a
-/// Sidekick's Subagents does, is passed over.
+/// of the tree is passed over.
 fn depth_first(tree: &SubagentTreeSnapshot) -> Vec<(u32, &SubagentTreeEntry)> {
     let live = live_branches(tree);
     let mut children: HashMap<Key<'_>, Vec<&SubagentTreeEntry>> = HashMap::new();
     for entry in &tree.subagents {
         children
-            .entry((entry.origin.as_deref(), entry.parent_session_id))
+            .entry((entry.parent_origin.as_deref(), entry.parent_session_id))
             .or_default()
             .push(entry);
     }

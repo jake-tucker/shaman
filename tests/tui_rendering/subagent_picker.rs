@@ -93,6 +93,9 @@ fn parent_with_working_subagents(
             brokered: false,
             duration_ms: None,
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         };
         if index == 0 {
             snapshot.activities[0] = activity;
@@ -142,7 +145,7 @@ fn child_with_working_subagent(
             working_since: Some(SessionTimestamp::now()),
             monitoring_since: None,
             parent: Some(parent_id),
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -185,6 +188,9 @@ fn child_with_working_subagent(
             brokered: false,
             duration_ms: None,
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         }],
         subagent_interventions: Vec::new(),
         pending_approvals: Vec::new(),
@@ -201,6 +207,7 @@ fn child_with_working_subagent(
             TranscriptItem::Activity { activity_id },
         ],
         attachments: Vec::new(),
+        queued_delegations: 0,
     };
     (snapshot, grandchild_id)
 }
@@ -424,6 +431,9 @@ fn down_keeps_walking_history_even_while_subagents_work() {
                         brokered: false,
                         duration_ms: None,
                         delegated_at: None,
+                        origin: None,
+                        origin_fingerprint: None,
+                        workspace_path: None,
                     },
                 }],
             },
@@ -505,6 +515,9 @@ fn the_picker_takes_in_a_subagent_spawning_while_it_is_open() {
                         brokered: false,
                         duration_ms: None,
                         delegated_at: None,
+                        origin: None,
+                        origin_fingerprint: None,
+                        workspace_path: None,
                     },
                 }],
             },

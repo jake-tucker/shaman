@@ -42,7 +42,7 @@ fn make_snapshot(
         working_since: Some(SessionTimestamp(1_000)),
         monitoring_since: None,
         parent: None,
-        begun_by: None,
+        remote_parent: None,
     };
     let transcript = activities
         .iter()
@@ -86,6 +86,7 @@ fn make_snapshot(
         attachments: Vec::new(),
         waiting_on_subagents: None,
         current_model: None,
+        queued_delegations: 0,
     }
 }
 

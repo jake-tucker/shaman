@@ -1336,7 +1336,7 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         let _ = w.model.apply(fixtures::settings_event(|settings| {
             settings.sidebar.row_density = SidebarRowDensity::Balanced;
-            settings.sidekick.hide_subsessions = false;
+            settings.composer.collapse_pastes = false;
         }));
         w.settings.pose_open();
     }),
@@ -1345,7 +1345,7 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         let _ = w.model.apply(fixtures::settings_event(|settings| {
             settings.sidebar.row_density = SidebarRowDensity::Balanced;
-            settings.sidekick.hide_subsessions = false;
+            settings.composer.collapse_pastes = false;
         }));
         w.settings.narrow_preview = true;
         w.settings.pose_open();
@@ -2074,7 +2074,6 @@ pub(crate) fn sample_metrics_reports(
                 amount: Some(Cost::from_nano_usd(errands_nano)),
                 is_partial: false,
             },
-            ..DelegationInsights::default()
         },
         cache: CacheInsights {
             fresh_input_tokens: Some(total_fresh),
@@ -2836,7 +2835,6 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
         top_level: fixtures::tree_top_level(
             &top,
             TITLES[0],
-            false,
             Some("claude"),
             Some(shaman_protocol::ActivityStatus::Active),
         ),
@@ -2861,7 +2859,6 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
                 Some("claude-sonnet-4-6"),
             ),
         ],
-        sessions: Vec::new(),
     };
 
     match pose {
@@ -2965,14 +2962,14 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
 }
 
 /// Poses a Sidekick's Session open with its Subagents in the Aside and the Subagent Picker docked over the composer,
-/// the Session it began and one it acted on listed beside it in the Sidebar.
+/// two Sessions of the user's listed beside it in the Sidebar.
 fn pose_sidekick_tree(window: &mut Window) {
     attached(window, Platform::current());
     let now = window.sidebar.clock.now();
     let sidekick = fixtures::session();
     let scout = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
     let reviewer = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
-    let began = fixtures::subsession(sidekick.id, "Sidekick");
+    let began = fixtures::session();
     let acted_on = fixtures::session();
 
     fixtures::listing(
@@ -2997,7 +2994,6 @@ fn pose_sidekick_tree(window: &mut Window) {
         top_level: fixtures::tree_top_level(
             &sidekick,
             "Sidekick",
-            true,
             Some("claude"),
             Some(shaman_protocol::ActivityStatus::Active),
         ),
@@ -3021,7 +3017,6 @@ fn pose_sidekick_tree(window: &mut Window) {
                 Some("claude-sonnet-4-6"),
             ),
         ],
-        sessions: Vec::new(),
     };
     let mut snapshot = fixtures::snapshot(&sidekick, "Sidekick");
     fixtures::still_working(&mut snapshot);
@@ -3878,7 +3873,6 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
         top_level: fixtures::tree_top_level(
             &open,
             TITLES[0],
-            false,
             Some("claude"),
             Some(shaman_protocol::ActivityStatus::Completed),
         ),
@@ -3902,7 +3896,6 @@ fn pose_aside_context(window: &mut Window, pose: AsideContextPose) {
                 Some("claude-haiku-4-5"),
             ),
         ],
-        sessions: Vec::new(),
     };
     fixtures::subagent_tree(window, open_ref.clone(), tree);
 

@@ -197,7 +197,7 @@ pub fn session_snapshot(session_id: SessionId, revision: u64) -> SessionSnapshot
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision(revision),
         prompts: Vec::new(),
@@ -216,5 +216,6 @@ pub fn session_snapshot(session_id: SessionId, revision: u64) -> SessionSnapshot
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }

@@ -92,6 +92,7 @@ fn session(status: TurnStatus, entries: Vec<Entry>) -> SessionSnapshot {
         attachments: Vec::new(),
         waiting_on_subagents: None,
         current_model: None,
+        queued_delegations: 0,
     };
     for entry in entries {
         match entry.build(turn_id) {
@@ -126,8 +127,6 @@ enum Entry {
     Error(&'static str),
     /// A Subagent's row, leading into its child Session.
     Subagent(SessionId),
-    /// The row recording a Sidekick began a Subsession.
-    Subsession(SessionId),
     /// A Questionnaire the Sidekick of that Session answered for the user.
     SidekickAnswer(SessionId),
 }
@@ -178,15 +177,9 @@ impl Entry {
                 brokered: false,
                 duration_ms: None,
                 delegated_at: None,
-            }),
-            Self::Subsession(session_id) => Built::Activity(Activity::Subsession {
-                id: ActivityId::new(),
-                turn_id,
-                session_id,
                 origin: None,
                 origin_fingerprint: None,
-                title: "A side quest".to_owned(),
-                prompt: "Go and look".to_owned(),
+                workspace_path: None,
             }),
             Self::SidekickAnswer(sidekick) => Built::Activity(Activity::Questionnaire {
                 id: ActivityId::new(),
@@ -679,13 +672,12 @@ fn a_reading_held_does_not_stop_the_plan_moving() {
 
 #[test]
 fn a_unit_that_leads_into_a_session_carries_it_in_its_key() {
-    let (child, subsession, sidekick) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let (child, sidekick) = (SessionId::new(), SessionId::new());
     let snapshot = session(
         TurnStatus::Active,
         vec![
             Entry::SidekickMessage(sidekick),
             Entry::Subagent(child),
-            Entry::Subsession(subsession),
             Entry::SidekickAnswer(sidekick),
         ],
     );
@@ -713,12 +705,8 @@ fn a_unit_that_leads_into_a_session_carries_it_in_its_key() {
                 row: rows[0],
                 session_id: child,
             },
-            UnitKey::Subsession {
-                row: rows[1],
-                session_id: subsession,
-            },
             UnitKey::SidekickAnswer {
-                row: rows[2],
+                row: rows[1],
                 sidekick,
             },
             UnitKey::SidekickPrompt {

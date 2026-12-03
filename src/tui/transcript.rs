@@ -2043,16 +2043,6 @@ fn activity_fingerprint(activity: &Activity, step: FoldStep) -> u64 {
             summary.hash(&mut hasher);
             summary_truncated.hash(&mut hasher);
         }
-        Activity::Subsession {
-            title,
-            prompt,
-            origin,
-            ..
-        } => {
-            title.hash(&mut hasher);
-            prompt.hash(&mut hasher);
-            origin.hash(&mut hasher);
-        }
         Activity::Move {
             status,
             from,
@@ -2719,18 +2709,6 @@ fn render_activity_with_model_names(
             width,
             hyperlinks,
         ),
-        Activity::Subsession {
-            title,
-            prompt,
-            origin,
-            ..
-        } => Some(push_subsession_activity(
-            projection.lines,
-            title,
-            prompt,
-            origin.as_deref(),
-            theme,
-        )),
         Activity::Move {
             status,
             from,
@@ -3864,52 +3842,6 @@ fn push_subagent_activity(
     let start = lines.len();
     push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
     // The row hides nothing — it is the way into the child Session, so the
-    // anchor exists to make its whole extent a press target.
-    UnitAnchor::binary(lines.len() - start, false)
-}
-
-/// The Marker a Subsession's row wears: the way out of the Sidekick's
-/// Transcript into a Session of its own.
-const SUBSESSION_MARKER: &str = "↗ ";
-
-/// Projects a Subsession Activity: the one row a Sidekick's Transcript
-/// carries of a Session it began. Its Marker leads, then the Subsession's
-/// Title and what it was first asked — drawn as the one line the row is,
-/// however the Sidekick broke it, and cut to [`SUBAGENT_DESCRIPTION_CELLS`]
-/// where it runs longer — which the row leaves out while the Title still
-/// reads as the Prompt it began as. Nothing is folded and nothing settles:
-/// the Subsession's work lives in its own Session, which the row leads into.
-fn push_subsession_activity(
-    lines: &mut Vec<StyledLine>,
-    title: &str,
-    prompt: &str,
-    remote: Option<&str>,
-    theme: &Theme,
-) -> UnitAnchor {
-    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let title = one_line(title);
-    let prompt = one_line(prompt);
-    // One begun on a Remote names it, as a row of it does wherever Sessions
-    // of more than one Server stand together.
-    let mut header = match remote {
-        None => format!("Subsession: {title}"),
-        Some(remote) => format!("Subsession on {}: {title}", one_line(remote)),
-    };
-    if !prompt.is_empty() && prompt != title {
-        header.push_str(": ");
-        header.push_str(&super::slots::truncate_to_width(
-            &prompt,
-            SUBAGENT_DESCRIPTION_CELLS,
-        ));
-    }
-    let start = lines.len();
-    push_prefixed_lines(
-        lines,
-        &format!("  {SUBSESSION_MARKER}"),
-        &header,
-        theme.text.subdued,
-    );
-    // The row hides nothing — it is the way into the Subsession, so the
     // anchor exists to make its whole extent a press target.
     UnitAnchor::binary(lines.len() - start, false)
 }
@@ -5776,7 +5708,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -5795,6 +5727,7 @@ mod tests {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         }
     }
 
@@ -6018,8 +5951,7 @@ mod tests {
             | Activity::Compaction { turn_id: id, .. }
             | Activity::Route { turn_id: id, .. }
             | Activity::ModelCalls { turn_id: id, .. }
-            | Activity::Reroute { turn_id: id, .. }
-            | Activity::Subsession { turn_id: id, .. } => *id = turn_id,
+            | Activity::Reroute { turn_id: id, .. } => *id = turn_id,
             Activity::Unknown { turn_id: id, .. } => *id = Some(turn_id),
             Activity::Move { .. } => {}
         }

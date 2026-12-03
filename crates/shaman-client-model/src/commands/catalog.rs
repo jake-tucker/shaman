@@ -1107,20 +1107,6 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::SubsessionOpen,
-        title: "Open subsession",
-        reach: SemanticReach::Client,
-        description: "Open a session a sidekick began, from the row that records beginning it",
-        // The command names the Subsession it opens, so it is invoked from
-        // the Sidekick's row for it rather than from a key or a slash that
-        // would have no way to say which Subsession it meant.
-        only: None,
-        listed: None,
-        slash: None,
-        terminal: None,
-        window: None,
-    },
-    SemanticCommandDescriptor {
         id: SemanticCommandId::SessionSettle,
         title: "Settle session",
         reach: SemanticReach::Origin,

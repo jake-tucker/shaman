@@ -1381,6 +1381,9 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![ApprovalId::new(), ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     let reference = model.in_outlook(session.session.id);
     crate::fixtures::act(
@@ -1616,7 +1619,6 @@ fn local_working_sessions_counts_only_this_machines_working_sessions_whatever_th
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1_000),
             updated_at: SessionTimestamp(1_000),
         }))
@@ -1700,7 +1702,6 @@ fn local_working_sessions_tracks_finished_and_newly_created_local_sessions_while
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1_000),
             updated_at: SessionTimestamp(1_000),
         }))],
@@ -1824,7 +1825,6 @@ fn local_working_sessions_clears_listed_and_unlisted_working_rows_when_local_ser
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1_000),
             updated_at: SessionTimestamp(1_000),
         }))],

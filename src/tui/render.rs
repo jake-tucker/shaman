@@ -9574,7 +9574,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -9593,6 +9593,7 @@ mod tests {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         }
     }
 
@@ -9963,7 +9964,7 @@ mod tests {
                         working_since: Some(SessionTimestamp(1)),
                         monitoring_since: None,
                         parent: None,
-                        begun_by: None,
+                        remote_parent: None,
                     },
                     revision: SessionRevision::INITIAL,
                     prompts: Vec::new(),
@@ -9982,6 +9983,7 @@ mod tests {
                     total_cost: None,
                     own_cost: None,
                     attachments: Vec::new(),
+                    queued_delegations: 0,
                 },
             )))
             .expect("hydrate test Application");
@@ -10053,7 +10055,7 @@ mod tests {
                         working_since: None,
                         monitoring_since: None,
                         parent: None,
-                        begun_by: None,
+                        remote_parent: None,
                     },
                     revision: SessionRevision::INITIAL,
                     prompts: Vec::new(),
@@ -10072,6 +10074,7 @@ mod tests {
                     total_cost: None,
                     own_cost: None,
                     attachments: Vec::new(),
+                    queued_delegations: 0,
                 },
             )))
             .expect("hydrate test Application");

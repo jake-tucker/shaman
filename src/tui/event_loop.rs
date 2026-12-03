@@ -3528,7 +3528,7 @@ mod tests {
                         working_since: None,
                         monitoring_since: None,
                         parent: None,
-                        begun_by: None,
+                        remote_parent: None,
                     },
                     revision: SessionRevision::INITIAL,
                     prompts: vec![],
@@ -3573,6 +3573,7 @@ mod tests {
                     total_cost: None,
                     own_cost: None,
                     attachments: Vec::new(),
+                    queued_delegations: 0,
                 }))
                 .unwrap();
             let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -4730,7 +4731,7 @@ mod ready_event_tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -4749,6 +4750,7 @@ mod ready_event_tests {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         }
     }
 

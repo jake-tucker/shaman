@@ -524,8 +524,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::SubagentStatusChanged { .. }
         | SessionChange::CompactionSettled { .. }
         | SessionChange::MoveSettled { .. }
-        | SessionChange::CompactionAfterMeasured { .. }
-        | SessionChange::SubsessionTitleChanged { .. } => Some(Table::Activities),
+        | SessionChange::CompactionAfterMeasured { .. } => Some(Table::Activities),
         // A row added lies past those storage holds; everything else moves
         // the Session's own row, which every save writes, or nothing stored.
         SessionChange::PromptAdded { .. }
@@ -551,6 +550,7 @@ fn moved_row(change: &SessionChange) -> Option<Table> {
         | SessionChange::SessionWaitingOnSubagentsChanged { .. }
         | SessionChange::CurrentModelChanged { .. }
         | SessionChange::SessionStatusChanged { .. }
+        | SessionChange::QueuedDelegationsChanged { .. }
         | SessionChange::Unknown => None,
     }
 }

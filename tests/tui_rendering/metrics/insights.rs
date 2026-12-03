@@ -156,7 +156,6 @@ fn worked_delegation() -> DelegationInsights {
         brokered_subagents: role(37.16, false),
         sidekicks: role(28.90, false),
         errands: role(0.41, false),
-        ..DelegationInsights::default()
     }
 }
 

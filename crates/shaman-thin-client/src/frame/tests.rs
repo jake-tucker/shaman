@@ -525,6 +525,9 @@ fn subagent_row(name: &str, status: ActivityStatus) -> Activity {
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     }
 }
 
@@ -763,6 +766,9 @@ fn with_beneath(
                 submitting_questionnaires: Vec::new(),
                 pending_approvals: (0..*approvals).map(|_| ApprovalId::new()).collect(),
                 submitting_approvals: Vec::new(),
+                origin: None,
+                origin_fingerprint: None,
+                via_origin: None,
             }
         })
         .collect();

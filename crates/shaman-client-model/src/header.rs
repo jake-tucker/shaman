@@ -189,7 +189,6 @@ mod tests {
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: shaman_protocol::SessionTimestamp(1_000),
             updated_at: shaman_protocol::SessionTimestamp(2_000),
         };

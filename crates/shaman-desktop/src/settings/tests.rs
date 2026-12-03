@@ -118,7 +118,7 @@ fn a11y_states(node: &Value) -> Vec<&str> {
 // ---- Criterion 1: Schema-driven test-only Settings ----
 
 static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
-    // Test-only desktop toggle (borrowing SidekickHideSubsessions).
+    // Test-only desktop toggle (borrowing ComposerCollapsePastes).
     SettingDescriptor {
         key: "test.desktopToggle",
         label: "Desktop toggle",
@@ -129,15 +129,15 @@ static TEST_ONLY_SCHEMA: &[SettingDescriptor] = &[
             SettingChoice {
                 value: "false",
                 plain: None,
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(false) },
+                build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(false) },
             },
             SettingChoice {
                 value: "true",
                 plain: None,
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(true) },
+                build_mutation: || SettingMutation::ComposerCollapsePastes { value: Some(true) },
             },
         ]),
-        reset: SettingMutation::SidekickHideSubsessions { value: None },
+        reset: SettingMutation::ComposerCollapsePastes { value: None },
     },
     // Test-only every-client 3-choice segmented setting (borrowing SidebarRowDensity).
     SettingDescriptor {
@@ -270,7 +270,7 @@ fn schema_driven_filtering_shows_test_only_settings_with_right_controls_and_omit
     assert!(find(&rt, &row_key("test.openNumeric")).is_none());
 
     // Accessibility values reflect words derived from Config Document spelling.
-    // (`test.desktopToggle` borrows `SidekickHideSubsessions`, whose built-in default is `true`.)
+    // (`test.desktopToggle` borrows `ComposerCollapsePastes`, whose built-in default is `true`.)
     let tree = rt.accessibility_json();
     let toggle = a11y_node(&tree, &row_key("test.desktopToggle")).expect("toggle a11y node");
     assert_eq!(toggle["role"], "switch");
@@ -306,7 +306,7 @@ fn real_schema_lists_desktop_fixed_client_settings_under_four_groups_with_foot_n
     assert!(find(&rt, &group_key(SettingGroup::Experimental)).is_none());
 
     let listed = listed_rows(SCHEMA);
-    assert_eq!(listed.len(), 14);
+    assert_eq!(listed.len(), 13);
     for descriptor in &listed {
         assert!(
             find(&rt, &row_key(descriptor.key)).is_some(),
@@ -531,32 +531,32 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
     assert!(find(&rt, &row_dot_key("sidebar.rowDensity")).is_none());
     assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_none());
 
-    // Clicking a switch row (`sidekick.hideSubsessions`, default true) toggles it off, marks it modified,
+    // Clicking a switch row (`composer.collapsePastes`, default true) toggles it off, marks it modified,
     // and clicking its Reset takes the pin out.
-    press(&mut rt, &row_switch_key("sidekick.hideSubsessions"));
+    press(&mut rt, &row_switch_key("composer.collapsePastes"));
     let switch_edits = setting_mutations(&mut replies);
     assert_eq!(switch_edits.len(), 1);
     assert_eq!(
         switch_edits[0].1,
-        SettingMutation::SidekickHideSubsessions { value: Some(false) }
+        SettingMutation::ComposerCollapsePastes { value: Some(false) }
     );
-    assert!(find(&rt, &row_dot_key("sidekick.hideSubsessions")).is_some());
-    assert!(find(&rt, &row_reset_key("sidekick.hideSubsessions")).is_some());
-    let sw_r = rect(&rt, &row_switch_key("sidekick.hideSubsessions"));
-    let rs_r = rect(&rt, &row_reset_key("sidekick.hideSubsessions"));
+    assert!(find(&rt, &row_dot_key("composer.collapsePastes")).is_some());
+    assert!(find(&rt, &row_reset_key("composer.collapsePastes")).is_some());
+    let sw_r = rect(&rt, &row_switch_key("composer.collapsePastes"));
+    let rs_r = rect(&rt, &row_reset_key("composer.collapsePastes"));
     assert!(
         rs_r.right() <= sw_r.x,
         "Reset ({rs_r:?}) should stand cleanly left of switch ({sw_r:?})"
     );
-    press(&mut rt, &row_reset_key("sidekick.hideSubsessions"));
+    press(&mut rt, &row_reset_key("composer.collapsePastes"));
     let switch_resets = setting_mutations(&mut replies);
     assert_eq!(switch_resets.len(), 1);
     assert_eq!(
         switch_resets[0].1,
-        SettingMutation::SidekickHideSubsessions { value: None }
+        SettingMutation::ComposerCollapsePastes { value: None }
     );
-    assert!(find(&rt, &row_dot_key("sidekick.hideSubsessions")).is_none());
-    assert!(find(&rt, &row_reset_key("sidekick.hideSubsessions")).is_none());
+    assert!(find(&rt, &row_dot_key("composer.collapsePastes")).is_none());
+    assert!(find(&rt, &row_reset_key("composer.collapsePastes")).is_none());
 }
 
 // ---- Criterion 6: Three Tab stops and every keyboard interaction ----
@@ -924,7 +924,7 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
         &mut rt,
         settings_as(|s| {
             s.sidebar.row_density = SidebarRowDensity::Balanced;
-            s.sidekick.hide_subsessions = false;
+            s.composer.collapse_pastes = false;
         }),
     );
     rt.update(|window, tx| window.open_settings(tx));
@@ -999,9 +999,9 @@ fn accessibility_tree_exposes_each_row_as_one_item_with_role_label_value_descrip
     // Specific value checks from the acceptance criteria.
     let density = a11y_node(&tree, &row_key("sidebar.rowDensity")).unwrap();
     assert_eq!(density["value"], "Balanced, 2 of 3");
-    let subsessions = a11y_node(&tree, &row_key("sidekick.hideSubsessions")).unwrap();
-    assert_eq!(subsessions["value"], "Off");
-    assert!(a11y_states(subsessions).contains(&"unchecked"));
+    let collapse_pastes = a11y_node(&tree, &row_key("composer.collapsePastes")).unwrap();
+    assert_eq!(collapse_pastes["value"], "Off");
+    assert!(a11y_states(collapse_pastes).contains(&"unchecked"));
 
     // Screen reader Increment / Decrement actions step the row's value via on_step.
     assert!(rt.accessibility_action(&row_key("sidebar.rowDensity"), Action::Decrement, None));

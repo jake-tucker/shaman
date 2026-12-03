@@ -1108,7 +1108,6 @@ fn subagents_changes_are_listed_where_that_subagents_session_is_open() {
         top_level: fixtures::tree_top_level(
             &parent,
             "Parent session",
-            false,
             Some("claude"),
             Some(ActivityStatus::Completed),
         ),
@@ -1121,7 +1120,6 @@ fn subagents_changes_are_listed_where_that_subagents_session_is_open() {
             ActivityStatus::Completed,
             Some("claude-sonnet-4-6"),
         )],
-        sessions: Vec::new(),
     };
 
     let (mut rt, _, _, _) = open_with_snapshot(Form::Light, parent_snap, GroupPosture::Collapsed);
@@ -1221,12 +1219,10 @@ fn two_sections_share_a_short_aside_by_need_and_neither_collapses() {
             top_level: fixtures::tree_top_level(
                 &parent,
                 "Short aside",
-                false,
                 Some("claude"),
                 Some(ActivityStatus::Completed),
             ),
             subagents,
-            sessions: Vec::new(),
         };
 
         let (mut rt, _, _, _) = open_with_snapshot(Form::Light, snapshot, GroupPosture::Collapsed);
@@ -1348,7 +1344,6 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_in_the_aside() {
                 top_level: fixtures::tree_top_level(
                     &session,
                     "Remote work",
-                    false,
                     Some("gemini"),
                     Some(ActivityStatus::Completed),
                 ),
@@ -1361,7 +1356,6 @@ fn a_paired_remotes_acp_provider_is_drawn_by_the_plug_in_the_aside() {
                     ActivityStatus::Completed,
                     None,
                 )],
-                sessions: Vec::new(),
             }),
         },
     );

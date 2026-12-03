@@ -174,7 +174,6 @@ fn tree_with_working_child(parent: &Session, child_id: SessionId) -> SubagentTre
         top_level: fixtures::tree_top_level(
             parent,
             "Parent",
-            false,
             Some("claude"),
             Some(ActivityStatus::Active),
         ),
@@ -187,7 +186,6 @@ fn tree_with_working_child(parent: &Session, child_id: SessionId) -> SubagentTre
             ActivityStatus::Active,
             Some("claude-sonnet-4-6"),
         )],
-        sessions: Vec::new(),
     }
 }
 

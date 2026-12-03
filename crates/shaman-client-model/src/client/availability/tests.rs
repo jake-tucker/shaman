@@ -385,7 +385,6 @@ fn delete_session_refusal_covers_listed_working_idle_and_unreadable_rows() {
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1),
             updated_at: SessionTimestamp(1),
         }))
@@ -458,7 +457,6 @@ fn delete_session_refusal_clears_when_working_session_with_active_status_finishe
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1),
             updated_at: SessionTimestamp(1),
         }))
@@ -577,6 +575,9 @@ fn queued_prompts_intervention_and_subagent_browse_dim_when_empty() {
         brokered: true,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     });
     assert_eq!(
         open_on(&with_sub).command_availability(SemanticCommandId::SubagentBrowse, &desktop),
@@ -709,36 +710,6 @@ fn worktree_model_reasoning_and_posture_availability_cases() {
             "This session has not started yet, so its approval posture cannot be changed"
                 .to_owned()
         )
-    );
-    let mut older_remote = model();
-    let legacy = turn_to_remote(&mut older_remote, "legacy");
-    act(
-        &mut older_remote,
-        ReaderAct::ChooseAgentSelection(AgentSelection {
-            provider: ProviderId::new("claude"),
-            model: ModelId::new("claude-sonnet-4-6"),
-            options: Vec::new(),
-        }),
-    );
-    let mut legacy_health = crate::fixtures::health(SessionId::new());
-    legacy_health.identity.protocol_version =
-        shaman_protocol::NEW_SESSION_APPROVAL_POSTURE_SINCE - 1;
-    older_remote
-        .model_picker_mut()
-        .note_server_health(&legacy, &legacy_health);
-    let legacy_reason = older_remote
-        .command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop)
-        .reason()
-        .expect("older Remote Landing posture cycle must be unavailable")
-        .to_owned();
-    assert!(
-        legacy_reason.contains("legacy"),
-        "older Remote refusal names the Remote: {legacy_reason}"
-    );
-    assert!(
-        !legacy_reason.to_lowercase().contains("version")
-            && !legacy_reason.to_lowercase().contains("floor"),
-        "older Remote refusal never says version or floor: {legacy_reason}"
     );
     assert_eq!(
         open.command_availability(SemanticCommandId::ApprovalPostureCycle, &desktop),
@@ -995,7 +966,6 @@ fn toggle_titles_follow_state_and_window_titles_follow_client() {
         standing_inputs: Default::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(1),
         updated_at: SessionTimestamp(42),
     };

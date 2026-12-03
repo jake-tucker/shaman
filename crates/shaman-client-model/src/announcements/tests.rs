@@ -320,6 +320,9 @@ fn subagent_intervention_in_open_parent_session_does_not_announce() {
                 pending_questionnaires: Vec::new(),
                 submitting_questionnaires: Vec::new(),
                 revision: SessionRevision(1),
+                origin: None,
+                origin_fingerprint: None,
+                via_origin: None,
             }],
         }],
     );

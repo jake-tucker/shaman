@@ -157,50 +157,10 @@ fn waiting_beneath(row: WorkRow, activity: &Activity, snapshot: &SessionSnapshot
     }
 }
 
-/// `row`, of `activity` on the Remote `remote` names, opening the Subsession
-/// it stands for where it is one: as the top-level Session it is, on that
-/// Server, or on another the Server names that this phone holds a Pairing
-/// with, which the row names as the phone does. One on a Server the phone
-/// holds none with is named as the Transcript's Server names it, opens only
-/// its detail, and says why it opens no more.
-fn subsession_opened(
-    row: WorkRow,
-    activity: &Activity,
-    remote: &str,
-    pairings: &crate::tree::Pairings,
-) -> WorkRow {
-    let Activity::Subsession {
-        session_id,
-        origin,
-        origin_fingerprint,
-        ..
-    } = activity
-    else {
-        return row;
-    };
-    match pairings.reach(
-        remote,
-        origin.as_deref(),
-        origin_fingerprint.as_deref(),
-        *session_id,
-    ) {
-        crate::tree::Reached::Opens { reference, on } => WorkRow {
-            trailing: on.as_deref().map(one_line),
-            tap: Tap::Session { session: reference },
-            ..row
-        },
-        crate::tree::Reached::Closed { on, why } => WorkRow {
-            line: Some(why),
-            trailing: Some(one_line(&on)),
-            ..row
-        },
-    }
-}
-
 /// The work of the Turn `turn` names, or of the latest that has a card where
 /// it names none, as `snapshot` of a Session on the Remote `remote` names holds
-/// it, or why that is not read, a Session it names on another Server opened
-/// through `pairings`.
+/// it, or why that is not read, each Provider it names as `pairings` knows
+/// that Remote's.
 pub(crate) fn turn_work(
     snapshot: Result<&SessionSnapshot, &str>,
     turn: Option<&str>,
@@ -235,20 +195,15 @@ pub(crate) fn turn_work(
             Entry::Activity(activity) => Some(WorkItem {
                 id: format!("activity:{}", activity.id()),
                 kind: WorkKind::Row {
-                    row: subsession_opened(
-                        waiting_beneath(
-                            row(
-                                activity,
-                                read.directory(),
-                                remote,
-                                pairings.providers(remote),
-                            ),
+                    row: waiting_beneath(
+                        row(
                             activity,
-                            snapshot,
+                            read.directory(),
+                            remote,
+                            pairings.providers(remote),
                         ),
                         activity,
-                        remote,
-                        pairings,
+                        snapshot,
                     ),
                 },
             }),
@@ -612,19 +567,6 @@ pub(crate) fn row(
                 said_whole(&sentence),
             )
         }
-        Activity::Subsession {
-            title,
-            prompt,
-            origin,
-            ..
-        } => {
-            let (title, prompt) = (one_line(title), one_line(prompt));
-            WorkRow {
-                line: Some(prompt).filter(|prompt| !prompt.is_empty() && *prompt != title),
-                trailing: origin.as_deref().map(one_line),
-                ..row(glyphs::SUBSESSION, title, Tone::Quiet, detail.clone())
-            }
-        }
         Activity::Move {
             status,
             from,
@@ -973,22 +915,6 @@ pub(crate) fn detail(
             facts: Vec::new(),
             sections: vec![prose(None, &reroute_sentence(reroute, providers))],
         },
-        Activity::Subsession {
-            title,
-            prompt,
-            origin,
-            ..
-        } => {
-            let mut facts = vec![fact("Title", &one_line(title))];
-            if let Some(origin) = origin {
-                facts.push(fact("On", &one_line(origin)));
-            }
-            ActivityDetail {
-                title: "Subsession".to_owned(),
-                facts,
-                sections: vec![prose(Some("First prompt"), prompt)],
-            }
-        }
         Activity::Move {
             status,
             from,

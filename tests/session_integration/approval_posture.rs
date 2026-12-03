@@ -1577,15 +1577,15 @@ async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_po
     server.shutdown().await.unwrap();
 }
 
-/// A posture its sender could only have read as a fallback — spelled as one,
-/// or one this Server does not know from a Peer older than ACP postures — is
-/// refused as the sender's to update, on beginning a Session and on changing
-/// one's posture alike, while one a newer side chose is still this Server's.
+/// A posture its sender could only have read as a fallback — spelled as one
+/// — is refused as the sender's to update, on beginning a Session and on
+/// changing one's posture alike, while one a newer side chose is still this
+/// Server's.
 #[tokio::test]
 async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
     use shaman::protocol::{
-        ACP_APPROVAL_POSTURE_SINCE, CLIENT_TOO_OLD_FOR_THIS_POSTURE, PROTOCOL_VERSION,
-        SessionError, SessionErrorCode, TOO_OLD_FOR_THIS,
+        CLIENT_TOO_OLD_FOR_THIS_POSTURE, PROTOCOL_VERSION, SessionError, SessionErrorCode,
+        TOO_OLD_FOR_THIS,
     };
     let state = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1630,7 +1630,6 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
 
     let fallback = serde_json::json!({ "provider": "unknown" });
     let newer = serde_json::json!({ "provider": "gemini_native", "mode": "careful" });
-    let older_peer = Some(ACP_APPROVAL_POSTURE_SINCE - 1);
     let current_peer = Some(PROTOCOL_VERSION);
     let client_too_old = (
         SessionErrorCode::ClientTooOld,
@@ -1640,8 +1639,6 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
     for (posture, peer, expected) in [
         (&fallback, None, &client_too_old),
         (&fallback, current_peer, &client_too_old),
-        (&fallback, older_peer, &client_too_old),
-        (&newer, older_peer, &client_too_old),
         (&newer, current_peer, &server_too_old),
         (&newer, None, &server_too_old),
     ] {

@@ -45,7 +45,7 @@ pub(crate) fn session() -> Session {
         working_since: None,
         monitoring_since: None,
         parent: None,
-        begun_by: None,
+        remote_parent: None,
     }
 }
 
@@ -77,7 +77,6 @@ pub(crate) fn listed_at(session: &Session, title: &str, now: SessionTimestamp) -
         standing_inputs: Default::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: before(now, 60 * MINUTE),
         updated_at: before(now, 2 * MINUTE),
     }))
@@ -195,6 +194,7 @@ pub(crate) fn snapshot(session: &Session, title: &str) -> SessionSnapshot {
         attachments: Vec::new(),
         waiting_on_subagents: None,
         current_model: None,
+        queued_delegations: 0,
     }
 }
 
@@ -929,16 +929,6 @@ pub(crate) fn subagent_session(parent: SessionId, provider: &str, model: Option<
     s
 }
 
-/// A Subsession begun by a Sidekick Session on the same Server.
-pub(crate) fn subsession(sidekick_id: SessionId, sidekick_title: &str) -> Session {
-    let mut s = session();
-    s.begun_by = Some(shaman_protocol::Author::Sidekick {
-        session_id: sidekick_id,
-        title: sidekick_title.to_owned(),
-    });
-    s
-}
-
 /// A `WorkingModel` confirming `model` on `provider` for `turn_id`.
 pub(crate) fn working_model(
     turn_id: TurnId,
@@ -969,6 +959,9 @@ pub(crate) fn subagent_pending_intervention(
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }
 }
 
@@ -993,27 +986,9 @@ pub(crate) fn subagent_activity(
         brokered,
         duration_ms: (status != ActivityStatus::Active).then_some(24_000),
         delegated_at: Some(SessionTimestamp(1_000)),
-    }
-}
-
-/// A Subsession spawn Activity in a Sidekick's Transcript.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn subsession_activity(
-    turn_id: TurnId,
-    session_id: SessionId,
-    origin: Option<&str>,
-    title: &str,
-    prompt: &str,
-) -> Activity {
-    Activity::Subsession {
-        id: ActivityId::new(),
-        turn_id,
-        session_id,
-        origin: origin.map(str::to_owned),
+        origin: None,
         origin_fingerprint: None,
-        title: title.to_owned(),
-        prompt: prompt.to_owned(),
+        workspace_path: None,
     }
 }
 
@@ -1021,7 +996,6 @@ pub(crate) fn subsession_activity(
 pub(crate) fn tree_top_level(
     session: &Session,
     title: &str,
-    sidekick: bool,
     provider: Option<&str>,
     status: Option<ActivityStatus>,
 ) -> shaman_protocol::SubagentTreeTopLevel {
@@ -1037,7 +1011,7 @@ pub(crate) fn tree_top_level(
             .then_some(SessionTimestamp(1_000)),
         needs_intervention: false,
         waiting: Default::default(),
-        sidekick,
+        remote_parent: None,
         workspace_path: session.workspace.path.clone(),
         workspace_icon: None,
         provider: provider.map(shaman_protocol::ProviderId::new),
@@ -1071,40 +1045,12 @@ pub(crate) fn tree_entry(
         monitoring_since: None,
         needs_intervention: false,
         waiting: Default::default(),
-    }
-}
-
-/// A `SubagentTreeSession` for a Session a Sidekick began or acted on, which a Server may still name beneath a
-/// Sidekick's tree and no Client presents.
-#[cfg(test)]
-pub(crate) fn tree_session(
-    session_id: SessionId,
-    origin: Option<&str>,
-    title: &str,
-    subsession: bool,
-    status: Option<ActivityStatus>,
-    needs_intervention: bool,
-) -> shaman_protocol::SubagentTreeSession {
-    shaman_protocol::SubagentTreeSession {
-        session_id,
-        origin: origin.map(str::to_owned),
-        origin_fingerprint: None,
-        unanswered: false,
-        unconfirmed: false,
-        subagents_unshown: false,
-        title: title.to_owned(),
-        subsession,
+        parent_origin: None,
         workspace_path: workspace(),
         workspace_icon: None,
-        provider: Some(shaman_protocol::ProviderId::new("claude")),
-        model: Some(shaman_protocol::ModelId::new("claude-sonnet-4-6")),
-        status,
-        worked_ms: Some(18_000),
-        working_since: (status == Some(ActivityStatus::Active)).then_some(SessionTimestamp(2_000)),
-        monitoring_since: None,
-        needs_intervention,
-        waiting: Default::default(),
-        acted_at: SessionTimestamp(5_000),
+        brokered: false,
+        provider: None,
+        queued_delegations: 0,
     }
 }
 

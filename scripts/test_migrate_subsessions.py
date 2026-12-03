@@ -6,10 +6,11 @@ Run from the repository root on any platform:
 
 Every database these tests migrate is built from the server's own Diesel
 migrations under `migrations/`, in WAL mode as the server keeps it, so the
-script is held to the schema the server actually writes; the post-upgrade schema is that one with `sessions.begun_by`
-and `sidekick_acts` dropped and `sessions.remote_parent` added, as the
-structural migration that removes subsessions leaves it. Rows are written in
-the JSON shapes `src/storage/rows.rs` stores.
+script is held to the schema the server actually writes. A pre-upgrade
+database applies every migration before the structural one that removes
+subsessions (`REMOVES_SUBSESSIONS`); a post-upgrade one applies them all, that
+one and any after it included. Rows are written in the JSON shapes
+`src/storage/rows.rs` stores.
 """
 
 from __future__ import annotations
@@ -33,6 +34,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "migrate-subsessions.py"
 MIGRATIONS = HERE.parent / "migrations"
+# The version of the structural migration that drops `sessions.begun_by` and
+# `sidekick_acts` and adds `sessions.remote_parent`: a database the server
+# wrote before it has not run it, and one the server migrated since has.
+REMOVES_SUBSESSIONS = "20261204000000"
 
 
 def load_script():
@@ -108,16 +113,13 @@ class Store:
                 up = migration / "up.sql"
                 if not up.is_file():
                     continue
+                version = migration.name.split("_", 1)[0]
+                if schema == "pre-upgrade" and version >= REMOVES_SUBSESSIONS:
+                    continue
                 connection.executescript(up.read_text(encoding="utf-8"))
                 connection.execute(
                     "INSERT INTO __diesel_schema_migrations (version) VALUES (?)",
-                    (migration.name.split("_", 1)[0],),
-                )
-            if schema == "post-upgrade":
-                connection.executescript(
-                    "DROP TABLE IF EXISTS sidekick_acts;"
-                    "ALTER TABLE sessions DROP COLUMN begun_by;"
-                    "ALTER TABLE sessions ADD COLUMN remote_parent TEXT;"
+                    (version,),
                 )
             connection.commit()
         finally:
@@ -886,6 +888,28 @@ class StandaloneAndDanglingSubsessions(Workspace):
 class PostUpgradeRecovery(Workspace):
     """A database the server that drops subsessions already migrated."""
 
+    def test_each_schema_stands_on_its_side_of_the_migration_that_removes_subsessions(self):
+        pre = self.store(channel="pre")
+        post = self.store(channel="post", schema="post-upgrade")
+
+        def shape(store: Store) -> tuple:
+            versions = [row["version"] for row in store.query("SELECT version FROM __diesel_schema_migrations")]
+            columns = [row["name"] for row in store.query("PRAGMA table_info(sessions)")]
+            tables = {row["name"] for row in store.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            return versions, columns, tables
+
+        pre_versions, pre_columns, pre_tables = shape(pre)
+        post_versions, post_columns, post_tables = shape(post)
+        self.assertNotIn(REMOVES_SUBSESSIONS, pre_versions)
+        self.assertIn(REMOVES_SUBSESSIONS, post_versions, "the migration that removes subsessions is under migrations/")
+        self.assertIn("begun_by", pre_columns)
+        self.assertIn("sidekick_acts", pre_tables)
+        self.assertNotIn("remote_parent", pre_columns)
+        self.assertNotIn("begun_by", post_columns)
+        self.assertNotIn("sidekick_acts", post_tables)
+        self.assertIn("remote_parent", post_columns)
+        self.assertIn("remote_subagents", post_tables)
+
     def test_an_intact_local_subsession_is_found_from_its_row_alone(self):
         store = self.store(schema="post-upgrade")
         sidekick = store.session("Sidekick")
@@ -931,7 +955,18 @@ class PostUpgradeRecovery(Workspace):
         store = self.store(schema="post-upgrade")
         sidekick = store.session("Sidekick")
         turn = store.turn(sidekick)
-        owned = store.session("Peer owned", remote_parent={"peer_id": "p", "peer_name": "studio"})
+        owned = store.session(
+            "Peer owned",
+            remote_parent={
+                "peer_fingerprint": "ab:cd",
+                "peer_name": "studio",
+                "parent_session_id": new_id(),
+                "root_session_id": new_id(),
+                "ancestor_depth": 0,
+                "origin_max_depth": 4,
+                "origin_max_concurrent": 10,
+            },
+        )
         row = store.subsession_row(sidekick, turn, owned, title="Peer owned")
 
         self.migrated()

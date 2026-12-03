@@ -252,14 +252,13 @@ mod tests {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: None,
                 model: None,
+                remote_parent: None,
             },
             subagents: Vec::new(),
-            sessions: Vec::new(),
         }
     }
 
@@ -404,6 +403,12 @@ mod tests {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
+            brokered: false,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
+            workspace_icon: None,
+            workspace_path: std::path::PathBuf::new(),
         });
         (tree, subagent)
     }

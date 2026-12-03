@@ -1225,7 +1225,7 @@ impl ClientModel {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: shaman_protocol::SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -1244,6 +1244,7 @@ impl ClientModel {
             attachments: self.drafts.uploaded(&provisional.prompt().attachments),
             waiting_on_subagents: None,
             current_model: None,
+            queued_delegations: 0,
         })
     }
 

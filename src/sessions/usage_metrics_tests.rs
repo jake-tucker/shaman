@@ -10,7 +10,7 @@ use crate::protocol::{
 use crate::{
     errands::{ErrandLedger, ErrandOutcome, ErrandPurpose, ErrandRecord},
     protocol::{
-        AgentId, AgentIdentity, AgentSelection, Author, Cost, CostBasis, CostCoverage, CostDetails,
+        AgentId, AgentIdentity, AgentSelection, Cost, CostBasis, CostCoverage, CostDetails,
         KeyedUsageMetrics, MAX_USAGE_METRICS_BUCKETS, ModelAvailability, ModelCatalog,
         ModelDescriptor, ModelId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
         SessionTimestamp, Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate,
@@ -976,10 +976,10 @@ async fn two_workspaces_presented_at_one_path_are_still_told_apart() {
     writer.shutdown().await.unwrap();
 }
 
+/// Subagents' Turns count beside their parents', and a Session of the
+/// user's own beside a Sidekick's counts as its own.
 #[tokio::test]
-/// A Session stored as begun by a Sidekick, as a Subsession was before
-/// Subsessions were removed, counts as a Session of its own.
-async fn subagent_turns_count_and_a_session_begun_by_a_sidekick_counts_as_its_own() {
+async fn subagent_turns_count_and_a_session_beside_a_sidekick_counts_as_its_own() {
     let directory = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let sidekick_workspace = SidekickWorkspace::beside(data.path()).unwrap();
@@ -991,19 +991,10 @@ async fn subagent_turns_count_and_a_session_begun_by_a_sidekick_counts_as_its_ow
     let mut brokered = persisted(directory.path(), Some(sidekick_id));
     brokered.brokered = true;
     brokered.snapshot.turns = vec![metered(FABLE, Some(13), None, 100)];
-    let begun_by = Some(Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-    let mut subsession = persisted(directory.path(), None);
-    subsession.snapshot.session.begun_by = begun_by.clone();
-    subsession.summary.session.begun_by = begun_by;
-    subsession.snapshot.turns = vec![metered(FABLE, Some(14), None, 1000)];
-    let (store, writer) = restore(
-        directory.path(),
-        vec![sidekick, subagent, brokered, subsession],
-    )
-    .await;
+    let mut other = persisted(directory.path(), None);
+    other.snapshot.turns = vec![metered(FABLE, Some(14), None, 1000)];
+    let (store, writer) =
+        restore(directory.path(), vec![sidekick, subagent, brokered, other]).await;
     let store = store.with_sidekicks(sidekick_workspace);
 
     let report = read(&store, &by_model(&[(10, 20)])).await;
@@ -1011,7 +1002,7 @@ async fn subagent_turns_count_and_a_session_begun_by_a_sidekick_counts_as_its_ow
     assert_eq!(
         report.buckets,
         vec![worked_by(only(fable(), 1111), 2, 2)],
-        "the Sidekick and the Session it began, and the two Subagents"
+        "the Sidekick, the other Session, and the two Subagents"
     );
     writer.shutdown().await.unwrap();
 }
@@ -1282,44 +1273,6 @@ async fn a_whole_tree_report_counts_under_the_model_carrying_it_and_a_brokered_s
     assert_eq!(cost(&keyed(bucket, &key(CODEX))), (usd(0.08), false, None));
     assert_eq!(cost(&bucket.total), (usd(0.38), false, None));
     assert_eq!(tree_cost(&store, parent_id), usd(0.38));
-    writer.shutdown().await.unwrap();
-}
-
-/// A Session stored as begun by a Sidekick's, as a Subsession was before
-/// Subsessions were removed, heads a tree of its own: its Cost is counted
-/// once, as its own, and adds nothing to the Sidekick's tree Cost.
-#[tokio::test]
-async fn a_session_begun_by_a_sidekick_is_counted_once_and_rolls_nothing_up_into_it() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut sidekick = persisted(directory.path(), None);
-    sidekick.snapshot.turns = vec![turn_scoped(OPUS, 11, 0.10)];
-    let sidekick_id = sidekick.snapshot.session.id;
-    let begun_by = Some(Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-    let mut subsession = persisted(directory.path(), None);
-    subsession.snapshot.session.begun_by = begun_by.clone();
-    subsession.summary.session.begun_by = begun_by;
-    subsession.snapshot.turns = vec![turn_scoped(CODEX, 12, 0.05)];
-    let subsession_id = subsession.snapshot.session.id;
-    let mut subagent = persisted(directory.path(), Some(subsession_id));
-    subagent.snapshot.turns = vec![turn_scoped(CODEX, 13, 0.02)];
-    let (store, writer) = restore(directory.path(), vec![sidekick, subsession, subagent]).await;
-
-    let report = read(&store, &by_model(&[(10, 20)])).await;
-
-    assert_eq!(
-        cost(&report.buckets[0].total),
-        (usd(0.17), false, None),
-        "each Session is counted once"
-    );
-    assert_eq!(
-        cost(&keyed(&report.buckets[0], &key(CODEX))),
-        (usd(0.07), false, None)
-    );
-    assert_eq!(tree_cost(&store, sidekick_id), usd(0.10));
-    assert_eq!(tree_cost(&store, subsession_id), usd(0.07));
     writer.shutdown().await.unwrap();
 }
 
@@ -1817,23 +1770,13 @@ async fn a_subagent_s_cost_counts_toward_its_top_level_session_and_a_sidekick_s_
         vec![turn_scoped(OPUS, 13, 0.01)],
     );
     let sidekick_id = sidekick.snapshot.session.id;
-    let begun_by = Some(Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-    let mut subsession = titled(
+    let other = titled(
         directory.path(),
-        "Subsession",
+        "Another",
         vec![turn_scoped(SONNET, 14, 0.05)],
     );
-    subsession.snapshot.session.begun_by = begun_by.clone();
-    subsession.summary.session.begun_by = begun_by;
-    let subsession_id = subsession.snapshot.session.id;
-    let (store, writer) = restore(
-        directory.path(),
-        vec![parent, brokered, sidekick, subsession],
-    )
-    .await;
+    let other_id = other.snapshot.session.id;
+    let (store, writer) = restore(directory.path(), vec![parent, brokered, sidekick, other]).await;
 
     let report = read(&store, &top(&[(10, 20)], 5)).await;
 
@@ -1841,11 +1784,11 @@ async fn a_subagent_s_cost_counts_toward_its_top_level_session_and_a_sidekick_s_
         ranked(&report),
         vec![
             (parent_id, usd(0.35), false),
-            (subsession_id, usd(0.05), false),
+            (other_id, usd(0.05), false),
             (sidekick_id, usd(0.01), false),
         ],
-        "the Subagent's Cost rolls up into the Session it works for, and a \
-         Session begun by a Sidekick is listed apart from it"
+        "the Subagent's Cost rolls up into the Session it works for, and every \
+         other Session is listed apart from it"
     );
     assert_eq!(
         report.top_sessions[0].model.as_deref(),

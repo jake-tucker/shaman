@@ -8,10 +8,10 @@ use std::{
 };
 
 use shaman_protocol::{
-    ApprovalId, Author, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision,
-    CheckoutSummary, LatestTurnStatus, QuestionnaireId, RemoteSession, RepositoryId, Session,
-    SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
-    TurnStatus, UnreadableSessionSummary, Waiting, Workspace, WorkspaceId, WorkspacePaths,
+    ApprovalId, CheckoutAssociation, CheckoutId, CheckoutKind, CheckoutRevision, CheckoutSummary,
+    LatestTurnStatus, QuestionnaireId, RepositoryId, Session, SessionListItem, SessionStanding,
+    SessionSummary, SessionTimestamp, SourceControlAvailability, TurnStatus,
+    UnreadableSessionSummary, Waiting, Workspace, WorkspaceId, WorkspacePaths,
 };
 
 use super::*;
@@ -40,7 +40,6 @@ pub(crate) fn session(title: &str, workspace: &str, created: u64, moved: u64) ->
         standing_inputs: Default::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(created),
         updated_at: SessionTimestamp(moved),
     }
@@ -224,51 +223,6 @@ fn the_shelf_opens_on_its_first_rows_and_shows_more_a_batch_at_a_time() {
     );
     assert_eq!(whole.settled.len(), 37);
     assert_eq!(whole.show_more, None);
-}
-
-#[test]
-fn every_session_a_sidekick_began_or_acted_on_is_listed_as_a_row_of_its_own() {
-    let mut sidekick = session("Sidekick", "Sidekick", 0, NOW.0 - 9 * DAY);
-    sidekick.settled_at = Some(SessionTimestamp(NOW.0 - 9 * DAY));
-    let mut begun = recent("Begun here", 5);
-    begun.session.begun_by = Some(Author::Sidekick {
-        session_id: sidekick.session.id,
-        title: "Sidekick".to_owned(),
-    });
-    begun.session.working_since = Some(SessionTimestamp(NOW.0 - 90_000));
-    // One a Sidekick on another Remote began, which its Session there names.
-    let mut from_the_desk = recent("Begun from the desk", 6);
-    from_the_desk.session.begun_by = Some(Author::PeerSidekick {
-        peer: "desk-machine".to_owned(),
-        fingerprint: "desk-key".to_owned(),
-        act: None,
-    });
-    sidekick.remote_subsessions = vec![RemoteSession {
-        origin: "what the desk calls the lab".to_owned(),
-        session_id: from_the_desk.session.id,
-    }];
-
-    let listing = read(&[
-        remote("desk", vec![sidekick, begun]),
-        remote("lab", vec![from_the_desk]),
-    ]);
-    assert_eq!(
-        titles(&listing.active),
-        ["Begun here", "Begun from the desk"],
-        "each stands on its own"
-    );
-    assert_eq!(
-        listing.active[0].slot,
-        Slot::Running {
-            words: "Working".to_owned(),
-            since: instant(SessionTimestamp(NOW.0 - 90_000)),
-        }
-    );
-    assert_eq!(
-        shelved(&listing.settled),
-        ["Sidekick"],
-        "the Sidekick's Session settles as any other, whatever it began works"
-    );
 }
 
 #[test]
@@ -1507,7 +1461,7 @@ async fn what_a_new_session_would_get_is_asked_each_time_it_is_wanted_and_again_
                     // The first is not answered, and is asked again.
                     0 => Err(anyhow::anyhow!("not answered")),
                     1 => Ok(NewSessionAgent::NoAgent),
-                    _ => Ok(NewSessionAgent::NotSaid),
+                    _ => Ok(NewSessionAgent::Agent(fable())),
                 }
             }
         },
@@ -1519,8 +1473,16 @@ async fn what_a_new_session_would_get_is_asked_each_time_it_is_wanted_and_again_
     assert_eq!(asked.load(Ordering::Acquire), 2);
     // The Models moved: asked again.
     wanted.notify_one();
-    assert_eq!(heard.recv().await, Some(NewSessionAgent::NotSaid));
+    assert_eq!(heard.recv().await, Some(NewSessionAgent::Agent(fable())));
     asker.abort();
+}
+
+fn fable() -> shaman_protocol::AgentSelection {
+    shaman_protocol::AgentSelection {
+        provider: shaman_protocol::ProviderId::new("claude"),
+        model: shaman_protocol::ModelId::new("claude-fable-5-2"),
+        options: Vec::new(),
+    }
 }
 
 /// A Server's refusal, in its own words.

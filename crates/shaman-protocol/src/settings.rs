@@ -61,7 +61,6 @@ pub mod keys {
     pub const SIDEBAR_ROW_DENSITY: &str = "sidebar.rowDensity";
     pub const ASIDE_INITIAL_VISIBILITY: &str = "aside.initialVisibility";
     pub const ASIDE_INITIAL_WIDTH: &str = "aside.initialWidth";
-    pub const SIDEKICK_HIDE_SUBSESSIONS: &str = "sidekick.hideSubsessions";
     pub const NOTIFICATIONS_EVENTS: &str = "notifications.events";
     pub const WORKTREE_AUTO_RECLAIM: &str = "worktree.autoReclaim";
     pub const WORKTREE_AFTER_CREATION: &str = "worktree.afterCreation";
@@ -904,11 +903,6 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::AsideInitialWidth { .. } => SettingMutation::AsideInitialWidth {
             value: Some(settings.aside.initial_width),
         },
-        SettingMutation::SidekickHideSubsessions { .. } => {
-            SettingMutation::SidekickHideSubsessions {
-                value: Some(settings.sidekick.hide_subsessions),
-            }
-        }
         SettingMutation::NotificationsEvents { .. } => SettingMutation::NotificationsEvents {
             value: Some(settings.notifications.events),
         },
@@ -1472,26 +1466,6 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             chosen_at: Some(SettingChoiceSurface::Numeric(SIDEBAR_AUTO_SETTLE_NUMERIC)),
         },
         reset: SettingMutation::SidebarAutoSettle { value: None },
-    },
-    SettingDescriptor {
-        key: SIDEKICK_HIDE_SUBSESSIONS,
-        label: "Hide subsessions",
-        description: "Whether subsessions are left out of the sidebar and the session picker, reached through their sidekick's session instead",
-        group: SettingGroup::General,
-        scope: SettingScope::EVERY_CLIENT,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "false",
-                plain: None,
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(false) },
-            },
-            SettingChoice {
-                value: "true",
-                plain: None,
-                build_mutation: || SettingMutation::SidekickHideSubsessions { value: Some(true) },
-            },
-        ]),
-        reset: SettingMutation::SidekickHideSubsessions { value: None },
     },
     SettingDescriptor {
         key: ASIDE_INITIAL_VISIBILITY,

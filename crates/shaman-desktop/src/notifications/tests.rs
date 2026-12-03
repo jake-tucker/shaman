@@ -112,6 +112,9 @@ fn subagent_intervention(
         submitting_approvals: Vec::new(),
         pending_questionnaires: questionnaires,
         submitting_questionnaires: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }
 }
 

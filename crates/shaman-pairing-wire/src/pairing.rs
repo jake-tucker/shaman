@@ -15,24 +15,30 @@ use shaman_pairing::{
 };
 use shaman_protocol::{
     ACT_HEADER, ATTACHMENT_CONTENT_TYPES, AUTHOR_HEADER, ActId, AdmitPromptRequest, AgentSelection,
-    AttachmentDescriptor, Author, CheckoutRemovalPreview, CheckoutRemovalTarget,
+    AttachmentDescriptor, Author, BROKERED_DELEGATIONS_PATH, BROKERED_EVENTS_PATH,
+    BROKERED_READING_PATH, BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT,
+    BROKERED_SUBAGENTS_PATH, BrokeredEventsQuery, BrokeredSubagentReading,
+    BrokeredSubagentSnapshotEvent, CheckoutRemovalPreview, CheckoutRemovalTarget,
     CloneWorkspaceRequest, ClonedWorkspace, CompactSessionRequest, ContextBreakdown,
     CreateSessionRequest, Decision, DirectoryListing, FILE_CHANGE_DIFFS_PATH, FileChangeDiffs,
     Health, InsightsQuery, InsightsReport, InterruptOutcome, ListDirectoryRequest,
     ListSessionsQuery, MODEL_CATALOG_EVENT, ModelCatalog, MoveOutcome, MoveSessionRequest,
     PROMPT_ADMISSION_HEADER, PROTOCOL_FLOOR, PROTOCOL_VERSION, PrepareCheckoutRequest,
-    PrepareCheckoutResult, Prompt, PromptAdmission, QuestionnaireSubmission, RemoveCheckoutRequest,
-    RemoveCheckoutResult, ResolveWorkspaceRequest, ResolvedWorkspace,
-    SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER,
-    SESSION_READING_PATH, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT,
-    SKILL_CATALOG_UPDATED_EVENT, SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT,
-    SessionApprovalPosture, SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate,
-    SessionError, SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery,
-    SessionSnapshot, SessionSummary, SessionTitleProposal, SessionTitleProposalOffer,
-    SessionTreeOutline, SessionUpdate, SetSessionIconRequest, SetSessionTitleRequest,
-    SetWorkspaceDescriptionRequest, SetWorkspaceIconRequest, SettleSessionRequest, SkillCatalog,
-    SkillCatalogRequest, SnapshotWithSummary, SubagentTreeSnapshot, SubagentTreeUpdate,
-    UpdateAgentSelectionRequest, UpdateApprovalPostureRequest, UsageMetricsQuery,
+    PrepareCheckoutResult, Prompt, PromptAdmission, QuestionnaireSubmission,
+    REMOTE_PARENT_POSTURE_PATH, RemoveCheckoutRequest, RemoveCheckoutResult,
+    ResolveWorkspaceRequest, ResolvedWorkspace, SESSION_CATALOG_SNAPSHOT_EVENT,
+    SESSION_CATALOG_UPDATED_EVENT, SESSION_ERROR_CODE_HEADER, SESSION_READING_PATH,
+    SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT,
+    SUBAGENT_TREE_SNAPSHOT_EVENT, SUBAGENT_TREE_UPDATED_EVENT, SendBrokeredDelegationRequest,
+    SendBrokeredDelegationResponse, SequencedBrokeredEvent, SessionApprovalPosture,
+    SessionCatalogQuery, SessionCatalogSnapshot, SessionCatalogUpdate, SessionError,
+    SessionErrorCode, SessionListing, SessionReadingAnswer, SessionReadingQuery, SessionSnapshot,
+    SessionSummary, SessionTitleProposal, SessionTitleProposalOffer, SessionTreeOutline,
+    SessionUpdate, SetSessionIconRequest, SetSessionTitleRequest, SetWorkspaceDescriptionRequest,
+    SetWorkspaceIconRequest, SettleSessionRequest, SkillCatalog, SkillCatalogRequest,
+    SnapshotWithSummary, SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse,
+    SubagentTreeSnapshot, SubagentTreeUpdate, UpdateAgentSelectionRequest,
+    UpdateApprovalPostureRequest, UpdateRemoteParentPostureRequest, UsageMetricsQuery,
     UsageMetricsReport, ViewSessionRequest, WORKSPACE_LISTING_EVENT, WorkspaceListing,
 };
 
@@ -161,6 +167,9 @@ fn sessions(wire: &mut WireSchema) {
     wire.api("POST /v1/sessions")
         .body::<CreateSessionRequest>()
         .answer::<SessionSnapshot>();
+    wire.api(&format!("POST {BROKERED_SUBAGENTS_PATH}"))
+        .body::<SpawnBrokeredSubagentRequest>()
+        .answer::<SpawnBrokeredSubagentResponse>();
 }
 
 /// One Session: read, followed, prompted, answered and stopped.
@@ -227,4 +236,16 @@ fn session(wire: &mut WireSchema) {
     wire.api(&at("GET /context")).answer::<ContextBreakdown>();
     wire.api(&format!("GET {FILE_CHANGE_DIFFS_PATH}"))
         .answer::<FileChangeDiffs>();
+    // What only the Peer owning a remote brokered Subagent asks of it.
+    wire.api(&format!("GET {BROKERED_READING_PATH}"))
+        .answer::<BrokeredSubagentReading>();
+    wire.api(&format!("POST {BROKERED_DELEGATIONS_PATH}"))
+        .body::<SendBrokeredDelegationRequest>()
+        .answer::<SendBrokeredDelegationResponse>();
+    wire.api(&format!("PUT {REMOTE_PARENT_POSTURE_PATH}"))
+        .body::<UpdateRemoteParentPostureRequest>();
+    wire.api(&format!("GET {BROKERED_EVENTS_PATH}"))
+        .query::<BrokeredEventsQuery>()
+        .event::<BrokeredSubagentSnapshotEvent>(BROKERED_SUBAGENT_SNAPSHOT_EVENT)
+        .event::<SequencedBrokeredEvent>(BROKERED_SUBAGENT_EVENT);
 }

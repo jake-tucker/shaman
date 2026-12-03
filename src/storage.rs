@@ -53,7 +53,7 @@ use rows::{
 };
 
 const DATABASE_FILE: &str = "shaman.db";
-const CURRENT_SCHEMA_VERSION: &str = "20261202000000";
+const CURRENT_SCHEMA_VERSION: &str = "20261204000000";
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
 diesel::table! {
@@ -73,7 +73,7 @@ diesel::table! {
         parent_session_id -> Nullable<Text>,
         context_fill -> Nullable<Text>,
         brokered -> Bool,
-        begun_by -> Nullable<Text>,
+        remote_parent -> Nullable<Text>,
         prompt_cache -> Nullable<Text>,
     }
 }
@@ -149,21 +149,6 @@ diesel::table! {
         session_id -> Text,
         provider -> Text,
         subagent_id -> Text,
-    }
-}
-
-diesel::table! {
-    sidekick_acts (sidekick_session_id, origin, session_id) {
-        sidekick_session_id -> Text,
-        origin -> Text,
-        session_id -> Text,
-        acted_at -> BigInt,
-        began -> Bool,
-        resolved -> Bool,
-        confirmed -> Bool,
-        pairing -> Text,
-        beginning -> Nullable<Text>,
-        evidence -> Text,
     }
 }
 
@@ -1217,6 +1202,7 @@ fn load_sessions(repository: StorageRepository) -> Result<RestoredSessions, Stor
                 total_cost: None,
                 own_cost: None,
                 attachments: Vec::new(),
+                queued_delegations: 0,
             };
             summary.total_usage = snapshot.total_usage();
             Ok::<_, StorageError>(PersistedSession {
@@ -1384,6 +1370,7 @@ fn load_session(
         total_cost: None,
         own_cost: None,
         attachments,
+        queued_delegations: 0,
     };
     // Working is reconstructed across the complete Session tree after every
     // stored Session has been loaded; one row cannot see that subtree here.

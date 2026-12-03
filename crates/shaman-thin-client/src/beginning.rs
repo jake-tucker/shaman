@@ -356,16 +356,14 @@ pub(crate) const AGENT_UNAVAILABLE: &str = "Agent unavailable";
 
 /// The Agent `agent` says a new Session would get, in words, named as the
 /// catalog `providers` holds names its Provider, its Model and each choice
-/// made of its Options, and led by its Provider's glyph: none where its
-/// Server has yet to say, or is too old to.
-pub(crate) fn agent_words(agent: &NewSessionAgent, providers: &Providers) -> Option<AgentShown> {
+/// made of its Options, and led by its Provider's glyph.
+pub(crate) fn agent_words(agent: &NewSessionAgent, providers: &Providers) -> AgentShown {
     match agent {
-        NewSessionAgent::NotSaid => None,
-        NewSessionAgent::NoAgent => Some(AgentShown {
+        NewSessionAgent::NoAgent => AgentShown {
             words: AGENT_UNAVAILABLE.to_owned(),
             glyph: None,
-        }),
-        NewSessionAgent::Agent(selection) => Some(selection_words(selection, providers)),
+        },
+        NewSessionAgent::Agent(selection) => selection_words(selection, providers),
     }
 }
 
@@ -613,17 +611,12 @@ fn prompt(text: String) -> InitialPrompt {
 }
 
 /// The Provider a new Worktree is prepared for, as `health` says it: that of
-/// the Agent a Session begun with none would get, or, from a Server too old
-/// to say, that of the Agent Selection its Landing has stored; none where the
-/// Server names no Agent.
+/// the Agent a Session begun with none would get; none where the Server names
+/// no Agent.
 pub(crate) fn worktree_provider(health: &Health) -> Option<ProviderId> {
     match health.new_session_agent() {
         NewSessionAgent::Agent(selection) => Some(selection.provider),
         NewSessionAgent::NoAgent => None,
-        NewSessionAgent::NotSaid => health
-            .landing_agent_selection
-            .as_ref()
-            .map(|selection| selection.provider.clone()),
     }
 }
 
@@ -824,17 +817,17 @@ mod tests {
                 &NewSessionAgent::Agent(selection.clone()),
                 &Providers::of(acp_catalog())
             ),
-            Some(AgentShown {
+            AgentShown {
                 words: "Gemini CLI · Gemini 3 Pro · YOLO · Sandbox".to_owned(),
                 glyph: Some(shaman_icons::ACP_PROVIDER.to_string()),
-            })
+            }
         );
         assert_eq!(
             agent_words(&NewSessionAgent::Agent(selection), &UNCATALOGUED),
-            Some(AgentShown {
+            AgentShown {
                 words: "gemini · gemini-3-pro".to_owned(),
                 glyph: None,
-            }),
+            },
             "an ACP Provider by its identifier before the catalog names it, text alone"
         );
     }
@@ -842,35 +835,28 @@ mod tests {
     #[test]
     fn the_agent_is_named_as_the_model_catalog_names_it_and_unavailable_where_there_is_none() {
         let models = Providers::of(catalog());
-        let words = |agent: &NewSessionAgent, providers: &Providers| {
-            agent_words(agent, providers).map(|agent| agent.words)
-        };
+        let words =
+            |agent: &NewSessionAgent, providers: &Providers| agent_words(agent, providers).words;
         assert_eq!(
-            words(&NewSessionAgent::Agent(fable("high")), &models).as_deref(),
-            Some("Claude · Fable 5.2 · high")
+            words(&NewSessionAgent::Agent(fable("high")), &models),
+            "Claude · Fable 5.2 · high"
         );
         assert_eq!(
-            agent_words(&NewSessionAgent::Agent(fable("high")), &models)
-                .and_then(|agent| agent.glyph),
+            agent_words(&NewSessionAgent::Agent(fable("high")), &models).glyph,
             shaman_icons::provider_glyph("claude").map(String::from),
             "led by its Provider's glyph"
         );
         assert_eq!(
-            words(&NewSessionAgent::Agent(fable("high")), &UNCATALOGUED).as_deref(),
-            Some("Claude · claude-fable-5-2"),
+            words(&NewSessionAgent::Agent(fable("high")), &UNCATALOGUED),
+            "Claude · claude-fable-5-2",
             "by its identities before the catalog names it, a Native Provider by its own name"
         );
         assert_eq!(
             agent_words(&NewSessionAgent::NoAgent, &models),
-            Some(AgentShown {
+            AgentShown {
                 words: "Agent unavailable".to_owned(),
                 glyph: None,
-            })
-        );
-        assert_eq!(
-            agent_words(&NewSessionAgent::NotSaid, &models),
-            None,
-            "a Server too old to say shows no line"
+            }
         );
         let landing = landing(
             Some(("desk", Some(&remembered("shaman")))),
@@ -1209,11 +1195,5 @@ mod tests {
             None,
             "a Server that says none would serve names no Provider"
         );
-        assert_eq!(
-            worktree_provider(&health(0).with_landing_agent_selection(Some(fable("high")))),
-            Some(ProviderId::new("claude")),
-            "a Server too old to say gives what its Landing has stored"
-        );
-        assert_eq!(worktree_provider(&health(0)), None);
     }
 }

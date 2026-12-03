@@ -1,8 +1,7 @@
 //! A Sidekick's Session presents its Subagents as every Session does: the
 //! Aside's Section is headed **Subagents** and lists the Subagents the
-//! Sidekick spawned, each in two lines, with no entry for the Sessions it
-//! began or acted on — which a Server may still name beneath its tree — nor
-//! for anything beneath them. Each of those Sessions heads a tree of its own.
+//! Sidekick spawned, each in two lines, and nothing a Server names beneath a
+//! Session that is no part of the tree.
 
 use crate::tui_rendering::support::{
     connected_application, deliver_settings, failed_session_snapshot, rendered_application_rows_at,
@@ -13,8 +12,8 @@ use shaman::{
     managed_client::SubagentTreeEvent,
     protocol::{
         ActivityStatus, EffectiveSettings, ModelId, Outlook, PromptId, ProviderId, SessionId,
-        SessionReference, SessionTimestamp, SidebarVisibility, SubagentTreeEntry,
-        SubagentTreeRevision, SubagentTreeSession, SubagentTreeSnapshot, SubagentTreeTopLevel,
+        SessionReference, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
+        SubagentTreeSnapshot, SubagentTreeTopLevel,
     },
     tui::{Application, ApplicationEvent},
 };
@@ -26,8 +25,8 @@ const HEIGHT: u16 = 30;
 const ASIDE_WIDTH: u16 = 40;
 
 /// The fixture: a Sidekick's Session with a settled Subagent of its own, and
-/// a working Session it began which the Server still names beneath its tree,
-/// with a working Subagent of that Session's beneath it.
+/// a working Subagent of another Session's, which stands in no part of the
+/// tree.
 struct Sidekick {
     top: SessionId,
     survey: SessionId,
@@ -61,11 +60,11 @@ impl Sidekick {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: true,
                 workspace_path: self.root.join("sidekick"),
                 workspace_icon: None,
                 provider: Some(ProviderId::new("claude")),
                 model: Some(ModelId::new("opus")),
+                remote_parent: None,
             },
             subagents: vec![
                 subagent(
@@ -81,27 +80,6 @@ impl Sidekick {
                     ActivityStatus::Active,
                 ),
             ],
-            sessions: vec![SubagentTreeSession {
-                subagents_unshown: false,
-                unconfirmed: false,
-                session_id: self.begun,
-                origin: None,
-                origin_fingerprint: None,
-                unanswered: false,
-                title: "Untangle the build".to_owned(),
-                subsession: true,
-                workspace_path: self.root.join("build"),
-                workspace_icon: None,
-                provider: None,
-                model: Some(ModelId::new("gpt-5.5")),
-                status: Some(ActivityStatus::Active),
-                worked_ms: None,
-                working_since: None,
-                monitoring_since: None,
-                needs_intervention: false,
-                waiting: Default::default(),
-                acted_at: SessionTimestamp(1_000),
-            }],
         }
     }
 }
@@ -128,6 +106,12 @@ fn subagent(
         monitoring_since: None,
         needs_intervention: false,
         waiting: Default::default(),
+        brokered: false,
+        parent_origin: None,
+        provider: None,
+        queued_delegations: 0,
+        workspace_icon: None,
+        workspace_path: std::path::PathBuf::new(),
     }
 }
 

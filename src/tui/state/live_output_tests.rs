@@ -91,7 +91,7 @@ fn session_running(commands: &[(&str, ActivityStatus)]) -> (SessionSnapshot, Vec
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -129,6 +129,7 @@ fn session_running(commands: &[(&str, ActivityStatus)]) -> (SessionSnapshot, Vec
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     };
     (snapshot, ids)
 }

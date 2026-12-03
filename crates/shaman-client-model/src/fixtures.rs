@@ -35,6 +35,7 @@ pub(crate) fn snapshot() -> SessionSnapshot {
         attachments: Vec::new(),
         waiting_on_subagents: None,
         current_model: None,
+        queued_delegations: 0,
     }
 }
 
@@ -283,6 +284,9 @@ pub(crate) fn kept_going_by_a_subagent() -> SessionSnapshot {
             brokered: false,
             duration_ms: None,
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         });
     session.turns = vec![settled];
     session

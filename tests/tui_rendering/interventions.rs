@@ -335,6 +335,9 @@ fn a_subagents_intervention_marks_the_parent_and_presents_in_its_own_session() {
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     deliver(&mut app, &snapshot);
 

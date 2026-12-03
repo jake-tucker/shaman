@@ -98,35 +98,21 @@ pub const PROTOCOL_VERSION: u32 = 135;
 /// Pairing: a Peer or a Serving Server stating one at or above it is
 /// accepted, and one stating less is refused as behind (ADR-0078). Raising
 /// it is a deliberate, recorded act, made only where a change to the wire
-/// cannot be made by addition. The loopback wire is not held to it: a
-/// machine's own Client and Server match [`PROTOCOL_VERSION`] exactly.
-pub const PROTOCOL_FLOOR: u32 = 117;
+/// cannot be made by addition: it last rose with the removal of Subsessions
+/// (ADR-0094). The loopback wire is not held to it: a machine's own Client
+/// and Server match [`PROTOCOL_VERSION`] exactly.
+pub const PROTOCOL_FLOOR: u32 = 135;
 
-/// The protocol version since which a Server's [`Health`] says the Agent
-/// Selection a Session begun with none would get. A Peer of a Server stating
-/// less is told nothing of it, which is not the Server saying none.
-pub const NEW_SESSION_AGENT_SELECTION_SINCE: u32 = 118;
+/// Whether a count is none, which a field holding one leaves unsaid.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
 
-/// The protocol version since which a Server reads an Approval Posture on
-/// [`CreateSessionRequest`] and reports each Provider's Setting posture on
-/// [`ProviderModelCatalog`].
-pub const NEW_SESSION_APPROVAL_POSTURE_SINCE: u32 = 127;
-
-/// The protocol version since which a Server may host ACP Providers beside
-/// its Native ones, and says of each Provider on its [`ProviderModelCatalog`]
-/// which [`ProviderKind`] it is and what [`ProviderCapabilities`] it has. A
-/// Peer stating less knows no ACP Provider (ADR-0091).
-pub const ACP_PROVIDERS_SINCE: u32 = 128;
-
-/// The protocol version since which a side knows an ACP Provider's
-/// [`ApprovalPosture::Acp`]. A Peer stating less reads one as
-/// [`ApprovalPosture::Unknown`], and whatever posture it sends for it back is
-/// one it could not have read, which a Server refuses as the Peer's to update
-/// (ADR-0093).
-pub const ACP_APPROVAL_POSTURE_SINCE: u32 = 129;
 mod acp_providers;
 mod acp_registry;
 mod attachment;
+mod brokered;
 mod divided_usage;
 mod pair_back;
 mod pictures;
@@ -145,6 +131,7 @@ pub use crate::questionnaire::{
 pub use acp_providers::*;
 pub use acp_registry::*;
 pub use attachment::*;
+pub use brokered::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
 pub use identity::*;
@@ -826,13 +813,13 @@ pub struct ProviderModelCatalog {
     /// than this field, or for a Provider with no Approval Posture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_posture: Option<ApprovalPosture>,
-    /// Which kind of Provider this is. Absent from a Server older than
-    /// [`ACP_PROVIDERS_SINCE`], every Provider of which is Native.
+    /// Which kind of Provider this is. Every Server at or above the floor
+    /// says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ProviderKind>,
     /// What this Provider can do, as its runtime declares it, so a Client
-    /// offers only what the Server would honor. Absent from a Server older
-    /// than [`ACP_PROVIDERS_SINCE`].
+    /// offers only what the Server would honor. Every Server at or above the
+    /// floor says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ProviderCapabilities>,
 }
@@ -2448,28 +2435,6 @@ impl Default for AsideSettings {
     }
 }
 
-/// How a Client presents the work a Sidekick does on the reader's behalf.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SidekickSettings {
-    /// Whether Subsessions are left out wherever Sessions are listed — the
-    /// Sidebar, its search, and the Session picker, on every Server listed —
-    /// and reached through their Sidekick's Session instead, whose row then
-    /// carries their Standing. On by default, because a Sidekick's
-    /// Subsessions are work it does on the reader's behalf, and listing each
-    /// of them beside the reader's own would bury it; one whose Sidekick's
-    /// Session is gone is listed either way.
-    pub hide_subsessions: bool,
-}
-
-impl Default for SidekickSettings {
-    fn default() -> Self {
-        Self {
-            hide_subsessions: true,
-        }
-    }
-}
-
 /// Client presentation selected independently of whichever Server the reader
 /// is looking into. Theme names stay open strings because built-ins are only
 /// the first source; later tickets add Themes discovered from disk.
@@ -3281,15 +3246,6 @@ impl SessionReference {
     }
 }
 
-/// A Session on a Remote, by the name the Server naming it knows that Remote
-/// by and the Session's identity there.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct RemoteSession {
-    pub origin: String,
-    pub session_id: SessionId,
-}
-
 /// A durable redeeming Server as the Serving Server knows it. The key itself
 /// remains credential material inside the Server; local Clients receive only
 /// the stable fingerprint used to identify and remove the Peer, and the name
@@ -3482,7 +3438,6 @@ pub struct EffectiveSettings {
     pub derivation: DerivationSettings,
     pub sidebar: SidebarSettings,
     pub aside: AsideSettings,
-    pub sidekick: SidekickSettings,
     pub notifications: NotificationSettings,
     pub worktree: WorktreeSettings,
     pub workspace: WorkspaceSettings,
@@ -3827,9 +3782,6 @@ pub enum SettingMutation {
     },
     AsideInitialWidth {
         value: Option<u64>,
-    },
-    SidekickHideSubsessions {
-        value: Option<bool>,
     },
     NotificationsEvents {
         value: Option<NotificationEvents>,
@@ -4556,6 +4508,24 @@ pub enum Activity {
         /// row commits; absent on one stood before Shaman recorded it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delegated_at: Option<SessionTimestamp>,
+        /// The Remote the Subagent was spawned on, by the name the Server
+        /// holding this Transcript knows it by; absent for one of that
+        /// Server's own (ADR-0095).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        /// The key fingerprint of the Remote `origin` names, as the Server
+        /// holding this Transcript is paired with it. `origin` is that
+        /// Server's own name, which means nothing to a reader on another
+        /// Server; the key tells such a reader which Server it is — the
+        /// reader's own, a Remote it knows by a name of its own, or one it
+        /// cannot reach. Absent with `origin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_fingerprint: Option<String>,
+        /// The presented root of the Workspace the Subagent was spawned in,
+        /// where it differs from the delegating Session's as it stood then,
+        /// or where the Subagent lives on a Remote; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<PathBuf>,
     },
     /// How a Watch settled, recorded because its settling woke the Agent: it
     /// heads the Turn the Agent woke into, or stands in the Turn that was
@@ -4628,39 +4598,6 @@ pub enum Activity {
         turn_id: TurnId,
         reroute: Reroute,
     },
-    /// One Session the Turn's Agent — a Sidekick — began: a Subsession. This
-    /// row is the way into it from where it was begun, and all the Sidekick's
-    /// Transcript carries of it: the Subsession is a top-level Session of its
-    /// own, whose work lives there and never keeps this Turn working. It
-    /// reports the moment of beginning rather than work in progress, so it
-    /// has no status to settle.
-    Subsession {
-        id: ActivityId,
-        turn_id: TurnId,
-        /// The Subsession's own Session, on the Server holding this
-        /// Transcript, or on the Remote `origin` names.
-        session_id: SessionId,
-        /// The Remote the Subsession was begun on, by the name the Server
-        /// holding this Transcript knows it by; absent for one of that
-        /// Server's own.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<String>,
-        /// The key fingerprint of the Remote `origin` names, as the Server
-        /// holding this Transcript is paired with it. `origin` is that
-        /// Server's own name, which means nothing to a reader on another
-        /// Server; the key tells such a reader which Server it is — the
-        /// reader's own, a Remote it knows by a name of its own, or one it
-        /// cannot reach. Absent with `origin`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin_fingerprint: Option<String>,
-        /// The Subsession's Title, which the Server keeps in step with the
-        /// Title it derives for it, so the row names it as every listing does
-        /// — for one on a Remote, as that Remote last said it while it was
-        /// kept in view.
-        title: String,
-        /// What the Sidekick first asked of it: its first Prompt's text.
-        prompt: String,
-    },
     /// One Move of the Session: its Execution Directory changing from one
     /// directory to another (ADR 0059), recorded so a reader later knows
     /// where the Tool Calls before it touched files. It belongs to no Turn,
@@ -4732,7 +4669,6 @@ enum KnownActivityKind {
     Compaction,
     Route,
     Reroute,
-    Subsession,
     Move,
     #[serde(other)]
     Unknown,
@@ -4770,7 +4706,6 @@ impl Activity {
             Self::Compaction { .. } => KnownActivityKind::Compaction,
             Self::Route { .. } => KnownActivityKind::Route,
             Self::Reroute { .. } => KnownActivityKind::Reroute,
-            Self::Subsession { .. } => KnownActivityKind::Subsession,
             Self::Move { .. } => KnownActivityKind::Move,
             Self::Unknown { .. } => return None,
         })
@@ -4893,7 +4828,6 @@ impl Activity {
             | Self::Compaction { id, .. }
             | Self::Route { id, .. }
             | Self::Reroute { id, .. }
-            | Self::Subsession { id, .. }
             | Self::Move { id, .. }
             | Self::Unknown { id, .. } => *id,
         }
@@ -4917,8 +4851,7 @@ impl Activity {
             | Self::WatchOutcome { turn_id, .. }
             | Self::Compaction { turn_id, .. }
             | Self::Route { turn_id, .. }
-            | Self::Reroute { turn_id, .. }
-            | Self::Subsession { turn_id, .. } => Some(*turn_id),
+            | Self::Reroute { turn_id, .. } => Some(*turn_id),
             Self::Move { .. } => None,
             Self::Unknown { turn_id, .. } => *turn_id,
         }
@@ -4963,7 +4896,6 @@ impl Activity {
             | Self::ModelCalls { .. }
             | Self::Route { .. }
             | Self::Reroute { .. }
-            | Self::Subsession { .. }
             | Self::Unknown { .. } => None,
             Self::Command { status, .. }
             | Self::FileChange { status, .. }
@@ -5508,6 +5440,9 @@ mod newer_kind_tests {
                 brokered: false,
                 duration_ms: None,
                 delegated_at: None,
+                origin: None,
+                origin_fingerprint: None,
+                workspace_path: None,
             },
             Activity::WatchOutcome {
                 id: id(),
@@ -5544,15 +5479,6 @@ mod newer_kind_tests {
                     to: ModelId::new("second"),
                     reason: None,
                 },
-            },
-            Activity::Subsession {
-                id: id(),
-                turn_id,
-                session_id: SessionId::new(),
-                origin: None,
-                origin_fingerprint: None,
-                title: "Map the seams".to_owned(),
-                prompt: "Map the seams".to_owned(),
             },
             Activity::Move {
                 id: id(),
@@ -5689,9 +5615,8 @@ mod newer_kind_tests {
         );
     }
 
-    #[test]
-    fn a_tree_passes_over_a_change_this_build_does_not_know() {
-        let mut tree = SubagentTreeSnapshot {
+    fn tree() -> SubagentTreeSnapshot {
+        SubagentTreeSnapshot {
             revision: SubagentTreeRevision(1),
             top_level: SubagentTreeTopLevel {
                 session_id: SessionId::new(),
@@ -5708,16 +5633,109 @@ mod newer_kind_tests {
                 model: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
+                remote_parent: None,
             },
             subagents: Vec::new(),
-            sessions: Vec::new(),
-        };
+        }
+    }
+
+    fn entry(
+        session_id: SessionId,
+        origin: Option<&str>,
+        parent_session_id: SessionId,
+        parent_origin: Option<&str>,
+    ) -> SubagentTreeEntry {
+        SubagentTreeEntry {
+            session_id,
+            origin: origin.map(str::to_owned),
+            origin_fingerprint: origin.map(|_| "fingerprint".to_owned()),
+            unanswered: false,
+            parent_session_id,
+            parent_origin: parent_origin.map(str::to_owned),
+            spawn_order: 0,
+            name: "explore".to_owned(),
+            title: "Map the seams".to_owned(),
+            model: None,
+            status: ActivityStatus::Active,
+            worked_ms: None,
+            working_since: None,
+            monitoring_since: None,
+            needs_intervention: false,
+            waiting: Waiting::default(),
+            workspace_path: PathBuf::from("workspace"),
+            workspace_icon: None,
+            brokered: true,
+            provider: None,
+            queued_delegations: 0,
+        }
+    }
+
+    #[test]
+    fn a_tree_passes_over_a_change_this_build_does_not_know() {
+        let mut tree = tree();
         let before = tree.clone();
 
         tree.apply(SubagentTreeChange::Unknown);
 
         assert_eq!(tree, before);
+    }
+
+    #[test]
+    fn a_remote_subagent_removed_takes_what_stands_beneath_it_there_and_nothing_else() {
+        let mut tree = tree();
+        let top = tree.top_level.session_id;
+        let local = SessionId::new();
+        let remote = SessionId::new();
+        let beneath_remote = SessionId::new();
+        // A Session of the tree's own Server sharing the remote one's
+        // identity is no part of it.
+        let namesake = beneath_remote;
+        tree.subagents = vec![
+            entry(local, None, top, None),
+            entry(remote, Some("studio"), top, None),
+            entry(beneath_remote, Some("studio"), remote, Some("studio")),
+            entry(namesake, None, local, None),
+        ];
+
+        tree.apply(SubagentTreeChange::SubagentRemoved {
+            session_id: remote,
+            origin: Some("studio".to_owned()),
+        });
+
+        assert_eq!(
+            tree.subagents
+                .iter()
+                .map(|entry| (entry.origin.as_deref(), entry.session_id))
+                .collect::<Vec<_>>(),
+            [(None, local), (None, namesake)]
+        );
+    }
+
+    #[test]
+    fn a_subagent_moving_or_queueing_moves_its_entry_alone() {
+        let mut tree = tree();
+        let top = tree.top_level.session_id;
+        let moved = SessionId::new();
+        tree.subagents = vec![
+            entry(moved, None, top, None),
+            entry(moved, Some("studio"), top, None),
+        ];
+
+        tree.apply(SubagentTreeChange::SubagentWorkspaceChanged {
+            session_id: moved,
+            workspace_path: PathBuf::from("elsewhere"),
+            workspace_icon: Some("rocket".to_owned()),
+        });
+        tree.apply(SubagentTreeChange::SubagentQueuedDelegationsChanged {
+            session_id: moved,
+            queued_delegations: 2,
+        });
+
+        assert_eq!(tree.subagents[0].workspace_path, PathBuf::from("elsewhere"));
+        assert_eq!(tree.subagents[0].workspace_icon.as_deref(), Some("rocket"));
+        assert_eq!(tree.subagents[0].queued_delegations, 2);
+        assert_eq!(tree.subagents[1].workspace_path, PathBuf::from("workspace"));
+        assert_eq!(tree.subagents[1].queued_delegations, 0);
     }
 }
 
@@ -5856,17 +5874,42 @@ pub struct Session {
     /// the parent it names.
     #[serde(default)]
     pub parent: Option<SessionId>,
-    /// Who began this Session on the user's behalf, present exactly when the
-    /// user did not begin it themselves: a Subsession names the Sidekick
-    /// whose Session began it, and a Session a Sidekick on a Peer began here
-    /// names that Peer, heading its own tree since its Sidekick is
-    /// elsewhere. Unlike `parent`, it changes nothing about the
-    /// Session's work — it is listed, prompted, interrupted and deleted as
-    /// any top-level Session is, and of what it consumes only its tree Cost
-    /// is rolled up beneath the Sidekick's Session that began it — so it is
-    /// what the Session remembers rather than where it stands.
+    /// The Session on a Peer that spawned this one through the Pairing,
+    /// present exactly when this is a peer-owned remote brokered Subagent: a
+    /// Subagent whose spawner lives on another Server, so it has no `parent`
+    /// here (ADR-0095). It is a Subagent as one with a `parent` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub begun_by: Option<Author>,
+    pub remote_parent: Option<RemoteParent>,
+}
+
+/// What a Serving Server keeps of the Session on a Peer that spawned one of
+/// its Sessions as a remote brokered Subagent (ADR-0095): which Peer owns it,
+/// the spawner and the tree it stands in there, and the ceilings that tree's
+/// own Server set, which this Server holds the Subagent's work to as well as
+/// its own.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RemoteParent {
+    /// The owning Peer, by the key fingerprint its Pairing authenticates:
+    /// the one Peer that may delegate to, follow, move or delete the
+    /// Subagent.
+    pub peer_fingerprint: String,
+    /// The name this Server knows the owning Peer by.
+    pub peer_name: String,
+    /// The Session on the Peer whose Turn spawned the Subagent.
+    pub parent_session_id: SessionId,
+    /// The top-level Session heading the spawner's tree on the Peer.
+    pub root_session_id: SessionId,
+    /// The name of the Agent that delegated, where the Peer gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegator_name: Option<String>,
+    /// How many Sessions stand above the Subagent in its tree on the Peer.
+    pub ancestor_depth: u32,
+    /// The deepest tree the Peer allows.
+    pub origin_max_depth: u32,
+    /// How many brokered Subagents the Peer allows to work at once in one
+    /// tree.
+    pub origin_max_concurrent: u32,
 }
 
 impl Author {
@@ -5891,11 +5934,11 @@ impl Session {
     }
 
     /// Whether this is a Subagent's Session — a child of the Session whose
-    /// Turn spawned it. Every property of being one keys off this single
-    /// reading: excluded from listings and the catalog, refusing Prompts, and
-    /// deleted with its parent.
+    /// Turn spawned it, here or on a Peer. Every property of being one keys
+    /// off this single reading: excluded from listings and the catalog,
+    /// refusing Prompts, and deleted with its parent.
     pub const fn is_subagent(&self) -> bool {
-        self.parent.is_some()
+        self.parent.is_some() || self.remote_parent.is_some()
     }
 }
 
@@ -5921,7 +5964,7 @@ impl Session {
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         }
     }
 }
@@ -6074,13 +6117,6 @@ pub struct SessionSummary {
     /// is, so a listing and an open Session never disagree about it.
     #[serde(default)]
     pub own_cost: Option<CostTotal>,
-    /// The Sessions a Sidekick's Session began on Remotes: each a Subsession
-    /// there, heading its own tree and naming only the Peer it came from,
-    /// which only this Server knows began here — so a reader hiding
-    /// Subsessions finds by this the Sidekick's row to carry each in.
-    /// Empty for every other Session.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub remote_subsessions: Vec<RemoteSession>,
     pub created_at: SessionTimestamp,
     pub updated_at: SessionTimestamp,
 }
@@ -6345,14 +6381,6 @@ pub enum SessionCatalogChange {
         workspace_id: WorkspaceId,
         description: Option<WorkspaceDescription>,
     },
-    /// The Sessions a Sidekick's Session began on Remotes changed — it began
-    /// another there, or one was found no longer held — carried whole. It
-    /// rides the catalog stream because a client hiding Subsessions reads it
-    /// wherever it lists the Sidekick's Session.
-    RemoteSubsessionsChanged {
-        session_id: SessionId,
-        remote_subsessions: Vec<RemoteSession>,
-    },
     /// A change of a kind this build was built without, from a Server newer
     /// than it (ADR-0078), passed over as [`SessionChange::Unknown`] is. No
     /// Server sends one of its own.
@@ -6373,14 +6401,11 @@ pub struct SessionCatalogUpdate {
 /// tree, at any depth, it answers for the same tree, and names its top-level
 /// Session so a client can tell whether two Sessions share one.
 ///
-/// A Sidekick's Session heads a tree answering for everything that Sidekick
-/// has a hand in: beneath its own Subagents stand its Subsessions and every
-/// other Session it has acted on, each with its own Subagents beneath it. A
-/// Subsession's tree is its Sidekick's, so it is answered through a
-/// Subsession too; a Session the Sidekick only acted on heads its own tree,
-/// since several Sidekicks may have acted on it. A Session it has a hand in
-/// on a Remote stands with the Subagents beneath it there, as that Remote
-/// says of them, each named by that Remote as its `origin`.
+/// A Subagent spawned on a Remote stands in the tree with the Subagents
+/// beneath it there, as that Remote says of them, each named by that Remote
+/// as its `origin` (ADR-0095). A peer-owned remote Subagent asked for on the
+/// Server holding it heads a tree of its own there, its `top_level` naming
+/// the Peer that spawned it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SubagentTreeSnapshot {
@@ -6388,14 +6413,8 @@ pub struct SubagentTreeSnapshot {
     pub top_level: SubagentTreeTopLevel,
     /// Every Subagent's Session in the tree, depth-first: each follows the
     /// Session that spawned it, its own descendants follow it, and siblings
-    /// stand in the order they spawned. The top-level Session's own come
-    /// first, then those of each of [`Self::sessions`] in turn.
+    /// stand in the order they spawned.
     pub subagents: Vec<SubagentTreeEntry>,
-    /// Where a Sidekick's Session heads the tree, its Subsessions and every
-    /// other Session it has acted on, the one it acted on most recently
-    /// first; empty for every other tree.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<SubagentTreeSession>,
 }
 
 /// The top-level Session heading a tree.
@@ -6444,11 +6463,11 @@ pub struct SubagentTreeTopLevel {
     /// from a Server that says only that something waits.
     #[serde(default, skip_serializing_if = "Waiting::is_empty")]
     pub waiting: Waiting,
-    /// Whether the top-level Session is a Sidekick's, whose tree answers for
-    /// every Session that Sidekick has a hand in — whether or not it has
-    /// acted on any yet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sidekick: bool,
+    /// The Session on a Peer that spawned the top-level Session, where it is
+    /// a peer-owned remote brokered Subagent heading the part of its tree
+    /// this Server holds (ADR-0095).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_parent: Option<RemoteParent>,
     /// The presented root of the Workspace the top-level Session works in,
     /// which a client names it by as it names any Workspace.
     pub workspace_path: PathBuf,
@@ -6465,105 +6484,6 @@ pub struct SubagentTreeTopLevel {
     pub model: Option<ModelId>,
 }
 
-/// One Session a Sidekick has a hand in, standing beneath the Sidekick's
-/// Session in its tree: a Subsession it began, or another Session it acted
-/// on — sent a Prompt, answered, interrupted, set aside, or brought back.
-/// Reading a Session is no act. It is a top-level Session of its own, so
-/// nothing in it rolls up into the Sidekick's entry, and it stands for as
-/// long as it and the Sidekick's Session both exist, settled or not.
-///
-/// A Session on a Remote — one the Sidekick began or acted on there — names
-/// that Remote as its `origin`, and stands as the Remote last said of it
-/// while the Remote answers; one whose Remote does not answer now stands
-/// `unanswered`, keeping what last said which Session it is and nothing that
-/// would give its work as current.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SubagentTreeSession {
-    pub session_id: SessionId,
-    /// The Remote the Session lives on, by the name the Server heading the
-    /// tree knows it by; absent for a Session of that Server's own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
-    /// The key fingerprint of the Remote `origin` names, as the Server
-    /// heading the tree is paired with it — what an
-    /// [`Activity::Subsession`] row carries beside its `origin`. `origin` is
-    /// that Server's own name, which means nothing to a reader on another
-    /// Server; the key tells such a reader which Server it is, so one with a
-    /// Pairing of its own to it can open the Session there. Absent with
-    /// `origin`; absent beside it only from a Server too old to say it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_fingerprint: Option<String>,
-    /// Whether the Session's Remote does not answer now: its Title and
-    /// Workspace are what the Remote last said, so a reader still knows which
-    /// Session it is — empty where it said nothing since it was kept in view
-    /// — and nothing of its work is given as current: no Model, Marker, time
-    /// or Intervention.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unanswered: bool,
-    /// Whether the Sidekick's act on the Session is not known to have been
-    /// done: carried to its Remote, whose answer never came back whole. It
-    /// stands as one whose Remote does not answer does — by what names it,
-    /// with nothing of its work given as current — until a read of that
-    /// Remote finds the Session, or finds it holds none.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unconfirmed: bool,
-    /// Whether some of the Subagents beneath it are not shown, where it lives
-    /// on a Remote: its tree there holds more, or holds them deeper, than the
-    /// Server heading this tree keeps of one — or that Server follows as many
-    /// Remote trees as it will, and not this one's.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub subagents_unshown: bool,
-    pub title: String,
-    /// Whether the Sidekick heading the tree began this Session: a
-    /// Subsession, whose tree is its Sidekick's, so opening it leaves the
-    /// tree as it stands. A Session the Sidekick only acted on heads a tree
-    /// of its own. Nothing a reader is shown tells the two apart.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub subsession: bool,
-    /// The presented root of the Workspace the Session works in, which a
-    /// client names it by as it names any Workspace.
-    pub workspace_path: PathBuf,
-    /// The Icon Catalog name of that Workspace's Icon, where it has one.
-    #[serde(default)]
-    pub workspace_icon: Option<String>,
-    /// The Provider of the Session's Agent Selection, where it has one.
-    #[serde(default)]
-    pub provider: Option<ProviderId>,
-    /// The Model the Session's Agent Selection names, where it has one.
-    #[serde(default)]
-    pub model: Option<ModelId>,
-    /// The Marker of the Session's work: `Active` while it is Working on a
-    /// Turn of its own or on a Prompt waiting to begin one, and otherwise
-    /// the outcome its latest Turn settled with — passing over a
-    /// Continuation begun only to hold a Subagent's row. `None` for a
-    /// Session that has neither worked nor is working.
-    #[serde(default)]
-    pub status: Option<ActivityStatus>,
-    /// How long its settled Turns worked, summed, as a Subagent's entry
-    /// counts it: what its time counts up from while it works, and the whole
-    /// of it once it settles. `None` where Shaman never learned when its work
-    /// ended.
-    pub worked_ms: Option<u64>,
-    /// When the work it is doing now began, while it works, and `None` once
-    /// it settles.
-    pub working_since: Option<SessionTimestamp>,
-    /// When the Session began Monitoring, and `None` otherwise.
-    #[serde(default)]
-    pub monitoring_since: Option<SessionTimestamp>,
-    /// Whether the Session's own Transcript holds a live Approval or
-    /// Questionnaire. Its Subagents' Interventions are theirs to say.
-    #[serde(default)]
-    pub needs_intervention: bool,
-    /// What waits in the Session's own Transcript, by kind; none from a
-    /// Server that says only that something waits.
-    #[serde(default, skip_serializing_if = "Waiting::is_empty")]
-    pub waiting: Waiting,
-    /// The moment of the Sidekick's latest act on it — beginning it among
-    /// them — by which the tree orders those not working.
-    pub acted_at: SessionTimestamp,
-}
-
 /// One Subagent's Session in a tree. It stands where the Subagent's spawn
 /// left its row in the spawner's Transcript and is named by that row, but its
 /// Marker and time are read from the Subagent's own Session's Turns, never
@@ -6574,27 +6494,33 @@ pub struct SubagentTreeSession {
 pub struct SubagentTreeEntry {
     pub session_id: SessionId,
     /// The Remote the Subagent's Session lives on, by the name the Server
-    /// heading the tree knows it by — beneath a Session of that Remote in a
-    /// Sidekick's tree — and absent for a Session of that Server's own. Its
-    /// spawner lives on the same Server as it.
+    /// heading the tree knows it by: a remote brokered Subagent, or one
+    /// spawned beneath it there. Absent for a Session of that Server's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     /// The key fingerprint of the Remote `origin` names, as the Server
-    /// heading the tree is paired with it, as
-    /// [`SubagentTreeSession::origin_fingerprint`] says it of the Session
-    /// heading the Subagent there. Absent with `origin`.
+    /// heading the tree is paired with it. `origin` is that Server's own
+    /// name, which means nothing to a reader on another Server; the key
+    /// tells such a reader which Server it is, so one with a Pairing of its
+    /// own to it can open the Subagent there. Absent with `origin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_fingerprint: Option<String>,
-    /// Whether, beneath a Remote's Session, what its Remote says of the
-    /// Subagent is not read now — the Remote does not answer, or its tree
-    /// there is not followed — so it stands by what last named it, and
+    /// Whether what its Remote says of the Subagent is not read now — the
+    /// Remote does not answer — so it stands by what last named it, and
     /// nothing of its work is given as current: its Marker, time and
     /// Intervention are the last read, and are not drawn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unanswered: bool,
     /// The Session whose Turn spawned this Subagent: the top-level Session or
-    /// another Subagent's.
+    /// another Subagent's, on the Server `parent_origin` names.
     pub parent_session_id: SessionId,
+    /// The Remote the spawner's Session lives on, by the name the Server
+    /// heading the tree knows it by: present for a Subagent spawned beneath
+    /// a remote brokered Subagent there, and absent where the spawner is a
+    /// Session of that Server's own — a remote brokered Subagent's own
+    /// spawner among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_origin: Option<String>,
     /// Where this Subagent stands among its spawner's Subagents, counting from
     /// zero in the order they spawned. It never changes once assigned.
     pub spawn_order: u32,
@@ -6640,6 +6566,24 @@ pub struct SubagentTreeEntry {
     /// that something waits.
     #[serde(default, skip_serializing_if = "Waiting::is_empty")]
     pub waiting: Waiting,
+    /// The presented root of the Workspace the Subagent works in, on the
+    /// Server it lives on, which a client names it by as it names any
+    /// Workspace.
+    pub workspace_path: PathBuf,
+    /// The Icon Catalog name of that Workspace's Icon, where it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_icon: Option<String>,
+    /// Whether Shaman spawned the Subagent through the Broker, as
+    /// [`Activity::Subagent`]'s `brokered` says it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub brokered: bool,
+    /// The Provider the Subagent runs on, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    /// How many Delegations wait queued for the Subagent's current work to
+    /// end.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_delegations: usize,
 }
 
 /// What waits on the reader in one Session of a tree: none where nothing
@@ -6660,7 +6604,7 @@ macro_rules! waits_in_tree {
         }
     )*};
 }
-waits_in_tree!(SubagentTreeTopLevel, SubagentTreeSession, SubagentTreeEntry);
+waits_in_tree!(SubagentTreeTopLevel, SubagentTreeEntry);
 
 /// One change to a tree after its snapshot. An entry never moves: a spawn
 /// joins its spawner's Subagents last, and nothing else reorders them.
@@ -6668,13 +6612,17 @@ waits_in_tree!(SubagentTreeTopLevel, SubagentTreeSession, SubagentTreeEntry);
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "each change is applied as soon as it arrives, so boxing a spawned entry would only \
+              add an allocation"
+)]
 pub enum SubagentTreeChange {
     /// A Subagent spawned. Its spawner is already in the tree, and the entry
-    /// comes last among that spawner's Subagents. A Subagent beneath a
-    /// Remote's Session that moved is carried whole by this change too,
-    /// replacing the entry held for it by its Origin and identity: the
-    /// changes below that name a Subagent by its identity alone name one of
-    /// the tree's own Server.
+    /// comes last among that spawner's Subagents. A Subagent on a Remote
+    /// that moved is carried whole by this change too, replacing the entry
+    /// held for it by its Origin and identity: the changes below that name a
+    /// Subagent by its identity alone name one of the tree's own Server.
     SubagentSpawned { entry: SubagentTreeEntry },
     /// A Subagent's latest Turn began or Settled — a resume or a Continuation
     /// setting it Working again, or its work settling as completed, failed,
@@ -6746,21 +6694,28 @@ pub enum SubagentTreeChange {
         #[serde(default, skip_serializing_if = "Waiting::is_empty")]
         waiting: Waiting,
     },
-    /// A Session the Sidekick heading the tree has a hand in joined it — the
-    /// Sidekick began it or first acted on it — or one already in it moved:
-    /// acted on again, retitled, regrouped, or its work, its Agent
-    /// Selection's Model or its Interventions changed. Carried whole.
-    SessionChanged { entry: SubagentTreeSession },
-    /// A Session the tree stood beneath its Sidekick left it, and every
-    /// Subagent's Session beneath it with it — on the Remote `origin` names,
-    /// where it lived on one. One deleted leaves for good; one of a Remote
-    /// may join again at once, carried whole with what stands beneath it,
-    /// where what that Remote says of it moved in a way no other change can
-    /// say.
-    SessionLeft {
+    /// A Subagent left the tree, and every Subagent's Session beneath it
+    /// with it — on the Remote `origin` names, where it lived on one: its
+    /// Pairing ended, it was deleted there, or a Session spawned beneath a
+    /// remote brokered Subagent is no longer held there.
+    SubagentRemoved {
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
+    },
+    /// How many Delegations wait queued for a Subagent's current work to end
+    /// changed, carried whole.
+    SubagentQueuedDelegationsChanged {
+        session_id: SessionId,
+        queued_delegations: usize,
+    },
+    /// A Subagent moved to another Workspace, or its Workspace's Icon
+    /// changed: where it works now, carried whole.
+    SubagentWorkspaceChanged {
+        session_id: SessionId,
+        workspace_path: PathBuf,
+        #[serde(default)]
+        workspace_icon: Option<String>,
     },
     /// The top-level Session was deleted, and every Session in its tree with
     /// it. It is the stream's last word: nothing follows it, and asking for
@@ -6867,48 +6822,63 @@ impl SubagentTreeSnapshot {
                     entry.waiting = waiting;
                 }
             }
-            SubagentTreeChange::SessionChanged { entry } => {
-                match self
-                    .sessions
-                    .iter_mut()
-                    .find(|held| held.session_id == entry.session_id && held.origin == entry.origin)
-                {
-                    Some(held) => *held = entry,
-                    None => self.sessions.push(entry),
+            SubagentTreeChange::SubagentRemoved { session_id, origin } => {
+                self.remove_subagent(origin.as_deref(), session_id);
+            }
+            SubagentTreeChange::SubagentQueuedDelegationsChanged {
+                session_id,
+                queued_delegations,
+            } => {
+                if let Some(entry) = self.subagent_mut(None, session_id) {
+                    entry.queued_delegations = queued_delegations;
                 }
             }
-            // The Session leaves with every Subagent beneath it, which lives
-            // on the same Server as it.
-            SubagentTreeChange::SessionLeft { session_id, origin } => {
-                self.sessions
-                    .retain(|held| held.session_id != session_id || held.origin != origin);
-                let parents = self
-                    .subagents
-                    .iter()
-                    .filter(|entry| entry.origin == origin)
-                    .map(|entry| (entry.session_id, entry.parent_session_id))
-                    .collect::<HashMap<_, _>>();
-                self.subagents.retain(|entry| {
-                    if entry.origin != origin {
-                        return true;
-                    }
-                    let mut at = entry.session_id;
-                    // A Subagent cannot be its own ancestor, so a walk longer
-                    // than the tree is one round a cycle, and ends there.
-                    for _ in 0..=parents.len() {
-                        match parents.get(&at) {
-                            Some(parent) if *parent == session_id => return false,
-                            Some(parent) => at = *parent,
-                            None => break,
-                        }
-                    }
-                    true
-                });
+            SubagentTreeChange::SubagentWorkspaceChanged {
+                session_id,
+                workspace_path,
+                workspace_icon,
+            } => {
+                if let Some(entry) = self.subagent_mut(None, session_id) {
+                    entry.workspace_path = workspace_path;
+                    entry.workspace_icon = workspace_icon;
+                }
             }
             // Nothing follows the tree's last word, and a change this build
             // does not know moves nothing it holds.
             SubagentTreeChange::TreeDeleted | SubagentTreeChange::Unknown => {}
         }
+    }
+
+    /// Removes the entry of the Subagent `session_id` on the Remote `origin`
+    /// names, or on the tree's own Server where it names none, and every
+    /// entry beneath it.
+    fn remove_subagent(&mut self, origin: Option<&str>, session_id: SessionId) {
+        let removed = (origin.map(str::to_owned), session_id);
+        let parents = self
+            .subagents
+            .iter()
+            .map(|entry| {
+                (
+                    (entry.origin.clone(), entry.session_id),
+                    (entry.parent_origin.clone(), entry.parent_session_id),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        self.subagents.retain(|entry| {
+            let mut at = (entry.origin.clone(), entry.session_id);
+            // A Subagent cannot be its own ancestor, so a walk longer than
+            // the tree is one round a cycle, and ends there.
+            for _ in 0..=parents.len() {
+                if at == removed {
+                    return false;
+                }
+                match parents.get(&at) {
+                    Some(parent) => at = parent.clone(),
+                    None => break,
+                }
+            }
+            true
+        });
     }
 
     /// The entry of the Subagent `session_id` on the Remote `origin` names,
@@ -7715,6 +7685,19 @@ pub struct SubagentInterventions {
     pub submitting_questionnaires: Vec<QuestionnaireId>,
     pub pending_approvals: Vec<ApprovalId>,
     pub submitting_approvals: Vec<ApprovalId>,
+    /// The Remote the descendant `session_id` lives on, by the name the
+    /// Server saying this knows it by; absent for one of that Server's own
+    /// (ADR-0095).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The key fingerprint of the Remote `origin` names, as that Server is
+    /// paired with it. Absent with `origin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_fingerprint: Option<String>,
+    /// The Remote the immediate child `via_session_id` lives on, where it is
+    /// a remote brokered Subagent; absent for one of that Server's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_origin: Option<String>,
 }
 
 impl SubagentInterventions {
@@ -7828,6 +7811,12 @@ pub struct SessionSnapshot {
     /// never stored.
     #[serde(default)]
     pub current_model: Option<WorkingModel>,
+    /// How many Delegations wait queued for the Session's current work to
+    /// end, where it is a brokered Subagent sent them with
+    /// `delivery: "queue"`; never stored, since the queue does not outlive
+    /// the Server holding it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_delegations: usize,
 }
 
 impl SessionSnapshot {
@@ -8362,12 +8351,6 @@ pub enum SessionChange {
         activity_id: ActivityId,
         after_tokens: u64,
     },
-    /// A Subsession's row naming it by the Title its Session has since
-    /// taken.
-    SubsessionTitleChanged {
-        activity_id: ActivityId,
-        title: String,
-    },
     TurnStatusChanged {
         turn_id: TurnId,
         status: TurnStatus,
@@ -8378,6 +8361,12 @@ pub enum SessionChange {
     },
     SessionStatusChanged {
         status: SessionStatus,
+    },
+    /// How many Delegations wait queued for the Session's current work to
+    /// end changed: one was queued, began its Turn, or was dropped. Carried
+    /// whole.
+    QueuedDelegationsChanged {
+        queued_delegations: usize,
     },
     /// A change of a kind this build was built without, from a Server newer
     /// than it (ADR-0078). It moves nothing a reader holds and is passed
@@ -9097,18 +9086,10 @@ impl Health {
         self
     }
 
-    /// Whether this Server says the Agent a new Session would get, so that
-    /// [`Health::new_session_agent_selection`] being none means a Session
-    /// begun now would get none; a Server older than that says nothing of it.
-    pub fn says_new_session_agent_selection(&self) -> bool {
-        self.protocol_version >= NEW_SESSION_AGENT_SELECTION_SINCE
-    }
-
     /// The Agent a Session begun with none would get, as this Server says
-    /// it, telling a Server that says none from one too old to say.
+    /// it.
     pub fn new_session_agent(&self) -> NewSessionAgent {
         match &self.new_session_agent_selection {
-            _ if !self.says_new_session_agent_selection() => NewSessionAgent::NotSaid,
             None => NewSessionAgent::NoAgent,
             Some(selection) => NewSessionAgent::Agent(selection.clone()),
         }
@@ -9119,8 +9100,6 @@ impl Health {
 /// says it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NewSessionAgent {
-    /// The Server is one too old to say.
-    NotSaid,
     /// A Session begun now would get none: no Provider can serve, or the
     /// Model Catalog is not known yet.
     NoAgent,
@@ -9153,8 +9132,7 @@ struct HealthWire {
     build_identity: String,
     #[serde(default)]
     landing_agent_selection: Option<AgentSelection>,
-    /// Sent by every Server since [`NEW_SESSION_AGENT_SELECTION_SINCE`],
-    /// null where no Provider can serve.
+    /// Null where no Provider can serve.
     #[serde(default)]
     new_session_agent_selection: Option<AgentSelection>,
     onboarded: bool,
@@ -9382,14 +9360,4 @@ pub struct WorkspaceIconChanged {
 pub struct WorkspaceDescriptionChanged {
     pub workspace_id: WorkspaceId,
     pub description: Option<WorkspaceDescription>,
-}
-
-/// The Sessions a Sidekick's Session began on Remotes, as they now stand,
-/// carried to a client that may be listing that Session without having it
-/// open.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SessionRemoteSubsessionsChanged {
-    pub session_id: SessionId,
-    pub remote_subsessions: Vec<RemoteSession>,
 }

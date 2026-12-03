@@ -10,12 +10,12 @@ use std::collections::HashMap;
 
 use shaman_protocol::{
     AcpPermissions, AgentSelection, ApprovalPosture, ClaudePermissionMode, CodexApprovalPolicy,
-    CodexSandboxMode, CopilotPermissions, EffectiveSettings, Health, ModelAvailability,
-    ModelCatalog, ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId,
-    ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice,
-    ModelPriceCategory, ModelPriceTier, NEW_SESSION_APPROVAL_POSTURE_SINCE, Outlook,
-    ProviderCapabilities, ProviderCatalogStatus, ProviderId, ProviderKind, ProviderModelCatalog,
-    ProviderUnavailability, SessionApprovalPosture, UpdateApprovalPostureRequest, actual_model_row,
+    CodexSandboxMode, CopilotPermissions, EffectiveSettings, ModelAvailability, ModelCatalog,
+    ModelDescriptor, ModelDetails, ModelId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
+    ModelOptionRole, ModelOptionSelection, ModelOptionValue, ModelPrice, ModelPriceCategory,
+    ModelPriceTier, Outlook, ProviderCapabilities, ProviderCatalogStatus, ProviderId, ProviderKind,
+    ProviderModelCatalog, ProviderUnavailability, SessionApprovalPosture,
+    UpdateApprovalPostureRequest, actual_model_row,
     settings::{SCHEMA, SettingChoice, keys as setting_keys},
 };
 
@@ -90,20 +90,15 @@ pub fn in_picker_order(options: &[ModelOptionDescriptor]) -> Vec<&ModelOptionDes
     ordered
 }
 
-/// Whether the Provider a catalog lists, as `provider` of `kind` whose
-/// Server gives it `approval_posture`, has an Approval Posture: one its Server
+/// Whether the Provider a catalog lists, of `kind`, whose Server gives it
+/// `approval_posture`, has an Approval Posture: one its Server
 /// gives a posture, or any ACP Provider, every one of which takes Shaman's own
-/// (ADR-0093). A catalog naming no kind is from a Server older than ACP
-/// Providers, whose Native Providers have one where this build's Settings
-/// schema gives them one.
+/// (ADR-0093).
 fn has_approval_posture(
-    provider: &ProviderId,
     kind: Option<ProviderKind>,
     approval_posture: Option<&ApprovalPosture>,
 ) -> bool {
-    approval_posture.is_some()
-        || kind == Some(ProviderKind::Acp)
-        || (kind.is_none() && native_provider_has_approval_posture(provider))
+    approval_posture.is_some() || kind == Some(ProviderKind::Acp)
 }
 
 /// Whether the Native Provider `provider` has an Approval Posture in this
@@ -116,20 +111,6 @@ fn native_provider_has_approval_posture(provider: &ProviderId) -> bool {
             &EffectiveSettings::default(),
         )
         .is_some()
-}
-
-/// Reading shown when a Remote is too old to report its Provider's Setting
-/// posture on its Model Catalog: names the Remote as deciding, with no value.
-pub fn remote_setting_decides(remote: &str) -> String {
-    format!("{remote}'s setting decides")
-}
-
-/// Notice shown in the Model Picker on the Landing (and on the composer line
-/// when cycling) when a Remote does not know an Approval Posture on a new
-/// Session: names the Remote as the side to update (never saying "version" or
-/// "floor", ADR-0078).
-pub fn remote_new_session_posture_update_notice(remote: &str) -> String {
-    format!("Update Shaman on {remote} to choose a posture for a new session.")
 }
 
 /// One catalog listing request issued by the Model Picker for a specific Outlook.
@@ -193,12 +174,10 @@ pub struct ProviderModels {
     pub models: Vec<ModelDescriptor>,
     pub status: ProviderCatalogStatus,
     pub approval_posture: Option<ApprovalPosture>,
-    /// Which kind of Provider this is; none from a Server older than ACP
-    /// Providers, every Provider of which is Native.
+    /// Which kind of Provider this is, as its catalog says it.
     pub kind: Option<ProviderKind>,
-    /// What this Provider can do, as its runtime declares it; none from a
-    /// Server older than ACP Providers, whose Native Providers declared what
-    /// [`floor_capabilities`] says.
+    /// What this Provider can do, as its runtime declares it; where its
+    /// catalog says nothing, [`floor_capabilities`] stands in.
     pub capabilities: Option<ProviderCapabilities>,
 }
 
@@ -206,7 +185,7 @@ impl ProviderModels {
     /// Whether this Provider has an Approval Posture, as
     /// [`has_approval_posture`] judges its catalog.
     pub fn has_approval_posture(&self) -> bool {
-        has_approval_posture(&self.provider, self.kind, self.approval_posture.as_ref())
+        has_approval_posture(self.kind, self.approval_posture.as_ref())
     }
 }
 
@@ -354,14 +333,8 @@ pub struct PostureDimensionGroup {
 /// The complete Approval Posture section projected for the open Model Picker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostureSection {
-    /// Whether posture rows accept input (open Session: true; Landing: true
-    /// unless the Outlook's Remote does not know a posture on a new Session).
-    pub editable: bool,
     pub groups: Vec<PostureDimensionGroup>,
     pub unknown_notice: Option<&'static str>,
-    /// Notice naming the Remote to update when on the Landing toward a Remote
-    /// that does not know an Approval Posture on a new Session.
-    pub remote_update_notice: Option<String>,
 }
 
 /// One choice inside a Model Option row in the Model Picker.
@@ -469,8 +442,6 @@ pub struct ModelPicker {
     request_sequence: u64,
     active_request: Option<ModelListRequest>,
     cached_providers: HashMap<Outlook, Vec<ProviderModels>>,
-    /// Protocol versions last reported by each Origin's `Health`, when heard.
-    server_protocol_versions: HashMap<Outlook, u32>,
     catalog_revision: u64,
     providers: Vec<ProviderModels>,
     provider_scope: Option<ProviderId>,
@@ -560,7 +531,6 @@ impl ModelPicker {
             active.rename_origins(renames);
         }
         renames.rekey_origin_map(&mut self.cached_providers);
-        renames.rekey_origin_map(&mut self.server_protocol_versions);
         for presentation in &mut self.selection_presentations {
             renames.apply_origin(&mut presentation.outlook);
         }
@@ -568,17 +538,8 @@ impl ModelPicker {
 
     pub fn forget_origin(&mut self, outlook: &Outlook) {
         self.cached_providers.remove(outlook);
-        self.server_protocol_versions.remove(outlook);
         self.selection_presentations
             .retain(|presentation| &presentation.outlook != outlook);
-    }
-
-    /// Notes the protocol version reported by `origin`'s `Health`, used to tell
-    /// whether a Remote supports choosing an Approval Posture on a new Session
-    /// before or alongside its Model Catalog.
-    pub fn note_server_health(&mut self, origin: &Outlook, health: &Health) {
-        self.server_protocol_versions
-            .insert(origin.clone(), health.identity.protocol_version);
     }
 
     /// Takes in a catalog pushed unasked by `outlook`'s Server.
@@ -1059,15 +1020,9 @@ impl ModelPicker {
                 .as_ref()
                 .is_some_and(|posture| !posture.is_known())
         };
-        let remote_lacks_new_session =
-            !self.in_open_session && self.remote_lacks_new_session_posture(&provider);
         let setting_posture = self.effective_setting_posture(&provider, settings);
         let setting_words_fallback = if setting_posture.is_none() {
-            if let Some(remote) = self.outlook.remote_name()
-                && self.remote_too_old_for_setting_posture(&provider)
-            {
-                Some(remote_setting_decides(remote))
-            } else if self
+            if self
                 .catalog_setting_posture(&provider)
                 .is_some_and(|posture| !posture.is_known())
             {
@@ -1078,18 +1033,15 @@ impl ModelPicker {
         } else {
             None
         };
-        let staged = if remote_lacks_new_session {
-            PendingPosture::FollowSetting
-        } else {
-            self.staged_postures
-                .get(&provider)
-                .cloned()
-                .unwrap_or(if session_unknown {
-                    PendingPosture::KeepUnknown
-                } else {
-                    PendingPosture::FollowSetting
-                })
-        };
+        let staged = self
+            .staged_postures
+            .get(&provider)
+            .cloned()
+            .unwrap_or(if session_unknown {
+                PendingPosture::KeepUnknown
+            } else {
+                PendingPosture::FollowSetting
+            });
         let marks = PostureMarks {
             staged: &staged,
             hidden: session_unknown && staged == PendingPosture::KeepUnknown,
@@ -1109,18 +1061,9 @@ impl ModelPicker {
         if groups.is_empty() && !session_unknown {
             return None;
         }
-        let remote_update_notice = remote_lacks_new_session
-            .then(|| {
-                self.outlook
-                    .remote_name()
-                    .map(remote_new_session_posture_update_notice)
-            })
-            .flatten();
         Some(PostureSection {
-            editable: self.in_open_session || !remote_lacks_new_session,
             groups,
             unknown_notice: session_unknown.then_some(UNKNOWN_POSTURE_UPDATE_NOTICE),
-            remote_update_notice,
         })
     }
 
@@ -1131,9 +1074,6 @@ impl ModelPicker {
             return false;
         }
         let provider = posture.provider();
-        if !self.in_open_session && self.remote_lacks_new_session_posture(&provider) {
-            return false;
-        }
         self.staged_postures
             .insert(provider, PendingPosture::Override(posture));
         true
@@ -1145,9 +1085,6 @@ impl ModelPicker {
         let Some(provider) = self.active_posture_provider() else {
             return false;
         };
-        if !self.in_open_session && self.remote_lacks_new_session_posture(&provider) {
-            return false;
-        }
         self.staged_postures
             .insert(provider, PendingPosture::FollowSetting);
         true
@@ -1164,9 +1101,6 @@ impl ModelPicker {
         let Some(section) = self.posture_section(settings) else {
             return false;
         };
-        if !section.editable {
-            return false;
-        }
         let Some(group) = section.groups.get(group_index) else {
             return false;
         };
@@ -1300,12 +1234,6 @@ impl ModelPicker {
         {
             return None;
         }
-        if self.remote_lacks_new_session_posture(&provider) {
-            return self
-                .opened_landing_posture
-                .is_some()
-                .then_some(LandingPostureChange::FollowSetting);
-        }
         let staged = self
             .staged_postures
             .get(&provider)
@@ -1367,8 +1295,8 @@ impl ModelPicker {
     }
 
     /// What `provider` on `origin` can do, as that Origin's catalog declares
-    /// it, or as [`floor_capabilities`] says where its catalog names none: one
-    /// from a Server older than ACP Providers, or none in hand yet.
+    /// it, or as [`floor_capabilities`] says where no catalog in hand names
+    /// it yet.
     pub fn capabilities_on(&self, origin: &Outlook, provider: &ProviderId) -> ProviderCapabilities {
         self.listed_on(origin, provider)
             .and_then(|catalog| catalog.capabilities.clone())
@@ -1450,41 +1378,6 @@ impl ModelPicker {
         )
         .as_ref()
         .and_then(PostureShape::of)
-    }
-
-    /// Whether the current Outlook is a Remote known not to support choosing an
-    /// Approval Posture on a new Session (`NEW_SESSION_APPROVAL_POSTURE_SINCE`).
-    pub fn remote_lacks_new_session_posture(&self, provider: &ProviderId) -> bool {
-        if self.outlook == Outlook::Local {
-            return false;
-        }
-        if self
-            .server_protocol_versions
-            .get(&self.outlook)
-            .is_some_and(|&version| version < NEW_SESSION_APPROVAL_POSTURE_SINCE)
-        {
-            return true;
-        }
-        // An ACP Provider's catalog may lack a posture on a Server new enough
-        // to host it, so only a Native Provider's missing one says the Remote
-        // is too old.
-        self.listed_provider(provider).is_some_and(|catalog| {
-            catalog.approval_posture.is_none()
-                && catalog.kind != Some(ProviderKind::Acp)
-                && native_provider_has_approval_posture(&catalog.provider)
-        })
-    }
-
-    /// Whether the current Outlook is a Remote too old to report `provider`'s
-    /// Setting posture on its Model Catalog.
-    pub fn remote_too_old_for_setting_posture(&self, provider: &ProviderId) -> bool {
-        if self.outlook == Outlook::Local {
-            return false;
-        }
-        if self.catalog_setting_posture(provider).is_some() {
-            return false;
-        }
-        self.remote_lacks_new_session_posture(provider)
     }
 
     // ---- Catalog lookup & readings ----

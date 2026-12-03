@@ -1452,6 +1452,9 @@ fn a_subagent_intervention_notice_is_held_while_its_remote_is_unreachable_and_re
             shaman::protocol::ApprovalId::new(),
         ],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     application
         .handle_event(ApplicationEvent::Session(
@@ -1674,6 +1677,9 @@ fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unr
         brokered: false,
         delegated_at: None,
         model: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     crate::tui_rendering::support::add_activity(&mut snapshot, subagent_activity);
     snapshot.subagent_interventions = vec![shaman::protocol::SubagentInterventions {
@@ -1684,6 +1690,9 @@ fn subagent_picker_holds_intervention_suffixes_and_subagent_open_waits_while_unr
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![shaman::protocol::ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     application
         .handle_event(ApplicationEvent::Session(

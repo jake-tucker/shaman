@@ -4,17 +4,14 @@
 //! where an Unreachable Remote's row would stand, and the Pairing is kept, so
 //! updating that side heals it; a Server merely newer is worked with as ever;
 //! a Server hosting an ACP Provider is worked with as its catalog says, and
-//! answers a Peer older than ACP Providers, which reads none of that, by
-//! refusing what that Provider does not take; and "This device" shows the
-//! protocol the core states. What an older side reads of such a catalog is
-//! held in `shaman-pairing-wire`'s `across_acp_providers`.
+//! answers a Peer at the floor by refusing what that Provider does not take;
+//! and "This device" shows the protocol the core states.
 
 mod support;
 
 use shaman::{
     protocol::{
-        ACP_PROVIDERS_SINCE, Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PromptDelivery,
-        PromptStatus, SessionId, Way,
+        Activity, PROTOCOL_FLOOR, PROTOCOL_VERSION, PromptDelivery, PromptStatus, SessionId, Way,
     },
     provider::{ProviderActivityId, ProviderEvent},
     server::PairingProtocol,
@@ -632,72 +629,67 @@ async fn a_turn_on_an_acp_provider_that_takes_no_steer_has_sends_queued_behind_i
     server.shutdown().await;
 }
 
-/// A Peer older than ACP Providers offers to steer every Provider's Turn, as
-/// no catalog it reads says otherwise. A steer it sends to a Turn on an ACP
-/// Provider that takes none is never handed to that Provider: it waits,
-/// refused, with nothing saying anything went wrong, as a steer reaching a
-/// Turn that ended first does (ADR-0087), and the Pairing stands.
+/// A steer a Peer at the floor sends to a Turn on an ACP Provider that takes
+/// none is never handed to that Provider: it waits, refused, with nothing
+/// saying anything went wrong, as a steer reaching a Turn that ended first
+/// does (ADR-0087), and the Pairing stands.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_peers_steer_to_an_acp_providers_working_turn_is_refused_without_a_word() {
+async fn a_peers_steer_to_an_acp_providers_working_turn_is_refused_without_a_word() {
     let holder = tempfile::tempdir().expect("make the Workspaces' directory");
     let (host, session) = working_on_an_acp_provider("thin-compat-acp-host", &holder).await;
-    for (version, channel) in [
-        (ACP_PROVIDERS_SINCE - 1, "thin-compat-acp-peer-before"),
-        (PROTOCOL_FLOOR, "thin-compat-acp-peer-floor"),
-    ] {
-        let peer = ServingServer::start(channel).await;
-        peer.pair_with(&host, "desk").await;
-        let peer = peer
-            .restarted_speaking(PairingProtocol {
-                version,
-                floor: PROTOCOL_FLOOR,
-            })
-            .await;
-
-        let text = format!("Steer from a Peer at {version}");
-        let steer = peer.steer_on("desk", session, &text).await;
-        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let snapshot = host.read(session).await;
-                if let Some(prompt) = snapshot
-                    .prompts
-                    .iter()
-                    .find(|prompt| prompt.id == steer && prompt.refused_in.is_some())
-                {
-                    return (prompt.clone(), snapshot);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+    let (version, channel) = (PROTOCOL_FLOOR, "thin-compat-acp-peer-floor");
+    let peer = ServingServer::start(channel).await;
+    peer.pair_with(&host, "desk").await;
+    let peer = peer
+        .restarted_speaking(PairingProtocol {
+            version,
+            floor: PROTOCOL_FLOOR,
         })
         .await;
-        let Ok((prompt, snapshot)) = refused else {
-            panic!("the steer from a Peer at {version} is never refused");
-        };
-        assert_eq!(prompt.text, text);
-        assert_eq!(prompt.delivery, PromptDelivery::Steer, "{version}");
-        assert_eq!(
-            prompt.status,
-            PromptStatus::Pending,
-            "it is held, waiting, from a Peer at {version}"
-        );
-        assert!(
-            !snapshot
-                .activities
-                .iter()
-                .any(|activity| matches!(activity, Activity::Error { .. })),
-            "nothing went wrong, so no Error stands, from a Peer at {version}"
-        );
-        assert!(
-            snapshot.working_since().is_some(),
-            "the Turn works on, from a Peer at {version}"
-        );
-        assert!(
-            host.peers().await.iter().all(|peer| !peer.behind),
-            "the Pairing stands, a Peer at {version} being no side to update"
-        );
 
-        peer.shutdown().await;
-    }
+    let text = format!("Steer from a Peer at {version}");
+    let steer = peer.steer_on("desk", session, &text).await;
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let snapshot = host.read(session).await;
+            if let Some(prompt) = snapshot
+                .prompts
+                .iter()
+                .find(|prompt| prompt.id == steer && prompt.refused_in.is_some())
+            {
+                return (prompt.clone(), snapshot);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok((prompt, snapshot)) = refused else {
+        panic!("the steer from a Peer at {version} is never refused");
+    };
+    assert_eq!(prompt.text, text);
+    assert_eq!(prompt.delivery, PromptDelivery::Steer, "{version}");
+    assert_eq!(
+        prompt.status,
+        PromptStatus::Pending,
+        "it is held, waiting, from a Peer at {version}"
+    );
+    assert!(
+        !snapshot
+            .activities
+            .iter()
+            .any(|activity| matches!(activity, Activity::Error { .. })),
+        "nothing went wrong, so no Error stands, from a Peer at {version}"
+    );
+    assert!(
+        snapshot.working_since().is_some(),
+        "the Turn works on, from a Peer at {version}"
+    );
+    assert!(
+        host.peers().await.iter().all(|peer| !peer.behind),
+        "the Pairing stands, a Peer at {version} being no side to update"
+    );
+
+    peer.shutdown().await;
 
     host.shutdown().await;
 }

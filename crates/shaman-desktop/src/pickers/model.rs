@@ -1120,7 +1120,7 @@ fn posture_section_view(
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
-    let editable = section.editable && !target_unreachable;
+    let editable = !target_unreachable;
     let mut container = col()
         .key("model-picker-posture")
         .w_full()
@@ -1165,20 +1165,6 @@ fn posture_section_view(
             row().w_full().pt(6.0).px(8.0).child(
                 text(notice)
                     .key("model-picker-posture-unknown-notice")
-                    .font(kit.ty.small)
-                    .color(c.warning.fg)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-        );
-    }
-
-    if let Some(notice) = &section.remote_update_notice {
-        container = container.child(
-            row().w_full().pt(6.0).px(8.0).child(
-                text(notice.clone())
-                    .key("model-picker-posture-remote-update-notice")
                     .font(kit.ty.small)
                     .color(c.warning.fg)
                     .wrap()

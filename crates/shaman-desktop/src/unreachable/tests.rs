@@ -467,7 +467,6 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
                     top_level: fixtures::tree_top_level(
                         &parent,
                         "Parent session",
-                        false,
                         Some("claude"),
                         Some(ActivityStatus::Active),
                     ),
@@ -480,7 +479,6 @@ fn queued_cards_subagent_stops_row_menu_settle_and_slash_commands_are_disabled_o
                         ActivityStatus::Active,
                         Some("claude-sonnet-4-6"),
                     )],
-                    sessions: Vec::new(),
                 },
             );
             w.queue.hovered = Some(queued_id);

@@ -1712,7 +1712,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             title: title.to_owned(),
             title_pending: false,
@@ -1721,7 +1721,6 @@ mod tests {
             standing_inputs: Default::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1),
             updated_at: SessionTimestamp(updated_at),
         }))

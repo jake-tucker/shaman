@@ -53,9 +53,6 @@ pub mod activity {
     pub const QUESTIONNAIRE: char = '\u{eb32}';
     /// `nf-cod-hubot`: a Subagent.
     pub const SUBAGENT: char = '\u{eb08}';
-    /// `nf-cod-link_external`: a Subsession, the way out into a Session of
-    /// its own.
-    pub const SUBSESSION: char = '\u{eb14}';
     /// `nf-cod-info`: a Status.
     pub const STATUS: char = '\u{ea74}';
     /// `nf-cod-error`: an Error.
@@ -219,7 +216,6 @@ mod tests {
             ("cod-shield", activity::APPROVAL),
             ("cod-question", activity::QUESTIONNAIRE),
             ("cod-hubot", activity::SUBAGENT),
-            ("cod-link_external", activity::SUBSESSION),
             ("cod-info", activity::STATUS),
             ("cod-error", activity::ERROR),
             ("cod-eye", activity::WATCH_OUTCOME),

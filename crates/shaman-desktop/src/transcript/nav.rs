@@ -10,7 +10,7 @@
 //! - `Home` and `End` jump to the first and last navigable rows of the Transcript, mounting them.
 //! - `PageUp` and `PageDown` page the Transcript viewport.
 //! - `Return` or `Space` does what a pointer press on that row does (toggles a Turn Fold, Group,
-//!   or Activity; opens a pending Approval or Questionnaire; opens a Subagent or Subsession;
+//!   or Activity; opens a pending Approval or Questionnaire; opens a Subagent;
 //!   opens a Message or Prompt picture in the viewer; or opens the Subagent Picker on the Working
 //!   Indicator when Subagents are working).
 //! - `Esc` returns the keys to the composer (handled in `crate::chords::handle_escape`).
@@ -322,22 +322,6 @@ fn action_for_activity(window: &Window, activity: &Activity) -> TranscriptRowAct
             .reference()
             .map(|open| SessionReference::new(open.origin.clone(), *session_id))
             .map_or(TranscriptRowAction::None, TranscriptRowAction::OpenSession);
-    }
-    if let Activity::Subsession {
-        session_id, origin, ..
-    } = activity
-    {
-        let target = model.open().reference().and_then(|open| match origin {
-            None => Some(SessionReference::new(open.origin.clone(), *session_id)),
-            Some(remote) if open.origin == shaman_protocol::Outlook::Local => {
-                Some(SessionReference::new(
-                    shaman_protocol::Outlook::Remote(remote.clone()),
-                    *session_id,
-                ))
-            }
-            Some(_) => None,
-        });
-        return target.map_or(TranscriptRowAction::None, TranscriptRowAction::OpenSession);
     }
     if let Activity::Approval { approval, .. } = activity
         && model

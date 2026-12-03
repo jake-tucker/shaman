@@ -14,11 +14,11 @@ use crate::another_release::AnotherRelease;
 
 use shaman_protocol::{
     CheckoutStateChanged, Health, ModelCatalog, ServerShutdown, SessionCatalogSnapshot,
-    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
-    SessionRemoteSubsessionsChanged, SessionSettlementChanged, SessionSnapshot,
-    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged, SessionUpdate,
-    SessionUsageChanged, SessionWorkingChanged, SettingsSnapshot, SkillCatalog, SubagentTreeChange,
-    SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged, WorkspaceIconChanged,
+    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged, SessionSettlementChanged,
+    SessionSnapshot, SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
+    SessionUpdate, SessionUsageChanged, SessionWorkingChanged, SettingsSnapshot, SkillCatalog,
+    SubagentTreeChange, SubagentTreeSnapshot, UnreachableReason, WorkspaceDescriptionChanged,
+    WorkspaceIconChanged,
 };
 
 #[cfg(test)]
@@ -223,9 +223,6 @@ pub enum ManagedEvent {
     /// catalog: it belongs to the Origin whose stream carried it, and only
     /// that Origin's rows may take it.
     WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
-    /// The Sessions a Sidekick's Session began on Remotes changed, as a Server
-    /// may still say. No Client presents them, so it moves nothing.
-    SessionRemoteSubsessionsChanged(SessionRemoteSubsessionsChanged),
     SessionCatalogReconciled(SessionCatalogSnapshot),
     /// The Server's catalog sent a change of a kind this build does not
     /// know, being newer than it, and it was passed over (ADR-0078).

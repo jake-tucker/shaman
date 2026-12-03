@@ -899,6 +899,9 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
         brokered: false,
         duration_ms: Some(65_000),
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     let row = row(&subagent, &workspace(), REMOTE, &UNCATALOGUED);
     assert_eq!(row.glyph, glyph(shaman_icons::activity::SUBAGENT));
@@ -928,6 +931,9 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
         brokered: false,
         duration_ms: Some(3_000),
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     });
     assert_eq!(completed.trailing.as_deref(), Some("3s"));
     assert_eq!(completed.line, None);
@@ -942,6 +948,9 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
         brokered: true,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     });
     assert_eq!(
         (working.tone, working.trailing),
@@ -984,6 +993,9 @@ fn a_subagents_row_says_in_orange_that_it_needs_the_reader_where_an_intervention
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     let (explorer, writer, tester) = (subagent("Explorer"), subagent("Writer"), subagent("Tester"));
     let session = |activity: &Activity| match activity {
@@ -1003,6 +1015,9 @@ fn a_subagents_row_says_in_orange_that_it_needs_the_reader_where_an_intervention
                 .map(|_| shaman_protocol::ApprovalId::new())
                 .collect(),
             submitting_approvals: Vec::new(),
+            origin: None,
+            origin_fingerprint: None,
+            via_origin: None,
         }
     };
     built.snapshot.subagent_interventions = vec![
@@ -1044,115 +1059,6 @@ fn a_subagents_row_says_in_orange_that_it_needs_the_reader_where_an_intervention
 
 fn row_of_activity(activity: Activity) -> WorkRow {
     row(&activity, &workspace(), REMOTE, &UNCATALOGUED)
-}
-
-#[test]
-fn a_subsession_names_its_title_what_it_was_asked_and_where_it_was_begun() {
-    let subsession = Activity::Subsession {
-        id: ActivityId::new(),
-        turn_id: TurnId::new(),
-        session_id: SessionId::new(),
-        origin: Some("homelab".to_owned()),
-        origin_fingerprint: Some("homelab-key".to_owned()),
-        title: "Rotate the relay certs".to_owned(),
-        prompt: "Rotate the relay's certificates before Friday".to_owned(),
-    };
-    let row = row(&subsession, &workspace(), REMOTE, &UNCATALOGUED);
-    assert_eq!(row.glyph, glyph(shaman_icons::activity::SUBSESSION));
-    assert_eq!(row.title, "Rotate the relay certs");
-    assert_eq!(
-        row.line.as_deref(),
-        Some("Rotate the relay's certificates before Friday")
-    );
-    assert_eq!(row.trailing.as_deref(), Some("homelab"));
-    let detail = detail(&subsession, &workspace(), &UNCATALOGUED);
-    assert_eq!(detail.title, "Subsession");
-    assert_eq!(
-        facts(&detail),
-        [
-            ("Title", "Rotate the relay certs", BodyStyle::Prose),
-            ("On", "homelab", BodyStyle::Prose),
-        ]
-    );
-}
-
-#[test]
-fn a_subsessions_row_opens_it_where_this_phone_holds_its_server_and_says_why_not_where_it_does_not()
-{
-    let mut built = Built::new();
-    let turn = built.turn(TurnStatus::Completed, Some(4_000));
-    let subsession = |origin: Option<(&str, &str)>, title: &str| Activity::Subsession {
-        id: ActivityId::new(),
-        turn_id: turn,
-        session_id: SessionId::new(),
-        origin: origin.map(|(name, _)| name.to_owned()),
-        origin_fingerprint: origin.map(|(_, key)| key.to_owned()),
-        title: title.to_owned(),
-        prompt: format!("{title}, please."),
-    };
-    let here = subsession(None, "Tidy the docs");
-    let held = subsession(Some(("build", "lab-key")), "Write the parser");
-    let unheld = subsession(Some(("attic", "attic-key")), "Fix the lights");
-    for activity in [&here, &held, &unheld] {
-        built.activity(activity.clone());
-    }
-    let pairings = crate::tree::Pairings(vec![crate::tree::Paired {
-        fingerprint: "lab-key".to_owned(),
-        name: "lab".to_owned(),
-        providers: UNCATALOGUED.clone(),
-    }]);
-    let work = turn_work(
-        Ok(&built.snapshot),
-        Some(&turn.to_string()),
-        REMOTE,
-        &pairings,
-    );
-    let row = |title: &str| {
-        work.items
-            .iter()
-            .find_map(|item| match &item.kind {
-                WorkKind::Row { row } if row.title == title => Some(row.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{title}'s row"))
-    };
-    let session_of = |activity: &Activity| match activity {
-        Activity::Subsession { session_id, .. } => *session_id,
-        _ => unreachable!(),
-    };
-
-    let docs = row("Tidy the docs");
-    assert_eq!(
-        docs.tap,
-        Tap::Session {
-            session: format!("{REMOTE}/{}", session_of(&here))
-        },
-        "one on the same Server opens as the top-level Session it is"
-    );
-    assert_eq!(docs.trailing, None);
-    let parser = row("Write the parser");
-    assert_eq!(
-        parser.tap,
-        Tap::Session {
-            session: format!("lab-key/{}", session_of(&held))
-        },
-        "one on a Server the phone holds opens there, by its key"
-    );
-    assert_eq!(
-        parser.trailing.as_deref(),
-        Some("lab"),
-        "named as the phone names it"
-    );
-    let lights = row("Fix the lights");
-    assert!(
-        matches!(lights.tap, Tap::Detail { .. }),
-        "it opens its detail alone"
-    );
-    assert_eq!(lights.trailing.as_deref(), Some("attic"));
-    assert_eq!(
-        lights.line.as_deref(),
-        Some("This phone is not paired with attic")
-    );
 }
 
 #[test]

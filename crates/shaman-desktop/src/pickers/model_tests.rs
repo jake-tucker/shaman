@@ -2176,26 +2176,20 @@ fn landing_posture_provisional_reading_non_interactive_and_cycle_chord() {
 }
 
 #[test]
-fn landing_posture_toward_modern_and_older_remotes_refreshes_and_disables_rows() {
+fn landing_posture_toward_a_remote_refreshes_from_its_catalog() {
     let (mut rt, mut replies) = attached_window(Platform::Mac);
     let studio = fixtures::remote(
         "studio",
         "fp-studio",
         shaman_protocol::RemoteStatus::Available,
     );
-    let legacy = fixtures::remote(
-        "legacy",
-        "fp-legacy",
-        shaman_protocol::RemoteStatus::Available,
-    );
     let studio_outlook = Outlook::Remote("studio".to_owned());
-    let legacy_outlook = Outlook::Remote("legacy".to_owned());
     rt.update(|w, _| {
-        fixtures::remotes(w, vec![studio, legacy]);
+        fixtures::remotes(w, vec![studio]);
     });
     settled(&mut rt);
 
-    // 1. Modern Remote "studio": catalog reports DontAsk ("Never ask"), refreshed on open.
+    // Remote "studio": catalog reports DontAsk ("Never ask"), refreshed on open.
     let studio_catalog = fresh_catalog_with_postures(
         Some(ApprovalPosture::Claude {
             permission_mode: ClaudePermissionMode::DontAsk,
@@ -2251,104 +2245,6 @@ fn landing_posture_toward_modern_and_older_remotes_refreshes_and_disables_rows()
     assert!(!is_disabled(&rt, "model-picker-posture-row-0-1"));
     press(&mut rt, "model-picker-cancel");
     settled(&mut rt);
-
-    // 2. Older Remote "legacy": catalog omits approval_posture (< 127).
-    let legacy_catalog = fresh_catalog_with_postures(None, None, None);
-    rt.update({
-        let legacy_outlook = legacy_outlook.clone();
-        move |w, _| {
-            w.turn_outlook(legacy_outlook);
-            let _ = w.apply(shaman_client_model::entrance::ClientEvent::Reader(
-                shaman_client_model::entrance::ReaderAct::ChooseAgentSelection(claude_selection(
-                    "claude-sonnet-4-6",
-                    "medium",
-                )),
-            ));
-        }
-    });
-    hand(
-        &mut rt,
-        RuntimeEvent::Catalog {
-            origin: legacy_outlook.clone(),
-            event: ManagedEvent::ModelCatalog(legacy_catalog.clone()),
-        },
-    );
-    settled(&mut rt);
-    let _ = asked(&mut replies);
-
-    // Reading says legacy's Setting decides, with no value.
-    assert_eq!(
-        text_of(&rt, "composer-agent-posture"),
-        "legacy's setting decides"
-    );
-
-    // ⌘G on legacy's Landing refuses naming legacy (never saying version/floor)
-    // and matches `command_availability` (palette, menu bar, and chord agree).
-    let expected_legacy_reason = rt
-        .state
-        .model
-        .command_availability(
-            shaman_client_model::commands::SemanticCommandId::ApprovalPostureCycle,
-            &rt.state.availability_context(),
-        )
-        .reason()
-        .expect("ApprovalPostureCycle must be unavailable on legacy Remote Landing")
-        .to_owned();
-    send_chord(&mut rt, Platform::Mac, 'g', false);
-    settled(&mut rt);
-    let cycle_refusal = text_of(&rt, "composer-line");
-    assert_eq!(cycle_refusal, expected_legacy_reason);
-    assert!(cycle_refusal.contains("legacy"), "{cycle_refusal}");
-    assert!(
-        !cycle_refusal.to_lowercase().contains("version")
-            && !cycle_refusal.to_lowercase().contains("floor"),
-        "{cycle_refusal}"
-    );
-    assert_eq!(rt.state.model.landing_approval_posture(), None);
-
-    // Open Model Picker on legacy -> catalog read again; posture rows disabled; update notice names legacy!
-    press(&mut rt, "composer-agent-reading");
-    settled(&mut rt);
-    let req = take_list_models_request(&mut replies)
-        .expect("opening picker on legacy Remote reads catalog again");
-    assert_eq!(req.outlook(), &legacy_outlook);
-    hand(
-        &mut rt,
-        RuntimeEvent::ModelsRefreshed {
-            request: req,
-            catalog: legacy_catalog,
-        },
-    );
-    settled(&mut rt);
-
-    assert!(is_disabled(&rt, "model-picker-posture-row-0-0"));
-    assert!(is_disabled(&rt, "model-picker-posture-row-0-1"));
-    assert!(is_disabled(&rt, "model-picker-posture-follow"));
-    let notice = text_of(&rt, "model-picker-posture-remote-update-notice");
-    assert!(
-        notice.contains("Update Shaman on legacy"),
-        "notice names legacy as side to update: {notice}"
-    );
-    assert!(
-        !notice.to_lowercase().contains("version") && !notice.to_lowercase().contains("floor"),
-        "notice never says version or floor: {notice}"
-    );
-
-    // Pressing a disabled posture row does nothing; submitting begins under Remote's Setting (None).
-    scroll_detail_to(&mut rt, "model-picker-posture-row-0-1");
-    press(&mut rt, "model-picker-posture-row-0-1");
-    settled(&mut rt);
-    assert!(rt.state.model.model_picker().is_open());
-    press(&mut rt, "model-picker-use");
-    settled(&mut rt);
-    assert_eq!(rt.state.model.landing_approval_posture(), None);
-
-    send_text(&mut rt, "Begin on legacy");
-    send_key(&mut rt, Key::Enter, BARE);
-    settled(&mut rt);
-    let (_attempt, create_req) =
-        take_create_session(&mut replies).expect("CreateSession sent to legacy");
-    assert_eq!(create_req.approval_posture, None);
 }
 
 #[test]

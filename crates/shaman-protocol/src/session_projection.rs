@@ -619,16 +619,6 @@ impl ValidatedChanges {
                     };
                     *current_after_tokens = Some(*after_tokens);
                 }
-                SessionChange::SubsessionTitleChanged { title, .. } => {
-                    let Activity::Subsession {
-                        title: current_title,
-                        ..
-                    } = &mut next.activities[resolved()]
-                    else {
-                        unreachable!("{RESOLVED}");
-                    };
-                    current_title.clone_from(title);
-                }
                 SessionChange::TurnStatusChanged {
                     turn_id,
                     status,
@@ -704,6 +694,9 @@ impl ValidatedChanges {
                         .clone_from(skill_invocations);
                 }
                 SessionChange::SessionStatusChanged { status } => next.session.status = *status,
+                SessionChange::QueuedDelegationsChanged { queued_delegations } => {
+                    next.queued_delegations = *queued_delegations;
+                }
                 // A change this build does not know moves nothing it holds.
                 SessionChange::Unknown => {}
             }
@@ -801,6 +794,7 @@ impl<'a> Validation<'a> {
             | SessionChange::WorkspaceChanged { .. }
             | SessionChange::Moved { .. }
             | SessionChange::SessionStatusChanged { .. }
+            | SessionChange::QueuedDelegationsChanged { .. }
             | SessionChange::Unknown => None,
             SessionChange::PromptAdded { prompt } => {
                 if self.prompts.position(|held| held.id == prompt.id).is_some() {
@@ -1569,13 +1563,6 @@ impl<'a> Validation<'a> {
                 *after_measured = true;
                 Some(index)
             }
-            SessionChange::SubsessionTitleChanged { activity_id, .. } => {
-                let (index, standing) = self.activity(activity_id)?;
-                let ActivityStanding::Subsession = standing else {
-                    bail!("Session update retitled a different Activity kind");
-                };
-                Some(index)
-            }
             SessionChange::TurnStatusChanged {
                 turn_id, status, ..
             } => {
@@ -1917,7 +1904,6 @@ enum ActivityStanding {
         status: ActivityStatus,
         after_measured: bool,
     },
-    Subsession,
     /// A kind no change acts on once it is added.
     Other,
 }
@@ -1976,7 +1962,6 @@ impl From<&Activity> for ActivityStanding {
                 status: *status,
                 after_measured: after_tokens.is_some(),
             },
-            Activity::Subsession { .. } => Self::Subsession,
             Activity::Move { status, .. } => Self::Move { status: *status },
             Activity::Status { .. }
             | Activity::Error { .. }
@@ -2075,7 +2060,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -2094,6 +2079,7 @@ mod tests {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         }
     }
 
@@ -2161,6 +2147,31 @@ mod tests {
                 turn_id: Some(turn_id),
                 kind: "deploy_preview".to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn the_delegations_queued_for_a_subagent_are_carried_whole() {
+        let session_id = SessionId::new();
+        let mut snapshot = empty_snapshot(session_id);
+        let queued = |revision: u64, count: usize| SessionUpdate {
+            session_id,
+            revision: SessionRevision(revision),
+            changes: vec![SessionChange::QueuedDelegationsChanged {
+                queued_delegations: count,
+            }],
+        };
+
+        apply_update(&mut snapshot, &queued(2, 2)).expect("two queued");
+        assert_eq!(snapshot.queued_delegations, 2);
+        apply_update(&mut snapshot, &queued(3, 0)).expect("none left");
+        assert_eq!(snapshot.queued_delegations, 0);
+        assert!(
+            serde_json::to_value(&snapshot)
+                .expect("a snapshot is JSON")
+                .get("queued_delegations")
+                .is_none(),
+            "none queued is left unsaid"
         );
     }
 

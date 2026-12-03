@@ -2241,10 +2241,10 @@ enum PeerRouteClass {
 }
 
 /// Whether the Session API's route `method` `path` is an act a Sidekick may
-/// perform on the user's behalf, whose operation judges its author: beginning
-/// a Session, preparing a Worktree for one, admitting a Prompt, interrupting,
-/// settling or unsettling, Moving, answering a Questionnaire, setting a
-/// Workspace's Description, or Cloning a Repository URL into a Workspace Root.
+/// perform on the user's behalf, whose operation judges its author: admitting
+/// a Prompt, interrupting, settling or unsettling, Moving, answering a
+/// Questionnaire, setting a Workspace's Description, or Cloning a Repository
+/// URL into a Workspace Root.
 fn takes_an_author(method: &Method, path: &str) -> bool {
     if *method != Method::POST {
         return false;
@@ -2252,9 +2252,7 @@ fn takes_an_author(method: &Method, path: &str) -> bool {
     let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
     matches!(
         segments.as_slice(),
-        ["v1", "sessions"]
-            | ["v1", "checkouts", "prepare"]
-            | ["v1", "workspaces", "description" | "clone"]
+        ["v1", "workspaces", "description" | "clone"]
             | [
                 "v1",
                 "sessions",
@@ -2460,14 +2458,10 @@ pub(crate) fn failure_response(failure: PairingFailure) -> Response {
 /// Session API through `redeemer`, as the local Server's own proxy of it
 /// does: its body read no further than the route it names reads one, and
 /// answered as that route would answer a body too large.
-///
-/// A Session creation naming an Approval Posture is refused here before
-/// anything is sent to a Remote too old to read that field, so an older Remote
-/// never ignores it and begins the Session under its Setting instead.
 pub(crate) async fn proxy_remote(
     redeemer: &Redeemer,
     name: &str,
-    mut request: Request<Body>,
+    request: Request<Body>,
     author: Option<&Author>,
 ) -> std::result::Result<Response, PairingFailure> {
     let forward_path = canonical_forward_path(request.uri());
@@ -2483,49 +2477,6 @@ pub(crate) async fn proxy_remote(
             StatusCode::PAYLOAD_TOO_LARGE.into_response()
         })
     };
-    if *request.method() == Method::POST && forward_path.as_deref() == Some("/v1/sessions") {
-        use axum::body::HttpBody as _;
-        use http_body_util::{BodyExt as _, Limited};
-
-        let (parts, body) = request.into_parts();
-        let declared = body
-            .size_hint()
-            .exact()
-            .map(|length| usize::try_from(length).unwrap_or(usize::MAX));
-        if declared.is_some_and(|length| length > limit) {
-            return Ok(too_large());
-        }
-        let bytes = match Limited::new(body, limit).collect().await {
-            Ok(collected) => collected.to_bytes(),
-            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                return Ok(too_large());
-            }
-            Err(_) => {
-                return Err(PairingFailure::new(
-                    SessionErrorCode::PairingConnectionFailed,
-                    "Remote API request body could not be read",
-                ));
-            }
-        };
-        let names_posture = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|value| value.get("approval_posture").cloned())
-            .is_some_and(|value| !value.is_null());
-        if names_posture {
-            let remote_version = redeemer.remote_protocol_version(name).await?;
-            if remote_version < crate::protocol::NEW_SESSION_APPROVAL_POSTURE_SINCE {
-                return Ok(crate::server::session_error_response(
-                    StatusCode::BAD_REQUEST,
-                    SessionErrorCode::ServerTooOld,
-                    format!(
-                        "{name} cannot begin a session under an approval posture yet; \
-                         update Shaman on {name}"
-                    ),
-                ));
-            }
-        }
-        request = Request::from_parts(parts, Body::from(bytes));
-    }
     Ok(
         match redeemer.ask_remote(name, request, author, limit).await? {
             Carried::Answered(answer) => answer.map(Body::new),
@@ -3835,8 +3786,6 @@ mod tests {
     #[test]
     fn only_an_act_whose_operation_judges_its_author_takes_one_from_a_peer() {
         for (method, path) in [
-            (Method::POST, "/v1/sessions"),
-            (Method::POST, "/v1/checkouts/prepare"),
             (Method::POST, "/v1/workspaces/description"),
             (Method::POST, "/v1/workspaces/clone"),
             (Method::POST, "/v1/sessions/0198b27e/prompts"),
@@ -3852,6 +3801,12 @@ mod tests {
         }
         for (method, path) in [
             (Method::GET, "/v1/sessions"),
+            // A Sidekick begins no Session on a Remote, nor prepares a
+            // Worktree for one there: it spawns brokered Subagents.
+            (Method::POST, "/v1/sessions"),
+            (Method::POST, "/v1/checkouts/prepare"),
+            (Method::POST, "/v1/brokered-subagents"),
+            (Method::POST, "/v1/sessions/0198b27e/delegations"),
             (Method::DELETE, "/v1/sessions/0198b27e"),
             (
                 Method::POST,
@@ -3936,6 +3891,11 @@ mod tests {
             (Method::GET, "/v1/workspaces/directory"),
             (Method::POST, "/v1/sessions"),
             (Method::POST, "/v1/checkouts/prepare"),
+            (Method::POST, "/v1/brokered-subagents"),
+            (Method::GET, "/v1/sessions/abc/brokered-reading"),
+            (Method::POST, "/v1/sessions/abc/delegations"),
+            (Method::PUT, "/v1/sessions/abc/remote-parent-posture"),
+            (Method::GET, "/v1/sessions/abc/brokered-events"),
             (Method::GET, "/v1/sessions/Session%20One/subagents"),
             (Method::POST, "/v1/sessions/abc/prompts"),
             (Method::POST, "/v1/attachments"),

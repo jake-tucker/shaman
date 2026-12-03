@@ -28,7 +28,7 @@ fn top_level(session_id: SessionId) -> SubagentTreeTopLevel {
         own_working_since: None,
         needs_intervention: false,
         waiting: Default::default(),
-        sidekick: false,
+        remote_parent: None,
         workspace_path: std::path::PathBuf::from("shaman"),
         workspace_icon: None,
         provider: Some(ProviderId::new("claude")),
@@ -58,6 +58,12 @@ fn entry(
         monitoring_since: None,
         needs_intervention: false,
         waiting: Default::default(),
+        parent_origin: None,
+        workspace_path: std::path::PathBuf::from("shaman"),
+        workspace_icon: None,
+        brokered: true,
+        provider: None,
+        queued_delegations: 0,
     }
 }
 
@@ -66,7 +72,6 @@ fn tree(top: SessionId, subagents: Vec<SubagentTreeEntry>) -> SubagentTreeSnapsh
         revision: SubagentTreeRevision::INITIAL,
         top_level: top_level(top),
         subagents,
-        sessions: Vec::new(),
     }
 }
 
@@ -445,6 +450,9 @@ fn snapshot_with_subagents(parent: Option<SessionId>) -> SessionSnapshot {
             brokered: false,
             duration_ms: None,
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         });
     }
     snapshot
@@ -823,97 +831,6 @@ fn pairings() -> Pairings {
     ])
 }
 
-/// A Session a Server still too old to have stopped saying so names as one
-/// a Sidekick has a hand in: a Subsession it began, or one it acted on.
-fn hand_in(title: &str, subsession: bool) -> shaman_protocol::SubagentTreeSession {
-    shaman_protocol::SubagentTreeSession {
-        session_id: SessionId::new(),
-        origin: None,
-        origin_fingerprint: None,
-        unanswered: false,
-        unconfirmed: true,
-        subagents_unshown: true,
-        title: title.to_owned(),
-        subsession,
-        workspace_path: std::path::PathBuf::from("/work/parser"),
-        workspace_icon: None,
-        provider: Some(ProviderId::new("codex")),
-        model: Some(ModelId::new("gpt-5")),
-        status: Some(ActivityStatus::Active),
-        worked_ms: Some(30_000),
-        working_since: Some(SessionTimestamp(90_000)),
-        monitoring_since: None,
-        needs_intervention: false,
-        waiting: Default::default(),
-        acted_at: SessionTimestamp(1_000),
-    }
-}
-
-/// The tree of a Sidekick's Session, as a Server too old to have stopped
-/// saying so heads it: marked a Sidekick's, with the Sessions the Sidekick
-/// has a hand in beside its Subagents, each with a Subagent beneath it.
-fn sidekicks(top: SessionId, own: Vec<SubagentTreeEntry>) -> SubagentTreeSnapshot {
-    let docs = hand_in("Tidy the docs", true);
-    let build = hand_in("Fix the build", false);
-    let mut subagents = own;
-    subagents.push(entry("Reader", docs.session_id, 0, ActivityStatus::Active));
-    subagents.push(entry("Writer", build.session_id, 0, ActivityStatus::Active));
-    let mut tree = tree(top, subagents);
-    tree.top_level.sidekick = true;
-    tree.top_level.title = "Plan the week".to_owned();
-    tree.top_level.workspace_path = std::path::PathBuf::from("/data/sidekick");
-    tree.sessions = vec![docs, build];
-    tree
-}
-
-#[test]
-fn a_sidekicks_tree_is_headed_subagents_and_stands_its_own_subagents_alone() {
-    let top = SessionId::new();
-    let planner = entry("Planner", top, 0, ActivityStatus::Active);
-    let state = read(sidekicks(top, vec![planner.clone()]));
-
-    let sheet = sheet(&state, REMOTE, top, &pairings());
-    assert_eq!(sheet.title, "Subagents");
-    assert_eq!(sheet.count.as_deref(), Some("1 · 1 working"));
-    assert_eq!(
-        titles(&sheet),
-        [
-            (0, "Plan the week".to_owned()),
-            (1, "Planner's task".to_owned()),
-        ],
-        "the Sessions a Server names beside its Subagents are passed over, and what is beneath \
-         them"
-    );
-    assert_eq!(sheet.rows[1].stop.as_deref(), Some("Stop"));
-
-    let framed = in_tree(&state, top, None, &UNCATALOGUED);
-    assert_eq!(
-        framed.button,
-        Some(TreeButton {
-            working: Some("1".to_owned()),
-            label: "1 subagent, 1 working".to_owned(),
-            title: "Subagents".to_owned(),
-        }),
-        "it counts its Subagents alone"
-    );
-}
-
-#[test]
-fn a_session_a_sidekick_has_a_hand_in_heads_its_own_tree() {
-    let top = SessionId::new();
-    let tree = sidekicks(top, Vec::new());
-    let (docs, reader) = (tree.sessions[0].session_id, tree.subagents[0].session_id);
-    assert!(belongs(&tree, top));
-    assert!(
-        !belongs(&tree, docs),
-        "a Subsession is a top-level Session of its own"
-    );
-    assert!(
-        !belongs(&tree, reader),
-        "and so are the Subagents beneath it"
-    );
-}
-
 /// What the button and the sheet over the Session `snapshot` is of head its
 /// tree by while it is read as `reading`, with what the Session has read of
 /// its own known.
@@ -935,46 +852,20 @@ fn every_tree_is_headed_subagents_read_or_not_whoever_heads_it() {
     // A Sidekick's own Session, which works in the Sidekick's Workspace.
     let mut sidekicks_own = snapshot_with_subagents(None);
     sidekicks_own.session.workspace.path = std::path::PathBuf::from("/data/sidekick");
-    // A Session a Sidekick began, which has delegated.
-    let mut begun = snapshot_with_subagents(None);
-    begun.session.begun_by = Some(shaman_protocol::Author::Sidekick {
-        session_id: sidekicks_own.session.id,
-        title: "Plan the week".to_owned(),
-    });
     let lone = snapshot_with_subagents(None);
-    let subagent = snapshot_with_subagents(Some(begun.session.id));
+    let subagent = snapshot_with_subagents(Some(lone.session.id));
     for reading in [
         Reading::Loading,
         Reading::Failed("Remote revoked this pairing".to_owned()),
-        Reading::Read(Box::new(sidekicks(sidekicks_own.session.id, Vec::new()))),
+        Reading::Read(Box::new(tree(sidekicks_own.session.id, Vec::new()))),
     ] {
-        for snapshot in [&sidekicks_own, &begun, &lone, &subagent] {
+        for snapshot in [&sidekicks_own, &lone, &subagent] {
             assert_eq!(
                 headed(reading.clone(), snapshot),
                 ("Subagents".to_owned(), "Subagents".to_owned())
             );
         }
     }
-}
-
-#[test]
-fn a_session_that_has_only_begun_a_subsession_offers_no_tree() {
-    let mut snapshot = snapshot_with_subagents(None);
-    snapshot.activities = vec![Activity::Subsession {
-        id: shaman_protocol::ActivityId::new(),
-        turn_id: shaman_protocol::TurnId::new(),
-        session_id: SessionId::new(),
-        origin: None,
-        origin_fingerprint: None,
-        title: "Tidy the docs".to_owned(),
-        prompt: "Tidy the docs.".to_owned(),
-    }];
-    let state = TreeState {
-        reading: Reading::Loading,
-        known: HashMap::from([(snapshot.session.id, Known::of(&snapshot))]),
-    };
-    let framed = in_tree(&state, snapshot.session.id, Some(&snapshot), &UNCATALOGUED);
-    assert_eq!(framed.button, None);
 }
 
 #[test]
@@ -1009,23 +900,24 @@ fn a_session_is_reached_through_the_pairing_its_key_names() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tree_whose_top_level_session_is_deleted_is_gone_for_every_session_of_it() {
     let top = SessionId::new();
-    let tree = sidekicks(top, Vec::new());
-    let (docs, reader) = (tree.sessions[0].session_id, tree.subagents[0].session_id);
-    let remote = Remote::new(tree);
+    let reading = entry("Reader", top, 0, ActivityStatus::Active);
+    let writing = entry("Writer", reading.session_id, 0, ActivityStatus::Active);
+    let (reader, writer) = (reading.session_id, writing.session_id);
+    let remote = Remote::new(tree(top, vec![reading, writing]));
     let trees = Trees::new(Handle::current(), Notices::default());
-    let sidekick = trees.hold(REMOTE, top, &remote.commands, never_apart());
-    seen_until(&sidekick, is_read).await;
-    // A Subsession and the Subagent beneath it, opened here, read their own
-    // tree, which the Server still answers with the Sidekick's.
-    let subsession = trees.hold(REMOTE, docs, &remote.commands, never_apart());
-    let beneath = trees.hold(REMOTE, reader, &remote.commands, never_apart());
+    let heading = trees.hold(REMOTE, top, &remote.commands, never_apart());
+    seen_until(&heading, is_read).await;
+    // A Subagent and the Subagent beneath it, opened here, join the tree
+    // already read.
+    let subagent = trees.hold(REMOTE, reader, &remote.commands, never_apart());
+    let beneath = trees.hold(REMOTE, writer, &remote.commands, never_apart());
     until("the trees are made one", || trees.read() == 1).await;
 
     remote.change(2, SubagentTreeChange::TreeDeleted);
-    for lease in [&sidekick, &subsession, &beneath] {
+    for lease in [&heading, &subagent, &beneath] {
         seen_until(lease, |state| state.reading == Reading::Gone).await;
     }
-    assert_eq!(remote.asked.load(Ordering::Acquire), 3, "none read again");
+    assert_eq!(remote.asked.load(Ordering::Acquire), 1, "none read again");
 }
 
 /// The Server heading the tree, its catalog naming its one Provider, an ACP

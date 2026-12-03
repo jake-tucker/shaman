@@ -30,8 +30,8 @@ use shaman::{
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderSettings,
         ProviderUnavailability, ReasoningSummaryDetail, ReasoningVisibility, SessionContentWidth,
         SessionId, SessionSettings, SettingMutation, SettingScope, SettingsSnapshot, SidebarScope,
-        SidebarSettings, SidebarVisibility, SidekickSettings, ToolCallVisibility,
-        TranscriptSettings, WorkspaceSettings,
+        SidebarSettings, SidebarVisibility, ToolCallVisibility, TranscriptSettings,
+        WorkspaceSettings,
     },
     settings::SettingGroup,
     tui::{
@@ -4070,58 +4070,6 @@ fn the_aside_rows_stand_in_general_beside_the_sidebars_and_visibility_cycles() {
         shown(&application, "Aside width at launch"),
         "40 columns",
         "and begins 40 columns wide"
-    );
-}
-
-/// Whether Subsessions are listed is the reader's own presentation, so it is a
-/// Client Setting on the General tab beside the Sidebar's: on until they say
-/// otherwise, and Space lists them.
-#[test]
-fn the_general_tab_presents_hiding_subsessions_on_by_default_beside_the_sidebars_settings() {
-    let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_panel(&mut application);
-    focus_setting(&mut application, "sidekick.hideSubsessions");
-
-    assert_eq!(focused_key(&application), "sidekick.hideSubsessions");
-    let rows = rendered_application_rows(&application);
-    assert!(
-        row_index(&rows, "Settle idle sessions") < row_index(&rows, "Hide subsessions"),
-        "it follows the sidebar's own settings: {rows:?}"
-    );
-    assert_eq!(
-        shown(&application, "Hide subsessions"),
-        "true",
-        "Subsessions are hidden unless the reader says otherwise: {:?}",
-        row(&application, "Hide subsessions")
-    );
-    assert_eq!(
-        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
-        MutatesSetting(SettingMutation::SidekickHideSubsessions { value: Some(false) }),
-        "Space lists them"
-    );
-    let descriptor = shaman::settings::SCHEMA
-        .iter()
-        .find(|descriptor| descriptor.key == "sidekick.hideSubsessions")
-        .expect("the setting is in the schema");
-    assert_eq!(descriptor.group, SettingGroup::General);
-    assert_eq!(descriptor.scope, SettingScope::EVERY_CLIENT);
-
-    deliver_snapshot(
-        &mut application,
-        EffectiveSettings {
-            sidekick: SidekickSettings {
-                hide_subsessions: false,
-            },
-            ..EffectiveSettings::default()
-        },
-        &["sidekick.hideSubsessions"],
-    );
-    assert_eq!(
-        shown(&application, "Hide subsessions"),
-        "false ●",
-        "the refreshed snapshot moves the row to the pin: {:?}",
-        row(&application, "Hide subsessions")
     );
 }
 

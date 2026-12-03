@@ -41,7 +41,6 @@ fn summary(id: SessionId, title: &str, rooted_in: &str) -> SessionSummary {
         standing_inputs: SessionStandingInputs::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(1),
         updated_at: SessionTimestamp(1),
     }
@@ -324,6 +323,9 @@ fn subagent_intervention_at_any_depth_speaks_for_top_level_and_targets_subagent(
             submitting_questionnaires: Vec::new(),
             pending_approvals: Vec::new(),
             submitting_approvals: Vec::new(),
+            origin: None,
+            origin_fingerprint: None,
+            via_origin: None,
         }],
         ..SessionStandingInputs::default()
     };
@@ -377,6 +379,9 @@ fn subagent_own_intervention_is_held_back_when_that_subagent_is_open_and_focused
             submitting_questionnaires: Vec::new(),
             pending_approvals: vec![ApprovalId::new()],
             submitting_approvals: Vec::new(),
+            origin: None,
+            origin_fingerprint: None,
+            via_origin: None,
         }],
         ..SessionStandingInputs::default()
     };
@@ -1766,6 +1771,9 @@ fn viewed_by_another_client_withdraws_own_needs_reader_but_not_subagent_needs_re
                     submitting_questionnaires: Vec::new(),
                     pending_approvals: vec![sub_approval],
                     submitting_approvals: Vec::new(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 }],
                 viewed_at: Some(SessionTimestamp(5)),
                 ..SessionStandingInputs::default()
@@ -1808,6 +1816,9 @@ fn viewed_by_another_client_withdraws_own_needs_reader_but_not_subagent_needs_re
                     submitting_questionnaires: Vec::new(),
                     pending_approvals: vec![sub_approval],
                     submitting_approvals: Vec::new(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 }],
                 viewed_at: Some(SessionTimestamp(15)),
                 ..SessionStandingInputs::default()
@@ -1944,6 +1955,9 @@ fn unfocused_attention_gain_withdraws_own_intervention_but_keeps_subagent_interv
                     submitting_questionnaires: Vec::new(),
                     pending_approvals: vec![ApprovalId::new()],
                     submitting_approvals: Vec::new(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 }],
                 ..SessionStandingInputs::default()
             },
@@ -2158,6 +2172,9 @@ fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_
                     submitting_questionnaires: Vec::new(),
                     pending_approvals: vec![ApprovalId::new()],
                     submitting_approvals: Vec::new(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 }],
                 ..SessionStandingInputs::default()
             },
@@ -2177,6 +2194,9 @@ fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_
                     submitting_questionnaires: Vec::new(),
                     pending_approvals: vec![ApprovalId::new()],
                     submitting_approvals: Vec::new(),
+                    origin: None,
+                    origin_fingerprint: None,
+                    via_origin: None,
                 }],
                 latest_turn: Some(LatestTurnStatus {
                     status: TurnStatus::Failed,
@@ -2264,6 +2284,9 @@ fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
 
     let reconciled = deliver_all_listings(

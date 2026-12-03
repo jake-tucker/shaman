@@ -5,7 +5,12 @@
 //! `from_*` on the way down, `into_*` on the way back — along with the encoding helpers those
 //! conversions share, leaving the storage root to connections, migrations, and queries.
 
-use std::{borrow::Cow, collections::HashMap, fmt, path::PathBuf};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -264,7 +269,7 @@ pub(super) struct SessionRow {
     parent_session_id: Option<String>,
     context_fill: Option<String>,
     brokered: bool,
-    begun_by: Option<String>,
+    remote_parent: Option<String>,
     prompt_cache: Option<String>,
 }
 
@@ -789,13 +794,11 @@ impl SessionRow {
                 .map(|fill| encode(session_id, "Context Fill", fill))
                 .transpose()?,
             brokered,
-            begun_by: summary
+            remote_parent: summary
                 .session
-                .begun_by
-                .clone()
-                .and_then(StoredAuthor::of)
+                .remote_parent
                 .as_ref()
-                .map(|author| encode(session_id, "beginning author", author))
+                .map(|parent| encode(session_id, "remote parent", parent))
                 .transpose()?,
             prompt_cache: summary
                 .session
@@ -881,12 +884,11 @@ impl SessionRow {
                     .as_deref()
                     .map(|parent| parse_id(parent, "parent Session ID", SessionId::from_uuid))
                     .transpose()?,
-                begun_by: self
-                    .begun_by
+                remote_parent: self
+                    .remote_parent
                     .as_deref()
-                    .map(|author| decode::<StoredAuthor>(&session_id, "beginning author", author))
-                    .transpose()?
-                    .map(Author::from),
+                    .map(|parent| decode(&session_id, "remote parent", parent))
+                    .transpose()?,
             },
             title: self.title,
             title_pending: false,
@@ -913,7 +915,6 @@ impl SessionRow {
             },
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(i64_to_u64(&session_id, "created_at", self.created_at)?),
             updated_at: SessionTimestamp(i64_to_u64(&session_id, "updated_at", self.updated_at)?),
         };
@@ -1708,6 +1709,12 @@ enum StoredActivityPayload<'a> {
         /// Absent for a row stood before Shaman recorded when.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delegated_at: Option<SessionTimestamp>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_fingerprint: Option<Cow<'a, str>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_path: Option<Cow<'a, Path>>,
     },
     WatchOutcome {
         status: crate::protocol::WatchOutcomeStatus,
@@ -1729,15 +1736,6 @@ enum StoredActivityPayload<'a> {
     },
     Reroute {
         reroute: Cow<'a, crate::protocol::Reroute>,
-    },
-    Subsession {
-        session_id: SessionId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<Cow<'a, str>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin_fingerprint: Option<Cow<'a, str>>,
-        title: Cow<'a, str>,
-        prompt: Cow<'a, str>,
     },
     Move {
         status: ActivityStatus,
@@ -1899,6 +1897,9 @@ impl StoredActivityPayload<'_> {
                 brokered,
                 duration_ms,
                 delegated_at,
+                origin,
+                origin_fingerprint,
+                workspace_path,
             } => Activity::Subagent {
                 id,
                 turn_id: turn_id?,
@@ -1910,6 +1911,9 @@ impl StoredActivityPayload<'_> {
                 brokered,
                 duration_ms,
                 delegated_at,
+                origin: owned(origin),
+                origin_fingerprint: owned(origin_fingerprint),
+                workspace_path: workspace_path.map(Cow::into_owned),
             },
             Self::WatchOutcome {
                 status,
@@ -1942,21 +1946,6 @@ impl StoredActivityPayload<'_> {
                 error: owned(error),
                 summary: owned(summary),
                 summary_truncated,
-            },
-            Self::Subsession {
-                session_id,
-                origin,
-                origin_fingerprint,
-                title,
-                prompt,
-            } => Activity::Subsession {
-                id,
-                turn_id: turn_id?,
-                session_id,
-                origin: owned(origin),
-                origin_fingerprint: owned(origin_fingerprint),
-                title: title.into_owned(),
-                prompt: prompt.into_owned(),
             },
             Self::Move {
                 status,
@@ -2116,6 +2105,9 @@ impl<'a> StoredActivityPayload<'a> {
                 brokered,
                 duration_ms,
                 delegated_at,
+                origin,
+                origin_fingerprint,
+                workspace_path,
                 ..
             } => Self::Subagent {
                 status: *status,
@@ -2126,6 +2118,9 @@ impl<'a> StoredActivityPayload<'a> {
                 brokered: *brokered,
                 duration_ms: *duration_ms,
                 delegated_at: *delegated_at,
+                origin: borrowed(origin),
+                origin_fingerprint: borrowed(origin_fingerprint),
+                workspace_path: workspace_path.as_deref().map(Cow::Borrowed),
             },
             Activity::WatchOutcome {
                 status,
@@ -2156,20 +2151,6 @@ impl<'a> StoredActivityPayload<'a> {
                 error: borrowed(error),
                 summary: borrowed(summary),
                 summary_truncated: *summary_truncated,
-            },
-            Activity::Subsession {
-                session_id,
-                origin,
-                origin_fingerprint,
-                title,
-                prompt,
-                ..
-            } => Self::Subsession {
-                session_id: *session_id,
-                origin: borrowed(origin),
-                origin_fingerprint: borrowed(origin_fingerprint),
-                title: Cow::Borrowed(title),
-                prompt: Cow::Borrowed(prompt),
             },
             Activity::Move {
                 status,

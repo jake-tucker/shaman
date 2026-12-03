@@ -4,10 +4,9 @@
 //! it is owed of work it set going there is held in memory alone (see
 //! [`super::sidekick_reports`] and [`super::remote_reports`]).
 
-use crate::protocol::SessionId;
 use crate::sidekick::SidekickWorkspace;
 
-use super::{SessionStore, SessionStoreState};
+use super::SessionStore;
 
 impl SessionStore {
     /// Knows Sidekicks' Sessions by `workspace`. The server always chains
@@ -35,17 +34,5 @@ impl SessionStore {
             }
         }
         self
-    }
-}
-
-impl SessionStoreState {
-    /// Whether `session_id` is a Sidekick's Session: a top-level Session of
-    /// the Sidekick Workspace.
-    pub(super) fn is_sidekicks(&self, session_id: SessionId) -> bool {
-        self.sidekick_workspace.as_ref().is_some_and(|workspace| {
-            self.sessions
-                .get(&session_id)
-                .is_some_and(|record| workspace.is_sidekicks(&record.snapshot.session))
-        })
     }
 }

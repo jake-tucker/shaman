@@ -27,13 +27,13 @@
 //! after it moves on.
 //!
 //! Every Session a reading names by its identity alone — the Subagent a row
-//! leads into, a Subsession a Sidekick began there, the Sidekick that sent a
-//! Message or answered a Questionnaire or began the Session read, a
+//! leads into, the Sidekick that sent a Message or answered a Questionnaire, a
 //! Subagent's Session owing an Intervention — is a Session of the Server
 //! holding the Session read, so a reader reaches each at the Origin it read
 //! this one at. What the Session names on another Server it names by that
-//! Server's own Pairings — a Subsession begun on one of its Remotes, a
-//! Sidekick on one of its Peers — and those names are its Server's, not the
+//! Server's own Pairings — a Subagent spawned on one of its Remotes, a
+//! Sidekick or the Session that spawned the one read on one of its Peers —
+//! and those names are its Server's, not the
 //! reader's: on another Server they may name a different Server, or none. So
 //! a reading is rendered from where its reader stands ([`ReadAt`]), and names
 //! such a Server as the reader knows it, by its key: the reader's own Server,
@@ -62,8 +62,8 @@ use crate::protocol::{
     Activity, ActivityStatus, Answer, Approval, ApprovalOutcome, ApprovalSubject, Author,
     CompactionTrigger, Decision, ExcerptQuestionnaire, FileChange, Message, MessageRole,
     MessageStatus, ModelId, Question, QuestionAnswer, Questionnaire, QuestionnaireOutcome,
-    ReadingSpan, Reroute, RouteDecision, ServerReference, SessionSnapshot, SessionTimestamp,
-    TranscriptItem, Turn, TurnId, TurnStatus, WatchOutcomeStatus,
+    ReadingSpan, RemoteParent, Reroute, RouteDecision, ServerReference, SessionSnapshot,
+    SessionTimestamp, TranscriptItem, Turn, TurnId, TurnStatus, WatchOutcomeStatus,
 };
 pub(crate) use crate::protocol::{
     DEFAULT_MAX_CHARS, DEFAULT_TURNS, Detail, EntryNumber, Position, ReadRefusal, ReadRequest,
@@ -171,10 +171,10 @@ pub(crate) struct SessionReading {
     /// What was left out before the transcript, said as a sentence naming
     /// `before`; `None` exactly when `before` is.
     pub(crate) earlier: Option<String>,
-    /// The Sidekick that began the Session, named as a line names a Sidekick
-    /// that sent a Message, where it is a Subsession; `None` for a Session the
-    /// user began.
-    pub(crate) begun_by: Option<String>,
+    /// The Session on a Peer that spawned the Session, said as a sentence
+    /// naming where it lives as the reader reaches it, where the Session is a
+    /// peer-owned remote brokered Subagent; `None` otherwise.
+    pub(crate) remote_parent: Option<String>,
 }
 
 /// The excerpt of `session` that `request` asks for: everything a reading of
@@ -198,7 +198,7 @@ pub(crate) fn excerpt(
         transcript: text.0,
         before: start.map(Bound::position),
         earlier: start.map(|start| start.statement()),
-        begun_by: session.session.begun_by.clone(),
+        remote_parent: session.session.remote_parent.clone(),
     })
 }
 
@@ -220,7 +220,10 @@ pub(crate) fn render(excerpt: SessionExcerpt, at: &ReadAt) -> SessionReading {
             .collect(),
         before: excerpt.before,
         earlier: excerpt.earlier,
-        begun_by: excerpt.begun_by.as_ref().map(|author| named(author, at)),
+        remote_parent: excerpt
+            .remote_parent
+            .as_ref()
+            .map(|parent| spawned_by(parent, at)),
     }
 }
 
@@ -228,22 +231,21 @@ pub(crate) fn render(excerpt: SessionExcerpt, at: &ReadAt) -> SessionReading {
 fn reference_named(reference: &ServerReference, at: &ReadAt) -> String {
     match reference {
         ServerReference::Actor(author) => named(author, at),
-        ServerReference::Subsession {
+        ServerReference::RemoteSubagent {
             session_id,
             origin,
             origin_fingerprint,
         } => match at.reach(origin.as_deref(), origin_fingerprint.as_deref()) {
-            Reached::WithTheRead => format!("subsession [Session {session_id}]"),
-            Reached::Here => format!("subsession [Session {session_id} on this server]"),
+            Reached::WithTheRead => format!("Session {session_id}"),
+            Reached::Here => format!("Session {session_id} on this server"),
             Reached::Remote(remote) => {
-                format!("subsession [Session {session_id} on the Remote `{remote}`]")
+                format!("Session {session_id} on the Remote `{remote}`")
             }
             Reached::Beyond { through, alias } => format!(
-                "subsession [Session {session_id} on a server the Remote `{through}` reaches as \
-                 \"{alias}\"]"
+                "Session {session_id} on a server the Remote `{through}` reaches as \"{alias}\""
             ),
         },
-        ServerReference::SubsessionReach {
+        ServerReference::RemoteSubagentReach {
             origin,
             origin_fingerprint,
         } => match at.reach(origin.as_deref(), origin_fingerprint.as_deref()) {
@@ -263,6 +265,30 @@ fn reference_named(reference: &ServerReference, at: &ReadAt) -> String {
             ),
         },
         ServerReference::Unknown => "something this server does not know".to_owned(),
+    }
+}
+
+/// Where the Session on a Peer that spawned a peer-owned remote brokered
+/// Subagent lives, said as a sentence, read from where `at` says: the reader
+/// may be that Peer itself, pair with it as a Remote of its own, or know it
+/// only by the name the Server holding the Subagent gives it.
+fn spawned_by(parent: &RemoteParent, at: &ReadAt) -> String {
+    let session = parent.parent_session_id;
+    let peer = &parent.peer_name;
+    match at.known_by(&parent.peer_fingerprint) {
+        Some(Reached::Here) => {
+            format!("A subagent spawned by Session {session} on this server.")
+        }
+        Some(Reached::Remote(remote)) => {
+            format!("A subagent spawned by Session {session} on the Remote `{remote}`.")
+        }
+        _ => match at.origin.as_deref() {
+            None => format!("A subagent spawned by Session {session} on the Peer \"{peer}\"."),
+            Some(through) => format!(
+                "A subagent spawned by Session {session} on a server the Remote `{through}` \
+                 knows as \"{peer}\"."
+            ),
+        },
     }
 }
 
@@ -906,9 +932,6 @@ impl<'a> Transcript<'a> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Activity::Subsession { title, prompt, .. } => {
-                format!("\"{title}\", first asked: {prompt}")
-            }
             Activity::Move { from, to, .. } => {
                 format!("from {from} to {to}")
             }
@@ -1011,6 +1034,8 @@ impl<'a> Transcript<'a> {
                 model,
                 session_id,
                 duration_ms,
+                origin,
+                origin_fingerprint,
                 ..
             } => {
                 whole.push_str(&format!("{name} — {description}"));
@@ -1020,9 +1045,11 @@ impl<'a> Transcript<'a> {
                 if let Some(worked) = duration_ms {
                     whole.push_str(&format!("\nworked {}", duration(*worked)));
                 }
-                whole.push_str(&format!(
-                    "\nIts work is in its own Session, {session_id}; read that Session for it."
-                ));
+                whole.push_str(&format!("\nIts work is in its own Session, {session_id}"));
+                whole.push_names(ServerReference::RemoteSubagentReach {
+                    origin: origin.clone(),
+                    origin_fingerprint: origin_fingerprint.clone(),
+                });
             }
             Activity::Approval {
                 approval,
@@ -1111,22 +1138,6 @@ impl<'a> Transcript<'a> {
                         whole.push_str(STORED_CUT);
                     }
                 }
-            }
-            Activity::Subsession {
-                session_id,
-                origin,
-                origin_fingerprint,
-                title,
-                prompt,
-                ..
-            } => {
-                whole.push_str(title);
-                whole.push_str(&format!("\nfirst asked: {prompt}"));
-                whole.push_str(&format!("\nIt works in its own Session, {session_id}"));
-                whole.push_names(ServerReference::SubsessionReach {
-                    origin: origin.clone(),
-                    origin_fingerprint: origin_fingerprint.clone(),
-                });
             }
             Activity::Move {
                 from, to, error, ..
@@ -1294,8 +1305,27 @@ fn activity_label(activity: &Activity) -> Spans {
         Activity::FileChange { status, .. } => format!("file change [{}]", stood(*status)),
         Activity::ToolCall { status, .. } => format!("tool call [{}]", stood(*status)),
         Activity::Subagent {
-            status, session_id, ..
+            status,
+            session_id,
+            origin: None,
+            ..
         } => format!("subagent [{}, Session {session_id}]", stood(*status)),
+        Activity::Subagent {
+            status,
+            session_id,
+            origin,
+            origin_fingerprint,
+            ..
+        } => {
+            let mut label = Spans::text(format!("subagent [{}, ", stood(*status)));
+            label.push_names(ServerReference::RemoteSubagent {
+                session_id: *session_id,
+                origin: origin.clone(),
+                origin_fingerprint: origin_fingerprint.clone(),
+            });
+            label.push(']');
+            return label;
+        }
         Activity::Approval {
             outcome, decision, ..
         } => format!("approval [{}]", approval_outcome(*outcome, *decision)),
@@ -1338,20 +1368,6 @@ fn activity_label(activity: &Activity) -> Spans {
         Activity::ModelCalls { .. } => "model calls".to_owned(),
         Activity::Move { status, .. } => format!("move [{}]", stood(*status)),
         Activity::Unknown { kind, .. } => kind.replace('_', " "),
-        Activity::Subsession {
-            session_id,
-            origin,
-            origin_fingerprint,
-            ..
-        } => {
-            let mut label = Spans::default();
-            label.push_names(ServerReference::Subsession {
-                session_id: *session_id,
-                origin: origin.clone(),
-                origin_fingerprint: origin_fingerprint.clone(),
-            });
-            return label;
-        }
     };
     Spans::text(label)
 }
@@ -1584,7 +1600,7 @@ fn sent_by(author: &Author) -> Spans {
 
 /// Who acted on the user's behalf, as a reading made from where `at` says
 /// names them wherever they stand — beside a Message they sent or a
-/// Questionnaire they answered, or as the one that began a Subsession. A
+/// Questionnaire they answered. A
 /// Sidekick is named by its Session's Title as it stood when it acted, and by
 /// that Session, which a reader may read. A Sidekick on a Peer is named by
 /// that Peer alone: its Session lives there, and is nothing a reader may
@@ -1796,6 +1812,7 @@ mod tests {
                 attachments: Vec::new(),
                 waiting_on_subagents: None,
                 current_model: None,
+                queued_delegations: 0,
             })
         }
 
@@ -1982,6 +1999,9 @@ mod tests {
             brokered: true,
             duration_ms: Some(4_000),
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         });
         fixture.agent(third, "Fixed the race in sync; the tests pass.");
         fixture
@@ -2910,6 +2930,9 @@ mod tests {
                 submitting_questionnaires: Vec::new(),
                 pending_approvals: vec![ApprovalId::new(), ApprovalId::new()],
                 submitting_approvals: Vec::new(),
+                origin: None,
+                origin_fingerprint: None,
+                via_origin: None,
             });
         assert_eq!(
             fixture.window(Window::default()).subagent_interventions,
@@ -3456,6 +3479,9 @@ mod tests {
             brokered: true,
             duration_ms: Some(65_000),
             delegated_at: None,
+            origin: None,
+            origin_fingerprint: None,
+            workspace_path: None,
         });
 
         let at = |file: &str| root.join(file).display().to_string();
@@ -3494,75 +3520,56 @@ mod tests {
         );
     }
 
-    /// A Sidekick's Session whose one Turn began the Subsession `subsession`.
-    fn began_a_subsession(subsession: SessionId) -> Fixture {
+    /// A Session whose one Turn spawned the brokered Subagent `subagent`,
+    /// on the Remote `origin` names by the key `fingerprint`, where it names
+    /// one.
+    fn spawned_a_subagent(
+        subagent: SessionId,
+        origin: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> Fixture {
         let mut fixture = Fixture::new();
         let turn = fixture.turn(TurnStatus::Completed);
         fixture.user(turn, "Get the login test fixed.");
-        fixture.activity(Activity::Subsession {
+        fixture.activity(Activity::Subagent {
             id: ActivityId::new(),
             turn_id: turn,
-            session_id: subsession,
-            origin: None,
-            origin_fingerprint: None,
-            title: "Flaky login test".to_owned(),
-            prompt: "Fix the flaky login test in the auth suite.\nIt fails one run in ten."
-                .to_owned(),
+            status: ActivityStatus::Completed,
+            name: "Scout".to_owned(),
+            description: "Fix the flaky login test".to_owned(),
+            model: None,
+            session_id: subagent,
+            brokered: true,
+            duration_ms: None,
+            delegated_at: None,
+            origin: origin.map(str::to_owned),
+            origin_fingerprint: fingerprint.map(str::to_owned),
+            workspace_path: None,
         });
-        fixture.agent(turn, "Begun; I will check on it.");
+        fixture.agent(turn, "Delegated; I will check on it.");
         fixture
     }
 
-    #[test]
-    fn a_subsession_a_sidekick_began_is_a_line_naming_its_session_title_and_first_prompt() {
-        let subsession = SessionId::from_uuid(uuid::Uuid::nil());
-        let fixture = began_a_subsession(subsession);
-
-        assert_eq!(
-            fixture
-                .window(Window {
-                    detail: Detail::Activities,
-                    ..Window::default()
-                })
-                .transcript,
-            format!(
-                "[Turn 1 of 1 · completed at 2026-10-01T09:32:03Z after 2m 3s]\n\
-                 1.1 user: Get the login test fixed.\n\
-                 1.2 subsession [Session {subsession}]: \"Flaky login test\", first asked: Fix \
-                 the flaky login test in the auth suite.…\n\
-                 1.3 agent: Begun; I will check on it."
-            ),
-            "the activities detail names the Subsession's Session, Title and first Prompt, on \
-             one line as every Activity's"
-        );
-        assert!(
-            !fixture
-                .window(Window::default())
-                .transcript
-                .contains("subsession"),
-            "and the messages detail leaves it out, as every Activity"
-        );
-        assert_eq!(
-            fixture.read(entry("1.2")).transcript,
-            format!(
-                "1.2 subsession [Session {subsession}]: Flaky login test\n\
-                 first asked: Fix the flaky login test in the auth suite.\n\
-                 It fails one run in ten.\n\
-                 It works in its own Session, {subsession}; read that Session for it."
-            ),
-            "read whole, it holds the whole first Prompt and says where to follow it"
-        );
+    /// The Remote the one Subagent row of `fixture` names, by `origin` and
+    /// the key `fingerprint`.
+    fn spawned_on(fixture: &mut Fixture, origin: &str, fingerprint: Option<&str>) {
+        for activity in &mut fixture.0.activities {
+            if let Activity::Subagent {
+                origin: named,
+                origin_fingerprint,
+                ..
+            } = activity
+            {
+                *named = Some(origin.to_owned());
+                *origin_fingerprint = fingerprint.map(str::to_owned);
+            }
+        }
     }
 
     #[test]
-    fn a_subsession_begun_on_a_remote_names_that_remote_and_how_to_read_it_there() {
-        let subsession = SessionId::from_uuid(uuid::Uuid::nil());
-        let mut fixture = began_a_subsession(subsession);
-        for activity in &mut fixture.0.activities {
-            if let Activity::Subsession { origin, .. } = activity {
-                *origin = Some("workstation".to_owned());
-            }
-        }
+    fn a_subagent_spawned_on_a_remote_names_that_remote_and_how_to_read_it_there() {
+        let subagent = SessionId::from_uuid(uuid::Uuid::nil());
+        let fixture = spawned_a_subagent(subagent, Some("workstation"), None);
 
         assert!(
             fixture
@@ -3572,14 +3579,14 @@ mod tests {
                 })
                 .transcript
                 .contains(&format!(
-                    "1.2 subsession [Session {subsession} on the Remote `workstation`]: \
-                     \"Flaky login test\""
+                    "1.2 subagent [completed, Session {subagent} on the Remote \
+                     `workstation`]: Scout — Fix the flaky login test"
                 )),
             "its line names the Remote its Session lives on"
         );
         assert!(
             fixture.read(entry("1.2")).transcript.ends_with(&format!(
-                "It works in its own Session, {subsession}, on the Remote `workstation`; read \
+                "Its work is in its own Session, {subagent}, on the Remote `workstation`; read \
                  that Session there, with `origin` \"workstation\", for it."
             )),
             "read whole, it says to follow it there"
@@ -3603,7 +3610,7 @@ mod tests {
         }
     }
 
-    /// A Remote's Sidekick that began a Subsession on a Remote of its own
+    /// A Remote's Session that spawned a Subagent on a Remote of its own
     /// names that Server by its own Pairing's name, which is no reader's on
     /// another Server: the reader is told where it is as it reaches it — its
     /// own Server, or a Remote of its own by its own name, known by the key
@@ -3611,21 +3618,11 @@ mod tests {
     /// with nothing it could take for an `origin`, even where a Remote of its
     /// own goes by that name.
     #[test]
-    fn a_subsession_a_remote_began_on_another_server_is_named_as_the_reader_reaches_it() {
-        let subsession = SessionId::from_uuid(uuid::Uuid::nil());
-        let mut fixture = began_a_subsession(subsession);
+    fn a_subagent_a_remote_spawned_on_another_server_is_named_as_the_reader_reaches_it() {
+        let subagent = SessionId::from_uuid(uuid::Uuid::nil());
+        let mut fixture = spawned_a_subagent(subagent, None, None);
         let begun_on = |fixture: &mut Fixture, fingerprint: Option<&str>| {
-            for activity in &mut fixture.0.activities {
-                if let Activity::Subsession {
-                    origin,
-                    origin_fingerprint,
-                    ..
-                } = activity
-                {
-                    *origin = Some("atlas".to_owned());
-                    *origin_fingerprint = fingerprint.map(str::to_owned);
-                }
-            }
+            spawned_on(fixture, "atlas", fingerprint);
         };
         let activities = ReadRequest::Window(Window {
             detail: Detail::Activities,
@@ -3636,7 +3633,7 @@ mod tests {
             let line = line
                 .lines()
                 .find(|line| line.starts_with("1.2 "))
-                .expect("the Subsession's line")
+                .expect("the Subagent's line")
                 .to_owned();
             let whole = fixture.read_at(entry("1.2"), at).transcript;
             (line, whole.lines().last().expect("a last line").to_owned())
@@ -3648,16 +3645,15 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "1.2 subsession [Session {subsession} on a server the Remote `workstation` \
-                 reaches as \"atlas\"]: \"Flaky login test\", first asked: Fix the flaky \
-                 login test in the auth suite.…"
+                "1.2 subagent [completed, Session {subagent} on a server the Remote \
+                 `workstation` reaches as \"atlas\"]: Scout — Fix the flaky login test"
             ),
             "a Server the reader cannot place is named as the Remote read reaches it"
         );
         assert_eq!(
             whole,
             format!(
-                "It works in its own Session, {subsession}, on a server the Remote \
+                "Its work is in its own Session, {subagent}, on a server the Remote \
                  `workstation` reaches as \"atlas\" through a Pairing of its own. \"atlas\" \
                  is `workstation`'s name for that server, not an `origin` to pass, and that \
                  Session is not reachable through this read."
@@ -3680,11 +3676,11 @@ mod tests {
             read(&fixture, &known),
             (
                 format!(
-                    "1.2 subsession [Session {subsession} on the Remote `studio`]: \"Flaky \
-                     login test\", first asked: Fix the flaky login test in the auth suite.…"
+                    "1.2 subagent [completed, Session {subagent} on the Remote `studio`]: Scout \
+                     — Fix the flaky login test"
                 ),
                 format!(
-                    "It works in its own Session, {subsession}, on the Remote `studio`; read \
+                    "Its work is in its own Session, {subagent}, on the Remote `studio`; read \
                      that Session there, with `origin` \"studio\", for it."
                 ),
             ),
@@ -3696,11 +3692,11 @@ mod tests {
             read(&fixture, &known),
             (
                 format!(
-                    "1.2 subsession [Session {subsession} on this server]: \"Flaky login \
-                     test\", first asked: Fix the flaky login test in the auth suite.…"
+                    "1.2 subagent [completed, Session {subagent} on this server]: Scout — Fix \
+                     the flaky login test"
                 ),
                 format!(
-                    "It works in its own Session, {subsession}, on this server; read that \
+                    "Its work is in its own Session, {subagent}, on this server; read that \
                      Session, with no `origin`, for it."
                 ),
             ),
@@ -3753,21 +3749,65 @@ mod tests {
              1.3 sent by a Sidekick on a server the Remote `workstation` knows as the Peer \
              \"laptop\" (key unknown-): Rebase it."
         );
-        fixture.0.session.begun_by = Some(Author::PeerSidekick {
-            peer: "laptop".to_owned(),
-            fingerprint: "own-key-0123".to_owned(),
-            act: None,
+    }
+
+    /// A peer-owned remote Subagent names the Session on the Peer that
+    /// spawned it as its reader reaches that Peer: as itself, as a Remote of
+    /// its own known by its key, and otherwise by the name the Server holding
+    /// the Subagent gives it; a Session no Peer spawned names none.
+    #[test]
+    fn a_remote_subagent_names_the_peer_that_spawned_it_as_the_reader_knows_that_peer() {
+        let parent = SessionId::from_uuid(uuid::Uuid::nil());
+        let mut fixture = Fixture::new();
+        let turn = fixture.turn(TurnStatus::Completed);
+        fixture.user(turn, "Fix it.");
+        assert_eq!(fixture.window(Window::default()).remote_parent, None);
+
+        fixture.0.session.remote_parent = Some(RemoteParent {
+            peer_fingerprint: "own-key-0123".to_owned(),
+            peer_name: "laptop".to_owned(),
+            parent_session_id: parent,
+            root_session_id: parent,
+            delegator_name: None,
+            ancestor_depth: 1,
+            origin_max_depth: 4,
+            origin_max_concurrent: 10,
         });
+        let mut at = at_workstation(&[("studio", "their-key-0123")]);
+        at.own_fingerprint = Some("own-key-0123".to_owned());
+        let window = ReadRequest::Window(Window::default());
         assert_eq!(
-            fixture
-                .read_at(ReadRequest::Window(Window::default()), &at)
-                .begun_by,
-            Some("a Sidekick on this server".to_owned())
+            fixture.read_at(window, &at).remote_parent,
+            Some(format!(
+                "A subagent spawned by Session {parent} on this server."
+            )),
+            "the Peer reading it knows itself"
         );
         assert_eq!(
-            fixture.window(Window::default()).begun_by,
-            Some("a Sidekick on the Peer \"laptop\" (key own-key-)".to_owned()),
+            fixture.window(Window::default()).remote_parent,
+            Some(format!(
+                "A subagent spawned by Session {parent} on the Peer \"laptop\"."
+            )),
             "while the Server holding the Session names its own Peer"
+        );
+        if let Some(remote_parent) = &mut fixture.0.session.remote_parent {
+            remote_parent.peer_fingerprint = "their-key-0123".to_owned();
+        }
+        assert_eq!(
+            fixture.read_at(window, &at).remote_parent,
+            Some(format!(
+                "A subagent spawned by Session {parent} on the Remote `studio`."
+            ))
+        );
+        if let Some(remote_parent) = &mut fixture.0.session.remote_parent {
+            remote_parent.peer_fingerprint = "unknown-key-0123".to_owned();
+        }
+        assert_eq!(
+            fixture.read_at(window, &at).remote_parent,
+            Some(format!(
+                "A subagent spawned by Session {parent} on a server the Remote `workstation` \
+                 knows as \"laptop\"."
+            ))
         );
     }
 
@@ -3775,8 +3815,9 @@ mod tests {
     /// its excerpt, which carries everything the reading holds and names no
     /// other Server as any one reader would: read back from the wire, the
     /// reader renders it as the reading made from where it stands — a
-    /// Sidekick on a Peer, a Subsession's Server, the Sidekick that began the
-    /// Session and a Questionnaire's answerer each named as it reaches them.
+    /// Sidekick on a Peer, a remote Subagent's Server, the Peer that spawned
+    /// the Session and a Questionnaire's answerer each named as it reaches
+    /// them.
     #[test]
     fn an_excerpt_read_back_from_the_wire_renders_as_the_reading_made_from_the_reader() {
         let peer_sidekick = |fingerprint: &str| Author::PeerSidekick {
@@ -3784,19 +3825,19 @@ mod tests {
             fingerprint: fingerprint.to_owned(),
             act: None,
         };
-        let mut fixture = began_a_subsession(SessionId::new());
-        for activity in &mut fixture.0.activities {
-            if let Activity::Subsession {
-                origin,
-                origin_fingerprint,
-                ..
-            } = activity
-            {
-                *origin = Some("atlas".to_owned());
-                *origin_fingerprint = Some("their-key-0123".to_owned());
-            }
-        }
-        fixture.0.session.begun_by = Some(peer_sidekick("own-key-0123"));
+        let mut fixture =
+            spawned_a_subagent(SessionId::new(), Some("atlas"), Some("their-key-0123"));
+        let parent = SessionId::new();
+        fixture.0.session.remote_parent = Some(RemoteParent {
+            peer_fingerprint: "own-key-0123".to_owned(),
+            peer_name: "laptop".to_owned(),
+            parent_session_id: parent,
+            root_session_id: parent,
+            delegator_name: None,
+            ancestor_depth: 1,
+            origin_max_depth: 4,
+            origin_max_concurrent: 10,
+        });
         let turn = fixture.turn(TurnStatus::Active);
         fixture.authored(
             turn,
@@ -3883,52 +3924,6 @@ mod tests {
             .expect("a refusal reads back"),
             refused,
             "and a read naming what the Session does not hold is refused alike on either side"
-        );
-    }
-
-    #[test]
-    fn a_subsession_says_which_sidekick_began_it_and_any_other_session_says_none() {
-        let sidekick = SessionId::from_uuid(uuid::Uuid::nil());
-        let mut fixture = Fixture::new();
-        let turn = fixture.turn(TurnStatus::Completed);
-        fixture.user(turn, "Fix it.");
-        assert_eq!(
-            fixture.window(Window::default()).begun_by,
-            None,
-            "a Session the user began names no one"
-        );
-
-        fixture.0.session.begun_by = Some(Author::Sidekick {
-            session_id: sidekick,
-            title: "Plan the work".to_owned(),
-        });
-        assert_eq!(
-            fixture.window(Window::default()).begun_by,
-            Some(format!("Sidekick \"Plan the work\" (Session {sidekick})")),
-            "a Subsession names its Sidekick as a line names one that sent a Message"
-        );
-        assert_eq!(
-            fixture.read(entry("1.1")).begun_by,
-            Some(format!("Sidekick \"Plan the work\" (Session {sidekick})")),
-            "whatever the read asks for"
-        );
-        fixture.0.session.begun_by = Some(Author::Sidekick {
-            session_id: sidekick,
-            title: " ".to_owned(),
-        });
-        assert_eq!(
-            fixture.window(Window::default()).begun_by,
-            Some(format!("a Sidekick (Session {sidekick})"))
-        );
-        fixture.0.session.begun_by = Some(Author::PeerSidekick {
-            peer: "laptop".to_owned(),
-            fingerprint: "ab12cd34ef56".to_owned(),
-            act: None,
-        });
-        assert_eq!(
-            fixture.window(Window::default()).begun_by,
-            Some("a Sidekick on the Peer \"laptop\" (key ab12cd34)".to_owned()),
-            "a Session a Sidekick on a Peer began names that Peer, and nothing to read here"
         );
     }
 }

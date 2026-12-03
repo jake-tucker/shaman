@@ -593,7 +593,7 @@ pub fn failed_session_snapshot(
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: vec![delivered.prompt],
@@ -612,6 +612,7 @@ pub fn failed_session_snapshot(
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 
@@ -660,7 +661,7 @@ pub fn selected_session_snapshot(
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -679,6 +680,7 @@ pub fn selected_session_snapshot(
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 
@@ -708,7 +710,7 @@ pub fn navigable_session_snapshot(
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -727,6 +729,7 @@ pub fn navigable_session_snapshot(
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     };
     for section in 1..=section_count {
         let prompt_id = PromptId::new();
@@ -1017,7 +1020,7 @@ pub fn listed_session(
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         title: title.to_owned(),
         title_pending: false,
@@ -1026,7 +1029,6 @@ pub fn listed_session(
         standing_inputs: Default::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(created_at),
         updated_at: SessionTimestamp(updated_at),
     }))

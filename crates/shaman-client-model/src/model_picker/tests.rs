@@ -962,8 +962,6 @@ fn landing_picking_setting_value_still_pins_and_follow_row_sends_nothing() {
         .model_picker()
         .posture_section(&settings)
         .expect("Claude posture section on Landing");
-    assert!(section.editable);
-    assert!(section.remote_update_notice.is_none());
     let default_posture = ApprovalPosture::Claude {
         permission_mode: ClaudePermissionMode::Default,
     };
@@ -1539,102 +1537,6 @@ fn landing_posture_refusal_retry_and_leaving_failed_provisional() {
 }
 
 #[test]
-fn landing_posture_toward_older_remote_is_inert_and_names_remote() {
-    let settings = EffectiveSettings::default();
-    let legacy = Outlook::Remote("legacy".to_owned());
-    let legacy_catalog = fresh_all_providers_catalog(None, None, None);
-    let claude_sel = claude_sonnet().default_agent_selection();
-
-    let mut model = ClientModel::new(Workspace::directory(fixtures::root().to_path_buf()));
-    let _ = fixtures::act(&mut model, ReaderAct::TurnOutlook(legacy.clone()));
-    let _ = fixtures::act(
-        &mut model,
-        ReaderAct::ChooseAgentSelection(claude_sel.clone()),
-    );
-    model
-        .model_picker_mut()
-        .adopt_catalog(legacy.clone(), legacy_catalog);
-
-    // Under-composer reading says the Remote's Setting decides, with no posture value.
-    let reading = model.composer_agent_reading();
-    assert_eq!(
-        reading.posture_words.as_deref(),
-        Some("legacy's setting decides")
-    );
-    assert!(!reading.posture_unknown);
-
-    // Opening picker on legacy's Landing returns a ListModels request for legacy.
-    let current_posture = model.landing_approval_posture();
-    let req = model
-        .model_picker_mut()
-        .open_landing(Some(&claude_sel), current_posture);
-    assert_eq!(req.outlook(), &legacy);
-
-    let section = model
-        .model_picker()
-        .posture_section(&settings)
-        .expect("posture section shown on legacy Remote");
-    assert!(
-        !section.editable,
-        "posture rows take no press on a Remote that does not know a posture on a new Session"
-    );
-    let notice = section
-        .remote_update_notice
-        .as_deref()
-        .expect("update notice naming Remote");
-    assert!(notice.contains("legacy"), "notice names Remote: {notice}");
-    assert!(
-        !notice.to_lowercase().contains("version") && !notice.to_lowercase().contains("floor"),
-        "notice never says version or floor: {notice}"
-    );
-    assert_eq!(
-        section.groups[0]
-            .follow_setting
-            .as_ref()
-            .unwrap()
-            .setting_words
-            .as_deref(),
-        Some("legacy's setting decides")
-    );
-
-    // Every posture mutation returns false on legacy's Landing!
-    assert!(
-        !model
-            .model_picker_mut()
-            .choose_posture_override(ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::AcceptEdits,
-            })
-    );
-    assert!(!model.model_picker_mut().choose_posture_follow_setting());
-    assert!(!model.model_picker_mut().step_posture(0, 1, &settings));
-
-    // Meanwhile in an OPEN Session on legacy, posture rows remain editable!
-    let open_posture = SessionApprovalPosture {
-        value: ApprovalPosture::Claude {
-            permission_mode: ClaudePermissionMode::Default,
-        },
-        pinned: false,
-        application: ApprovalPostureApplication::Applied,
-    };
-    let _ = model.model_picker_mut().open(
-        Some(&claude_sel),
-        Some(ProviderId::new("claude")),
-        Some(open_posture),
-        true,
-    );
-    let open_section = model.model_picker().posture_section(&settings).unwrap();
-    assert!(open_section.editable);
-    assert!(open_section.remote_update_notice.is_none());
-    assert!(
-        model
-            .model_picker_mut()
-            .choose_posture_override(ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::AcceptEdits,
-            })
-    );
-}
-
-#[test]
 fn landing_unmaterializable_other_provider_model_cannot_commit_or_wipe_posture() {
     let mut catalog = fresh_all_providers_catalog(
         Some(ApprovalPosture::Claude {
@@ -1869,53 +1771,6 @@ fn whether_a_provider_has_a_posture_is_read_off_its_catalog() {
         Some(copilot)
     )));
     assert!(!has(native("copilot", Some(ProviderKind::Native), None)));
-    // A Server older than ACP Providers names no kind: its Native Providers
-    // have one by their IDs, and nothing else does.
-    assert!(has(native("codex", None, None)));
-    assert!(has(native("claude", None, None)));
-    assert!(has(native("copilot", None, None)));
-    assert!(!has(native("gemini", None, None)));
-}
-
-/// An ACP Provider's catalog without a posture says nothing of the Remote's
-/// age, since a Remote new enough to host it may not report one; a Native
-/// Provider's says the Remote is too old to take one on a new Session.
-#[test]
-fn only_a_native_providers_missing_posture_says_a_remote_is_too_old() {
-    let studio = Outlook::Remote("studio".to_owned());
-    let native_without = ProviderModelCatalog {
-        provider: ProviderId::new("claude"),
-        display_name: "Claude".to_owned(),
-        models: vec![claude_sonnet()],
-        status: ProviderCatalogStatus::Fresh,
-        approval_posture: None,
-        kind: Some(shaman_protocol::ProviderKind::Native),
-        capabilities: None,
-    };
-    let legacy_without = ProviderModelCatalog {
-        kind: None,
-        ..native_without.clone()
-    };
-    for (catalog, too_old) in [
-        (acp_catalog(None), false),
-        (native_without, true),
-        (legacy_without, true),
-    ] {
-        let provider = catalog.provider.clone();
-        let mut picker = ModelPicker::default();
-        picker.adopt_outlook(studio.clone());
-        picker.adopt_catalog(
-            studio.clone(),
-            ModelCatalog {
-                providers: vec![catalog],
-            },
-        );
-        assert_eq!(
-            picker.remote_lacks_new_session_posture(&provider),
-            too_old,
-            "{provider}"
-        );
-    }
 }
 
 #[test]

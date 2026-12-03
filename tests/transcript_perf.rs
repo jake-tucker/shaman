@@ -58,7 +58,7 @@ fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnap
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -77,6 +77,7 @@ fn session_snapshot(workspace: &std::path::Path, sections: usize) -> SessionSnap
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     };
     for section in 1..=sections {
         let prompt_id = PromptId::new();

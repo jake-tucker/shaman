@@ -1268,7 +1268,7 @@ mod tests {
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         };
         let prompt = Prompt {
             id: PromptId::new(),
@@ -1307,6 +1307,7 @@ mod tests {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         };
         for (entry, item) in [
             (
@@ -1372,7 +1373,6 @@ mod tests {
                 standing_inputs: SessionStandingInputs::default(),
                 total_usage: None,
                 own_cost: None,
-                remote_subsessions: Vec::new(),
                 created_at: SessionTimestamp(1),
                 updated_at: SessionTimestamp(2),
             },
@@ -1917,9 +1917,13 @@ mod tests {
                 description: "map the seams".to_owned(),
                 model: None,
                 session_id: SessionId::new(),
-                brokered: false,
+                brokered: true,
                 duration_ms: None,
                 delegated_at: Some(SessionTimestamp(13)),
+                // A remote brokered Subagent's row keeps where it lives.
+                origin: Some("studio".to_owned()),
+                origin_fingerprint: Some("studio-key".to_owned()),
+                workspace_path: Some(std::path::PathBuf::from("elsewhere")),
             },
             Activity::Compaction {
                 id: ActivityId::new(),
@@ -1932,15 +1936,6 @@ mod tests {
                 error: None,
                 summary: None,
                 summary_truncated: false,
-            },
-            Activity::Subsession {
-                id: ActivityId::new(),
-                turn_id: working,
-                session_id: SessionId::new(),
-                origin: None,
-                origin_fingerprint: None,
-                title: "New Session".to_owned(),
-                prompt: "Tidy the listing".to_owned(),
             },
             command(working, ActivityStatus::Active, ""),
             Activity::Status {
@@ -1982,12 +1977,11 @@ mod tests {
             reasoning,
             subagent,
             compaction,
-            subsession,
             truncated,
             ..,
         ] = ids[..]
         else {
-            unreachable!("thirteen Activities were added");
+            unreachable!("twelve Activities were added");
         };
         let replying = message(working, MessageRole::Agent, MessageStatus::Streaming, "");
         let replying_id = replying.id;
@@ -2115,10 +2109,6 @@ mod tests {
                     error: None,
                     summary: Some("What came before".to_owned()),
                     summary_truncated: false,
-                },
-                SessionChange::SubsessionTitleChanged {
-                    activity_id: subsession,
-                    title: "Tidy the listing".to_owned(),
                 },
             ],
         )

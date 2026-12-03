@@ -601,7 +601,7 @@ impl SessionStore {
                 working_since: Some(timestamp),
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: vec![prompt],
@@ -622,6 +622,7 @@ impl SessionStore {
             total_cost: None,
             own_cost: None,
             attachments,
+            queued_delegations: 0,
         };
         let (updates, _) = broadcast::channel(SESSION_UPDATE_CAPACITY);
         let summary = SessionSummary {
@@ -637,7 +638,6 @@ impl SessionStore {
             // And with nothing consumed: no Turn has run to report anything.
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: timestamp,
             updated_at: timestamp,
         };

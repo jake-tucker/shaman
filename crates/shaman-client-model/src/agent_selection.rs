@@ -325,16 +325,11 @@ impl AgentSelections {
     }
 
     /// Records the Provider a Server's `Health` says a new Session would get,
-    /// matching `shaman-thin-client`'s rule: `new_session_agent()`, falling
-    /// back to `landing_agent_selection` only when a Server is too old to say.
+    /// matching `shaman-thin-client`'s rule: `new_session_agent()`.
     pub(crate) fn note_server_health(&mut self, origin: &Outlook, health: &Health) {
         let provider = match health.new_session_agent() {
             NewSessionAgent::Agent(selection) => Some(selection.provider),
             NewSessionAgent::NoAgent => None,
-            NewSessionAgent::NotSaid => health
-                .landing_agent_selection
-                .as_ref()
-                .map(|selection| selection.provider.clone()),
         };
         self.server_worktree_provider
             .insert(origin.clone(), provider);

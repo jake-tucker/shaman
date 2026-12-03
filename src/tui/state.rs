@@ -39,14 +39,14 @@ use shaman_client_model::{
 
 use crate::{
     protocol::{
-        Activity, ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId,
-        ApprovalId, AttachmentId, CreateSessionRequest, EffectiveSettings, ListenerState,
-        MAX_TITLE_CHARS, MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId,
-        QuestionnaireId, RelayState, ResolveWorkspaceRequest, SessionErrorCode, SessionId,
-        SessionListItem, SessionReference, SessionSnapshot, SettingMutation, SettingsDiagnostic,
-        SettingsSnapshot, SkillCatalog, SkillCatalogRequest, TextSelectionCopy, UnreachableReason,
-        UpdateAgentSelectionRequest, UsageMetricsBreakdown, UsageMetricsModelView, Workspace,
-        WorkspaceId, one_line_title, settings::SettingChoiceSurface,
+        Activity, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
+        AttachmentId, CreateSessionRequest, EffectiveSettings, ListenerState, MAX_TITLE_CHARS,
+        MessageId, ModelCatalog, Outlook, PromptDelivery, PromptId, QuestionnaireId, RelayState,
+        ResolveWorkspaceRequest, SessionErrorCode, SessionId, SessionListItem, SessionReference,
+        SessionSnapshot, SettingMutation, SettingsDiagnostic, SettingsSnapshot, SkillCatalog,
+        SkillCatalogRequest, TextSelectionCopy, UnreachableReason, UpdateAgentSelectionRequest,
+        UsageMetricsBreakdown, UsageMetricsModelView, Workspace, WorkspaceId, one_line_title,
+        settings::SettingChoiceSurface,
     },
     terminal::{CellSize, GraphicsProtocol, TerminalFacts},
     theme::{Theme, ThemeCatalog},
@@ -644,7 +644,7 @@ pub struct TuiState {
     remote_icons: HashMap<String, String>,
     /// A Session heading a tree of its own that the reader asked to open from
     /// a Transcript entry leading into it — a Sidekick's, from a Prompt it
-    /// sent, or a Subsession, from the row recording its beginning — until
+    /// sent — until
     /// that Session is in hand or cannot be. The Transcript the reader asked
     /// from stays on show meanwhile, and stays if it cannot be opened.
     opening_led: Option<LedOpening>,
@@ -1791,40 +1791,9 @@ impl TuiState {
         }
     }
 
-    /// The Session the Subsession row `row` of the open Transcript leads
-    /// into, `session_id`, where it may be opened: on the open Session's own
-    /// Server, or — begun on a Remote — on that Remote, from this client's
-    /// own Server's Transcripts, a Remote's Remote being nothing this client
-    /// reaches. None where that Session is known to be gone.
-    fn subsession_led_into(
-        &self,
-        row: ActivityId,
-        session_id: SessionId,
-    ) -> Option<SessionReference> {
-        let remote = self.model.open().projection().and_then(|session| {
-            session
-                .snapshot()
-                .activities
-                .iter()
-                .find_map(|activity| match activity {
-                    Activity::Subsession { id, origin, .. } if *id == row => origin.clone(),
-                    _ => None,
-                })
-        });
-        let begun = match remote {
-            None => self.reference_in_current_origin(session_id)?,
-            Some(remote) => {
-                let current = self.model.open().reference()?;
-                (current.origin == Outlook::Local)
-                    .then(|| SessionReference::new(Outlook::Remote(remote), session_id))?
-            }
-        };
-        (!self.model.has_departed(&begun)).then_some(begun)
-    }
-
     /// Whether a Session a Transcript entry leads into — the Sidekick's that
-    /// sent a Prompt or gave an Answer, or a Subsession a Sidekick began — may
-    /// be offered as the way in: a Session not known to be gone.
+    /// sent a Prompt or gave an Answer — may be offered as the way in: a
+    /// Session not known to be gone.
     pub(super) fn led_session_reachable(&self, session_id: SessionId) -> bool {
         self.reference_in_current_origin(session_id)
             .is_some_and(|session| !self.model.has_departed(&session))
@@ -2450,7 +2419,6 @@ impl TuiState {
             | ManagedEvent::SessionTitlePendingChanged(_)
             | ManagedEvent::SessionSettlementChanged(_)
             | ManagedEvent::SessionStandingInputsChanged(_)
-            | ManagedEvent::SessionRemoteSubsessionsChanged(_)
             | ManagedEvent::SessionWorkingChanged(_)
             | ManagedEvent::SessionMonitoringChanged(_) => {}
             // Neither listing surface states a Session's total yet — the
@@ -3209,13 +3177,6 @@ impl TuiState {
                 return self
                     .reference_in_current_origin(session_id)
                     .map(|session| SemanticCommandId::SubagentOpen.on_session(session));
-            }
-            // So is a Subsession's row the way into the Session a Sidekick
-            // began, where that Session is not known to be gone.
-            UnitKey::Subsession { row, session_id } => {
-                return self
-                    .subsession_led_into(row, session_id)
-                    .map(|session| SemanticCommandId::SubsessionOpen.on_session(session));
             }
             // The heading naming the Sidekick is the way into its Session,
             // where that Session is not known to be gone; what the Sidekick
@@ -11380,16 +11341,10 @@ impl Application {
                 | SemanticSubject::Text(_)
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
             }),
-            // A Sidekick's Session, opened from a Prompt it sent, and a Session
-            // a Sidekick began, opened from the Transcript row recording it,
-            // each head a tree of their own; the two commands open them on the
-            // same terms and differ only in how a failure names what did not
-            // open.
+            // A Sidekick's Session, opened from a Prompt it sent, heads a tree
+            // of its own.
             SemanticCommandId::SidekickOpen => {
                 Ok(self.open_led_session(invocation.subject, "the sidekick's session"))
-            }
-            SemanticCommandId::SubsessionOpen => {
-                Ok(self.open_led_session(invocation.subject, "the subsession"))
             }
             // Stopping a Subagent is interrupting its child Session, on the
             // same subject terms as opening one.

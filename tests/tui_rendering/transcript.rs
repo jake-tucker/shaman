@@ -4040,6 +4040,9 @@ fn subagent_activity_session(
         brokered: false,
         duration_ms,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     (snapshot, activity_id)
 }
@@ -5682,6 +5685,9 @@ fn each_row_of_a_resumed_subagent_reads_and_settles_as_its_own_stretch() {
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     });
     snapshot.transcript.push(TranscriptItem::Activity {
         activity_id: resume_id,

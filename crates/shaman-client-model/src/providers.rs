@@ -3,12 +3,9 @@
 //!
 //! Each Origin's catalog says what its Providers are called, which kind each
 //! is and what each can do (ADR-0091), and a Client reads all three from there
-//! ([`crate::model_picker::ModelPicker::capabilities_on`]). A Serving Server
-//! older than [`shaman_protocol::ACP_PROVIDERS_SINCE`] names no capabilities,
-//! every Provider it hosts being one of the three Native Providers, so a
-//! Client reads what those declared then from here. The same floor stands for
-//! a Provider no catalog in hand lists yet, so a Native Provider never loses
-//! what it can do while its catalog is on its way.
+//! ([`crate::model_picker::ModelPicker::capabilities_on`]). The floor here
+//! stands for a Provider no catalog in hand lists yet, so a Native Provider
+//! never loses what it can do while its catalog is on its way.
 //!
 //! Nothing beyond the three Native Providers belongs here: an ACP Provider is
 //! known only by its catalog.
@@ -16,8 +13,7 @@
 use shaman_protocol::{ManualCompaction, ProviderCapabilities, ProviderId};
 
 /// What `provider` can do where no catalog says: what each Native Provider
-/// declared before catalogs named capabilities, and the default for any
-/// other Provider.
+/// declares, and the default for any other Provider.
 pub fn floor_capabilities(provider: &ProviderId) -> ProviderCapabilities {
     let (supports_subagent_stop, manual_compaction, offers_context_breakdown) =
         match provider.as_str() {

@@ -272,40 +272,6 @@ fn workspace_skill_catalog_round_trips_only_safe_provider_neutral_metadata() {
     );
 }
 
-/// Whether Subsessions are hidden is a Setting every Client is told and may
-/// pin: it rides the settings snapshot, which refuses fields it does not
-/// know, and has a mutation of its own.
-#[test]
-fn hiding_subsessions_rides_the_settings_snapshot_and_has_its_own_mutation() {
-    const {
-        assert!(
-            PROTOCOL_VERSION >= 78,
-            "a Setting the settings snapshot and its mutations carry changes the wire"
-        );
-    }
-    let mut settings = shaman::protocol::EffectiveSettings::default();
-    settings.sidekick.hide_subsessions = true;
-    let encoded = serde_json::to_value(&settings).expect("encode the effective Settings");
-    assert_eq!(encoded["sidekick"], json!({ "hide_subsessions": true }));
-    assert_eq!(
-        serde_json::from_value::<shaman::protocol::EffectiveSettings>(encoded)
-            .expect("decode the effective Settings"),
-        settings
-    );
-
-    let mutation = shaman::protocol::SettingMutation::SidekickHideSubsessions { value: Some(true) };
-    let expected = json!({ "setting": "sidekick_hide_subsessions", "value": true });
-    assert_eq!(
-        serde_json::to_value(&mutation).expect("encode the mutation"),
-        expected
-    );
-    assert_eq!(
-        serde_json::from_value::<shaman::protocol::SettingMutation>(expected)
-            .expect("decode the mutation"),
-        mutation
-    );
-}
-
 /// A Workspace carries its Icon and its Description on the wire, and
 /// tolerates their absence: a Session's stored metadata written before either
 /// field existed holds `Workspace` objects without them at all, and must
@@ -440,17 +406,9 @@ fn health_carries_whether_the_server_has_been_onboarded() {
 }
 
 /// Health says the Agent a Session begun with none would get, beside the
-/// one the Server has stored, and says it is none where it is: what a Server
-/// that does not send it says is read as nothing, as a Peer of an older
-/// Server reads it, and told from a Server saying none by what it speaks.
+/// one the Server has stored, and says it is none where it is.
 #[test]
 fn health_says_the_agent_selection_a_new_session_would_get() {
-    const {
-        assert!(
-            PROTOCOL_VERSION >= shaman::protocol::NEW_SESSION_AGENT_SELECTION_SINCE,
-            "saying the Agent a new Session would get changes the wire"
-        );
-    }
     let identity = |protocol_version| shaman::protocol::ServerIdentity {
         instance_id: Uuid::nil(),
         pid: 1,
@@ -482,7 +440,6 @@ fn health_says_the_agent_selection_a_new_session_would_get() {
         serde_json::from_value::<shaman::protocol::Health>(encoded).expect("decode health"),
         health
     );
-    assert!(health.says_new_session_agent_selection());
     assert_eq!(
         health.new_session_agent(),
         shaman::protocol::NewSessionAgent::Agent(fallen_back.clone())
@@ -503,31 +460,6 @@ fn health_says_the_agent_selection_a_new_session_would_get() {
         none.new_session_agent(),
         shaman::protocol::NewSessionAgent::NoAgent,
         "a Server saying none is read as saying none"
-    );
-
-    let mut older = serde_json::to_value(
-        shaman::protocol::Health::new(
-            identity(shaman::protocol::NEW_SESSION_AGENT_SELECTION_SINCE - 1),
-            shaman::protocol::LifecycleState::Ready,
-        )
-        .with_landing_agent_selection(Some(stored.clone())),
-    )
-    .expect("encode health");
-    older
-        .as_object_mut()
-        .expect("health is an object")
-        .remove("new_session_agent_selection");
-    let older = serde_json::from_value::<shaman::protocol::Health>(older)
-        .expect("a Server that does not say is still read");
-    assert_eq!(older.new_session_agent_selection, None);
-    assert_eq!(older.landing_agent_selection, Some(stored));
-    assert!(
-        !older.says_new_session_agent_selection(),
-        "a Server that does not say is not read as saying none"
-    );
-    assert_eq!(
-        older.new_session_agent(),
-        shaman::protocol::NewSessionAgent::NotSaid
     );
 }
 
@@ -664,7 +596,7 @@ fn session_summary_round_trips_with_discovery_metadata() {
             working_since: Some(SessionTimestamp(1_755_497_600_100)),
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         title: "Explain this workspace".to_owned(),
         title_pending: false,
@@ -684,7 +616,6 @@ fn session_summary_round_trips_with_discovery_metadata() {
             cost,
             is_partial: false,
         }),
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(1_755_497_600_000),
         updated_at: SessionTimestamp(1_755_497_600_321),
     };
@@ -815,7 +746,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision(7),
         prompts: vec![Prompt {
@@ -913,6 +844,7 @@ fn session_snapshot_fixture() -> SessionSnapshot {
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 
@@ -1235,214 +1167,27 @@ fn session_at(id: SessionId, workspace: &std::path::Path) -> Session {
         working_since: None,
         monitoring_since: None,
         parent: None,
-        begun_by: None,
+        remote_parent: None,
     }
 }
 
+/// A Subagent of a tree that lives on a Remote names that Remote by name and
+/// by key, and the Remote its spawner lives on where that is the Remote too;
+/// one of the heading Server's own says none of them. A Subagent leaving the
+/// tree names its Remote, where it lived on one.
 #[test]
-fn a_sidekicks_tree_carries_the_sessions_it_has_a_hand_in_and_every_other_tree_is_unchanged() {
-    const {
-        assert!(
-            PROTOCOL_VERSION >= 76,
-            "the Sessions a Sidekick's tree carries change the wire"
-        );
-    }
-    use shaman::protocol::{
-        SubagentTreeChange, SubagentTreeRevision, SubagentTreeSession, SubagentTreeSnapshot,
-        SubagentTreeTopLevel,
-    };
-    let sidekick = SessionId::from_uuid(fixture_id("0198b27e-3a01-7c4c-a83b-a83a4787453f"));
-    let acted_on = SessionId::from_uuid(fixture_id("0198b27e-26ec-7c4c-a83b-a83a4787453f"));
-    let workspace = std::env::temp_dir().join("auth");
-    let entry = SubagentTreeSession {
-        subagents_unshown: false,
-        unconfirmed: false,
-        session_id: acted_on,
-        origin: None,
-        origin_fingerprint: None,
-        unanswered: false,
-        title: "Fix the flaky login test".to_owned(),
-        subsession: true,
-        workspace_path: workspace.clone(),
-        workspace_icon: Some("cod-shield".to_owned()),
-        provider: Some(ProviderId::new("claude")),
-        model: Some(ModelId::new("sonnet")),
-        status: Some(ActivityStatus::Completed),
-        worked_ms: Some(12_000),
-        working_since: None,
-        monitoring_since: None,
-        needs_intervention: false,
-        waiting: Default::default(),
-        acted_at: SessionTimestamp(1_700),
-    };
-    let snapshot = SubagentTreeSnapshot {
-        revision: SubagentTreeRevision::INITIAL,
-        top_level: SubagentTreeTopLevel {
-            own_working_since: None,
-            status: None,
-            worked_ms: None,
-            session_id: sidekick,
-            title: "Plan the work".to_owned(),
-            title_pending: false,
-            working_since: None,
-            monitoring_since: None,
-            needs_intervention: false,
-            waiting: Default::default(),
-            sidekick: true,
-            workspace_path: std::path::PathBuf::new(),
-            workspace_icon: None,
-            provider: None,
-            model: None,
-        },
-        subagents: Vec::new(),
-        sessions: vec![entry.clone()],
-    };
-    let encoded = serde_json::to_value(&snapshot).expect("encode a Sidekick's tree");
-    assert_eq!(encoded["top_level"]["sidekick"], json!(true));
-    assert_eq!(
-        encoded["sessions"],
-        json!([{
-            "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f",
-            "title": "Fix the flaky login test",
-            "subsession": true,
-            "workspace_path": workspace,
-            "workspace_icon": "cod-shield",
-            "provider": "claude",
-            "model": "sonnet",
-            "status": "completed",
-            "worked_ms": 12000,
-            "working_since": null,
-            "monitoring_since": null,
-            "needs_intervention": false,
-            "acted_at": 1700
-        }])
-    );
-    assert_eq!(
-        serde_json::from_value::<SubagentTreeSnapshot>(encoded).expect("decode the tree"),
-        snapshot
-    );
-
-    let ordinary = SubagentTreeSnapshot {
-        top_level: SubagentTreeTopLevel {
-            sidekick: false,
-            ..snapshot.top_level.clone()
-        },
-        sessions: Vec::new(),
-        ..snapshot.clone()
-    };
-    let encoded = serde_json::to_value(&ordinary).expect("encode an ordinary tree");
-    assert!(
-        encoded.get("sessions").is_none() && encoded["top_level"].get("sidekick").is_none(),
-        "any other tree is said as it always was: {encoded}"
-    );
-
-    assert_eq!(
-        serde_json::to_value(SubagentTreeChange::SessionLeft {
-            session_id: acted_on,
-            origin: None,
-        })
-        .expect("encode a Session leaving"),
-        json!({
-            "type": "session_left",
-            "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f"
-        })
-    );
-    // A Remote's Session is named by its Remote, in the tree and leaving it,
-    // and one whose Remote does not answer keeps what named it and nothing of
-    // its work.
-    let unanswered = SubagentTreeSession {
-        origin: Some("workstation".to_owned()),
-        unanswered: true,
-        title: "Write the parser".to_owned(),
-        subsession: false,
-        workspace_icon: None,
-        provider: None,
-        model: None,
-        status: None,
-        worked_ms: None,
-        ..entry.clone()
-    };
-    let encoded = serde_json::to_value(&unanswered).expect("encode a Remote's Session");
-    assert_eq!(
-        (
-            &encoded["origin"],
-            &encoded["unanswered"],
-            &encoded["title"]
-        ),
-        (
-            &json!("workstation"),
-            &json!(true),
-            &json!("Write the parser")
-        )
-    );
-    assert_eq!(
-        serde_json::from_value::<SubagentTreeSession>(encoded).expect("decode it"),
-        unanswered
-    );
-    assert_eq!(
-        serde_json::to_value(SubagentTreeChange::SessionLeft {
-            session_id: acted_on,
-            origin: Some("workstation".to_owned()),
-        })
-        .expect("encode a Remote's Session leaving"),
-        json!({
-            "type": "session_left",
-            "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f",
-            "origin": "workstation"
-        })
-    );
-    let changed = SubagentTreeChange::SessionChanged { entry };
-    assert_eq!(
-        serde_json::from_value::<SubagentTreeChange>(
-            serde_json::to_value(&changed).expect("encode a Session changing")
-        )
-        .expect("decode a Session changing"),
-        changed
-    );
-}
-
-/// A tree's Session or Subagent on a Remote names that Remote's key beside
-/// its name, as a Subsession's row does, so a reader on another Server can
-/// tell which Server it is. One of the heading Server's own says neither, and
-/// a tree from a Server too old to say the key reads as naming none.
-#[test]
-fn a_trees_session_and_subagent_on_a_remote_name_its_key_beside_its_name() {
-    const {
-        assert!(
-            PROTOCOL_VERSION >= 119,
-            "the key of a tree's Remote changes the wire"
-        );
-    }
-    use shaman::protocol::{SubagentTreeEntry, SubagentTreeSession};
+fn a_trees_remote_subagent_names_its_remote_and_leaves_by_it() {
+    use shaman::protocol::{SubagentTreeChange, SubagentTreeEntry};
     let session_id = SessionId::from_uuid(fixture_id("0198b27e-26ec-7c4c-a83b-a83a4787453f"));
     let parent = SessionId::from_uuid(fixture_id("0198b27e-3a01-7c4c-a83b-a83a4787453f"));
-    let session = SubagentTreeSession {
-        subagents_unshown: false,
-        unconfirmed: false,
-        session_id,
-        origin: Some("workstation".to_owned()),
-        origin_fingerprint: Some("ab12cd34ef56".to_owned()),
-        unanswered: false,
-        title: "Write the parser".to_owned(),
-        subsession: false,
-        workspace_path: std::env::temp_dir().join("parser"),
-        workspace_icon: None,
-        provider: None,
-        model: None,
-        status: None,
-        worked_ms: None,
-        working_since: None,
-        monitoring_since: None,
-        needs_intervention: false,
-        waiting: Default::default(),
-        acted_at: SessionTimestamp(1_700),
-    };
+    let workspace = std::env::temp_dir().join("parser");
     let entry = SubagentTreeEntry {
         session_id,
         origin: Some("workstation".to_owned()),
         origin_fingerprint: Some("ab12cd34ef56".to_owned()),
         unanswered: false,
         parent_session_id: parent,
+        parent_origin: Some("workstation".to_owned()),
         spawn_order: 0,
         name: "Explore".to_owned(),
         title: "Survey the flaky tests".to_owned(),
@@ -1453,74 +1198,72 @@ fn a_trees_session_and_subagent_on_a_remote_name_its_key_beside_its_name() {
         monitoring_since: None,
         needs_intervention: false,
         waiting: Default::default(),
+        workspace_path: workspace.clone(),
+        workspace_icon: Some("cod-shield".to_owned()),
+        brokered: true,
+        provider: Some(ProviderId::new("claude")),
+        queued_delegations: 2,
     };
-    for (kind, mut encoded) in [
-        (
-            "Session",
-            serde_json::to_value(&session).expect("encode a Remote's Session"),
-        ),
-        (
-            "Subagent",
-            serde_json::to_value(&entry).expect("encode a Remote's Subagent"),
-        ),
-    ] {
-        assert_eq!(
-            (&encoded["origin"], &encoded["origin_fingerprint"]),
-            (&json!("workstation"), &json!("ab12cd34ef56")),
-            "a {kind} on a Remote names it by name and by key"
-        );
-        encoded
-            .as_object_mut()
-            .expect("an entry is an object")
-            .remove("origin_fingerprint");
-        let older = match kind {
-            "Session" => {
-                serde_json::from_value::<SubagentTreeSession>(encoded)
-                    .expect("decode an older Server's Session")
-                    .origin_fingerprint
-            }
-            _ => {
-                serde_json::from_value::<SubagentTreeEntry>(encoded)
-                    .expect("decode an older Server's Subagent")
-                    .origin_fingerprint
-            }
-        };
-        assert_eq!(older, None, "an older Server's {kind} names no key");
-    }
+    let encoded = serde_json::to_value(&entry).expect("encode a Remote's Subagent");
     assert_eq!(
-        serde_json::from_value::<SubagentTreeSession>(
-            serde_json::to_value(&session).expect("encode it")
+        (
+            &encoded["origin"],
+            &encoded["origin_fingerprint"],
+            &encoded["parent_origin"],
+            &encoded["workspace_path"],
+            &encoded["queued_delegations"],
+        ),
+        (
+            &json!("workstation"),
+            &json!("ab12cd34ef56"),
+            &json!("workstation"),
+            &json!(workspace),
+            &json!(2),
         )
-        .expect("decode it"),
-        session
     );
     assert_eq!(
-        serde_json::from_value::<SubagentTreeEntry>(
-            serde_json::to_value(&entry).expect("encode it")
-        )
-        .expect("decode it"),
+        serde_json::from_value::<SubagentTreeEntry>(encoded).expect("decode it"),
         entry
     );
 
-    let own_session = SubagentTreeSession {
+    let own = SubagentTreeEntry {
         origin: None,
         origin_fingerprint: None,
-        ..session
-    };
-    let own_entry = SubagentTreeEntry {
-        origin: None,
-        origin_fingerprint: None,
+        parent_origin: None,
+        brokered: false,
+        provider: None,
+        workspace_icon: None,
+        queued_delegations: 0,
         ..entry
     };
-    for encoded in [
-        serde_json::to_value(&own_session).expect("encode an own Session"),
-        serde_json::to_value(&own_entry).expect("encode an own Subagent"),
+    let encoded = serde_json::to_value(&own).expect("encode an own Subagent");
+    for unsaid in [
+        "origin",
+        "origin_fingerprint",
+        "parent_origin",
+        "brokered",
+        "provider",
+        "workspace_icon",
+        "queued_delegations",
     ] {
         assert!(
-            encoded.get("origin").is_none() && encoded.get("origin_fingerprint").is_none(),
-            "one of the heading Server's own names neither: {encoded}"
+            encoded.get(unsaid).is_none(),
+            "a Subagent of the heading Server's own says no {unsaid}: {encoded}"
         );
     }
+
+    assert_eq!(
+        serde_json::to_value(SubagentTreeChange::SubagentRemoved {
+            session_id,
+            origin: Some("workstation".to_owned()),
+        })
+        .expect("encode a Remote's Subagent leaving"),
+        json!({
+            "type": "subagent_removed",
+            "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f",
+            "origin": "workstation"
+        })
+    );
 }
 
 /// A Sidekick's act on a Remote travels there with its author, and stands
@@ -1554,33 +1297,6 @@ fn a_sidekick_on_a_peer_is_named_by_the_peer_alone() {
         "it names no Session of the Server holding what it sent"
     );
     assert_eq!(shaman::protocol::AUTHOR_HEADER, "x-shaman-author");
-    // Only the Sidekick's own Server knows it began a Session on a Remote, so
-    // the Sidekick's Session names those Sessions for every Client.
-    let began = shaman::protocol::RemoteSession {
-        origin: "workstation".to_owned(),
-        session_id: SessionId::from_uuid(fixture_id("0198b27e-26ec-7c4c-a83b-a83a4787453f")),
-    };
-    let changed = shaman::protocol::SessionCatalogChange::RemoteSubsessionsChanged {
-        session_id: SessionId::from_uuid(fixture_id("0198b27e-3a01-7c4c-a83b-a83a4787453f")),
-        remote_subsessions: vec![began],
-    };
-    let encoded = serde_json::to_value(&changed).expect("encode the change");
-    assert_eq!(
-        encoded,
-        json!({
-            "type": "remote_subsessions_changed",
-            "session_id": "0198b27e-3a01-7c4c-a83b-a83a4787453f",
-            "remote_subsessions": [{
-                "origin": "workstation",
-                "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f"
-            }]
-        })
-    );
-    assert_eq!(
-        serde_json::from_value::<shaman::protocol::SessionCatalogChange>(encoded)
-            .expect("decode the change"),
-        changed
-    );
     let peer = shaman::protocol::Peer {
         id: "ab12".to_owned(),
         fingerprint: "ab12".to_owned(),
@@ -1731,6 +1447,9 @@ fn an_act_on_a_peer_names_itself_and_an_intervention_says_when() {
         brokered: true,
         duration_ms: None,
         delegated_at: Some(SessionTimestamp(5)),
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     let encoded = serde_json::to_value(&delegated).expect("encode the row");
     assert_eq!(encoded["delegated_at"], json!(5));
@@ -1897,112 +1616,92 @@ fn a_session_its_server_cannot_read_is_refused_by_a_code_of_its_own() {
     );
 }
 
+/// A remote brokered Subagent's Session names the Session on the Peer that
+/// spawned it, and is a Subagent for it though it has no parent here; its
+/// row in its spawner's Transcript names the Remote it lives on by name and
+/// by key, and where it works. A Session of no Peer's says none of it.
 #[test]
-fn a_subsession_names_the_sidekick_that_began_it_and_its_row_names_the_subsession() {
-    const {
-        assert!(
-            PROTOCOL_VERSION >= 74,
-            "a Session's beginning author and the Subsession row change the wire, a Remote's \
-             included"
-        );
-        assert!(
-            PROTOCOL_VERSION >= 81,
-            "the key of the Remote a Subsession row leads onto changes the wire"
-        );
-    }
-    let sidekick = SessionId::from_uuid(fixture_id("0198b27e-3a01-7c4c-a83b-a83a4787453f"));
-    let subsession = SessionId::from_uuid(fixture_id("0198b27e-26ec-7c4c-a83b-a83a4787453f"));
+fn a_remote_subagent_names_its_remote_parent_and_its_row_names_its_remote() {
+    let parent = SessionId::from_uuid(fixture_id("0198b27e-3a01-7c4c-a83b-a83a4787453f"));
+    let subagent = SessionId::from_uuid(fixture_id("0198b27e-26ec-7c4c-a83b-a83a4787453f"));
     let workspace = std::env::temp_dir().join("auth");
-    let begun = Session {
-        begun_by: Some(Author::Sidekick {
-            session_id: sidekick,
-            title: "Plan the work".to_owned(),
-        }),
-        ..session_at(subsession, &workspace)
+    let remote_parent = shaman::protocol::RemoteParent {
+        peer_fingerprint: "ab12cd34ef56".to_owned(),
+        peer_name: "laptop".to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
     };
-    let encoded = serde_json::to_value(&begun).expect("encode a Subsession");
+    let spawned = Session {
+        remote_parent: Some(remote_parent),
+        ..session_at(subagent, &workspace)
+    };
+    assert!(spawned.is_subagent(), "a remote parent makes a Subagent");
+    let encoded = serde_json::to_value(&spawned).expect("encode a remote Subagent");
     assert_eq!(
-        encoded["begun_by"],
+        encoded["remote_parent"],
         json!({
-            "kind": "sidekick",
-            "session_id": "0198b27e-3a01-7c4c-a83b-a83a4787453f",
-            "title": "Plan the work"
-        }),
-        "a Subsession names the Sidekick that began it as the author a Prompt names"
+            "peer_fingerprint": "ab12cd34ef56",
+            "peer_name": "laptop",
+            "parent_session_id": "0198b27e-3a01-7c4c-a83b-a83a4787453f",
+            "root_session_id": "0198b27e-3a01-7c4c-a83b-a83a4787453f",
+            "ancestor_depth": 1,
+            "origin_max_depth": 4,
+            "origin_max_concurrent": 10
+        })
     );
-    assert_eq!(encoded["parent"], json!(null), "and is no one's child");
     assert_eq!(
-        serde_json::from_value::<Session>(encoded).expect("decode a Subsession"),
-        begun
+        encoded["parent"],
+        json!(null),
+        "and is no child of this Server's"
     );
-    let users_own = serde_json::to_value(session_at(subsession, &workspace))
+    assert_eq!(
+        serde_json::from_value::<Session>(encoded).expect("decode a remote Subagent"),
+        spawned
+    );
+    let users_own = serde_json::to_value(session_at(subagent, &workspace))
         .expect("encode the user's own Session");
     assert!(
-        users_own.get("begun_by").is_none(),
-        "a Session the user began carries no one on the wire: {users_own}"
+        users_own.get("remote_parent").is_none(),
+        "a Session no Peer spawned carries none on the wire: {users_own}"
     );
 
-    let row = Activity::Subsession {
+    let row = Activity::Subagent {
         id: ActivityId::from_uuid(fixture_id("0198b27e-4b11-7c4c-a83b-a83a4787453f")),
         turn_id: TurnId::from_uuid(fixture_id("0198b27e-2dc4-76ba-9895-f43db821fe3d")),
-        session_id: subsession,
-        origin: None,
-        origin_fingerprint: None,
-        title: "Fix the flaky login test".to_owned(),
-        prompt: "Fix the flaky login test in the auth suite.".to_owned(),
-    };
-    let expected = json!({
-        "kind": "subsession",
-        "id": "0198b27e-4b11-7c4c-a83b-a83a4787453f",
-        "turn_id": "0198b27e-2dc4-76ba-9895-f43db821fe3d",
-        "session_id": "0198b27e-26ec-7c4c-a83b-a83a4787453f",
-        "title": "Fix the flaky login test",
-        "prompt": "Fix the flaky login test in the auth suite."
-    });
-    assert_eq!(
-        serde_json::to_value(&row).expect("encode the row"),
-        expected
-    );
-    assert_eq!(
-        serde_json::from_value::<Activity>(expected).expect("decode the row"),
-        row
-    );
-    assert_eq!(
-        row.status(),
-        None,
-        "beginning a Subsession is a moment, not work that settles"
-    );
-    let remotes = Activity::Subsession {
-        id: row.id(),
-        turn_id: row.turn_id().expect("the row belongs to a Turn"),
-        session_id: subsession,
+        status: ActivityStatus::Active,
+        name: "Explore".to_owned(),
+        description: "Fix the flaky login test".to_owned(),
+        model: None,
+        session_id: subagent,
+        brokered: true,
+        duration_ms: None,
+        delegated_at: None,
         origin: Some("workstation".to_owned()),
         origin_fingerprint: Some("ab12cd34ef56".to_owned()),
-        title: "Fix the flaky login test".to_owned(),
-        prompt: "Fix the flaky login test in the auth suite.".to_owned(),
+        workspace_path: Some(workspace.clone()),
     };
-    let encoded = serde_json::to_value(&remotes).expect("encode a Remote's row");
+    let encoded = serde_json::to_value(&row).expect("encode a Remote's row");
     assert_eq!(
-        (&encoded["origin"], &encoded["origin_fingerprint"]),
-        (&json!("workstation"), &json!("ab12cd34ef56")),
+        (
+            &encoded["origin"],
+            &encoded["origin_fingerprint"],
+            &encoded["workspace_path"]
+        ),
+        (
+            &json!("workstation"),
+            &json!("ab12cd34ef56"),
+            &json!(workspace)
+        ),
         "a row leading onto a Remote names it by its Server's name and by its key, which a \
          reader on another Server knows it by"
     );
     assert_eq!(
         serde_json::from_value::<Activity>(encoded).expect("decode a Remote's row"),
-        remotes
-    );
-    let retitled = SessionChange::SubsessionTitleChanged {
-        activity_id: row.id(),
-        title: "Flaky login test".to_owned(),
-    };
-    assert_eq!(
-        serde_json::to_value(&retitled).expect("encode the retitling"),
-        json!({
-            "type": "subsession_title_changed",
-            "activity_id": "0198b27e-4b11-7c4c-a83b-a83a4787453f",
-            "title": "Flaky login test"
-        })
+        row
     );
 }
 
@@ -2925,6 +2624,9 @@ fn subagent_activity_lifecycle_uses_typed_incremental_updates() {
                     brokered: false,
                     duration_ms: None,
                     delegated_at: None,
+                    origin: None,
+                    origin_fingerprint: None,
+                    workspace_path: None,
                 },
             }],
         },
@@ -3492,7 +3194,7 @@ fn a_snapshot_and_its_updates_describe_the_attachments_its_session_binds() {
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         })
         .unwrap(),
         "revision": 1,
@@ -4526,8 +4228,8 @@ fn provider_model_catalog_approval_posture_is_optional_on_the_wire() {
     );
 }
 
-/// A catalog from a Server older than ACP Providers says nothing of a Provider's kind or what it
-/// can do, and reads as saying nothing; one that says either keeps what it says.
+/// A catalog may leave a Provider's kind and what it can do unsaid, and reads as saying nothing
+/// of them; one that says either keeps what it says.
 #[test]
 fn provider_model_catalog_kind_and_capabilities_are_optional_on_the_wire() {
     use shaman::protocol::{
@@ -4542,7 +4244,7 @@ fn provider_model_catalog_kind_and_capabilities_are_optional_on_the_wire() {
         "status": { "state": "fresh" },
     });
     let read: ProviderModelCatalog =
-        serde_json::from_value(older).expect("decode a catalog from before ACP Providers");
+        serde_json::from_value(older).expect("decode a catalog naming neither");
     assert!(read.kind.is_none() && read.capabilities.is_none());
     let written = serde_json::to_value(&read).expect("encode a catalog naming neither");
     assert!(written.get("kind").is_none() && written.get("capabilities").is_none());

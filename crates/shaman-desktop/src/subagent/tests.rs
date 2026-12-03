@@ -112,7 +112,6 @@ fn nested_tree_fixture() -> TreeFixture {
         top_level: fixtures::tree_top_level(
             &top,
             "Build desktop subagents",
-            false,
             Some("claude"),
             Some(ActivityStatus::Active),
         ),
@@ -137,7 +136,6 @@ fn nested_tree_fixture() -> TreeFixture {
                 Some("claude-sonnet-4-6"),
             ),
         ],
-        sessions: Vec::new(),
     };
     TreeFixture {
         top,
@@ -719,14 +717,14 @@ fn subagent_intervention_marks_aside_and_transcript_row_and_presents_in_bars_pla
 }
 
 /// A Sidekick's Session presents its Subagents as any Session does: the Aside is headed `"Subagents"` and lists only
-/// the Subagents it spawned, the Subagent Picker offers only those, and a Session it began is listed in the Sidebar as a
-/// row of its own (whatever `sidekick.hideSubsessions` says) and opens under no `"begun by …"`, with a tree of its own.
+/// the Subagents it spawned, the Subagent Picker offers only those, and another Session listed beside it in the Sidebar
+/// opens as a row of its own, with a tree of its own.
 #[test]
 fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     let now = SessionTimestamp(crate::testing::NOW);
     let sidekick = fixtures::session();
     let subagent = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
-    let began = fixtures::subsession(sidekick.id, "Sidekick");
+    let began = fixtures::session();
     let acted_on = fixtures::session();
 
     let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
@@ -734,13 +732,11 @@ fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     let began_ref = SessionReference::new(Outlook::Local, began.id);
     let acted_on_ref = SessionReference::new(Outlook::Local, acted_on.id);
 
-    // A Server may still name the Sessions a Sidekick began or acted on beneath its tree; no Client presents them.
     let tree = SubagentTreeSnapshot {
         revision: SubagentTreeRevision::INITIAL,
         top_level: fixtures::tree_top_level(
             &sidekick,
             "Sidekick",
-            true,
             Some("claude"),
             Some(ActivityStatus::Active),
         ),
@@ -753,24 +749,6 @@ fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
             ActivityStatus::Active,
             Some("claude-sonnet-4-6"),
         )],
-        sessions: vec![
-            fixtures::tree_session(
-                began.id,
-                None,
-                "Refactor client tree",
-                true,
-                Some(ActivityStatus::Active),
-                false,
-            ),
-            fixtures::tree_session(
-                acted_on.id,
-                None,
-                "Triage flaky test",
-                false,
-                Some(ActivityStatus::Active),
-                false,
-            ),
-        ],
     };
 
     let listed = vec![
@@ -799,7 +777,7 @@ fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     assert!(
         find(&rt, &aside::entry_key(&began_ref)).is_none()
             && find(&rt, &aside::entry_key(&acted_on_ref)).is_none(),
-        "the sessions it began or acted on have no entry beneath it"
+        "the other sessions listed have no entry beneath it"
     );
 
     press(&mut rt, WORKING_INDICATOR_SUBAGENTS);
@@ -817,27 +795,25 @@ fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     send_key(&mut rt, Key::Escape, BARE);
     assert!(!rt.state.model.subagent_picker().is_open());
 
-    // The Session it began stands in the Sidebar as a row of its own, though the Settings say to hide it.
-    assert!(rt.state.model.settings().sidekick.hide_subsessions);
+    // Another Session stands in the Sidebar as a row of its own.
     assert!(find(&rt, &sessions::key_of(&began_ref)).is_some());
 
-    // Opened, it heads a tree of its own, under no "begun by …".
+    // Opened, it heads a tree of its own.
     press(&mut rt, &sessions::key_of(&began_ref));
     let _ = asked(&mut replies);
     let mut began_snap = fixtures::snapshot(&began, "Refactor client tree");
     fixtures::still_working(&mut began_snap);
     hand_attached(&mut rt, began_ref.clone(), began_snap);
     assert_eq!(text_of(&rt, "band-title"), "Refactor client tree");
-    assert!(find(&rt, "band-begun-by").is_none());
     assert_eq!(
         rt.state.model.subagent_tree_request(),
         Some(began_ref.clone()),
-        "it asks for its own tree rather than standing in its sidekick's"
+        "it asks for its own tree rather than standing in the sidekick's"
     );
     assert_ne!(
         element(&rt, &sessions::key_of(&began_ref)).fill,
         element(&rt, &sessions::key_of(&sidekick_ref)).fill,
-        "its own sidebar row is filled, not its sidekick's"
+        "its own sidebar row is filled, not the sidekick's"
     );
 }
 
@@ -1223,7 +1199,6 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
                 top_level: fixtures::tree_top_level(
                     &top,
                     "Studio work",
-                    false,
                     Some("claude"),
                     Some(ActivityStatus::Active),
                 ),
@@ -1236,7 +1211,6 @@ fn removing_remote_outlook_while_aside_focused_clears_aside_focus_on_local_landi
                     ActivityStatus::Active,
                     Some("claude-sonnet-4-6"),
                 )],
-                sessions: Vec::new(),
             }),
         },
     );

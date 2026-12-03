@@ -16,11 +16,11 @@ use crate::{
     pricing::{CacheRateLookup, CacheRates, CacheRatesFuture},
     protocol::{
         Activity, ActivityId, ActivityStatus, Approval, ApprovalId, ApprovalInsights,
-        ApprovalOutcome, ApprovalSubject, Author, CompactionCounts, CompactionTrigger, Cost,
-        CountedCost, Decision, DelegationInsights, EstimatedSaving, FreedShare, InsightsQuery,
-        InsightsReport, InsightsTool, ModelId, ProviderId, QUARTER_HOUR_MS, QuarterHourTurns,
-        SessionId, SessionTimestamp, ToolTally, TranscriptItem, Turn, TurnDurations, TurnId,
-        TurnInsights, TurnStatus, Usage, UsageMetricsInterval,
+        ApprovalOutcome, ApprovalSubject, CompactionCounts, CompactionTrigger, Cost, CountedCost,
+        Decision, DelegationInsights, EstimatedSaving, FreedShare, InsightsQuery, InsightsReport,
+        InsightsTool, ModelId, ProviderId, QUARTER_HOUR_MS, QuarterHourTurns, SessionTimestamp,
+        ToolTally, TranscriptItem, Turn, TurnDurations, TurnId, TurnInsights, TurnStatus, Usage,
+        UsageMetricsInterval,
     },
     provider::ErrandCost,
     sidekick::SidekickWorkspace,
@@ -418,17 +418,6 @@ fn role(amount: Option<Cost>, is_partial: bool) -> CountedCost {
     CountedCost { amount, is_partial }
 }
 
-/// `session`, stored as begun by the Sidekick's Session `sidekick`, as a
-/// Subsession was before Subsessions were removed.
-fn begun_by(session: &mut PersistedSession, sidekick: SessionId) {
-    let author = Some(Author::Sidekick {
-        session_id: sidekick,
-        title: "Sidekick".to_owned(),
-    });
-    session.snapshot.session.begun_by = author.clone();
-    session.summary.session.begun_by = author;
-}
-
 #[tokio::test]
 async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying_it() {
     let directory = tempfile::tempdir().unwrap();
@@ -453,21 +442,19 @@ async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying
         turn_scoped(CODEX, at(2), 0.08),
         metered(CODEX, Some(at(3)), None, 1),
     ];
-    // A Sidekick, and the Subagent it delegated to. A Session stored as
-    // begun by it is a Session of the user's own, and its own native
-    // Subagent a Subagent like any other.
+    // A Sidekick, and the Subagent it delegated to, beside another Session
+    // of the user's own with a native Subagent of its own.
     let sidekick_workspace = SidekickWorkspace::beside(data.path()).unwrap();
     let mut sidekick = persisted(&sidekick_workspace.ensure().unwrap(), None);
     sidekick.snapshot.turns = vec![turn_scoped(CODEX, at(4), 0.02)];
     let sidekick_id = sidekick.snapshot.session.id;
     let mut sidekicks_subagent = persisted(directory.path(), Some(sidekick_id));
     sidekicks_subagent.snapshot.turns = vec![turn_scoped(CODEX, at(5), 0.03)];
-    let mut subsession = persisted(directory.path(), None);
-    begun_by(&mut subsession, sidekick_id);
-    subsession.snapshot.turns = vec![turn_scoped(CODEX, at(6), 0.01)];
-    let subsession_id = subsession.snapshot.session.id;
-    let mut subsessions_subagent = persisted(directory.path(), Some(subsession_id));
-    subsessions_subagent.snapshot.turns = vec![turn_scoped(CODEX, at(7), 0.04)];
+    let mut other = persisted(directory.path(), None);
+    other.snapshot.turns = vec![turn_scoped(CODEX, at(6), 0.01)];
+    let other_id = other.snapshot.session.id;
+    let mut others_subagent = persisted(directory.path(), Some(other_id));
+    others_subagent.snapshot.turns = vec![turn_scoped(CODEX, at(7), 0.04)];
     let (store, writer) = restore(
         directory.path(),
         vec![
@@ -476,8 +463,8 @@ async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying
             brokered,
             sidekick,
             sidekicks_subagent,
-            subsession,
-            subsessions_subagent,
+            other,
+            others_subagent,
         ],
     )
     .await;
@@ -492,7 +479,6 @@ async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying
             native_subagents: role(usd(0.12), false),
             brokered_subagents: role(usd(0.08), true),
             sidekicks: role(usd(0.02), false),
-            subsessions: CountedCost::default(),
             errands: CountedCost::default(),
         }
     );
@@ -699,6 +685,9 @@ fn delegated(
         brokered,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     }
 }
 

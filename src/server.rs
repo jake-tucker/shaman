@@ -71,6 +71,7 @@ use crate::skill_catalog::{SkillCatalogError, SkillCatalogService};
 use crate::storage::{StorageRepository, StorageSink, StorageWriter};
 
 mod attachments;
+mod brokered;
 mod connections;
 mod cutoff;
 mod election;
@@ -3603,6 +3604,10 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         )
         .get("/v1/sessions", list_sessions)
         .post("/v1/sessions", create_session)
+        .post(
+            crate::protocol::BROKERED_SUBAGENTS_PATH,
+            brokered::spawn_brokered_subagent,
+        )
         .post("/v1/usage-metrics", read_usage_metrics)
         .post("/v1/usage-metrics/insights", read_insights)
         .merge(
@@ -3660,6 +3665,22 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .post("/v1/sessions/{session_id}/compact", compact_session)
                 .get("/v1/sessions/{session_id}/context", context_breakdown)
                 .get(FILE_CHANGE_DIFFS_PATH, file_change_diffs)
+                .get(
+                    crate::protocol::BROKERED_READING_PATH,
+                    brokered::read_brokered_subagent,
+                )
+                .post(
+                    crate::protocol::BROKERED_DELEGATIONS_PATH,
+                    brokered::send_brokered_delegation,
+                )
+                .put(
+                    crate::protocol::REMOTE_PARENT_POSTURE_PATH,
+                    brokered::update_remote_parent_posture,
+                )
+                .get(
+                    crate::protocol::BROKERED_EVENTS_PATH,
+                    brokered::brokered_subagent_events,
+                )
                 .get("/v1/sessions/{session_id}/events", session_events)
                 .get(
                     "/v1/sessions/{session_id}/subagent-tree",
@@ -4678,20 +4699,18 @@ async fn decode_session_command<T: DeserializeOwned>(
 /// [`decode_session_command`] for a command carrying an Approval Posture,
 /// which is refused as its sender's to update where the sender sent back a
 /// posture it could not have read (ADR-0093). That is judged on the posture
-/// as it was spelled, and on the version the Peer stated where a Peer sent
-/// it, since once typed it reads as a posture a newer side chose that this
-/// Server is too old for.
+/// as it was spelled, since once typed it reads as a posture a newer side
+/// chose that this Server is too old for.
 #[allow(clippy::result_large_err)]
 async fn decode_posture_command<T: older_peers::CarriesPosture>(
     state: &AppState,
     request: Request,
     command_name: &str,
 ) -> std::result::Result<T, Response> {
-    let peer = crate::pairing::stated_version(request.headers());
     let body = session_command_body(state, request, command_name).await?;
     let raw = serde_json::from_slice::<serde_json::Value>(&body)
         .map_err(|_| invalid_command_json(command_name))?;
-    if older_peers::posture_sent_back_unread(raw.get(T::POSTURE_FIELD), peer) {
+    if older_peers::posture_sent_back_unread(raw.get(T::POSTURE_FIELD)) {
         return Err(session_error_response(
             StatusCode::BAD_REQUEST,
             SessionErrorCode::ClientTooOld,

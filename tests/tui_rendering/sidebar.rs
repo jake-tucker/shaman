@@ -2223,6 +2223,9 @@ fn overlays_keep_edge_presses_and_never_show_held_paint() {
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     subagents
         .handle_event(ApplicationEvent::SessionAttached(snapshot))
@@ -9792,6 +9795,9 @@ fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![approval_id],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     let stale = row.clone();
     let mut app = sidebar_showing(workspace.path(), vec![row]);
@@ -9811,6 +9817,9 @@ fn a_pending_approval_marks_the_sidebar_as_needing_intervention() {
                         submitting_questionnaires: Vec::new(),
                         pending_approvals: Vec::new(),
                         submitting_approvals: Vec::new(),
+                        origin: None,
+                        origin_fingerprint: None,
+                        via_origin: None,
                     }],
                     ..Default::default()
                 },
@@ -10542,6 +10551,12 @@ impl Family {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
+            brokered: false,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
+            workspace_icon: None,
+            workspace_path: std::path::PathBuf::new(),
         };
         SubagentTreeSnapshot {
             revision: SubagentTreeRevision::INITIAL,
@@ -10556,17 +10571,16 @@ impl Family {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: None,
                 model: None,
+                remote_parent: None,
             },
             subagents: vec![
                 entry(self.child, self.top, "Explore"),
                 entry(self.grandchild, self.child, "Review"),
             ],
-            sessions: Vec::new(),
         }
     }
 }

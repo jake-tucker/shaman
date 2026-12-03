@@ -443,7 +443,6 @@ impl fmt::Display for UnitKey {
             Self::Message(id) => write!(formatter, "message-{id}"),
             Self::Activity(id) => write!(formatter, "activity-{id}"),
             Self::Subagent { row, .. } => write!(formatter, "subagent-{row}"),
-            Self::Subsession { row, .. } => write!(formatter, "subsession-{row}"),
             Self::SidekickMessage { message, .. } => {
                 write!(formatter, "sidekick-message-{message}")
             }

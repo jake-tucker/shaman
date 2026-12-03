@@ -540,7 +540,7 @@ mod tests {
                 working_since: Some(SessionTimestamp(1_000)),
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -559,6 +559,7 @@ mod tests {
             attachments: Vec::new(),
             waiting_on_subagents: None,
             current_model: None,
+            queued_delegations: 0,
         }
     }
 
@@ -608,11 +609,11 @@ mod tests {
                     own_working_since: Some(SessionTimestamp(1_000)),
                     needs_intervention: false,
                     waiting: Default::default(),
-                    sidekick: false,
                     workspace_path: PathBuf::from("."),
                     workspace_icon: None,
                     provider: Some(ProviderId::new("claude")),
                     model: None,
+                    remote_parent: None,
                 },
                 subagents: vec![SubagentTreeEntry {
                     session_id: child_id,
@@ -630,8 +631,13 @@ mod tests {
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
+                    brokered: false,
+                    parent_origin: None,
+                    provider: None,
+                    queued_delegations: 0,
+                    workspace_icon: None,
+                    workspace_path: std::path::PathBuf::new(),
                 }],
-                sessions: Vec::new(),
             }),
         });
         assert!(model.open_subagent_picker());

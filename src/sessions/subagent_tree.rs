@@ -150,7 +150,6 @@ impl SessionStore {
                 revision: channel.revision,
                 top_level: tree.top_level,
                 subagents: tree.subagents,
-                sessions: Vec::new(),
             },
             updates: channel.updates.subscribe(),
         })
@@ -314,7 +313,6 @@ impl SessionStoreState {
                 own_working_since: work.and_then(|work| work.working_since),
                 needs_intervention: needs_intervention(record),
                 waiting: waiting(record),
-                sidekick: self.is_sidekicks(top_level),
                 workspace_path: record.snapshot.session.workspace.path.clone(),
                 workspace_icon: record.snapshot.session.workspace.icon.clone(),
                 provider: record
@@ -329,6 +327,7 @@ impl SessionStoreState {
                     .agent_selection
                     .as_ref()
                     .map(|selection| selection.model.clone()),
+                remote_parent: record.snapshot.session.remote_parent.clone(),
             },
             subagents,
         })
@@ -370,9 +369,10 @@ impl SessionStoreState {
     /// title is what that first row describes, or — where the row describes
     /// nothing — its Session's Title.
     fn spawned_by(&self, spawner: SessionId) -> Vec<SubagentTreeEntry> {
-        if !self.sessions.contains_key(&spawner) {
+        let Some(spawner_record) = self.sessions.get(&spawner) else {
             return Vec::new();
-        }
+        };
+        let spawner_workspace = &spawner_record.snapshot.session.workspace;
         let activities = self.subagent_rows_of(spawner);
         // Rows stand in Transcript order, and a later row's Model replaces
         // an earlier one's for the same Session, so the last row wins.
@@ -391,14 +391,25 @@ impl SessionStoreState {
         activities
             .iter()
             .filter_map(|activity| match activity {
+                // A Subagent spawned on a Remote lives there, and is no
+                // entry of this Server's own.
                 Activity::Subagent {
                     status,
                     name,
                     description,
                     session_id,
                     duration_ms,
+                    brokered,
+                    origin: None,
                     ..
-                } => Some((*session_id, name, description, *status, *duration_ms)),
+                } => Some((
+                    *session_id,
+                    name,
+                    description,
+                    *status,
+                    *duration_ms,
+                    *brokered,
+                )),
                 _ => None,
             })
             .filter(|(session_id, ..)| {
@@ -411,7 +422,7 @@ impl SessionStoreState {
             })
             .zip(0..)
             .map(
-                |((session_id, name, description, status, duration_ms), spawn_order)| {
+                |((session_id, name, description, status, duration_ms, brokered), spawn_order)| {
                     let own = self.sessions.get(&session_id);
                     // Where the Subagent's work stands is its own Session's
                     // to say. Only a Session not held here leaves its first
@@ -452,6 +463,27 @@ impl SessionStoreState {
                             .and_then(|record| record.snapshot.session.monitoring_since),
                         needs_intervention: own.is_some_and(needs_intervention),
                         waiting: own.map(waiting).unwrap_or_default(),
+                        // Where it works, read from its own Session where it
+                        // is held here, and its spawner's otherwise.
+                        workspace_path: own.map_or_else(
+                            || spawner_workspace.path.clone(),
+                            |record| record.snapshot.session.workspace.path.clone(),
+                        ),
+                        workspace_icon: own.map_or_else(
+                            || spawner_workspace.icon.clone(),
+                            |record| record.snapshot.session.workspace.icon.clone(),
+                        ),
+                        brokered,
+                        parent_origin: None,
+                        provider: own.and_then(|record| {
+                            record
+                                .snapshot
+                                .session
+                                .agent_selection
+                                .as_ref()
+                                .map(|selection| selection.provider.clone())
+                        }),
+                        queued_delegations: 0,
                     }
                 },
             )
@@ -637,7 +669,7 @@ impl SubagentTreePublisher {
 fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<SubagentTreeChange>> {
     let mut changes = Vec::new();
     if before.top_level.session_id != after.top_level.session_id
-        || before.top_level.sidekick != after.top_level.sidekick
+        || before.top_level.remote_parent != after.top_level.remote_parent
     {
         return None;
     }
@@ -706,6 +738,8 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
         };
         if previous.parent_session_id != entry.parent_session_id
             || previous.spawn_order != entry.spawn_order
+            || previous.brokered != entry.brokered
+            || previous.provider != entry.provider
         {
             return None;
         }
@@ -745,6 +779,21 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
                 session_id: entry.session_id,
                 needs_intervention: entry.needs_intervention,
                 waiting: entry.waiting,
+            });
+        }
+        if previous.workspace_path != entry.workspace_path
+            || previous.workspace_icon != entry.workspace_icon
+        {
+            changes.push(SubagentTreeChange::SubagentWorkspaceChanged {
+                session_id: entry.session_id,
+                workspace_path: entry.workspace_path.clone(),
+                workspace_icon: entry.workspace_icon.clone(),
+            });
+        }
+        if previous.queued_delegations != entry.queued_delegations {
+            changes.push(SubagentTreeChange::SubagentQueuedDelegationsChanged {
+                session_id: entry.session_id,
+                queued_delegations: entry.queued_delegations,
             });
         }
     }
@@ -809,6 +858,12 @@ mod tests {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
+            brokered: false,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
+            workspace_icon: None,
+            workspace_path: std::path::PathBuf::new(),
         }
     }
 
@@ -824,11 +879,11 @@ mod tests {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
-            sidekick: false,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,
             provider: None,
             model: None,
+            remote_parent: None,
         }
     }
 
@@ -1244,6 +1299,9 @@ mod tests {
                         brokered: false,
                         duration_ms: None,
                         delegated_at: None,
+                        origin: None,
+                        origin_fingerprint: None,
+                        workspace_path: None,
                     },
                 },
             )

@@ -188,6 +188,7 @@ fn snapshot_of(session_id: SessionId) -> shaman_protocol::SessionSnapshot {
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 

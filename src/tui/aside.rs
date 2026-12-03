@@ -949,6 +949,12 @@ mod tests {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
+            brokered: false,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
+            workspace_icon: None,
+            workspace_path: std::path::PathBuf::new(),
         }
     }
 
@@ -985,14 +991,13 @@ mod tests {
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
-                    sidekick: false,
                     workspace_path: std::path::PathBuf::new(),
                     workspace_icon: None,
                     provider: None,
                     model: None,
+                    remote_parent: None,
                 },
                 subagents: vec![entry(child, top, 0)],
-                sessions: Vec::new(),
             }),
             Some(&reference(child)),
         ));
@@ -1053,14 +1058,13 @@ mod tests {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: None,
                 model: None,
+                remote_parent: None,
             },
             subagents: vec![entry(child, top, 0)],
-            sessions: Vec::new(),
         };
         let open = reference(top);
         aside.receive_tree(
@@ -1126,14 +1130,13 @@ mod tests {
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
-                    sidekick: false,
                     workspace_path: std::path::PathBuf::new(),
                     workspace_icon: None,
                     provider: None,
                     model: None,
+                    remote_parent: None,
                 },
                 subagents: vec![entry(first, top, 0), entry(second, top, 1)],
-                sessions: Vec::new(),
             },
         );
         reading.apply(SubagentTreeChange::SubagentSpawned {
@@ -1187,11 +1190,11 @@ mod tests {
                     monitoring_since: None,
                     needs_intervention: false,
                     waiting: Default::default(),
-                    sidekick: false,
                     workspace_path: std::path::PathBuf::new(),
                     workspace_icon: None,
                     provider: None,
                     model: None,
+                    remote_parent: None,
                 },
                 subagents: vec![
                     settled(entry(oldest, top, 0)),
@@ -1200,7 +1203,6 @@ mod tests {
                     settled(entry(newest, top, 3)),
                     entry(deep, settled_parent, 0),
                 ],
-                sessions: Vec::new(),
             },
         );
 

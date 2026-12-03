@@ -631,10 +631,6 @@ impl TranscriptUnit<'_> {
                 row: *id,
                 session_id: *session_id,
             },
-            Activity::Subsession { id, session_id, .. } => UnitKey::Subsession {
-                row: *id,
-                session_id: *session_id,
-            },
             Activity::Questionnaire {
                 id,
                 author: Some(Author::Sidekick { session_id, .. }),
@@ -796,10 +792,6 @@ enum TurnEntryRole {
     /// one stays outside the fold, because a memory boundary hidden with the
     /// work would leave the reader no way to see why the Agent later forgot.
     Compaction,
-    /// A Subsession's row: a Session the Turn's Sidekick began, which is the
-    /// user's own work from then on rather than the Turn's, so it stays
-    /// outside the fold as the way into that Session from where it began.
-    Subsession,
     /// A Route's decision, or a Reroute. Every one stays outside the fold,
     /// because it says which Model answered and why it changed, which the
     /// work beneath it does not.
@@ -978,7 +970,6 @@ impl TranscriptEntry<'_> {
                 role: match activity {
                     Activity::Error { .. } => TurnEntryRole::Error,
                     Activity::Compaction { .. } => TurnEntryRole::Compaction,
-                    Activity::Subsession { .. } => TurnEntryRole::Subsession,
                     Activity::Route { .. } | Activity::Reroute { .. } => TurnEntryRole::Route,
                     _ => TurnEntryRole::Work,
                 },
@@ -1108,7 +1099,6 @@ impl TurnFolding {
                         TurnEntryRole::UserMessage
                             | TurnEntryRole::Delegation
                             | TurnEntryRole::Compaction
-                            | TurnEntryRole::Subsession
                             | TurnEntryRole::Route
                     )
                 ) || Some(position) == final_agent_message
@@ -1655,13 +1645,6 @@ pub enum UnitKey {
     /// what the invocation needs. The row itself identifies the unit, since
     /// every row of a resumed Subagent leads into the one Session.
     Subagent {
-        row: ActivityId,
-        session_id: SessionId,
-    },
-    /// The row recording that a Sidekick began a Subsession, carrying the
-    /// Subsession: a press on it opens that Session, as a Subagent's row
-    /// opens its child's.
-    Subsession {
         row: ActivityId,
         session_id: SessionId,
     },

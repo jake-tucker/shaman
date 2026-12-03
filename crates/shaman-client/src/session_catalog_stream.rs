@@ -16,11 +16,10 @@ use crate::protocol::{
     CheckoutStateChanged, CheckoutSummary, MODEL_CATALOG_EVENT, ModelCatalog, RemoteStatus,
     SESSION_CATALOG_SNAPSHOT_EVENT, SESSION_CATALOG_UPDATED_EVENT, SKILL_CATALOG_UPDATED_EVENT,
     SessionCatalogChange, SessionCatalogRevision, SessionCatalogSnapshot, SessionCatalogUpdate,
-    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged,
-    SessionRemoteSubsessionsChanged, SessionSettlementChanged, SessionStandingInputsChanged,
-    SessionTitleChanged, SessionTitlePendingChanged, SessionUsageChanged, SessionWorkingChanged,
-    SkillCatalog, UnreachableReason, WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged,
-    WorkspaceIconChanged, WorkspaceListing,
+    SessionCreated, SessionDeleted, SessionId, SessionMonitoringChanged, SessionSettlementChanged,
+    SessionStandingInputsChanged, SessionTitleChanged, SessionTitlePendingChanged,
+    SessionUsageChanged, SessionWorkingChanged, SkillCatalog, UnreachableReason,
+    WORKSPACE_LISTING_EVENT, WorkspaceDescriptionChanged, WorkspaceIconChanged, WorkspaceListing,
 };
 
 // What the managed Client hands a Client of a catalog's events, which the conversion below is the managed Client's
@@ -79,7 +78,6 @@ pub enum SessionCatalogEvent {
     WorkspaceIconChanged(WorkspaceIconChanged),
     /// A Workspace's Description was derived, set, or cleared.
     WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
-    SessionRemoteSubsessionsChanged(SessionRemoteSubsessionsChanged),
     /// The whole catalog as a fresh connection's snapshot has it, every
     /// Session deleted while the reader was away already announced.
     SessionCatalogReconciled(SessionCatalogSnapshot),
@@ -141,9 +139,6 @@ impl From<SessionCatalogEvent> for ManagedEvent {
             }
             SessionCatalogEvent::WorkspaceDescriptionChanged(changed) => {
                 ManagedEvent::WorkspaceDescriptionChanged(changed)
-            }
-            SessionCatalogEvent::SessionRemoteSubsessionsChanged(changed) => {
-                ManagedEvent::SessionRemoteSubsessionsChanged(changed)
             }
             SessionCatalogEvent::SessionCatalogReconciled(snapshot) => {
                 ManagedEvent::SessionCatalogReconciled(snapshot)
@@ -637,20 +632,6 @@ fn apply_update(
                 description,
             },
         )),
-        SessionCatalogChange::RemoteSubsessionsChanged {
-            session_id,
-            remote_subsessions,
-        } => {
-            if !known.contains(&session_id) {
-                bail!("Session catalog named the Remote Subsessions of an unknown Session");
-            }
-            Ok(SessionCatalogEvent::SessionRemoteSubsessionsChanged(
-                SessionRemoteSubsessionsChanged {
-                    session_id,
-                    remote_subsessions,
-                },
-            ))
-        }
         // A newer Server's change moves nothing this client knows the catalog
         // holds, and its reader hears that one was passed over.
         SessionCatalogChange::Unknown => Ok(SessionCatalogEvent::ChangeSkipped),

@@ -1,6 +1,6 @@
 {
   "protocol_version": 135,
-  "protocol_floor": 117,
+  "protocol_floor": 135,
   "headers": {
     "accept-encoding": {
       "encoding": "text",
@@ -214,6 +214,28 @@
         }
       }
     },
+    "GET /v1/sessions/{session_id}/brokered-events": {
+      "query": {
+        "$ref": "#/$defs/BrokeredEventsQuery"
+      },
+      "answer": {
+        "events": {
+          "brokered_subagent_event": {
+            "$ref": "#/$defs/SequencedBrokeredEvent"
+          },
+          "brokered_subagent_snapshot": {
+            "$ref": "#/$defs/BrokeredSubagentSnapshotEvent"
+          }
+        }
+      }
+    },
+    "GET /v1/sessions/{session_id}/brokered-reading": {
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/BrokeredSubagentReading"
+        }
+      }
+    },
     "GET /v1/sessions/{session_id}/context": {
       "answer": {
         "json": {
@@ -309,6 +331,18 @@
         }
       }
     },
+    "POST /v1/brokered-subagents": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/SpawnBrokeredSubagentRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SpawnBrokeredSubagentResponse"
+        }
+      }
+    },
     "POST /v1/checkouts/prepare": {
       "body": {
         "json": {
@@ -400,6 +434,18 @@
       "body": {
         "json": {
           "$ref": "#/$defs/CompactSessionRequest"
+        }
+      }
+    },
+    "POST /v1/sessions/{session_id}/delegations": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/SendBrokeredDelegationRequest"
+        }
+      },
+      "answer": {
+        "json": {
+          "$ref": "#/$defs/SendBrokeredDelegationResponse"
         }
       }
     },
@@ -613,6 +659,13 @@
       "answer": {
         "json": {
           "$ref": "#/$defs/AgentSelection"
+        }
+      }
+    },
+    "PUT /v1/sessions/{session_id}/remote-parent-posture": {
+      "body": {
+        "json": {
+          "$ref": "#/$defs/UpdateRemoteParentPostureRequest"
         }
       }
     }
@@ -1192,6 +1245,24 @@
                 }
               ]
             },
+            "origin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "origin_fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "type": "string",
               "const": "subagent"
@@ -1394,53 +1465,6 @@
             "id",
             "turn_id",
             "reroute"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "turn_id": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "session_id": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "origin": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "origin_fingerprint": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "title": {
-              "type": "string"
-            },
-            "prompt": {
-              "type": "string"
-            },
-            "kind": {
-              "type": "string",
-              "const": "subsession"
-            }
-          },
-          "required": [
-            "kind",
-            "id",
-            "turn_id",
-            "session_id",
-            "title",
-            "prompt"
           ]
         },
         {
@@ -2091,6 +2115,462 @@
           "required": [
             "kind"
           ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "BrokeredDelegationDelivery": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "steer"
+        },
+        {
+          "type": "string",
+          "const": "queue"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "BrokeredDelegationOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "steered"
+        },
+        {
+          "type": "string",
+          "const": "resumed"
+        },
+        {
+          "type": "string",
+          "const": "queued"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "BrokeredEventsQuery": {
+      "type": "object",
+      "properties": {
+        "after_seq": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      }
+    },
+    "BrokeredStillRunning": {
+      "type": "object",
+      "properties": {
+        "subagents": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "watches": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "queued_delegations": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        },
+        "continuation": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "x-always-written": [
+        "subagents",
+        "watches",
+        "queued_delegations",
+        "continuation"
+      ]
+    },
+    "BrokeredSubagentEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "update": {
+              "$ref": "#/$defs/SubagentTreeUpdate"
+            },
+            "type": {
+              "type": "string",
+              "const": "tree_changed"
+            }
+          },
+          "required": [
+            "type",
+            "update"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reading": {
+              "$ref": "#/$defs/BrokeredSubagentReading"
+            },
+            "type": {
+              "type": "string",
+              "const": "reading_changed"
+            }
+          },
+          "required": [
+            "type",
+            "reading"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "interventions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SubagentInterventions"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "interventions_changed"
+            }
+          },
+          "required": [
+            "type",
+            "interventions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "act_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "turn_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": {
+              "type": "string",
+              "const": "delegation_started"
+            }
+          },
+          "required": [
+            "type",
+            "act_id",
+            "turn_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "outcome": {
+              "$ref": "#/$defs/SubagentReportOutcome"
+            },
+            "stretch": {
+              "$ref": "#/$defs/SubagentStretch"
+            },
+            "excerpt": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "left_running": {
+              "$ref": "#/$defs/LeftRunning",
+              "default": {
+                "watches": [],
+                "subagents": [],
+                "moving": false
+              }
+            },
+            "dropped_queued_delegations": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_report"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "outcome",
+            "stretch"
+          ],
+          "x-always-written": [
+            "type",
+            "turn_id",
+            "outcome",
+            "stretch",
+            "left_running"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "turn_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "ending": {
+              "$ref": "#/$defs/WorkEnding"
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_work_ended"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id",
+            "ending"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "activity_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "asking_session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "asking_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "question_summary": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "questionnaire_owed"
+            }
+          },
+          "required": [
+            "type",
+            "activity_id",
+            "asking_session_id",
+            "question_summary"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "BrokeredSubagentReading": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/BrokeredSubagentStatus"
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "still_running": {
+          "$ref": "#/$defs/BrokeredStillRunning",
+          "default": {
+            "subagents": 0,
+            "watches": 0,
+            "queued_delegations": 0,
+            "continuation": false
+          }
+        },
+        "owes_more": {
+          "type": "boolean",
+          "default": false
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "worked_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "working_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "monitoring_since": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionTimestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "needs_intervention": {
+          "type": "boolean",
+          "default": false
+        },
+        "waiting": {
+          "$ref": "#/$defs/Waiting"
+        },
+        "queued_delegations": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "workspace_path": {
+          "type": "string"
+        },
+        "workspace_icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "title",
+        "workspace_path"
+      ],
+      "x-always-written": [
+        "status",
+        "still_running",
+        "owes_more",
+        "title",
+        "needs_intervention",
+        "workspace_path"
+      ]
+    },
+    "BrokeredSubagentSnapshotEvent": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "reading": {
+          "$ref": "#/$defs/BrokeredSubagentReading"
+        },
+        "tree": {
+          "$ref": "#/$defs/SubagentTreeSnapshot"
+        },
+        "interventions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SubagentInterventions"
+          },
+          "default": []
+        },
+        "buffered_events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SequencedBrokeredEvent"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "seq",
+        "reading",
+        "tree"
+      ],
+      "x-always-written": [
+        "seq",
+        "reading",
+        "tree",
+        "interventions",
+        "buffered_events"
+      ]
+    },
+    "BrokeredSubagentStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "working",
+            "completed",
+            "failed",
+            "stopped"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
         }
       ],
       "x-unknown-kinds": "tolerated"
@@ -3373,9 +3853,6 @@
         "sidekicks": {
           "$ref": "#/$defs/CountedCost"
         },
-        "subsessions": {
-          "$ref": "#/$defs/CountedCost"
-        },
         "errands": {
           "$ref": "#/$defs/CountedCost"
         }
@@ -3385,7 +3862,6 @@
         "native_subagents",
         "brokered_subagents",
         "sidekicks",
-        "subsessions",
         "errands"
       ]
     },
@@ -4130,6 +4606,21 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "InheritedApprovalPosture": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/ApprovalPosture"
+        },
+        "pinned": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value",
+        "pinned"
+      ]
+    },
     "InitialPrompt": {
       "type": "object",
       "properties": {
@@ -4407,6 +4898,39 @@
       "x-always-written": [
         "status",
         "settled_at"
+      ]
+    },
+    "LeftRunning": {
+      "type": "object",
+      "properties": {
+        "watches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "subagents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "moving": {
+          "type": "boolean",
+          "default": false
+        },
+        "queued_delegations": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "x-always-written": [
+        "watches",
+        "subagents",
+        "moving"
       ]
     },
     "LifecycleState": {
@@ -6760,20 +7284,53 @@
         "username"
       ]
     },
-    "RemoteSession": {
+    "RemoteParent": {
       "type": "object",
       "properties": {
-        "origin": {
+        "peer_fingerprint": {
           "type": "string"
         },
-        "session_id": {
+        "peer_name": {
+          "type": "string"
+        },
+        "parent_session_id": {
           "type": "string",
           "format": "uuid"
+        },
+        "root_session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "delegator_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ancestor_depth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "origin_max_depth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "origin_max_concurrent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
-        "origin",
-        "session_id"
+        "peer_fingerprint",
+        "peer_name",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent"
       ]
     },
     "RemoveCheckoutRequest": {
@@ -7258,6 +7815,95 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "SendBrokeredDelegationRequest": {
+      "type": "object",
+      "properties": {
+        "act_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "delegator_session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "delegator_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "origin_max_concurrent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "delivery": {
+          "$ref": "#/$defs/BrokeredDelegationDelivery",
+          "default": "steer"
+        },
+        "spawner_posture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InheritedApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "act_id",
+        "delegator_session_id",
+        "message",
+        "origin_max_concurrent"
+      ],
+      "x-always-written": [
+        "act_id",
+        "delegator_session_id",
+        "message",
+        "origin_max_concurrent",
+        "delivery"
+      ]
+    },
+    "SendBrokeredDelegationResponse": {
+      "type": "object",
+      "properties": {
+        "delivered": {
+          "$ref": "#/$defs/BrokeredDelegationOutcome"
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "delivered"
+      ]
+    },
+    "SequencedBrokeredEvent": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "event": {
+          "$ref": "#/$defs/BrokeredSubagentEvent"
+        }
+      },
+      "required": [
+        "seq",
+        "event"
+      ]
+    },
     "ServerReference": {
       "oneOf": [
         {
@@ -7275,7 +7921,7 @@
         {
           "type": "object",
           "properties": {
-            "subsession": {
+            "remote_subagent": {
               "type": "object",
               "properties": {
                 "session_id": {
@@ -7306,14 +7952,14 @@
             }
           },
           "required": [
-            "subsession"
+            "remote_subagent"
           ],
           "additionalProperties": false
         },
         {
           "type": "object",
           "properties": {
-            "subsession_reach": {
+            "remote_subagent_reach": {
               "type": "object",
               "properties": {
                 "origin": {
@@ -7336,7 +7982,7 @@
             }
           },
           "required": [
-            "subsession_reach"
+            "remote_subagent_reach"
           ],
           "additionalProperties": false
         },
@@ -7458,10 +8104,10 @@
           "format": "uuid",
           "default": null
         },
-        "begun_by": {
+        "remote_parent": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Author"
+              "$ref": "#/$defs/RemoteParent"
             },
             {
               "type": "null"
@@ -7867,30 +8513,6 @@
             "type",
             "workspace_id",
             "description"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "session_id": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "remote_subsessions": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/RemoteSession"
-              }
-            },
-            "type": {
-              "type": "string",
-              "const": "remote_subsessions_changed"
-            }
-          },
-          "required": [
-            "type",
-            "session_id",
-            "remote_subsessions"
           ]
         },
         {
@@ -9604,27 +10226,6 @@
         {
           "type": "object",
           "properties": {
-            "activity_id": {
-              "type": "string",
-              "format": "uuid"
-            },
-            "title": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "subsession_title_changed"
-            }
-          },
-          "required": [
-            "type",
-            "activity_id",
-            "title"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "turn_id": {
               "type": "string",
               "format": "uuid"
@@ -9673,6 +10274,24 @@
           "required": [
             "type",
             "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "queued_delegations": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "queued_delegations_changed"
+            }
+          },
+          "required": [
+            "type",
+            "queued_delegations"
           ]
         },
         {
@@ -10040,10 +10659,10 @@
             "null"
           ]
         },
-        "begun_by": {
+        "remote_parent": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Author"
+              "$ref": "#/$defs/RemoteParent"
             },
             {
               "type": "null"
@@ -10063,8 +10682,7 @@
         "subagent_interventions",
         "transcript",
         "before",
-        "earlier",
-        "begun_by"
+        "earlier"
       ]
     },
     "SessionListItem": {
@@ -10332,6 +10950,11 @@
             }
           ],
           "default": null
+        },
+        "queued_delegations": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         }
       },
       "required": [
@@ -10594,10 +11217,10 @@
           "format": "uuid",
           "default": null
         },
-        "begun_by": {
+        "remote_parent": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Author"
+              "$ref": "#/$defs/RemoteParent"
             },
             {
               "type": "null"
@@ -10663,12 +11286,6 @@
             }
           ],
           "default": null
-        },
-        "remote_subsessions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/RemoteSession"
-          }
         },
         "created_at": {
           "$ref": "#/$defs/SessionTimestamp"
@@ -11258,6 +11875,152 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "SpawnBrokeredSubagentRequest": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "parent_session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "root_session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "delegator_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ancestor_depth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "origin_max_depth": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "origin_max_concurrent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "selection": {
+          "$ref": "#/$defs/AgentSelection"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "delegation": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spawner_posture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InheritedApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session_id",
+        "parent_session_id",
+        "root_session_id",
+        "ancestor_depth",
+        "origin_max_depth",
+        "origin_max_concurrent",
+        "selection",
+        "name",
+        "description",
+        "delegation",
+        "directory"
+      ]
+    },
+    "SpawnBrokeredSubagentResponse": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "turn_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "worktree": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpawnedWorktree"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspace_path": {
+          "type": "string"
+        },
+        "workspace_icon": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "execution_directory": {
+          "$ref": "#/$defs/ExecutionDirectory"
+        }
+      },
+      "required": [
+        "session_id",
+        "turn_id",
+        "workspace_path",
+        "execution_directory"
+      ]
+    },
+    "SpawnedWorktree": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "directory": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/WorktreeOutcome"
+        }
+      },
+      "required": [
+        "name",
+        "directory",
+        "branch",
+        "outcome"
+      ]
+    },
     "SubagentInterventions": {
       "type": "object",
       "properties": {
@@ -11301,6 +12064,24 @@
             "type": "string",
             "format": "uuid"
           }
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin_fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "via_origin": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -11312,6 +12093,40 @@
         "pending_approvals",
         "submitting_approvals"
       ]
+    },
+    "SubagentReportOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "stopped"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "SubagentStretch": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "delegated"
+        },
+        {
+          "type": "string",
+          "const": "continuation"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "SubagentTreeChange": {
       "oneOf": [
@@ -11612,22 +12427,6 @@
         {
           "type": "object",
           "properties": {
-            "entry": {
-              "$ref": "#/$defs/SubagentTreeSession"
-            },
-            "type": {
-              "type": "string",
-              "const": "session_changed"
-            }
-          },
-          "required": [
-            "type",
-            "entry"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "session_id": {
               "type": "string",
               "format": "uuid"
@@ -11640,12 +12439,69 @@
             },
             "type": {
               "type": "string",
-              "const": "session_left"
+              "const": "subagent_removed"
             }
           },
           "required": [
             "type",
             "session_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "queued_delegations": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_queued_delegations_changed"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "queued_delegations"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "workspace_path": {
+              "type": "string"
+            },
+            "workspace_icon": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "subagent_workspace_changed"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "workspace_path"
+          ],
+          "x-always-written": [
+            "type",
+            "session_id",
+            "workspace_path",
+            "workspace_icon"
           ]
         },
         {
@@ -11700,6 +12556,12 @@
         "parent_session_id": {
           "type": "string",
           "format": "uuid"
+        },
+        "parent_origin": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "spawn_order": {
           "type": "integer",
@@ -11757,68 +12619,6 @@
         },
         "waiting": {
           "$ref": "#/$defs/Waiting"
-        }
-      },
-      "required": [
-        "session_id",
-        "parent_session_id",
-        "spawn_order",
-        "name",
-        "title",
-        "status"
-      ],
-      "x-always-written": [
-        "session_id",
-        "parent_session_id",
-        "spawn_order",
-        "name",
-        "title",
-        "model",
-        "status",
-        "worked_ms",
-        "working_since",
-        "monitoring_since",
-        "needs_intervention"
-      ]
-    },
-    "SubagentTreeRevision": {
-      "type": "integer",
-      "format": "uint64",
-      "minimum": 0
-    },
-    "SubagentTreeSession": {
-      "type": "object",
-      "properties": {
-        "session_id": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "origin": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "origin_fingerprint": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "unanswered": {
-          "type": "boolean"
-        },
-        "unconfirmed": {
-          "type": "boolean"
-        },
-        "subagents_unshown": {
-          "type": "boolean"
-        },
-        "title": {
-          "type": "string"
-        },
-        "subsession": {
-          "type": "boolean"
         },
         "workspace_path": {
           "type": "string"
@@ -11827,94 +12627,51 @@
           "type": [
             "string",
             "null"
-          ],
-          "default": null
+          ]
+        },
+        "brokered": {
+          "type": "boolean"
         },
         "provider": {
           "type": [
             "string",
             "null"
-          ],
-          "default": null
-        },
-        "model": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "status": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ActivityStatus"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "worked_ms": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint64",
-          "minimum": 0
-        },
-        "working_since": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionTimestamp"
-            },
-            {
-              "type": "null"
-            }
           ]
         },
-        "monitoring_since": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionTimestamp"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "needs_intervention": {
-          "type": "boolean",
-          "default": false
-        },
-        "waiting": {
-          "$ref": "#/$defs/Waiting"
-        },
-        "acted_at": {
-          "$ref": "#/$defs/SessionTimestamp"
+        "queued_delegations": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
         }
       },
       "required": [
         "session_id",
+        "parent_session_id",
+        "spawn_order",
+        "name",
         "title",
-        "workspace_path",
-        "acted_at"
+        "status",
+        "workspace_path"
       ],
       "x-always-written": [
         "session_id",
+        "parent_session_id",
+        "spawn_order",
+        "name",
         "title",
-        "workspace_path",
-        "workspace_icon",
-        "provider",
         "model",
         "status",
         "worked_ms",
         "working_since",
         "monitoring_since",
         "needs_intervention",
-        "acted_at"
+        "workspace_path"
       ]
+    },
+    "SubagentTreeRevision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
     },
     "SubagentTreeSnapshot": {
       "type": "object",
@@ -11929,12 +12686,6 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/SubagentTreeEntry"
-          }
-        },
-        "sessions": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SubagentTreeSession"
           }
         }
       },
@@ -12017,8 +12768,15 @@
         "waiting": {
           "$ref": "#/$defs/Waiting"
         },
-        "sidekick": {
-          "type": "boolean"
+        "remote_parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteParent"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "workspace_path": {
           "type": "string"
@@ -12570,6 +13328,21 @@
       "x-always-written": [
         "posture"
       ]
+    },
+    "UpdateRemoteParentPostureRequest": {
+      "type": "object",
+      "properties": {
+        "spawner_posture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InheritedApprovalPosture"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     },
     "Usage": {
       "type": "object",
@@ -13226,6 +13999,26 @@
       ],
       "x-unknown-kinds": "tolerated"
     },
+    "WorkEnding": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "watches_woke_no_one",
+            "watches_settled_within_another_turn",
+            "subagents_wake_no_one",
+            "subagents_reported_within_another_turn",
+            "move_wakes_no_one",
+            "move_taken_within_another_turn"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
     "WorkingModel": {
       "type": "object",
       "properties": {
@@ -13404,6 +14197,27 @@
         {
           "type": "string",
           "const": "unanswered"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
+    },
+    "WorktreeOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "created"
+        },
+        {
+          "type": "string",
+          "const": "reused"
+        },
+        {
+          "type": "string",
+          "const": "recovered"
         },
         {
           "type": "string",

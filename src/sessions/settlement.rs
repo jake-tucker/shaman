@@ -797,7 +797,7 @@ mod tests {
                 working_since: None,
                 monitoring_since: None,
                 parent: None,
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -838,6 +838,7 @@ mod tests {
             messages,
             activities,
             attachments: Vec::new(),
+            queued_delegations: 0,
         }
     }
 

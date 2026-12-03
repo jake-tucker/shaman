@@ -72,7 +72,7 @@ fn make_snapshot(activities: Vec<Activity>, turn_id: TurnId) -> SessionSnapshot 
         working_since: None,
         monitoring_since: None,
         parent: None,
-        begun_by: None,
+        remote_parent: None,
     };
     let transcript = activities
         .iter()
@@ -116,6 +116,7 @@ fn make_snapshot(activities: Vec<Activity>, turn_id: TurnId) -> SessionSnapshot 
         attachments: Vec::new(),
         waiting_on_subagents: None,
         current_model: None,
+        queued_delegations: 0,
     }
 }
 

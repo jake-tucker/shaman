@@ -942,11 +942,11 @@ fn snapshot_provider(snapshot: &SessionSnapshot) -> Option<ProviderId> {
 mod tests {
     use std::path::PathBuf;
 
-    use shaman_protocol::{SessionTimestamp, SubagentTreeRevision};
+    use shaman_protocol::SubagentTreeRevision;
 
     use super::*;
 
-    fn top(session_id: SessionId, title: &str, sidekick: bool) -> SubagentTreeTopLevel {
+    fn top(session_id: SessionId, title: &str) -> SubagentTreeTopLevel {
         SubagentTreeTopLevel {
             session_id,
             title: title.to_owned(),
@@ -958,11 +958,11 @@ mod tests {
             own_working_since: None,
             needs_intervention: false,
             waiting: Default::default(),
-            sidekick,
             workspace_path: PathBuf::new(),
             workspace_icon: None,
             provider: Some(ProviderId::new("claude")),
             model: None,
+            remote_parent: None,
         }
     }
 
@@ -990,36 +990,12 @@ mod tests {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
-        }
-    }
-
-    /// A Session a Server still names beneath a Sidekick's, which no Client
-    /// presents.
-    fn tree_session(
-        session_id: SessionId,
-        title: &str,
-        status: Option<ActivityStatus>,
-    ) -> shaman_protocol::SubagentTreeSession {
-        shaman_protocol::SubagentTreeSession {
-            session_id,
-            origin: None,
-            origin_fingerprint: None,
-            unanswered: false,
-            unconfirmed: false,
-            subagents_unshown: false,
-            title: title.to_owned(),
-            subsession: true,
-            workspace_path: PathBuf::new(),
+            brokered: false,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
             workspace_icon: None,
-            provider: Some(ProviderId::new("claude")),
-            model: None,
-            status,
-            worked_ms: None,
-            working_since: None,
-            monitoring_since: None,
-            needs_intervention: false,
-            waiting: Default::default(),
-            acted_at: SessionTimestamp(1_000),
+            workspace_path: std::path::PathBuf::new(),
         }
     }
 
@@ -1032,7 +1008,7 @@ mod tests {
             Outlook::Local,
             SubagentTreeSnapshot {
                 revision: SubagentTreeRevision::INITIAL,
-                top_level: top(root, "Main work", false),
+                top_level: top(root, "Main work"),
                 subagents: vec![
                     subagent(
                         child,
@@ -1051,7 +1027,6 @@ mod tests {
                         ActivityStatus::Active,
                     ),
                 ],
-                sessions: Vec::new(),
             },
         );
         let r = |id| SessionReference::new(Outlook::Local, id);
@@ -1078,68 +1053,6 @@ mod tests {
         );
     }
 
-    /// A Sidekick's tree presents its Subagents as any Session's does: the
-    /// Sessions a Server still names beneath one stand for nothing here.
-    #[test]
-    fn a_sidekicks_tree_presents_only_its_subagents() {
-        let sidekick = SessionId::new();
-        let own_sub = SessionId::new();
-        let own_nested = SessionId::new();
-        let settled_sub = SessionId::new();
-        let begun = SessionId::new();
-        let begun_child = SessionId::new();
-        let reading = SubagentTreeReading::new(
-            Outlook::Local,
-            SubagentTreeSnapshot {
-                revision: SubagentTreeRevision::INITIAL,
-                top_level: top(sidekick, "Coordinate", true),
-                subagents: vec![
-                    subagent(own_sub, sidekick, 0, "Explore", "A", ActivityStatus::Active),
-                    subagent(own_nested, own_sub, 0, "Read", "B", ActivityStatus::Active),
-                    subagent(
-                        settled_sub,
-                        sidekick,
-                        1,
-                        "Done",
-                        "C",
-                        ActivityStatus::Completed,
-                    ),
-                    subagent(begun_child, begun, 0, "Verify", "D", ActivityStatus::Active),
-                ],
-                sessions: vec![tree_session(begun, "Begun", Some(ActivityStatus::Active))],
-            },
-        );
-        let r = |id| SessionReference::new(Outlook::Local, id);
-
-        let drawn: Vec<(SessionId, String)> = reading
-            .depth_first()
-            .iter()
-            .map(|entry| (entry.node.session_id, entry.guides()))
-            .collect();
-        assert_eq!(
-            drawn,
-            vec![
-                (own_sub, "├ ".to_owned()),
-                (own_nested, "│ └ ".to_owned()),
-                (settled_sub, "└ ".to_owned()),
-            ]
-        );
-        assert_eq!(reading.entry_count(), 3);
-        assert_eq!(reading.working_count(), 2);
-        assert!(!reading.contains(&r(begun)));
-        assert!(!reading.contains(&r(begun_child)));
-
-        let working: Vec<(SessionId, String)> = reading
-            .working_subtree_beneath(&r(sidekick))
-            .iter()
-            .map(|item| (item.reference.session_id, item.guides()))
-            .collect();
-        assert_eq!(
-            working,
-            vec![(own_sub, "└ ".to_owned()), (own_nested, "  └ ".to_owned())]
-        );
-    }
-
     #[test]
     fn stoppability_allows_claude_codex_and_brokered_and_refuses_native_copilot() {
         let root = SessionId::new();
@@ -1147,7 +1060,7 @@ mod tests {
         let brokered_child = SessionId::new();
         let r = |id| SessionReference::new(Outlook::Local, id);
 
-        let mut copilot_top = top(root, "Work", false);
+        let mut copilot_top = top(root, "Work");
         copilot_top.provider = Some(ProviderId::new("copilot"));
 
         let mut follow = SubagentTreeFollow::default();
@@ -1176,7 +1089,6 @@ mod tests {
                         ActivityStatus::Active,
                     ),
                 ],
-                sessions: Vec::new(),
             }),
             Some(&r(root)),
         );
@@ -1198,7 +1110,7 @@ mod tests {
         let studio = Outlook::Remote("studio".to_owned());
         let r = |id| SessionReference::new(studio.clone(), id);
 
-        let mut gemini_top = top(root, "Work", false);
+        let mut gemini_top = top(root, "Work");
         gemini_top.provider = Some(ProviderId::new("gemini"));
         let mut follow = SubagentTreeFollow::default();
         let now = Instant::now();
@@ -1216,7 +1128,6 @@ mod tests {
                     "Native",
                     ActivityStatus::Active,
                 )],
-                sessions: Vec::new(),
             }),
             Some(&r(root)),
         );

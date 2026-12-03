@@ -12,7 +12,7 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Author, Questionnaire, SessionId, SessionSummary};
+use super::{Author, Questionnaire, RemoteParent, SessionId, SessionSummary};
 
 /// Where a Server's Session API answers a reading of one of its Sessions.
 pub const SESSION_READING_PATH: &str = "/v1/sessions/{session_id}/reading";
@@ -229,8 +229,11 @@ pub struct SessionExcerpt {
     /// What was left out before the transcript, said as a sentence naming
     /// `before`; `None` exactly when `before` is.
     pub earlier: Option<String>,
-    /// The Sidekick that began the Session, where it is a Subsession.
-    pub begun_by: Option<Author>,
+    /// The Session on a Peer that spawned the Session, where it is a
+    /// peer-owned remote brokered Subagent (ADR-0095), so the reader can
+    /// name that Peer as its own Pairings know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_parent: Option<RemoteParent>,
 }
 
 /// A Questionnaire waiting on an Answer, and its entry's number.
@@ -265,16 +268,18 @@ reads_unknown_kinds!(ReadingSpan);
 #[cfg_attr(feature = "schema", schemars(extend("x-unknown-kinds" = "tolerated")))]
 #[serde(remote = "Self", rename_all = "snake_case")]
 pub enum ServerReference {
-    /// Who sent a Message, answered a Questionnaire, or began the Session.
+    /// Who sent a Message or answered a Questionnaire.
     Actor(Author),
-    /// A Subsession's line, naming its Session and where it lives.
-    Subsession {
+    /// A Subagent's line that names a Subagent on a Remote, naming its
+    /// Session and where it lives.
+    RemoteSubagent {
         session_id: SessionId,
         origin: Option<String>,
         origin_fingerprint: Option<String>,
     },
-    /// Where a Subsession read whole lives, and how to read it there.
-    SubsessionReach {
+    /// Where a Subagent on a Remote read whole lives, and how to read it
+    /// there.
+    RemoteSubagentReach {
         origin: Option<String>,
         origin_fingerprint: Option<String>,
     },

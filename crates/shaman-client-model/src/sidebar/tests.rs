@@ -40,7 +40,7 @@ fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListIt
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         title: title.to_owned(),
         title_pending: false,
@@ -49,7 +49,6 @@ fn summary(session_id: SessionId, title: &str, rooted_in: &str) -> SessionListIt
         standing_inputs: Default::default(),
         total_usage: None,
         own_cost: None,
-        remote_subsessions: Vec::new(),
         created_at: SessionTimestamp(1),
         updated_at: SessionTimestamp(1),
     }))
@@ -500,59 +499,6 @@ mod shelves {
         assert_eq!(titles(listed.active(settlement)), ["in b"]);
         listed.choose_scope(SidebarListingScope::AllWorkspaces);
         assert_eq!(titles(listed.active(settlement)), ["in a", "in b"]);
-    }
-
-    /// `item` begun by the Sidekick whose Session is `sidekick`.
-    fn begun_by(mut item: SessionListItem, sidekick: SessionId) -> SessionListItem {
-        let SessionListItem::Readable(summary) = &mut item else {
-            unreachable!("a summary is readable")
-        };
-        summary.session.begun_by = Some(shaman_protocol::Author::Sidekick {
-            session_id: sidekick,
-            title: "Sidekick".to_owned(),
-        });
-        item
-    }
-
-    /// `item` Working since `since`.
-    fn working(mut item: SessionListItem, since: u64) -> SessionListItem {
-        let SessionListItem::Readable(summary) = &mut item else {
-            unreachable!("a summary is readable")
-        };
-        summary.session.working_since = Some(SessionTimestamp(since));
-        item
-    }
-
-    fn id_of(item: &SessionListItem) -> SessionId {
-        item.readable().expect("a summary is readable").session.id
-    }
-
-    /// A Session a Sidekick began is a Session as any other: its own row,
-    /// standing on its own shelf in its own Workspace, carried by no
-    /// Sidekick's.
-    #[test]
-    fn a_session_a_sidekick_began_stands_as_its_own_row() {
-        let now = 10 * DAY;
-        let settlement = Settlement::new(AutoSettle::Idle(3), SessionTimestamp(now));
-        let sidekick = dated("Sidekick", "sidekick", 1, now, Some(now - DAY));
-        let busy = working(
-            begun_by(dated("busy", "a", 2, now, None), id_of(&sidekick)),
-            now - 1_000,
-        );
-        let mut listed = holding(vec![sidekick, busy]);
-        assert_eq!(titles(listed.active(settlement)), ["busy"]);
-        assert_eq!(titles(listed.settled(settlement)), ["Sidekick"]);
-
-        let a = listed
-            .scopes()
-            .into_iter()
-            .find(
-                |scope| matches!(scope, SidebarListingScope::Workspace(w) if w.path.ends_with("a")),
-            )
-            .expect("the Workspace the begun Session is rooted in");
-        listed.choose_scope(a);
-        assert_eq!(titles(listed.active(settlement)), ["busy"]);
-        assert!(listed.settled(settlement).is_empty());
     }
 
     #[test]

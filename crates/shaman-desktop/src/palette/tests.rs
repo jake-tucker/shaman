@@ -577,7 +577,6 @@ fn choosing_command_shuts_palette_and_runs_it_or_opens_picker_in_its_place() {
         top_level: fixtures::tree_top_level(
             &parent,
             "Parent",
-            false,
             Some("claude"),
             Some(ActivityStatus::Active),
         ),
@@ -590,7 +589,6 @@ fn choosing_command_shuts_palette_and_runs_it_or_opens_picker_in_its_place() {
             ActivityStatus::Active,
             Some("claude-sonnet-4-6"),
         )],
-        sessions: Vec::new(),
     };
     rt.update(move |w, _| fixtures::subagent_tree(w, parent_ref, tree));
     rt.frame(0.0);

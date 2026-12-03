@@ -361,6 +361,9 @@ fn opening_row(
         brokered,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     }
 }
 
@@ -548,7 +551,7 @@ impl SessionStoreState {
                 working_since: Some(timestamp),
                 monitoring_since: None,
                 parent: Some(parent_id),
-                begun_by: None,
+                remote_parent: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),
@@ -573,6 +576,7 @@ impl SessionStoreState {
             total_cost: None,
             own_cost: None,
             attachments: Vec::new(),
+            queued_delegations: 0,
         };
         let summary = SessionSummary {
             checkout_state: None,
@@ -586,7 +590,6 @@ impl SessionStoreState {
             standing_inputs: SessionStandingInputs::from_turns(&snapshot.turns),
             total_usage: snapshot.total_usage(),
             own_cost: snapshot.own_cost,
-            remote_subsessions: Vec::new(),
             created_at: timestamp,
             updated_at: timestamp,
         };

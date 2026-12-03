@@ -30,7 +30,6 @@ use crate::{
     model_picker::{
         AGENT_UNAVAILABLE, ComposerAgentReading, ModelPicker, PostureCycle, PostureStatus,
         UNKNOWN_POSTURE_UPDATE_NOTICE, posture_plain_words,
-        remote_new_session_posture_update_notice, remote_setting_decides,
     },
     moves::MovesInFlight,
     notice::ModelNotices,
@@ -493,13 +492,6 @@ impl ClientModel {
                 "No provider is selected to change its approval posture".to_owned(),
             );
         };
-        if self
-            .model_picker
-            .remote_lacks_new_session_posture(&provider)
-        {
-            let remote = self.outlook.remote_name().unwrap_or("the remote");
-            return PostureCycle::Unavailable(remote_new_session_posture_update_notice(remote));
-        }
         let Some(current) = self
             .landing_approval_posture()
             .filter(|posture| posture.governs(&provider))
@@ -658,12 +650,6 @@ impl ClientModel {
             {
                 if let Some(posture) = self.landing_setting_posture(&provider_id) {
                     (Some(posture_plain_words(&posture)), !posture.is_known())
-                } else if let Some(remote_name) = self.outlook.remote_name()
-                    && self
-                        .model_picker
-                        .remote_too_old_for_setting_posture(&provider_id)
-                {
-                    (Some(remote_setting_decides(remote_name)), false)
                 } else {
                     (None, false)
                 }
@@ -775,7 +761,6 @@ impl ClientModel {
             }
             ManagedEvent::Connected(health) => {
                 self.selections.note_server_health(origin, health);
-                self.model_picker.note_server_health(origin, health);
                 if origin == &self.outlook {
                     self.workspace_picker
                         .adopt_workspace_paths(health.workspace_paths.clone());

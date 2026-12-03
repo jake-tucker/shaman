@@ -2774,8 +2774,8 @@ mod tests {
     }
 
     /// A Client reads what a Native Provider can do off the floor
-    /// `shaman-client-model` keeps where a catalog names no capabilities, from
-    /// a Server older than ACP Providers or none in hand yet; so the floor
+    /// `shaman-client-model` keeps where no catalog in hand names its
+    /// capabilities; so the floor
     /// must say what each runtime declares, and call it what it is called.
     #[test]
     fn the_floor_clients_fall_back_on_is_what_each_runtime_declares() {

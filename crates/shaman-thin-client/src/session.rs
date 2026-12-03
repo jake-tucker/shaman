@@ -3047,6 +3047,9 @@ mod tests {
                             brokered: false,
                             duration_ms: None,
                             delegated_at: None,
+                            origin: None,
+                            origin_fingerprint: None,
+                            workspace_path: None,
                         });
                     let (more, rest) = tokio::sync::mpsc::unbounded_channel();
                     // Held open for as long as the stream is read.

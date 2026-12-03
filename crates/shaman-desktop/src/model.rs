@@ -1223,7 +1223,7 @@ impl Window {
     }
 
     /// Opens `session` from the Subagents Section, Subagent Picker, band trail,
-    /// or a Transcript Subagent/Subsession row. Subagent Sessions attach
+    /// or a Transcript Subagent row. Subagent Sessions attach
     /// without being reported Viewed (`owed::opening_subagent`); top-level
     /// Sessions attach as themselves (`owed::opening`).
     pub(crate) fn open_tree_entry(&mut self, session: SessionReference) {

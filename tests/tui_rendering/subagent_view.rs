@@ -58,6 +58,9 @@ fn parent_with_subagent_row(
         brokered: false,
         duration_ms,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     if turn_in_flight || status == ActivityStatus::Active {
         snapshot.session.working_since = Some(SessionTimestamp::now());
@@ -119,7 +122,7 @@ fn child_session_snapshot(
             working_since: Some(SessionTimestamp::now()),
             monitoring_since: None,
             parent: Some(parent_id),
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: Vec::new(),
@@ -164,6 +167,7 @@ fn child_session_snapshot(
         total_cost: None,
         own_cost: None,
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 
@@ -540,6 +544,9 @@ fn child_questionnaire_attention_opens_the_child_panel_and_preserves_parent_and_
         revision: child.revision,
         pending_questionnaires: vec![questionnaire_id],
         pending_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     });
     let mut app = connected_application(workspace.path());
     app.handle_event(ApplicationEvent::SessionAttached(parent.clone()))
@@ -617,6 +624,9 @@ fn child_questionnaire_attention_opens_the_child_panel_and_preserves_parent_and_
                         revision: SessionRevision(child.revision.0 + 1),
                         pending_questionnaires: vec![],
                         pending_approvals: Vec::new(),
+                        origin: None,
+                        origin_fingerprint: None,
+                        via_origin: None,
                     }],
                     ..Default::default()
                 },
@@ -684,6 +694,9 @@ fn child_approval_attention_opens_the_owning_session_and_submits_its_decision_th
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![approval_id],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     });
 
     let mut app = connected_application(workspace.path());

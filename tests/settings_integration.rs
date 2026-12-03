@@ -902,83 +902,41 @@ async fn image_previews_default_on_pin_off_through_the_config_document_and_reset
     server.shutdown().await.expect("shut down server");
 }
 
-/// Subsessions are hidden until the user says otherwise, and listing them is a
-/// pin like any other: it lands in the Config Document beside what the
-/// document already held, reaches every Client, and a reset lets the built-in
-/// default resume.
+/// `sidekick.hideSubsessions` names no Setting any more, and no `sidekick`
+/// group stands: a Config Document still holding it, never migrated, is told
+/// so as of any other unknown key, keeping what else it pins (ADR-0094).
 #[tokio::test]
-async fn hiding_subsessions_defaults_on_pins_off_through_the_config_document_and_resets() {
+async fn the_retired_subsession_hiding_key_is_diagnosed_as_an_unknown_key() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
-    let original = concat!(
-        "{\n",
-        "  // Keep the sidebar's other choices exactly as written.\n",
-        "  \"sidebar\": { \"autoSettle\": \"off\" },\n",
-        "}\n",
-    );
-    std::fs::write(config_dir.path().join("shaman.jsonc"), original)
-        .expect("write config document");
+    std::fs::write(
+        config_dir.path().join("shaman.jsonc"),
+        r#"{ "sidekick": { "hideSubsessions": false }, "sidebar": { "autoSettle": "off" } }"#,
+    )
+    .expect("write config document");
     let server = server::spawn(
-        ServerConfig::new(state_dir.path(), "settings-hide-subsessions")
+        ServerConfig::new(state_dir.path(), "settings-hide-subsessions-retired")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
     )
     .await
     .expect("spawn server");
-    let (mut editor, opening) = attach(state_dir.path(), "settings-hide-subsessions").await;
-    let (mut onlooker, _) = attach(state_dir.path(), "settings-hide-subsessions").await;
-    assert!(
-        opening.settings.sidekick.hide_subsessions,
-        "Subsessions are hidden unless the user says otherwise"
-    );
-    assert_eq!(opening.pinned_keys(), ["sidebar.autoSettle"]);
 
-    let pinned = editor
-        .mutate_setting(SettingMutation::SidekickHideSubsessions { value: Some(false) })
+    let snapshot = attach(state_dir.path(), "settings-hide-subsessions-retired")
         .await
-        .expect("list subsessions");
-    assert!(!pinned.settings.sidekick.hide_subsessions);
-    assert_eq!(
-        pinned.settings.sidebar.auto_settle,
-        AutoSettle::Off,
-        "the sidebar's own settings stand"
-    );
-    let pinned_keys = pinned.pinned_keys();
-    assert_eq!(
-        pinned_keys,
-        ["sidebar.autoSettle", "sidekick.hideSubsessions"]
-    );
-    for client in [&mut editor, &mut onlooker] {
-        assert_eq!(next_snapshot(client).await, pinned);
-    }
-    let document = config_document(config_dir.path());
+        .1;
+    assert_eq!(snapshot.pinned_keys(), ["sidebar.autoSettle"]);
+    let [diagnostic] = snapshot.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {:?}", snapshot.diagnostics);
+    };
+    assert_eq!(diagnostic.severity, SettingsDiagnosticSeverity::Warning);
+    assert_eq!(diagnostic.key.as_deref(), Some("sidekick"));
     assert!(
-        document.contains("\"hideSubsessions\": false"),
-        "the pin lands in the config document: {document}"
-    );
-    assert!(
-        document.contains("// Keep the sidebar's other choices exactly as written.")
-            && document.contains("\"autoSettle\": \"off\""),
-        "and leaves the rest of it alone: {document}"
+        diagnostic.message.contains("not a known setting"),
+        "the retired key is diagnosed exactly like any other unknown key: {:?}",
+        diagnostic.message
     );
 
-    let reset = editor
-        .mutate_setting(SettingMutation::SidekickHideSubsessions { value: None })
-        .await
-        .expect("reset hiding subsessions");
-    assert!(
-        reset.settings.sidekick.hide_subsessions,
-        "unpinning it lets the built-in default resume"
-    );
-    assert_eq!(reset.pinned_keys(), ["sidebar.autoSettle"]);
-    let document = config_document(config_dir.path());
-    assert!(
-        !document.contains("hideSubsessions"),
-        "the reset takes the pin back out: {document}"
-    );
-
-    drop(editor);
-    drop(onlooker);
     server.shutdown().await.expect("shut down server");
 }
 

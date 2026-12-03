@@ -39,6 +39,9 @@ fn waiting_snapshot(workspace: &std::path::Path) -> SessionSnapshot {
         brokered: true,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     snapshot.transcript.push(TranscriptItem::Activity {
         activity_id: subagent.id(),

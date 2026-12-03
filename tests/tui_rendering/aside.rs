@@ -61,11 +61,11 @@ impl Tree {
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: Some(ProviderId::new("claude")),
                 model: Some(ModelId::new("opus")),
+                remote_parent: None,
             },
             subagents: vec![
                 entry(
@@ -93,7 +93,6 @@ impl Tree {
                     None,
                 ),
             ],
-            sessions: Vec::new(),
         }
     }
 }
@@ -123,6 +122,12 @@ fn entry(
         monitoring_since: None,
         needs_intervention: false,
         waiting: Default::default(),
+        brokered: false,
+        parent_origin: None,
+        provider: None,
+        queued_delegations: 0,
+        workspace_icon: None,
+        workspace_path: std::path::PathBuf::new(),
     }
 }
 
@@ -526,14 +531,13 @@ fn a_brokered_subagents_entry_shows_the_model_its_provider_confirmed_and_its_out
                 monitoring_since: None,
                 needs_intervention: false,
                 waiting: Default::default(),
-                sidekick: false,
                 workspace_path: std::path::PathBuf::new(),
                 workspace_icon: None,
                 provider: None,
                 model: None,
+                remote_parent: None,
             },
             subagents: Vec::new(),
-            sessions: Vec::new(),
         }),
     );
 
@@ -1142,6 +1146,9 @@ fn parent_with_working_subagent(workspace: &std::path::Path) -> (SessionSnapshot
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     };
     (snapshot, child)
 }
@@ -2472,11 +2479,11 @@ fn tall_tree(top: SessionId) -> (SubagentTreeSnapshot, Vec<SessionId>) {
             monitoring_since: None,
             needs_intervention: false,
             waiting: Default::default(),
-            sidekick: false,
             workspace_path: std::path::PathBuf::new(),
             workspace_icon: None,
             provider: None,
             model: None,
+            remote_parent: None,
         },
         subagents: children
             .iter()
@@ -2492,7 +2499,6 @@ fn tall_tree(top: SessionId) -> (SubagentTreeSnapshot, Vec<SessionId>) {
                 )
             })
             .collect(),
-        sessions: Vec::new(),
     };
     (snapshot, children)
 }

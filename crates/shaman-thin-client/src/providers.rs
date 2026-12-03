@@ -2,16 +2,13 @@
 //! surface of the phone reads it: what the Provider is called, the glyph
 //! that leads its name, and what it can do.
 //!
-//! A Serving Server older than [`ACP_PROVIDERS_SINCE`] says neither which
-//! kind a Provider is nor what it can do, and hosts only Native Providers;
-//! nor is a catalog in hand before a Remote's first carries one. Where the
-//! catalog does not say, the phone falls back on the floor every Client
+//! No catalog is in hand before a Remote's first carries one, and a
+//! catalog's entry may still leave out what a Provider is or can do. Where
+//! the catalog does not say, the phone falls back on the floor every Client
 //! shares, [`shaman_client_model::providers`]: a Native Provider is taken for
-//! what it declared then, and any other for what a side naming none of its
+//! what it declares, and any other for what a side naming none of its
 //! capabilities means by them, so the Server, which answers for itself,
 //! refuses what it does not take.
-//!
-//! [`ACP_PROVIDERS_SINCE`]: shaman_protocol::ACP_PROVIDERS_SINCE
 
 use std::sync::Arc;
 
@@ -207,7 +204,7 @@ pub(crate) mod tests {
                     Some(ProviderKind::Acp),
                     Some(declared.clone()),
                 ),
-                // As a Server older than ACP Providers lists one.
+                // A catalog naming neither kind nor capabilities.
                 catalogued("codex", "Codex", None, None),
             ],
         });

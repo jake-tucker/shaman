@@ -1483,47 +1483,6 @@ fn activity_row(
             None,
         );
     }
-    // A Subsession's row in a Sidekick's Transcript opens that Subsession.
-    if let Activity::Subsession {
-        session_id, origin, ..
-    } = activity
-    {
-        let spoken_label = spoken.join(", ");
-        let target = model.open().reference().and_then(|open| match origin {
-            None => Some(SessionReference::new(open.origin.clone(), *session_id)),
-            Some(remote) if open.origin == shaman_protocol::Outlook::Local => {
-                Some(SessionReference::new(
-                    shaman_protocol::Outlook::Remote(remote.clone()),
-                    *session_id,
-                ))
-            }
-            Some(_) => None,
-        });
-        if let Some(target) = target {
-            return (
-                col().w_full().min_w(0.0).child(
-                    k.interactive(line)
-                        .role("button")
-                        .label(spoken_label.clone())
-                        .preserve_focus_on_press(true)
-                        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                            window.open_tree_entry(target.clone());
-                            window.focus_main_foot(tx);
-                        }),
-                ),
-                spoken_label,
-                None,
-            );
-        }
-        return (
-            col()
-                .w_full()
-                .min_w(0.0)
-                .child(line.role("group").label(spoken_label.clone())),
-            spoken_label,
-            None,
-        );
-    }
     if let Activity::FileChange {
         diff_summary: Some(summary),
         ..
@@ -2040,7 +1999,6 @@ pub(crate) fn kind_glyph(activity: &Activity) -> char {
         Activity::Approval { .. } => activity::APPROVAL,
         Activity::Questionnaire { .. } => activity::QUESTIONNAIRE,
         Activity::Subagent { .. } => activity::SUBAGENT,
-        Activity::Subsession { .. } => activity::SUBSESSION,
         Activity::Status { .. } => activity::STATUS,
         Activity::Error { .. } => activity::ERROR,
         Activity::Compaction { .. } => activity::COMPACTION,
@@ -2123,25 +2081,6 @@ fn activity_line_named(
             if let Some(ms) = duration_ms {
                 out.push_str(" · ");
                 out.push_str(&shaman_client_model::transcript::humanized_duration(*ms));
-            }
-            out
-        }
-        Activity::Subsession {
-            title,
-            prompt,
-            origin,
-            ..
-        } => {
-            let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = one(title);
-            let prompt = one(prompt);
-            let mut out = match origin {
-                None => format!("Subsession: {title}"),
-                Some(remote) => format!("Subsession on {}: {title}", one(remote)),
-            };
-            if !prompt.is_empty() && prompt != title {
-                out.push_str(": ");
-                out.push_str(&prompt);
             }
             out
         }

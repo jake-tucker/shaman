@@ -59,6 +59,9 @@ fn local_and_descendant_intervention_notices_keep_both_actions_visible() {
         submitting_questionnaires: Vec::new(),
         pending_approvals: vec![ApprovalId::new()],
         submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
     }];
     app.handle_event(ApplicationEvent::Session(
         shaman::managed_client::SessionEvent::snapshot(snapshot),

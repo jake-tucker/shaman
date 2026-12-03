@@ -973,7 +973,7 @@ fn failed_session_snapshot(session_id: SessionId, workspace: &std::path::Path) -
             working_since: None,
             monitoring_since: None,
             parent: None,
-            begun_by: None,
+            remote_parent: None,
         },
         revision: SessionRevision::INITIAL,
         prompts: vec![Prompt {
@@ -1037,6 +1037,7 @@ fn failed_session_snapshot(session_id: SessionId, workspace: &std::path::Path) -
             TranscriptItem::Activity { activity_id },
         ],
         attachments: Vec::new(),
+        queued_delegations: 0,
     }
 }
 

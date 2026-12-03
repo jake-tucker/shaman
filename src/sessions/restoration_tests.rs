@@ -286,6 +286,9 @@ fn subagent_row(parent: &mut PersistedSession, child: SessionId) -> ActivityId {
         brokered: false,
         duration_ms: None,
         delegated_at: None,
+        origin: None,
+        origin_fingerprint: None,
+        workspace_path: None,
     });
     parent
         .snapshot
@@ -1013,7 +1016,7 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
         working_since: None,
         monitoring_since: None,
         parent,
-        begun_by: None,
+        remote_parent: None,
     };
     PersistedSession {
         summary: SessionSummary {
@@ -1026,7 +1029,6 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
             standing_inputs: SessionStandingInputs::default(),
             total_usage: None,
             own_cost: None,
-            remote_subsessions: Vec::new(),
             created_at: SessionTimestamp(1),
             updated_at: SessionTimestamp(2),
         },
@@ -1052,6 +1054,7 @@ pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> Persiste
             attachments: Vec::new(),
             waiting_on_subagents: None,
             current_model: None,
+            queued_delegations: 0,
         },
         resume_states: HashMap::new(),
         subagent_identity: None,
@@ -1182,61 +1185,6 @@ async fn a_whole_tree_report_covers_a_native_child_but_never_a_brokered_one() {
         assert_contributions_add_up(&store).await;
         writer.shutdown().await.unwrap();
     }
-}
-
-/// A Session stored as begun by a Sidekick, as a Subsession was before
-/// Subsessions were removed, heads a tree of its own: its Cost adds nothing
-/// to the Sidekick's tree Cost, and leaving it takes nothing from it.
-#[tokio::test]
-async fn a_session_begun_by_a_sidekick_adds_nothing_to_its_tree_cost() {
-    let workspace = tempfile::tempdir().unwrap();
-    let mut sidekick = persisted(workspace.path(), None);
-    sidekick.snapshot.turns = vec![priced_turn(Some(10), 0.10, subtree("sidekick-process"), 40)];
-    let sidekick_id = sidekick.snapshot.session.id;
-    let begun_by = Some(crate::protocol::Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-    let begun_with = |turns| {
-        let mut begun = persisted(workspace.path(), None);
-        begun.snapshot.session.begun_by = begun_by.clone();
-        begun.summary.session.begun_by = begun_by.clone();
-        begun.snapshot.turns = turns;
-        begun
-    };
-    let begun = begun_with(vec![priced_turn(Some(12), 0.05, CostCoverage::Turn, 15)]);
-    let begun_id = begun.snapshot.session.id;
-    let mut subagent = persisted(workspace.path(), Some(begun_id));
-    subagent.snapshot.turns = vec![priced_turn(Some(20), 0.02, CostCoverage::Turn, 25)];
-    let unpriced = begun_with(vec![turn(30, Some(35), Some(1))]);
-    let unpriced_id = unpriced.snapshot.session.id;
-    let (store, writer) =
-        restore(workspace.path(), vec![sidekick, begun, subagent, unpriced]).await;
-
-    let alone = Costs {
-        tree: known(0.10, false),
-        own: known(0.10, false),
-    };
-    assert_eq!(
-        costs(&store, sidekick_id),
-        alone,
-        "neither Session it began adds to the Sidekick's tree Cost"
-    );
-    assert_eq!(
-        costs(&store, begun_id),
-        Costs {
-            tree: known(0.07, false),
-            own: known(0.05, false),
-        },
-        "a Session the Sidekick began carries its own tree Cost"
-    );
-    assert_eq!(costs(&store, unpriced_id).tree, None);
-    assert_contributions_add_up(&store).await;
-    store.delete(begun_id).unwrap();
-    store.delete(unpriced_id).unwrap();
-    assert_eq!(costs(&store, sidekick_id), alone);
-    assert_contributions_add_up(&store).await;
-    writer.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1473,17 +1421,11 @@ async fn reading_usage_metrics_over_a_wide_forest_walks_each_tree_once() {
     }
     let mut sidekick = persisted(workspace.path(), None);
     sidekick.snapshot.turns = vec![priced_turn(Some(10), 0.01, CostCoverage::Turn, 11)];
-    let begun_by = Some(crate::protocol::Author::Sidekick {
-        session_id: sidekick.snapshot.session.id,
-        title: "Sidekick".to_owned(),
-    });
     records.push(sidekick);
     for _ in 0..64 {
-        let mut subsession = persisted(workspace.path(), None);
-        subsession.snapshot.session.begun_by = begun_by.clone();
-        subsession.summary.session.begun_by = begun_by.clone();
-        subsession.snapshot.turns = vec![priced_turn(Some(12), 0.01, CostCoverage::Turn, 13)];
-        records.push(subsession);
+        let mut other = persisted(workspace.path(), None);
+        other.snapshot.turns = vec![priced_turn(Some(12), 0.01, CostCoverage::Turn, 13)];
+        records.push(other);
     }
     let sessions = records.len();
     let (store, writer) = restore(workspace.path(), records).await;
@@ -1502,13 +1444,13 @@ async fn reading_usage_metrics_over_a_wide_forest_walks_each_tree_once() {
         report.buckets[0].total.cost.amount,
         Cost::from_usd(128.0 * 0.12 + 0.65),
         "every tree once: each root's report and its brokered Subagent, the \
-         Sidekick, and each Session it began"
+         Sidekick, and each other Session"
     );
     let total = &report.buckets[0].total;
     assert_eq!(
         (total.sessions, total.subagent_sessions),
         (128 + 1 + 64, 128 * 2),
-        "the roots, the Sidekick and the Sessions it began top-level, and the \
+        "the roots, the Sidekick and the other Sessions top-level, and the \
          Subagents apart, each once"
     );
     assert_contributions_add_up(&store).await;
