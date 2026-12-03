@@ -13,8 +13,8 @@ use shaman_protocol::{
 
 use super::{
     SubmissionResult, compaction_refusal, context_breakdown_refusal, interrupt_result,
-    remote_failure_from_session_error, thumbnail_answer, upload_failure_reason,
-    usage_metrics_refusal,
+    remote_failure_from_session_error, session_listing_failure_reason, thumbnail_answer,
+    upload_failure_reason, usage_metrics_refusal, workspace_listing_failure_reason,
 };
 use crate::{Client, OwnRequestContext, tasks::SessionTasks};
 
@@ -93,6 +93,47 @@ async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failu
     assert_eq!(
         upload_failure_reason(&unreachable),
         "Could not upload the image"
+    );
+}
+
+#[tokio::test]
+async fn a_listing_failure_uses_server_words_or_a_plain_account() {
+    let refusal = refused(SessionErrorCode::Other);
+    assert_eq!(
+        session_listing_failure_reason(&refusal),
+        "the server's own words"
+    );
+    assert_eq!(
+        workspace_listing_failure_reason(&refusal),
+        "the server's own words"
+    );
+
+    let unreachable_sessions = commands()
+        .list_workspace_sessions(None)
+        .await
+        .expect_err("no Server answers an offline client");
+    assert_eq!(
+        session_listing_failure_reason(&unreachable_sessions),
+        "Could not reach the server to load sessions"
+    );
+
+    let unreachable_workspaces = commands()
+        .list_workspaces()
+        .await
+        .expect_err("no Server answers an offline client");
+    assert_eq!(
+        workspace_listing_failure_reason(&unreachable_workspaces),
+        "Could not reach the server to load workspaces"
+    );
+
+    let decode_failure = anyhow::anyhow!("decode Session listing response");
+    assert_eq!(
+        session_listing_failure_reason(&decode_failure),
+        "Could not load sessions"
+    );
+    assert_eq!(
+        workspace_listing_failure_reason(&decode_failure),
+        "Could not load workspaces"
     );
 }
 

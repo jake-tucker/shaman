@@ -1602,3 +1602,125 @@ fn turning_outlook_from_everywhere_preserves_local_startup_resolution_across_rec
     );
     assert_eq!(rt.state.model.landing().workspace().path, chosen_path);
 }
+
+#[test]
+fn sidebar_listing_error_shows_in_danger_colour_and_clears_when_sessions_load() {
+    let mut rt = posed("sessions");
+    let kit = kit();
+    let session = crate::fixtures::session();
+
+    rt.update(|window, _| {
+        window.model.sidebar_mut().ask_for_sessions();
+        let request = window
+            .model
+            .sidebar_mut()
+            .take_listing_requests()
+            .pop()
+            .expect("sidebar asked for sessions");
+        window.model.sidebar_mut().fail_listing(
+            &request,
+            "Could not reach the server to load sessions".to_owned(),
+        );
+    });
+    settle(&mut rt);
+
+    let error_el = element(&rt, "sessions-error");
+    assert_eq!(
+        error_el.text.as_deref(),
+        Some("Could not reach the server to load sessions")
+    );
+    assert_eq!(error_el.text_color, Some(kit.c.danger.fg));
+
+    rt.update({
+        let session = session.clone();
+        move |window, _| {
+            let now = window.sidebar.clock.now();
+            window
+                .model
+                .sidebar_mut()
+                .catch_up_origin(Outlook::Local, true);
+            let request = window
+                .model
+                .sidebar_mut()
+                .take_listing_requests()
+                .pop()
+                .expect("sidebar asked to catch up");
+            window.model.sidebar_mut().load(
+                &request,
+                vec![crate::fixtures::listed_at(&session, "Local work", now)],
+            );
+        }
+    });
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, "sessions-error").is_none(),
+        "a successful listing clears the error line"
+    );
+    assert!(
+        find(
+            &rt,
+            &key_of(&SessionReference::new(Outlook::Local, session.id))
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn unreachable_remote_under_everywhere_suppresses_duplicate_listing_error() {
+    use shaman_protocol::RemoteStatus;
+
+    let mut rt = posed("sessions");
+    let studio = Outlook::Remote("studio".to_owned());
+    let remote_session = crate::fixtures::session();
+
+    rt.update({
+        let studio = studio.clone();
+        let remote_session = remote_session.clone();
+        move |window, _| {
+            let now = window.sidebar.clock.now();
+            crate::fixtures::everywhere_listing(
+                window,
+                vec![crate::fixtures::remote(
+                    "studio",
+                    "aa",
+                    RemoteStatus::Unavailable,
+                )],
+                vec![(
+                    studio.clone(),
+                    vec![crate::fixtures::listed_at(
+                        &remote_session,
+                        "Studio work",
+                        now,
+                    )],
+                )],
+            );
+            window.model.sidebar_mut().turn_listing(studio.clone());
+            window
+                .model
+                .sidebar_mut()
+                .mark_origin_recovering(studio.clone());
+            window.model.sidebar_mut().catch_up_origin(studio, true);
+            let request = window
+                .model
+                .sidebar_mut()
+                .take_listing_requests()
+                .pop()
+                .expect("sidebar asked for studio's sessions");
+            window.model.sidebar_mut().fail_listing(
+                &request,
+                "Could not reach the server to load sessions".to_owned(),
+            );
+        }
+    });
+    settle(&mut rt);
+
+    assert!(
+        find(&rt, &unreachable_key("studio")).is_some(),
+        "the [unreachable] row already stands for studio"
+    );
+    assert!(
+        find(&rt, "sessions-error").is_none(),
+        "do not also draw a duplicate listing error above the rows while studio is unreachable"
+    );
+}

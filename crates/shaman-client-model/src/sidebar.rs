@@ -431,6 +431,7 @@ impl SidebarListing {
             return None;
         }
         self.pending_everywhere_remotes = None;
+        self.listing.clear_listing_error();
         let origins = everywhere_origins(remotes);
         self.listing.retain_origins(&origins);
         self.recovering_origins
@@ -454,6 +455,7 @@ impl SidebarListing {
             return Vec::new();
         }
         if self.pending_everywhere_remotes.take().is_some() {
+            self.listing.clear_listing_error();
             let origins = everywhere_origins(remotes.to_vec());
             self.everywhere_remote_dispatch_pending = false;
             self.listing.retain_origins(&origins);
@@ -508,7 +510,7 @@ impl SidebarListing {
             return false;
         }
         self.pending_everywhere_remotes = None;
-        self.listing.report_error(error);
+        self.listing.report_listing_error(error);
         true
     }
 
@@ -559,6 +561,7 @@ impl SidebarListing {
     /// in place until the replacement stream supplies a fresh snapshot.
     pub fn retry_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         self.asked_afresh = false;
+        self.listing.clear_origin_error(&outlook);
         self.listing.clear_error();
         self.listing.catch_up_origin(outlook)
     }

@@ -272,12 +272,20 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
     let shows_live_work = counts_live_work && (pane.is_open() || pane.is_peeking());
     window.sidebar.shows_live_work.set(shows_live_work);
     let mut list = col().key("session-rows").w_full().px(6.0).pb(8.0).gap(1.0);
-    if let Some(error) = window.model.sidebar().listing().error() {
+    // An Unreachable Remote already stands at the foot of the active list with "Try again", so suppress its listing
+    // error line while it is unreachable rather than duplicating the failure above the rows.
+    let error = window
+        .model
+        .sidebar()
+        .listing()
+        .error()
+        .filter(|_| !is_origin_unreachable(window, window.model.sidebar().listing().outlook()));
+    if let Some(error) = error {
         list = list.child(
             text(error.to_owned())
                 .key("sessions-error")
                 .font(kit.ty.small)
-                .color(kit.c.text_muted)
+                .color(kit.c.danger.fg)
                 .wrap()
                 .padding(8.0),
         );

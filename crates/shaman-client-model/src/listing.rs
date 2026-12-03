@@ -476,6 +476,29 @@ pub fn listed_context(summary: &SessionSummary) -> shaman_protocol::ResolvedWork
     }
 }
 
+/// Why an Origin's listing currently holds a complaint: either a listing
+/// request itself failed (which clears as soon as a fresh listing starts or
+/// lands for that Origin), or a surface reported a non-listing refusal beside
+/// the rows on show (such as a refused attach or deletion, which survives a
+/// background listing refresh until the surface clears it or a listing fails).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum OriginError {
+    Listing(String),
+    Reported(String),
+}
+
+impl OriginError {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Listing(message) | Self::Reported(message) => message,
+        }
+    }
+
+    fn is_listing(&self) -> bool {
+        matches!(self, Self::Listing(_))
+    }
+}
+
 /// The rows and request conversation belonging to one Origin. Keeping the
 /// sequence beside the rows prevents a reply for one Server from superseding
 /// or validating a reply for another.
@@ -493,7 +516,7 @@ struct OriginListing {
     /// working when Outlook is turned elsewhere.
     working_overrides: HashMap<SessionId, bool>,
     loading: bool,
-    error: Option<String>,
+    error: Option<OriginError>,
 }
 
 /// The Origins an Everywhere surface asks, preserving the local Server first
@@ -543,12 +566,17 @@ impl SessionListing {
     }
 
     /// Asks one named Origin for its Sessions, leaving every other Origin's
-    /// request conversation and rows alone.
+    /// request conversation and rows alone. Any prior failure of this Origin's
+    /// own listing goes with the fresh ask, while a failure reported beside
+    /// the rows (such as a refused attach) stays on show through the refresh.
     fn refresh_origin(&mut self, outlook: Outlook) -> SessionListRequest {
         let request = self.catch_up_origin(outlook);
         let origin = self.origin_mut(request.outlook().clone());
         origin.sessions.clear();
         origin.loading = true;
+        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
+            origin.error = None;
+        }
         request
     }
 
@@ -636,6 +664,9 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
+        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
+            origin.error = None;
+        }
         origin.pending_request = None;
         is_current
     }
@@ -656,6 +687,9 @@ impl SessionListing {
         origin.sessions = ListedSession::stamp_all(request.outlook(), sessions);
         origin.working_overrides.clear();
         origin.loading = false;
+        if origin.error.as_ref().is_some_and(OriginError::is_listing) {
+            origin.error = None;
+        }
         origin.pending_request = None;
         is_current
     }
@@ -690,9 +724,12 @@ impl SessionListing {
         sessions: &[SessionListItem],
     ) -> bool {
         let origin = self.origins.get(request.outlook());
-        // A listing still on its way, or one that failed, says so on screen,
-        // so the answer moves the frame whatever Sessions it carries.
-        if origin.is_some_and(|origin| origin.loading || origin.error.is_some()) {
+        // A listing still on its way, or one whose own request failed, says so
+        // on screen, so the answer moves the frame whatever Sessions it
+        // carries.
+        if origin.is_some_and(|origin| {
+            origin.loading || origin.error.as_ref().is_some_and(OriginError::is_listing)
+        }) {
             return true;
         }
         let mut arriving = sessions.to_vec();
@@ -720,7 +757,7 @@ impl SessionListing {
             return false;
         };
         origin.loading = false;
-        origin.error = Some(error);
+        origin.error = Some(OriginError::Listing(error));
         origin.pending_request = None;
         is_current
     }
@@ -1313,25 +1350,49 @@ impl SessionListing {
 
     pub fn error(&self) -> Option<&str> {
         self.current_origin()
-            .and_then(|origin| origin.error.as_deref())
+            .and_then(|origin| origin.error.as_ref().map(OriginError::as_str))
     }
 
     pub fn error_across(&self, origins: &[Outlook]) -> Option<&str> {
         origins.iter().find_map(|origin| {
             self.origins
                 .get(origin)
-                .and_then(|listing| listing.error.as_deref())
+                .and_then(|listing| listing.error.as_ref().map(OriginError::as_str))
         })
     }
 
     /// Reports a failure that did not come from a listing request — an
     /// attach the server refused, say — beside the Sessions on show.
     pub fn report_error(&mut self, error: String) {
-        self.current_origin_mut().error = Some(error);
+        self.current_origin_mut().error = Some(OriginError::Reported(error));
+    }
+
+    /// Reports a failure of listing discovery itself (such as Everywhere's
+    /// paired-Remote read), which clears as soon as a fresh listing starts or
+    /// lands.
+    pub fn report_listing_error(&mut self, error: String) {
+        self.current_origin_mut().error = Some(OriginError::Listing(error));
+    }
+
+    /// Clears a failure recorded for listing on the Origin on show, leaving
+    /// any non-listing refusal reported beside the rows alone.
+    pub fn clear_listing_error(&mut self) {
+        if let Some(origin) = self.origins.get_mut(&self.outlook)
+            && origin.error.as_ref().is_some_and(OriginError::is_listing)
+        {
+            origin.error = None;
+        }
     }
 
     pub fn clear_error(&mut self) {
         self.current_origin_mut().error = None;
+    }
+
+    /// Clears any complaint held for `outlook`.
+    pub fn clear_origin_error(&mut self, outlook: &Outlook) {
+        if let Some(origin) = self.origins.get_mut(outlook) {
+            origin.error = None;
+        }
     }
 
     /// Whether this listing is still waiting for the reply to `request`. Any
@@ -1835,6 +1896,61 @@ mod tests {
         };
         listed.session.workspace = Workspace::directory(workspace.to_owned());
         SessionListItem::Readable(listed)
+    }
+
+    #[test]
+    fn a_successful_listing_clears_a_listing_error_but_keeps_a_reported_error() {
+        let workspace = root().join("client");
+        let mut listing = SessionListing::new(SessionListSurface::Sidebar, workspace);
+
+        // A failed listing reports its error and marks a catch-up answer as moving the frame.
+        let failed = listing.refresh();
+        assert!(listing.fail(
+            &failed,
+            "Could not reach the server to load sessions".to_owned()
+        ));
+        assert_eq!(
+            listing.error(),
+            Some("Could not reach the server to load sessions")
+        );
+
+        let catch_up = listing.catch_up_origin(Outlook::Local);
+        assert!(
+            listing.would_move(&catch_up, &[]),
+            "clearing a listing error moves the frame even when the listing is empty"
+        );
+        assert!(listing.load(&catch_up, vec![summary("Recovered", 2)]));
+        assert!(
+            listing.error().is_none(),
+            "a successful load clears a prior listing error"
+        );
+
+        // A fresh refresh clears a prior listing error immediately while loading.
+        let failed_again = listing.catch_up_origin(Outlook::Local);
+        listing.fail(&failed_again, "Could not load sessions".to_owned());
+        assert_eq!(listing.error(), Some("Could not load sessions"));
+        let refreshed = listing.refresh();
+        assert!(
+            listing.error().is_none(),
+            "starting a fresh listing clears the previous listing failure"
+        );
+        assert!(listing.load_authoritative(&refreshed, vec![summary("Fresh", 3)]));
+        assert!(listing.error().is_none());
+
+        // load_authoritative also clears a listing error after a catch-up failure.
+        let failed_before_auth = listing.catch_up_origin(Outlook::Local);
+        listing.fail(&failed_before_auth, "Could not load sessions".to_owned());
+        let authoritative = listing.catch_up_origin(Outlook::Local);
+        assert!(listing.load_authoritative(&authoritative, vec![summary("Authoritative", 4)]));
+        assert!(listing.error().is_none());
+
+        // A non-listing failure reported beside the rows survives a background refresh and load
+        // (as when a picker refuses an attach and refreshes its list).
+        listing.report_error("the server refused the attach".to_owned());
+        let after_refusal = listing.refresh();
+        assert_eq!(listing.error(), Some("the server refused the attach"));
+        assert!(listing.load(&after_refusal, vec![summary("Still listed", 5)]));
+        assert_eq!(listing.error(), Some("the server refused the attach"));
     }
 
     fn summary(title: &str, updated_at: u64) -> SessionListItem {

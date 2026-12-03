@@ -358,6 +358,7 @@ impl SessionPicker {
             return None;
         }
         self.pending_everywhere_remotes = None;
+        self.listing.clear_listing_error();
         let origins = everywhere_origins(remotes);
         self.listing.retain_origins(&origins);
         self.everywhere_origins = origins;
@@ -376,6 +377,7 @@ impl SessionPicker {
         }
         let origins = everywhere_origins(remotes.to_vec());
         if self.pending_everywhere_remotes.take().is_some() {
+            self.listing.clear_listing_error();
             self.listing.retain_origins(&origins);
             self.recovering_origins
                 .retain(|outlook| origins.contains(outlook));
@@ -429,7 +431,7 @@ impl SessionPicker {
             return false;
         }
         self.pending_everywhere_remotes = None;
-        self.listing.report_error(error);
+        self.listing.report_listing_error(error);
         true
     }
 

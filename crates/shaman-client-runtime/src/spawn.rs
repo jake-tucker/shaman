@@ -741,6 +741,32 @@ pub(crate) fn finish_listing<Request: PartialEq>(
     }
 }
 
+/// Why a Session listing failed: the Server's own refusal where it answered
+/// one, and a plain account where the Server could not be reached or answered
+/// unreadably.
+pub(crate) fn session_listing_failure_reason(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<SessionError>() {
+        return refusal.message.clone();
+    }
+    if error.downcast_ref::<NotReached>().is_some() {
+        return "Could not reach the server to load sessions".to_owned();
+    }
+    "Could not load sessions".to_owned()
+}
+
+/// Why a Workspace listing failed: the Server's own refusal where it answered
+/// one, and a plain account where the Server could not be reached or answered
+/// unreadably.
+pub(crate) fn workspace_listing_failure_reason(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error.downcast_ref::<SessionError>() {
+        return refusal.message.clone();
+    }
+    if error.downcast_ref::<NotReached>().is_some() {
+        return "Could not reach the server to load workspaces".to_owned();
+    }
+    "Could not load workspaces".to_owned()
+}
+
 pub(crate) fn spawn_session_listing(
     commands: SessionCommands,
     request: SessionListRequest,
@@ -754,7 +780,7 @@ pub(crate) fn spawn_session_listing(
             Ok(sessions) => ListingOrAttach::Listed { request, sessions },
             Err(error) => ListingOrAttach::ListingFailed {
                 request,
-                error: error.to_string(),
+                error: session_listing_failure_reason(&error),
             },
         };
         let _ = arrivals.send(Arrival::Picker(result));
@@ -773,7 +799,7 @@ pub(crate) fn spawn_workspace_listing(
             Ok(listing) => ListingOrAttach::WorkspacesListed { request, listing },
             Err(error) => ListingOrAttach::WorkspaceListingFailed {
                 request,
-                error: error.to_string(),
+                error: workspace_listing_failure_reason(&error),
             },
         };
         let _ = arrivals.send(Arrival::Picker(result));
