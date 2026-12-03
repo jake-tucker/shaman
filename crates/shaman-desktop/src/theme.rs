@@ -77,6 +77,9 @@ pub(crate) struct Styles {
     pub(crate) markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
     pub(crate) ansi: Ansi,
+    /// Prototype-only chart series, token-mix, and heatmap colours derived from the kit.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) charts: ChartPalette,
 }
 
 /// What a view draws in, built from `theme` in `form`: the one function that builds it, run each time the view runs,
@@ -87,6 +90,8 @@ pub(crate) fn styles(theme: Theme, form: Form) -> Styles {
         syntax: SyntaxTheme::from_kit(&kit),
         markdown: MarkdownStyle::from_kit(&kit),
         ansi: Ansi::of(&kit),
+        #[cfg(any(debug_assertions, test))]
+        charts: ChartPalette::of(&kit),
         kit,
     }
 }
@@ -265,6 +270,77 @@ pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
         StatusRole::Warning => c.warning.icon,
         StatusRole::Error => c.danger.icon,
         StatusRole::Success => c.success.icon,
+    }
+}
+
+/// Prototype-only chart colours derived from the kit's form so the metrics prototype stays inside `theme.rs`.
+#[cfg(any(debug_assertions, test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChartPalette {
+    /// Six primary series hues (cobalt, emerald, amber, violet, rose, sky).
+    pub(crate) series: [Color; 6],
+    /// Reserved muted slate hue for Shaman's own errands.
+    pub(crate) errands: Color,
+    /// Muted fallback hue for folded "Other" slices.
+    pub(crate) other: Color,
+    /// Four token-mix segments: `[fresh input, cache reads, cache writes, output]`.
+    pub(crate) token_mix: [Color; 4],
+    /// Five weekday × hour heatmap intensities: index 0 is empty, 1..=4 ascend to peak.
+    pub(crate) heatmap: [Color; 5],
+}
+
+#[cfg(any(debug_assertions, test))]
+impl ChartPalette {
+    fn of(kit: &Kit) -> Self {
+        let (l, c) = if kit.dark { (0.71, 0.13) } else { (0.55, 0.14) };
+        let series = [
+            oklch(l, c, 252.0),        // cobalt blue
+            oklch(l + 0.01, c, 158.0), // emerald teal
+            oklch(l + 0.03, c, 78.0),  // warm amber
+            oklch(l - 0.01, c, 302.0), // soft violet
+            oklch(l - 0.01, c, 18.0),  // coral rose
+            oklch(l + 0.02, c, 206.0), // cyan sky
+        ];
+        let errands = if kit.dark {
+            oklch(0.60, 0.03, 260.0)
+        } else {
+            oklch(0.56, 0.03, 260.0)
+        };
+        let other = kit.c.text_faint;
+        let token_mix = [
+            series[0], // fresh input: cobalt
+            series[1], // cache reads: emerald
+            series[2], // cache writes: amber
+            series[3], // output: violet
+        ];
+        let heatmap = if kit.dark {
+            [
+                kit.c.layer_02,
+                oklch(0.36, 0.06, 252.0),
+                oklch(0.49, 0.10, 252.0),
+                oklch(0.62, 0.13, 252.0),
+                oklch(0.75, 0.14, 245.0),
+            ]
+        } else {
+            [
+                kit.c.layer_02,
+                oklch(0.87, 0.04, 252.0),
+                oklch(0.74, 0.09, 252.0),
+                oklch(0.60, 0.13, 252.0),
+                oklch(0.47, 0.15, 250.0),
+            ]
+        };
+        Self {
+            series,
+            errands,
+            other,
+            token_mix,
+            heatmap,
+        }
+    }
+
+    pub(crate) fn series_color(&self, index: usize) -> Color {
+        self.series[index % self.series.len()]
     }
 }
 

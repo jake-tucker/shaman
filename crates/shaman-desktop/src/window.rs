@@ -132,6 +132,9 @@ pub(crate) struct Window {
     /// What the window holds of the desktop app's settings view: whether the sheet is open, which row holds focus, and
     /// any optimistic in-flight edits or save failures.
     pub(crate) settings: crate::settings::SettingsView,
+    /// Throwaway debug/test prototype state for the desktop Metrics view (`src/prototype_metrics.rs`).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) prototype_metrics: crate::prototype_metrics::PrototypeMetricsState,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
@@ -266,6 +269,8 @@ impl Window {
             dialogs: crate::dialogs::SessionDialogs::default(),
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
+            #[cfg(any(debug_assertions, test))]
+            prototype_metrics: crate::prototype_metrics::PrototypeMetricsState::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
@@ -312,6 +317,10 @@ impl Window {
     /// Session/Icon dialog, the settings view, the picture viewer, or the Command Palette) currently stands over the
     /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        let proto_overlay = self.prototype_metrics.is_overlay_active();
+        #[cfg(not(any(debug_assertions, test)))]
+        let proto_overlay = false;
         self.reconnect_overlay_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
@@ -320,6 +329,7 @@ impl Window {
             || self.settings.is_open()
             || self.viewer_open()
             || self.model.command_palette().is_open()
+            || proto_overlay
     }
 
     /// Whether anything currently stands over the window: a whole-window state (not attached to a Server), a modal
@@ -521,6 +531,11 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
 /// Keeps Rune's focus aligned whenever the model moves [`KeySurface`], and rescues focus if a pane that held the
 /// keyboard closes (e.g. via its toggle button or window resize).
 fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
+    #[cfg(any(debug_assertions, test))]
+    if window.prototype_metrics.open {
+        window.synced_surface = None;
+        return false;
+    }
     if !matches!(window.server, ServerStanding::Attached)
         || window.reconnect_overlay_open()
         || window.restart_dialog_open()
@@ -700,6 +715,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
+            #[cfg(any(debug_assertions, test))]
+            crate::prototype_metrics::view_overlays(window, &styles, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }
@@ -742,6 +759,23 @@ fn panes(
     layer: &mut Vec<El>,
 ) -> El {
     let kit = &styles.kit;
+    #[cfg(any(debug_assertions, test))]
+    let main_body = if window.prototype_metrics.is_main_active() {
+        crate::prototype_metrics::view_main(window, styles)
+    } else {
+        transcript::view(window, styles, version)
+    };
+    #[cfg(not(any(debug_assertions, test)))]
+    let main_body = transcript::view(window, styles, version);
+    #[cfg(any(debug_assertions, test))]
+    let aside_body = if window.prototype_metrics.is_aside_active() {
+        crate::prototype_metrics::view_aside(window, styles)
+    } else {
+        aside::view(window, kit)
+    };
+    #[cfg(not(any(debug_assertions, test)))]
+    let aside_body = aside::view(window, kit);
+
     let mut main = col()
         .key("main")
         .w_full()
@@ -761,7 +795,7 @@ fn panes(
                 .grow(1.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .child(transcript::view(window, styles, version)),
+                .child(main_body),
         );
     if let Some(veil) = crate::composer::attachments::drop_veil(window, kit) {
         main = main.child(veil);
@@ -776,7 +810,7 @@ fn panes(
         .inspector(
             &window.panes.aside,
             |window: &mut Window| &mut window.panes.aside,
-            aside::view(window, kit),
+            aside_body,
         )
         .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)

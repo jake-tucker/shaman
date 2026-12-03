@@ -54,6 +54,8 @@ mod palette;
 mod pickers;
 mod pictures;
 mod platform;
+#[cfg(any(debug_assertions, test))]
+mod prototype_metrics;
 mod questionnaire;
 mod reconnect;
 mod restart;

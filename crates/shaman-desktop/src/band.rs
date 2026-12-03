@@ -94,6 +94,20 @@ fn header(window: &Window, kit: &Kit) -> El {
         .center_y()
         .min_w(0.0)
         .shrink();
+    #[cfg(any(debug_assertions, test))]
+    if window.prototype_metrics.is_main_active() {
+        return line.child(title("Metrics".to_owned(), kit)).child(
+            text(format!(
+                "· {} · {}",
+                crate::prototype_metrics::outlook_label(window),
+                window.prototype_metrics.variant.name()
+            ))
+            .font(kit.ty.small)
+            .color(kit.c.text_muted)
+            .truncate()
+            .min_w(0.0),
+        );
+    }
     let open = window.model.open();
     if open.route().is_none() {
         // The Provisional Session is named by the Title its Prompt gives and the place it claims, a new Worktree until

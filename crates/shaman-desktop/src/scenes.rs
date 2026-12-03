@@ -1562,7 +1562,33 @@ pub(crate) const SCENES: &[Scene] = &[
     ("aside-context-aside-shut", |w| {
         pose_aside_context(w, AsideContextPose::AsideShut);
     }),
+    // Throwaway UI prototype for the desktop Metrics view: starts on Variant A, switchable live via
+    // the floating bottom bar or ← / → keys.
+    ("prototype-metrics", |w| {
+        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::A);
+    }),
+    ("prototype-metrics-a", |w| {
+        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::A);
+    }),
+    ("prototype-metrics-b", |w| {
+        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::B);
+    }),
+    ("prototype-metrics-c", |w| {
+        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::C);
+    }),
+    ("prototype-metrics-d", |w| {
+        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::D);
+    }),
 ];
+
+/// Poses the throwaway desktop Metrics view prototype on `variant` inside an attached desktop window.
+fn pose_prototype_metrics(w: &mut Window, variant: crate::prototype_metrics::MetricsVariant) {
+    working(w, Platform::current());
+    w.composer.focused = false;
+    w.sidebar.search.focused = false;
+    w.prototype_metrics.open_variant(variant);
+    crate::prototype_metrics::sync_panes_for_variant(w);
+}
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed
 /// recovery attempt when given.
