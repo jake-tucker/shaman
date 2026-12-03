@@ -882,3 +882,145 @@ async fn a_pinned_errand_selection_runs_on_an_acp_provider_without_its_mode() {
     );
     running.stop().await;
 }
+
+/// An ACP Provider's form-mode `elicitation/create` surfaces as a live Questionnaire in the
+/// Session's Transcript, accepts an Answer through the Client API, delivers `{ action: "accept",
+/// content }` back to the Provider, and settles as Answered when the Turn completes.
+#[tokio::test]
+async fn an_acp_form_elicitation_surfaces_as_a_questionnaire_and_settles_through_the_client() {
+    let home = Home::new("acp-elicitation-questionnaire");
+    let fake = Fake::new();
+    let script = Script::acp(json!({ "loadSession": true }))
+        .rule(Rule::on("session/prompt").once().hold().send(json!({
+            "jsonrpc": "2.0",
+            "id": "elicit-srv-1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "acp-session",
+                "toolCallId": "call-ask",
+                "mode": "form",
+                "message": "The agent has a question.",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "Favorite color?",
+                            "oneOf": [
+                                { "const": "1", "title": "(Recommended) Red" },
+                                { "const": "2", "title": "Blue" }
+                            ]
+                        },
+                        "q1_other": {
+                            "type": "string",
+                            "title": "Other",
+                            "description": "Optional free-form answer to: Favorite color?"
+                        }
+                    }
+                }
+            }
+        })))
+        .rule(
+            Rule::on_reply("elicit-srv-1")
+                .answer_held("session/prompt", json!({ "stopReason": "end_turn" })),
+        );
+    home.define(&fake, &script, json!({}));
+    let running = home.run().await;
+
+    let session = running
+        .begin(&home, selecting("default", Vec::new()), None)
+        .await;
+    let snapshot = running
+        .read_until(session, |snapshot| {
+            snapshot.activities.iter().any(|activity| {
+                matches!(
+                    activity,
+                    Activity::Questionnaire {
+                        outcome: crate::protocol::QuestionnaireOutcome::Pending,
+                        ..
+                    }
+                )
+            })
+        })
+        .await;
+    let questionnaire_id = snapshot
+        .activities
+        .iter()
+        .find_map(|activity| match activity {
+            Activity::Questionnaire {
+                questionnaire,
+                outcome: crate::protocol::QuestionnaireOutcome::Pending,
+                ..
+            } => {
+                assert_eq!(questionnaire.questions.len(), 1);
+                assert_eq!(questionnaire.questions[0].text, "Favorite color?");
+                assert!(questionnaire.questions[0].freeform);
+                Some(questionnaire.id)
+            }
+            _ => None,
+        })
+        .expect("pending Questionnaire activity is present");
+
+    timeout(
+        DEADLINE,
+        running.client.submit_questionnaire(
+            session,
+            questionnaire_id,
+            crate::protocol::QuestionnaireSubmission::Answer {
+                answer: crate::protocol::Answer {
+                    questions: vec![crate::protocol::QuestionAnswer::Selected {
+                        choices: vec!["1".to_owned()],
+                    }],
+                },
+            },
+        ),
+    )
+    .await
+    .expect("submission finishes in time")
+    .expect("submission succeeds");
+
+    let reply = fake
+        .wait_for("Shaman's elicitation reply", |line| {
+            line["id"] == "elicit-srv-1" && line.get("method").is_none()
+        })
+        .await;
+    assert_eq!(
+        reply["result"],
+        json!({ "action": "accept", "content": { "q1": "1" } })
+    );
+
+    let settled = running
+        .read_until(session, |snapshot| {
+            snapshot
+                .turns
+                .last()
+                .is_some_and(|turn| turn.status == TurnStatus::Completed)
+                && snapshot.activities.iter().any(|activity| {
+                    matches!(
+                        activity,
+                        Activity::Questionnaire {
+                            questionnaire,
+                            outcome: crate::protocol::QuestionnaireOutcome::Answered,
+                            ..
+                        } if questionnaire.id == questionnaire_id
+                    )
+                })
+        })
+        .await;
+    assert!(settled.activities.iter().any(|activity| {
+        matches!(
+            activity,
+            Activity::Questionnaire {
+                questionnaire,
+                outcome: crate::protocol::QuestionnaireOutcome::Answered,
+                answer: Some(answer),
+                ..
+            } if questionnaire.id == questionnaire_id
+                && answer.questions
+                    == vec![crate::protocol::QuestionAnswer::Selected {
+                        choices: vec!["1".to_owned()],
+                    }]
+        )
+    }));
+    running.stop().await;
+}

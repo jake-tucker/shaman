@@ -7,9 +7,10 @@
 //! Provider: what launches it, what it is called and what fixes a missing install are handed in
 //! as an [`AcpProvider`], so every one runs on the same [`AcpRuntime`]. What a Provider says of
 //! a session reaches the Transcript, Metering and Compaction through its [`projection`]; what it
-//! offers of Models and options reaches the Model Catalog through its [`catalog`] mapping; and
-//! what it asks permission for is governed by Shaman's own posture for it ([`permission`],
-//! ADR 0093). Each session is handed the Broker, and its Agent told of it, through [`broker`].
+//! offers of Models and options reaches the Model Catalog through its [`catalog`] mapping; what it
+//! asks permission for is governed by Shaman's own posture for it ([`permission`], ADR 0093); and
+//! what it asks the user through form elicitation surfaces as Questionnaires ([`elicitation`]).
+//! Each session is handed the Broker, and its Agent told of it, through [`broker`].
 
 use std::{
     borrow::Cow,
@@ -40,6 +41,7 @@ use crate::{
 
 mod broker;
 mod catalog;
+mod elicitation;
 mod errand;
 mod memory;
 mod permission;
@@ -54,6 +56,8 @@ mod wire;
 mod broker_tests;
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+mod elicitation_tests;
 #[cfg(test)]
 mod errand_tests;
 #[cfg(test)]

@@ -214,7 +214,10 @@ async fn a_session_launches_in_its_execution_directory_and_opens_with_shamans_ha
     assert_eq!(initialize["params"]["clientInfo"]["name"], "shaman");
     assert_eq!(
         initialize["params"]["clientCapabilities"],
-        json!({ "session": { "compaction": {}, "configOptions": { "boolean": {} }, "notices": {} } })
+        json!({
+            "elicitation": { "form": {} },
+            "session": { "compaction": {}, "configOptions": { "boolean": {} }, "notices": {} }
+        })
     );
     let new = &fake.received("session/new")[0];
     assert_eq!(
@@ -359,7 +362,6 @@ async fn requests_shaman_never_offered_are_refused_not_found_and_the_session_run
             .send(request("fs-1", "fs/read_text_file"))
             .send(request("fs-2", "fs/write_text_file"))
             .send(request("term-1", "terminal/create"))
-            .send(request("ask-1", "elicitation/create"))
             .send(json!({ "jsonrpc": "2.0", "id": 7, "method": "_vendor/whatever" }))
             .result(end_turn()),
     );
@@ -372,13 +374,7 @@ async fn requests_shaman_never_offered_are_refused_not_found_and_the_session_run
         next_event(&mut opened.events).await.unwrap().unwrap(),
         ProviderEvent::TurnCompleted
     );
-    for id in [
-        json!("fs-1"),
-        json!("fs-2"),
-        json!("term-1"),
-        json!("ask-1"),
-        json!(7),
-    ] {
+    for id in [json!("fs-1"), json!("fs-2"), json!("term-1"), json!(7)] {
         let answer = fake
             .wait_for("Shaman's answer", |line| {
                 line["id"] == id && line.get("method").is_none()

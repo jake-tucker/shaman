@@ -2,11 +2,12 @@
 //!
 //! [`AcpTransport::launch`] spawns the Provider in a supervised process tree of its own and
 //! starts reading what it writes. Messages are one JSON value a line. Requests Shaman sends
-//! correlate by ID; the Provider's notifications, and the one request of it Shaman serves,
-//! `session/request_permission`, arrive in order as [`AcpIncoming`]; every other request it makes
-//! is refused `-32601` without ending anything. A line that is not JSON-RPC is passed over, and
-//! only its length reaches the Log, since a Provider's stray output may hold the conversation.
-//! Every path that ends the connection fails the requests still out exactly once.
+//! correlate by ID; the Provider's notifications, and the requests of it Shaman serves —
+//! `session/request_permission` and `elicitation/create` — arrive in order as [`AcpIncoming`];
+//! every other request it makes is refused `-32601` without ending anything. A line that is not
+//! JSON-RPC is passed over, and only its length reaches the Log, since a Provider's stray output
+//! may hold the conversation. Every path that ends the connection fails the requests still out
+//! exactly once.
 
 use std::{
     collections::HashMap,
@@ -29,9 +30,10 @@ use tokio::{
 
 use super::projection::SessionMark;
 use super::wire::{
-    INVALID_PARAMS, IncomingMessage, METHOD_NOT_FOUND, OutgoingError, OutgoingNotification,
-    OutgoingRequest, OutgoingResponse, PermissionOutcome, RequestPermissionParams,
-    RequestPermissionResponse, RpcError, SessionNotification, SessionUpdate,
+    CancelRequestParams, CreateElicitationParams, CreateElicitationResponse, INVALID_PARAMS,
+    IncomingMessage, METHOD_NOT_FOUND, OutgoingError, OutgoingNotification, OutgoingRequest,
+    OutgoingResponse, PermissionOutcome, RequestPermissionParams, RequestPermissionResponse,
+    RpcError, SessionNotification, SessionUpdate,
 };
 use crate::provider::{
     ProviderError, concise_remote_message,
@@ -52,6 +54,14 @@ pub(super) enum AcpIncoming {
         request_id: Value,
         params: RequestPermissionParams,
     },
+    /// An `elicitation/create`, which Shaman holds until it answers it, an interrupt answers it
+    /// `cancel`, or the Provider withdraws it with `$/cancel_request`.
+    ElicitationRequested {
+        request_id: Value,
+        params: CreateElicitationParams,
+    },
+    /// A `$/cancel_request` notification withdrawing a pending `elicitation/create`.
+    ElicitationCancelled { request_id: Value },
     /// The Session's own word, placed in line behind what the Provider said before it: where a
     /// Turn begins, and how it settles after every update the Provider sent ahead of its answer.
     Session(SessionMark),
@@ -144,8 +154,13 @@ struct TransportState {
     pending: StdMutex<HashMap<String, Pending>>,
     /// Every `session/request_permission` not yet answered, by the Provider's request ID.
     permissions: StdMutex<Vec<Value>>,
-    /// The running Turn has been asked to stop, so every permission it asks is answered
-    /// `cancelled` the moment it arrives, until the Turn settles.
+    /// Every `elicitation/create` not yet answered, by the Provider's request ID.
+    elicitations: StdMutex<Vec<Value>>,
+    /// Whether this connection advertised form elicitation at the handshake; unattended Errands
+    /// and probes leave this false so `elicitation/create` is refused `-32601`.
+    accepts_elicitations: AtomicBool,
+    /// The running Turn has been asked to stop, so every permission and elicitation it asks is
+    /// answered cancelled the moment it arrives, until the Turn settles.
     cancelling: AtomicBool,
     /// How many restoring requests are out, while any of which every `session/update` is a
     /// replay of a conversation the Transcript already holds.
@@ -190,6 +205,31 @@ impl TransportState {
                 .expect("ACP permission lock is not poisoned"),
         )
     }
+
+    fn take_elicitations(&self) -> Vec<Value> {
+        std::mem::take(
+            &mut *self
+                .elicitations
+                .lock()
+                .expect("ACP elicitation lock is not poisoned"),
+        )
+    }
+
+    fn take_permission(&self, request_id: &Value) -> Option<Value> {
+        take_pending_id(&self.permissions, request_id)
+    }
+
+    fn take_elicitation(&self, request_id: &Value) -> Option<Value> {
+        take_pending_id(&self.elicitations, request_id)
+    }
+}
+
+fn take_pending_id(pending: &StdMutex<Vec<Value>>, request_id: &Value) -> Option<Value> {
+    let mut ids = pending
+        .lock()
+        .expect("ACP pending request ID lock is not poisoned");
+    let position = ids.iter().position(|waiting| waiting == request_id)?;
+    Some(ids.remove(position))
 }
 
 /// The failure a request meets on a connection that has ended.
@@ -238,6 +278,15 @@ impl Channel {
                     },
                 ),
                 "session/request_permission",
+            )
+            .await;
+    }
+
+    async fn answer_elicitation_cancelled(&self, request_id: &Value) {
+        let _ = self
+            .write(
+                &OutgoingResponse::new(request_id, &CreateElicitationResponse::Cancel),
+                "elicitation/create",
             )
             .await;
     }
@@ -340,6 +389,8 @@ impl AcpTransport {
                 name: Arc::from(spec.name.as_str()),
                 pending: StdMutex::new(HashMap::new()),
                 permissions: StdMutex::new(Vec::new()),
+                elicitations: StdMutex::new(Vec::new()),
+                accepts_elicitations: AtomicBool::new(false),
                 cancelling: AtomicBool::new(false),
                 restoring: AtomicUsize::new(0),
                 incoming: incoming_tx,
@@ -436,6 +487,27 @@ impl AcpTransport {
             .await
     }
 
+    /// Marks this connection as offering form-mode elicitation; called before `initialize` for
+    /// interactive Sessions so `elicitation/create` is served rather than refused `-32601`.
+    pub(super) fn enable_elicitations(&self) {
+        self.channel
+            .state
+            .accepts_elicitations
+            .store(true, Ordering::Release);
+    }
+
+    /// Whether `request_id` is still waiting for an elicitation answer (not already cancelled by
+    /// an interrupt, `$/cancel_request`, or Turn settlement).
+    pub(super) fn is_elicitation_pending(&self, request_id: &Value) -> bool {
+        self.channel
+            .state
+            .elicitations
+            .lock()
+            .expect("ACP elicitation lock is not poisoned")
+            .iter()
+            .any(|waiting| waiting == request_id)
+    }
+
     /// Marks the running Turn asked to stop: from here every permission it asks is answered
     /// `cancelled` as it arrives, as ACP v1 requires of a client that has sent `session/cancel`.
     pub(super) fn begin_cancel(&self) {
@@ -450,17 +522,7 @@ impl AcpTransport {
         request_id: &Value,
         outcome: PermissionOutcome,
     ) -> Result<bool, ProviderError> {
-        let waiting = {
-            let mut permissions = self
-                .channel
-                .state
-                .permissions
-                .lock()
-                .expect("ACP permission lock is not poisoned");
-            let position = permissions.iter().position(|waiting| waiting == request_id);
-            position.map(|position| permissions.remove(position))
-        };
-        let Some(request_id) = waiting else {
+        let Some(request_id) = self.channel.state.take_permission(request_id) else {
             return Ok(false);
         };
         self.channel
@@ -483,6 +545,59 @@ impl AcpTransport {
         for request_id in self.channel.state.take_permissions() {
             self.channel.answer_permission_cancelled(&request_id).await;
         }
+    }
+
+    /// Answers the `elicitation/create` `request_id` names with `response`, where it is still
+    /// waiting, answering whether it was: one an interrupt or `$/cancel_request` has already
+    /// answered `cancel`, or whose Turn has settled, is answered no more.
+    pub(super) async fn answer_elicitation(
+        &self,
+        request_id: &Value,
+        response: CreateElicitationResponse,
+    ) -> Result<bool, ProviderError> {
+        let Some(request_id) = self.channel.state.take_elicitation(request_id) else {
+            return Ok(false);
+        };
+        self.channel
+            .write(
+                &OutgoingResponse::new(&request_id, &response),
+                "elicitation/create",
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Refuses the `elicitation/create` `request_id` names with a JSON-RPC error, where it is
+    /// still waiting.
+    pub(super) async fn reject_elicitation(
+        &self,
+        request_id: &Value,
+        code: i64,
+        message: &str,
+    ) -> Result<bool, ProviderError> {
+        let Some(request_id) = self.channel.state.take_elicitation(request_id) else {
+            return Ok(false);
+        };
+        self.channel
+            .write(
+                &OutgoingError::new(&request_id, code, message),
+                "elicitation/create",
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Answers every `elicitation/create` still waiting `cancel`.
+    pub(super) async fn cancel_elicitations(&self) {
+        for request_id in self.channel.state.take_elicitations() {
+            self.channel.answer_elicitation_cancelled(&request_id).await;
+        }
+    }
+
+    /// Drops any `elicitation/create` IDs left unanswered once their Turn's events have been
+    /// processed in order.
+    pub(super) fn forget_elicitations(&self) {
+        self.channel.state.take_elicitations();
     }
 
     /// The running Turn has settled: its cancel no longer stands, and a permission it asked and
@@ -520,6 +635,7 @@ fn fail_pending(state: &TransportState, error: &ProviderError) {
             .send(Answer::of(Err(RpcFailure::local(error.clone()))));
     }
     state.take_permissions();
+    state.take_elicitations();
 }
 
 fn close_transport(state: &TransportState) {
@@ -608,7 +724,7 @@ async fn route(message: IncomingMessage, channel: &Channel) -> Result<(), Provid
     match (message.method, message.id) {
         (Some(method), Some(id)) => serve_request(method, id, message.params, channel).await,
         (Some(method), None) => {
-            take_notification(&method, message.params, state);
+            take_notification(&method, message.params, channel).await;
             Ok(())
         }
         (None, Some(id)) => {
@@ -628,9 +744,9 @@ async fn route(message: IncomingMessage, channel: &Channel) -> Result<(), Provid
     }
 }
 
-/// Serves one request the Provider made of Shaman. Only `session/request_permission` is served;
-/// everything else — `fs/*`, `terminal/*`, `elicitation/*`, or a method from a later protocol —
-/// was never offered, and is refused `-32601` with the Session left running.
+/// Serves one request the Provider made of Shaman. Only `session/request_permission` and
+/// `elicitation/create` are served; everything else — `fs/*`, `terminal/*`, or a method from a
+/// later protocol — was never offered, and is refused `-32601` with the Session left running.
 async fn serve_request(
     method: String,
     id: Value,
@@ -638,48 +754,113 @@ async fn serve_request(
     channel: &Channel,
 ) -> Result<(), ProviderError> {
     let state = &channel.state;
-    if method != "session/request_permission" {
-        tracing::warn!(
-            provider = %state.name,
-            method = %method,
-            "ACP Provider made a request Shaman does not serve; refused as not found"
-        );
-        return channel
-            .write(
-                &OutgoingError::new(&id, METHOD_NOT_FOUND, "Method not found"),
-                &method,
-            )
-            .await;
+    match method.as_str() {
+        "session/request_permission" => {
+            let Some(params) = params.and_then(|params| serde_json::from_value(params).ok()) else {
+                tracing::warn!(
+                    provider = %state.name,
+                    "ACP Provider asked permission in a request that does not read; refused"
+                );
+                return channel
+                    .write(
+                        &OutgoingError::new(&id, INVALID_PARAMS, "Invalid params"),
+                        &method,
+                    )
+                    .await;
+            };
+            if state.cancelling.load(Ordering::Acquire) {
+                channel.answer_permission_cancelled(&id).await;
+                return Ok(());
+            }
+            state
+                .permissions
+                .lock()
+                .expect("ACP permission lock is not poisoned")
+                .push(id.clone());
+            let _ = state.incoming.send(AcpIncoming::PermissionRequested {
+                request_id: id,
+                params,
+            });
+            Ok(())
+        }
+        "elicitation/create" if state.accepts_elicitations.load(Ordering::Acquire) => {
+            let Some(params) = params
+                .and_then(|params| serde_json::from_value::<CreateElicitationParams>(params).ok())
+            else {
+                tracing::warn!(
+                    provider = %state.name,
+                    "ACP Provider sent an elicitation request that does not read; refused"
+                );
+                return channel
+                    .write(
+                        &OutgoingError::new(&id, INVALID_PARAMS, "Invalid params"),
+                        &method,
+                    )
+                    .await;
+            };
+            if params.mode != super::wire::ElicitationMode::Form {
+                return channel
+                    .write(
+                        &OutgoingError::new(
+                            &id,
+                            INVALID_PARAMS,
+                            "Only form-mode elicitation is supported",
+                        ),
+                        &method,
+                    )
+                    .await;
+            }
+            if state.cancelling.load(Ordering::Acquire) {
+                channel.answer_elicitation_cancelled(&id).await;
+                return Ok(());
+            }
+            state
+                .elicitations
+                .lock()
+                .expect("ACP elicitation lock is not poisoned")
+                .push(id.clone());
+            let _ = state.incoming.send(AcpIncoming::ElicitationRequested {
+                request_id: id,
+                params,
+            });
+            Ok(())
+        }
+        _ => {
+            tracing::warn!(
+                provider = %state.name,
+                method = %method,
+                "ACP Provider made a request Shaman does not serve; refused as not found"
+            );
+            channel
+                .write(
+                    &OutgoingError::new(&id, METHOD_NOT_FOUND, "Method not found"),
+                    &method,
+                )
+                .await
+        }
     }
-    let Some(params) = params.and_then(|params| serde_json::from_value(params).ok()) else {
-        tracing::warn!(
-            provider = %state.name,
-            "ACP Provider asked permission in a request that does not read; refused"
-        );
-        return channel
-            .write(
-                &OutgoingError::new(&id, INVALID_PARAMS, "Invalid params"),
-                &method,
-            )
-            .await;
-    };
-    if state.cancelling.load(Ordering::Acquire) {
-        channel.answer_permission_cancelled(&id).await;
-        return Ok(());
-    }
-    state
-        .permissions
-        .lock()
-        .expect("ACP permission lock is not poisoned")
-        .push(id.clone());
-    let _ = state.incoming.send(AcpIncoming::PermissionRequested {
-        request_id: id,
-        params,
-    });
-    Ok(())
 }
 
-fn take_notification(method: &str, params: Option<Value>, state: &TransportState) {
+async fn take_notification(method: &str, params: Option<Value>, channel: &Channel) {
+    let state = &channel.state;
+    if method == "$/cancel_request" {
+        let Some(params) =
+            params.and_then(|params| serde_json::from_value::<CancelRequestParams>(params).ok())
+        else {
+            tracing::warn!(
+                provider = %state.name,
+                "ACP Provider sent $/cancel_request without a requestId; passed over"
+            );
+            return;
+        };
+        if let Some(request_id) = state.take_elicitation(&params.request_id) {
+            channel.answer_elicitation_cancelled(&request_id).await;
+            let _ = state
+                .incoming
+                .send(AcpIncoming::ElicitationCancelled { request_id });
+        }
+        return;
+    }
     if method != "session/update" {
         tracing::warn!(
             provider = %state.name,

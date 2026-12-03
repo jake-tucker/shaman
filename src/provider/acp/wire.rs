@@ -170,15 +170,27 @@ pub(super) struct InitializeParams {
 }
 
 impl InitializeParams {
-    /// What Shaman asks every ACP Provider at the handshake: protocol 1, under Shaman's own name
-    /// — never one borrowed from an IDE a Provider might allow — offering exactly the client
-    /// capabilities cut 1 handles. It offers no `fs/*`, `terminal/*`, `elicitation`, `plan`,
-    /// `subagents` or terminal sign-in, so a Provider uses its own file and shell tooling and
-    /// signs in outside Shaman (ADR 0092).
+    /// What Shaman asks every interactive ACP Provider session at the handshake: protocol 1, under
+    /// Shaman's own name — never one borrowed from an IDE a Provider might allow — offering form
+    /// elicitation beside session compaction, boolean config options, and notices. It offers no
+    /// URL elicitation, `fs/*`, `terminal/*`, `plan`, `subagents` or terminal sign-in, so a
+    /// Provider uses its own file and shell tooling and signs in outside Shaman (ADR 0092).
     pub(super) fn shaman() -> Self {
+        Self::with_elicitation(true)
+    }
+
+    /// What Shaman asks an ACP Provider launched for an unattended Errand: everything [`Self::shaman`]
+    /// offers except `elicitation`, since no user is there to answer a Questionnaire.
+    pub(super) fn unattended() -> Self {
+        Self::with_elicitation(false)
+    }
+
+    fn with_elicitation(offer_elicitation: bool) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,
             client_capabilities: ClientCapabilities {
+                elicitation: offer_elicitation
+                    .then_some(ElicitationClientCapabilities { form: Empty {} }),
                 session: SessionClientCapabilities {
                     compaction: Empty {},
                     config_options: ConfigOptionsClientCapabilities { boolean: Empty {} },
@@ -203,7 +215,14 @@ pub(super) struct ClientInfo {
 
 #[derive(Serialize)]
 pub(super) struct ClientCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) elicitation: Option<ElicitationClientCapabilities>,
     pub(super) session: SessionClientCapabilities,
+}
+
+#[derive(Serialize)]
+pub(super) struct ElicitationClientCapabilities {
+    pub(super) form: Empty,
 }
 
 #[derive(Serialize)]
@@ -1240,6 +1259,92 @@ pub(super) enum PermissionOutcome {
     },
 }
 
+// --- elicitation/create and $/cancel_request ----------------------------------------------------
+
+/// An `elicitation/create` request from the Provider: either a form-mode request carrying a flat
+/// JSON Schema, or a URL/unknown mode which Shaman refuses because it advertises `form` alone.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CreateElicitationParams {
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) session_id: Option<String>,
+    #[serde(default)]
+    pub(super) request_id: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) mode: ElicitationMode,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) message: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) requested_schema: Option<ElicitationSchema>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ElicitationMode {
+    Form,
+    Url,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// The flat object schema a form-mode `elicitation/create` asks the user to fill.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct ElicitationSchema {
+    /// Kept raw so a non-string `"type"` (e.g. `123`) is rejected rather than defaulted to `None`.
+    #[serde(rename = "type", default)]
+    pub(super) kind: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) description: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) properties: serde_json::Map<String, Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) required: Vec<String>,
+}
+
+/// One titled choice in a single-select (`oneOf`) or multi-select (`items.anyOf`) property.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub(super) struct ElicitationEnumOption {
+    #[serde(rename = "const")]
+    pub(super) value: String,
+    pub(super) title: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) description: Option<String>,
+}
+
+/// Shaman's answer to an `elicitation/create` request.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum CreateElicitationResponse {
+    Accept {
+        content: serde_json::Map<String, Value>,
+    },
+    Decline,
+    Cancel,
+}
+
+impl std::fmt::Debug for CreateElicitationResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept { content } => formatter
+                .debug_struct("Accept")
+                .field("fields", &content.len())
+                .finish_non_exhaustive(),
+            Self::Decline => formatter.write_str("Decline"),
+            Self::Cancel => formatter.write_str("Cancel"),
+        }
+    }
+}
+
+/// A `$/cancel_request` notification from the Provider naming an earlier request ID to withdraw.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CancelRequestParams {
+    pub(super) request_id: Value,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1247,12 +1352,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_handshake_offers_protocol_one_under_shamans_own_name_and_only_cut_one_capabilities() {
+    fn the_handshake_offers_protocol_one_under_shamans_own_name_and_supported_capabilities() {
         let sent = serde_json::to_value(InitializeParams::shaman()).unwrap();
 
         assert_eq!(sent["protocolVersion"], 1);
         assert_eq!(
             sent["clientCapabilities"],
+            json!({
+                "elicitation": { "form": {} },
+                "session": {
+                    "compaction": {},
+                    "configOptions": { "boolean": {} },
+                    "notices": {}
+                }
+            }),
+            "form elicitation is offered; no url elicitation, fs, terminal, plan, subagents or terminal sign-in"
+        );
+        assert_eq!(sent["clientInfo"]["name"], "shaman");
+        assert_eq!(sent["clientInfo"]["version"], env!("CARGO_PKG_VERSION"));
+
+        let unattended = serde_json::to_value(InitializeParams::unattended()).unwrap();
+        assert_eq!(
+            unattended["clientCapabilities"],
             json!({
                 "session": {
                     "compaction": {},
@@ -1260,10 +1381,80 @@ mod tests {
                     "notices": {}
                 }
             }),
-            "no fs, terminal, elicitation, plan, subagents or terminal sign-in is offered"
+            "unattended Errands offer no elicitation"
         );
-        assert_eq!(sent["clientInfo"]["name"], "shaman");
-        assert_eq!(sent["clientInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn elicitation_wire_messages_decode_permissively_and_encode_exact_actions() {
+        let params: CreateElicitationParams = serde_json::from_value(json!({
+            "sessionId": "s",
+            "toolCallId": "call-1",
+            "mode": "form",
+            "message": "Pick a color",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "color": {
+                        "type": "string",
+                        "title": "Favorite color?",
+                        "oneOf": [
+                            { "const": "1", "title": "Red" },
+                            { "const": "2", "title": "Blue", "description": "Like the sky" }
+                        ]
+                    }
+                },
+                "required": ["color"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(params.mode, ElicitationMode::Form);
+        assert_eq!(params.session_id.as_deref(), Some("s"));
+        assert_eq!(params.message, "Pick a color");
+        assert!(params.requested_schema.is_some());
+
+        let unknown_mode: CreateElicitationParams = serde_json::from_value(json!({
+            "sessionId": "s",
+            "mode": "hologram",
+            "message": "x"
+        }))
+        .unwrap();
+        assert_eq!(unknown_mode.mode, ElicitationMode::Unknown);
+
+        let url_mode: CreateElicitationParams = serde_json::from_value(json!({
+            "requestId": 12,
+            "mode": "url",
+            "elicitationId": "oauth-1",
+            "url": "https://example.com/auth",
+            "message": "Sign in"
+        }))
+        .unwrap();
+        assert_eq!(url_mode.mode, ElicitationMode::Url);
+        assert_eq!(url_mode.request_id, Some(json!(12)));
+
+        let mut content = serde_json::Map::new();
+        content.insert("color".to_owned(), json!("secret-choice-value"));
+        let accept = CreateElicitationResponse::Accept { content };
+        assert!(
+            !format!("{accept:?}").contains("secret-choice-value"),
+            "Debug formatting never leaks submitted answers"
+        );
+        assert_eq!(
+            serde_json::to_value(accept).unwrap(),
+            json!({ "action": "accept", "content": { "color": "secret-choice-value" } })
+        );
+        assert_eq!(
+            serde_json::to_value(CreateElicitationResponse::Decline).unwrap(),
+            json!({ "action": "decline" })
+        );
+        assert_eq!(
+            serde_json::to_value(CreateElicitationResponse::Cancel).unwrap(),
+            json!({ "action": "cancel" })
+        );
+
+        let cancel: CancelRequestParams =
+            serde_json::from_value(json!({ "requestId": "req-1" })).unwrap();
+        assert_eq!(cancel.request_id, json!("req-1"));
     }
 
     #[test]

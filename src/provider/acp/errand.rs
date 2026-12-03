@@ -28,7 +28,7 @@ use super::{
     memory::SessionMemory,
     permission::Reply,
     selection::{Belonging, SelectionApplier},
-    session::{Agreed, discard, handshake, open},
+    session::{Agreed, discard, handshake_unattended, open},
     transport::{AcpIncoming, AcpLaunch, AcpTransport, RequestKind, RpcFailure},
     wire::{ContentBlock, OutgoingContent, PromptParams, PromptResponse, SessionUpdate},
 };
@@ -84,7 +84,7 @@ pub(super) async fn run(
     let Agreed {
         capabilities,
         sign_in,
-    } = handshake(&transport, provider, timings).await?;
+    } = handshake_unattended(&transport, provider, timings).await?;
     let setup = open(&transport, &sign_in, &cwd, &[], None, timings).await?;
     let acp_session_id = setup.session_id.clone().unwrap_or_default();
     let applier = SelectionApplier::new(
@@ -253,7 +253,11 @@ impl Heard {
                     .await;
             }
             AcpIncoming::Lost(error) => return Err(error),
-            AcpIncoming::Update(_) | AcpIncoming::Session(_) | AcpIncoming::Closed => {}
+            AcpIncoming::Update(_)
+            | AcpIncoming::ElicitationRequested { .. }
+            | AcpIncoming::ElicitationCancelled { .. }
+            | AcpIncoming::Session(_)
+            | AcpIncoming::Closed => {}
         }
         Ok(())
     }

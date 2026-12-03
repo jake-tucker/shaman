@@ -37,6 +37,7 @@ use super::{
     broker::{BrokerHold, BrokerStdio, NoteDelivery, mcp_servers},
     catalog::Surface,
     default_selection,
+    elicitation::{ElicitationHandling, ElicitationRequests},
     memory::SessionMemory,
     permission::{Handling, PermissionRequests, Reply},
     projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
@@ -54,7 +55,7 @@ use super::{
 use crate::{
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, Decision,
-        ProviderUnavailability,
+        ProviderUnavailability, QuestionnaireId, QuestionnaireSubmission,
     },
     provider::{
         ProviderAttachment, ProviderDecisionDelivery, ProviderError, ProviderEvent,
@@ -124,7 +125,7 @@ pub(super) async fn probe(
         process,
     } = AcpTransport::launch(&provider.harness(Some(directory.to_owned())), processes).await?;
     let probed = async {
-        let agreed = handshake(&transport, provider, timings).await?;
+        let agreed = handshake_unattended(&transport, provider, timings).await?;
         let setup = open(&transport, &agreed.sign_in, &cwd, &[], None, timings).await?;
         if let Some(session_id) = &setup.session_id {
             discard(&transport, &agreed.capabilities, session_id, timings.close).await;
@@ -188,10 +189,36 @@ pub(super) struct SignIn {
     pub(super) fix: String,
 }
 
-/// Agrees protocol 1 with a launched Provider, answering what it advertised.
+/// Agrees protocol 1 with a launched Provider, advertising form elicitation for interactive
+/// Sessions and answering what the Provider advertised.
 pub(super) async fn handshake(
     transport: &AcpTransport,
     provider: &AcpProvider,
+    timings: AcpTimings,
+) -> Result<Agreed, ProviderError> {
+    transport.enable_elicitations();
+    handshake_with(transport, provider, &InitializeParams::shaman(), timings).await
+}
+
+/// Agrees protocol 1 with a launched Provider for an unattended Errand, offering no elicitation.
+pub(super) async fn handshake_unattended(
+    transport: &AcpTransport,
+    provider: &AcpProvider,
+    timings: AcpTimings,
+) -> Result<Agreed, ProviderError> {
+    handshake_with(
+        transport,
+        provider,
+        &InitializeParams::unattended(),
+        timings,
+    )
+    .await
+}
+
+async fn handshake_with(
+    transport: &AcpTransport,
+    provider: &AcpProvider,
+    params: &InitializeParams,
     timings: AcpTimings,
 ) -> Result<Agreed, ProviderError> {
     let name = provider.display_name.as_str();
@@ -200,11 +227,7 @@ pub(super) async fn handshake(
         fix: sign_in_fix(name),
     };
     let answer = transport
-        .request(
-            "initialize",
-            &InitializeParams::shaman(),
-            Some(timings.initialize),
-        )
+        .request("initialize", params, Some(timings.initialize))
         .await
         .map_err(|failure| setup_failure(&generic, "start", failure))?;
     let response: InitializeResponse = serde_json::from_value(answer).map_err(|_| {
@@ -423,6 +446,7 @@ pub(super) async fn start(
         )
         .holding_broker(broker),
     );
+    let elicitations = Arc::new(ElicitationRequests::new(acp_session_id.clone()));
     let resumable = capabilities.can_resume();
     let resume = AcpResumeState {
         acp_session_id: acp_session_id.clone(),
@@ -451,6 +475,7 @@ pub(super) async fn start(
         acp_session_id,
         selection: applier.clone(),
         permissions: permissions.clone(),
+        elicitations: elicitations.clone(),
         takes_images,
         availability,
         projection: projection.clone(),
@@ -483,6 +508,7 @@ pub(super) async fn start(
             projection,
             transport: core.transport.clone(),
             permissions,
+            elicitations,
             selection: applier,
         }),
     );
@@ -594,6 +620,8 @@ pub(super) struct SessionCore {
     selection: Arc<SelectionApplier>,
     /// The session's permission requests, and the posture they are met with.
     permissions: Arc<PermissionRequests>,
+    /// The session's live form-mode elicitation requests, surfaced as Questionnaires.
+    elicitations: Arc<ElicitationRequests>,
     /// Whether the Provider takes a Prompt's images, as its handshake said.
     takes_images: bool,
     /// The runtime's standing verdict that the Provider is usable, which a Provider asking for
@@ -730,6 +758,8 @@ impl SessionCore {
             .await;
         self.transport.cancel_permissions().await;
         self.permissions.forget_all();
+        self.transport.cancel_elicitations().await;
+        self.elicitations.forget_all();
         Some((generation, self.settled_within(generation, bound).await))
     }
 
@@ -1027,6 +1057,32 @@ impl ProviderSession for AcpSession {
         })
     }
 
+    /// Answers the `elicitation/create` Questionnaire `id` was raised for with `accept` and the
+    /// encoded schema fields, or `decline` when declined. Validation errors leave the request live
+    /// so the user can fix their draft and retry.
+    fn submit_questionnaire(
+        &self,
+        id: QuestionnaireId,
+        submission: QuestionnaireSubmission,
+    ) -> ProviderFuture<'_, ()> {
+        Box::pin(async move {
+            let core = &self.core;
+            let (request_id, response) =
+                core.elicitations.take_answer(id, submission, &core.name)?;
+            let answered = core
+                .transport
+                .answer_elicitation(&request_id, response)
+                .await?;
+            if !answered {
+                return Err(ProviderError::new(format!(
+                    "{} no longer waits on this questionnaire",
+                    core.name
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn start_turn(&self, input: ProviderTurnInput) -> ProviderFuture<'_, ()> {
         Box::pin(async move {
             let core = &self.core;
@@ -1149,6 +1205,7 @@ struct EventSources {
     projection: Arc<StdMutex<Projection>>,
     transport: AcpTransport,
     permissions: Arc<PermissionRequests>,
+    elicitations: Arc<ElicitationRequests>,
     selection: Arc<SelectionApplier>,
 }
 
@@ -1191,11 +1248,17 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                         }
                         events
                     }
-                    AcpIncoming::Session(mark) => sources
-                        .projection
-                        .lock()
-                        .expect("ACP projection lock is not poisoned")
-                        .mark(mark),
+                    AcpIncoming::Session(mark) => {
+                        if matches!(mark, SessionMark::TurnEnded(_)) {
+                            sources.transport.forget_elicitations();
+                            sources.elicitations.forget_all();
+                        }
+                        sources
+                            .projection
+                            .lock()
+                            .expect("ACP projection lock is not poisoned")
+                            .mark(mark)
+                    }
                     AcpIncoming::PermissionRequested { request_id, params } => {
                         let (call, mut events) = sources
                             .projection
@@ -1223,6 +1286,36 @@ fn provider_events(sources: EventSources) -> ProviderEventStream {
                         }
                         events
                     }
+                    AcpIncoming::ElicitationRequested { request_id, params } => {
+                        if !sources.transport.is_elicitation_pending(&request_id) {
+                            Vec::new()
+                        } else {
+                            match sources.elicitations.handle(request_id.clone(), params) {
+                                ElicitationHandling::Reject { code, message } => {
+                                    let _ = sources
+                                        .transport
+                                        .reject_elicitation(&request_id, code, message)
+                                        .await;
+                                    Vec::new()
+                                }
+                                ElicitationHandling::Answer(response) => {
+                                    let _ = sources
+                                        .transport
+                                        .answer_elicitation(&request_id, response)
+                                        .await;
+                                    Vec::new()
+                                }
+                                ElicitationHandling::Raise(questionnaire) => {
+                                    vec![ProviderEvent::QuestionnaireRequested { questionnaire }]
+                                }
+                            }
+                        }
+                    }
+                    AcpIncoming::ElicitationCancelled { request_id } => sources
+                        .elicitations
+                        .cancel_by_request_id(&request_id)
+                        .map(|id| vec![ProviderEvent::QuestionnaireWithdrawn { id }])
+                        .unwrap_or_default(),
                 };
                 pump.projected.extend(projected);
             }
