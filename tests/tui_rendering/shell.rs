@@ -58,7 +58,7 @@ fn a_launch_directory_that_cannot_be_canonicalized_still_starts_on_the_path_as_g
 
     let landing = rendered_application_rows_at(&application, 100, 20).join("\n");
     assert!(
-        !landing.contains("▄█▄▀▀█"),
+        !landing.contains("▀█▙▟█▙▟█▀"),
         "the client starts on the workspace it cannot read: {landing:?}"
     );
     assert!(
@@ -102,7 +102,7 @@ fn headless_application_handles_terminal_and_managed_events_through_the_producti
     );
 
     let screen = rendered_application_rows(&application).join("\n");
-    assert!(!screen.contains("▄█▄▀▀█"));
+    assert!(!screen.contains("▀█▙▟█▙▟█▀"));
     assert!(screen.contains("Type a prompt"));
     assert!(screen.contains("Connected"));
     assert!(screen.contains("pid 42424"));
@@ -233,7 +233,7 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
             .expect("handle managed event");
     }
     let landing = rendered_application_rows(&application).join("\n");
-    assert!(!landing.contains("▄█▄▀▀█"));
+    assert!(!landing.contains("▀█▙▟█▙▟█▀"));
     assert!(landing.contains("Type a prompt"));
 
     for character in "Explain this workspace".chars() {
@@ -387,7 +387,7 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
         )))
         .expect("read the Session afresh from the replacement");
     let after_replacement = rendered_application_rows(&application).join("\n");
-    assert!(!after_replacement.contains("▄█▄▀▀█"));
+    assert!(!after_replacement.contains("▀█▙▟█▙▟█▀"));
     assert!(after_replacement.contains("Keep this unsent draft"));
     assert!(
         after_replacement.contains("Shaman's server restarted. Work in progress was stopped."),
@@ -408,7 +408,7 @@ async fn headless_application_creates_a_session_and_renders_its_first_turn_throu
 fn connecting_view_exposes_connection_state_before_a_snapshot_arrives() {
     let screen = rendered_state_rows(&Application::default()).join("\n");
 
-    assert!(!screen.contains("▄█▄▀▀█"));
+    assert!(!screen.contains("▀█▙▟█▙▟█▀"));
     assert!(screen.contains("Type a prompt"));
     assert!(screen.contains("Connecting to Shaman server..."));
 }
@@ -420,7 +420,7 @@ fn connected_view_centers_the_landing_composer_and_shows_server_identity() {
     let state = connected_state(instance_id, 42_424);
 
     let screen = rendered_state_rows(&state).join("\n");
-    assert!(!screen.contains("▄█▄▀▀█"));
+    assert!(!screen.contains("▀█▙▟█▙▟█▀"));
     assert!(screen.contains("Type a prompt"));
     assert!(screen.contains("Connected"));
     assert!(screen.contains("pid 42424"));
@@ -438,8 +438,8 @@ fn landing_centers_the_logo_and_composer_together_as_the_draft_grows() {
         type_terminal_text(&mut application, draft);
         for (width, height) in [(80, 20), (80, 21), (100, 20)] {
             let rows = rendered_application_rows_at(&application, width, height);
-            let logo_top = rendered_row(&rows, "▄▄▄▄▄▄▄▄  ▄");
-            let logo_bottom = rendered_row(&rows, "▀▀           ▀");
+            let logo_top = rendered_row(&rows, "▄▖  ▗█▖  ▗▄");
+            let logo_bottom = rendered_row(&rows, "▝█▘");
             let composer_top = rendered_row(&rows, "┌");
             let composer_bottom = rendered_row(&rows, "└");
             let footer = rendered_row(&rows, "Connected");
@@ -480,7 +480,7 @@ fn landing_centers_the_logo_and_composer_together_as_the_draft_grows() {
         );
         for (width, height) in [(80, 20), (80, 21), (43, 20)] {
             let rows = rendered_application_rows_at(&application, width, height);
-            assert!(!rows.join("\n").contains("▄█▄▀▀█"));
+            assert!(!rows.join("\n").contains("▀█▙▟█▙▟█▀"));
             let composer_top = rendered_row(&rows, "┌");
             let composer_bottom = rendered_row(&rows, "└");
             let footer = rendered_row(&rows, "Connected");
@@ -518,7 +518,7 @@ fn landing_shell_degrades_by_priority_without_sacrificing_the_composer() {
     );
     assert!(!wide.contains("Workspace "), "{wide}");
 
-    assert!(wide.contains("▄█▄▀▀█"));
+    assert!(wide.contains("▀█▙▟█▙▟█▀"));
     assert!(!wide.contains("What would you like to work on?"));
 
     let narrow = rendered_application_rows_at(&application, 43, 10).join("\n");
@@ -528,7 +528,7 @@ fn landing_shell_degrades_by_priority_without_sacrificing_the_composer() {
             "narrow landing frame omitted {core:?}"
         );
     }
-    assert!(!narrow.contains("▄█▄▀▀█"));
+    assert!(!narrow.contains("▀█▙▟█▙▟█▀"));
     for secondary in ["Workspace", "Provider", "Model", "Enter submit"] {
         assert!(
             !narrow.contains(secondary),
@@ -538,7 +538,7 @@ fn landing_shell_degrades_by_priority_without_sacrificing_the_composer() {
 
     let short = rendered_application_rows_at(&application, 80, 6).join("\n");
     assert!(!short.contains("Shaman"));
-    assert!(!short.contains("▄█▄▀▀█"));
+    assert!(!short.contains("▀█▙▟█▙▟█▀"));
     assert!(short.contains("Keep the composer usable"));
     assert!(short.contains("Connected"));
 
@@ -921,7 +921,7 @@ fn recovering_view_retains_the_landing_composer_and_last_server_identity() {
         .expect("elapse the grace period");
     let screen = rendered_state_rows(&state).join("\n");
 
-    assert!(!screen.contains("▄█▄▀▀█"));
+    assert!(!screen.contains("▀█▙▟█▙▟█▀"));
     assert!(screen.contains("Recovering"));
     assert!(screen.contains("pid 42424"));
 }
@@ -1034,7 +1034,7 @@ fn manual_stop_view_retains_the_landing_screen_and_last_server_identity() {
         .expect("stop server");
 
     let screen = rendered_state_rows(&state).join("\n");
-    assert!(!screen.contains("▄█▄▀▀█"));
+    assert!(!screen.contains("▀█▙▟█▙▟█▀"));
     assert!(screen.contains("Shared server stopped intentionally"));
     assert!(screen.contains("pid 42424"));
     assert!(screen.contains("c2f03bd2"));

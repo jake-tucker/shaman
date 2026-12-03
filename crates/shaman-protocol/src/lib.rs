@@ -1820,7 +1820,7 @@ pub enum AppearanceMode {
     Light,
 }
 
-/// Whether the Landing includes the Japanese Shaman banner above its composer.
+/// Whether the Landing includes the Shaman logo above its composer.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "PascalCase")]

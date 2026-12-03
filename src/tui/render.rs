@@ -115,13 +115,13 @@ const MINIMUM_TERMINAL_HEIGHT: u16 = 5;
 const LANDING_DETAILS_MINIMUM_HEIGHT: u16 = 9;
 const SESSION_HEADER_TITLE_GAP: usize = 2;
 const LANDING_LOGO: [&str; 7] = [
-    " ▄                          ▄▄▄▄▄▄▄▄  ▄",
-    "  ▀▄   █                          ▄▀   ▀▄    █",
-    "▄      █   █                    ▄▀           █",
-    " ▀▄   █   ▄█▄▀▀█  ▀▀▀▀▀▀▀▀  ▀▄▄▀            █",
-    "     █      █ ▀               ▀▄           █",
-    "  ▄▄▀       ▀▄                  ▀       ▄▄▀",
-    "▀▀           ▀                        ▀▀",
+    "▄▖  ▗█▖  ▗▄",
+    "█▙  ▐█▌  ▟█",
+    "▐█▖ ▐█▌ ▗█▌    ▄▀▀ █ █ ▄▀▄ █▄ ▄█ ▄▀▄ █▄ █",
+    " ▀█▙▟█▙▟█▀      ▀▄ █▀█ █▀█ █ ▀ █ █▀█ █ ▀█",
+    "   ▀▜█▛▀       ▀▀  ▀ ▀ ▀ ▀ ▀   ▀ ▀ ▀ ▀  ▀",
+    "    ▐█▌",
+    "    ▝█▘",
 ];
 /// Nerd Fonts `nf-cod-repo` (Codicons repo).
 const NF_COD_REPO: char = '\u{ea62}';
@@ -9653,7 +9653,7 @@ mod tests {
         ));
 
         let screen = rendered_rows(&application).join("\n");
-        assert!(!screen.contains("▄█▄▀▀█"));
+        assert!(!screen.contains("▀█▙▟█▙▟█▀"));
         assert!(screen.contains("Connection failed"));
         assert!(screen.contains("unknown event type 'future_event'"));
     }

@@ -891,7 +891,10 @@ fn a_named_theme_paints_ordinary_text_with_its_own_foreground() {
         .expect("type sample text");
     let landing = rendered_application_buffer(&application, 100, 20);
     assert_eq!(
-        landing.cell(text_position(&landing, "▄█▄▀▀█")).unwrap().fg,
+        landing
+            .cell(text_position(&landing, "▀█▙▟█▙▟█▀"))
+            .unwrap()
+            .fg,
         Color::Rgb(137, 180, 250),
         "the landing logo keeps the primary accent"
     );

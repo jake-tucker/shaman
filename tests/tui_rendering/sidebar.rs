@@ -9299,7 +9299,7 @@ fn the_shell_a_session_opens_into_fabricates_nothing_from_its_listing_row() {
         "the listing's title is drawn as though it were the session's own: {main}"
     );
     assert!(
-        !main.contains("▄█▄▀▀█"),
+        !main.contains("▀█▙▟█▙▟█▀"),
         "and a session being opened is not the landing: {main}"
     );
 }

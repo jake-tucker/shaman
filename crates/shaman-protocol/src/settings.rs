@@ -1064,7 +1064,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: APPEARANCE_LANDING_PAGE,
         label: "Landing page",
-        description: "Minimal shows the composer alone; Fancy adds the Japanese Shaman banner",
+        description: "Minimal shows the composer alone; Fancy adds the Shaman logo",
         group: SettingGroup::Appearance,
         scope: SettingScope::TUI,
         values: SettingValues::Fixed(&[
