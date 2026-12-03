@@ -95,6 +95,32 @@ jobs:
         shell: pwsh
         run: Invoke-ScriptAnalyzer -Path scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
 
+  # scripts/migrate-subsessions.py migrates a user's own database and config document on whichever platform they run
+  # Shaman, with nothing but the Python standard library, so its suite runs on each, on the Python the runner has.
+  migration-script:
+    name: Migration script (${{ matrix.runner }})
+    if: ${{ !inputs.tag }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, python: python3 }
+          - { runner: macos-15, python: python3 }
+          - { runner: windows-2025, python: python }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the subsession migration script
+        env:
+          PYTHON: ${{ matrix.python }}
+        shell: bash
+        run: |
+          "$PYTHON" --version
+          "$PYTHON" -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
+          "$PYTHON" -m unittest -v scripts/test_migrate_subsessions.py
+
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR
   # rises to the PR's version with it, and any change fails unless PROTOCOL_VERSION moves. Every platform's tests
