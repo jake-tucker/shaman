@@ -336,6 +336,7 @@ impl ClientModel {
             | SemanticCommandId::SidebarToggle
             | SemanticCommandId::AsideToggle
             | SemanticCommandId::SidebarScopeChoose
+            | SemanticCommandId::MetricsShow
             | SemanticCommandId::TranscriptFocus
             | SemanticCommandId::SettingsOpen
             | SemanticCommandId::ServerRestart

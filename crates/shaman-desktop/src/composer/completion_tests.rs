@@ -678,11 +678,6 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
             "/relay isn't in the desktop app yet. Run `shaman relay`, or run `shaman` in a terminal and use /relay there.",
         ),
         (
-            "/metrics",
-            SemanticCommandId::MetricsShow,
-            "/metrics isn't in the desktop app yet. Run `shaman` in a terminal and use /metrics there.",
-        ),
-        (
             "/themes",
             SemanticCommandId::ThemeList,
             "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",
@@ -697,7 +692,7 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
     let idle = session("TuiCommands", 1, false);
     let (mut rt, mut replies, _) = open_session(&idle, Platform::Mac);
 
-    // None of the seven appears in `/` completions.
+    // None of the six appears in `/` completions.
     typed(&mut rt, "/");
     let initial = completion_option_keys(&rt);
     for (_, id, _) in &cases {
@@ -706,6 +701,15 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
             "{id:?} must be omitted from `/` completions"
         );
     }
+    // `/metrics` is now offered on desktop and appears when filtering by prefix.
+    typed(&mut rt, "me");
+    let metrics_offered = completion_option_keys(&rt);
+    assert!(
+        metrics_offered.contains(&command_row_key(SemanticCommandId::MetricsShow)),
+        "MetricsShow must appear in desktop `/me` completions"
+    );
+    tap(&mut rt, Key::Backspace);
+    tap(&mut rt, Key::Backspace);
     tap(&mut rt, Key::Backspace);
 
     // Typed in full, none appears in completions and each is answered on the composer line with the draft kept.

@@ -90,14 +90,13 @@ fn an_empty_slash_list_offers_at_most_the_limit_with_pairing_inside_it() {
 }
 
 #[test]
-fn desktop_slash_completions_omit_the_seven_tui_commands() {
+fn desktop_slash_completions_omit_the_six_tui_commands_and_include_metrics() {
     for query in [
         "",
         "connect",
         "pair",
         "serve",
         "relay",
-        "metrics",
         "themes",
         "onboarding",
     ] {
@@ -105,21 +104,21 @@ fn desktop_slash_completions_omit_the_seven_tui_commands() {
             .into_iter()
             .map(|id| descriptor(id).slash.expect("slash").name)
             .collect();
-        for tui_only in [
-            "connect",
-            "pair",
-            "serve",
-            "relay",
-            "metrics",
-            "themes",
-            "onboarding",
-        ] {
+        for tui_only in ["connect", "pair", "serve", "relay", "themes", "onboarding"] {
             assert!(
                 !names.contains(&tui_only),
                 "desktop slash completion for {query:?} must omit /{tui_only}: {names:?}"
             );
         }
     }
+    let metrics_names: Vec<_> = command_matches_for(ClientKind::Desktop, "metrics")
+        .into_iter()
+        .map(|id| descriptor(id).slash.expect("slash").name)
+        .collect();
+    assert!(
+        metrics_names.contains(&"metrics"),
+        "desktop slash completion for \"metrics\" includes /metrics: {metrics_names:?}"
+    );
 }
 
 #[test]

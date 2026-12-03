@@ -31,9 +31,8 @@ pub(super) fn view(window: &Window, kit: &Kit) -> El {
         .gap(2.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
-        .child(crate::settings::gear_button(window, kit));
-    #[cfg(any(debug_assertions, test))]
-    let strip = strip.child(crate::prototype_metrics::sidebar_button(window, kit));
+        .child(crate::settings::gear_button(window, kit))
+        .child(crate::metrics::sidebar_button(window, kit));
     if window.channel.is_release() {
         return strip;
     }

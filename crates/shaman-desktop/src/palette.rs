@@ -651,6 +651,7 @@ impl Window {
                     | SemanticCommandId::ApprovalOpen
                     | SemanticCommandId::SubagentBrowse
                     | SemanticCommandId::SidebarScopeChoose
+                    | SemanticCommandId::MetricsShow
             )
         {
             self.synced_surface = Some(self.model.key_surface());

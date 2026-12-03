@@ -504,6 +504,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::SidebarToggle, CommandGroup::View),
         (SemanticCommandId::AsideToggle, CommandGroup::View),
         (SemanticCommandId::SidebarScopeChoose, CommandGroup::View),
+        (SemanticCommandId::MetricsShow, CommandGroup::View),
         (SemanticCommandId::TranscriptFocus, CommandGroup::View),
         (SemanticCommandId::TranscriptFoldsToggle, CommandGroup::View),
         (
@@ -588,20 +589,25 @@ fn toggle_commands_declare_both_titles_and_window_only_titles_override_on_deskto
 }
 
 #[test]
-fn the_seven_tui_commands_and_four_desktop_commands_declare_their_client() {
+fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
     let tui_slash: HashSet<_> = tui_slash_commands().map(|command| command.id).collect();
     let expected_tui_slash: HashSet<_> = [
         SemanticCommandId::ConnectOpen,
         SemanticCommandId::PairOpen,
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
-        SemanticCommandId::MetricsShow,
         SemanticCommandId::ThemeList,
         SemanticCommandId::OnboardingOpen,
     ]
     .into_iter()
     .collect();
     assert_eq!(tui_slash, expected_tui_slash);
+
+    let metrics = descriptor(SemanticCommandId::MetricsShow);
+    assert_eq!(metrics.only, None);
+    assert!(metrics.offered_to(ClientKind::Tui));
+    assert!(metrics.offered_to(ClientKind::Desktop));
+    assert!(metrics.listed.is_some());
 
     for id in expected_tui_slash {
         let command = descriptor(id);

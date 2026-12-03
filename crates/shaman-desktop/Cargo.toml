@@ -43,6 +43,8 @@ tracing = "0.1"
 pulldown-cmark = { workspace = true }
 # Fresh random marks for each shell environment read (and test ids).
 uuid = { version = "1.18.1", features = ["v4"] }
+# Local calendar bucket resolution and weekday × hour heatmap folding in the reader's time zone (ADR-0055).
+jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 [target.'cfg(unix)'.dependencies]
 # On macOS: `statfs` for Disk Arbitration. On macOS and Linux: `setsid`, `kill`, `getpwuid_r` and `geteuid` for reading

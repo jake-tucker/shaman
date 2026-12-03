@@ -1562,32 +1562,647 @@ pub(crate) const SCENES: &[Scene] = &[
     ("aside-context-aside-shut", |w| {
         pose_aside_context(w, AsideContextPose::AsideShut);
     }),
-    // Throwaway UI prototype for the desktop Metrics view: starts on Variant A, switchable live via
-    // the floating bottom bar or ← / → keys.
-    ("prototype-metrics", |w| {
-        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::A);
+    // Usage Metrics view: Spending lens with stacked daily trend, top sessions, and Inspector donut.
+    ("metrics", |w| {
+        pose_metrics(w, MetricsPose::Spending);
     }),
-    ("prototype-metrics-a", |w| {
-        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::A);
+    // Usage Metrics view: Cadence lens with 7×24 activity heatmap, turn duration distribution, and workspaces.
+    ("metrics-cadence", |w| {
+        pose_metrics(w, MetricsPose::Cadence);
     }),
-    ("prototype-metrics-b", |w| {
-        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::B);
+    // Usage Metrics view: Reliability lens with tools used table, approvals, and compactions.
+    ("metrics-reliability", |w| {
+        pose_metrics(w, MetricsPose::Reliability);
     }),
-    ("prototype-metrics-c", |w| {
-        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::C);
+    // Usage Metrics view: Spending lens with a chart bucket selected, showing the live drill-down Inspector.
+    ("metrics-bucket", |w| {
+        pose_metrics(w, MetricsPose::SelectedBucket);
     }),
-    ("prototype-metrics-d", |w| {
-        pose_prototype_metrics(w, crate::prototype_metrics::MetricsVariant::D);
+    // Usage Metrics view: empty period with no recorded activity.
+    ("metrics-empty", |w| {
+        pose_metrics(w, MetricsPose::Empty);
+    }),
+    // Usage Metrics view: read error card with "Try again".
+    ("metrics-error", |w| {
+        pose_metrics(w, MetricsPose::Error);
     }),
 ];
 
-/// Poses the throwaway desktop Metrics view prototype on `variant` inside an attached desktop window.
-fn pose_prototype_metrics(w: &mut Window, variant: crate::prototype_metrics::MetricsVariant) {
+#[derive(Clone, Copy)]
+enum MetricsPose {
+    Spending,
+    Cadence,
+    Reliability,
+    SelectedBucket,
+    Empty,
+    Error,
+}
+
+/// Builds a realistic 30-day UsageMetricsReport, InsightsReport, and WorkspaceRow list for scenes and tests.
+pub(crate) fn sample_metrics_reports(
+    zone: &jiff::tz::TimeZone,
+) -> (
+    crate::metrics::calendar::RangeBuckets,
+    shaman_protocol::UsageMetricsReport,
+    shaman_protocol::InsightsReport,
+    Vec<crate::metrics::report::WorkspaceRow>,
+) {
+    use shaman_client_model::metrics::MetricsRange;
+    use shaman_protocol::{
+        ApprovalInsights, CacheInsights, CompactionCounts, CompactionInsights, Cost, CostTotal,
+        CountedCost, DelegationInsights, EstimatedSaving, FreedShare, InsightsReport, InsightsTool,
+        KeyedUsageMetrics, ModelId, ProviderId, QuarterHourTurns, SessionId, SessionTimestamp,
+        ToolTally, TurnDurations, TurnInsights, UsageMetricsAggregate, UsageMetricsBucket,
+        UsageMetricsKey, UsageMetricsKeyLabel, UsageMetricsReport, UsageMetricsSession,
+        WorkspaceId,
+    };
+
+    // Fixed anchor: 2026-04-17 15:00:00 UTC so scenes are deterministic across machines.
+    let now = SessionTimestamp(1_776_438_000_000);
+    let buckets = crate::metrics::calendar::resolve(MetricsRange::ThirtyDays, now, zone, None)
+        .expect("30d calendar buckets");
+
+    let k_opus = UsageMetricsKey::Model {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-opus-4-6"),
+    };
+    let k_sonnet = UsageMetricsKey::Model {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-sonnet-4-6"),
+    };
+    let k_gpt = UsageMetricsKey::Model {
+        provider: ProviderId::new("codex"),
+        model: ModelId::new("gpt-5.4"),
+    };
+    let k_haiku = UsageMetricsKey::Model {
+        provider: ProviderId::new("claude"),
+        model: ModelId::new("claude-haiku-4-5"),
+    };
+    let k_errands = UsageMetricsKey::Errands;
+
+    let keys = vec![
+        UsageMetricsKeyLabel {
+            key: k_opus.clone(),
+            label: "Claude Opus 4.6".to_owned(),
+        },
+        UsageMetricsKeyLabel {
+            key: k_sonnet.clone(),
+            label: "Claude Sonnet 4.6".to_owned(),
+        },
+        UsageMetricsKeyLabel {
+            key: k_gpt.clone(),
+            label: "GPT-5.4".to_owned(),
+        },
+        UsageMetricsKeyLabel {
+            key: k_haiku.clone(),
+            label: "Claude Haiku 4.5".to_owned(),
+        },
+        UsageMetricsKeyLabel {
+            key: k_errands.clone(),
+            label: "Errands".to_owned(),
+        },
+    ];
+
+    let mk_agg = |cents: u64,
+                  fresh: u64,
+                  cache_read: u64,
+                  cache_write: u64,
+                  output: u64,
+                  reasoning: u64,
+                  sessions: u64,
+                  turns: u64,
+                  failed: u64| UsageMetricsAggregate {
+        fresh_input_tokens: Some(fresh),
+        cache_read_tokens: Some(cache_read),
+        cache_write_tokens: Some(cache_write),
+        output_tokens: Some(output),
+        reasoning_tokens: Some(reasoning),
+        cost: CountedCost {
+            amount: Some(Cost::from_nano_usd(cents * 10_000_000)),
+            is_partial: false,
+        },
+        estimated_cost: None,
+        sessions,
+        subagent_sessions: sessions / 3,
+        turns,
+        failed_turns: failed,
+        interrupted_turns: usize::from(failed > 0) as u64,
+    };
+
+    let daily_shapes: [(u64, u64, u64, u64, u64); 30] = [
+        (380, 190, 140, 42, 12),
+        (510, 260, 180, 50, 15),
+        (690, 310, 240, 65, 18),
+        (460, 240, 165, 48, 14),
+        (210, 120, 80, 25, 8),
+        (165, 90, 60, 20, 6),
+        (490, 270, 190, 55, 16),
+        (780, 340, 290, 72, 22),
+        (920, 410, 350, 88, 26),
+        (640, 320, 230, 62, 18),
+        (540, 280, 210, 54, 15),
+        (290, 140, 110, 30, 9),
+        (180, 95, 70, 22, 6),
+        (610, 310, 240, 60, 18),
+        (840, 390, 310, 78, 22),
+        (1_120, 480, 420, 96, 28),
+        (890, 420, 340, 82, 24),
+        (740, 350, 275, 70, 20),
+        (310, 155, 120, 32, 10),
+        (205, 110, 85, 24, 8),
+        (680, 340, 260, 65, 19),
+        (950, 440, 370, 88, 25),
+        (1_280, 530, 460, 108, 30),
+        (1_040, 470, 390, 94, 27),
+        (820, 380, 310, 76, 22),
+        (360, 180, 140, 38, 11),
+        (240, 125, 95, 28, 9),
+        (760, 370, 290, 72, 21),
+        (1_090, 490, 410, 98, 28),
+        (880, 415, 345, 84, 24),
+    ];
+
+    let mut report_buckets = Vec::with_capacity(buckets.buckets.len());
+    let mut sum_by_key = [0u64; 5];
+    let mut total_cents = 0u64;
+    let mut total_fresh = 0u64;
+    let mut total_cache_read = 0u64;
+    let mut total_cache_write = 0u64;
+    let mut total_output = 0u64;
+    let mut total_reasoning = 0u64;
+    let mut total_turns = 0u64;
+    let mut total_failed = 0u64;
+
+    for (idx, _) in buckets.buckets.iter().enumerate() {
+        let (c_opus, c_sonnet, c_gpt, c_haiku, c_errands) = daily_shapes[idx % daily_shapes.len()];
+        let parts = [c_opus, c_sonnet, c_gpt, c_haiku, c_errands];
+        let day_cents: u64 = parts.iter().sum();
+        let day_fresh = day_cents * 1_650;
+        let day_cache_read = day_cents * 14_200;
+        let day_cache_write = day_cents * 2_100;
+        let day_output = day_cents * 940;
+        let day_reasoning = day_cents * 420;
+        let day_sessions = (day_cents / 260).max(2);
+        let day_turns = (day_cents / 24).max(6);
+        let day_failed = u64::from(idx % 4 == 1);
+
+        total_cents += day_cents;
+        total_fresh += day_fresh;
+        total_cache_read += day_cache_read;
+        total_cache_write += day_cache_write;
+        total_output += day_output;
+        total_reasoning += day_reasoning;
+        total_turns += day_turns;
+        total_failed += day_failed;
+
+        let by_key_defs = [
+            (&k_opus, c_opus, 0usize),
+            (&k_sonnet, c_sonnet, 1),
+            (&k_gpt, c_gpt, 2),
+            (&k_haiku, c_haiku, 3),
+            (&k_errands, c_errands, 4),
+        ];
+        let mut by_key = Vec::with_capacity(5);
+        for (k, c, slot) in by_key_defs {
+            sum_by_key[slot] += c;
+            by_key.push(KeyedUsageMetrics {
+                key: k.clone(),
+                aggregate: mk_agg(
+                    c,
+                    c * 1_650,
+                    c * 14_200,
+                    c * 2_100,
+                    c * 940,
+                    c * 420,
+                    if slot == 4 { 0 } else { (c / 280).max(1) },
+                    if slot == 4 { 0 } else { (c / 26).max(2) },
+                    0,
+                ),
+            });
+        }
+
+        report_buckets.push(UsageMetricsBucket {
+            total: mk_agg(
+                day_cents,
+                day_fresh,
+                day_cache_read,
+                day_cache_write,
+                day_output,
+                day_reasoning,
+                day_sessions,
+                day_turns,
+                day_failed,
+            ),
+            by_key,
+        });
+    }
+
+    let across_total = mk_agg(
+        total_cents,
+        total_fresh,
+        total_cache_read,
+        total_cache_write,
+        total_output,
+        total_reasoning,
+        118,
+        total_turns,
+        total_failed,
+    );
+
+    let across_by_key = [
+        (&k_opus, sum_by_key[0]),
+        (&k_sonnet, sum_by_key[1]),
+        (&k_gpt, sum_by_key[2]),
+        (&k_haiku, sum_by_key[3]),
+        (&k_errands, sum_by_key[4]),
+    ]
+    .into_iter()
+    .map(|(k, c)| KeyedUsageMetrics {
+        key: k.clone(),
+        aggregate: mk_agg(
+            c,
+            c * 1_650,
+            c * 14_200,
+            c * 2_100,
+            c * 940,
+            c * 420,
+            if *k == k_errands { 0 } else { (c / 340).max(4) },
+            if *k == k_errands { 0 } else { (c / 26).max(10) },
+            0,
+        ),
+    })
+    .collect();
+
+    let prev_cents = (total_cents * 88) / 100;
+    let comparison = Some(mk_agg(
+        prev_cents,
+        (total_fresh * 90) / 100,
+        (total_cache_read * 82) / 100,
+        (total_cache_write * 95) / 100,
+        (total_output * 89) / 100,
+        (total_reasoning * 86) / 100,
+        104,
+        (total_turns * 91) / 100,
+        total_failed + 3,
+    ));
+
+    let top_sessions = vec![
+        UsageMetricsSession {
+            session_id: SessionId::new(),
+            title: "Design and build desktop metrics view".to_owned(),
+            workspace: "shaman".to_owned(),
+            model: Some("Claude Opus 4.6".to_owned()),
+            cost: CostTotal {
+                cost: Cost::from_nano_usd(42_800_000_000),
+                is_partial: false,
+            },
+        },
+        UsageMetricsSession {
+            session_id: SessionId::new(),
+            title: "Pairing wire backward-compatibility audit".to_owned(),
+            workspace: "shaman".to_owned(),
+            model: Some("Claude Opus 4.6".to_owned()),
+            cost: CostTotal {
+                cost: Cost::from_nano_usd(28_450_000_000),
+                is_partial: false,
+            },
+        },
+        UsageMetricsSession {
+            session_id: SessionId::new(),
+            title: "Migrate provider runtime transport".to_owned(),
+            workspace: "relay".to_owned(),
+            model: Some("GPT-5.4".to_owned()),
+            cost: CostTotal {
+                cost: Cost::from_nano_usd(19_200_000_000),
+                is_partial: false,
+            },
+        },
+        UsageMetricsSession {
+            session_id: SessionId::new(),
+            title: "Rune virtual list scroll stability".to_owned(),
+            workspace: "rune".to_owned(),
+            model: Some("Claude Sonnet 4.6".to_owned()),
+            cost: CostTotal {
+                cost: Cost::from_nano_usd(14_600_000_000),
+                is_partial: false,
+            },
+        },
+        UsageMetricsSession {
+            session_id: SessionId::new(),
+            title: "Snapshot harness flaky timing fix".to_owned(),
+            workspace: "shaman".to_owned(),
+            model: Some("Claude Sonnet 4.6".to_owned()),
+            cost: CostTotal {
+                cost: Cost::from_nano_usd(9_850_000_000),
+                is_partial: false,
+            },
+        },
+    ];
+
+    let usage = UsageMetricsReport {
+        buckets: report_buckets,
+        across_buckets: UsageMetricsBucket {
+            total: across_total,
+            by_key: across_by_key,
+        },
+        untimed: UsageMetricsBucket::default(),
+        across_buckets_and_untimed: across_total,
+        comparison,
+        earliest_at: Some(SessionTimestamp(now.0 - 90 * 86_400_000)),
+        keys,
+        top_sessions,
+    };
+
+    // Populate a rich 7×24 activity pattern across quarter-hours in the past 7 days.
+    let mut quarter_hours = Vec::new();
+    let day_ms = 86_400_000u64;
+    let base_day_start = (now.0 / day_ms - 7) * day_ms;
+    for d in 0..7u64 {
+        let weekend = d == 5 || d == 6;
+        for h in 7..23u64 {
+            let weight = if weekend {
+                if (10..=16).contains(&h) { 2 } else { 0 }
+            } else if (9..=12).contains(&h) || (14..=18).contains(&h) {
+                6 + ((d + h) % 5)
+            } else if (19..=21).contains(&h) {
+                3 + (d % 3)
+            } else {
+                1
+            };
+            if weight == 0 {
+                continue;
+            }
+            let ts = base_day_start + d * day_ms + h * 3_600_000;
+            quarter_hours.push(QuarterHourTurns {
+                start: SessionTimestamp(ts),
+                turns: weight,
+                tokens: Some(weight * 48_000),
+                cost: CountedCost {
+                    amount: Some(Cost::from_nano_usd(weight * 420_000_000)),
+                    is_partial: false,
+                },
+            });
+        }
+    }
+
+    let own_nano = (total_cents * 64) * 100_000;
+    let native_nano = (total_cents * 16) * 100_000;
+    let brokered_nano = (total_cents * 9) * 100_000;
+    let sidekicks_nano = (total_cents * 6) * 100_000;
+    let subsessions_nano = (total_cents * 3) * 100_000;
+    let errands_nano = (total_cents * 2) * 100_000;
+
+    let insights = InsightsReport {
+        turns: TurnInsights {
+            durations: Some(TurnDurations {
+                median_ms: 18_400,
+                p90_ms: 94_000,
+                longest_ms: 482_000,
+                bins: [218, 342, 246, 164, 112, 48, 12, 4],
+            }),
+            completed: total_turns.saturating_sub(total_failed + 5),
+            failed: total_failed,
+            interrupted: 5,
+        },
+        quarter_hours,
+        tools: vec![
+            ToolTally {
+                tool: InsightsTool::Command,
+                uses: 1_284,
+                failed: 38,
+            },
+            ToolTally {
+                tool: InsightsTool::FileChange,
+                uses: 842,
+                failed: 9,
+            },
+            ToolTally {
+                tool: InsightsTool::Named {
+                    name: "read_file".to_owned(),
+                    server: None,
+                },
+                uses: 2_410,
+                failed: 14,
+            },
+            ToolTally {
+                tool: InsightsTool::Subagent,
+                uses: 96,
+                failed: 3,
+            },
+            ToolTally {
+                tool: InsightsTool::Named {
+                    name: "search_docs".to_owned(),
+                    server: Some("context7".to_owned()),
+                },
+                uses: 164,
+                failed: 11,
+            },
+        ],
+        compactions: CompactionInsights {
+            automatic: CompactionCounts {
+                active: 0,
+                completed: 19,
+                failed: 1,
+                interrupted: 0,
+            },
+            manual: CompactionCounts {
+                active: 0,
+                completed: 6,
+                failed: 0,
+                interrupted: 0,
+            },
+            scheduled: CompactionCounts {
+                active: 0,
+                completed: 9,
+                failed: 0,
+                interrupted: 0,
+            },
+            freed: Some(FreedShare {
+                compactions: 34,
+                average_millionths: 540_000,
+            }),
+        },
+        approvals: ApprovalInsights {
+            asked: 142,
+            accepted: 94,
+            accepted_for_session: 36,
+            declined: 7,
+            declined_and_interrupted: 2,
+            waiting: 0,
+            expired: 3,
+        },
+        delegation: DelegationInsights {
+            own_sessions: CountedCost {
+                amount: Some(Cost::from_nano_usd(own_nano)),
+                is_partial: false,
+            },
+            native_subagents: CountedCost {
+                amount: Some(Cost::from_nano_usd(native_nano)),
+                is_partial: false,
+            },
+            brokered_subagents: CountedCost {
+                amount: Some(Cost::from_nano_usd(brokered_nano)),
+                is_partial: false,
+            },
+            sidekicks: CountedCost {
+                amount: Some(Cost::from_nano_usd(sidekicks_nano)),
+                is_partial: false,
+            },
+            subsessions: CountedCost {
+                amount: Some(Cost::from_nano_usd(subsessions_nano)),
+                is_partial: false,
+            },
+            errands: CountedCost {
+                amount: Some(Cost::from_nano_usd(errands_nano)),
+                is_partial: false,
+            },
+        },
+        cache: CacheInsights {
+            fresh_input_tokens: Some(total_fresh),
+            cache_read_tokens: Some(total_cache_read),
+            cache_write_tokens: Some(total_cache_write),
+            saving: EstimatedSaving {
+                nano_usd: Some((total_cents * 10_000_000) as i64 * 72 / 100),
+                is_partial: false,
+            },
+        },
+    };
+
+    let ws_agg = |cents: u64, sessions: u64, turns: u64| UsageMetricsAggregate {
+        cost: CountedCost {
+            amount: Some(Cost::from_nano_usd(cents * 10_000_000)),
+            is_partial: false,
+        },
+        sessions,
+        turns,
+        ..UsageMetricsAggregate::default()
+    };
+    let root = fixtures::workspace();
+    let workspaces = vec![
+        crate::metrics::report::WorkspaceRow {
+            key: UsageMetricsKey::Workspace {
+                workspace: WorkspaceId::directory(&root.join("shaman")),
+            },
+            label: "shaman".to_owned(),
+            aggregate: ws_agg((total_cents * 58) / 100, 68, (total_turns * 58) / 100),
+        },
+        crate::metrics::report::WorkspaceRow {
+            key: UsageMetricsKey::Workspace {
+                workspace: WorkspaceId::directory(&root.join("relay")),
+            },
+            label: "relay".to_owned(),
+            aggregate: ws_agg((total_cents * 24) / 100, 29, (total_turns * 24) / 100),
+        },
+        crate::metrics::report::WorkspaceRow {
+            key: UsageMetricsKey::Workspace {
+                workspace: WorkspaceId::directory(&root.join("rune")),
+            },
+            label: "rune".to_owned(),
+            aggregate: ws_agg((total_cents * 14) / 100, 16, (total_turns * 14) / 100),
+        },
+        crate::metrics::report::WorkspaceRow {
+            key: UsageMetricsKey::Workspace {
+                workspace: WorkspaceId::directory(&root.join("docs")),
+            },
+            label: "docs".to_owned(),
+            aggregate: ws_agg((total_cents * 4) / 100, 5, (total_turns * 4) / 100),
+        },
+    ];
+
+    (buckets, usage, insights, workspaces)
+}
+
+/// Poses the desktop Usage Metrics view in `pose` inside an attached desktop window.
+fn pose_metrics(w: &mut Window, pose: MetricsPose) {
+    use shaman_client_model::metrics::{MetricsRange, MetricsReadRefusal};
+
     working(w, Platform::current());
     w.composer.focused = false;
     w.sidebar.search.focused = false;
-    w.prototype_metrics.open_variant(variant);
-    crate::prototype_metrics::sync_panes_for_variant(w);
+    w.panes.aside.set_open(true);
+    w.panes.settle();
+
+    let zone = jiff::tz::TimeZone::UTC;
+    w.metrics.zone_override = Some(zone.clone());
+
+    match pose {
+        MetricsPose::Spending
+        | MetricsPose::Cadence
+        | MetricsPose::Reliability
+        | MetricsPose::SelectedBucket => {
+            let (buckets, usage, insights, workspaces) = sample_metrics_reports(&zone);
+            w.metrics.pose_reports(
+                crate::metrics::PosedMetricsReports {
+                    origin: Outlook::Local,
+                    range: MetricsRange::ThirtyDays,
+                    buckets,
+                    usage,
+                    insights,
+                    workspaces,
+                },
+                &zone,
+            );
+            w.metrics.lens = match pose {
+                MetricsPose::Spending | MetricsPose::SelectedBucket => {
+                    crate::metrics::MetricsLens::Spending
+                }
+                MetricsPose::Cadence => crate::metrics::MetricsLens::Cadence,
+                MetricsPose::Reliability => crate::metrics::MetricsLens::Reliability,
+                _ => crate::metrics::MetricsLens::Spending,
+            };
+            if matches!(pose, MetricsPose::SelectedBucket) {
+                w.metrics.selected_bucket = Some(22);
+            }
+        }
+        MetricsPose::Empty => {
+            let now = shaman_protocol::SessionTimestamp(1_776_438_000_000);
+            let buckets =
+                crate::metrics::calendar::resolve(MetricsRange::ThirtyDays, now, &zone, None)
+                    .expect("30d calendar buckets");
+            let empty_usage = shaman_protocol::UsageMetricsReport {
+                buckets: vec![
+                    shaman_protocol::UsageMetricsBucket::default();
+                    buckets.buckets.len()
+                ],
+                across_buckets: shaman_protocol::UsageMetricsBucket::default(),
+                untimed: shaman_protocol::UsageMetricsBucket::default(),
+                across_buckets_and_untimed: shaman_protocol::UsageMetricsAggregate::default(),
+                comparison: None,
+                earliest_at: None,
+                keys: Vec::new(),
+                top_sessions: Vec::new(),
+            };
+            let empty_insights = shaman_protocol::InsightsReport {
+                turns: shaman_protocol::TurnInsights::default(),
+                quarter_hours: Vec::new(),
+                tools: Vec::new(),
+                compactions: shaman_protocol::CompactionInsights::default(),
+                approvals: shaman_protocol::ApprovalInsights::default(),
+                delegation: shaman_protocol::DelegationInsights::default(),
+                cache: shaman_protocol::CacheInsights::default(),
+            };
+            w.metrics.pose_reports(
+                crate::metrics::PosedMetricsReports {
+                    origin: Outlook::Local,
+                    range: MetricsRange::ThirtyDays,
+                    buckets,
+                    usage: empty_usage,
+                    insights: empty_insights,
+                    workspaces: Vec::new(),
+                },
+                &zone,
+            );
+        }
+        MetricsPose::Error => {
+            w.metrics.pose_refusal(
+                Outlook::Local,
+                MetricsRange::ThirtyDays,
+                MetricsReadRefusal::Failed(
+                    "Could not read metrics from this machine's server".to_owned(),
+                ),
+            );
+        }
+    }
 }
 
 /// Poses `window` with this machine's own Server lost past its 1-second grace, and with `failure` as the latest failed

@@ -197,7 +197,7 @@ fn matches_title_slash_name_and_aliases_including_mv_and_model_aliases() {
 }
 
 #[test]
-fn all_seven_tui_commands_appear_only_on_a_match_last_and_dimmed() {
+fn all_six_tui_commands_appear_only_on_a_match_last_and_dimmed() {
     let model = desktop_model();
 
     let expected = [
@@ -205,10 +205,21 @@ fn all_seven_tui_commands_appear_only_on_a_match_last_and_dimmed() {
         ("pair", SemanticCommandId::PairOpen),
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
-        ("metrics", SemanticCommandId::MetricsShow),
         ("themes", SemanticCommandId::ThemeList),
         ("onboarding", SemanticCommandId::OnboardingOpen),
     ];
+
+    // MetricsShow is now a first-class enabled desktop command.
+    let metrics_rows = model.palette_rows("metrics", &desktop_ctx(), panes_open());
+    let metrics_cmd = metrics_rows
+        .iter()
+        .find_map(|row| match row {
+            PaletteRow::Command(cmd) if cmd.id == SemanticCommandId::MetricsShow => Some(cmd),
+            _ => None,
+        })
+        .expect("query \"metrics\" finds MetricsShow");
+    assert!(!metrics_cmd.tui_only);
+    assert!(!metrics_cmd.is_dimmed());
 
     for (query, expected_id) in expected {
         let rows = model.palette_rows(query, &desktop_ctx(), panes_open());

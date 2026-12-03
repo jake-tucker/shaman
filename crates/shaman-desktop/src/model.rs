@@ -185,6 +185,9 @@ impl Window {
             }
         }
         asks.extend(self.resolve_landing());
+        if self.metrics.is_open() {
+            asks.extend(self.ask_metrics_reads(true));
+        }
         self.collect_visible_picture_asks(&mut asks);
         self.reply(asks);
     }
@@ -199,6 +202,7 @@ impl Window {
         self.replier = None;
         self.restart.clear();
         self.settings.close_and_clear();
+        self.metrics.clear_in_flight();
         let _ = self.dialogs.close_all();
         self.close_palette_quietly();
         let _ = self.close_all_pickers();
@@ -524,6 +528,13 @@ impl Window {
                 } else {
                     self.land_context_breakdown(request_id, result);
                 }
+                return Vec::new();
+            }
+            RuntimeEvent::UsageMetricsRead { request_id, result } => {
+                return self.take_usage_metrics_read(request_id, result.map(|r| *r));
+            }
+            RuntimeEvent::InsightsRead { request_id, result } => {
+                self.take_insights_read(request_id, result.map(|r| *r));
                 return Vec::new();
             }
             RuntimeEvent::AttachmentUploaded { paste, descriptor } => {
@@ -870,9 +881,15 @@ impl Window {
         self.hand_draft_over(crate::composer::Caret::End);
         asks.push(owed::turning(self.catalog_origins()));
         asks.push(self.resolve_outlook_landing(Outlook::Local));
+        if self.metrics.is_open() {
+            asks.extend(self.ask_metrics_reads(true));
+        }
         self.set_model_focus(shaman_client_model::keys::FocusedSurface::Main);
         self.synced_surface = None;
-        if !self.reconnect_overlay_open() && !self.restart_dialog_open() && !self.settings.is_open()
+        if !self.reconnect_overlay_open()
+            && !self.restart_dialog_open()
+            && !self.settings.is_open()
+            && !self.metrics.is_open()
         {
             self.composer.focused = true;
             tx.focus_when_shown("composer", false);
@@ -924,6 +941,7 @@ impl Window {
             self.skill_catalog.rename_origins(&renames);
             self.composer_attachments.rename_origins(&renames);
             self.pictures.rename_origins(&renames);
+            self.metrics.rename_origins(&renames);
         }
         if let Some(outlook_renamed) = &changed.outlook_renamed
             && let Some(session) = &outlook_renamed.open_session
@@ -977,6 +995,7 @@ impl Window {
         self.model.landing_mut().take_new_worktree();
         self.close_pickers_for_outlook_turn();
         self.resolution.reset_for_outlook_turn();
+        self.metrics.turn_toward(&outlook);
         self.skill_catalog.clear();
         self.composer_completion.reset();
         self.model.landing_mut().turn_to(&outlook, fallback);
@@ -1165,6 +1184,9 @@ impl Window {
         } else {
             asks.push(self.resolve_outlook_landing(outlook));
         }
+        if self.metrics.is_open() {
+            asks.extend(self.ask_metrics_reads(true));
+        }
         self.sync_diffs();
         self.reply(asks);
         self.hand_draft_over(crate::composer::Caret::End);
@@ -1196,6 +1218,7 @@ impl Window {
         fallback_workspace: Option<Workspace>,
     ) {
         self.withdrawn_on_focus = None;
+        self.close_metrics_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         if self.model.open().settled_route() == Some(&session) {
@@ -1292,6 +1315,7 @@ impl Window {
     /// affordance among them; with no run, the next run begins with nothing open.
     pub(crate) fn leave_session(&mut self) {
         self.withdrawn_on_focus = None;
+        self.close_metrics_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         self.dialogs.context.close();

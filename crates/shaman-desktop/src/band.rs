@@ -77,7 +77,9 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
         toggle = toggle.help(label);
     }
     let mut toolbar = Toolbar::new().leading(header(window, kit));
-    if let Some(pill) = crate::aside::context::band_fallback_pill(window, kit) {
+    if !window.metrics.is_open()
+        && let Some(pill) = crate::aside::context::band_fallback_pill(window, kit)
+    {
         toolbar = toolbar.trailing(pill);
     }
     toolbar
@@ -94,18 +96,14 @@ fn header(window: &Window, kit: &Kit) -> El {
         .center_y()
         .min_w(0.0)
         .shrink();
-    #[cfg(any(debug_assertions, test))]
-    if window.prototype_metrics.is_main_active() {
+    if window.metrics.is_open() {
         return line.child(title("Metrics".to_owned(), kit)).child(
-            text(format!(
-                "· {} · {}",
-                crate::prototype_metrics::outlook_label(window),
-                window.prototype_metrics.variant.name()
-            ))
-            .font(kit.ty.small)
-            .color(kit.c.text_muted)
-            .truncate()
-            .min_w(0.0),
+            text(format!("· {}", crate::metrics::outlook_label(window)))
+                .key("band-outlook")
+                .font(kit.ty.small)
+                .color(kit.c.text_muted)
+                .truncate()
+                .min_w(0.0),
         );
     }
     let open = window.model.open();

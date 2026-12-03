@@ -77,8 +77,7 @@ pub(crate) struct Styles {
     pub(crate) markdown: MarkdownStyle,
     /// The 16 ANSI colours a Command's output names, derived from the kit.
     pub(crate) ansi: Ansi,
-    /// Prototype-only chart series, token-mix, and heatmap colours derived from the kit.
-    #[cfg(any(debug_assertions, test))]
+    /// Chart series, token-mix, and heatmap colours derived from the kit for the Metrics view.
     pub(crate) charts: ChartPalette,
 }
 
@@ -90,7 +89,6 @@ pub(crate) fn styles(theme: Theme, form: Form) -> Styles {
         syntax: SyntaxTheme::from_kit(&kit),
         markdown: MarkdownStyle::from_kit(&kit),
         ansi: Ansi::of(&kit),
-        #[cfg(any(debug_assertions, test))]
         charts: ChartPalette::of(&kit),
         kit,
     }
@@ -273,8 +271,7 @@ pub(crate) fn role(kit: &Kit, role: StatusRole) -> Color {
     }
 }
 
-/// Prototype-only chart colours derived from the kit's form so the metrics prototype stays inside `theme.rs`.
-#[cfg(any(debug_assertions, test))]
+/// Chart colours derived from the kit's form for the desktop Metrics view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChartPalette {
     /// Six primary series hues (cobalt, emerald, amber, violet, rose, sky).
@@ -289,7 +286,6 @@ pub(crate) struct ChartPalette {
     pub(crate) heatmap: [Color; 5],
 }
 
-#[cfg(any(debug_assertions, test))]
 impl ChartPalette {
     fn of(kit: &Kit) -> Self {
         let (l, c) = if kit.dark { (0.71, 0.13) } else { (0.55, 0.14) };

@@ -27,7 +27,7 @@ mod tests;
 pub enum PaletteRow {
     /// A small group heading the list keys pass over.
     Header(CommandGroup),
-    /// A listed command, or one of the seven TUI-only commands matching a
+    /// A listed command, or one of the six TUI-only commands matching a
     /// non-empty query.
     Command(PaletteCommand),
 }
@@ -41,7 +41,7 @@ pub struct PaletteCommand {
     pub title: &'static str,
     /// Whether the command can act right now, or why it cannot in one sentence.
     pub availability: CommandAvailability,
-    /// Whether this row is one of the seven TUI-only Slash Commands, shown
+    /// Whether this row is one of the six TUI-only Slash Commands, shown
     /// only on a non-empty match, last and dimmed, reading `"in the terminal"`
     /// where a key would be.
     pub tui_only: bool,

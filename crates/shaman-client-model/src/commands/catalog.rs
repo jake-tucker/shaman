@@ -40,6 +40,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::SidebarToggle,
     SemanticCommandId::AsideToggle,
     SemanticCommandId::SidebarScopeChoose,
+    SemanticCommandId::MetricsShow,
     SemanticCommandId::TranscriptFocus,
     SemanticCommandId::TranscriptFoldsToggle,
     SemanticCommandId::TranscriptGroupsToggle,
@@ -1266,8 +1267,8 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // that has stopped answering refuses it.
         reach: SemanticReach::Origin,
         description: "Show the usage metrics of every session on the outlook's server",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::View)),
         slash: Some(SlashCommand {
             name: "metrics",
             aliases: &[],

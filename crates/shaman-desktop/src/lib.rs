@@ -44,6 +44,7 @@ mod lasting;
 mod launch;
 mod layout;
 mod menu_bar;
+mod metrics;
 mod model;
 mod notice_strip;
 mod notifications;
@@ -54,8 +55,6 @@ mod palette;
 mod pickers;
 mod pictures;
 mod platform;
-#[cfg(any(debug_assertions, test))]
-mod prototype_metrics;
 mod questionnaire;
 mod reconnect;
 mod restart;

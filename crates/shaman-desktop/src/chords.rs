@@ -226,8 +226,7 @@ impl Window {
             }
             return true;
         }
-        #[cfg(any(debug_assertions, test))]
-        if crate::prototype_metrics::handle_key(self, ev, tx) {
+        if self.handle_metrics_key(ev, tx) {
             return true;
         }
         if matches!(self.server, ServerStanding::Attached)
@@ -393,6 +392,26 @@ impl Window {
             SemanticCommandId::AsideToggle => {
                 self.toggle_aside(tx);
                 true
+            }
+            SemanticCommandId::MetricsShow => {
+                self.open_metrics();
+                true
+            }
+            SemanticCommandId::MetricsRefresh => {
+                if self.metrics.is_open() {
+                    self.refresh_metrics();
+                    true
+                } else {
+                    false
+                }
+            }
+            SemanticCommandId::MetricsClose => {
+                if self.metrics.is_open() {
+                    self.close_metrics(tx);
+                    true
+                } else {
+                    false
+                }
             }
             SemanticCommandId::SidebarScopeChoose => {
                 self.choose_sidebar_scope(tx);

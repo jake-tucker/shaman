@@ -1319,7 +1319,7 @@ pub fn listed_commands() -> impl Iterator<Item = &'static SemanticCommandDescrip
 }
 
 /// The TUI-only commands that carry a Slash Command (`/connect`, `/pair`,
-/// `/serve`, `/relay`, `/metrics`, `/themes`, `/onboarding`): left out of the
+/// `/serve`, `/relay`, `/themes`, `/onboarding`): left out of the
 /// desktop app's composer completions and shown last and dimmed in the Command
 /// Palette only when a query matches one.
 pub fn tui_slash_commands() -> impl Iterator<Item = &'static SemanticCommandDescriptor> {

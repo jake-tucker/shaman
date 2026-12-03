@@ -634,6 +634,7 @@ impl Window {
     /// "New session", from its chord or the Sidebar's affordance: the Landing, with a cleared composer, whatever the
     /// main view held, a claim standing given up.
     pub(crate) fn new_session(&mut self) {
+        self.close_metrics_quietly();
         self.leave_aside();
         self.model.close_subagent_picker();
         let mut asks = self.cancel_route_resolutions();

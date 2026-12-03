@@ -1904,19 +1904,27 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
     );
 
     // Refusing an Origin-reaching command offered to the Client sets the refusal on the composer line, while a
-    // TUI-only command (such as `/metrics`) is skipped for Desktop so its client-ownership sentence stands instead.
+    // TUI-only command (such as `/connect`) is skipped for Desktop so its client-ownership sentence stands instead.
+    assert_eq!(
+        model.refuse_command_if_unreachable(
+            SemanticCommandId::ConnectOpen,
+            shaman_protocol::ClientKind::Desktop,
+        ),
+        None,
+        "TUI-only ConnectOpen is skipped by Desktop unreachable refusal"
+    );
+    assert_eq!(
+        model.refuse_slash_if_unreachable("/connect", shaman_protocol::ClientKind::Desktop),
+        None,
+        "TUI-only /connect is skipped by Desktop unreachable refusal"
+    );
+    // MetricsShow reaches Origin and is offered to Desktop, so an unreachable Remote refuses it.
     assert_eq!(
         model.refuse_command_if_unreachable(
             SemanticCommandId::MetricsShow,
             shaman_protocol::ClientKind::Desktop,
         ),
-        None,
-        "TUI-only MetricsShow is skipped by Desktop unreachable refusal"
-    );
-    assert_eq!(
-        model.refuse_slash_if_unreachable("/metrics", shaman_protocol::ClientKind::Desktop),
-        None,
-        "TUI-only /metrics is skipped by Desktop unreachable refusal"
+        Some("studio is unreachable; this waits until it answers".to_owned()),
     );
     let refusal = model
         .refuse_command_if_unreachable(

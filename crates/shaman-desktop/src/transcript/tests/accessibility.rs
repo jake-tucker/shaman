@@ -1144,15 +1144,15 @@ fn surface_accessibility_properties_and_transcript_row_actions() {
     // activating "Focus transcript" from the palette lands keys on the Transcript.
     rt.update(|w, _| {
         assert!(w.open_palette());
-        w.model.command_palette_mut().set_query("metrics");
+        w.model.command_palette_mut().set_query("serve");
     });
     rt.frame(0.0);
     let tree = rt.accessibility_json();
     let dimmed = a11y_find(
         &tree,
-        &crate::palette::palette_row_key(SemanticCommandId::MetricsShow),
+        &crate::palette::palette_row_key(SemanticCommandId::ServeOpen),
     )
-    .expect("dimmed MetricsShow palette row");
+    .expect("dimmed ServeOpen palette row");
     assert_eq!(dimmed["role"], "list-box-option");
     assert!(dimmed["name"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(
