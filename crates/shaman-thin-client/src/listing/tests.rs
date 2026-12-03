@@ -64,7 +64,6 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
         name: name.to_owned(),
         fingerprint: format!("{name}-key"),
         paths: WorkspacePaths::default(),
-        paths_heard: true,
         sessions: Some(sessions.into_iter().map(listed).collect()),
         workspace_revision: None,
         workspaces: None,
@@ -228,39 +227,48 @@ fn the_shelf_opens_on_its_first_rows_and_shows_more_a_batch_at_a_time() {
 }
 
 #[test]
-fn a_sidekicks_subsessions_are_left_out_and_its_row_speaks_for_them() {
+fn every_session_a_sidekick_began_or_acted_on_is_listed_as_a_row_of_its_own() {
     let mut sidekick = session("Sidekick", "Sidekick", 0, NOW.0 - 9 * DAY);
     sidekick.settled_at = Some(SessionTimestamp(NOW.0 - 9 * DAY));
-    let begun_by = Author::Sidekick {
+    let mut begun = recent("Begun here", 5);
+    begun.session.begun_by = Some(Author::Sidekick {
         session_id: sidekick.session.id,
         title: "Sidekick".to_owned(),
-    };
-    let mut subsession = recent("Subsession", 5);
-    subsession.session.begun_by = Some(begun_by.clone());
-    subsession.session.working_since = Some(SessionTimestamp(NOW.0 - 90_000));
-    // One whose Sidekick is not listed beside it stands on its own.
-    let mut orphan = recent("Orphan", 6);
-    orphan.session.begun_by = Some(Author::Sidekick {
-        session_id: shaman_protocol::SessionId::new(),
-        title: "Gone".to_owned(),
     });
+    begun.session.working_since = Some(SessionTimestamp(NOW.0 - 90_000));
+    // One a Sidekick on another Remote began, which its Session there names.
+    let mut from_the_desk = recent("Begun from the desk", 6);
+    from_the_desk.session.begun_by = Some(Author::PeerSidekick {
+        peer: "desk-machine".to_owned(),
+        fingerprint: "desk-key".to_owned(),
+        act: None,
+    });
+    sidekick.remote_subsessions = vec![RemoteSession {
+        origin: "what the desk calls the lab".to_owned(),
+        session_id: from_the_desk.session.id,
+    }];
 
-    let listing = read(&[remote("desk", vec![sidekick, subsession, orphan])]);
+    let listing = read(&[
+        remote("desk", vec![sidekick, begun]),
+        remote("lab", vec![from_the_desk]),
+    ]);
     assert_eq!(
         titles(&listing.active),
-        ["Orphan", "Sidekick"],
-        "the Subsession is left out, and its work holds its Sidekick's row among the active"
+        ["Begun here", "Begun from the desk"],
+        "each stands on its own"
     );
-    let row = &listing.active[1];
-    assert_eq!(row.standing, Some(Standing::Working));
     assert_eq!(
-        row.slot,
+        listing.active[0].slot,
         Slot::Running {
             words: "Working".to_owned(),
             since: instant(SessionTimestamp(NOW.0 - 90_000)),
         }
     );
-    assert!(listing.settled.is_empty());
+    assert_eq!(
+        shelved(&listing.settled),
+        ["Sidekick"],
+        "the Sidekick's Session settles as any other, whatever it began works"
+    );
 }
 
 #[test]
@@ -523,47 +531,6 @@ fn the_sidekick_workspace_is_named_as_its_server_names_it() {
     assert_eq!(read(&[desk]).active[0].place, "Sidekick");
 }
 
-/// A Sidekick's Session left alone for days, held among the active by the
-/// work of a Subsession it began, and that Subsession.
-fn idle_sidekick_with_working_subsession() -> Vec<SessionSummary> {
-    let sidekick = session("Sidekick", "Sidekick", 0, NOW.0 - 9 * DAY);
-    let mut subsession = recent("Subsession", 5);
-    subsession.session.begun_by = Some(Author::Sidekick {
-        session_id: sidekick.session.id,
-        title: "Sidekick".to_owned(),
-    });
-    subsession.session.working_since = Some(SessionTimestamp(NOW.0 - 90_000));
-    vec![sidekick, subsession]
-}
-
-#[test]
-fn a_row_held_among_the_active_past_its_settling_waits_on_no_moment() {
-    let (listing, next) = present(
-        &[remote("desk", idle_sidekick_with_working_subsession())],
-        NOW,
-        SHELF_OPENING,
-        SETTLE_AFTER,
-        &Narrowing::default(),
-    );
-    assert_eq!(titles(&listing.active), ["Sidekick"]);
-    assert_eq!(
-        next, None,
-        "its Session was left alone long ago, so nothing is to be waited for"
-    );
-
-    // A moment still to come is waited for beside it.
-    let mut sessions = idle_sidekick_with_working_subsession();
-    sessions.push(session("Lately", "shaman", 1, NOW.0 - DAY));
-    let (_, next) = present(
-        &[remote("desk", sessions)],
-        NOW,
-        SHELF_OPENING,
-        SETTLE_AFTER,
-        &Narrowing::default(),
-    );
-    assert_eq!(next, Some(SessionTimestamp(NOW.0 + 2 * DAY)));
-}
-
 #[test]
 fn a_shorter_settling_settles_sooner() {
     let quiet = session("Quiet", "shaman", 0, NOW.0 - 2_000);
@@ -576,54 +543,6 @@ fn a_shorter_settling_settles_sooner() {
     );
     assert_eq!(shelved(&listing.settled), ["Quiet"]);
     assert_eq!(next, None);
-}
-
-#[test]
-fn a_subsession_a_sidekick_on_another_remote_began_is_carried_by_its_row() {
-    let sidekick = session("Sidekick", "Sidekick", 0, NOW.0 - 9 * DAY);
-    let mut begun = recent("Begun from the desk", 5);
-    begun.session.working_since = Some(SessionTimestamp(NOW.0 - 90_000));
-    begun.session.begun_by = Some(Author::PeerSidekick {
-        peer: "desk-machine".to_owned(),
-        fingerprint: "DESK-KEY".to_owned(),
-        act: None,
-    });
-    let mut sidekick = sidekick;
-    sidekick.remote_subsessions = vec![RemoteSession {
-        origin: "what the desk calls the lab".to_owned(),
-        session_id: begun.session.id,
-    }];
-    // One a Sidekick on a Peer the phone does not hold began stands on its
-    // own, as does one its Sidekick's Session does not name.
-    let mut stranger = recent("Begun from elsewhere", 6);
-    stranger.session.begun_by = Some(Author::PeerSidekick {
-        peer: "elsewhere".to_owned(),
-        fingerprint: "elsewhere-key".to_owned(),
-        act: None,
-    });
-    let mut unnamed = recent("Not named by the Sidekick", 7);
-    unnamed.session.begun_by = Some(Author::PeerSidekick {
-        peer: "desk-machine".to_owned(),
-        fingerprint: "desk-key".to_owned(),
-        act: None,
-    });
-
-    let listing = read(&[
-        remote("desk", vec![sidekick]),
-        remote("lab", vec![begun, stranger, unnamed]),
-    ]);
-    assert_eq!(
-        titles(&listing.active),
-        [
-            "Begun from elsewhere",
-            "Not named by the Sidekick",
-            "Sidekick"
-        ],
-        "the Subsession is left out, and its work holds its Sidekick's row among the active"
-    );
-    let row = &listing.active[2];
-    assert_eq!(row.place, "desk · Sidekick");
-    assert_eq!(row.standing, Some(Standing::Working));
 }
 
 #[test]
@@ -684,20 +603,16 @@ pub(crate) fn listings(runtime: &tokio::runtime::Runtime) -> (Listings, tempfile
 }
 
 #[test]
-fn a_row_held_past_its_settling_is_not_made_again_and_again() {
+fn a_listing_with_a_session_left_alone_long_ago_is_not_made_again_and_again() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (listings, _directory) = listings(&runtime);
     let view = listings.view();
     let now = SessionTimestamp::now();
-    let mut sidekick = session("Sidekick", "Sidekick", 0, now.0 - 9 * DAY);
-    sidekick.created_at = SessionTimestamp(1);
-    let mut subsession = session("Subsession", "shaman", now.0 - 5, now.0 - 1);
-    subsession.session.begun_by = Some(Author::Sidekick {
-        session_id: sidekick.session.id,
-        title: "Sidekick".to_owned(),
-    });
-    subsession.session.working_since = Some(SessionTimestamp(now.0 - 1));
-    listings.hold(remote("desk", vec![sidekick, subsession]));
+    let mut idle = session("Idle", "shaman", 0, now.0 - 9 * DAY);
+    idle.created_at = SessionTimestamp(1);
+    let mut working = session("Working", "shaman", now.0 - 5, now.0 - 1);
+    working.session.working_since = Some(SessionTimestamp(now.0 - 1));
+    listings.hold(remote("desk", vec![idle, working]));
 
     let made = listings.renders();
     std::thread::sleep(Duration::from_millis(200));
@@ -706,7 +621,8 @@ fn a_row_held_past_its_settling_is_not_made_again_and_again() {
         "made {} times while nothing changed",
         listings.renders() - made
     );
-    assert_eq!(titles(&view.listing().borrow().active), ["Sidekick"]);
+    assert_eq!(titles(&view.listing().borrow().active), ["Working"]);
+    assert_eq!(shelved(&view.listing().borrow().settled), ["Idle"]);
 }
 
 #[test]

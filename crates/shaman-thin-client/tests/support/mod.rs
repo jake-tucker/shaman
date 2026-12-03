@@ -25,11 +25,11 @@ use shaman::{
         Way,
     },
     provider::{
-        AttributedProviderEvent, BrokerHandoff, ErrandFuture, ProviderDecisionDelivery,
-        ProviderErrand, ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture,
-        ProviderInterruption, ProviderModelDiscovery, ProviderPostureApplication, ProviderRuntime,
-        ProviderSession, ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput,
-        ProviderSubagentId, ProviderTurnInput,
+        AttributedProviderEvent, ErrandFuture, ProviderDecisionDelivery, ProviderErrand,
+        ProviderError, ProviderEvent, ProviderEventStream, ProviderFuture, ProviderInterruption,
+        ProviderModelDiscovery, ProviderPostureApplication, ProviderRuntime, ProviderSession,
+        ProviderSessionConnection, ProviderSessionRequest, ProviderSteerInput, ProviderSubagentId,
+        ProviderTurnInput,
     },
     server::{self, ServerConfig, ServerTimings},
 };
@@ -107,7 +107,6 @@ pub struct ServingServer {
     client: ManagedClient,
     refusing_skills: Arc<std::sync::atomic::AtomicBool>,
     scripts: Arc<Mutex<Vec<Script>>>,
-    handoffs: Handoffs,
     decisions: Decisions,
     submissions: Submissions,
 }
@@ -131,10 +130,9 @@ impl ServingServer {
         Self::starting(channel, Starting::default()).await
     }
 
-    /// A Server whose Provider offers one Model, so that a Session its
-    /// Sidekick begins through the Broker has an Agent to begin with, and a
-    /// Session begun with no Agent Selection would get it, as its health
-    /// says; and Skills, so a new Worktree can be prepared for it.
+    /// A Server whose Provider offers one Model, so that a Session begun with
+    /// no Agent Selection would get it, as its health says; and Skills, so a
+    /// new Worktree can be prepared for it.
     pub async fn start_offering_a_model(channel: &str) -> Self {
         Self::starting(
             channel,
@@ -203,7 +201,6 @@ impl ServingServer {
         let refusing_skills = provider.refusing_skills.clone();
         let kept = provider.clone();
         let scripts = provider.scripts.clone();
-        let handoffs = provider.handoffs.clone();
         let decisions = provider.decisions.clone();
         let submissions = provider.submissions.clone();
         let server = server::spawn_with_provider_and_timings(config.clone(), provider, timings)
@@ -232,40 +229,9 @@ impl ServingServer {
             client,
             refusing_skills,
             scripts,
-            handoffs,
             decisions,
             submissions,
         }
-    }
-
-    /// The directory a Session in this Server's Sidekick Workspace works in,
-    /// made as it is first asked for. A Session begun there is a Sidekick's,
-    /// and starts at once, as one begun in a directory named [`SCRIPTED`]
-    /// does.
-    pub async fn sidekick_directory(&self) -> std::path::PathBuf {
-        self.client
-            .sidekick_workspace()
-            .await
-            .expect("resolve the Sidekick Workspace")
-            .execution_directory
-            .expect("a Session can work in the Sidekick Workspace")
-            .path
-    }
-
-    /// The Broker as the Agent of the scripted Session this Server started
-    /// last reaches it, ready to call its Tools.
-    pub async fn broker(&self) -> Broker {
-        let handoff = timeout(PROGRESS_DEADLINE, async {
-            loop {
-                if let Some(handoff) = self.handoffs.lock().unwrap().last().cloned() {
-                    return handoff;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("a scripted Session was handed the Broker");
-        Broker::handed(&handoff).await
     }
 
     /// Pairs this Server with `other`, as a Peer of it that knows it as
@@ -601,7 +567,6 @@ impl ServingServer {
             client,
             refusing_skills,
             scripts,
-            handoffs,
             decisions,
             submissions,
         } = self;
@@ -628,7 +593,6 @@ impl ServingServer {
             client,
             refusing_skills,
             scripts,
-            handoffs,
             decisions,
             submissions,
         };
@@ -1640,10 +1604,6 @@ pub const SCRIPTED: &str = "scripted";
 /// What a scripted Session's Provider sends, where the test scripts it.
 pub type Script = mpsc::UnboundedSender<Result<AttributedProviderEvent, ProviderError>>;
 
-/// The Broker handoff each scripted Session's start carried, the latest
-/// started last.
-type Handoffs = Arc<Mutex<Vec<BrokerHandoff>>>;
-
 /// The Decisions every scripted Session's Provider was delivered.
 type Decisions = Arc<Mutex<Vec<(ApprovalId, Decision)>>>;
 
@@ -1666,7 +1626,6 @@ struct TestProvider {
     refusing_skills: Arc<std::sync::atomic::AtomicBool>,
     /// What each scripted Session's Provider sends, the latest started last.
     scripts: Arc<Mutex<Vec<Script>>>,
-    handoffs: Handoffs,
     decisions: Decisions,
     submissions: Submissions,
     /// Whether it offers its one Model, rather than discovering none, and
@@ -1752,13 +1711,8 @@ impl ProviderRuntime for TestProvider {
                 .file_name()
                 .is_some_and(|named| named == name)
         };
-        // A Sidekick's Session works in the Sidekick Workspace, and is
-        // scripted as any other.
-        let (working, scripted) = (named(WORKING), named(SCRIPTED) || named("sidekick"));
+        let (working, scripted) = (named(WORKING), named(SCRIPTED));
         let scripts = self.scripts.clone();
-        if scripted && let Some(handoff) = &request.broker {
-            self.handoffs.lock().unwrap().push(handoff.clone());
-        }
         let decisions = self.decisions.clone();
         let submissions = self.submissions.clone();
         Box::pin(async move {
@@ -1889,109 +1843,5 @@ impl ProviderSession for ScriptedSession {
 
     fn shutdown(&self) -> ProviderFuture<'_, ()> {
         Box::pin(async { Ok(()) })
-    }
-}
-
-/// The Broker as a Session's Agent reaches it: JSON-RPC posted to its MCP
-/// endpoint under the bearer token the Session's start carried.
-pub struct Broker {
-    http: reqwest::Client,
-    endpoint: String,
-    authorization: String,
-    next_id: u64,
-}
-
-impl Broker {
-    /// The Broker `handoff` hands, the MCP session opened.
-    async fn handed(handoff: &BrokerHandoff) -> Self {
-        let mut broker = Self {
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .expect("build the Broker's client"),
-            endpoint: handoff.endpoint().as_str().to_owned(),
-            authorization: handoff.token().bearer(),
-            next_id: 0,
-        };
-        broker
-            .request(
-                "initialize",
-                serde_json::json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": { "name": "shaman-thin-client-test", "version": "0" },
-                }),
-            )
-            .await;
-        broker
-            .post(&serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
-            .await;
-        broker
-    }
-
-    async fn post(&self, message: &serde_json::Value) -> reqwest::Response {
-        self.http
-            .post(&self.endpoint)
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2025-06-18")
-            .header("authorization", &self.authorization)
-            .json(message)
-            .send()
-            .await
-            .expect("reach the Broker")
-    }
-
-    async fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
-        self.next_id += 1;
-        let id = self.next_id;
-        let response = self
-            .post(&serde_json::json!({
-                "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-            }))
-            .await;
-        let streamed = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
-        let body = response.text().await.expect("read the Broker's answer");
-        let answer = if streamed {
-            body.split("\n\n")
-                .filter_map(|event| {
-                    let data = event
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("data:"))
-                        .map(str::trim_start)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    serde_json::from_str::<serde_json::Value>(&data).ok()
-                })
-                .find(|message| message["id"] == serde_json::json!(id))
-                .unwrap_or_else(|| panic!("the stream answers {method}: {body}"))
-        } else {
-            serde_json::from_str(&body).unwrap_or_else(|_| panic!("{method} answers JSON: {body}"))
-        };
-        answer
-            .get("result")
-            .cloned()
-            .unwrap_or_else(|| panic!("{method} was answered with an error: {answer}"))
-    }
-
-    /// Calls the Tool `tool` with `arguments`, answering what it answered
-    /// with, having checked it refused nothing.
-    pub async fn call(&mut self, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
-        let result = self
-            .request(
-                "tools/call",
-                serde_json::json!({ "name": tool, "arguments": arguments }),
-            )
-            .await;
-        assert_ne!(
-            result["isError"],
-            serde_json::json!(true),
-            "{tool} answers: {result}"
-        );
-        result["structuredContent"].clone()
     }
 }

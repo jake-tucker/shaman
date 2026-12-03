@@ -40,11 +40,10 @@ struct TreeSheet: View {
 }
 
 /// The tree an open Session belongs to, in its sheet or the Aside: its top-level Session first, then every Subagent
-/// beneath the one that spawned it — and beneath a Sidekick's, the Sessions it has a hand in, on whichever Server — in
-/// the order the core gives, the open Session highlighted. Choosing an entry hands its Session to `choose`; one the
-/// core gives none for, on a Server this phone cannot open it on, takes no tap, and is greyed only where the core says
-/// nothing of its work is current. A working Subagent that can be stopped alone is stopped by a swipe, which asks
-/// nothing first. It crosses from the core only while it is up.
+/// beneath the one that spawned it, in the order the core gives, the open Session highlighted. Choosing an entry hands
+/// its Session to `choose`; one the core gives none for, on a Server this phone cannot open it on, takes no tap, and is
+/// greyed only where the core says nothing of its work is current. A working Subagent that can be stopped alone is
+/// stopped by a swipe, which asks nothing first. It crosses from the core only while it is up.
 struct TreeScreen: View {
   let model: SessionModel
   /// Whether an act's failure is said here, as it is where nothing else on screen says it.
@@ -143,10 +142,9 @@ struct TreeScreen: View {
   }
 }
 
-/// One entry of the tree: its Marker and Title; where it is a Session a Sidekick has a hand in, where it works; its
-/// name and Model beneath; why it opens nothing, where it opens nothing; and at the right how long it has worked,
-/// counting while it works, or what it says in the time's place; indented as deep as it stands, and dimmed where
-/// nothing of its work is current.
+/// One entry of the tree: its Marker and Title; its name and Model beneath; why it opens nothing, where it opens
+/// nothing; and at the right how long it has worked, counting while it works, or what it says in the time's place;
+/// indented as deep as it stands, and dimmed where nothing of its work is current.
 private struct TreeRowView: View {
   let row: TreeRow
 
@@ -159,9 +157,6 @@ private struct TreeRowView: View {
           .font(.subheadline.weight(row.open ? .semibold : .regular))
           .foregroundStyle(row.open ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
           .lineLimit(2)
-        if let place = row.place {
-          PlaceLine(place: place)
-        }
         if let line = row.line {
           HStack(spacing: 4) {
             if let glyph = row.providerGlyph {
@@ -202,37 +197,6 @@ private struct TreeRowView: View {
     .opacity(row.dimmed ? 0.55 : 1)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
-  }
-}
-
-/// Where a Session a Sidekick has a hand in works: its Remote, where it lives on another Server, and its Workspace,
-/// each led by its own glyph.
-private struct PlaceLine: View {
-  let place: Place
-
-  var body: some View {
-    HStack(spacing: 4) {
-      if let remote = place.remote {
-        if let glyph = place.remoteGlyph {
-          Glyph(glyph: glyph, style: .caption)
-        }
-        Text(verbatim: remote)
-        if place.workspace != nil {
-          Text(verbatim: "·")
-        }
-      }
-      if let workspace = place.workspace {
-        if let glyph = place.workspaceGlyph {
-          Glyph(glyph: glyph, style: .caption)
-        }
-        Text(verbatim: workspace)
-      }
-    }
-    .font(.caption)
-    .foregroundStyle(.secondary)
-    .lineLimit(1)
-    .accessibilityElement(children: .combine)
-    .accessibilityIdentifier("tree.place")
   }
 }
 

@@ -2022,15 +2022,10 @@ impl Reader {
     }
 
     /// Tells the tree what it does not say of the Session: its Provider, the
-    /// Subagents it spawned through the Broker, what waits in it, and whose
-    /// tree it shows its own to be.
+    /// Subagents it spawned through the Broker, and what waits in it.
     fn tell_tree(&self) {
         if let (Some(snapshot), Some(tree)) = (&self.snapshot, &self.tree) {
-            let pairings = self.pairings.borrow();
-            let paths = pairings
-                .by_key(&self.remote)
-                .and_then(|paired| paired.paths.as_ref());
-            tree.know(Known::of(snapshot, paths));
+            tree.know(Known::of(snapshot));
         }
     }
 
@@ -3009,12 +3004,13 @@ mod tests {
         assert_eq!(opened.frame.borrow().tree, None);
     }
 
-    /// A Session of the Remote "desk" that has spawned a Subagent, its
-    /// snapshot as `shape` leaves it, opened over a Server whose tree answers
-    /// as `tree` does.
+    /// A Session of the Remote "desk" that has spawned a Subagent, opened over
+    /// a Server whose tree answers as `tree` does.
     struct Spawned {
         runtime: tokio::runtime::Runtime,
-        listings: Listings,
+        /// The listing the Session was opened from, held so its Remote's
+        /// reading stays up while the Session is.
+        _listings: Listings,
         _directory: tempfile::TempDir,
         opened: Arc<OpenSession>,
     }
@@ -3026,8 +3022,6 @@ mod tests {
         > + Send
         + Sync
         + 'static,
-        shape: impl Fn(&mut SessionSnapshot) + Send + Sync + 'static,
-        change: impl FnOnce(&mut crate::listing::Answered),
     ) -> Spawned {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let session_id = Arc::new(Mutex::new(None::<SessionId>));
@@ -3054,7 +3048,6 @@ mod tests {
                             duration_ms: None,
                             delegated_at: None,
                         });
-                    shape(&mut snapshot);
                     let (more, rest) = tokio::sync::mpsc::unbounded_channel();
                     // Held open for as long as the stream is read.
                     std::mem::forget(more);
@@ -3064,9 +3057,8 @@ mod tests {
             })
         };
         let (listings, directory) = listings(&runtime);
-        let (mut desk, reference) = listed_on("desk", "Map the workspace");
+        let (desk, reference) = listed_on("desk", "Map the workspace");
         *session_id.lock().unwrap() = Some(desk.sessions.as_ref().unwrap()[0].id());
-        change(&mut desk);
         listings.hold_over(desk, answering(answers));
         let opened = open(
             runtime.handle(),
@@ -3092,7 +3084,7 @@ mod tests {
         );
         Spawned {
             runtime,
-            listings,
+            _listings: listings,
             _directory: directory,
             opened,
         }
@@ -3143,7 +3135,7 @@ mod tests {
         + 'static,
         shown: impl Fn(&SubagentTree) -> bool,
     ) -> (SessionFrame, SubagentTree) {
-        let spawned = spawned_over(tree, |_| {}, |_| {});
+        let spawned = spawned_over(tree);
         let framed = spawned.framed(|frame| frame.tree.is_some());
         (framed, spawned.sheet(shown))
     }
@@ -3165,34 +3157,6 @@ mod tests {
         );
         assert_eq!(sheet.loading.as_deref(), Some("Loading"));
         assert!(sheet.rows.is_empty());
-    }
-
-    #[test]
-    fn a_sidekicks_tree_is_titled_so_before_it_is_read_once_its_servers_paths_say_whose_it_is() {
-        let home = "/data/sidekick";
-        let spawned = spawned_over(
-            || Box::pin(std::future::pending()),
-            move |snapshot| snapshot.session.workspace.path = home.into(),
-            |desk| desk.paths_heard = false,
-        );
-        let button = |title: &str| {
-            Some(TreeButton {
-                working: None,
-                label: title.to_owned(),
-                title: title.to_owned(),
-            })
-        };
-        // Read, the Session does not yet show whose its Workspace is.
-        let framed = spawned.framed(|frame| frame.tree.is_some());
-        assert_eq!(framed.tree, button("Subagents"));
-        spawned.listings.answer("desk", |desk| {
-            desk.paths = desk.paths.clone().with_sidekick_workspace(home.as_ref());
-            desk.paths_heard = true;
-        });
-        let framed = spawned.framed(|frame| frame.tree != button("Subagents"));
-        assert_eq!(framed.tree, button("Sessions"));
-        let sheet = spawned.sheet(|sheet| sheet.title == "Sessions");
-        assert_eq!(sheet.loading.as_deref(), Some("Loading"));
     }
 
     #[test]

@@ -1793,9 +1793,35 @@ private final class CountedSession: OpenedSession {
 }
 
 @Suite @MainActor struct SidekickTreeTests {
-  @Test func theSidekickChosenFromASessionOnAnotherServerOpenedOverItIsPoppedBackTo() {
+  private let sidekick = SessionRoute(session: "workstation-key/20")
+
+  @Test func aSidekicksSessionPresentsTheUniformSubagentsTreeOfItsOwnSubagents() async throws {
+    let stack = SessionStack(core: FakeWindow(.sidekick), path: [.session(sidekick)])
+    let model = stack.model(for: sidekick)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    for _ in 0..<300 where model.frame?.tree == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(model.frame?.tree?.title == "Subagents")
+    var trees = model.tree().makeAsyncIterator()
+    let tree = try #require(await trees.next())
+    #expect(tree.title == "Subagents")
+    #expect(tree.rows.map(\.title) == ["Plan the week", "Lay out the week's work", "Find what each machine is doing"])
+    #expect(tree.rows.dropFirst().allSatisfy { $0.depth == 1 && $0.session != nil })
+    #expect(!tree.rows.contains { $0.title == "Write the parser" }, "a Session it acted on heads its own tree")
+  }
+
+  @Test func aSessionASidekickActedOnIsListedAsARowOfItsOwn() async throws {
+    let core = FakeWindow(.sidekick)
+    var listings = core.listing().makeAsyncIterator()
+    let listing = try #require(await listings.next())
+    #expect(listing.active.contains { $0.title == "Plan the week" })
+    #expect(listing.active.contains { $0.title == "Write the parser" })
+  }
+
+  @Test func theTopLevelSessionChosenFromASessionOnAnotherServerOpenedOverItIsPoppedBackTo() {
     let stack = SessionStack(core: FakeWindow(.sidekick))
-    let sidekick = SessionRoute(session: "workstation-key/20")
     let parser = SessionRoute(session: "laptop-key/22")
     stack.path = [.session(sidekick), .session(parser)]
     // Each Session is known by its own Server's key, so one of the laptop's names no Session of the workstation's.
@@ -1807,7 +1833,6 @@ private final class CountedSession: OpenedSession {
 
   @Test func anEntryOnAnotherServerChosenInTheTreeIsPushedAsItsOwnSession() {
     let stack = SessionStack(core: FakeWindow(.sidekick))
-    let sidekick = SessionRoute(session: "workstation-key/20")
     stack.path = [.session(sidekick)]
     stack.show("laptop-key/22", over: sidekick)
     guard case .session(let pushed) = stack.path.last else {

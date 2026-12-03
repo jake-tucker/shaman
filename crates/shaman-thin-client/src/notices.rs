@@ -257,7 +257,6 @@ mod tests {
                 .map(|name| Paired {
                     fingerprint: format!("{name}-key"),
                     name: (*name).to_owned(),
-                    paths: None,
                     providers: crate::providers::UNCATALOGUED.clone(),
                 })
                 .collect(),
@@ -379,7 +378,6 @@ mod tests {
                     .map(|name| Paired {
                         fingerprint: format!("{}-key", name.split('=').next().unwrap()),
                         name: name.split('=').next_back().unwrap().to_owned(),
-                        paths: None,
                         providers: crate::providers::UNCATALOGUED.clone(),
                     })
                     .collect(),

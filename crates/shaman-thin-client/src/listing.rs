@@ -26,8 +26,7 @@
 //! passed over, and the Remote said once to be newer.
 //!
 //! Fixed here from the schema's defaults, since a phone has no Settings:
-//! Sessions settle after three idle days, and a Sidekick's Subsessions are
-//! left out, their Sidekick's row speaking for them.
+//! Sessions settle after three idle days.
 
 use std::{
     collections::HashMap,
@@ -45,11 +44,10 @@ use shaman_client::{
 };
 use shaman_pairing::{Redeemer, StoredRemote};
 use shaman_protocol::{
-    Author, CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent,
-    ResolveWorkspaceRequest, ResolvedWorkspace, SessionError, SessionErrorCode, SessionId,
-    SessionListItem, SessionStanding, SessionSummary, SessionTimestamp, SourceControlAvailability,
-    StandingReading, Workspace, WorkspaceId, WorkspaceListing, WorkspaceListingRevision,
-    WorkspacePaths,
+    CheckoutKind, CheckoutRevision, CheckoutSummary, NewSessionAgent, ResolveWorkspaceRequest,
+    ResolvedWorkspace, SessionError, SessionErrorCode, SessionId, SessionListItem, SessionStanding,
+    SessionSummary, SessionTimestamp, SourceControlAvailability, StandingReading, Workspace,
+    WorkspaceId, WorkspaceListing, WorkspaceListingRevision, WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::Notify, sync::watch, task::JoinHandle};
 
@@ -488,9 +486,6 @@ pub(crate) struct Answered {
     pub fingerprint: String,
     /// How it spells and names its paths.
     pub paths: WorkspacePaths,
-    /// Whether its Session catalog has said how it spells its paths yet,
-    /// before which `paths` are a guess.
-    pub paths_heard: bool,
     /// Its Sessions, or none before it has first answered.
     pub sessions: Option<Vec<SessionListItem>>,
     /// Where the Workspace listing it last gave stands among its listings.
@@ -537,7 +532,6 @@ impl Answered {
         }
         self.workspace_revision = Some(listing.revision);
         self.paths = listing.workspace_paths;
-        self.paths_heard = true;
         self.workspaces = Some(listing.workspaces);
     }
 
@@ -602,31 +596,36 @@ pub(crate) fn present(
     let mut active = Vec::new();
     let mut settled = Vec::new();
     let mut next_settling: Option<SessionTimestamp> = None;
-    for (remote, row) in rows(remotes) {
-        // Only a moment still to come: a row whose Session was left alone
-        // long ago, held among the active by a Subsession's work, settles at
-        // no moment a timer could wait for.
-        if let Some(at) = row.settles_at(idle).filter(|at| *at > now) {
+    let listed = remotes.iter().flat_map(|remote| {
+        remote
+            .sessions
+            .iter()
+            .flatten()
+            .map(move |session| (remote, session))
+    });
+    for (remote, session) in listed {
+        // Only a moment still to come: one past has settled it already.
+        if let Some(at) = settles_at(session, idle).filter(|at| *at > now) {
             next_settling = Some(next_settling.map_or(at, |next| next.min(at)));
         }
-        if !scope.holds(remote, row.session) {
+        if !scope.holds(remote, session) {
             continue;
         }
-        if row.settles(idle, now) {
-            settled.push((ended_at(row.session), remote, row));
+        if session.settled_at().is_some() || session.left_alone_for(idle, now) {
+            settled.push((ended_at(session), remote, session));
         } else {
-            active.push((row.session.created_at(), remote, row));
+            active.push((session.created_at(), remote, session));
         }
     }
     active.sort_by(|(left, _, a), (right, _, b)| {
         right
             .cmp(left)
-            .then_with(|| a.session.id().to_string().cmp(&b.session.id().to_string()))
+            .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
     });
     settled.sort_by(|(left, _, a), (right, _, b)| {
         right
             .cmp(left)
-            .then_with(|| a.session.id().to_string().cmp(&b.session.id().to_string()))
+            .then_with(|| a.id().to_string().cmp(&b.id().to_string()))
     });
     let in_scope = || remotes.iter().filter(|remote| scope.reaches(remote));
     let answered = in_scope().all(|remote| remote.sessions.is_some());
@@ -646,14 +645,14 @@ pub(crate) fn present(
         .collect::<Vec<_>>();
     let active = active
         .into_iter()
-        .map(|(_, remote, row)| active_row(remote, &row, origin_named))
+        .map(|(_, remote, session)| active_row(remote, session, origin_named))
         .collect::<Vec<_>>();
     let settled = settled
         .into_iter()
-        .map(|(ended, remote, row)| SettledRow {
-            session: reference(&remote.fingerprint, row.session.id()),
-            glyph: icon_glyph(row.session.icon()),
-            title: title(row.session),
+        .map(|(ended, remote, session)| SettledRow {
+            session: reference(&remote.fingerprint, session.id()),
+            glyph: icon_glyph(session.icon()),
+            title: title(session),
             ended: instant(ended),
             unsettle: "Unsettle".to_owned(),
             dimmed: remote.stale(),
@@ -932,115 +931,18 @@ fn behind_row(remote: &Answered, behind: Behind, origin_named: bool) -> Unreacha
     }
 }
 
-/// One row the listing draws: a Session in its own right, and the
-/// Subsessions it carries, left out of the listing, where it is a
-/// Sidekick's: on its own Remote, or on another a Sidekick there began them
-/// on.
-struct Row<'a> {
-    session: &'a SessionListItem,
-    subsessions: Vec<&'a SessionListItem>,
+/// When `session` settles by being left alone for `idle` milliseconds,
+/// where it settles so: one the user set aside never does.
+fn settles_at(session: &SessionListItem, idle: u64) -> Option<SessionTimestamp> {
+    if session.settled_at().is_some() {
+        return None;
+    }
+    session
+        .left_alone_since()
+        .map(|moved| SessionTimestamp(moved.0.saturating_add(idle)))
 }
 
-impl Row<'_> {
-    /// Every Session the row speaks for.
-    fn speaking(&self) -> impl Iterator<Item = &SessionListItem> {
-        std::iter::once(self.session).chain(self.subsessions.iter().copied())
-    }
-
-    /// The one reading the row presents: whatever holds of a Session it
-    /// speaks for.
-    fn reading(&self) -> StandingReading {
-        self.speaking()
-            .map(StandingReading::of)
-            .fold(StandingReading::default(), StandingReading::alongside)
-    }
-
-    /// Whether the row stands on the shelf as of `now`: where its Session is
-    /// settled, by the user's say-so or by being left alone for `idle`
-    /// milliseconds, and no Subsession it carries has anything to say, which
-    /// would be hidden there.
-    fn settles(&self, idle: u64, now: SessionTimestamp) -> bool {
-        (self.session.settled_at().is_some() || self.session.left_alone_for(idle, now))
-            && !self
-                .subsessions
-                .iter()
-                .any(|subsession| subsession.standing().is_some())
-    }
-
-    /// When the row's Session settles by being left alone for `idle`
-    /// milliseconds, where it settles so: one the user set aside never does.
-    fn settles_at(&self, idle: u64) -> Option<SessionTimestamp> {
-        if self.session.settled_at().is_some() {
-            return None;
-        }
-        self.session
-            .left_alone_since()
-            .map(|moved| SessionTimestamp(moved.0.saturating_add(idle)))
-    }
-}
-
-/// The rows every Remote's Sessions make, each with the Remote it is on:
-/// each Subsession whose Sidekick's Session is listed carried by that
-/// Session's row and left out on its own, whether the Sidekick is on its own
-/// Remote or on another the phone holds.
-fn rows(remotes: &[Answered]) -> Vec<(&Answered, Row<'_>)> {
-    let listed = |remote: usize| remotes[remote].sessions.iter().flatten();
-    // The Remote and Session of the Sidekick whose row carries `session`, on
-    // the Remote `remote`, where that Session is listed.
-    let sidekick_of = |remote: usize, session: &SessionListItem| {
-        match session.readable()?.session.begun_by.as_ref()? {
-            Author::Sidekick { session_id, .. } => listed(remote)
-                .any(|sidekick| sidekick.id() == *session_id)
-                .then_some((remote, *session_id)),
-            // A Sidekick on a Peer names that Peer by its key, which the
-            // phone holds it by too where it holds it, and the Sidekick's
-            // Session there names the Sessions it began here among its own.
-            Author::PeerSidekick { fingerprint, .. } => remotes
-                .iter()
-                .enumerate()
-                .filter(|(_, peer)| peer.fingerprint.eq_ignore_ascii_case(fingerprint))
-                .find_map(|(peer, _)| {
-                    listed(peer)
-                        .find(|sidekick| {
-                            sidekick.readable().is_some_and(|summary| {
-                                summary
-                                    .remote_subsessions
-                                    .iter()
-                                    .any(|begun| begun.session_id == session.id())
-                            })
-                        })
-                        .map(|sidekick| (peer, sidekick.id()))
-                }),
-            Author::Unknown => None,
-        }
-    };
-    let mut carried: HashMap<(usize, SessionId), Vec<&SessionListItem>> = HashMap::new();
-    let mut standing = Vec::new();
-    for (remote, answered) in remotes.iter().enumerate() {
-        for session in answered.sessions.iter().flatten() {
-            match sidekick_of(remote, session) {
-                Some(sidekick) => carried.entry(sidekick).or_default().push(session),
-                None => standing.push((remote, session)),
-            }
-        }
-    }
-    standing
-        .into_iter()
-        .map(|(remote, session)| {
-            let subsessions = carried.remove(&(remote, session.id())).unwrap_or_default();
-            (
-                &remotes[remote],
-                Row {
-                    session,
-                    subsessions,
-                },
-            )
-        })
-        .collect()
-}
-
-fn active_row(remote: &Answered, row: &Row<'_>, origin_named: bool) -> ActiveRow {
-    let session = row.session;
+fn active_row(remote: &Answered, session: &SessionListItem, origin_named: bool) -> ActiveRow {
     let summary = session.readable();
     let workspace = session
         .workspace()
@@ -1050,7 +952,7 @@ fn active_row(remote: &Answered, row: &Row<'_>, origin_named: bool) -> ActiveRow
         (true, None) => remote.name.clone(),
         (false, workspace) => workspace.unwrap_or_default(),
     };
-    let standing = row.reading().standing();
+    let standing = StandingReading::of(session).standing();
     ActiveRow {
         session: reference(&remote.fingerprint, session.id()),
         place,
@@ -1058,7 +960,7 @@ fn active_row(remote: &Answered, row: &Row<'_>, origin_named: bool) -> ActiveRow
         title: title(session),
         checkout: summary.and_then(|summary| checkout_line(remote, summary)),
         standing: standing.map(Standing::from),
-        slot: slot(row, standing),
+        slot: slot(session, standing),
         settle: summary.map(|_| "Settle".to_owned()),
         dimmed: remote.stale(),
     }
@@ -1075,17 +977,14 @@ fn title(session: &SessionListItem) -> String {
 /// What a row's right slot reads: Working or Monitoring with how long it has
 /// held, the word of any other Standing, and otherwise the compact time since
 /// the Session last moved.
-fn slot(row: &Row<'_>, standing: Option<SessionStanding>) -> Slot {
-    let earliest = |since: fn(&SessionListItem) -> Option<SessionTimestamp>| {
-        row.speaking().filter_map(since).min()
-    };
+fn slot(session: &SessionListItem, standing: Option<SessionStanding>) -> Slot {
     let said = |words: &str| Slot::Said {
         words: words.to_owned(),
     };
     let running = |words: &str, since: Option<SessionTimestamp>| {
         since.map_or_else(
             || Slot::Moved {
-                at: instant(row.session.updated_at()),
+                at: instant(session.updated_at()),
             },
             |since| Slot::Running {
                 words: words.to_owned(),
@@ -1095,16 +994,12 @@ fn slot(row: &Row<'_>, standing: Option<SessionStanding>) -> Slot {
     };
     match standing {
         Some(SessionStanding::NeedsIntervention(waiting)) => said(waiting.words()),
-        Some(SessionStanding::Working) => {
-            running("Working", earliest(SessionListItem::working_since))
-        }
+        Some(SessionStanding::Working) => running("Working", session.working_since()),
         Some(SessionStanding::Failed) => said("Failed"),
-        Some(SessionStanding::Monitoring) => {
-            running("Monitoring", earliest(SessionListItem::monitoring_since))
-        }
+        Some(SessionStanding::Monitoring) => running("Monitoring", session.monitoring_since()),
         Some(SessionStanding::Done) => said("Done"),
         None => Slot::Moved {
-            at: instant(row.session.updated_at()),
+            at: instant(session.updated_at()),
         },
     }
 }
@@ -2343,7 +2238,6 @@ impl Shared {
                 name,
                 fingerprint: stored.remote.fingerprint.clone(),
                 paths: WorkspacePaths::default(),
-                paths_heard: false,
                 sessions: None,
                 workspace_revision: None,
                 workspaces: None,
@@ -2430,7 +2324,6 @@ impl Shared {
                     .map(|remote| Paired {
                         fingerprint: remote.fingerprint.clone(),
                         name: remote.name.clone(),
-                        paths: remote.paths_heard.then(|| remote.paths.clone()),
                         providers: remote.providers.clone(),
                     })
                     .collect(),
@@ -2629,7 +2522,10 @@ async fn follow_catalog(
                 // Nothing a row shows moves with these.
                 SessionCatalogEvent::SkillCatalogUpdated(_)
                 | SessionCatalogEvent::SessionUsageChanged(_)
-                | SessionCatalogEvent::RemoteRecovered => None,
+                | SessionCatalogEvent::RemoteRecovered
+                // Which Sessions a Sidekick began on other Servers: the
+                // listing lists each as a row of its own wherever it lives.
+                | SessionCatalogEvent::SessionRemoteSubsessionsChanged(_) => None,
                 // A Worktree moved, which may be the main one the Landing
                 // names.
                 SessionCatalogEvent::CheckoutStateChanged(_) => {
@@ -2647,8 +2543,7 @@ async fn follow_catalog(
                 | SessionCatalogEvent::SessionMonitoringChanged(_)
                 | SessionCatalogEvent::SessionStandingInputsChanged(_)
                 | SessionCatalogEvent::WorkspaceIconChanged(_)
-                | SessionCatalogEvent::WorkspaceDescriptionChanged(_)
-                | SessionCatalogEvent::SessionRemoteSubsessionsChanged(_) => {
+                | SessionCatalogEvent::WorkspaceDescriptionChanged(_) => {
                     wanted.notify_one();
                     None
                 }
@@ -2659,7 +2554,6 @@ async fn follow_catalog(
                 };
                 shared.change(&name, generation, |answered| {
                     answered.paths = paths;
-                    answered.paths_heard = true;
                 });
             }
         }

@@ -1099,7 +1099,6 @@ fn a_subsessions_row_opens_it_where_this_phone_holds_its_server_and_says_why_not
     let pairings = crate::tree::Pairings(vec![crate::tree::Paired {
         fingerprint: "lab-key".to_owned(),
         name: "lab".to_owned(),
-        paths: Some(shaman_protocol::WorkspacePaths::default()),
         providers: UNCATALOGUED.clone(),
     }]);
     let work = turn_work(

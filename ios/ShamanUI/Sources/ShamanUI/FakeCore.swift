@@ -49,8 +49,8 @@
       /// and a Prompt queued offers no "Steer now".
       case acpProvider
       /// The `several` phone, which also lists a Sidekick's Session on the workstation, `workstation-key/20`, whose tree
-      /// stands its Subsessions and the Sessions it acted on across Servers, the phone not paired with some of them;
-      /// the home lab reads Unreachable here, though the workstation still reaches it.
+      /// is headed "Subagents" and stands the Subagents it spawned, as every tree does, and a Session it acted on, on
+      /// the laptop, listed as a row of its own.
       case sidekick
       /// A named phone paired with a scratch Server alone, which holds no Sessions and lists no Workspaces.
       case emptyServer
@@ -201,7 +201,7 @@
       unanswered = scenario == .reaching ? ["homelab"] : []
       let unreachable: [String: UnreachableHint] =
         switch scenario {
-        case .unreachable, .sidekick: ["homelab": .localNetwork]
+        case .unreachable: ["homelab": .localNetwork]
         case .offline: ["workstation": .noNetwork]
         case .loginNeeded: ["workstation": .loginNeeded]
         case .otherAccount: ["workstation": .otherAccount]
@@ -432,25 +432,18 @@
       // Only the workstation's Agents run on the ACP Provider.
       let steers = !(onAnAcpProvider && found?.remote == "workstation")
       var listed = found?.frame(originNamed: remotes.count > 1, unreachable: cut, steers: steers, now: Date())
-      // A Session the Sidekick has a hand in that no listing carries is read from its Remote all the same.
-      let remote = String(session.prefix { $0 != "-" })
-      let unlistedCut = sidekick && unreachable.withLock { $0[remote] != nil }
-      let handIn =
-        sidekick
-        ? FakeSidekick.frame(
-          of: session,
-          unreachable: unlistedCut ? "\(remote) is unreachable. Nothing sent goes anywhere until it answers." : nil)
-        : nil
+      // A Subagent of the Sidekick's is listed nowhere, and is read from its tree.
+      let spawned = sidekick ? FakeSidekick.frame(of: session) : nil
       if sidekick && session == FakeSidekick.top {
         listed?.tree = FakeSidekick.button
       }
       let frame =
         FakeTree.holds(session) && (found != nil || delegated)
-        ? tree.frame(of: session, top: listed ?? gone) : listed ?? handIn ?? gone
+        ? tree.frame(of: session, top: listed ?? gone) : listed ?? spawned ?? gone
       // A Session on a Remote yet to answer is never read: its loading mark stands.
       let read =
         found.flatMap { unanswered.contains($0.remote) ? nil : $0.reads }
-        ?? (delegated ? .delegating : handIn != nil ? .settled : nil)
+        ?? (delegated ? .delegating : spawned != nil ? .settled : nil)
       if FakeTree.holds(session) && read != nil {
         tree.opening()
       }
@@ -472,7 +465,7 @@
         return (opened, found)
       }
       let opened = FakeOpenedSession(
-        session: session, frame: frame, scenario: read, unreachable: cut || (handIn != nil && unlistedCut),
+        session: session, frame: frame, scenario: read, unreachable: cut,
         steers: steers, acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
         sidekick: sidekick && FakeSidekick.holds(session))
       return (opened, found)

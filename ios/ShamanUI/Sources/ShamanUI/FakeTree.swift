@@ -362,7 +362,7 @@
       let topNeeds = needs(Self.top).map { "Needs \($0)" }
       let top = TreeRow(
         id: Self.top, session: Self.top, depth: 0, marker: topStopped ? .stopped : .running, title: Self.title,
-        place: nil, line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
+        line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
         providerGlyph: FakeProvider.claude, note: nil,
         dimmed: false,
         trailing: topNeeds ?? (topStopped ? "3m 10s" : nil), needsYou: topNeeds != nil,
@@ -379,7 +379,6 @@
         let needs = needs(member.session).map { "Needs \($0)" }
         return TreeRow(
           id: member.session, session: member.session, depth: member.depth, marker: marker, title: member.title,
-          place: nil,
           line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
           providerGlyph: nil, note: nil,
           dimmed: false,
