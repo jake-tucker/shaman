@@ -104,7 +104,7 @@ fn open_session(
             let _ = window.model.apply(
                 shaman_client_model::entrance::ClientEvent::SessionAttached {
                     snapshot: Box::new(snapshot),
-                    moment: crate::model::moment(),
+                    moment: std::time::Instant::now(),
                 },
             );
             window.sync_diffs();

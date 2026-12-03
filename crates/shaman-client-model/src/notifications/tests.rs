@@ -4,13 +4,12 @@ use std::{
 };
 
 use shaman_protocol::{
-    ApprovalId, Author, EffectiveSettings, LatestTurnStatus, NotificationEvents, Outlook,
-    QuestionnaireId, Remote, RemoteStatus, Session, SessionCatalogSnapshot, SessionChange,
-    SessionCreated, SessionDeleted, SessionId, SessionListItem, SessionMonitoringChanged,
-    SessionReference, SessionRevision, SessionSettlementChanged, SessionStandingInputs,
-    SessionStandingInputsChanged, SessionSummary, SessionTimestamp, SessionUpdate,
-    SessionWorkingChanged, SettingsSnapshot, SubagentInterventions, Turn, TurnId, TurnStatus,
-    Workspace,
+    ApprovalId, EffectiveSettings, LatestTurnStatus, NotificationEvents, Outlook, QuestionnaireId,
+    Remote, RemoteStatus, Session, SessionCatalogSnapshot, SessionChange, SessionCreated,
+    SessionDeleted, SessionId, SessionListItem, SessionMonitoringChanged, SessionReference,
+    SessionRevision, SessionSettlementChanged, SessionStandingInputs, SessionStandingInputsChanged,
+    SessionSummary, SessionTimestamp, SessionUpdate, SessionWorkingChanged, SettingsSnapshot,
+    SubagentInterventions, Turn, TurnId, TurnStatus, Workspace,
 };
 
 use super::{InterventionKind, NotificationCall, NotificationChange, NotificationKind};
@@ -18,7 +17,7 @@ use crate::{
     client::ClientModel,
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::{ManagedEvent, SessionEvent},
-    fixtures::{act, apply, health, moment_at, recovering, root, snapshot, start},
+    fixtures::{act, apply, health, recovering, root, snapshot, start},
     listing::SessionListSurface,
     sidebar::SidebarListingScope,
 };
@@ -78,7 +77,7 @@ fn connected_model(initial: Vec<SessionSummary>, now: Instant) -> ClientModel {
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Connected(health(instance))),
-            moment: moment_at(now),
+            moment: now,
         },
     );
     assert!(applied.notifications.is_empty());
@@ -91,7 +90,7 @@ fn connected_model(initial: Vec<SessionSummary>, now: Instant) -> ClientModel {
         ClientEvent::SessionsListed {
             request: requests[0].clone(),
             sessions: initial.into_iter().map(item).collect(),
-            moment: moment_at(now),
+            moment: now,
         },
     );
     assert!(
@@ -110,7 +109,7 @@ fn lifecycle(
         model,
         ClientEvent::Lifecycle {
             event: Box::new(event),
-            moment: moment_at(now),
+            moment: now,
         },
     )
     .notifications
@@ -127,14 +126,14 @@ fn catalog(
         ClientEvent::Catalog {
             origin,
             event: Box::new(event),
-            moment: moment_at(now),
+            moment: now,
         },
     )
     .notifications
 }
 
 fn flush(model: &mut ClientModel, now: Instant) -> Vec<NotificationChange> {
-    apply(model, ClientEvent::NotificationHoldElapsed(moment_at(now))).notifications
+    apply(model, ClientEvent::NotificationHoldElapsed(now)).notifications
 }
 
 fn deliver_all_listings(
@@ -155,7 +154,7 @@ fn deliver_all_listings(
                 ClientEvent::SessionsListed {
                     request,
                     sessions,
-                    moment: moment_at(now),
+                    moment: now,
                 },
             )
             .notifications,
@@ -313,10 +312,7 @@ fn subagent_intervention_at_any_depth_speaks_for_top_level_and_targets_subagent(
 
     // Open the parent Session while window HAS attention: a Subagent's
     // Intervention STILL raises because it would open the Subagent, not the parent.
-    act(
-        &mut model,
-        ReaderAct::OpenSession(local_ref(parent), moment_at(now)),
-    );
+    act(&mut model, ReaderAct::OpenSession(local_ref(parent), now));
     assert!(model.notifications().has_attention());
 
     let inputs = SessionStandingInputs {
@@ -356,7 +352,7 @@ fn subagent_intervention_at_any_depth_speaks_for_top_level_and_targets_subagent(
     // Opening the grandchild Subagent while focused withdraws it.
     let applied = act(
         &mut model,
-        ReaderAct::OpenSession(local_ref(grandchild), moment_at(now)),
+        ReaderAct::OpenSession(local_ref(grandchild), now),
     );
     assert_eq!(
         applied.notifications,
@@ -370,10 +366,7 @@ fn subagent_own_intervention_is_held_back_when_that_subagent_is_open_and_focused
     let parent = SessionId::new();
     let child = SessionId::new();
     let mut model = connected_model(vec![summary(parent, "Parent", "repo")], now);
-    act(
-        &mut model,
-        ReaderAct::OpenSession(local_ref(child), moment_at(now)),
-    );
+    act(&mut model, ReaderAct::OpenSession(local_ref(child), now));
 
     let inputs = SessionStandingInputs {
         subagent_interventions: vec![SubagentInterventions {
@@ -789,15 +782,12 @@ fn open_session_is_suppressed_while_focused_and_raises_when_unfocused_even_after
         model_shares: Vec::new(),
     });
     let next_revision = SessionRevision(snap.revision.0 + 1);
-    act(
-        &mut model,
-        ReaderAct::OpenSession(local_ref(open_id), moment_at(now)),
-    );
+    act(&mut model, ReaderAct::OpenSession(local_ref(open_id), now));
     apply(
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(snap),
-            moment: moment_at(now),
+            moment: now,
         },
     );
 
@@ -902,7 +892,7 @@ fn open_session_is_suppressed_while_focused_and_raises_when_unfocused_even_after
                     settled_at: Some(SessionTimestamp(30)),
                 }],
             }),
-            moment: moment_at(t2),
+            moment: t2,
         },
     );
     assert_eq!(
@@ -1491,7 +1481,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
                 ClientEvent::SessionsListed {
                     request: req,
                     sessions,
-                    moment: moment_at(now),
+                    moment: now,
                 },
             )
             .notifications
@@ -1685,59 +1675,6 @@ fn notifications_events_setting_filters_and_withdraws_standing_notifications() {
     s_new_summary.standing_inputs.pending_approvals_revision = SessionRevision(1);
     assert!(
         deliver_all_listings(&mut model, &[(Outlook::Local, vec![s_new_summary])], t2).is_empty()
-    );
-}
-
-#[test]
-fn hidden_subsession_raises_under_its_own_title_and_reference() {
-    let now = start();
-    let sidekick_id = SessionId::new();
-    let subsession_id = SessionId::new();
-
-    let sidekick = summary(sidekick_id, "Sidekick", "sidekick");
-    let mut subsession = summary(subsession_id, "Subsession own title", "app");
-    subsession.session.begun_by = Some(Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-
-    let mut model = connected_model(vec![sidekick, subsession], now);
-    // Even with `sidekick.hide_subsessions` enabled, the hidden Subsession raises under its own Title!
-    let mut settings = EffectiveSettings::default();
-    settings.sidekick.hide_subsessions = true;
-    lifecycle(
-        &mut model,
-        ManagedEvent::SettingsSnapshot(SettingsSnapshot {
-            settings,
-            pinned: BTreeMap::new(),
-            diagnostics: Vec::new(),
-        }),
-        now,
-    );
-
-    let raised = lifecycle(
-        &mut model,
-        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
-            session_id: subsession_id,
-            inputs: SessionStandingInputs {
-                pending_approvals: vec![ApprovalId::new()],
-                pending_approvals_revision: SessionRevision(1),
-                ..SessionStandingInputs::default()
-            },
-        }),
-        now,
-    );
-    assert_eq!(
-        raised,
-        vec![NotificationChange::raise(NotificationCall {
-            session: local_ref(subsession_id),
-            title: "Subsession own title".to_owned(),
-            workspace: workspace("app"),
-            kind: NotificationKind::NeedsReader {
-                intervention: InterventionKind::Approval,
-                target: local_ref(subsession_id),
-            },
-        })]
     );
 }
 
@@ -1954,7 +1891,7 @@ fn unfocused_attention_gain_withdraws_own_intervention_but_keeps_subagent_interv
 
     act(
         &mut model,
-        ReaderAct::OpenSession(local_ref(parent_id), moment_at(now)),
+        ReaderAct::OpenSession(local_ref(parent_id), now),
     );
     apply(&mut model, ClientEvent::AttentionChanged(false));
 
@@ -2255,7 +2192,7 @@ fn reconcile_after_outage_withdraws_viewed_failed_when_intervention_also_clears_
     // is open and focused.
     act(
         &mut model,
-        ReaderAct::OpenSession(local_ref(case2_sub), moment_at(now)),
+        ReaderAct::OpenSession(local_ref(case2_sub), now),
     );
     lifecycle(
         &mut model,
@@ -2369,15 +2306,12 @@ fn own_unfocused_view_cleared_on_outage_does_not_swallow_other_clients_viewed_af
         model_shares: Vec::new(),
     });
     let next_revision = SessionRevision(snap.revision.0 + 1);
-    act(
-        &mut model,
-        ReaderAct::OpenSession(local_ref(id), moment_at(now)),
-    );
+    act(&mut model, ReaderAct::OpenSession(local_ref(id), now));
     apply(
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(snap),
-            moment: moment_at(now),
+            moment: now,
         },
     );
     apply(&mut model, ClientEvent::AttentionChanged(false));
@@ -2394,7 +2328,7 @@ fn own_unfocused_view_cleared_on_outage_does_not_swallow_other_clients_viewed_af
                     settled_at: Some(SessionTimestamp(20)),
                 }],
             }),
-            moment: moment_at(now),
+            moment: now,
         },
     );
     assert_eq!(
@@ -2500,7 +2434,7 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
             ClientEvent::SessionsListed {
                 request: reqs_after_inflight_rename[0].clone(),
                 sessions: vec![item(summary(remote_id, "Study work", "r"))],
-                moment: moment_at(now),
+                moment: now,
             },
         )
         .notifications

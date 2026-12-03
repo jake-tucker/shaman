@@ -8,10 +8,10 @@
 
 use std::cmp::Reverse;
 
-use shaman_protocol::{AutoSettle, SessionListItem, SessionReference, SessionTimestamp};
+use shaman_protocol::{AutoSettle, SessionListItem, SessionTimestamp};
 
 use super::{SidebarListing, SidebarListingScope};
-use crate::listing::{PresentedSession, present};
+use crate::listing::ListedSession;
 
 /// The settled rows a shelf opens on. Recent history is what a reader looks
 /// back for, so that much is on show and the rest is theirs to ask for.
@@ -49,62 +49,29 @@ impl Settlement {
         self.now
     }
 
-    /// Whether this Session would stand on the settled shelf as a row of its
-    /// own.
+    /// Whether this Session stands on the settled shelf.
     pub fn settles(&self, session: &SessionListItem) -> bool {
         self.auto.settles(session, self.now)
-    }
-
-    /// Whether this row stands on the settled shelf. The Session the row
-    /// speaks for in its own right decides, as any Session's does — the
-    /// reader's say-so first — and a row standing in a narrowed listing only
-    /// for the Subsessions it hides there goes where they would go. Either
-    /// way a Subsession it carries with something to say holds it among the
-    /// active, so hidden work never sinks out of sight behind its Sidekick's
-    /// settling, and the Sidekick's Session itself stays settled.
-    pub fn settles_row(&self, row: &PresentedSession<'_>) -> bool {
-        let settles = if row.speaks_for_itself() {
-            self.settles(row.session())
-        } else {
-            row.subsessions()
-                .iter()
-                .all(|subsession| self.settles(subsession))
-        };
-        settles && !row.carries_standing()
     }
 }
 
 impl SidebarListing {
-    /// Every row the listing presents, across every Origin the scope draws
-    /// from and before any narrowing: whether a Subsession is hidden turns on
-    /// its Sidekick's Session being listed, wherever that Session is rooted.
-    pub fn presented(&self) -> Vec<PresentedSession<'_>> {
-        present(
-            self.sessions_in_view(),
-            self.owners(),
-            self.hides_subsessions(),
-            |origin| !self.is_recovering(origin) && !self.is_unrefreshed(origin),
-        )
-    }
-
-    /// The rows the selector's scope draws, which is every one the listing
-    /// presents until the reader narrows to a Workspace. Narrowing reads each
-    /// Session a row stands for by where that Session is rooted, so a
-    /// Sidekick's row stands in a Workspace its own Session is not rooted in
-    /// for the Subsessions it hides there (see [`PresentedSession::narrowed`]).
-    pub fn in_scope(&self) -> impl Iterator<Item = PresentedSession<'_>> {
-        self.presented()
+    /// The rows the selector's scope draws, every Session its own: each one
+    /// the listing holds across every Origin the scope draws from, until the
+    /// reader narrows to a Workspace, which keeps those rooted there.
+    pub fn in_scope(&self) -> impl Iterator<Item = &ListedSession> {
+        self.sessions_in_view()
             .into_iter()
-            .filter_map(|row| row.narrowed(|session| self.scope().holds(session)))
+            .filter(|session| self.scope().holds(session))
     }
 
     /// The active Sessions in scope: newest created first, and never reordered
     /// by activity, so a row a reader has their eye on holds its place while
     /// the work behind it moves.
-    pub fn active(&self, settlement: Settlement) -> Vec<PresentedSession<'_>> {
+    pub fn active(&self, settlement: Settlement) -> Vec<&ListedSession> {
         let mut rows = self
             .in_scope()
-            .filter(|row| !settlement.settles_row(row))
+            .filter(|row| !settlement.settles(row))
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| Reverse(row.created_at()));
         rows
@@ -113,21 +80,13 @@ impl SidebarListing {
     /// The Sessions in scope that are set aside, ordered by when the work ended
     /// rather than by when it began, so what wrapped up most recently is
     /// nearest the divider.
-    pub fn settled(&self, settlement: Settlement) -> Vec<PresentedSession<'_>> {
+    pub fn settled(&self, settlement: Settlement) -> Vec<&ListedSession> {
         let mut rows = self
             .in_scope()
-            .filter(|row| settlement.settles_row(row))
+            .filter(|row| settlement.settles(row))
             .collect::<Vec<_>>();
-        rows.sort_by_key(|row| Reverse(ended_at(row.session())));
+        rows.sort_by_key(|row| Reverse(ended_at(row)));
         rows
-    }
-
-    /// The row the Sidebar presents for `reference` in its scope: its own,
-    /// or — for a Subsession the reader hides — its Sidekick's.
-    pub fn row_for(&self, reference: &SessionReference) -> Option<SessionReference> {
-        self.in_scope()
-            .find(|row| row.stands_for(reference))
-            .map(|row| row.reference().clone())
     }
 
     /// The scopes the selector offers: Everywhere first, then every Workspace
@@ -141,9 +100,6 @@ impl SidebarListing {
     /// selector: a reader who narrowed has to be able to widen again, and to
     /// step straight across to a third.
     pub fn scopes(&self) -> Vec<SidebarListingScope> {
-        // A Workspace holding nothing but Subsessions the reader hides is
-        // offered all the same: narrowing to it shows the Sidekick's row
-        // carrying them.
         let mut workspaces = self.listing().workspaces();
         // Ordered by path, so the entries hold their places between one
         // listing and the next. The Workspace Picker orders the same
@@ -171,24 +127,6 @@ impl SidebarListing {
 /// the moment the idle it settled for began.
 pub fn ended_at(session: &SessionListItem) -> SessionTimestamp {
     session.settled_at().unwrap_or_else(|| session.updated_at())
-}
-
-/// The earliest of the moments a row's Sessions began some live reading,
-/// which is how long the row has been saying it.
-pub fn earliest(
-    moments: impl Iterator<Item = Option<SessionTimestamp>>,
-) -> Option<SessionTimestamp> {
-    moments.flatten().min()
-}
-
-/// When the work `row` is running began, and `None` where it is running none.
-pub fn working_since(row: &PresentedSession<'_>) -> Option<SessionTimestamp> {
-    earliest(row.speaking().map(|session| session.working_since()))
-}
-
-/// When `row` began Monitoring, and `None` where it has no live Watch.
-pub fn monitoring_since(row: &PresentedSession<'_>) -> Option<SessionTimestamp> {
-    earliest(row.speaking().map(|session| session.monitoring_since()))
 }
 
 /// Whether this Title carries the query the reader typed: a plain

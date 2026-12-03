@@ -29,7 +29,7 @@ use shaman_client_model::{
         SemanticSessionCommand, SubmissionOutcome,
     },
     events::{ManagedEvent, RecoveryStatus, SessionEvent, SubagentTreeEvent},
-    keys::{InterruptTarget, Moment, QueuedPromptStep},
+    keys::{InterruptTarget, QueuedPromptStep},
     remotes::removed_from_this_machine,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
@@ -1633,13 +1633,6 @@ impl TuiState {
     /// runs on this very machine — the ones this machine has. A Remote that
     /// has not yet answered has none, and its paths are left exactly as it
     /// spelled them rather than read with the Client's own syntax.
-    /// How each Server the client has heard from spells and names its paths.
-    pub(super) fn known_workspace_paths(
-        &self,
-    ) -> &HashMap<Outlook, crate::protocol::WorkspacePaths> {
-        self.model.checkouts_and_paths().workspace_paths()
-    }
-
     pub(super) fn paths_for(&self, origin: &Outlook) -> Option<crate::protocol::WorkspacePaths> {
         self.model.checkouts_and_paths().paths_for(origin)
     }
@@ -2526,7 +2519,6 @@ impl TuiState {
         let settings = self.model.settings().clone();
         self.sidebar
             .adopt_settings(self.model.sidebar_mut(), &settings);
-        self.session_picker.adopt_settings(self.model.settings());
         self.aside.adopt_settings(self.model.settings());
         self.application_notice.receive(&diagnostics);
         self.refresh_onboarding(Heard::Settings);
@@ -2899,12 +2891,10 @@ impl TuiState {
     }
 
     /// The child Sessions of the open Session's working Subagents, in the
-    /// order they spawned, then — in a Sidekick's Session — the working
-    /// Sessions it has a hand in, in the order its Section lists them: the
-    /// entries the Subagent Picker browses, each by the Session it opens.
+    /// order they spawned: the entries the Subagent Picker browses, each by
+    /// the Session it opens.
     fn working_subagent_references(&self) -> Vec<SessionReference> {
-        let mut working = self
-            .model
+        self.model
             .open()
             .projection()
             .map_or_else(Vec::new, |session| {
@@ -2912,43 +2902,7 @@ impl TuiState {
                     .iter()
                     .filter_map(|subagent| self.reference_in_current_origin(subagent.session_id))
                     .collect()
-            });
-        working.extend(
-            self.working_sessions_beneath()
-                .map(|(reference, _)| reference),
-        );
-        working
-    }
-
-    /// How the Subagent Picker opens its entry for `session`: a Session a
-    /// Sidekick has a hand in as the top-level Session it is, as its Section
-    /// entry opens it — on a Remote, turning the Outlook toward it — and a
-    /// Subagent's as a Subagent's.
-    fn subagent_picker_opening(&self, session: &SessionReference) -> SemanticCommandId {
-        if self
-            .working_sessions_beneath()
-            .any(|(working, _)| working == *session)
-        {
-            SemanticCommandId::SessionOpen
-        } else {
-            SemanticCommandId::SubagentOpen
-        }
-    }
-
-    /// The working Sessions the open Session's Sidekick has a hand in, where
-    /// the open Session is a Sidekick's heading the tree in hand, each with
-    /// the Session it stands for as this client reaches it: on the open
-    /// Session's Server, or on a Remote of it, which the Picker opens and
-    /// stops through that Remote.
-    pub(super) fn working_sessions_beneath(
-        &self,
-    ) -> impl Iterator<Item = (SessionReference, &crate::protocol::SubagentTreeSession)> {
-        self.model
-            .open()
-            .route()
-            .map(|open| self.aside.working_sessions_beneath(open))
-            .unwrap_or_default()
-            .into_iter()
+            })
     }
 
     /// Opens the Subagent Picker over the open Session's working Subagents.
@@ -2979,19 +2933,9 @@ impl TuiState {
     }
 
     /// Whether the working Subagent `subagent` may be stopped on its own from
-    /// its Subagent Picker row: one of the Sessions a Sidekick has a hand in
-    /// always may, and a Subagent of the open Session may as the shared
-    /// model's rule says (brokered, or its Provider stopping one alone as its
-    /// Origin's catalog declares).
+    /// its Subagent Picker row, as the shared model's rule says (brokered, or
+    /// its Provider stopping one alone as its Origin's catalog declares).
     pub(super) fn subagent_stop_offered(&self, subagent: &SessionReference) -> bool {
-        // A Session a Sidekick has a hand in is a top-level Session of its
-        // own, which may always be interrupted — on a Remote, through it.
-        if self
-            .working_sessions_beneath()
-            .any(|(session, _)| session == *subagent)
-        {
-            return true;
-        }
         self.reference_in_current_origin(subagent.session_id)
             .as_ref()
             == Some(subagent)
@@ -3762,21 +3706,9 @@ impl TuiState {
         self.model.queued_prompts(session_id)
     }
 
-    /// What an interrupt would reach here, as the model reads it with what
-    /// the Aside knows of the Sessions beneath the open one.
-    fn interrupt_target(&self) -> Option<InterruptTarget> {
-        self.model
-            .interrupt_target(self.working_sessions_beneath().next().is_some())
-    }
-
-    /// The moment on the presentation clock, with what the Aside alone knows
-    /// of the Sessions beneath the open one; the open Session's own working
-    /// Subagents the model reads itself.
-    fn moment(&self) -> Moment {
-        Moment {
-            sessions_beneath_working: self.working_sessions_beneath().next().is_some(),
-            now: self.presentation_clock.now(),
-        }
+    /// The moment on the presentation clock.
+    fn moment(&self) -> Instant {
+        self.presentation_clock.now()
     }
 }
 
@@ -5549,9 +5481,7 @@ impl Application {
                 let open = self.state.model.open().route().cloned();
                 let named = self.state.aside.catalog_origins();
                 self.state.aside.receive_tree(through, event, open.as_ref());
-                // A Sidekick's tree carries the Sessions its picker offers.
-                self.state.reconcile_subagent_picker();
-                // It may name Sessions on Remotes whose catalogs say what
+                // The tree may name Sessions on Remotes whose catalogs say what
                 // their Providers and Models are called.
                 if self.state.aside.catalog_origins() == named {
                     Ok(ApplicationTransition::Continue)
@@ -7200,7 +7130,6 @@ impl Application {
         let current_model = self.state.model_picker.cached_model_for_options(current);
         let context = AvailabilityContext {
             in_sidekick_workspace: self.state.open_session_is_sidekicks(),
-            sessions_beneath_working: self.state.working_sessions_beneath().next().is_some(),
             current_model: current_model.as_ref(),
             ..AvailabilityContext::for_tui()
         };
@@ -7508,8 +7437,7 @@ impl Application {
             self.state.subagent_picker.close();
             return match pressed {
                 Some(session) => {
-                    let opening = self.state.subagent_picker_opening(&session);
-                    self.invoke_semantic(opening.on_session(session))
+                    self.invoke_semantic(SemanticCommandId::SubagentOpen.on_session(session))
                 }
                 None => Ok(ApplicationTransition::Continue),
             };
@@ -8339,17 +8267,15 @@ impl Application {
             CommandId::OpenSelectedSubagent => {
                 if let Some(session) = self.state.selected_working_subagent() {
                     self.state.subagent_picker.close();
-                    let opening = self.state.subagent_picker_opening(&session);
-                    return self.invoke_semantic(opening.on_session(session));
+                    return self
+                        .invoke_semantic(SemanticCommandId::SubagentOpen.on_session(session));
                 }
             }
             CommandId::StopSelectedSubagent => {
                 // The picker stays up: the row the stop lands on settles out
                 // of it live, and the reader keeps their place among the
                 // Subagents still working. No confirmation — interrupting
-                // never asks. A Session a Sidekick has a hand in is stopped
-                // as the user stops any top-level Session: interrupted, and
-                // nothing more.
+                // never asks.
                 if let Some(session) = self.state.selected_working_subagent()
                     && self.state.subagent_stop_offered(&session)
                 {
@@ -10338,21 +10264,13 @@ impl Application {
     }
 
     /// Opens `session` on the Server it lives on, which is not the one the
-    /// Outlook faces: a Session a Sidekick has a hand in on a Remote, or —
-    /// from a Subsession opened there — the Sidekick's own tree back here.
-    /// The Outlook turns toward it as opening a row of it under Everywhere
-    /// does: toward the Workspace the client remembers there, or else the
-    /// Session's own.
+    /// Outlook faces: a Subagent of the open tree on a Remote. The Outlook
+    /// turns toward it as opening a row of it under Everywhere does, toward
+    /// the Workspace the client remembers there.
     fn open_across_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
-        let path = self
-            .state
-            .aside
-            .remote_entry_workspace(&session)
-            .flatten()
-            .map_or_else(|| PathBuf::from("."), Path::to_owned);
         self.state.turn_outlook_for_session(
             session.clone(),
-            crate::protocol::ResolvedWorkspace::directory(path),
+            crate::protocol::ResolvedWorkspace::directory(PathBuf::from(".")),
         );
         ApplicationTransition::TurnOutlookAndViewAndAttach {
             catalog_origins: self.state.catalog_origins(),
@@ -11434,10 +11352,9 @@ impl Application {
             }
             // The child Session is the command's subject, so an invocation
             // that names none has nothing to open and leaves the view put.
-            // An Aside entry of a Sidekick's tree may name one on another
-            // Server than the open Session's — the Sidekick's own, from a
-            // Subsession opened on a Remote — and an attach there would be
-            // refused for answering from beyond the Outlook.
+            // An Aside entry may name one on another Server than the open
+            // Session's, and an attach there would be refused for answering
+            // from beyond the Outlook.
             SemanticCommandId::SubagentOpen => Ok(match invocation.subject {
                 SemanticSubject::Session(session)
                     if session.origin != *self.state.model.outlook() =>
@@ -11463,21 +11380,16 @@ impl Application {
                 | SemanticSubject::Text(_)
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
             }),
-            // A Sidekick's Session, opened from a Prompt it sent, and a
-            // Subsession, opened from the Sidekick's row for it, each head a
-            // tree of their own; the two commands open them on the same terms
-            // and differ only in how a failure names what did not open.
+            // A Sidekick's Session, opened from a Prompt it sent, and a Session
+            // a Sidekick began, opened from the Transcript row recording it,
+            // each head a tree of their own; the two commands open them on the
+            // same terms and differ only in how a failure names what did not
+            // open.
             SemanticCommandId::SidekickOpen => {
                 Ok(self.open_led_session(invocation.subject, "the sidekick's session"))
             }
             SemanticCommandId::SubsessionOpen => {
                 Ok(self.open_led_session(invocation.subject, "the subsession"))
-            }
-            // An entry beneath a Sidekick's Session leads into a top-level
-            // Session as its Transcript row would, naming it no more closely
-            // than the entry does.
-            SemanticCommandId::SessionOpen => {
-                Ok(self.open_led_session(invocation.subject, "the session"))
             }
             // Stopping a Subagent is interrupting its child Session, on the
             // same subject terms as opening one.
@@ -13519,7 +13431,7 @@ impl Application {
             // its subtree and none above it, and leaves the view once there
             // is nothing left to stop (ADR 0030). Nothing else in this view
             // is interrupted from here.
-            let monitoring = self.state.interrupt_target() == Some(InterruptTarget::Watches);
+            let monitoring = self.state.model.interrupt_target() == Some(InterruptTarget::Watches);
             return match self.state.model.composer_mode() {
                 // The Leader reaches the Aside — the way around a Subagent's
                 // tree — from inside it, and nothing else.
@@ -13596,7 +13508,6 @@ impl Application {
         let Some(open) = self.state.model.open().route() else {
             return Vec::new();
         };
-        let workspace_paths = self.state.paths_for(&open.origin);
         self.state.aside.focus_entries(
             open,
             AsidePresentation {
@@ -13607,8 +13518,6 @@ impl Application {
                 now: self.state.presentation_clock.now(),
                 session_now: self.state.session_now(),
                 show_icons: self.state.settings().appearance.show_icons,
-                workspace_paths: workspace_paths.as_ref(),
-                remote_workspace_paths: self.state.known_workspace_paths(),
                 catalog_names: self.state.model_picker.catalog_names(),
             },
         )

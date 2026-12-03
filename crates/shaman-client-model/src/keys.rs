@@ -201,18 +201,6 @@ pub enum QueuedPromptStep {
     Next,
 }
 
-/// The moment on the Client's presentation clock an event arrives at, with
-/// what the Client alone knows then, since the model has no clock and holds
-/// no Subagent tree: whether any of the Sessions it lists beneath the open
-/// one in a Sidekick's tree is working. The open Session's own working
-/// Subagents the model reads off its snapshot itself, after the event has
-/// landed; the Client's half counts only while a Session stays open.
-#[derive(Clone, Copy, Debug)]
-pub struct Moment {
-    pub now: Instant,
-    pub sessions_beneath_working: bool,
-}
-
 /// What confirming an interrupt came to.
 #[derive(Clone, Debug)]
 pub(crate) enum Interrupted {

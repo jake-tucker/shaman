@@ -11,7 +11,7 @@ use super::ClientModel;
 use crate::{
     keys::{
         ComposerAct, ComposerButton, ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT, InterruptStage,
-        InterruptTarget, Interrupted, Moment, QueuedPromptStep, interrupt_guidance,
+        InterruptTarget, Interrupted, QueuedPromptStep, interrupt_guidance,
     },
     submission::ProvisionalSession,
     transcript::{FoldStep, streams_live_output},
@@ -45,17 +45,10 @@ impl ClientModel {
 
     /// What the reader is told of an interrupt armed, its key said as
     /// `binding`, where one is: offered as stopping where it reaches a
-    /// Monitoring Session's Watches alone. `sessions_beneath_working` is the
-    /// Client's half of what keeps the Session going, as for
-    /// [`Self::interrupt_target`].
-    pub fn interrupt_armed_said(
-        &self,
-        binding: &str,
-        sessions_beneath_working: bool,
-    ) -> Option<String> {
+    /// Monitoring Session's Watches alone.
+    pub fn interrupt_armed_said(&self, binding: &str) -> Option<String> {
         self.interrupt_armed().then(|| {
-            let stops_watches =
-                self.interrupt_target(sessions_beneath_working) == Some(InterruptTarget::Watches);
+            let stops_watches = self.interrupt_target() == Some(InterruptTarget::Watches);
             interrupt_guidance(InterruptStage::Armed, stops_watches, binding)
         })
     }
@@ -86,7 +79,7 @@ impl ClientModel {
     /// pressed where a submission would send nothing: the Session in view is
     /// on its way or failed to open, is a Subagent's, or a Prompt is already
     /// on its way unanswered.
-    pub fn composer_button(&self, sessions_beneath_working: bool) -> ComposerButton {
+    pub fn composer_button(&self) -> ComposerButton {
         let target_origin = match self.open.route() {
             Some(route) => &route.origin,
             None => &self.outlook,
@@ -104,7 +97,7 @@ impl ClientModel {
                 enabled: false,
             };
         }
-        if !typed && self.interrupt_target(sessions_beneath_working).is_some() {
+        if !typed && self.interrupt_target().is_some() {
             return ComposerButton {
                 act: ComposerAct::Stop {
                     armed: self.interrupt_armed(),
@@ -222,24 +215,22 @@ impl ClientModel {
     }
 
     /// Whether Subagents keep the open Session going: the working Subagents
-    /// its snapshot shows, or, while a Session is open, those of the Sessions
-    /// the Client lists beneath it.
-    pub(super) fn subagents_working(&self, sessions_beneath_working: bool) -> bool {
+    /// its snapshot shows.
+    pub(super) fn subagents_working(&self) -> bool {
         if self.open.route().is_none() {
             return false;
         }
-        sessions_beneath_working
-            || self.open.snapshot().is_some_and(|snapshot| {
-                snapshot.activities.iter().any(|activity| {
-                    matches!(
-                        activity,
-                        shaman_protocol::Activity::Subagent {
-                            status: ActivityStatus::Active,
-                            ..
-                        }
-                    )
-                })
+        self.open.snapshot().is_some_and(|snapshot| {
+            snapshot.activities.iter().any(|activity| {
+                matches!(
+                    activity,
+                    shaman_protocol::Activity::Subagent {
+                        status: ActivityStatus::Active,
+                        ..
+                    }
+                )
             })
+        })
     }
 
     /// Says why nothing steers, where the open Session's Provider takes no
@@ -282,17 +273,14 @@ impl ClientModel {
     /// interrupt withdraws that Prompt rather than stopping a Turn that does not
     /// exist. So is a Provisional Session, whose claim the reader may give up
     /// before the Server has answered at all.
-    /// `sessions_beneath_working` is the Client's half of whether Subagents
-    /// keep the Session going: the Sessions it lists beneath the open one,
-    /// which count only while a Session is open.
-    pub fn interrupt_target(&self, sessions_beneath_working: bool) -> Option<InterruptTarget> {
+    pub fn interrupt_target(&self) -> Option<InterruptTarget> {
         if self.open_session_unreachable_remote().is_some() {
             return None;
         }
         if let Some(turn_id) = self.active_turn_id() {
             return Some(InterruptTarget::Turn(turn_id));
         }
-        if self.subagents_working(sessions_beneath_working) {
+        if self.subagents_working() {
             return Some(InterruptTarget::Subagents);
         }
         if self
@@ -322,7 +310,7 @@ impl ClientModel {
     /// Prompt it has admitted and not delivered; or else its Watches, or what
     /// a pending Move waits on. With none of them there is nothing to stop and
     /// the key stays inert.
-    pub(crate) fn request_interrupt(&mut self, moment: Moment) {
+    pub(crate) fn request_interrupt(&mut self, moment: Instant) {
         // A claim that has already taken the reader's confirmation is waiting
         // on the Session to send it to; asking again would arm a gesture that
         // has nothing left to say.
@@ -332,15 +320,15 @@ impl ClientModel {
         {
             return;
         }
-        if let Some(target) = self.interrupt_target(moment.sessions_beneath_working) {
-            self.keys.arm_interrupt(target, moment.now);
+        if let Some(target) = self.interrupt_target() {
+            self.keys.arm_interrupt(target, moment);
         }
     }
 
     /// The second press of the interrupt, which carries it out where its
     /// confirmation still stands, and is a first press again where it does
     /// not.
-    pub(crate) fn confirm_interrupt(&mut self, moment: Moment) -> Interrupted {
+    pub(crate) fn confirm_interrupt(&mut self, moment: Instant) -> Interrupted {
         // Validate at the action boundary as well as on presentation ticks: a
         // delayed second Esc must not interrupt merely because the run loop
         // had no opportunity to draw between the two presses.
@@ -376,7 +364,7 @@ impl ClientModel {
             self.request_interrupt(moment);
             return Interrupted::Nothing;
         };
-        let target = self.interrupt_target(moment.sessions_beneath_working);
+        let target = self.interrupt_target();
         self.keys.close();
         if let Some(turn_id) = turn_id {
             self.keep_interrupted_turn_open(turn_id);
@@ -436,7 +424,7 @@ impl ClientModel {
     /// would stop is still running and its time has not run out. A Client
     /// whose clock comes round on an interrupt armed too long hands it the
     /// moment, settling nothing else, as a tick would besides.
-    pub fn settle_composer_mode(&mut self, moment: Moment) {
+    pub fn settle_composer_mode(&mut self, moment: Instant) {
         let queued = self.open.projection().map(|open| {
             self.queued_prompts(open.session_id())
                 .iter()
@@ -444,7 +432,7 @@ impl ClientModel {
                 .collect::<Vec<_>>()
         });
         self.keys.settle_queue(queued.as_deref());
-        let target = self.interrupt_target(moment.sessions_beneath_working);
+        let target = self.interrupt_target();
         // The confirmation stands only while what it would stop is still
         // running and reachable: the Turn it named, or — for the interrupt
         // owed to Subagents alone — any Subagent still working.
@@ -461,7 +449,7 @@ impl ClientModel {
                     )
                 ),
             },
-            moment.now,
+            moment,
         );
     }
 

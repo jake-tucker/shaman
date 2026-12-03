@@ -13,7 +13,9 @@
 //! TUI's `Application` wraps the model with events of its own and does not call
 //! this.
 
-use shaman_client_model::{entrance::ClientEvent, keys::Moment};
+use std::time::Instant;
+
+use shaman_client_model::entrance::ClientEvent;
 
 use crate::RuntimeEvent;
 
@@ -23,7 +25,7 @@ use crate::RuntimeEvent;
     clippy::result_large_err,
     reason = "the event handed back is the one handed in, unboxed as the runtime hands it out"
 )]
-pub fn model_event(event: RuntimeEvent, moment: Moment) -> Result<ClientEvent, RuntimeEvent> {
+pub fn model_event(event: RuntimeEvent, moment: Instant) -> Result<ClientEvent, RuntimeEvent> {
     Ok(match event {
         RuntimeEvent::Lifecycle(event) => ClientEvent::Lifecycle {
             event: Box::new(event),

@@ -1,6 +1,6 @@
 //! The Delegation panel: how the range's Cost divides between the user's
 //! own Sessions, their Subagents — the brokered share of those beside them
-//! — Sidekicks, Subsessions, and Shaman's own Errands, each row's share of the
+//! — Sidekicks, and Shaman's own Errands, each row's share of the
 //! whole with a bar and its Cost, `+` where that Cost is partial — and on
 //! every share of work where the whole is, since a share of a partial whole
 //! is no more certain than its amount. The Errands' bar takes the colour
@@ -23,7 +23,7 @@ use super::{
 
 /// The rows the panel draws inside its border: a role apiece, the Errands,
 /// then the note.
-pub(super) const ROWS: u16 = 6;
+pub(super) const ROWS: u16 = 5;
 
 /// How wide the roles' names stand, wide enough for the longest.
 const LABEL_WIDTH: usize = 12;
@@ -110,7 +110,6 @@ pub(super) fn render(
             ..Row::of("Subagents", subagents, accent)
         },
         Row::of("Sidekicks", delegation.sidekicks, accent),
-        Row::of("Subsessions", delegation.subsessions, accent),
         Row::of(
             "Errands",
             delegation.errands,

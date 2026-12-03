@@ -132,10 +132,6 @@ pub enum SemanticCommandId {
     /// Opens a Subsession, a Session a Sidekick began, from the row in the
     /// Sidekick's Transcript that records beginning it.
     SubsessionOpen,
-    /// Opens a top-level Session from an entry standing for it beneath a
-    /// Sidekick's Session — in the Aside, or in the Subagent Picker — which
-    /// says nothing of whether the Sidekick began it or only acted on it.
-    SessionOpen,
     SessionSettle,
     SessionUnsettle,
     /// Asks the open Session's Provider to compact its context now, carrying
@@ -790,7 +786,6 @@ impl SemanticCommandId {
             Self::SessionSidekick => "session.sidekick",
             Self::SidekickOpen => "sidekick.open",
             Self::SubsessionOpen => "subsession.open",
-            Self::SessionOpen => "session.open",
             Self::SessionSettle => "session.settle",
             Self::SessionUnsettle => "session.unsettle",
             Self::SessionCompact => "session.compact",

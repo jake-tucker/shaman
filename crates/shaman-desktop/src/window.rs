@@ -303,12 +303,9 @@ impl Window {
     pub(crate) fn take_opening(&mut self) {
         let opening = layout::opening(Some(self.model.settings()), self.platform);
         self.panes.reopen(opening.panes);
-        let hide_subsessions = self.model.settings().sidekick.hide_subsessions;
-        let sidebar_shown = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
         let sidebar = self.model.sidebar_mut();
         let before = sidebar.scope().clone();
         sidebar.seed_scope(opening.scope);
-        sidebar.adopt_hide_subsessions(hide_subsessions, sidebar_shown);
         // Everywhere is listed Origin by Origin, so the window's first ask, made before the Settings arrived, is made
         // again as Everywhere asks it; a narrower scope draws from the one listing already asked for.
         if *sidebar.scope() != before && *sidebar.scope() == SidebarListingScope::Everywhere {

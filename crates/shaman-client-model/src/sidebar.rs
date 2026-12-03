@@ -113,15 +113,10 @@ pub struct SidebarListing {
     /// Participating Remotes whose catalog streams are waiting for a fresh
     /// snapshot. Their last rows remain visible but stale in the meantime.
     recovering_origins: HashSet<Outlook>,
-    /// Remotes that stopped answering and have answered again, whose rows
-    /// are still only what they said before, until a fresh listing or
-    /// catalog replaces them: none of them is carried by a row of another
-    /// Server meanwhile.
+    /// Remotes that stopped answering, whose rows are still only what they
+    /// said before until a fresh listing or catalog replaces them: one that
+    /// answers again is asked afresh.
     unrefreshed_origins: HashSet<Outlook>,
-    /// Whether Subsessions are left out, each carried by its Sidekick's row
-    /// instead, which is what has the Sidebar ask for Sidekicks beside a
-    /// Remote's Sessions.
-    hide_subsessions: bool,
     /// Whether the listing in flight is one the reader asked for by opening
     /// the Sidebar, rather than one it asked for on its own to catch up with a
     /// catalog another client moved. Their own ask is them looking again, so
@@ -169,7 +164,6 @@ impl SidebarListing {
             everywhere_origins: Vec::new(),
             recovering_origins: HashSet::new(),
             unrefreshed_origins: HashSet::new(),
-            hide_subsessions: false,
             asked_afresh: false,
             awaiting_dispatch: Vec::new(),
             everywhere_remote_sequence: 0,
@@ -213,33 +207,10 @@ impl SidebarListing {
         self.recovering_origins.contains(origin)
     }
 
-    /// Whether this Origin's rows are only what it said before it stopped
-    /// answering, until it is read afresh.
-    pub fn is_unrefreshed(&self, origin: &Outlook) -> bool {
-        self.unrefreshed_origins.contains(origin)
-    }
-
-    /// Whether Subsessions are left out, each carried by its Sidekick's row.
-    pub fn hides_subsessions(&self) -> bool {
-        self.hide_subsessions
-    }
-
     /// Whether the Sidebar is answering for one Workspace rather than for the
     /// reader's whole body of work.
     pub fn is_narrowed(&self) -> bool {
         matches!(self.scope, SidebarListingScope::Workspace(_))
-    }
-
-    /// Takes whether Subsessions are hidden. Under a Remote's Outlook, the
-    /// Sidekicks that hide its Subsessions are this client's own Server's,
-    /// so a shown Sidebar asks for them once hiding begins.
-    pub fn adopt_hide_subsessions(&mut self, hide: bool, shown: bool) {
-        let hiding_anew = hide && !self.hide_subsessions;
-        self.hide_subsessions = hide;
-        if hiding_anew && shown && self.wants_owners() {
-            self.awaiting_dispatch
-                .push(self.listing.revisit_origin(Outlook::Local));
-        }
     }
 
     /// Seeds the population from the initial-scope Setting, which has its say
@@ -274,37 +245,6 @@ impl SidebarListing {
         self.everywhere_remote_dispatch_pending = false;
         self.pending_everywhere_remotes = None;
         self.awaiting_dispatch = vec![self.listing.refresh()];
-        self.ask_for_owners();
-    }
-
-    /// Whether the rows in view take Sidekicks of this client's own Server
-    /// beside them: under a Remote's Outlook, while the reader hides
-    /// Subsessions, since a Subsession a Sidekick here began there is
-    /// carried by that Sidekick's row.
-    fn wants_owners(&self) -> bool {
-        self.hide_subsessions
-            && self.scope != SidebarListingScope::Everywhere
-            && self.listing.outlook().remote_name().is_some()
-    }
-
-    /// Asks this client's own Server for its Sessions beside the Outlook's,
-    /// with whatever rows it holds of them standing, where the rows in view
-    /// take its Sidekicks beside them.
-    fn ask_for_owners(&mut self) {
-        if self.wants_owners() {
-            self.awaiting_dispatch
-                .push(self.listing.revisit_origin(Outlook::Local));
-        }
-    }
-
-    /// This client's own Server's Sessions held beside the Outlook's, where
-    /// the rows in view take its Sidekicks beside them.
-    pub fn owners(&self) -> Vec<&ListedSession> {
-        if self.wants_owners() {
-            self.listing.sessions_across(&[Outlook::Local])
-        } else {
-            Vec::new()
-        }
     }
 
     /// The Sessions the population on show ranges over, before it is
@@ -318,8 +258,7 @@ impl SidebarListing {
     }
 
     /// The listed Session `reference` names, wherever the population on show
-    /// holds it: a Sidekick of this client's own Server standing in view for
-    /// the Subsessions it hides there is found as any row is.
+    /// holds it.
     pub fn listed_session(&self, reference: &SessionReference) -> Option<&ListedSession> {
         if self.scope == SidebarListingScope::Everywhere {
             return self
@@ -332,11 +271,6 @@ impl SidebarListing {
             .sessions()
             .iter()
             .find(|session| session.reference() == reference)
-            .or_else(|| {
-                self.owners()
-                    .into_iter()
-                    .find(|session| session.reference() == reference)
-            })
     }
 
     /// Asks for one Origin's Sessions again because its session-catalog
@@ -353,7 +287,7 @@ impl SidebarListing {
         let participates = if self.scope == SidebarListingScope::Everywhere {
             self.everywhere_origins.contains(&outlook)
         } else {
-            outlook == *self.listing.outlook() || (outlook == Outlook::Local && self.wants_owners())
+            outlook == *self.listing.outlook()
         };
         if !participates || (!shown && self.scope != SidebarListingScope::Everywhere) {
             return;
@@ -591,9 +525,7 @@ impl SidebarListing {
         if self.scope == SidebarListingScope::Everywhere {
             return self.everywhere_origins.contains(outlook);
         }
-        // Turned toward a Remote, this client's own Server's Sidekicks stand
-        // beside its Sessions, and are kept as true as they.
-        self.listing.outlook() == outlook || (*outlook == Outlook::Local && self.wants_owners())
+        self.listing.outlook() == outlook
     }
 
     /// Takes the Sessions the server answered with, and says how the answer
@@ -767,6 +699,5 @@ impl SidebarListing {
         self.asked_afresh = true;
         let outlook = self.listing.outlook().clone();
         self.awaiting_dispatch = vec![self.listing.revisit_origin(outlook)];
-        self.ask_for_owners();
     }
 }

@@ -12,12 +12,11 @@ use crate::protocol::{
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{ListingChange, PresentedSession, listed_context},
+    listing::{ListedSession, ListingChange, listed_context},
     sidebar::{
         ListingLanded, SidebarListing, SidebarListingScope,
         shelves::{
-            SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, earliest, ended_at,
-            title_carries,
+            SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, ended_at, title_carries,
         },
     },
 };
@@ -168,10 +167,9 @@ pub(super) struct SidebarRow<'a> {
     /// The dim Origin tag following a foreign row's Title. Local rows carry
     /// none so the ordinary one-machine reading stays quiet.
     pub(super) remote: Option<&'a str>,
-    /// Whether this row answers for the Session the main view is showing:
-    /// its own, or a Subsession it hides. It is true whoever holds the keys,
-    /// because it says what the reader is looking at rather than what they
-    /// are choosing.
+    /// Whether this row answers for the Session the main view is showing. It
+    /// is true whoever holds the keys, because it says what the reader is
+    /// looking at rather than what they are choosing.
     pub(super) open: bool,
     /// Whether this is the row the keys are on, which is the one Enter acts
     /// on. It is drawn only while the Sidebar has them: a Sidebar that has
@@ -738,11 +736,11 @@ impl Sidebar {
     }
 
     /// Takes the Settings the Sidebar draws under, each on its own schedule:
-    /// auto-settle, whether a row draws its Session's Icon, and whether
-    /// Subsessions are hidden govern every frame from here on, while the three
-    /// initial Settings have their say once and are then the reader's to
-    /// overrule. Returns nothing: a Sidebar that wants its Sessions leaves the
-    /// requests in [`SidebarListing::take_listing_requests`].
+    /// auto-settle and whether a row draws its Session's Icon govern every
+    /// frame from here on, while the three initial Settings have their say
+    /// once and are then the reader's to overrule. Returns nothing: a Sidebar
+    /// that wants its Sessions leaves the requests in
+    /// [`SidebarListing::take_listing_requests`].
     pub(super) fn adopt_settings(
         &mut self,
         listed: &mut SidebarListing,
@@ -751,15 +749,7 @@ impl Sidebar {
         let before = self.focus_order_before_change(listed);
         self.auto_settle = settings.sidebar.auto_settle;
         self.show_icons = settings.appearance.show_icons;
-        // Under a Remote's Outlook, the Sidekicks that hide its Subsessions are
-        // this client's own Server's, so they are asked for once hiding
-        // begins.
-        listed.adopt_hide_subsessions(
-            settings.sidekick.hide_subsessions,
-            self.column.is_revealed(),
-        );
-        // A row the keys were on may have gone with the change: a Subsession
-        // just hidden hands its focus to the Sidekick's row standing for it.
+        // A row the keys were on may have gone with the change.
         self.keep_focus_drawn(listed, &before);
         if !self.column.seed(settings.sidebar.initial_width) {
             return;
@@ -1390,8 +1380,7 @@ impl Sidebar {
             && self.column.is_on_screen()
             && self.body(listed).into_iter().any(|entry| match entry {
                 // What rises is a duration an active row draws, which it
-                // draws only where its Standing reads Working or Monitoring —
-                // its own, or that of a Subsession it hides.
+                // draws only where its Standing reads Working or Monitoring.
                 BodyEntry::Session(row, Standing::Active) => matches!(
                     row.reading(open).standing(),
                     Some(SessionStanding::Working | SessionStanding::Monitoring)
@@ -1972,47 +1961,40 @@ impl Sidebar {
                     count,
                     focused: self.focus == Some(SidebarFocus::ShowMore),
                 }),
-                BodyEntry::Session(row, Standing::Active) => {
-                    let session = row.session();
-                    self.row(
-                        listed,
-                        &row,
-                        open,
-                        Some(row.reading(open)),
-                        SidebarShelf::Active {
-                            pending_move: session
-                                .readable()
-                                .and_then(|summary| summary.session.pending_move.as_ref())
-                                .map(|pending| pending.destination.path.as_path()),
-                            checkout_state: session
-                                .readable()
-                                .and_then(|summary| summary.checkout_state.as_ref()),
-                            workspace: session
-                                .workspace()
-                                .map(|workspace| workspace.path.as_path()),
-                            workspace_icon: self
-                                .show_icons
-                                .then(|| session.workspace())
-                                .flatten()
-                                .and_then(|workspace| workspace.icon.as_deref())
-                                .and_then(shaman_icons::glyph),
-                            updated_at: session.updated_at(),
-                            working_since: earliest(
-                                row.speaking().map(|session| session.working_since()),
-                            ),
-                            monitoring_since: earliest(
-                                row.speaking().map(|session| session.monitoring_since()),
-                            ),
-                        },
-                    )
-                }
+                BodyEntry::Session(session, Standing::Active) => self.row(
+                    listed,
+                    session,
+                    open,
+                    Some(session.reading(open)),
+                    SidebarShelf::Active {
+                        pending_move: session
+                            .readable()
+                            .and_then(|summary| summary.session.pending_move.as_ref())
+                            .map(|pending| pending.destination.path.as_path()),
+                        checkout_state: session
+                            .readable()
+                            .and_then(|summary| summary.checkout_state.as_ref()),
+                        workspace: session
+                            .workspace()
+                            .map(|workspace| workspace.path.as_path()),
+                        workspace_icon: self
+                            .show_icons
+                            .then(|| session.workspace())
+                            .flatten()
+                            .and_then(|workspace| workspace.icon.as_deref())
+                            .and_then(shaman_icons::glyph),
+                        updated_at: session.updated_at(),
+                        working_since: session.working_since(),
+                        monitoring_since: session.monitoring_since(),
+                    },
+                ),
                 BodyEntry::Session(row, Standing::Settled) => self.row(
                     listed,
-                    &row,
+                    row,
                     open,
                     None,
                     SidebarShelf::Settled {
-                        ended_at: ended_at(row.session()),
+                        ended_at: ended_at(row),
                     },
                 ),
             })
@@ -2139,15 +2121,13 @@ impl Sidebar {
     fn row<'a>(
         &self,
         listed: &SidebarListing,
-        row: &PresentedSession<'a>,
+        session: &'a ListedSession,
         open: Option<&SessionReference>,
         standing: Option<StandingReading>,
         shelf: SidebarShelf<'a>,
     ) -> SidebarEntry<'a> {
-        let session = row.session();
-        // The highlight stands on the row answering for the open Session,
-        // which for a Subsession the reader hides is its Sidekick's.
-        let open = open.is_some_and(|open| row.stands_for(open));
+        // The highlight stands on the row answering for the open Session.
+        let open = open.is_some_and(|open| session.reference() == open);
         let standing = standing.and_then(StandingReading::standing);
         SidebarEntry::Row(SidebarRow {
             reference: session.reference(),
@@ -2240,20 +2220,6 @@ impl Sidebar {
         if focusable.contains(&focus) {
             return;
         }
-        // A Session that has gone into another row — a Subsession just hidden
-        // — keeps the reader on the row standing for it.
-        if let SidebarFocus::Session(reference) = &focus
-            && let Some(row) = listed
-                .row_for(reference)
-                .map(SidebarFocus::Session)
-                .filter(|row| focusable.contains(row))
-        {
-            // Another row entirely, wherever it stands: the column carries
-            // the reader to it rather than leaving the keys out of sight.
-            self.focus = Some(row);
-            self.window.reveal();
-            return;
-        }
         self.focus = nearest_surviving(before, &focus, &focusable)
             .or_else(|| first_row(&focusable))
             .or_else(|| focusable.first().cloned());
@@ -2278,7 +2244,7 @@ impl Sidebar {
         self.focus = None;
         let focusable = self.focusable(listed);
         self.focus = open
-            .and_then(|open| listed.row_for(open))
+            .cloned()
             .map(SidebarFocus::Session)
             .filter(|open| focusable.contains(open))
             .or_else(|| {
@@ -2339,7 +2305,7 @@ impl Sidebar {
 /// One entry of the Sidebar's body, before a frame gives it anything to say.
 #[derive(Clone, Debug)]
 enum BodyEntry<'a> {
-    Session(PresentedSession<'a>, Standing),
+    Session(&'a ListedSession, Standing),
     Spacer,
     Unreachable(&'a Outlook),
     /// One Workspace the open selector offers.
@@ -2354,7 +2320,7 @@ enum BodyEntry<'a> {
 /// them. The spacers belong to the body projection so line windowing,
 /// rendering, and pointer geometry all read the same layout.
 fn active_session_entries<'a>(
-    sessions: impl IntoIterator<Item = PresentedSession<'a>>,
+    sessions: impl IntoIterator<Item = &'a ListedSession>,
 ) -> Vec<BodyEntry<'a>> {
     let mut sessions = sessions.into_iter().peekable();
     if sessions.peek().is_none() {
@@ -2381,7 +2347,7 @@ enum Standing {
 #[derive(Debug)]
 struct DrawnShelf<'a> {
     /// The rows on show, top to bottom.
-    on_show: Vec<PresentedSession<'a>>,
+    on_show: Vec<&'a ListedSession>,
     /// How many rows the affordance under them brings up, and `None` where the
     /// whole shelf is up and there is no affordance to draw.
     batch: Option<usize>,
@@ -2492,16 +2458,14 @@ fn first_row(focusable: &[SidebarFocus]) -> Option<SidebarFocus> {
         .cloned()
 }
 
-/// The Workspace as a Sidebar row names it where its Server's path facts are
-/// not known, as the model names it.
-pub(super) use shaman_client_model::checkouts_and_paths::workspace_name;
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
     use ratatui::layout::Position;
-    use shaman_client_model::{events::ManagedEvent, sidebar::SidebarListing};
+    use shaman_client_model::{
+        checkouts_and_paths::workspace_name, events::ManagedEvent, sidebar::SidebarListing,
+    };
 
     use crate::tui::commands::InvokeOn as _;
 
@@ -2516,7 +2480,6 @@ mod tests {
             commands::SemanticCommandId,
             sidebar::{
                 Sidebar, SidebarActivation, SidebarEntry, SidebarPress, SidebarSpan, SidebarTarget,
-                workspace_name,
             },
             state::WHEEL_SCROLL_ROWS,
         },
@@ -3774,33 +3737,6 @@ mod tests {
         );
     }
 
-    /// A Sidekick's row counts the Working of the Subsessions it hides as it
-    /// draws it, so the duration it shows rises on the same tick.
-    #[test]
-    fn work_a_hidden_subsession_does_ticks_on_its_sidekicks_row() {
-        let sidekick = SessionId::new();
-        let SessionListItem::Readable(mut subsession) = working("Begun for it", 2, 10) else {
-            unreachable!("the fixture builds a readable session");
-        };
-        subsession.session.begun_by = Some(crate::protocol::Author::Sidekick {
-            session_id: sidekick,
-            title: "Sidekick".to_owned(),
-        });
-        let mut sidebar = showing(vec![
-            identified(sidekick, "Sidekick", 1),
-            SessionListItem::Readable(subsession),
-        ]);
-        assert!(sidebar.ui.shows_live_work(&sidebar.listed, None));
-
-        sidebar.listed.adopt_hide_subsessions(true, false);
-
-        assert_eq!(drawn(&sidebar), vec!["<blank>", "Sidekick", "<blank>"]);
-        assert!(
-            sidebar.ui.shows_live_work(&sidebar.listed, None),
-            "the hidden subsession's work is drawn on its sidekick's row"
-        );
-    }
-
     /// The catalog stream reporting a Turn starting and settling is what keeps
     /// the tick honest between listings: a row that settles takes the tick
     /// down with it, and one that starts working arms it, without waiting for
@@ -3983,10 +3919,7 @@ mod tests {
 
     fn driven() -> (Held, SessionListRequest) {
         let mut sidebar = Held::new(root());
-        // Listing Subsessions like any Session, so turning toward a Remote
-        // asks that Remote alone rather than this Server for its Sidekicks too.
-        let mut settings = settling_nothing();
-        settings.sidekick.hide_subsessions = false;
+        let settings = settling_nothing();
         sidebar.ui.adopt_settings(&mut sidebar.listed, &settings);
         // The Setting revealed it without taking the keys, so the reader
         // reaches it themselves.

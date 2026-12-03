@@ -16,7 +16,6 @@ use crate::{
     commands::SemanticCommandId,
     events::SessionEvent,
     file_diffs::FileChangeDiffRequest,
-    keys::Moment,
     session::UpdateRefused,
 };
 
@@ -326,7 +325,7 @@ impl ClientModel {
         id: ApprovalId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
-        moment: Moment,
+        moment: Instant,
     ) -> Result<Vec<FileChangeDiffRequest>, UpdateRefused> {
         let mut diffs = Vec::new();
         if let Some(snapshot) = snapshot {

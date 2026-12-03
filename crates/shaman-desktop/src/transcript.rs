@@ -466,7 +466,7 @@ fn transcript(
         })
         .child(rows);
     if let Some(indicator) = working_indicator {
-        let show_subagents = window.model.has_working_subagents_for_picker();
+        let show_subagents = window.model.has_subagents_to_browse();
         let model_name = indicator.model.as_ref().map(|(provider, model)| {
             window
                 .model

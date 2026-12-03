@@ -711,7 +711,7 @@ fn a_prompt_the_model_gives_back_lands_in_the_composer() {
     );
     rt.update(|window, _| {
         // The interrupt's two presses, which no control of the first window makes yet.
-        let moment = crate::model::moment();
+        let moment = std::time::Instant::now();
         for act in [
             shaman_client_model::entrance::ReaderAct::RequestInterrupt(moment),
             shaman_client_model::entrance::ReaderAct::ConfirmInterrupt(moment),

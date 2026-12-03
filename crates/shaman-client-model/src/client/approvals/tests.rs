@@ -16,18 +16,10 @@ use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::ManagedEvent,
     file_diffs::{FileChangeDiffReading, FileDiffSlot},
-    keys::Moment,
 };
 
 fn workspace() -> PathBuf {
     std::env::temp_dir().join("shaman-model-approval-tests")
-}
-
-fn moment(at: Instant) -> Moment {
-    Moment {
-        now: at,
-        sessions_beneath_working: false,
-    }
 }
 
 fn make_snapshot(
@@ -106,13 +98,13 @@ fn open_model(snapshot: SessionSnapshot, at: Instant) -> (ClientModel, SessionRe
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
-            moment(at),
+            at,
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: moment(at),
+            moment: at,
         })
         .unwrap();
     (model, reference)
@@ -281,7 +273,7 @@ fn each_decision_submits_and_reconciles_submission() {
                 id: approval_id,
                 snapshot: Some(Box::new(snapshot)),
                 error: None,
-                moment: moment(t0 + Duration::from_secs(1)),
+                moment: t0 + Duration::from_secs(1),
             })
             .unwrap();
         assert!(model.open_approval().is_none());
@@ -428,7 +420,7 @@ fn stale_revision_reconciliation_unblocks_submitting_and_surfaces_error_while_li
     model
         .apply(ClientEvent::Session {
             event: crate::events::SessionEvent::snapshot(newer_snapshot),
-            moment: moment(t0 + Duration::from_millis(50)),
+            moment: t0 + Duration::from_millis(50),
         })
         .unwrap();
     // Still awaiting confirmation until the authoritative read lands.
@@ -444,7 +436,7 @@ fn stale_revision_reconciliation_unblocks_submitting_and_surfaces_error_while_li
             id: approval_id,
             snapshot: Some(Box::new(stale_snapshot)),
             error: Some("Decision was not delivered. Review and retry.".to_owned()),
-            moment: moment(t0 + Duration::from_millis(100)),
+            moment: t0 + Duration::from_millis(100),
         })
         .unwrap();
     assert!(!model.approval_panel().awaits_confirmation());
@@ -486,7 +478,7 @@ fn open_remote_model(
                 remote,
                 fingerprint,
             )])),
-            moment: moment(now),
+            moment: now,
         })
         .unwrap();
     let origin = Outlook::Remote(remote.to_owned());
@@ -497,13 +489,13 @@ fn open_remote_model(
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session.clone(),
-            moment(now),
+            now,
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: moment(now),
+            moment: now,
         })
         .unwrap();
     (model, session)
@@ -535,7 +527,7 @@ fn remote_rename_rekeys_approval_panel_dismissals_and_in_flight_reconciliation()
     model
         .apply(ClientEvent::Session {
             event: crate::events::SessionEvent::snapshot(snapshot_ab.clone()),
-            moment: moment(t0 + Duration::from_millis(50)),
+            moment: t0 + Duration::from_millis(50),
         })
         .unwrap();
     model.present_approval(false, t0 + INTERVENTION_ARMING_DELAY);
@@ -556,7 +548,7 @@ fn remote_rename_rekeys_approval_panel_dismissals_and_in_flight_reconciliation()
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![remote_entry("desk", "aa")])),
-            moment: moment(t0 + Duration::from_millis(300)),
+            moment: t0 + Duration::from_millis(300),
         })
         .unwrap();
 
@@ -585,7 +577,7 @@ fn remote_rename_rekeys_approval_panel_dismissals_and_in_flight_reconciliation()
             id: id_b,
             snapshot: Some(Box::new(decided)),
             error: None,
-            moment: moment(t0 + Duration::from_millis(350)),
+            moment: t0 + Duration::from_millis(350),
         })
         .unwrap();
     assert!(model.open_approval().is_none());
@@ -615,7 +607,7 @@ fn remote_removal_purges_approval_panel_guard_and_dismissals() {
     model
         .apply(ClientEvent::Session {
             event: crate::events::SessionEvent::snapshot(snapshot_ab),
-            moment: moment(t0 + Duration::from_millis(5)),
+            moment: t0 + Duration::from_millis(5),
         })
         .unwrap();
     model.present_approval(false, t0 + Duration::from_millis(10));
@@ -626,7 +618,7 @@ fn remote_removal_purges_approval_panel_guard_and_dismissals() {
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(Vec::new())),
-            moment: moment(t0 + Duration::from_millis(50)),
+            moment: t0 + Duration::from_millis(50),
         })
         .unwrap();
 

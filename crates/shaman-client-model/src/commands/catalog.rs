@@ -1121,21 +1121,6 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
-        id: SemanticCommandId::SessionOpen,
-        title: "Open session",
-        reach: SemanticReach::Client,
-        description: "Open a session a sidekick has a hand in, from its entry beneath the \
-                      sidekick's session",
-        // The command names the Session it opens, so it is invoked from the
-        // entry standing for it rather than from a key or a slash that would
-        // have no way to say which Session it meant.
-        only: None,
-        listed: None,
-        slash: None,
-        terminal: None,
-        window: None,
-    },
-    SemanticCommandDescriptor {
         id: SemanticCommandId::SessionSettle,
         title: "Settle session",
         reach: SemanticReach::Origin,

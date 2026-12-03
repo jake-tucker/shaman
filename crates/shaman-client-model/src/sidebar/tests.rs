@@ -174,22 +174,28 @@ fn a_remote_recovering_stands_stale_until_it_is_read_afresh() {
 
     listed.mark_origin_recovering(studio());
     assert!(listed.is_recovering(&studio()));
-    assert!(listed.is_unrefreshed(&studio()));
 
     // Answering again is no longer recovering, but what it said stands as
     // no more than that, so it is asked again.
     listed.mark_origin_answering(&studio(), true);
     assert!(!listed.is_recovering(&studio()));
-    assert!(listed.is_unrefreshed(&studio()));
     let request = listed
         .take_listing_requests()
         .into_iter()
         .find(|request| request.outlook() == &studio())
         .expect("the Remote is asked again");
 
-    // The answer to that ask is what it holds now.
+    // The answer to that ask is what it holds now, so answering again asks
+    // nothing more.
     listed.load(&request, vec![summary(SessionId::new(), "Remote", "there")]);
-    assert!(!listed.is_unrefreshed(&studio()));
+    listed.mark_origin_answering(&studio(), true);
+    assert!(
+        listed
+            .take_listing_requests()
+            .iter()
+            .all(|request| request.outlook() != &studio()),
+        "rows read afresh ask nothing more"
+    );
 }
 
 #[test]
@@ -212,7 +218,6 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
     listed.mark_origin_recovering(studio());
 
     listed.mark_origin_catalog_current(&studio());
-    assert!(!listed.is_unrefreshed(&studio()));
     assert!(listed.is_recovering(&studio()));
     listed.mark_origin_answering(&studio(), true);
     assert!(
@@ -220,7 +225,6 @@ fn a_reconciled_catalog_makes_a_remote_current_and_its_end_takes_its_rows() {
         "rows already current ask nothing more"
     );
     assert!(!listed.is_recovering(&studio()));
-    assert!(!listed.is_unrefreshed(&studio()));
     assert_eq!(titles(&listed), ["Remote"]);
 
     listed.end_origin(&studio());
@@ -349,23 +353,6 @@ fn rows_a_reconciled_catalog_does_not_name_leave_and_a_deletion_takes_its_row() 
 }
 
 #[test]
-fn hiding_subsessions_under_a_remote_asks_for_this_servers_sidekicks() {
-    let mut listed = SidebarListing::new(workspace("here"));
-    listed.adopt_outlook(studio(), false);
-
-    listed.adopt_hide_subsessions(true, true);
-
-    let request = the_one_ask(&mut listed);
-    assert_eq!(request.outlook(), &Outlook::Local);
-    assert!(listed.includes_origin(&Outlook::Local));
-    assert!(listed.hides_subsessions());
-
-    // Hiding again is not hiding anew, and asks nothing.
-    listed.adopt_hide_subsessions(true, true);
-    assert!(listed.take_listing_requests().is_empty());
-}
-
-#[test]
 fn a_retry_clears_the_complaint_and_asks_the_origin_again() {
     let mut listed = listing_of(Vec::new());
     listed.report_error("the server refused".to_owned());
@@ -449,9 +436,9 @@ mod shelves {
     }
 
     fn titles<'a>(
-        rows: impl IntoIterator<Item = crate::listing::PresentedSession<'a>>,
+        rows: impl IntoIterator<Item = &'a crate::listing::ListedSession>,
     ) -> Vec<&'a str> {
-        rows.into_iter().map(|row| row.session().title()).collect()
+        rows.into_iter().map(|row| row.title()).collect()
     }
 
     #[test]
@@ -540,47 +527,32 @@ mod shelves {
         item.readable().expect("a summary is readable").session.id
     }
 
+    /// A Session a Sidekick began is a Session as any other: its own row,
+    /// standing on its own shelf in its own Workspace, carried by no
+    /// Sidekick's.
     #[test]
-    fn a_sidekicks_row_stands_where_the_subsessions_it_hides_hold_it() {
+    fn a_session_a_sidekick_began_stands_as_its_own_row() {
         let now = 10 * DAY;
         let settlement = Settlement::new(AutoSettle::Idle(3), SessionTimestamp(now));
         let sidekick = dated("Sidekick", "sidekick", 1, now, Some(now - DAY));
-        let quiet = begun_by(
-            dated("quiet", "a", 2, now - 5 * DAY, None),
-            id_of(&sidekick),
-        );
-        // Settled with nothing to say beneath it, the Sidekick's row is settled.
-        let mut listed = holding(vec![sidekick.clone(), quiet.clone()]);
-        listed.adopt_hide_subsessions(true, true);
-        assert_eq!(titles(listed.settled(settlement)), ["Sidekick"]);
-        assert!(listed.active(settlement).is_empty());
-        // A Subsession it hides at work holds it among the active, though its own Session stays settled.
         let busy = working(
-            begun_by(dated("busy", "a", 3, now, None), id_of(&sidekick)),
+            begun_by(dated("busy", "a", 2, now, None), id_of(&sidekick)),
             now - 1_000,
         );
-        let mut listed = holding(vec![sidekick.clone(), quiet.clone(), busy.clone()]);
-        listed.adopt_hide_subsessions(true, true);
-        assert_eq!(titles(listed.active(settlement)), ["Sidekick"]);
-        assert!(settlement.settles(&sidekick));
-        // Narrowed to where only its Subsessions are rooted, the row goes where they would: settled while each
-        // settles, active while one does not.
-        let a = |listed: &SidebarListing| {
-            listed
-                .scopes()
-                .into_iter()
-                .find(|scope| matches!(scope, SidebarListingScope::Workspace(w) if w.path.ends_with("a")))
-                .expect("the Workspace the Subsessions are rooted in")
-        };
-        let mut listed = holding(vec![sidekick.clone(), quiet.clone()]);
-        listed.adopt_hide_subsessions(true, true);
-        listed.choose_scope(a(&listed));
+        let mut listed = holding(vec![sidekick, busy]);
+        assert_eq!(titles(listed.active(settlement)), ["busy"]);
         assert_eq!(titles(listed.settled(settlement)), ["Sidekick"]);
-        let fresh = begun_by(dated("fresh", "a", 4, now - 1_000, None), id_of(&sidekick));
-        let mut listed = holding(vec![sidekick, quiet, fresh]);
-        listed.adopt_hide_subsessions(true, true);
-        listed.choose_scope(a(&listed));
-        assert_eq!(titles(listed.active(settlement)), ["Sidekick"]);
+
+        let a = listed
+            .scopes()
+            .into_iter()
+            .find(
+                |scope| matches!(scope, SidebarListingScope::Workspace(w) if w.path.ends_with("a")),
+            )
+            .expect("the Workspace the begun Session is rooted in");
+        listed.choose_scope(a);
+        assert_eq!(titles(listed.active(settlement)), ["busy"]);
+        assert!(listed.settled(settlement).is_empty());
     }
 
     #[test]

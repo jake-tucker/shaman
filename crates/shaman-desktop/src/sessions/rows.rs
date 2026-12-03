@@ -21,11 +21,9 @@ use shaman_client_model::checkouts_and_paths::{
 };
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::KeySurface;
-use shaman_client_model::listing::PresentedSession;
+use shaman_client_model::listing::ListedSession;
 use shaman_client_model::sidebar::SidebarListingScope;
-use shaman_client_model::sidebar::shelves::{
-    Settlement, ended_at, monitoring_since, working_since,
-};
+use shaman_client_model::sidebar::shelves::{Settlement, ended_at};
 use shaman_client_model::sidebar::words::{
     self, Liveness, RightSlot, RowSays, standing_presentation,
 };
@@ -72,9 +70,8 @@ pub(super) struct Drawing<'w> {
     window: &'w Window,
     density: SidebarRowDensity,
     now: u64,
-    /// The Session whose Sidebar row should be filled (top-level Session when a
-    /// Subagent's Session is open, or Sidekick/Subsession when a Subsession is
-    /// open).
+    /// The Session whose Sidebar row should be filled (the top-level Session
+    /// when a Subagent's Session is open).
     highlighted: Option<SessionReference>,
     /// The readable Sidebar row currently highlighted by keyboard navigation while the Sidebar holds focus.
     keyboard_highlight: Option<SessionReference>,
@@ -128,19 +125,18 @@ struct Said {
 }
 
 impl Said {
-    fn of(drawing: &Drawing<'_>, row: &PresentedSession<'_>, active: bool) -> Said {
-        let session = row.session();
+    fn of(drawing: &Drawing<'_>, session: &ListedSession, active: bool) -> Said {
         let summary = session.readable();
         let standing = active
-            .then(|| row.reading(drawing.open).standing())
+            .then(|| session.reading(drawing.open).standing())
             .flatten();
-        let working_since = active.then(|| working_since(row)).flatten();
+        let working_since = active.then(|| session.working_since()).flatten();
         let slot = if active {
             words::active_slot(
                 standing,
                 Liveness {
                     working_since,
-                    monitoring_since: monitoring_since(row),
+                    monitoring_since: session.monitoring_since(),
                 },
                 session.updated_at(),
                 drawing.now,
@@ -175,7 +171,7 @@ impl Said {
             open: drawing
                 .highlighted
                 .as_ref()
-                .is_some_and(|highlighted| row.stands_for(highlighted)),
+                .is_some_and(|highlighted| highlighted == session.reference()),
             keyboard_highlighted: drawing
                 .keyboard_highlight
                 .as_ref()
@@ -332,7 +328,7 @@ fn slotted(said: &Said, kit: &Kit) -> El {
 }
 
 /// An active row, laid out as `sidebar.rowDensity` says.
-pub(super) fn active(drawing: &Drawing<'_>, row: &PresentedSession<'_>, kit: &Kit) -> El {
+pub(super) fn active(drawing: &Drawing<'_>, row: &ListedSession, kit: &Kit) -> El {
     let said = Said::of(drawing, row, true);
     match drawing.density {
         SidebarRowDensity::Detailed => detailed(&said, kit),
@@ -504,7 +500,7 @@ fn compact(drawing: &Drawing<'_>, said: &Said, kit: &Kit) -> El {
 
 /// A settled row: one slim line, with no Rail, at every density. Under Everywhere, a Remote's settled row carries its
 /// Remote's name, while this machine's carries nothing.
-pub(super) fn settled(drawing: &Drawing<'_>, row_: &PresentedSession<'_>, kit: &Kit) -> El {
+pub(super) fn settled(drawing: &Drawing<'_>, row_: &ListedSession, kit: &Kit) -> El {
     let said = Said::of(drawing, row_, false);
     let mut built = row()
         .w_full()

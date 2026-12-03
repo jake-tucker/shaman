@@ -1,6 +1,6 @@
 //! Headless tests for opening a Subagent's Session, the band trail, the Subagent bar, stopping a working Subagent
-//! from the Aside, bar, and Subagent Picker, Subagent Interventions, Sidekick `"Sessions"` trees and Subsessions, and
-//! Aside unified-list keyboard navigation (issue #879).
+//! from the Aside, bar, and Subagent Picker, Subagent Interventions, a Sidekick's Subagents, and Aside unified-list
+//! keyboard navigation (issue #879).
 
 use rune::{Key, KeyEvent, Mods, Runtime};
 use shaman_client_model::entrance::ClientTransition;
@@ -718,35 +718,23 @@ fn subagent_intervention_marks_aside_and_transcript_row_and_presents_in_bars_pla
     assert_eq!(rt.state.model.open().route(), Some(&f.scout_ref));
 }
 
+/// A Sidekick's Session presents its Subagents as any Session does: the Aside is headed `"Subagents"` and lists only
+/// the Subagents it spawned, the Subagent Picker offers only those, and a Session it began is listed in the Sidebar as a
+/// row of its own (whatever `sidekick.hideSubsessions` says) and opens under no `"begun by …"`, with a tree of its own.
 #[test]
-fn sidekick_tree_sessions_subsession_acted_on_and_picker() {
+fn a_sidekicks_session_presents_its_subagents_as_any_session_does() {
     let now = SessionTimestamp(crate::testing::NOW);
     let sidekick = fixtures::session();
     let subagent = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
-    let local_subsession = fixtures::subsession(sidekick.id, "Sidekick");
-    let remote_subsession = fixtures::session();
+    let began = fixtures::subsession(sidekick.id, "Sidekick");
     let acted_on = fixtures::session();
-    let unanswered_session = fixtures::session();
 
     let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
     let subagent_ref = SessionReference::new(Outlook::Local, subagent.id);
-    let local_subsession_ref = SessionReference::new(Outlook::Local, local_subsession.id);
-    let remote_subsession_ref =
-        SessionReference::new(Outlook::Remote("studio".to_owned()), remote_subsession.id);
+    let began_ref = SessionReference::new(Outlook::Local, began.id);
     let acted_on_ref = SessionReference::new(Outlook::Local, acted_on.id);
-    let unanswered_ref =
-        SessionReference::new(Outlook::Remote("laptop".to_owned()), unanswered_session.id);
 
-    let mut unanswered_entry = fixtures::tree_session(
-        unanswered_session.id,
-        Some("laptop"),
-        "Build macOS bundle",
-        true,
-        None,
-        false,
-    );
-    unanswered_entry.unanswered = true;
-
+    // A Server may still name the Sessions a Sidekick began or acted on beneath its tree; no Client presents them.
     let tree = SubagentTreeSnapshot {
         revision: SubagentTreeRevision::INITIAL,
         top_level: fixtures::tree_top_level(
@@ -767,7 +755,7 @@ fn sidekick_tree_sessions_subsession_acted_on_and_picker() {
         )],
         sessions: vec![
             fixtures::tree_session(
-                local_subsession.id,
+                began.id,
                 None,
                 "Refactor client tree",
                 true,
@@ -775,22 +763,13 @@ fn sidekick_tree_sessions_subsession_acted_on_and_picker() {
                 false,
             ),
             fixtures::tree_session(
-                remote_subsession.id,
-                Some("studio"),
-                "Fix Windows focus",
-                true,
-                Some(ActivityStatus::Active),
-                true,
-            ),
-            fixtures::tree_session(
                 acted_on.id,
                 None,
                 "Triage flaky test",
                 false,
-                Some(ActivityStatus::Completed),
+                Some(ActivityStatus::Active),
                 false,
             ),
-            unanswered_entry,
         ],
     };
 
@@ -801,7 +780,7 @@ fn sidekick_tree_sessions_subsession_acted_on_and_picker() {
             now,
         ),
         fixtures::standing(
-            fixtures::listed_at(&local_subsession, "Refactor client tree", now),
+            fixtures::listed_at(&began, "Refactor client tree", now),
             SessionStanding::Working,
             now,
         ),
@@ -812,109 +791,53 @@ fn sidekick_tree_sessions_subsession_acted_on_and_picker() {
     sidekick_snap.session.working_since = Some(SessionTimestamp(now.0.saturating_sub(15_000)));
     fixtures::still_working(&mut sidekick_snap);
 
-    let (mut rt, mut replies) = attach_window(
-        listed,
-        sidekick_snap,
-        Some((sidekick_ref.clone(), tree.clone())),
-    );
-    rt.update(|w, _| {
-        fixtures::remotes(
-            w,
-            vec![
-                fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
-                fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Unavailable),
-            ],
-        );
-    });
-    rt.frame(0.0);
+    let (mut rt, mut replies) =
+        attach_window(listed, sidekick_snap, Some((sidekick_ref.clone(), tree)));
 
-    // Sidekick tree's Section reads "Sessions".
-    assert_eq!(text_of(&rt, "aside-subagents-header"), "Sessions");
-
-    // Unanswered Remote Session says "not answering" and takes no press.
-    let unanswered_text = text_of(&rt, &aside::entry_key(&unanswered_ref));
+    assert_eq!(text_of(&rt, "aside-subagents-header"), "Subagents");
+    assert!(find(&rt, &aside::entry_key(&subagent_ref)).is_some());
     assert!(
-        unanswered_text.contains("not answering"),
-        "unanswered entry: {unanswered_text:?}"
-    );
-    press(&mut rt, &aside::entry_key(&unanswered_ref));
-    assert_eq!(
-        rt.state.model.open().route(),
-        Some(&sidekick_ref),
-        "unanswered Remote entry takes no press"
+        find(&rt, &aside::entry_key(&began_ref)).is_none()
+            && find(&rt, &aside::entry_key(&acted_on_ref)).is_none(),
+        "the sessions it began or acted on have no entry beneath it"
     );
 
-    // Subagent Picker in a Sidekick's Session lists working Subagents AND working Sidekick Sessions.
     press(&mut rt, WORKING_INDICATOR_SUBAGENTS);
     assert!(rt.state.model.subagent_picker().is_open());
-    assert!(find(&rt, &picker_row_key(&subagent_ref)).is_some());
-    assert!(find(&rt, &picker_row_key(&local_subsession_ref)).is_some());
-    assert!(find(&rt, &picker_row_key(&remote_subsession_ref)).is_some());
-    assert!(
-        find(&rt, &picker_row_key(&acted_on_ref)).is_none(),
-        "settled Session is not in picker"
-    );
-    assert!(
-        find(&rt, &picker_row_key(&unanswered_ref)).is_none(),
-        "unanswered Session is not in picker"
-    );
-
-    // Stopping a working Sidekick Session from the picker sends InterruptSession immediately.
-    press(&mut rt, &picker_stop_key(&local_subsession_ref));
-    assert_eq!(interrupts(&mut replies), vec![local_subsession_ref.clone()]);
-
-    // Open the Subsession from the picker: opens with a composer, under a band saying "begun by Sidekick",
-    // keeping Sidekick filled in the Sidebar and keeping the Sidekick's "Sessions" tree in the Aside.
-    press(&mut rt, &picker_row_key(&local_subsession_ref));
     assert_eq!(
-        attach_requests(&mut replies),
-        vec![(local_subsession_ref.clone(), true)],
-        "Subsession opens via ViewAndAttach"
+        element(&rt, SUBAGENT_PICKER_KEY).label.as_deref(),
+        Some("Subagents")
     );
-    let mut subsession_snap = fixtures::snapshot(&local_subsession, "Refactor client tree");
-    fixtures::still_working(&mut subsession_snap);
-    hand_attached(&mut rt, local_subsession_ref.clone(), subsession_snap);
-
+    assert!(find(&rt, &picker_row_key(&subagent_ref)).is_some());
     assert!(
-        find(&rt, "composer").is_some(),
-        "Subsession opens with a composer"
+        find(&rt, &picker_row_key(&began_ref)).is_none()
+            && find(&rt, &picker_row_key(&acted_on_ref)).is_none(),
+        "only its own working subagents are the picker's to offer"
     );
-    assert!(find(&rt, SUBAGENT_BAR_KEY).is_none());
-    assert_eq!(text_of(&rt, "band-title"), "Refactor client tree");
-    assert_eq!(text_of(&rt, "band-begun-by"), "begun by Sidekick");
-    assert_eq!(text_of(&rt, "aside-subagents-header"), "Sessions");
-    // Sidebar keeps Sidekick's row filled (and hides Subsession by default).
-    assert!(find(&rt, &sessions::key_of(&local_subsession_ref)).is_none());
-    assert_ne!(
-        element(&rt, &sessions::key_of(&sidekick_ref)).fill,
-        element(&rt, &sessions::key_of(&acted_on_ref)).fill,
-    );
+    send_key(&mut rt, Key::Escape, BARE);
+    assert!(!rt.state.model.subagent_picker().is_open());
 
-    // Clicking "begun by Sidekick" returns to Sidekick.
-    press(&mut rt, "band-begun-by");
-    assert_eq!(rt.state.model.open().route(), Some(&sidekick_ref));
-    let mut sidekick_snap2 = fixtures::snapshot(&sidekick, "Sidekick");
-    fixtures::still_working(&mut sidekick_snap2);
-    hand_attached(&mut rt, sidekick_ref.clone(), sidekick_snap2);
+    // The Session it began stands in the Sidebar as a row of its own, though the Settings say to hide it.
+    assert!(rt.state.model.settings().sidekick.hide_subsessions);
+    assert!(find(&rt, &sessions::key_of(&began_ref)).is_some());
+
+    // Opened, it heads a tree of its own, under no "begun by …".
+    press(&mut rt, &sessions::key_of(&began_ref));
     let _ = asked(&mut replies);
-
-    // Opening a Session the Sidekick only acted on (`subsession: false`) opens AS ITSELF:
-    // no "begun by …", fills its own Sidebar row, and asks for its own tree.
-    press(&mut rt, &aside::entry_key(&acted_on_ref));
-    let acted_on_snap = fixtures::snapshot(&acted_on, "Triage flaky test");
-    hand_attached(&mut rt, acted_on_ref.clone(), acted_on_snap);
-
+    let mut began_snap = fixtures::snapshot(&began, "Refactor client tree");
+    fixtures::still_working(&mut began_snap);
+    hand_attached(&mut rt, began_ref.clone(), began_snap);
+    assert_eq!(text_of(&rt, "band-title"), "Refactor client tree");
     assert!(find(&rt, "band-begun-by").is_none());
-    assert!(find(&rt, "composer").is_some());
     assert_eq!(
         rt.state.model.subagent_tree_request(),
-        Some(acted_on_ref.clone()),
-        "acted-on Session asks for its own tree rather than staying in the Sidekick's"
+        Some(began_ref.clone()),
+        "it asks for its own tree rather than standing in its sidekick's"
     );
     assert_ne!(
-        element(&rt, &sessions::key_of(&acted_on_ref)).fill,
+        element(&rt, &sessions::key_of(&began_ref)).fill,
         element(&rt, &sessions::key_of(&sidekick_ref)).fill,
-        "acted-on Session fills its own Sidebar row"
+        "its own sidebar row is filled, not its sidekick's"
     );
 }
 
@@ -1006,7 +929,6 @@ fn subagent_debug_scenes_draw_cleanly() {
         "subagent-intervention",
         "subagent-picker",
         "sidekick-subagent-picker",
-        "sidekick-subsession",
     ] {
         let mut rt = opened().rt;
         pose(&mut rt, scene);
@@ -1170,91 +1092,6 @@ fn aside_return_and_x_seed_focus_when_entered_directly() {
     assert!(rt.state.aside_focused);
     assert!(!rt.state.composer.focused);
     assert_eq!(interrupts(&mut replies), vec![f.scout_ref.clone()]);
-}
-
-#[test]
-fn sidekick_aside_keeps_needs_intervention_on_local_entry_when_remote_subsession_is_unreachable() {
-    let now = SessionTimestamp(crate::testing::NOW);
-    let sidekick = fixtures::session();
-    let local_sub = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
-    let remote_subsession = fixtures::session();
-    let studio = Outlook::Remote("studio".to_owned());
-
-    let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
-    let local_sub_ref = SessionReference::new(Outlook::Local, local_sub.id);
-    let remote_subsession_ref = SessionReference::new(studio.clone(), remote_subsession.id);
-
-    let mut local_entry = fixtures::tree_entry(
-        local_sub.id,
-        sidekick.id,
-        0,
-        "Scout",
-        "Check local status",
-        ActivityStatus::Active,
-        Some("claude-sonnet-4-6"),
-    );
-    local_entry.needs_intervention = true;
-    local_entry.waiting = Waiting {
-        approvals: 0,
-        questionnaires: 1,
-    };
-
-    let tree = SubagentTreeSnapshot {
-        revision: SubagentTreeRevision::INITIAL,
-        top_level: fixtures::tree_top_level(
-            &sidekick,
-            "Sidekick",
-            true,
-            Some("claude"),
-            Some(ActivityStatus::Active),
-        ),
-        subagents: vec![local_entry],
-        sessions: vec![fixtures::tree_session(
-            remote_subsession.id,
-            Some("studio"),
-            "Remote task",
-            true,
-            Some(ActivityStatus::Active),
-            true,
-        )],
-    };
-
-    let listed = vec![fixtures::listed_at(&sidekick, "Sidekick", now)];
-    let mut sidekick_snap = fixtures::snapshot(&sidekick, "Sidekick");
-    fixtures::still_working(&mut sidekick_snap);
-
-    let (mut rt, _replies) = attach_window(listed, sidekick_snap, Some((sidekick_ref, tree)));
-    rt.update(|w, _| {
-        fixtures::remotes(
-            w,
-            vec![fixtures::remote(
-                "studio",
-                "aa",
-                shaman_protocol::RemoteStatus::Available,
-            )],
-        );
-    });
-    rt.frame(0.0);
-
-    // Open the Remote Subsession on `studio`, then mark `studio` Unreachable.
-    press(&mut rt, &aside::entry_key(&remote_subsession_ref));
-    let remote_snap = fixtures::snapshot(&remote_subsession, "Remote task");
-    hand_attached(&mut rt, remote_subsession_ref.clone(), remote_snap);
-    rt.update(|w, _| {
-        fixtures::mark_unreachable(w, studio.clone());
-    });
-    rt.frame(0.0);
-
-    // The Remote Subsession's own Intervention notice is held, while the reachable Local Subagent still shows it.
-    assert!(
-        find(&rt, &aside::intervention_key(&remote_subsession_ref)).is_none(),
-        "unreachable Remote entry withholds what waits in it"
-    );
-    assert_eq!(
-        text_of(&rt, &aside::intervention_key(&local_sub_ref)),
-        "Needs an answer",
-        "reachable Local entry still says what waits in it when Remote Subsession is unreachable"
-    );
 }
 
 #[test]

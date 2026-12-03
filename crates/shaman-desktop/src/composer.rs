@@ -45,7 +45,7 @@ use rune_kit::{
 };
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::entrance::{ClientEvent, ReaderAct};
-use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface, Moment};
+use shaman_client_model::keys::{ComposerAct, ComposerMode, FocusedSurface};
 use shaman_client_model::model_picker::{FROM_NEXT_TURN, PostureStatus};
 use shaman_client_runtime::owed;
 use shaman_protocol::PromptDelivery;
@@ -355,7 +355,7 @@ fn line(window: &Window, kit: &Kit) -> El {
     // stands for; otherwise the model's own line, or the warning standing over a draft its Provider can't take.
     let said = window
         .model
-        .interrupt_armed_said(STOP_KEY, window.model.sessions_beneath_working())
+        .interrupt_armed_said(STOP_KEY)
         .or_else(|| window.model.interrupt_requested_said())
         .or_else(|| {
             window
@@ -627,9 +627,7 @@ fn agent_reading(window: &Window, kit: &Kit) -> El {
 /// work and Send where none is, disabled where the model would send nothing, as while the Session in view is on its way
 /// or failed to open. A press leaves the keys where they were.
 fn button(window: &Window, kit: &Kit) -> El {
-    let reading = window
-        .model
-        .composer_button(window.model.sessions_beneath_working());
+    let reading = window.model.composer_button();
     let button = match reading.act {
         ComposerAct::Stop { armed } => {
             let keys = if armed { STOP_ARMED } else { STOP_KEY }.to_owned();
@@ -862,10 +860,7 @@ pub(crate) fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     }
     window.armed = None;
     // The composer's mode alone, settled at the lapse the model named; nothing else a tick moves.
-    window.model.settle_composer_mode(Moment {
-        now: lapses_at,
-        ..window.window_moment()
-    });
+    window.model.settle_composer_mode(lapses_at);
     true
 }
 
@@ -882,7 +877,7 @@ impl Window {
     /// Esc: the interrupt's first press arms it, where there is anything to stop, and its second carries it out.
     /// Arms an interrupt of a working Turn, or carries it out on the second press, or disarms if nothing is working.
     pub(crate) fn interrupt(&mut self) {
-        let now = self.window_moment();
+        let now = Instant::now();
         let act = if self.model.interrupt_armed() {
             ReaderAct::ConfirmInterrupt(now)
         } else {
@@ -896,7 +891,7 @@ impl Window {
     /// Stop, pressed: the interrupt armed where it is not, and carried out, as Esc twice would.
     fn stop(&mut self) {
         if !self.model.interrupt_armed() {
-            let now = self.window_moment();
+            let now = Instant::now();
             self.apply(ClientEvent::Reader(ReaderAct::RequestInterrupt(now)));
         }
         self.interrupt();

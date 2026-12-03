@@ -1,10 +1,10 @@
-//! Subagent tree, Subagent bar, Subagent Picker, band trail / `begun by`,
-//! Sidebar highlight, and Aside unified-list focus readings on [`ClientModel`].
+//! Subagent tree, Subagent bar, Subagent Picker, band trail, Sidebar
+//! highlight, and Aside unified-list focus readings on [`ClientModel`].
 
 use std::time::Instant;
 
 use shaman_protocol::{
-    Activity, ActivityStatus, Author, Outlook, ProviderId, SessionReference, SessionSnapshot,
+    Activity, ActivityStatus, Outlook, ProviderId, SessionReference, SessionSnapshot,
     SubagentTreeEntry, TurnStatus, Waiting,
 };
 
@@ -16,7 +16,7 @@ use crate::{
         AsideFocusState, SubagentBarReading, SubagentBarStanding, SubagentPicker,
         SubagentPickerRow, SubagentPickerRowKind, working_subagents,
     },
-    subagent_tree::{BegunByReading, SubagentTreeFollow, TrailCrumb, TreeNode},
+    subagent_tree::{SubagentTreeFollow, TrailCrumb},
     working::model_named,
 };
 
@@ -91,31 +91,15 @@ impl ClientModel {
     }
 
     /// The Session whose Sidebar row should carry the open-Session highlight:
-    /// the top-level Session heading the open Subagent's tree, or — for a
-    /// Subsession (or Subagent of a Subsession) — the heading Session (which
-    /// its Sidekick's row stands for while Subsessions are hidden, falling back
-    /// to the Sidekick itself when the Subsession is not listed).
+    /// the top-level Session heading the open Subagent's tree, or the open
+    /// Session's own where it heads one.
     pub fn sidebar_highlight(&self) -> Option<SessionReference> {
         let open = self.open.route()?;
-        if let Some(tree) = self.subagent_tree.tree_for(open)
-            && let Some(heading) = tree.heading(open)
-        {
-            if heading != tree.top_level_reference()
-                && (self.sidebar.hides_subsessions()
-                    || self.sidebar.listed_session(&heading).is_none())
-            {
-                return Some(tree.top_level_reference());
-            }
-            return Some(heading);
+        if let Some(tree) = self.subagent_tree.tree_for(open) {
+            return Some(tree.top_level_reference());
         }
         if let Some(parent) = self.open_subagent_parent() {
             return Some(parent);
-        }
-        if self.sidebar.hides_subsessions()
-            && let Some(snapshot) = self.open.snapshot()
-            && let Some(Author::Sidekick { session_id, .. }) = snapshot.session.begun_by.as_ref()
-        {
-            return Some(SessionReference::new(open.origin.clone(), *session_id));
         }
         Some(open.clone())
     }
@@ -167,54 +151,8 @@ impl ClientModel {
         }]
     }
 
-    /// What the band says beside a Subsession's Title about the Sidekick that
-    /// began it (`begun by …`). None for a Subagent's Session, a normal
-    /// Session, or a Session a Sidekick only acted on.
-    pub fn band_begun_by(&self) -> Option<BegunByReading> {
-        let open = self.open.reference()?;
-        let snapshot = self.open.snapshot()?;
-        if snapshot.session.is_subagent() {
-            return None;
-        }
-        if let Some(tree) = self.subagent_tree.tree_for(open)
-            && let Some(crumb) = tree.begun_by_for(open)
-        {
-            return Some(if self.has_departed(&crumb.reference) {
-                BegunByReading::LabelOnly(crumb.title)
-            } else {
-                BegunByReading::Clickable(crumb)
-            });
-        }
-        match snapshot.session.begun_by.as_ref()? {
-            Author::Sidekick { session_id, title } => {
-                let reference = SessionReference::new(open.origin.clone(), *session_id);
-                let title = one_spaced(title);
-                let title = if title.is_empty() {
-                    "Sidekick".to_owned()
-                } else {
-                    title
-                };
-                Some(if self.has_departed(&reference) {
-                    BegunByReading::LabelOnly(title)
-                } else {
-                    BegunByReading::Clickable(TrailCrumb { reference, title })
-                })
-            }
-            Author::PeerSidekick { peer, .. } => {
-                let peer = one_spaced(peer);
-                let label = if peer.is_empty() {
-                    "a sidekick on a remote".to_owned()
-                } else {
-                    format!("a sidekick on {peer}")
-                };
-                Some(BegunByReading::LabelOnly(label))
-            }
-            Author::Unknown => None,
-        }
-    }
-
     /// What stands in the composer's place while a Subagent's Session is open;
-    /// `None` for top-level Sessions, Subsessions, or while nothing is loaded.
+    /// `None` for top-level Sessions, or while nothing is loaded.
     pub fn subagent_bar(&self) -> Option<SubagentBarReading> {
         let open = self.open.reference()?;
         let snapshot = self.open.snapshot()?;
@@ -311,25 +249,15 @@ impl ClientModel {
             name,
             model,
             standing,
-            has_working_subagents: self.has_working_subagents_for_picker(),
+            has_working_subagents: self.has_subagents_to_browse(),
             can_stop,
             stop_disabled,
             parent,
         })
     }
 
-    /// Whether any working Sessions a Sidekick has a hand in stand beneath the
-    /// open Session.
-    pub fn sessions_beneath_working(&self) -> bool {
-        self.open
-            .route()
-            .is_some_and(|open| !self.subagent_tree.working_sessions_beneath(open).is_empty())
-    }
-
-    /// The working entries the Subagent Picker lists over the open Session,
-    /// preserving the tree they spawned in. Includes working Subagents at any
-    /// depth beneath the open Session and, in a Sidekick's own Session, the
-    /// working Sessions the Sidekick has a hand in.
+    /// The working Subagents the Subagent Picker lists over the open Session,
+    /// at any depth beneath it, preserving the tree they spawned in.
     pub fn subagent_picker_rows(&self) -> Vec<SubagentPickerRow> {
         let Some(open) = self.open.reference() else {
             return Vec::new();
@@ -351,69 +279,31 @@ impl ClientModel {
                         );
                         let stoppable = offers_stop && !unreachable;
                         let stop_disabled = offers_stop && unreachable;
-                        let kind = match item.node {
-                            TreeNode::Subagent(entry) => {
-                                // What the tree says waits, where it says
-                                // the kind; else what the open Session knows
-                                // of its Subagents' Interventions; else that
-                                // something waits, if the tree says so.
-                                let said = entry.waits();
-                                let known = (!self.interventions_are_held()
-                                    && item.reference.origin == open.origin)
-                                    .then_some(snapshot)
-                                    .flatten()
-                                    .map(|s| s.waiting_in_subagent(entry.session_id))
-                                    .filter(|known| !known.is_empty());
-                                let waiting = match (said, known) {
-                                    (Some(said), _) if !said.is_empty() => Some(said),
-                                    (_, Some(known)) => Some(known),
-                                    (said, None) => said,
-                                }
-                                .filter(|_| !unreachable);
-                                SubagentPickerRowKind::Subagent {
-                                    name: entry.name.clone(),
-                                    title: entry.title.clone(),
-                                    model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
-                                    waiting,
-                                    stoppable,
-                                    stop_disabled,
-                                }
-                            }
-                            TreeNode::Session(session) => {
-                                let workspace_name =
-                                    if session.workspace_path.as_os_str().is_empty() {
-                                        String::new()
-                                    } else {
-                                        self.checkouts_and_paths.workspace_name(
-                                            &item.reference.origin,
-                                            &session.workspace_path,
-                                        )
-                                    };
-                                let workspace_icon = session
-                                    .workspace_icon
-                                    .as_deref()
-                                    .and_then(shaman_icons::glyph)
-                                    .unwrap_or(shaman_icons::FOLDER);
-                                SubagentPickerRowKind::Session {
-                                    title: session.title.clone(),
-                                    remote: item
-                                        .reference
-                                        .origin
-                                        .remote_name()
-                                        .map(ToOwned::to_owned),
-                                    workspace_name,
-                                    workspace_icon,
-                                    provider: session.provider.clone(),
-                                    model: session
-                                        .model
-                                        .as_ref()
-                                        .map(|m| model_named(m).to_owned()),
-                                    waiting: session.waits().filter(|_| !unreachable),
-                                    subsession: session.subsession,
-                                    stoppable,
-                                    stop_disabled,
-                                }
-                            }
+                        let entry = item.node;
+                        // What the tree says waits, where it says the kind;
+                        // else what the open Session knows of its Subagents'
+                        // Interventions; else that something waits, if the
+                        // tree says so.
+                        let said = entry.waits();
+                        let known = (!self.interventions_are_held()
+                            && item.reference.origin == open.origin)
+                            .then_some(snapshot)
+                            .flatten()
+                            .map(|s| s.waiting_in_subagent(entry.session_id))
+                            .filter(|known| !known.is_empty());
+                        let waiting = match (said, known) {
+                            (Some(said), _) if !said.is_empty() => Some(said),
+                            (_, Some(known)) => Some(known),
+                            (said, None) => said,
+                        }
+                        .filter(|_| !unreachable);
+                        let kind = SubagentPickerRowKind::Subagent {
+                            name: entry.name.clone(),
+                            title: entry.title.clone(),
+                            model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
+                            waiting,
+                            stoppable,
+                            stop_disabled,
                         };
                         SubagentPickerRow {
                             session: item.reference,
@@ -472,9 +362,10 @@ impl ClientModel {
             .collect()
     }
 
-    /// Whether there is at least one working Subagent (or working Sidekick
-    /// Session) beneath the open Session for the Subagent Picker to browse.
-    pub fn has_working_subagents_for_picker(&self) -> bool {
+    /// Whether the Subagent Picker has a row to browse: a working Subagent at
+    /// any depth beneath the open Session, as [`Self::subagent_picker_rows`]
+    /// lists them.
+    pub fn has_subagents_to_browse(&self) -> bool {
         !self.subagent_picker_rows().is_empty()
     }
 
@@ -518,8 +409,8 @@ impl ClientModel {
         self.subagent_picker.reconcile(&working);
     }
 
-    /// Whether `target` (a working Subagent or working Sidekick Session) can
-    /// be stopped from the Aside or picker right now.
+    /// Whether `target`, a working Subagent, can be stopped from the Aside or
+    /// picker right now.
     pub fn can_stop_entry(&self, target: &SessionReference) -> bool {
         if self.connection.is_unreachable(&target.origin) {
             return false;
@@ -551,7 +442,7 @@ impl ClientModel {
 
     /// Whether `target` is a Subagent entry in the currently followed tree or
     /// spawned directly by the open Session's Transcript (as opposed to a
-    /// top-level Session or Subsession).
+    /// top-level Session).
     pub fn is_subagent_in_tree(&self, target: &SessionReference) -> bool {
         if self
             .open
@@ -573,15 +464,6 @@ impl ClientModel {
                     )
                 })
             })
-    }
-
-    /// Where `target` on a Remote is known to work according to the Sidekick's
-    /// followed tree, if any.
-    pub fn remote_tree_entry_workspace(
-        &self,
-        target: &SessionReference,
-    ) -> Option<Option<&std::path::Path>> {
-        self.subagent_tree.remote_entry_workspace(target)
     }
 
     /// Whether `origin` is a Remote currently answering (not Unreachable).
@@ -626,23 +508,15 @@ mod tests {
         ActivityStatus, ExecutionDirectory, ModelAvailability, Outlook, ProviderId, Remote,
         RemoteStatus, Session, SessionId, SessionReference, SessionRevision, SessionSnapshot,
         SessionStatus, SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision,
-        SubagentTreeSession, SubagentTreeSnapshot, SubagentTreeTopLevel, Workspace,
+        SubagentTreeSnapshot, SubagentTreeTopLevel, Workspace,
     };
 
     use crate::{
         client::ClientModel,
         entrance::{ClientEvent, ReaderAct},
         events::{ManagedEvent, SubagentTreeEvent},
-        keys::Moment,
         subagent_picker::AsideItemKey,
     };
-
-    fn moment() -> Moment {
-        Moment {
-            now: Instant::now(),
-            sessions_beneath_working: false,
-        }
-    }
 
     fn blank_snapshot(session_id: SessionId, title: &str) -> SessionSnapshot {
         SessionSnapshot {
@@ -702,7 +576,7 @@ mod tests {
                 status: RemoteStatus::Available,
                 icon: None,
             }])),
-            moment: moment(),
+            moment: Instant::now(),
         });
 
         // Case 1: Remote's own tree, picker, and aside_focus are purged when `studio` is removed.
@@ -713,11 +587,11 @@ mod tests {
         let child_ref = SessionReference::new(studio.clone(), child_id);
         let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
             top_ref.clone(),
-            moment(),
+            Instant::now(),
         )));
         let _ = model.apply(ClientEvent::SessionAttached {
             snapshot: Box::new(blank_snapshot(top_id, "Studio work")),
-            moment: moment(),
+            moment: Instant::now(),
         });
         let _ = model.apply(ClientEvent::SubagentTree {
             through: top_ref.clone(),
@@ -771,94 +645,11 @@ mod tests {
         // Remove `studio`.
         let _ = model.apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(Vec::new())),
-            moment: moment(),
+            moment: Instant::now(),
         });
         assert!(model.subagent_tree().tree_for(&top_ref).is_none());
         assert!(!model.subagent_picker().is_open());
         assert!(model.aside_focus().focused().is_none());
         assert!(model.subagent_tree().catalog_origins().is_empty());
-
-        // Case 2: Re-pair `studio`, open a Local Sidekick tree holding a `studio` Subsession,
-        // then remove `studio` -> `studio` entry and `catalog_origins()` are purged.
-        let _ = model.apply(ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Remotes(vec![Remote {
-                name: "studio".to_owned(),
-                fingerprint: "fp-studio".to_owned(),
-                ways: Vec::new(),
-                status: RemoteStatus::Available,
-                icon: None,
-            }])),
-            moment: moment(),
-        });
-        let sidekick_id = SessionId::new();
-        let remote_sub_id = SessionId::new();
-        let sidekick_ref = SessionReference::new(Outlook::Local, sidekick_id);
-        let remote_sub_ref = SessionReference::new(studio.clone(), remote_sub_id);
-        let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
-            sidekick_ref.clone(),
-            moment(),
-        )));
-        let _ = model.apply(ClientEvent::SessionAttached {
-            snapshot: Box::new(blank_snapshot(sidekick_id, "Sidekick")),
-            moment: moment(),
-        });
-        let _ = model.apply(ClientEvent::SubagentTree {
-            through: sidekick_ref.clone(),
-            event: SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
-                revision: SubagentTreeRevision::INITIAL,
-                top_level: SubagentTreeTopLevel {
-                    session_id: sidekick_id,
-                    title: "Sidekick".to_owned(),
-                    title_pending: false,
-                    working_since: Some(SessionTimestamp(1_000)),
-                    monitoring_since: None,
-                    status: Some(ActivityStatus::Active),
-                    worked_ms: None,
-                    own_working_since: Some(SessionTimestamp(1_000)),
-                    needs_intervention: false,
-                    waiting: Default::default(),
-                    sidekick: true,
-                    workspace_path: PathBuf::from("."),
-                    workspace_icon: None,
-                    provider: Some(ProviderId::new("claude")),
-                    model: None,
-                },
-                subagents: Vec::new(),
-                sessions: vec![SubagentTreeSession {
-                    session_id: remote_sub_id,
-                    origin: Some("studio".to_owned()),
-                    origin_fingerprint: Some("fp-studio".to_owned()),
-                    unanswered: false,
-                    unconfirmed: false,
-                    subagents_unshown: false,
-                    title: "Remote work".to_owned(),
-                    subsession: true,
-                    workspace_path: PathBuf::from("."),
-                    workspace_icon: None,
-                    provider: Some(ProviderId::new("claude")),
-                    model: None,
-                    status: Some(ActivityStatus::Active),
-                    worked_ms: None,
-                    working_since: Some(SessionTimestamp(1_000)),
-                    monitoring_since: None,
-                    needs_intervention: false,
-                    waiting: Default::default(),
-                    acted_at: SessionTimestamp(1_000),
-                }],
-            }),
-        });
-        assert!(model.subagent_tree().catalog_origins().contains(&studio));
-        assert!(model.open_subagent_picker());
-        model
-            .aside_focus_mut()
-            .seed(&[AsideItemKey::Session(remote_sub_ref)], None);
-
-        let _ = model.apply(ClientEvent::Lifecycle {
-            event: Box::new(ManagedEvent::Remotes(Vec::new())),
-            moment: moment(),
-        });
-        assert!(!model.subagent_tree().catalog_origins().contains(&studio));
-        assert!(!model.subagent_picker().is_open());
-        assert!(model.aside_focus().focused().is_none());
     }
 }

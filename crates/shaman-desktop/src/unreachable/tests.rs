@@ -117,7 +117,7 @@ fn mark_recovering(
         let _ = w.apply(ClientEvent::Catalog {
             origin: origin.clone(),
             event: Box::new(ManagedEvent::Recovering(status)),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
         if past_grace {
             w.model.present_recovery_now(&origin);
@@ -133,7 +133,7 @@ fn mark_recovered(rt: &mut Runtime<Window>, origin: &Outlook) {
         let _ = w.apply(ClientEvent::Catalog {
             origin: origin.clone(),
             event: Box::new(ManagedEvent::RemoteRecovered),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
     });
     settle(rt);
@@ -894,7 +894,7 @@ fn turning_outlook_to_already_unreachable_remote_defers_resolution_until_recover
                     retry_in: Duration::from_millis(50),
                     unreachable: None,
                 })),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
         }
     });
@@ -1000,7 +1000,7 @@ fn unheld_remote_session_reads_opens_when_it_answers_and_reattaches_on_recovery(
             let applied = w.apply(ClientEvent::Catalog {
                 origin: remote,
                 event: Box::new(ManagedEvent::RemoteRecovered),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
             w.reply(shaman_client_runtime::owed::owed(applied));
         }
@@ -1066,7 +1066,7 @@ fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
             let applied = w.apply(ClientEvent::Catalog {
                 origin: remote,
                 event: Box::new(ManagedEvent::RemoteRecovered),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
             w.reply(shaman_client_runtime::owed::owed(applied));
         }
@@ -1090,7 +1090,7 @@ fn provisional_session_caught_on_its_way_keeps_row_and_asks_again_once() {
             let applied = w.apply(ClientEvent::Catalog {
                 origin: remote,
                 event: Box::new(ManagedEvent::RemoteRecovered),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
             w.reply(shaman_client_runtime::owed::owed(applied));
         }

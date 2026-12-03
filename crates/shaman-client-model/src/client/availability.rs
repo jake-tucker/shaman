@@ -57,9 +57,7 @@ pub const CANNOT_MOVE: &str =
 /// What a Client supplies beside [`ClientModel`] when asking whether a listed
 /// Semantic Command can act: the few facts that live in the Client's own half
 /// (which Client is asking, the cached Model descriptor for reasoning effort,
-/// whether the open Session
-/// stands in its Server's Sidekick Workspace, and whether a Sidekick's Session
-/// lists working Sessions beneath it).
+/// and whether the open Session stands in its Server's Sidekick Workspace).
 #[derive(Clone, Debug)]
 pub struct AvailabilityContext<'a> {
     /// Which kind of Client is asking.
@@ -67,9 +65,6 @@ pub struct AvailabilityContext<'a> {
     /// Whether the open Session stands in its Server's Sidekick Workspace,
     /// which makes it a Sidekick's (one that never Moves).
     pub in_sidekick_workspace: bool,
-    /// Whether the Client lists working Sessions beneath the open Sidekick's
-    /// Session (in the Aside).
-    pub sessions_beneath_working: bool,
     /// The Model descriptor for the current Agent Selection, where the Client
     /// has cached it from the Model catalog.
     pub current_model: Option<&'a ModelDescriptor>,
@@ -87,7 +82,6 @@ impl<'a> AvailabilityContext<'a> {
         Self {
             client,
             in_sidekick_workspace: false,
-            sessions_beneath_working: false,
             current_model: None,
         }
     }
@@ -141,12 +135,6 @@ impl ClientModel {
     /// Questionnaire) that is not held by an Unreachable Remote.
     pub fn has_pending_intervention(&self) -> bool {
         !self.pending_approvals().is_empty() || self.has_pending_questionnaire()
-    }
-
-    /// Whether the open Session has any working Subagent (or, for a Sidekick's
-    /// Session, any working Session listed beneath it).
-    pub fn has_working_subagents(&self, sessions_beneath_working: bool) -> bool {
-        self.subagents_working(sessions_beneath_working)
     }
 
     /// Why the open Session's Provider, as its Origin's catalog declares it,
@@ -447,7 +435,7 @@ impl ClientModel {
                 }
             }
             SemanticCommandId::SubagentBrowse => {
-                if !self.has_working_subagents(ctx.sessions_beneath_working) {
+                if !self.has_subagents_to_browse() {
                     CommandAvailability::Unavailable("No subagents are working".to_owned())
                 } else {
                     CommandAvailability::Available

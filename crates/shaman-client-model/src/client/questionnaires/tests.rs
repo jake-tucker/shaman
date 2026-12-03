@@ -14,20 +14,13 @@ use crate::{
     client::ClientModel,
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::{ManagedEvent, SessionEvent},
-    keys::{KeySurface, Moment},
+    keys::KeySurface,
     questionnaire::{self, QuestionText},
     transcript::{FoldStep, Opening},
 };
 
 fn workspace() -> PathBuf {
     std::env::temp_dir().join("shaman-model-questionnaire-tests")
-}
-
-fn moment(at: Instant) -> Moment {
-    Moment {
-        now: at,
-        sessions_beneath_working: false,
-    }
 }
 
 fn choice(id: &str, label: &str, recommended: bool) -> QuestionChoice {
@@ -224,13 +217,13 @@ fn open_model(snapshot: SessionSnapshot, at: Instant) -> (ClientModel, SessionRe
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
-            moment(at),
+            at,
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: moment(at),
+            moment: at,
         })
         .unwrap();
     (model, reference)
@@ -565,7 +558,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
                 status: RemoteStatus::Available,
                 icon: None,
             }])),
-            moment: moment(t0),
+            moment: t0,
         })
         .unwrap();
     model
@@ -575,13 +568,13 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session.clone(),
-            moment(t0),
+            t0,
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: moment(t0),
+            moment: t0,
         })
         .unwrap();
 
@@ -644,7 +637,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
                 retry_in: Duration::from_secs(1),
                 unreachable: None,
             })),
-            moment: moment(t0 + Duration::from_secs(1)),
+            moment: t0 + Duration::from_secs(1),
         })
         .unwrap();
     assert!(model.interventions_are_held());
@@ -656,7 +649,7 @@ fn dismiss_keeps_draft_and_unreachable_remote_holds_and_restores_draft() {
         .apply(ClientEvent::Catalog {
             origin: remote,
             event: Box::new(ManagedEvent::RemoteRecovered),
-            moment: moment(t0 + Duration::from_secs(2)),
+            moment: t0 + Duration::from_secs(2),
         })
         .unwrap();
     assert!(!model.interventions_are_held());
@@ -777,7 +770,7 @@ fn decline_and_reconcile_submission_and_rejection() {
             id: qid,
             snapshot: Some(Box::new(snapshot.clone())),
             error: Some("Answer was not delivered. Review your draft and retry.".to_owned()),
-            moment: moment(t0 + Duration::from_secs(1)),
+            moment: t0 + Duration::from_secs(1),
         })
         .unwrap();
     assert!(!model.questionnaire_panel().awaits_confirmation());
@@ -805,7 +798,7 @@ fn decline_and_reconcile_submission_and_rejection() {
             id: qid,
             snapshot: Some(Box::new(snapshot)),
             error: None,
-            moment: moment(t0 + Duration::from_secs(2)),
+            moment: t0 + Duration::from_secs(2),
         })
         .unwrap();
     assert!(model.open_questionnaire().is_none());
@@ -927,7 +920,7 @@ fn unconfirmed_submission_unlocks_on_reconnect_snapshot_and_live_submission_reje
             error: Some(
                 "Submission status is unconfirmed. Reconnect to check before retrying.".to_owned(),
             ),
-            moment: moment(t0 + Duration::from_secs(1)),
+            moment: t0 + Duration::from_secs(1),
         })
         .unwrap();
     // Still locked until an authoritative snapshot lands.
@@ -937,7 +930,7 @@ fn unconfirmed_submission_unlocks_on_reconnect_snapshot_and_live_submission_reje
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot.clone()),
-            moment: moment(t0 + Duration::from_secs(2)),
+            moment: t0 + Duration::from_secs(2),
         })
         .unwrap();
     assert!(
@@ -963,7 +956,7 @@ fn unconfirmed_submission_unlocks_on_reconnect_snapshot_and_live_submission_reje
             id: qid,
             snapshot: Some(Box::new(snapshot.clone())),
             error: None,
-            moment: moment(t0 + Duration::from_secs(3)),
+            moment: t0 + Duration::from_secs(3),
         })
         .unwrap();
     assert!(model.questionnaire_panel().awaits_confirmation());
@@ -991,7 +984,7 @@ fn unconfirmed_submission_unlocks_on_reconnect_snapshot_and_live_submission_reje
     model
         .apply(ClientEvent::Session {
             event: SessionEvent::Updated(update),
-            moment: moment(t0 + Duration::from_secs(4)),
+            moment: t0 + Duration::from_secs(4),
         })
         .unwrap();
     assert!(

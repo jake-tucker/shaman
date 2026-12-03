@@ -17,7 +17,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 use shaman_client_model::checkouts_and_paths::{CheckoutStateForm, CheckoutStateLabel};
 use shaman_client_model::commands::SemanticCommandId;
 use shaman_client_model::header::{INITIALISING_TITLE, SessionHeader};
-use shaman_client_model::subagent_tree::{BegunByReading, TrailCrumb};
+use shaman_client_model::subagent_tree::TrailCrumb;
 use shaman_client_model::working::WorkingState;
 
 use crate::icons;
@@ -43,10 +43,6 @@ const REMOTE_SEPARATOR: &str = "›";
 /// The key of the trail container drawn in the band while a Subagent's Session
 /// is open.
 pub(crate) const BAND_TRAIL_KEY: &str = "band-trail";
-
-/// The key of the `"begun by …"` link or label drawn in the band while a
-/// Sidekick's Subsession is open.
-pub(crate) const BAND_BEGUN_BY_KEY: &str = "band-begun-by";
 
 /// The key of ancestor `index` (0 = top-level Session) in the Subagent trail.
 pub(crate) fn trail_crumb_key(index: usize) -> String {
@@ -399,9 +395,6 @@ fn session(
             line = line.child(title(header.title.clone(), kit));
         }
     }
-    if let Some(begun_by) = window.model.band_begun_by() {
-        line = line.child(begun_by_view(begun_by, kit));
-    }
     let mut place = row()
         .key("band-place")
         .gap(6.0)
@@ -440,46 +433,6 @@ fn session(
                 .min_w(0.0),
         );
     line.child(place).children(checkout(header, kit))
-}
-
-/// What the band says beside a Sidekick's Subsession's Title: `"begun by …"`,
-/// clickable to return to the Sidekick's Session where reachable.
-fn begun_by_view(begun_by: BegunByReading, kit: &Kit) -> El {
-    let c = &kit.c;
-    match begun_by {
-        BegunByReading::Clickable(crumb) => {
-            let said = format!("begun by {}", crumb.title);
-            let target = crumb.reference;
-            kit.interactive(
-                row()
-                    .px(5.0)
-                    .py(2.0)
-                    .radius(kit.radius.sm)
-                    .center_y()
-                    .child(
-                        text(said.clone())
-                            .font(kit.ty.small)
-                            .color(c.text_muted)
-                            .truncate()
-                            .min_w(0.0),
-                    ),
-            )
-            .key(BAND_BEGUN_BY_KEY)
-            .role("button")
-            .label(said)
-            .preserve_focus_on_press(true)
-            .on_press_tx(move |window: &mut Window, tx| {
-                window.open_tree_entry(target.clone());
-                window.focus_main_foot(tx);
-            })
-        }
-        BegunByReading::LabelOnly(who) => text(format!("begun by {who}"))
-            .key(BAND_BEGUN_BY_KEY)
-            .font(kit.ty.small)
-            .color(c.text_muted)
-            .truncate()
-            .min_w(0.0),
-    }
 }
 
 /// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.
@@ -643,7 +596,7 @@ mod tests {
 
         // When derivation fails, TitlePendingChanged clears the placeholder back to the prompt text.
         rt.update(|window, _| {
-            let moment = crate::model::moment();
+            let moment = std::time::Instant::now();
             let _ = window
                 .model
                 .apply(shaman_client_model::entrance::ClientEvent::Session {

@@ -26,7 +26,7 @@ use crate::{
         moment, open_on, own_lifecycle, own_server_answers, replace_own_server, snapshot, submit,
         turn, write,
     },
-    keys::{ComposerMode, Moment},
+    keys::ComposerMode,
     submission::{PreparationAttempt, PreparationFailure, ProvisionalSession},
 };
 
@@ -1000,18 +1000,13 @@ fn a_replaced_server_takes_down_an_interrupt_armed_in_the_open_session() {
     );
 
     lose_own_server(&mut model);
-    // The Client's half, read as the event arrives, still says work goes on
-    // beneath the Session; it counts for nothing once the stop has ended it.
     apply(
         &mut model,
         ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Connected(crate::fixtures::health(
                 SessionId::new(),
             ))),
-            moment: Moment {
-                now: crate::fixtures::start(),
-                sessions_beneath_working: true,
-            },
+            moment: crate::fixtures::start(),
         },
     );
 

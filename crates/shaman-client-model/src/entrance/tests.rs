@@ -20,8 +20,8 @@ use crate::{
     draft::DraftKey,
     events::ManagedEvent,
     fixtures::{
-        acp, act, apply, command, hear_catalog, holding, land, listed, model, moment, moment_at,
-        on_provider, open_on, root, snapshot, submit, turn, write,
+        acp, act, apply, command, hear_catalog, holding, land, listed, model, moment, on_provider,
+        open_on, root, snapshot, submit, turn, write,
     },
     keys::ComposerMode,
     transcript::FoldStep,
@@ -582,20 +582,20 @@ fn a_command_shown_long_enough_grows_on_the_tick_and_lets_its_growth_go_once_it_
         &mut model,
         ClientEvent::SessionAttached {
             snapshot: Box::new(session.clone()),
-            moment: moment_at(opened),
+            moment: opened,
         },
     );
 
     apply(
         &mut model,
-        ClientEvent::Tick(moment_at(opened + Duration::from_millis(100))),
+        ClientEvent::Tick(opened + Duration::from_millis(100)),
     );
     let view = model.view(&target).expect("the open Session's view");
     assert!(view.can_auto_promote(command), "too soon to grow");
 
     apply(
         &mut model,
-        ClientEvent::Tick(moment_at(opened + Duration::from_millis(600))),
+        ClientEvent::Tick(opened + Duration::from_millis(600)),
     );
     let view = model.view(&target).expect("the open Session's view");
     assert!(!view.can_auto_promote(command));
@@ -907,40 +907,6 @@ fn opening_the_landing_passes_over_what_the_left_sessions_stream_still_sends() {
         .expect("a stream event is taken");
     assert!(!taken.landed, "the left Session's stream is passed over");
     assert!(model.open().route().is_none());
-}
-
-#[test]
-fn the_sessions_a_client_lists_beneath_the_open_one_keep_an_interrupt_standing_while_it_stays_open()
-{
-    let beneath = |working| Moment {
-        now: crate::fixtures::start(),
-        sessions_beneath_working: working,
-    };
-    let session = snapshot();
-    let mut model = open_on(&session);
-
-    act(&mut model, ReaderAct::RequestInterrupt(beneath(false)));
-    assert_eq!(
-        model.composer_mode(),
-        ComposerMode::Draft,
-        "an idle Session with nothing working beneath it has nothing to stop"
-    );
-
-    act(&mut model, ReaderAct::RequestInterrupt(beneath(true)));
-    let armed = ComposerMode::InterruptConfirmation {
-        turn_id: None,
-        armed_at: crate::fixtures::start(),
-    };
-    assert_eq!(model.composer_mode(), armed);
-    apply(&mut model, ClientEvent::Tick(beneath(true)));
-    assert_eq!(
-        model.composer_mode(),
-        armed,
-        "the confirmation stands while the Sessions beneath work"
-    );
-
-    apply(&mut model, ClientEvent::Tick(beneath(false)));
-    assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
 
 #[test]

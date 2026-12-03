@@ -146,7 +146,7 @@ fn all_six_notification_bodies_and_second_line_words() {
             )
             .with_workspace_paths(local_paths),
         )),
-        moment: crate::model::moment(),
+        moment: std::time::Instant::now(),
     });
 
     let cases = [
@@ -251,7 +251,7 @@ fn all_six_notification_bodies_and_second_line_words() {
                 sidekick_workspace: None,
             }),
         )),
-        moment: crate::model::moment(),
+        moment: std::time::Instant::now(),
     });
     let win_call = NotificationCall {
         session: SessionReference::new(winbox, SessionId::new()),

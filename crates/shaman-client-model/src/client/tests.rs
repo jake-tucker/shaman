@@ -1097,9 +1097,7 @@ fn opening(session: &SessionSnapshot) -> (ClientModel, SessionReference) {
 fn elapse(model: &mut ClientModel, after: std::time::Duration) {
     crate::fixtures::apply(
         model,
-        crate::entrance::ClientEvent::OpeningLoadingDelayElapsed(crate::fixtures::moment_at(
-            crate::fixtures::start() + after,
-        )),
+        crate::entrance::ClientEvent::OpeningLoadingDelayElapsed(crate::fixtures::start() + after),
     );
 }
 
@@ -1311,7 +1309,7 @@ fn a_working_turn_is_stilled_and_offers_no_interrupt_while_its_remote_is_unreach
     assert_eq!(stilled.label(), "Working when studio last answered");
     assert_eq!(model.working_indicator_interrupt(), None);
     assert!(!model.interrupt_armed());
-    assert_eq!(model.interrupt_target(false), None);
+    assert_eq!(model.interrupt_target(), None);
 
     // RequestInterrupt arms nothing while stilled.
     crate::fixtures::act(
@@ -1888,7 +1886,7 @@ fn refused_act_inside_grace_presents_recovery_keeps_draft_and_clears_silently_on
     );
 
     // Composer button is disabled Send even on Landing toward an Unreachable Remote.
-    let button = model.composer_button(false);
+    let button = model.composer_button();
     assert_eq!(button.act, ComposerAct::Send);
     assert!(!button.enabled);
 

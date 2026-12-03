@@ -14,7 +14,7 @@
 use std::path::PathBuf;
 
 use shaman_protocol::{
-    Activity, ActivityStatus, ModelId, ProviderId, SessionId, SessionReference, SessionSnapshot,
+    Activity, ActivityStatus, ModelId, SessionId, SessionReference, SessionSnapshot,
     SessionTimestamp, Waiting,
 };
 
@@ -189,10 +189,8 @@ impl SubagentPickerRow {
 
     /// Whether this row may be stopped directly from the picker right now.
     pub const fn stoppable(&self) -> bool {
-        match &self.kind {
-            SubagentPickerRowKind::Subagent { stoppable, .. }
-            | SubagentPickerRowKind::Session { stoppable, .. } => *stoppable,
-        }
+        let SubagentPickerRowKind::Subagent { stoppable, .. } = &self.kind;
+        *stoppable
     }
 
     /// Whether this row offers a Stop button at all (enabled or disabled for an
@@ -204,14 +202,13 @@ impl SubagentPickerRow {
     /// Whether this row's Stop button stands disabled because its Remote is
     /// Unreachable.
     pub const fn stop_disabled(&self) -> bool {
-        match &self.kind {
-            SubagentPickerRowKind::Subagent { stop_disabled, .. }
-            | SubagentPickerRowKind::Session { stop_disabled, .. } => *stop_disabled,
-        }
+        let SubagentPickerRowKind::Subagent { stop_disabled, .. } = &self.kind;
+        *stop_disabled
     }
 }
 
-/// What a row of the Subagent Picker represents.
+/// What a row of the Subagent Picker represents: every row is a Subagent,
+/// whoever heads the tree, and the picker is headed `"Subagents"`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SubagentPickerRowKind {
     /// A working Subagent beneath the open Session (at any depth).
@@ -222,22 +219,6 @@ pub enum SubagentPickerRowKind {
         /// What waits on the reader in the Subagent's own Session, where
         /// anything does.
         waiting: Option<Waiting>,
-        stoppable: bool,
-        stop_disabled: bool,
-    },
-    /// A working Session a Sidekick has a hand in (a Subsession or an acted-on
-    /// Session).
-    Session {
-        title: String,
-        remote: Option<String>,
-        workspace_name: String,
-        workspace_icon: char,
-        provider: Option<ProviderId>,
-        model: Option<String>,
-        /// What waits on the reader in the Session's own Transcript, where
-        /// anything does.
-        waiting: Option<Waiting>,
-        subsession: bool,
         stoppable: bool,
         stop_disabled: bool,
     },
@@ -308,7 +289,7 @@ impl SubagentBarReading {
 /// One focusable entry across the Aside's Sections (Subagents and Changes).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum AsideItemKey {
-    /// An entry in the Subagents (or Sidekick Sessions) Section.
+    /// An entry in the Subagents Section.
     Session(SessionReference),
     /// A file entry in the Changes Section.
     ChangedFile(PathBuf),

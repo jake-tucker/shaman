@@ -811,7 +811,7 @@ fn chord_for_unavailable_listed_command_is_refused_with_exact_palette_sentence_o
                     retry_in: std::time::Duration::from_millis(5),
                     unreachable: None,
                 })),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
         });
         rt.frame(0.0);

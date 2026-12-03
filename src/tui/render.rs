@@ -282,7 +282,6 @@ pub(super) fn render_with_slots(
         render_sidebar(frame, state, area, theme, truecolor);
     }
     if let (Some(area), Some(open)) = (columns.right, state.aside_subject()) {
-        let workspace_paths = state.paths_for(&open.origin);
         state.aside.render(
             frame,
             area,
@@ -296,8 +295,6 @@ pub(super) fn render_with_slots(
                 now: state.presentation_now(),
                 session_now: state.session_now(),
                 show_icons: state.settings().appearance.show_icons,
-                workspace_paths: workspace_paths.as_ref(),
-                remote_workspace_paths: state.known_workspace_paths(),
                 catalog_names: state.model_picker.catalog_names(),
             },
         );
@@ -6237,15 +6234,12 @@ struct SubagentPickerEntry {
 
 /// The entries the Subagent Picker offers over the open Session: each
 /// working Subagent by its name, the Model its Provider confirmed, and its
-/// open Interventions, before what it was asked; then, in a Sidekick's
-/// Session, each working Session the Sidekick has a hand in, by its
-/// Workspace — preceded by its Remote's name where it lives on one — and the
-/// Model its Agent Selection names, before its Title.
+/// open Interventions, before what it was asked.
 fn subagent_picker_entries(
     state: &TuiState,
     snapshot: &crate::protocol::SessionSnapshot,
 ) -> Vec<SubagentPickerEntry> {
-    let mut entries = working_subagents(snapshot)
+    working_subagents(snapshot)
         .into_iter()
         .filter_map(|entry| {
             let model = entry
@@ -6292,37 +6286,7 @@ fn subagent_picker_entries(
                 ),
             })
         })
-        .collect::<Vec<_>>();
-    entries.extend(
-        state
-            .working_sessions_beneath()
-            .map(|(reference, session)| {
-                let model = session
-                    .model
-                    .as_ref()
-                    .map(|model| format!(" · {model}"))
-                    .unwrap_or_default();
-                let intervention = session
-                    .waits()
-                    .filter(|_| !state.is_unreachable(&reference.origin))
-                    .map(|waiting| format!(" · {}", waiting.words()))
-                    .unwrap_or_default();
-                let remote = reference
-                    .origin
-                    .remote_name()
-                    .map(|remote| format!("{remote} · "))
-                    .unwrap_or_default();
-                SubagentPickerEntry {
-                    text: format!(
-                        "{remote}{}{model}{intervention}: {}",
-                        state.workspace_name(&reference.origin, &session.workspace_path),
-                        session.title
-                    ),
-                    session: reference,
-                }
-            }),
-    );
-    entries
+        .collect()
 }
 
 /// The block a side column is drawn in: the elevated surface, with its rule

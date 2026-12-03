@@ -39,7 +39,6 @@ use shaman_client_model::{
     commands::SemanticCommandId,
     entrance::{Applied, ClientEvent, ClientTransition, ReaderAct, SemanticSessionCommand},
     events::SessionEvent,
-    keys::Moment,
     submission::LandingPlace,
 };
 use shaman_managed_client::{ManagedClient, SessionStreamError, SessionSubscription};
@@ -522,7 +521,7 @@ impl Schedule {
     }
 
     fn act(&mut self, act: usize) -> Vec<Ask<Nothing>> {
-        let moment = moment();
+        let moment = std::time::Instant::now();
         match act {
             0 | 1 => {
                 // Each of the two Sessions as the Server turned toward holds it.
@@ -619,7 +618,7 @@ impl Schedule {
     /// Takes one handed event, as a Client keeping the contract does, and
     /// answers what to ask.
     fn take(&mut self, event: Event<Nothing>) -> Result<Vec<Ask<Nothing>>, String> {
-        let moment = moment();
+        let moment = std::time::Instant::now();
         let Event::Runtime(event) = event else {
             return Ok(Vec::new());
         };
@@ -854,12 +853,5 @@ impl Schedule {
             Some(_) => "Y".to_owned(),
             None => format!("created {}", reference.session_id),
         }
-    }
-}
-
-fn moment() -> Moment {
-    Moment {
-        now: std::time::Instant::now(),
-        sessions_beneath_working: false,
     }
 }

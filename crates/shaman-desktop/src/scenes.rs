@@ -368,7 +368,7 @@ pub(crate) const SCENES: &[Scene] = &[
                     unreachable: None,
                 },
             )),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
         w.open_diff_sheet(edit);
     }),
@@ -573,15 +573,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("subagent-picker", |w| {
         pose_subagent_tree(w, SubagentScenePose::TopLevelPicker);
     }),
-    // A Sidekick's Session with its "Sessions" Aside (Subagent, local and Remote Subsessions, acted-on Session, and an
-    // unanswered Remote Session) and the Subagent Picker docked over the composer.
+    // A Sidekick's Session with its Subagents in the Aside, as any Session's are, and the Subagent Picker docked over
+    // the composer; the Session it began stands in the Sidebar as a row of its own.
     ("sidekick-subagent-picker", |w| {
-        pose_sidekick_tree(w, false);
-    }),
-    // A Sidekick's Subsession open with a composer under a band saying "begun by …", keeping the Sidekick's row filled
-    // in the Sidebar and the Sidekick's "Sessions" tree in the Aside.
-    ("sidekick-subsession", |w| {
-        pose_sidekick_tree(w, true);
+        pose_sidekick_tree(w);
     }),
     // Queued Prompts stacked as cards over the composer, with the pointer resting over the first so its actions
     // ("Steer now", "Edit", cancel cross) stand on show.
@@ -854,7 +849,7 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.set_opening_loading_delay(std::time::Duration::ZERO);
         fixtures::on_its_way(w, open.id);
         let _ = w.model.apply(ClientEvent::OpeningLoadingDelayElapsed(
-            crate::model::moment(),
+            std::time::Instant::now(),
         ));
     }),
     // A Session that failed to open: an error row with "Try again".
@@ -972,7 +967,7 @@ pub(crate) const SCENES: &[Scene] = &[
                     .with_onboarded(true);
             let _ = w.apply(ClientEvent::Lifecycle {
                 event: Box::new(shaman_client_model::events::ManagedEvent::Connected(health)),
-                moment: crate::model::moment(),
+                moment: std::time::Instant::now(),
             });
         }
     }),
@@ -1009,7 +1004,7 @@ pub(crate) const SCENES: &[Scene] = &[
             event: Box::new(shaman_client_model::events::ManagedEvent::SettingsSnapshot(
                 snapshot,
             )),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
     }),
     // Shell environment read fell back to the login shell alone (first grade).
@@ -1057,7 +1052,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 status: shaman_protocol::RemoteStatus::Revoked,
                 message: "Remote revoked this pairing".to_owned(),
             }),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
         w.model.clear_composer_line();
         w.show_draft();
@@ -1083,7 +1078,7 @@ pub(crate) const SCENES: &[Scene] = &[
                 status: shaman_protocol::RemoteStatus::Behind,
                 message: "Remote runs an older Shaman".to_owned(),
             }),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
         w.model.clear_composer_line();
         w.show_draft();
@@ -1107,7 +1102,7 @@ pub(crate) const SCENES: &[Scene] = &[
                     runtime_permanent_failure: None,
                 },
             )),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
     }),
     // "Restart server" confirmation dialog (idle) with working Sessions that will be interrupted.
@@ -1976,8 +1971,7 @@ pub(crate) fn sample_metrics_reports(
     let own_nano = (total_cents * 64) * 100_000;
     let native_nano = (total_cents * 16) * 100_000;
     let brokered_nano = (total_cents * 9) * 100_000;
-    let sidekicks_nano = (total_cents * 6) * 100_000;
-    let subsessions_nano = (total_cents * 3) * 100_000;
+    let sidekicks_nano = (total_cents * 9) * 100_000;
     let errands_nano = (total_cents * 2) * 100_000;
 
     let insights = InsightsReport {
@@ -2076,14 +2070,11 @@ pub(crate) fn sample_metrics_reports(
                 amount: Some(Cost::from_nano_usd(sidekicks_nano)),
                 is_partial: false,
             },
-            subsessions: CountedCost {
-                amount: Some(Cost::from_nano_usd(subsessions_nano)),
-                is_partial: false,
-            },
             errands: CountedCost {
                 amount: Some(Cost::from_nano_usd(errands_nano)),
                 is_partial: false,
             },
+            ..DelegationInsights::default()
         },
         cache: CacheInsights {
             fresh_input_tokens: Some(total_fresh),
@@ -2247,14 +2238,14 @@ fn lose_local_past_grace(
                 unreachable: None,
             },
         )),
-        moment: crate::model::moment(),
+        moment: std::time::Instant::now(),
     });
     if let Some(failure) = failure {
         let _ = window.apply(ClientEvent::Lifecycle {
             event: Box::new(
                 shaman_client_model::events::ManagedEvent::RecoveryAttemptFailed(failure),
             ),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
     }
     let _ = window.apply(ClientEvent::GraceElapsed(Outlook::Local));
@@ -2514,7 +2505,7 @@ fn pose_sidekick(window: &mut Window) {
         event: Box::new(shaman_managed_client::ManagedEvent::WorkspaceListing(
             listing,
         )),
-        moment: crate::model::moment(),
+        moment: std::time::Instant::now(),
     });
     if outlook != Outlook::Local {
         let _ = window.model.apply(ClientEvent::Catalog {
@@ -2529,7 +2520,7 @@ fn pose_sidekick(window: &mut Window) {
                     workspaces: Vec::new(),
                 },
             )),
-            moment: crate::model::moment(),
+            moment: std::time::Instant::now(),
         });
     }
     let resolved = shaman_protocol::ResolvedWorkspace::directory(sidekick_path);
@@ -2973,25 +2964,17 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
     }
 }
 
-/// Poses a Sidekick's `"Sessions"` tree, either open on the Sidekick with the Subagent Picker docked (`open_subsession
-/// == false`) or open on one of its Subsessions under `"begun by Sidekick"` (`open_subsession == true`).
-fn pose_sidekick_tree(window: &mut Window, open_subsession: bool) {
+/// Poses a Sidekick's Session open with its Subagents in the Aside and the Subagent Picker docked over the composer,
+/// the Session it began and one it acted on listed beside it in the Sidebar.
+fn pose_sidekick_tree(window: &mut Window) {
     attached(window, Platform::current());
     let now = window.sidebar.clock.now();
     let sidekick = fixtures::session();
-    let subagent = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
-    let local_subsession = fixtures::subsession(sidekick.id, "Sidekick");
-    let remote_subsession = fixtures::session();
+    let scout = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
+    let reviewer = fixtures::subagent_session(sidekick.id, "claude", Some("claude-sonnet-4-6"));
+    let began = fixtures::subsession(sidekick.id, "Sidekick");
     let acted_on = fixtures::session();
-    let unreachable_session = fixtures::session();
 
-    fixtures::remotes(
-        window,
-        vec![
-            fixtures::remote("studio", "aa", shaman_protocol::RemoteStatus::Available),
-            fixtures::remote("laptop", "bb", shaman_protocol::RemoteStatus::Unavailable),
-        ],
-    );
     fixtures::listing(
         window,
         vec![
@@ -3001,23 +2984,13 @@ fn pose_sidekick_tree(window: &mut Window, open_subsession: bool) {
                 now,
             ),
             fixtures::standing(
-                fixtures::listed_at(&local_subsession, "Refactor client tree", now),
+                fixtures::listed_at(&began, "Refactor client tree", now),
                 SessionStanding::Working,
                 now,
             ),
             fixtures::listed_at(&acted_on, "Triage flaky test", now),
         ],
     );
-
-    let mut unanswered = fixtures::tree_session(
-        unreachable_session.id,
-        Some("laptop"),
-        "Build macOS bundle",
-        true,
-        None,
-        false,
-    );
-    unanswered.unanswered = true;
 
     let tree = shaman_protocol::SubagentTreeSnapshot {
         revision: shaman_protocol::SubagentTreeRevision::INITIAL,
@@ -3028,61 +3001,37 @@ fn pose_sidekick_tree(window: &mut Window, open_subsession: bool) {
             Some("claude"),
             Some(shaman_protocol::ActivityStatus::Active),
         ),
-        subagents: vec![fixtures::tree_entry(
-            subagent.id,
-            sidekick.id,
-            0,
-            "Scout",
-            "Check open issues",
-            shaman_protocol::ActivityStatus::Active,
-            Some("claude-sonnet-4-6"),
-        )],
-        sessions: vec![
-            fixtures::tree_session(
-                local_subsession.id,
-                None,
-                "Refactor client tree",
-                true,
-                Some(shaman_protocol::ActivityStatus::Active),
-                false,
+        subagents: vec![
+            fixtures::tree_entry(
+                scout.id,
+                sidekick.id,
+                0,
+                "Scout",
+                "Check open issues",
+                shaman_protocol::ActivityStatus::Active,
+                Some("claude-sonnet-4-6"),
             ),
-            fixtures::tree_session(
-                remote_subsession.id,
-                Some("studio"),
-                "Fix Windows focus",
-                true,
-                Some(shaman_protocol::ActivityStatus::Active),
-                true,
+            fixtures::tree_entry(
+                reviewer.id,
+                sidekick.id,
+                1,
+                "Reviewer",
+                "Read the release notes",
+                shaman_protocol::ActivityStatus::Completed,
+                Some("claude-sonnet-4-6"),
             ),
-            fixtures::tree_session(
-                acted_on.id,
-                None,
-                "Triage flaky test",
-                false,
-                Some(shaman_protocol::ActivityStatus::Completed),
-                false,
-            ),
-            unanswered,
         ],
+        sessions: Vec::new(),
     };
-    let sidekick_ref = SessionReference::new(Outlook::Local, sidekick.id);
-
-    if open_subsession {
-        let mut snapshot = fixtures::snapshot(&local_subsession, "Refactor client tree");
-        fixtures::still_working(&mut snapshot);
-        fixtures::open(window, snapshot);
-        fixtures::subagent_tree(
-            window,
-            SessionReference::new(Outlook::Local, local_subsession.id),
-            tree,
-        );
-    } else {
-        let mut snapshot = fixtures::snapshot(&sidekick, "Sidekick");
-        fixtures::still_working(&mut snapshot);
-        fixtures::open(window, snapshot);
-        fixtures::subagent_tree(window, sidekick_ref, tree);
-        window.open_subagent_picker();
-    }
+    let mut snapshot = fixtures::snapshot(&sidekick, "Sidekick");
+    fixtures::still_working(&mut snapshot);
+    fixtures::open(window, snapshot);
+    fixtures::subagent_tree(
+        window,
+        SessionReference::new(Outlook::Local, sidekick.id),
+        tree,
+    );
+    window.open_subagent_picker();
 }
 
 /// Marks `origin` as Unreachable past its 1-second grace in both the connection tracker and Sidebar.
@@ -3105,7 +3054,7 @@ fn pose_remote_unreachable_past_grace(
         event: Box::new(shaman_client_model::events::ManagedEvent::Recovering(
             status,
         )),
-        moment: crate::model::moment(),
+        moment: std::time::Instant::now(),
     });
     window.model.present_recovery_now(origin);
 }

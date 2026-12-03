@@ -25,7 +25,7 @@
 //!
 //! What a Client must supply beside the events: the time, and whether the
 //! Sessions it lists beneath the open one in a Sidekick's tree have any
-//! working, as a [`Moment`]; the Landing's place, as [`LandingPlace`];
+//! working, as a [`Instant`]; the Landing's place, as [`LandingPlace`];
 //! whether its Landing intends a new Worktree as its own Server's lifecycle
 //! changes; beside a command, what the Provider registry declares against a
 //! Compaction and whether the open Session stands in its Server's Sidekick
@@ -45,7 +45,7 @@
 //! runtime as its own, and move with that surface (slice E). The Sidebar's share of a catalog event is the Client's
 //! Sidebar's, through the listing it is lent ([`ClientModel::sidebar_mut`]).
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 use shaman_protocol::{
     ActivityId, AdmitPromptRequest, AgentSelection, AgentSelectionOperationId, ApprovalId,
@@ -64,7 +64,7 @@ use crate::{
     draft::LeftBehind,
     events::{ManagedEvent, SessionEvent, SubagentTreeEvent},
     file_diffs::{DiffLayout, FileChangeDiffFailure, FileChangeDiffRequest},
-    keys::{FocusedSurface, Interrupted, Moment, QueuedPromptStep},
+    keys::{FocusedSurface, Interrupted, QueuedPromptStep},
     listing::SessionListRequest,
     notifications::NotificationChange,
     questionnaire::QuestionText,
@@ -86,26 +86,31 @@ mod replacement_tests;
 #[cfg(test)]
 mod tests;
 
-/// What the model takes in.
+/// What the model takes in. The model has no clock of its own, so an event
+/// that moves anything timed carries the instant on the Client's presentation
+/// clock it arrives at.
 #[derive(Clone, Debug)]
 pub enum ClientEvent {
     /// Something the reader did.
     Reader(ReaderAct),
     /// The moment a Client's tick comes round: live outputs shown long
     /// enough grow, and an interrupt's confirmation left too long lapses.
-    Tick(Moment),
+    Tick(Instant),
     /// An event of the open Session's stream.
-    Session { event: SessionEvent, moment: Moment },
+    Session {
+        event: SessionEvent,
+        moment: Instant,
+    },
     /// The Session the main view's route attached to, as its Server answered.
     SessionAttached {
         snapshot: Box<SessionSnapshot>,
-        moment: Moment,
+        moment: Instant,
     },
     /// The route's Session could not be attached, as `0` says why.
     SessionAttachFailed(AttachFailure),
     /// The quiet time of the Session on its way open may have ended at the
     /// moment given, as the runtime's timer says.
-    OpeningLoadingDelayElapsed(Moment),
+    OpeningLoadingDelayElapsed(Instant),
     /// One event from the per-tree Subagent subscription asked through
     /// `through`.
     SubagentTree {
@@ -120,13 +125,13 @@ pub enum ClientEvent {
     AttentionChanged(bool),
     /// The hold on a pending outcome Notification (`Failed` or `Finished`) may
     /// have elapsed at the moment given.
-    NotificationHoldElapsed(Moment),
+    NotificationHoldElapsed(Instant),
     /// A whole-Server Session listing answered a request of the model's
     /// notification catalog (`SessionListSurface::Notifications`).
     SessionsListed {
         request: SessionListRequest,
         sessions: Vec<SessionListItem>,
-        moment: Moment,
+        moment: Instant,
     },
     /// A whole-Server Session listing asked for by the model's notification
     /// catalog failed.
@@ -137,13 +142,13 @@ pub enum ClientEvent {
     /// An event of the Client's own Server's lifecycle stream.
     Lifecycle {
         event: Box<ManagedEvent>,
-        moment: Moment,
+        moment: Instant,
     },
     /// An event of `origin`'s catalog stream.
     Catalog {
         origin: Outlook,
         event: Box<ManagedEvent>,
-        moment: Moment,
+        moment: Instant,
     },
     /// The Settings the Client's own Server reports, beside an answer to
     /// something else asked of it.
@@ -189,7 +194,7 @@ pub enum ClientEvent {
     /// The Session a creation this Client asked for made.
     SessionCreated {
         snapshot: Box<SessionSnapshot>,
-        moment: Moment,
+        moment: Instant,
     },
     /// The Server refused the Session creation `attempt` for `prompt_id`.
     SessionCreationFailed {
@@ -254,7 +259,7 @@ pub enum ClientEvent {
         id: ApprovalId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
-        moment: Moment,
+        moment: Instant,
     },
     /// What submitting an Answer or Decline for Questionnaire `id` in `session`
     /// came to, with the authoritative Session snapshot read afterward where
@@ -264,7 +269,7 @@ pub enum ClientEvent {
         id: QuestionnaireId,
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
-        moment: Moment,
+        moment: Instant,
     },
 }
 
@@ -306,9 +311,9 @@ pub enum ReaderAct {
     /// composer, pushing whatever was being typed into Prompt history.
     EditQueuedPrompt(PromptId),
     /// The interrupt's first press.
-    RequestInterrupt(Moment),
+    RequestInterrupt(Instant),
     /// The interrupt's second press.
-    ConfirmInterrupt(Moment),
+    ConfirmInterrupt(Instant),
     /// A Semantic Command that acts on a Session, with what the Client
     /// supplies beside it; [`SemanticSessionCommand::acts_on_session`] says which
     /// commands those are.
@@ -318,7 +323,7 @@ pub enum ReaderAct {
     Press(PressedUnit),
     /// Open `target` as the main view's Session at the moment given, before
     /// anything of it loads.
-    OpenSession(SessionReference, Moment),
+    OpenSession(SessionReference, Instant),
     /// Turn the Client toward another Server.
     TurnOutlook(Outlook),
     /// The Landing's Worktree intent was left behind by where the reader now
@@ -742,7 +747,7 @@ impl ClientModel {
                 let setting = self.settings().notifications.events;
                 let notifications =
                     self.notifications_mut()
-                        .flush_held(moment.now, open_route.as_ref(), setting);
+                        .flush_held(moment, open_route.as_ref(), setting);
                 Applied {
                     notifications,
                     ..Applied::default()
@@ -834,7 +839,7 @@ impl ClientModel {
                 applied
             }
             ClientEvent::OpeningLoadingDelayElapsed(moment) => {
-                self.open_mut().loading_delay_elapsed(moment.now);
+                self.open_mut().loading_delay_elapsed(moment);
                 Applied::default()
             }
             ClientEvent::SubagentTree { through, event } => {
@@ -858,7 +863,7 @@ impl ClientModel {
                 let setting = self.settings().notifications.events;
                 let notifications =
                     self.notifications_mut()
-                        .flush_held(moment.now, open_route.as_ref(), setting);
+                        .flush_held(moment, open_route.as_ref(), setting);
                 Applied {
                     notifications,
                     ..Applied::default()
@@ -876,7 +881,7 @@ impl ClientModel {
                     sessions,
                     open_route.as_ref(),
                     setting,
-                    moment.now,
+                    moment,
                 );
                 Applied {
                     notifications,
@@ -896,7 +901,7 @@ impl ClientModel {
                 }
                 self.take_checkouts_and_paths(&Outlook::Local, &event);
                 self.take_workspace_news(&Outlook::Local, &event);
-                let news = self.take_lifecycle_event(&event, moment.now);
+                let news = self.take_lifecycle_event(&event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
                 news
@@ -908,7 +913,7 @@ impl ClientModel {
             } => {
                 self.take_checkouts_and_paths(&origin, &event);
                 self.take_workspace_news(&origin, &event);
-                let news = self.take_catalog_event(&origin, &event, moment.now);
+                let news = self.take_catalog_event(&origin, &event, moment);
                 self.settle_composer_mode(moment);
                 self.reconcile_interventions();
                 news
@@ -1242,10 +1247,10 @@ impl ClientModel {
                 let notifications = self
                     .notifications_mut()
                     .on_open_session(&target, previous.as_ref());
-                self.note_subagent_tree_opened(&target, moment.now);
+                self.note_subagent_tree_opened(&target, moment);
                 Applied {
                     notifications,
-                    ..Applied::releasing(self.open_session(target, moment.now))
+                    ..Applied::releasing(self.open_session(target, moment))
                 }
             }
             ReaderAct::TurnOutlook(outlook) => {

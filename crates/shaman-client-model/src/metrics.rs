@@ -84,7 +84,7 @@ pub enum InsightsPanel {
     /// How many Approvals were asked, and how each was decided.
     Approvals,
     /// How Cost divides between the user's own Sessions and the work
-    /// delegated to Subagents, Sidekicks, and Subsessions.
+    /// delegated to Subagents and Sidekicks.
     Delegation,
     /// The Workspaces the range's work was done in, ranked by Cost, each
     /// opening its trend on Overview.

@@ -223,9 +223,8 @@ pub enum ManagedEvent {
     /// catalog: it belongs to the Origin whose stream carried it, and only
     /// that Origin's rows may take it.
     WorkspaceDescriptionChanged(WorkspaceDescriptionChanged),
-    /// The Sessions a Sidekick's Session began on Remotes changed. It arrives
-    /// on the same terms as a Title change, and for the same reason: a
-    /// client hiding Subsessions reads it wherever it lists that Session.
+    /// The Sessions a Sidekick's Session began on Remotes changed, as a Server
+    /// may still say. No Client presents them, so it moves nothing.
     SessionRemoteSubsessionsChanged(SessionRemoteSubsessionsChanged),
     SessionCatalogReconciled(SessionCatalogSnapshot),
     /// The Server's catalog sent a change of a kind this build does not
@@ -277,7 +276,6 @@ impl ManagedEvent {
                 | Self::SessionStandingInputsChanged(_)
                 | Self::WorkspaceIconChanged(_)
                 | Self::WorkspaceDescriptionChanged(_)
-                | Self::SessionRemoteSubsessionsChanged(_)
                 | Self::SessionCatalogReconciled(_)
         )
     }

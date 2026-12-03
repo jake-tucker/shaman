@@ -17,7 +17,7 @@ use std::time::Duration;
 use rune::{El, PointerPress, ScrollSpec, TextEdit, Tx, col, el, text};
 use rune_kit::Kit;
 use shaman_client_model::keys::FocusedSurface;
-use shaman_client_model::listing::{ListedSession, PresentedSession};
+use shaman_client_model::listing::ListedSession;
 use shaman_client_model::sidebar::shelves::{
     SETTLED_SHELF_BATCH, SETTLED_SHELF_OPENING, Settlement, title_carries,
 };
@@ -187,14 +187,14 @@ pub(crate) fn title(session: &ListedSession) -> String {
 /// One entry of the Sidebar's body, top to bottom.
 pub(crate) enum Entry<'a> {
     /// A Session still active, drawn at the row density the Settings choose.
-    Active(PresentedSession<'a>),
+    Active(&'a ListedSession),
     /// A slim `[unreachable]` row at the foot of the active list for a Remote that stopped answering, offering
     /// "Try again".
     Unreachable(Outlook),
     /// The rule closing the active rows and opening the settled shelf, which stands only where something is settled.
     Divider,
     /// A Session set aside, drawn slim.
-    Settled(PresentedSession<'a>),
+    Settled(&'a ListedSession),
     /// The affordance closing a settled shelf with more under it, and how many rows it brings up.
     ShowMore(usize),
 }
@@ -209,7 +209,7 @@ pub(crate) fn body(window: &Window, settlement: Settlement) -> Vec<Entry<'_>> {
     let active = listed.active(settlement);
     let settled = listed.settled(settlement);
     if !query.is_empty() {
-        let carries = |row: &PresentedSession<'_>| title_carries(query, row.session().title());
+        let carries = |row: &&ListedSession| title_carries(query, row.title());
         return active
             .into_iter()
             .filter(carries)
@@ -418,7 +418,7 @@ impl Window {
         body(self, self.settlement())
             .into_iter()
             .filter_map(|entry| match entry {
-                Entry::Active(row) | Entry::Settled(row) if row.session().readable().is_some() => {
+                Entry::Active(row) | Entry::Settled(row) if row.readable().is_some() => {
                     Some(row.reference().clone())
                 }
                 _ => None,

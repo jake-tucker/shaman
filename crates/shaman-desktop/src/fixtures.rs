@@ -17,7 +17,6 @@ use shaman_protocol::{
     ApprovalId, LatestTurnStatus, QuestionnaireId, SessionStanding, UnreadableSessionSummary,
 };
 
-use crate::model::moment;
 use crate::window::Window;
 
 /// Where the fixtures' Sessions work: a path absolute on the platform the build runs on.
@@ -607,12 +606,6 @@ pub(crate) fn settled(window: &mut Window, mode: AppearanceMode) {
     let _ = window
         .model
         .apply(settings_event(|settings| settings.appearance.mode = mode));
-    let hide_subsessions = window.model.settings().sidekick.hide_subsessions;
-    let shown = window.panes.sidebar.is_open() || window.panes.sidebar.is_peeking();
-    window
-        .model
-        .sidebar_mut()
-        .adopt_hide_subsessions(hide_subsessions, shown);
 }
 
 /// Settings as a Server pushes them, as `edit` leaves their defaults.
@@ -626,7 +619,7 @@ pub(crate) fn settings_pushed(edit: impl FnOnce(&mut EffectiveSettings)) -> Mana
 pub(crate) fn settings_event(edit: impl FnOnce(&mut EffectiveSettings)) -> ClientEvent {
     ClientEvent::Lifecycle {
         event: Box::new(settings_pushed(edit)),
-        moment: moment(),
+        moment: std::time::Instant::now(),
     }
 }
 
@@ -644,7 +637,10 @@ pub(crate) fn listing(window: &mut Window, sessions: Vec<SessionListItem>) {
 pub(crate) fn on_its_way(window: &mut Window, session_id: SessionId) -> SessionReference {
     let reference = window.model.in_outlook(session_id);
     let _ = window.model.apply(ClientEvent::Reader(
-        shaman_client_model::entrance::ReaderAct::OpenSession(reference.clone(), moment()),
+        shaman_client_model::entrance::ReaderAct::OpenSession(
+            reference.clone(),
+            std::time::Instant::now(),
+        ),
     ));
     reference
 }
@@ -654,7 +650,7 @@ pub(crate) fn open(window: &mut Window, snapshot: SessionSnapshot) {
     on_its_way(window, snapshot.session.id);
     let _ = window.model.apply(ClientEvent::SessionAttached {
         snapshot: Box::new(snapshot),
-        moment: moment(),
+        moment: std::time::Instant::now(),
     });
 }
 
@@ -689,7 +685,7 @@ pub(crate) fn reads_branch(
             availability: SourceControlAvailability::Available,
         }),
     }));
-    let moment = moment();
+    let moment = std::time::Instant::now();
     let _ = window.model.apply(match origin {
         Outlook::Local => ClientEvent::Lifecycle { event, moment },
         Outlook::Remote(_) => ClientEvent::Catalog {
@@ -727,7 +723,7 @@ pub(crate) fn remote(
 pub(crate) fn remotes(window: &mut Window, remotes: Vec<shaman_protocol::Remote>) {
     let _ = window.model.apply(ClientEvent::Lifecycle {
         event: Box::new(ManagedEvent::Remotes(remotes)),
-        moment: moment(),
+        moment: std::time::Instant::now(),
     });
 }
 
@@ -769,7 +765,7 @@ pub(crate) fn mark_unreachable(window: &mut Window, origin: Outlook) {
     let _ = window.model.apply(ClientEvent::Catalog {
         origin,
         event: Box::new(recovering),
-        moment: moment(),
+        moment: std::time::Instant::now(),
     });
 }
 
@@ -1078,7 +1074,9 @@ pub(crate) fn tree_entry(
     }
 }
 
-/// A `SubagentTreeSession` for a Session a Sidekick began or acted on.
+/// A `SubagentTreeSession` for a Session a Sidekick began or acted on, which a Server may still name beneath a
+/// Sidekick's tree and no Client presents.
+#[cfg(test)]
 pub(crate) fn tree_session(
     session_id: SessionId,
     origin: Option<&str>,

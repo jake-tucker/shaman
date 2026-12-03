@@ -3,16 +3,12 @@
 use std::{cmp::Reverse, collections::HashSet, path::Path};
 
 use crate::protocol::{
-    EffectiveSettings, Outlook, Remote, SessionListItem, SessionReference, SessionStatus,
-    SessionTimestamp,
+    Outlook, Remote, SessionListItem, SessionReference, SessionStatus, SessionTimestamp,
 };
 
 use shaman_client_model::{
     events::ManagedEvent,
-    listing::{
-        ListedSession, ListingChange, PresentedSession, SessionListing, everywhere_origins,
-        listed_context, present, rooted_at,
-    },
+    listing::{ListedSession, ListingChange, SessionListing, everywhere_origins, listed_context},
 };
 
 use super::{
@@ -62,11 +58,6 @@ pub(super) struct SessionPicker {
     /// filters by and the row the reader is on.
     listing: SessionListing,
     scope: SessionPickerScope,
-    /// Whether Subsessions are left out, each carried by its Sidekick's row.
-    /// Whether one is hidden turns on its Sidekick's Session being listed, so
-    /// while this holds the picker asks for the whole of the Outlook even for
-    /// the current Workspace and narrows to it itself, as the Sidebar does.
-    hides_subsessions: bool,
     /// The Origins participating in Everywhere, local first and followed by
     /// each paired non-terminal Remote in the local Server's order.
     everywhere_origins: Vec<Outlook>,
@@ -118,7 +109,6 @@ impl SessionPicker {
             open: false,
             listing: SessionListing::new(SessionListSurface::SessionPicker, current_workspace),
             scope: SessionPickerScope::CurrentWorkspace,
-            hides_subsessions: false,
             everywhere_origins: Vec::new(),
             everywhere_remote_sequence: 0,
             pending_everywhere_remotes: None,
@@ -140,41 +130,6 @@ impl SessionPicker {
         self.query.clear();
         self.listing.clear_error();
         self.begin_listing()
-    }
-
-    /// Takes the Settings the picker lists under. Whether Subsessions are
-    /// hidden governs every frame from the moment it lands; where it changes
-    /// what the picker must ask for — the current Workspace, which is narrowed
-    /// by the server only while nothing is hidden — a picker on screen asks
-    /// again.
-    pub(super) fn adopt_settings(&mut self, settings: &EffectiveSettings) {
-        let hides_subsessions = settings.sidekick.hide_subsessions;
-        if hides_subsessions == self.hides_subsessions {
-            return;
-        }
-        self.hides_subsessions = hides_subsessions;
-        if self.open && self.scope == SessionPickerScope::CurrentWorkspace {
-            // The answer opens the list afresh, on the current row, as any
-            // listing the picker asks for does.
-            self.awaiting_dispatch = vec![self.listing.refresh_in(self.current_workspace_scope())];
-            self.ask_for_owners();
-            self.window.open();
-            return;
-        }
-        if self.open {
-            self.ask_for_owners();
-        }
-        // The rows in hand are read again. A selection whose row went with
-        // the change stands on the row now answering for it, carried into
-        // view, so Enter never acts on a row the reader cannot see.
-        if let Some(selected) = self.selected.clone()
-            && !self.visible_references().contains(&selected)
-        {
-            self.selected = self
-                .row_for(&selected)
-                .or_else(|| self.visible_references().first().cloned());
-            self.window.reveal();
-        }
     }
 
     /// Takes the Workspace this client has moved to, so the picker's own
@@ -253,7 +208,8 @@ impl SessionPicker {
         self.attaching = None;
         self.confirming_delete = None;
         self.selected = current
-            .and_then(|current| self.row_for(current))
+            .filter(|current| self.offers(current))
+            .cloned()
             .or_else(|| self.visible_references().first().cloned());
     }
 
@@ -451,12 +407,7 @@ impl SessionPicker {
     }
 
     pub(super) fn includes_origin(&self, outlook: &Outlook) -> bool {
-        if self.scope == SessionPickerScope::Everywhere {
-            return self.everywhere_origins.contains(outlook);
-        }
-        // Turned toward a Remote, this client's own Server's Sidekicks stand
-        // beside its Sessions, and are kept as true as they.
-        *outlook == Outlook::Local && self.wants_owners()
+        self.scope == SessionPickerScope::Everywhere && self.everywhere_origins.contains(outlook)
     }
 
     /// Re-asks only the Origin whose catalog moved, keeping the rows already
@@ -467,7 +418,7 @@ impl SessionPicker {
         let participates = if self.scope == SessionPickerScope::Everywhere {
             self.everywhere_origins.contains(&outlook)
         } else {
-            outlook == *self.listing.outlook() || (outlook == Outlook::Local && self.wants_owners())
+            outlook == *self.listing.outlook()
         };
         if participates && (self.open || self.scope == SessionPickerScope::Everywhere) {
             // Another Origin's ask may still wait to be dispatched beside
@@ -510,35 +461,6 @@ impl SessionPicker {
     pub(super) fn end_origin_recovery(&mut self, outlook: &Outlook) {
         self.recovering_origins.remove(outlook);
         self.unrefreshed_origins.remove(outlook);
-    }
-
-    /// Whether the rows on offer take Sidekicks of this client's own Server
-    /// beside them: under a Remote's Outlook, while the reader hides
-    /// Subsessions, since a Subsession a Sidekick here began there is
-    /// carried by that Sidekick's row (see [`present`]).
-    fn wants_owners(&self) -> bool {
-        self.hides_subsessions
-            && self.scope != SessionPickerScope::Everywhere
-            && self.listing.outlook().remote_name().is_some()
-    }
-
-    /// Asks this client's own Server for its Sessions beside the Outlook's,
-    /// where the rows on offer take its Sidekicks beside them.
-    fn ask_for_owners(&mut self) {
-        if self.wants_owners() {
-            self.awaiting_dispatch
-                .push(self.listing.revisit_origin(Outlook::Local));
-        }
-    }
-
-    /// This client's own Server's Sessions held beside the Outlook's, where
-    /// the rows on offer take its Sidekicks beside them.
-    fn owners(&self) -> Vec<&ListedSession> {
-        if self.wants_owners() {
-            self.listing.sessions_across(&[Outlook::Local])
-        } else {
-            Vec::new()
-        }
     }
 
     /// Ends one Remote's participation and takes all of its rows away without
@@ -615,7 +537,7 @@ impl SessionPicker {
         self.sessions()
             .into_iter()
             .find(|row| row.reference() == reference)
-            .and_then(|row| row.session().readable())
+            .and_then(|row| row.readable())
             .map(listed_context)
     }
 
@@ -667,30 +589,23 @@ impl SessionPicker {
         self.sessions()
             .into_iter()
             .filter(|row| fuzzy_matches(&self.query, row.title()))
-            .map(move |row| {
-                let summary = row.session();
+            .map(move |summary| {
                 let readable = summary.readable();
-                // A row carrying the Subsessions it hides says what they owe
-                // and whether they work, so neither is ever out of sight —
-                // read from the Sessions it speaks for, as the Sidebar reads
-                // them.
-                let speaking = || row.speaking().filter_map(|session| session.readable());
                 SessionPickerRow {
                     reference: summary.reference(),
                     origin: &summary.reference().origin,
-                    pending_questionnaires: speaking()
-                        .map(|summary| summary.standing_inputs.pending_questionnaire_count())
-                        .sum(),
-                    pending_approvals: speaking()
-                        .map(|summary| summary.standing_inputs.pending_approval_count())
-                        .sum(),
+                    pending_questionnaires: readable.map_or(0, |readable| {
+                        readable.standing_inputs.pending_questionnaire_count()
+                    }),
+                    pending_approvals: readable.map_or(0, |readable| {
+                        readable.standing_inputs.pending_approval_count()
+                    }),
                     title: summary.title(),
                     icon: summary.icon(),
                     selected: self.selected.as_ref() == Some(summary.reference()),
-                    current: readable.is_some()
-                        && current.is_some_and(|current| row.stands_for(current)),
-                    active: speaking()
-                        .any(|summary| summary.session.status == SessionStatus::Active),
+                    current: readable.is_some() && current == Some(summary.reference()),
+                    active: readable
+                        .is_some_and(|readable| readable.session.status == SessionStatus::Active),
                     unreadable: readable.is_none(),
                     updated_at: summary.updated_at(),
                     workspace: wide
@@ -740,14 +655,9 @@ impl SessionPicker {
         self.window.reveal();
     }
 
-    /// The row on offer standing for `reference`: its own, or — for a
-    /// Subsession the reader hides — its Sidekick's.
-    fn row_for(&self, reference: &SessionReference) -> Option<SessionReference> {
-        self.sessions()
-            .into_iter()
-            .filter(|row| fuzzy_matches(&self.query, row.title()))
-            .find(|row| row.stands_for(reference))
-            .map(|row| row.reference().clone())
+    /// Whether `reference` has a row on offer, its Title carrying the query.
+    fn offers(&self, reference: &SessionReference) -> bool {
+        self.visible_references().contains(reference)
     }
 
     fn visible_references(&self) -> Vec<SessionReference> {
@@ -758,44 +668,21 @@ impl SessionPicker {
             .collect()
     }
 
-    /// The rows on offer, most recently updated first. Subsessions the reader
-    /// hides are carried by their Sidekick's row, read off the whole of each
-    /// Origin before the current Workspace narrows it, since a Sidekick's
-    /// Session is rooted elsewhere — which narrowing keeps for the
-    /// Subsessions it hides here (see [`PresentedSession::narrowed`]).
-    fn sessions(&self) -> Vec<PresentedSession<'_>> {
-        let sessions = if self.scope == SessionPickerScope::Everywhere {
+    /// The rows on offer, most recently updated first, every Session its own.
+    fn sessions(&self) -> Vec<&ListedSession> {
+        let mut rows = if self.scope == SessionPickerScope::Everywhere {
             self.listing.sessions_across(&self.everywhere_origins)
         } else {
             self.listing.sessions().iter().collect()
         };
-        let narrowed = self.hides_subsessions && self.scope == SessionPickerScope::CurrentWorkspace;
-        let current_workspace = self.listing.current_workspace();
-        let mut rows = present(sessions, self.owners(), self.hides_subsessions, |origin| {
-            !self.recovering_origins.contains(origin) && !self.unrefreshed_origins.contains(origin)
-        })
-        .into_iter()
-        .filter_map(|row| {
-            if narrowed {
-                row.narrowed(|session| rooted_at(session, current_workspace))
-            } else {
-                Some(row)
-            }
-        })
-        .collect::<Vec<_>>();
         rows.sort_by_key(|row| Reverse(row.updated_at()));
         rows
     }
 
     /// What the picker asks of the server for the current Workspace: that
-    /// Workspace alone, or — while Subsessions are hidden — the whole of the
-    /// Outlook, which the picker then narrows itself.
+    /// Workspace alone.
     fn current_workspace_scope(&self) -> SessionListScope {
-        if self.hides_subsessions {
-            SessionListScope::AllWorkspaces
-        } else {
-            SessionListScope::CurrentWorkspace(self.listing.current_workspace().to_owned())
-        }
+        SessionListScope::CurrentWorkspace(self.listing.current_workspace().to_owned())
     }
 
     /// Asks the listing again and puts the picker back where a fresh listing
@@ -805,7 +692,6 @@ impl SessionPicker {
         self.forget_selection();
         self.awaiting_dispatch.clear();
         self.window.open();
-        self.ask_for_owners();
         match self.scope {
             SessionPickerScope::CurrentWorkspace => SessionPickerListing::Origin(
                 self.listing.refresh_in(self.current_workspace_scope()),

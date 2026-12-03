@@ -560,18 +560,10 @@ fn queued_prompts_intervention_and_subagent_browse_dim_when_empty() {
         CommandAvailability::Available
     );
 
-    // Browse subagents: none working -> dimmed; active subagent or working sessions beneath -> available.
+    // Browse subagents: none working -> dimmed; an active subagent -> available.
     assert_eq!(
         idle.command_availability(SemanticCommandId::SubagentBrowse, &desktop),
         CommandAvailability::Unavailable("No subagents are working".to_owned())
-    );
-    let beneath = AvailabilityContext {
-        sessions_beneath_working: true,
-        ..AvailabilityContext::for_desktop()
-    };
-    assert_eq!(
-        idle.command_availability(SemanticCommandId::SubagentBrowse, &beneath),
-        CommandAvailability::Available
     );
     let mut with_sub = snapshot();
     with_sub.activities.push(Activity::Subagent {

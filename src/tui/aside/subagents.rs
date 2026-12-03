@@ -1,14 +1,8 @@
 //! The Subagents Section: the tree of Sessions the open Session belongs to,
 //! its top-level Session first and every Subagent beneath the Session that
 //! spawned it — working branches ahead of settled ones, newest spawn first —
-//! headed by how many Subagents there are and how many of them work.
-//!
-//! Where a Sidekick's Session heads the tree the Section answers for
-//! everything that Sidekick has a hand in, and is headed **Sessions**: beneath
-//! the Sidekick's own Subagents stand its Subsessions and the Sessions it
-//! acted on, alike, each in three lines with its own Subagents beneath it. A
-//! Session on a Remote names that Remote at the head of its second line, and
-//! choosing it opens it there, turning the Outlook toward that Remote.
+//! headed by how many Subagents there are and how many of them work. A
+//! Sidekick's Session presents its Subagents as any other Session does.
 
 use crate::tui::commands::InvokeOn as _;
 use ratatui::{
@@ -19,7 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
-    SubagentTreeSession, Waiting,
+    Waiting,
 };
 use crate::theme::Theme;
 use shaman_client_model::providers::name_without_catalog;
@@ -28,13 +22,12 @@ use super::super::{
     commands::{SemanticCommandId, SemanticInvocation},
     provider_icons::provider_icon,
     render::{shimmered_label_spans, working_duration},
-    sidebar::workspace_name,
     slots::truncate_to_width,
     spinner,
     transcript::{humanized_duration, subagent_marker},
 };
 use super::{
-    SubagentTreeReading, TreeEntry, TreeNode,
+    SubagentTreeReading, TreeEntry,
     section::{
         Section, SectionContext, SectionHeader, SectionRow, SectionRowKey, SectionView,
         SubagentTreeView,
@@ -47,27 +40,10 @@ pub(in crate::tui) struct SubagentsSection;
 /// Session is Monitoring.
 const MONITORING: &str = "monitoring";
 
-/// What the entry of a Session whose Remote does not answer says in place of
-/// its Model and time, which it has nothing current to say of — and in place
-/// of its Title, where the Remote never said one.
+/// What the entry of a Subagent whose Remote does not answer says in place
+/// of its Model and time, which it has nothing current to say of — and in
+/// place of its Title, where the Remote never said one.
 const NOT_ANSWERING: &str = "not answering";
-
-/// What the entry of a Remote's Session says beside its Model where not all
-/// of the Subagents beneath it are shown: that there are more, and that
-/// opening the Session — read from its Remote, not from what this Section
-/// keeps of it — shows them.
-const NOT_ALL_SHOWN: &str = "open for all subagents";
-
-/// What the entry of a Session the Sidekick's act on is not yet known to
-/// have reached says in place of its Model and time, as one whose Remote does
-/// not answer says it is not answering.
-const NOT_CONFIRMED: &str = "not confirmed";
-
-/// What stands between a Remote's name and the Workspace it leads.
-const REMOTE_SEPARATOR: &str = " · ";
-
-/// What the Section is headed where a Sidekick's Session heads the tree.
-const SESSIONS: &str = "Sessions";
 
 impl Section for SubagentsSection {
     fn name(&self) -> &'static str {
@@ -137,16 +113,13 @@ impl Section for SubagentsSection {
         }
         for entry in tree.depth_first() {
             if tree
-                .reference_to(entry.node.origin(), entry.node.session_id())
+                .reference_to(entry.node.origin.as_deref(), entry.node.session_id)
                 .as_ref()
                 == Some(context.open)
             {
                 current = Some(rows.len());
             }
-            let (row, working) = match entry.node {
-                TreeNode::Subagent(subagent) => subagent_row(tree, &entry, subagent, context),
-                TreeNode::Session(session) => session_row(tree, &entry, session, context),
-            };
+            let (row, working) = subagent_row(tree, &entry, entry.node, context);
             animates |= working;
             rows.push(row);
             if working && let Some(row) = rows.last_mut() {
@@ -156,11 +129,7 @@ impl Section for SubagentsSection {
         }
         Ok(SectionView {
             header: SectionHeader {
-                name: if tree.is_sidekicks() {
-                    SESSIONS
-                } else {
-                    self.name()
-                },
+                name: self.name(),
                 count: Some(tree.entry_count()),
                 // Nothing working goes unsaid rather than counted as none.
                 working: Some(tree.working_count()).filter(|working| *working > 0),
@@ -187,9 +156,8 @@ fn subagent_row(
     let reference = tree.reference_to(subagent.origin.as_deref(), subagent.session_id);
     let open = reference.as_ref() == Some(context.open);
     let (marker, marker_style) = subagent_marker(subagent.status, theme);
-    // One beneath a Remote's Session whose Remote does not answer, or whose
-    // tree there is not read, names itself, dimmed, and says nothing of its
-    // work: no Marker, outcome, time or Intervention.
+    // One whose Remote does not answer names itself, dimmed, and says nothing
+    // of its work: no Marker, outcome, time or Intervention.
     let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
     let time = work_time(
         working,
@@ -252,19 +220,11 @@ fn subagent_row(
                 context,
             ),
         ],
-        // One beneath a Remote's Session is opened on that Remote, turning
-        // the Outlook toward it, as that Session's entry opens it.
+        // One on a Remote is opened there, turning the Outlook toward it.
         invocation: reference
             .as_ref()
             .filter(|reference| *reference != context.open)
-            .map(|reference| {
-                let opening = if subagent.origin.is_some() {
-                    SemanticCommandId::SessionOpen
-                } else {
-                    SemanticCommandId::SubagentOpen
-                };
-                opening.on_session(reference.clone())
-            }),
+            .map(|reference| SemanticCommandId::SubagentOpen.on_session(reference.clone())),
         key: Some(SectionRowKey::Session(reference.unwrap_or_else(|| {
             SessionReference::new(tree.origin().clone(), subagent.session_id)
         }))),
@@ -272,12 +232,10 @@ fn subagent_row(
     (row, working)
 }
 
-/// The top-level Session's entry, and whether it works, drawn as the entry
-/// of a Session beneath a Sidekick is: its own Marker and Title; where a
-/// Sidekick's Session heads the tree, its Workspace beside its Icon; and the
-/// Provider and Model its Agent Selection names, with the time its own Turns
-/// took. The rule the entries beneath it hang from begins beneath its
-/// Marker.
+/// The top-level Session's entry, and whether it works: its own Marker and
+/// Title, and the Provider and Model its Agent Selection names, with the
+/// time its own Turns took. The rule the entries beneath it hang from begins
+/// beneath its Marker.
 fn top_level_row(
     tree: &SubagentTreeReading,
     open: bool,
@@ -287,15 +245,12 @@ fn top_level_row(
     let reference = tree.reference_to(None, top_level.session_id);
     let (lines, working) = session_lines(
         &SessionParts {
-            origin: None,
             title: if top_level.title_pending {
                 shaman_client_model::header::INITIALISING_TITLE
             } else {
                 &top_level.title
             },
             title_pending: top_level.title_pending,
-            workspace_path: &top_level.workspace_path,
-            workspace_icon: top_level.workspace_icon.as_deref(),
             provider: top_level.provider.as_ref(),
             model: top_level.model.as_ref(),
             status: top_level.status,
@@ -303,14 +258,8 @@ fn top_level_row(
             working_since: top_level.own_working_since,
             monitoring: top_level.monitoring_since.is_some(),
             waiting: top_level.waits(),
-            subagents_unshown: false,
-            silent: None,
         },
-        EntryGuides {
-            first: String::new(),
-            beneath: tree.top_level_continuation_guides(),
-        },
-        tree.is_sidekicks(),
+        tree.top_level_continuation_guides(),
         reference.as_ref(),
         open,
         context,
@@ -328,75 +277,10 @@ fn top_level_row(
     (row, working)
 }
 
-/// The entry of a Session a Sidekick has a hand in, and whether it works,
-/// drawn alike whether the Sidekick began it or only acted on it. It takes
-/// three lines: its Marker and Title; where it works, its Workspace beside
-/// its Icon; and the Model its Agent Selection names, with its outcome where
-/// the Marker would not tell, and the time a Subagent's entry carries.
-fn session_row(
-    tree: &SubagentTreeReading,
-    entry: &TreeEntry<'_>,
-    session: &SubagentTreeSession,
-    context: &SectionContext<'_>,
-) -> (SectionRow, bool) {
-    let reference = tree.reference_to(session.origin.as_deref(), session.session_id);
-    let open = reference.as_ref() == Some(context.open);
-    // One the Sidekick's act on is not known to have reached stands as one
-    // whose Remote does not answer does, saying which it is.
-    let silent = if session.unanswered {
-        Some(NOT_ANSWERING)
-    } else {
-        session.unconfirmed.then_some(NOT_CONFIRMED)
-    };
-    let (lines, working) = session_lines(
-        &SessionParts {
-            origin: session.origin.as_deref(),
-            title: &session.title,
-            title_pending: false,
-            workspace_path: &session.workspace_path,
-            workspace_icon: session.workspace_icon.as_deref(),
-            provider: session.provider.as_ref(),
-            model: session.model.as_ref(),
-            status: session.status,
-            worked_ms: session.worked_ms,
-            working_since: session.working_since,
-            monitoring: session.monitoring_since.is_some(),
-            waiting: session.waits(),
-            subagents_unshown: session.subagents_unshown,
-            silent,
-        },
-        EntryGuides {
-            first: entry.guides(),
-            beneath: entry.continuation_guides(),
-        },
-        true,
-        reference.as_ref(),
-        open,
-        context,
-    );
-    let row = SectionRow {
-        lines,
-        invocation: reference
-            .as_ref()
-            .filter(|reference| *reference != context.open)
-            .map(|reference| SemanticCommandId::SessionOpen.on_session(reference.clone())),
-        key: Some(SectionRowKey::Session(reference.unwrap_or_else(|| {
-            SessionReference::new(tree.origin().clone(), session.session_id)
-        }))),
-    };
-    (row, working)
-}
-
-/// What a Session's entry says of it, whether the Session heads the tree or
-/// stands beneath a Sidekick.
+/// What the top-level Session's entry says of it.
 struct SessionParts<'a> {
-    /// The Remote the Session lives on, by the name the tree's Server knows
-    /// it by, where it lives on one.
-    origin: Option<&'a str>,
     title: &'a str,
     title_pending: bool,
-    workspace_path: &'a std::path::Path,
-    workspace_icon: Option<&'a str>,
     provider: Option<&'a ProviderId>,
     model: Option<&'a ModelId>,
     status: Option<ActivityStatus>,
@@ -407,27 +291,15 @@ struct SessionParts<'a> {
     /// What waits on the reader in the Session's own Transcript, where
     /// anything does.
     waiting: Option<Waiting>,
-    /// Whether some of the Subagents beneath it are not shown.
-    subagents_unshown: bool,
-    /// Why nothing of its work is current, where nothing is.
-    silent: Option<&'static str>,
 }
 
-/// The guides leading an entry's lines: its first, and those beneath it.
-struct EntryGuides {
-    first: String,
-    beneath: String,
-}
-
-/// The lines of a Session's entry, and whether it works: its Marker and
-/// Title; where `names_workspace`, its Workspace beside its Icon, preceded
-/// by its Remote where it lives on one; and the Provider and Model of its
-/// Agent Selection, with its outcome where the Marker would not tell, and
-/// the time a Subagent's entry carries.
+/// The lines of the top-level Session's entry, and whether it works: its
+/// Marker and Title, and the Provider and Model of its Agent Selection, with
+/// its outcome where the Marker would not tell, and the time a Subagent's
+/// entry carries. `beneath` leads its second line.
 fn session_lines(
     parts: &SessionParts<'_>,
-    guides: EntryGuides,
-    names_workspace: bool,
+    beneath: String,
     reference: Option<&SessionReference>,
     open: bool,
     context: &SectionContext<'_>,
@@ -464,19 +336,10 @@ fn session_lines(
             .and_then(|origin| context.catalog_names.model(origin, parts.provider, model))
             .unwrap_or(model.as_str())
     });
-    // A Remote's Session whose Subagents are not all shown here says so
-    // beside its Model, its tree there running past what is kept of one.
-    let model = match (model, parts.subagents_unshown) {
-        (Some(model), true) => Some(format!("{model} · {NOT_ALL_SHOWN}")),
-        (None, true) => Some(NOT_ALL_SHOWN.to_owned()),
-        (model, false) => model.map(ToOwned::to_owned),
-    };
-    let mut lines = vec![if let Some(silent) = parts.silent {
-        unanswered_title_line(guides.first, parts.title, silent, open, width, context)
-    } else {
+    let lines = vec![
         title_line(
             TitleParts {
-                guides: guides.first,
+                guides: String::new(),
                 marker: marker.map(|(marker, style)| (marker.to_owned(), style)),
                 title: parts.title,
                 subdued: parts.title_pending,
@@ -484,23 +347,12 @@ fn session_lines(
             open,
             width,
             context,
-        )
-    }];
-    if names_workspace {
-        lines.push(location_line(
-            parts.location(guides.beneath.clone(), reference, context),
-            width,
-            context,
-        ));
-    }
-    lines.push(if let Some(silent) = parts.silent {
-        not_answering_line(guides.beneath, silent, width, context)
-    } else {
+        ),
         selection_line(
             SelectionParts {
-                guides: guides.beneath,
+                guides: beneath,
                 provider,
-                model: model.as_deref(),
+                model,
                 outcome: parts.status.and_then(|status| {
                     Some((outcome_word(status)?, subagent_marker(status, theme).1))
                 }),
@@ -508,70 +360,15 @@ fn session_lines(
             },
             width,
             context,
-        )
-    });
+        ),
+    ];
     (lines, working)
 }
 
-impl<'a> SessionParts<'a> {
-    /// Where the entry says the Session works: its Remote, where it lives on
-    /// one, and its Workspace beside its Icon, named in the paths of the
-    /// Server `reference` reaches it on, where the client has heard how that
-    /// Server spells them.
-    fn location(
-        &self,
-        guides: String,
-        reference: Option<&SessionReference>,
-        context: &SectionContext<'_>,
-    ) -> LocationParts<'a> {
-        let paths = reference.and_then(|reference| {
-            if reference.origin == context.open.origin {
-                context.workspace_paths
-            } else {
-                context.remote_workspace_paths.get(&reference.origin)
-            }
-        });
-        // One whose Remote does not answer keeps the Workspace it was last
-        // known by, where it was known by one.
-        let workspace = if self.workspace_path.as_os_str().is_empty() {
-            String::new()
-        } else {
-            paths.map_or_else(
-                || any_workspace_name(self.workspace_path),
-                |paths| paths.name(self.workspace_path),
-            )
-        };
-        let icon = (context.show_icons && !workspace.is_empty()).then(|| {
-            self.workspace_icon
-                .and_then(shaman_icons::glyph)
-                .unwrap_or(shaman_icons::FOLDER)
-        });
-        LocationParts {
-            guides,
-            remote: self.origin,
-            remote_icon: context.show_icons.then_some(shaman_icons::MONITOR),
-            icon,
-            workspace,
-        }
-    }
-}
-
-/// The name of the Workspace at `path` where the client has not heard how
-/// its Server spells paths: the last part of it, on either separator, since a
-/// Remote's paths may be another platform's.
-fn any_workspace_name(path: &std::path::Path) -> String {
-    let spelled = path.to_string_lossy();
-    let trimmed = spelled.trim_end_matches(['/', '\\']);
-    match trimmed.rsplit(['/', '\\']).next() {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => workspace_name(path),
-    }
-}
-
-/// The first line of the entry of a Session whose Remote does not answer, or
-/// that the Sidekick's act on is not known to have reached: the guides and
-/// then, dimmed and with no Marker — nothing of its work being current — the
-/// Title last given it, or `silent`, saying why, where it was given none.
+/// The first line of the entry of a Subagent whose Remote does not answer:
+/// the guides and then, dimmed and with no Marker — nothing of its work
+/// being current — the Title last given it, or `silent`, saying why, where
+/// it was given none.
 fn unanswered_title_line(
     guides: String,
     title: &str,
@@ -595,24 +392,6 @@ fn unanswered_title_line(
     };
     let room = line.room_beside(&[]);
     line.push(truncate_to_width(title, room), style);
-    Line::from(line.spans)
-}
-
-/// The third line of the entry of a Session whose Remote does not answer, or
-/// that the Sidekick's act on is not known to have reached: the guides
-/// carried on beneath its first, then, dimmed, `silent`, saying which, in
-/// place of its Model and time.
-fn not_answering_line(
-    guides: String,
-    silent: &str,
-    width: usize,
-    context: &SectionContext<'_>,
-) -> Line<'static> {
-    let theme = context.theme;
-    let mut line = Pieces::beside(width, None);
-    line.push_within(&guides, theme.text.subdued);
-    let room = line.room_beside(&[]);
-    line.push(truncate_to_width(silent, room), theme.text.subdued);
     Line::from(line.spans)
 }
 
@@ -750,8 +529,7 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
 
 /// What choosing an entry does: `opening` its Session, or nothing for the
 /// Session already open. A Subagent's entry opens through the same route its
-/// Transcript row and the Subagent Picker take; the entry of a Session a
-/// Sidekick has a hand in opens it as the top-level Session it is.
+/// Transcript row and the Subagent Picker take.
 fn open_invocation(
     opening: SemanticCommandId,
     tree: &SubagentTreeReading,
@@ -781,18 +559,6 @@ struct DetailParts<'a> {
     outcome: Option<(&'static str, Style)>,
     /// What the line's right-aligned slot says, in its style.
     right: Option<(String, Style)>,
-}
-
-struct LocationParts<'a> {
-    guides: String,
-    /// The Remote the Session lives on, where it lives on one.
-    remote: Option<&'a str>,
-    /// The glyph the Remote is named beside, where Icons are drawn.
-    remote_icon: Option<char>,
-    /// The glyph the Workspace is named beside, where Icons are drawn.
-    icon: Option<char>,
-    /// The Workspace's name.
-    workspace: String,
 }
 
 struct SelectionParts<'a> {
@@ -910,65 +676,7 @@ fn detail_line(
     Line::from(line.spans)
 }
 
-/// The second line of a Session's entry beneath a Sidekick: the guides
-/// carried on beneath its first, then, dimmed, the Remote the Session lives
-/// on beside its glyph where it lives on one, and the Workspace it works in
-/// beside its Icon. Where the line runs short the Remote's name gives way
-/// first — cut short with an ellipsis, its glyph kept, then left out with its
-/// glyph and what parts it from the Workspace — and only then is the
-/// Workspace's name cut short, its Icon kept.
-fn location_line(
-    parts: LocationParts<'_>,
-    width: usize,
-    context: &SectionContext<'_>,
-) -> Line<'static> {
-    let theme = context.theme;
-    let mut line = Pieces::beside(width, None);
-    line.push_within(&parts.guides, theme.text.subdued);
-    let icon = parts.icon.map(|icon| format!("{icon} "));
-    let workspace_width = icon.as_ref().map_or(0, |icon| icon.width()) + parts.workspace.width();
-    let remote_icon = parts.remote_icon.map(|icon| format!("{icon} "));
-    let remote_icon_width = remote_icon.as_ref().map_or(0, |icon| icon.width());
-    match parts.remote {
-        // A Session with nothing current to say of its Workspace is named by
-        // its Remote alone.
-        Some(remote) if workspace_width == 0 => {
-            let room = line.room_beside(&[]).saturating_sub(remote_icon_width);
-            if room >= remote.width().min(2) {
-                if let Some(remote_icon) = remote_icon {
-                    line.push(remote_icon, theme.text.subdued);
-                }
-                line.push(truncate_to_width(remote, room), theme.text.subdued);
-            }
-        }
-        // The Remote's name keeps at least a character and the ellipsis
-        // where it is cut, its glyph beside it, or gives way altogether.
-        Some(remote) => {
-            let room = line
-                .room_beside(&[])
-                .saturating_sub(workspace_width + REMOTE_SEPARATOR.width() + remote_icon_width);
-            if room >= remote.width().min(2) {
-                if let Some(remote_icon) = &remote_icon {
-                    line.push(remote_icon.clone(), theme.text.subdued);
-                }
-                line.push(truncate_to_width(remote, room), theme.text.subdued);
-                line.push(REMOTE_SEPARATOR.to_owned(), theme.text.subdued);
-            }
-        }
-        None => {}
-    }
-    if let Some(icon) = icon {
-        line.push_within(&icon, theme.text.subdued);
-    }
-    let room = line.room_beside(&[]);
-    line.push(
-        truncate_to_width(&parts.workspace, room),
-        theme.text.subdued,
-    );
-    Line::from(line.spans)
-}
-
-/// The third line of a Session's entry beneath a Sidekick: the guides
+/// The second line of the top-level Session's entry: the guides
 /// carried on beneath its first, the Provider of its Agent Selection beside
 /// its glyph and the Model that Selection names, dimmed, its outcome where
 /// its Marker does not say it, and the right slot right-aligned. Where the

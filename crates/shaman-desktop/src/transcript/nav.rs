@@ -268,7 +268,7 @@ fn transcript_stops(window: &Window) -> Vec<TranscriptStop> {
         });
     }
     if window.model.working_indicator().is_some() {
-        let action = if window.model.has_working_subagents_for_picker() {
+        let action = if window.model.has_subagents_to_browse() {
             TranscriptRowAction::OpenSubagentPicker
         } else {
             TranscriptRowAction::None

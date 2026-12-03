@@ -10,7 +10,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
-    path::Path,
     time::Instant,
 };
 
@@ -26,11 +25,10 @@ use unicode_width::UnicodeWidthStr;
 use crate::managed_client::SubagentTreeEvent;
 use crate::protocol::{
     AsideVisibility, EffectiveSettings, Outlook, SessionReference, SessionTimestamp,
-    SubagentTreeSession, WorkspacePaths,
 };
 use crate::theme::Theme;
 pub(super) use shaman_client_model::subagent_tree::{
-    SubagentTreeReading, TREE_LOADING_DELAY, TreeEntry, TreeNode,
+    SubagentTreeReading, TREE_LOADING_DELAY, TreeEntry,
 };
 
 use super::{
@@ -366,8 +364,6 @@ impl Aside {
             truecolor: presentation.truecolor,
             now: presentation.session_now,
             show_icons: presentation.show_icons,
-            workspace_paths: presentation.workspace_paths,
-            remote_workspace_paths: presentation.remote_workspace_paths,
             catalog_names: presentation.catalog_names,
         };
         built_in_sections()
@@ -473,44 +469,12 @@ impl Aside {
     /// The top-level Session heading the Subagent tree `open` belongs to,
     /// where a tree the per-tree subscription delivered says — including one
     /// whose subscription has since failed, which still names it. `None`
-    /// while no such tree is in hand. Within a Sidekick's tree a Subsession
-    /// heads its own Subagents, so it answers for them and for itself.
+    /// while no such tree is in hand.
     pub(super) fn top_level_of(&self, open: &SessionReference) -> Option<SessionReference> {
         let reading = self
             .tree_for(open)
             .or_else(|| self.tree.ended_for(open).and_then(|end| end.tree.as_ref()))?;
-        Some(
-            reading
-                .heading(open)
-                .unwrap_or_else(|| reading.top_level_reference()),
-        )
-    }
-
-    /// The working Sessions a Sidekick has a hand in, where `open` is the
-    /// Sidekick's Session heading the tree in hand: its Subsessions and the
-    /// Sessions it acted on, in the order its Section lists them, each with
-    /// the Session it stands for as this client reaches it — none on a
-    /// Remote of a Remote, which this client cannot reach. A Session works
-    /// while anything in its branch does — its own Turn, or the Subagents
-    /// outliving one.
-    pub(super) fn working_sessions_beneath(
-        &self,
-        open: &SessionReference,
-    ) -> Vec<(SessionReference, &SubagentTreeSession)> {
-        self.tree_for(open)
-            .filter(|reading| reading.top_level_reference() == *open)
-            .map(|reading| {
-                reading
-                    .working_sessions()
-                    .into_iter()
-                    .filter_map(|session| {
-                        reading
-                            .reference_to(session.origin.as_deref(), session.session_id)
-                            .map(|reference| (reference, session))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        Some(reading.top_level_reference())
     }
 
     /// Notes that the reader opened `opened`. Opening a Session of a tree
@@ -626,23 +590,8 @@ impl Aside {
                 true
             }
             // A deleted tree is dropped without complaint: deleting the open
-            // top-level Session has already moved the view away. A
-            // Subsession outlives its Sidekick's Session, though, and heads a
-            // tree of its own from then on, so a reader standing in one has
-            // that tree asked for instead.
+            // top-level Session has already moved the view away.
             SubagentTreeEvent::Deleted => {
-                if let Some(open) = open
-                    && self.tree.through.as_ref() == Some(&through)
-                    && self
-                        .tree
-                        .reading
-                        .as_ref()
-                        .is_some_and(|reading| reading.outlives_its_head(open))
-                {
-                    self.tree.through = None;
-                    self.tree.reading = None;
-                    return true;
-                }
                 self.end_tree(through, None);
                 true
             }
@@ -689,58 +638,17 @@ impl Aside {
         }
     }
 
-    /// Where the Session a Sidekick's tree in hand lists on a Remote works,
-    /// for the entry standing for `reference` — that Session's, or a
-    /// Subagent's beneath it: what opening that entry turns the Outlook
-    /// toward the Remote with, where the client remembers no Workspace of its
-    /// own there. One whose Remote never said where it works says nowhere.
-    /// `None` where no entry of the tree in hand stands for `reference`.
-    pub(super) fn remote_entry_workspace(
-        &self,
-        reference: &SessionReference,
-    ) -> Option<Option<&Path>> {
-        let reading = self.tree.reading.as_ref()?;
-        let remote = reference.origin.remote_name()?;
-        if *reading.origin() != Outlook::Local {
-            return None;
-        }
-        let tree = reading.snapshot();
-        // A Subagent beneath a Remote's Session works where that Session
-        // does.
-        let mut at = reference.session_id;
-        for _ in 0..=tree.subagents.len() {
-            if let Some(session) = tree.sessions.iter().find(|session| {
-                session.session_id == at && session.origin.as_deref() == Some(remote)
-            }) {
-                let path = session.workspace_path.as_path();
-                return Some((!path.as_os_str().is_empty()).then_some(path));
-            }
-            at = tree
-                .subagents
-                .iter()
-                .find(|entry| entry.session_id == at && entry.origin.as_deref() == Some(remote))?
-                .parent_session_id;
-        }
-        None
-    }
-
     /// The Remotes the tree in hand names Sessions on, whose catalogs say
     /// what those Sessions' Providers and Models are called.
     pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
         let Some(reading) = self.tree.reading.as_ref() else {
             return HashSet::new();
         };
-        let tree = reading.snapshot();
-        let sessions = tree
-            .sessions
-            .iter()
-            .map(|session| (session.origin.as_deref(), session.session_id));
-        let subagents = tree
+        reading
+            .snapshot()
             .subagents
             .iter()
-            .map(|entry| (entry.origin.as_deref(), entry.session_id));
-        sessions
-            .chain(subagents)
+            .map(|entry| (entry.origin.as_deref(), entry.session_id))
             .filter(|(origin, _)| origin.is_some())
             .filter_map(|(origin, session_id)| reading.reference_to(origin, session_id))
             .map(|reference| reference.origin)
@@ -915,12 +823,6 @@ pub(super) struct AsidePresentation<'a> {
     pub(super) session_now: SessionTimestamp,
     /// Whether Icons are drawn at all.
     pub(super) show_icons: bool,
-    /// How the open Session's Server spells and names its paths, where it
-    /// has said.
-    pub(super) workspace_paths: Option<&'a WorkspacePaths>,
-    /// How each Server the client has heard from spells and names its
-    /// paths.
-    pub(super) remote_workspace_paths: &'a HashMap<Outlook, WorkspacePaths>,
     /// How each Server's latest catalog names its Providers and Models.
     pub(super) catalog_names: CatalogNames<'a>,
 }
@@ -1242,7 +1144,7 @@ mod tests {
         assert_eq!(
             ordered
                 .iter()
-                .map(|entry| (entry.node.session_id(), entry.guides()))
+                .map(|entry| (entry.node.session_id, entry.guides()))
                 .collect::<Vec<_>>(),
             vec![
                 (second, "├ ".to_owned()),
@@ -1306,7 +1208,7 @@ mod tests {
             reading
                 .depth_first()
                 .iter()
-                .map(|entry| entry.node.session_id())
+                .map(|entry| entry.node.session_id)
                 .collect::<Vec<_>>(),
             vec![working, settled_parent, deep, newest, oldest],
             "a branch with work still going anywhere in it stands before the settled \

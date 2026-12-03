@@ -147,16 +147,16 @@ fn role(usd: f64, partial: bool) -> CountedCost {
 }
 
 /// The mockup's $413.27 divided: 71% the user's own Sessions', 22% their
-/// Subagents', 9% of it brokered, 6% Sidekicks', 1% Subsessions', and under
-/// 1% Shaman's own Errands'.
+/// Subagents', 9% of it brokered, 7% Sidekicks', and under 1% Shaman's own
+/// Errands'.
 fn worked_delegation() -> DelegationInsights {
     DelegationInsights {
         own_sessions: role(293.13, false),
         native_subagents: role(53.67, false),
         brokered_subagents: role(37.16, false),
-        sidekicks: role(24.77, false),
-        subsessions: role(4.13, false),
+        sidekicks: role(28.90, false),
         errands: role(0.41, false),
+        ..DelegationInsights::default()
     }
 }
 
@@ -1441,8 +1441,7 @@ fn the_delegation_panel_divides_cost_by_role_with_brokered_subagents_beside_thei
         vec![
             "own sessions 71% $293.13 ████████████",
             "Subagents 22% $90.83 ███▊ brokered 9%",
-            "Sidekicks 6% $24.77 █",
-            "Subsessions 1% $4.13 ▏",
+            "Sidekicks 7% $28.90 █▎",
             "Errands <1% $0.41 ▏",
             "A Claude session's subagents are in its cost",
         ]
@@ -1456,7 +1455,7 @@ fn the_delegation_panel_s_errands_row_states_shaman_s_own_cost_in_the_errands_co
     let application = on_insights(Ok(report));
 
     let lines = panel_lines_at(&application, "Delegation (cost)", 140);
-    assert_eq!(lines[4], "Errands 9%+ $41.33+ ██▌");
+    assert_eq!(lines[3], "Errands 9%+ $41.33+ ██▌");
     let buffer = rendered_application_buffer(&application, 140, HEIGHT);
     let bar = |label: &str| {
         let (x, y) = text_position(&buffer, label);
@@ -1478,11 +1477,11 @@ fn the_delegation_panel_s_errands_row_states_shaman_s_own_cost_in_the_errands_co
 fn a_role_whose_cost_is_partial_says_so_with_a_plus() {
     let mut report = worked();
     report.delegation.brokered_subagents.is_partial = true;
-    report.delegation.subsessions = CountedCost {
+    report.delegation.sidekicks = CountedCost {
         amount: None,
         is_partial: true,
     };
-    report.delegation.sidekicks = CountedCost::default();
+    report.delegation.errands = CountedCost::default();
     let application = on_insights(Ok(report));
 
     // Wide enough for every Cost beside the bars and the brokered share.
@@ -1491,11 +1490,11 @@ fn a_role_whose_cost_is_partial_says_so_with_a_plus() {
         lines[1], "Subagents 24%+ $90.83+ ██████▍ brokered 10%+",
         "partial where its brokered part is, and its shares of a partial whole"
     );
-    assert_eq!(lines[2], "Sidekicks 0% —", "no work, so no cost to state");
     assert_eq!(
-        lines[3], "Subsessions 0%+ unpriced",
+        lines[2], "Sidekicks 0%+ unpriced",
         "work, none of it priced, is never a zero"
     );
+    assert_eq!(lines[3], "Errands 0% —", "no work, so no cost to state");
 }
 
 #[test]

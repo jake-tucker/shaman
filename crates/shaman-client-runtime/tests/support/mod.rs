@@ -32,7 +32,6 @@ use shaman::{
 use shaman_client_model::{
     client::ClientModel,
     entrance::{Applied, ClientEvent, ReaderAct},
-    keys::Moment,
     listing::{SessionListScope, SessionListSurface, SessionListing},
 };
 use shaman_client_runtime::{
@@ -526,7 +525,7 @@ impl Held {
         };
         let lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
         let stream = matches!(event, RuntimeEvent::Session(_));
-        let Ok(event) = taking::model_event(event, moment()) else {
+        let Ok(event) = taking::model_event(event, Instant::now()) else {
             return Vec::new();
         };
         let applied = match self.model.apply(event) {
@@ -584,7 +583,7 @@ impl Held {
     ) -> Vec<TestAsk> {
         let mut asks = owed::owed(self.apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
-            moment(),
+            Instant::now(),
         ))));
         asks.push(owed::opening(reference));
         asks
@@ -652,13 +651,6 @@ impl Held {
                     .collect()
             })
             .unwrap_or_default()
-    }
-}
-
-fn moment() -> Moment {
-    Moment {
-        now: Instant::now(),
-        sessions_beneath_working: false,
     }
 }
 

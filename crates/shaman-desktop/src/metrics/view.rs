@@ -1746,7 +1746,6 @@ fn share_donut_section(
                 ("Own sessions", deleg.own_sessions, SeriesTone::Palette(0)),
                 ("Subagents", subagents, SeriesTone::Palette(1)),
                 ("Sidekicks", deleg.sidekicks, SeriesTone::Palette(2)),
-                ("Subsessions", deleg.subsessions, SeriesTone::Palette(3)),
                 ("Errands", deleg.errands, SeriesTone::Errands),
             ];
             let slices = entries

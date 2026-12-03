@@ -1,7 +1,7 @@
 //! The Subagent bar (standing in the composer's place while a Subagent's
 //! Session is open) and the docked Subagent Picker (standing over the composer
-//! or bar to browse and stop working Subagents, or in a Sidekick's Session the
-//! working Sessions the Sidekick has a hand in).
+//! or bar to browse and stop working Subagents, headed `"Subagents"` whichever
+//! Session is open, a Sidekick's included).
 //!
 //! Both read directly from `shaman-client-model` (ADR-0084):
 //! - [`bar_view`] draws the Subagent's Marker, name, confirmed Model, standing,
@@ -26,7 +26,6 @@ use crate::chords::{
     ListStep, bare_chord, button_label_with_key, format_chord, list_step, tooltip_with_chord,
 };
 use crate::composer::{bare, keys_of};
-use crate::icons;
 use crate::platform::Platform;
 use crate::theme;
 use crate::transcript::{mark, viewport_key};
@@ -53,7 +52,6 @@ pub(crate) const SUBAGENT_PICKER_HINTS_KEY: &str = "subagent-picker-hints";
 
 /// Shared user-visible words.
 pub(crate) const SUBAGENTS_LABEL: &str = "Subagents";
-pub(crate) const SESSIONS_LABEL: &str = "Sessions";
 pub(crate) const STOP_LABEL: &str = "Stop";
 pub(crate) const BACK_LABEL: &str = "Back";
 
@@ -289,23 +287,6 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
     }
     let c = &kit.c;
     let selected = window.model.subagent_picker().selected();
-    let is_sidekick = window
-        .model
-        .open()
-        .route()
-        .and_then(|open| {
-            window
-                .model
-                .subagent_tree()
-                .tree_for(open)
-                .map(|tree| tree.is_sidekicks() && tree.top_level_reference() == *open)
-        })
-        .unwrap_or(false);
-    let heading = if is_sidekick {
-        SESSIONS_LABEL
-    } else {
-        SUBAGENTS_LABEL
-    };
 
     let selected_stoppable = selected
         .and_then(|sel| rows.iter().find(|r| r.session == *sel))
@@ -325,7 +306,11 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         .pb(2.0)
         .justify_between()
         .center_y()
-        .child(text(heading).font(kit.ty.small_medium).color(c.text_muted))
+        .child(
+            text(SUBAGENTS_LABEL)
+                .font(kit.ty.small_medium)
+                .color(c.text_muted),
+        )
         .child(
             text(hints_text)
                 .key(SUBAGENT_PICKER_HINTS_KEY)
@@ -342,14 +327,14 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         .gap(2.0);
     for entry in &rows {
         let is_selected = selected == Some(&entry.session);
-        list = list.child(picker_row(entry, is_selected, window, kit));
+        list = list.child(picker_row(entry, is_selected, kit));
     }
 
     Some(
         col()
             .key(SUBAGENT_PICKER_KEY)
             .role("listbox")
-            .label(heading)
+            .label(SUBAGENTS_LABEL)
             .focusable(true)
             .w_full()
             .min_w(0.0)
@@ -367,127 +352,56 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
 
 /// One row of the Subagent Picker: depth indent, working Marker, dimmed
 /// metadata, bright title, and a Stop button where stoppable.
-fn picker_row(entry: &SubagentPickerRow, is_selected: bool, window: &Window, kit: &Kit) -> El {
+fn picker_row(entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let row_key = picker_row_key(&entry.session);
     let (spinner, _) = mark(WorkStanding::Running, kit);
     let indent = 6.0 + entry.depth() as f32 * 16.0;
 
-    let (accessible_label, details) = match &entry.kind {
-        SubagentPickerRowKind::Subagent {
-            name,
-            title,
-            model,
-            waiting,
-            ..
-        } => {
-            let meta = match model {
-                Some(model) => format!("{name} · {model}"),
-                None => name.clone(),
-            };
-            let mut line = row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(spinner)
-                .child(text(meta).font(kit.ty.small).color(c.text_faint));
-            if !title.is_empty() {
-                line = line.child(
-                    row().grow(1.0).min_w(0.0).child(
-                        text(title.clone())
-                            .font(kit.ty.ui)
-                            .color(c.text_base)
-                            .truncate(),
-                    ),
-                );
-            } else {
-                line = line.child(el().grow(1.0));
-            }
-            if let Some(waiting) = waiting {
-                line = line.child(
-                    text(waiting.words())
-                        .key(picker_intervention_key(&entry.session))
-                        .font(kit.ty.small)
-                        .color(theme::role(kit, StatusRole::Warning)),
-                );
-            }
-            let spoken = if let Some(waiting) = waiting {
-                format!("{name}, {title}, {}", waiting.words())
-            } else if title.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}, {title}")
-            };
-            (spoken, line)
-        }
-        SubagentPickerRowKind::Session {
-            title,
-            remote,
-            workspace_name,
-            workspace_icon,
-            model,
-            waiting,
-            ..
-        } => {
-            let mut line = row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(spinner);
-            let mut meta = row().gap(5.0).center_y();
-            if let Some(remote) = remote {
-                let remote_glyph = crate::sessions::remote_icon(window, remote);
-                meta = meta
-                    .child(icons::glyph(remote_glyph, 11.0, c.text_faint))
-                    .child(
-                        text(format!("{remote} ·"))
-                            .font(kit.ty.small)
-                            .color(c.text_faint),
-                    );
-            }
-            if !workspace_name.is_empty() {
-                meta = meta
-                    .child(icons::glyph(*workspace_icon, 11.0, c.text_faint))
-                    .child(
-                        text(match model {
-                            Some(model) => format!("{workspace_name} · {model}"),
-                            None => workspace_name.clone(),
-                        })
-                        .font(kit.ty.small)
-                        .color(c.text_faint),
-                    );
-            } else if let Some(model) = model {
-                meta = meta.child(text(model.clone()).font(kit.ty.small).color(c.text_faint));
-            }
-            line = line.child(meta);
-            if !title.is_empty() {
-                line = line.child(
-                    row().grow(1.0).min_w(0.0).child(
-                        text(title.clone())
-                            .font(kit.ty.ui)
-                            .color(c.text_base)
-                            .truncate(),
-                    ),
-                );
-            } else {
-                line = line.child(el().grow(1.0));
-            }
-            if let Some(waiting) = waiting {
-                line = line.child(
-                    text(waiting.words())
-                        .key(picker_intervention_key(&entry.session))
-                        .font(kit.ty.small)
-                        .color(theme::role(kit, StatusRole::Warning)),
-                );
-            }
-            let spoken = waiting.map_or_else(
-                || title.clone(),
-                |waiting| format!("{title}, {}", waiting.words()),
-            );
-            (spoken, line)
-        }
+    let SubagentPickerRowKind::Subagent {
+        name,
+        title,
+        model,
+        waiting,
+        ..
+    } = &entry.kind;
+    let meta = match model {
+        Some(model) => format!("{name} · {model}"),
+        None => name.clone(),
+    };
+    let mut details = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(spinner)
+        .child(text(meta).font(kit.ty.small).color(c.text_faint));
+    if !title.is_empty() {
+        details = details.child(
+            row().grow(1.0).min_w(0.0).child(
+                text(title.clone())
+                    .font(kit.ty.ui)
+                    .color(c.text_base)
+                    .truncate(),
+            ),
+        );
+    } else {
+        details = details.child(el().grow(1.0));
+    }
+    if let Some(waiting) = waiting {
+        details = details.child(
+            text(waiting.words())
+                .key(picker_intervention_key(&entry.session))
+                .font(kit.ty.small)
+                .color(theme::role(kit, StatusRole::Warning)),
+        );
+    }
+    let accessible_label = if let Some(waiting) = waiting {
+        format!("{name}, {title}, {}", waiting.words())
+    } else if title.is_empty() {
+        name.clone()
+    } else {
+        format!("{name}, {title}")
     };
 
     let open_target = entry.session.clone();

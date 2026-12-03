@@ -17,17 +17,9 @@ use crate::{
         COULD_NOT_LOAD_DIFF, DiffLayout, FileChangeDiffFailure, FileChangeDiffReading,
         FileChangeDiffRequest, FileDiffSlot, TOO_LARGE_TO_SHOW, remote_unreachable_diff,
     },
-    keys::Moment,
     transcript::RowKey,
     view::{FoldDisclosure, PressedUnit},
 };
-
-fn now() -> Moment {
-    Moment {
-        now: Instant::now(),
-        sessions_beneath_working: false,
-    }
-}
 
 fn workspace() -> PathBuf {
     std::env::temp_dir().join("shaman-model-diff-tests")
@@ -52,13 +44,13 @@ fn model_with_snapshot(
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             reference.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     (model, reference)
@@ -294,7 +286,7 @@ fn opening_a_file_change_fetches_once_keeps_it_for_the_session_and_refetches_on_
     let refetched = model
         .apply(ClientEvent::Session {
             event: SessionEvent::snapshot(updated_snapshot),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -341,7 +333,7 @@ fn unreachable_remote_waits_and_auto_loads_when_it_answers_while_other_failures_
                 retry_in: Duration::from_millis(50),
                 unreachable: None,
             })),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -367,7 +359,7 @@ fn unreachable_remote_waits_and_auto_loads_when_it_answers_while_other_failures_
         .apply(ClientEvent::Catalog {
             origin: studio.clone(),
             event: Box::new(ManagedEvent::RemoteRecovered),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -426,7 +418,7 @@ fn unreachable_remote_waits_and_auto_loads_when_it_answers_while_other_failures_
                 retry_in: Duration::from_millis(50),
                 unreachable: None,
             })),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     assert!(matches!(
@@ -647,7 +639,7 @@ fn out_of_order_stale_diff_response_does_not_evict_newer_in_flight_or_loaded_rev
     let asks_v2 = model
         .apply(ClientEvent::Session {
             event: SessionEvent::Snapshot(Box::new(snapshot)),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -758,13 +750,13 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_b,
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snap_b),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -773,13 +765,13 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_a.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     let asks = model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snap_a),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -800,7 +792,7 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     expanded_model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::SettingsSnapshot(settings)),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     let turn_e = TurnId::new();
@@ -839,13 +831,13 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     expanded_model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_e.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     let asks = expanded_model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snap_e.clone()),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -870,7 +862,7 @@ fn reconcile_fetches_expanded_file_changes_after_switch_back_expanded_posture_ac
     let asks = expanded_model
         .apply(ClientEvent::Session {
             event: SessionEvent::Snapshot(Box::new(snap_e)),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -929,7 +921,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![remote("studio")])),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -963,7 +955,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
                 retry_in: Duration::from_millis(50),
                 unreachable: None,
             })),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     let waiting_asks = model
@@ -979,7 +971,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
     model
         .apply(ClientEvent::Lifecycle {
             event: Box::new(ManagedEvent::Remotes(vec![remote("desk")])),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     let renamed_session = SessionReference {
@@ -1038,7 +1030,7 @@ fn renaming_a_remote_preserves_cached_in_flight_and_waiting_file_change_diffs() 
         .apply(ClientEvent::Catalog {
             origin: desk,
             event: Box::new(ManagedEvent::RemoteRecovered),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap()
         .file_change_diffs;
@@ -1064,7 +1056,7 @@ fn changed_files_reading_is_ready_empty_on_landing_awaiting_while_opening_and_de
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_ref.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     assert_eq!(model.changed_files(), ChangesReading::AwaitingTranscript);
@@ -1083,7 +1075,7 @@ fn changed_files_reading_is_ready_empty_on_landing_awaiting_while_opening_and_de
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -1190,13 +1182,13 @@ fn file_history_diff_sheet_opens_steps_filters_multi_file_changes_and_follows_re
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_ref.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot.clone()),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -1301,7 +1293,7 @@ fn file_history_diff_sheet_opens_steps_filters_multi_file_changes_and_follows_re
     model
         .apply(ClientEvent::Session {
             event: SessionEvent::Snapshot(Box::new(snapshot)),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
     assert_eq!(
@@ -1345,13 +1337,13 @@ fn reveal_activity_closes_diff_sheet_and_opens_hiding_turn_fold_and_group() {
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_ref,
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 
@@ -1427,13 +1419,13 @@ fn reading_for_file_resolves_rename_summary_keyed_under_moved_to() {
     model
         .apply(ClientEvent::Reader(ReaderAct::OpenSession(
             session_ref.clone(),
-            now(),
+            Instant::now(),
         )))
         .unwrap();
     model
         .apply(ClientEvent::SessionAttached {
             snapshot: Box::new(snapshot),
-            moment: now(),
+            moment: Instant::now(),
         })
         .unwrap();
 

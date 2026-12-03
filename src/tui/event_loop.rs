@@ -5045,10 +5045,7 @@ mod ready_event_tests {
             .model
             .apply(ClientEvent::Reader(ReaderAct::OpenSession(
                 opening.clone(),
-                shaman_client_model::keys::Moment {
-                    now: std::time::Instant::now(),
-                    sessions_beneath_working: false,
-                },
+                std::time::Instant::now(),
             )))
             .expect("open the Session");
         assert!(

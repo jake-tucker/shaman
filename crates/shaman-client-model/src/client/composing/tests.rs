@@ -18,25 +18,25 @@ fn button(act: ComposerAct) -> ComposerButton {
 fn the_button_is_stop_with_nothing_typed_and_something_to_interrupt_and_what_return_does_otherwise()
 {
     let mut idle = open_on(&snapshot());
-    assert_eq!(idle.composer_button(false), button(ComposerAct::Send));
+    assert_eq!(idle.composer_button(), button(ComposerAct::Send));
     write(&mut idle, "begin");
-    assert_eq!(idle.composer_button(false), button(ComposerAct::Send));
+    assert_eq!(idle.composer_button(), button(ComposerAct::Send));
 
     let mut working = snapshot();
     working.turns = vec![turn(None, TurnStatus::Active)];
     let mut model = open_on(&working);
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Stop { armed: false })
     );
     act(&mut model, ReaderAct::RequestInterrupt(moment()));
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Stop { armed: true })
     );
     write(&mut model, "and also");
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Steer),
         "something typed under a Turn at work steers it"
     );
@@ -49,11 +49,11 @@ fn something_to_interrupt_with_no_turn_at_work_is_stopped_but_a_draft_written_to
     session.session.working_since = Some(SessionTimestamp(1));
     let mut model = open_on(&session);
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Stop { armed: false })
     );
     write(&mut model, "next");
-    assert_eq!(model.composer_button(false), button(ComposerAct::Send));
+    assert_eq!(model.composer_button(), button(ComposerAct::Send));
 }
 
 #[test]
@@ -64,7 +64,7 @@ fn the_button_cannot_be_pressed_where_a_submission_would_send_nothing() {
     act(&mut loading, ReaderAct::OpenSession(target, moment()));
     write(&mut loading, "early");
     assert_eq!(
-        loading.composer_button(false),
+        loading.composer_button(),
         ComposerButton {
             act: ComposerAct::Send,
             enabled: false
@@ -76,7 +76,7 @@ fn the_button_cannot_be_pressed_where_a_submission_would_send_nothing() {
     write(&mut model, "first");
     submit(&mut model, PromptDelivery::Steer);
     write(&mut model, "second");
-    assert!(!model.composer_button(false).enabled);
+    assert!(!model.composer_button().enabled);
 }
 
 #[test]
@@ -91,13 +91,13 @@ fn a_provisional_session_is_stopped_and_once_refused_is_tried_again_with_nothing
         other => panic!("expected a creation, got {other:?}"),
     };
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Stop { armed: false }),
         "a claim on its way is stopped"
     );
     write(&mut model, "meanwhile");
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         ComposerButton {
             act: ComposerAct::Send,
             enabled: false
@@ -115,10 +115,10 @@ fn a_provisional_session_is_stopped_and_once_refused_is_tried_again_with_nothing
             error: "no room".to_owned(),
         },
     );
-    assert_eq!(model.composer_button(false), button(ComposerAct::Retry));
+    assert_eq!(model.composer_button(), button(ComposerAct::Retry));
     write(&mut model, "another");
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         button(ComposerAct::Send),
         "what is typed goes in its place"
     );
@@ -139,7 +139,7 @@ fn an_armed_interrupt_says_so_and_lapses_when_the_model_says() {
     let mut model = open_on(&working);
     assert!(!model.interrupt_armed());
     assert_eq!(model.interrupt_lapses_at(), None);
-    assert_eq!(model.interrupt_armed_said("esc", false), None);
+    assert_eq!(model.interrupt_armed_said("esc"), None);
 
     act(&mut model, ReaderAct::RequestInterrupt(moment()));
     assert!(model.interrupt_armed());
@@ -148,15 +148,13 @@ fn an_armed_interrupt_says_so_and_lapses_when_the_model_says() {
         .expect("an armed interrupt lapses");
     assert_eq!(lapses, start() + INTERRUPT_CONFIRMATION_TIMEOUT);
     assert_eq!(
-        model.interrupt_armed_said("esc", false).as_deref(),
+        model.interrupt_armed_said("esc").as_deref(),
         Some("esc again to interrupt")
     );
 
-    model.settle_composer_mode(crate::fixtures::moment_at(
-        lapses - std::time::Duration::from_millis(1),
-    ));
+    model.settle_composer_mode(lapses - std::time::Duration::from_millis(1));
     assert!(model.interrupt_armed(), "it stands until the lapse");
-    model.settle_composer_mode(crate::fixtures::moment_at(lapses));
+    model.settle_composer_mode(lapses);
     assert!(!model.interrupt_armed(), "settled at the lapse, it is gone");
     assert_eq!(model.interrupt_lapses_at(), None);
 }
@@ -223,7 +221,7 @@ fn an_interrupt_held_for_the_claim_says_interrupting_and_offers_nothing_more_to_
     act(&mut model, ReaderAct::RequestInterrupt(moment()));
     act(&mut model, ReaderAct::ConfirmInterrupt(moment()));
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         ComposerButton {
             act: ComposerAct::Interrupting,
             enabled: false

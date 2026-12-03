@@ -188,6 +188,18 @@ impl ListedSession {
     pub fn reference(&self) -> &SessionReference {
         &self.reference
     }
+
+    /// The one reading this row presents, by the precedence every Standing is
+    /// read by. The open Session reads as Viewed, as opening it reports it
+    /// Viewed.
+    pub fn reading(&self, open: Option<&SessionReference>) -> StandingReading {
+        let reading = StandingReading::of(self);
+        if open == Some(self.reference()) {
+            reading.viewed()
+        } else {
+            reading
+        }
+    }
 }
 
 impl Deref for ListedSession {
@@ -196,257 +208,6 @@ impl Deref for ListedSession {
     fn deref(&self) -> &Self::Target {
         &self.item
     }
-}
-
-/// One row a surface listing Sessions presents: the Session it stands for,
-/// and the Subsessions it carries while the reader has them hidden
-/// (`sidekick.hideSubsessions`).
-///
-/// A hidden Subsession is not gone from the listing: its Sidekick's row
-/// stands for it, which is how the row comes to carry its Standing and the
-/// open Session's highlight, and the Sidekick's Session is the way into it.
-/// Which Sessions a row speaks for is read here once, so every surface that
-/// lists Sessions reads a row the same way.
-#[derive(Clone, Debug)]
-pub struct PresentedSession<'a> {
-    session: &'a ListedSession,
-    /// Whether the row speaks for its own Session where it is drawn. Only a
-    /// row kept for the Subsessions it hides there does not, its own Session
-    /// being rooted elsewhere, or living on another Server than the one in
-    /// view.
-    speaks_for_itself: bool,
-    subsessions: Vec<&'a ListedSession>,
-}
-
-impl<'a> PresentedSession<'a> {
-    /// The Session this row stands for in its own right, which is the one
-    /// opening the row opens.
-    pub const fn session(&self) -> &'a ListedSession {
-        self.session
-    }
-
-    /// The Subsessions this row hides and carries where it is drawn, which
-    /// only a Sidekick's Session ever has and only while the reader hides
-    /// them.
-    pub fn subsessions(&self) -> &[&'a ListedSession] {
-        &self.subsessions
-    }
-
-    /// Whether the row speaks for its own Session where it is drawn, rather
-    /// than standing there only for the Subsessions it hides.
-    pub const fn speaks_for_itself(&self) -> bool {
-        self.speaks_for_itself
-    }
-
-    /// Whether this row answers for `reference`: its own Session, or a
-    /// Subsession it hides where it is drawn.
-    pub fn stands_for(&self, reference: &SessionReference) -> bool {
-        self.session.reference() == reference
-            || self
-                .subsessions
-                .iter()
-                .any(|subsession| subsession.reference() == reference)
-    }
-
-    /// The Sessions whose Standing this row presents: its own where it speaks
-    /// for itself, and every Subsession it carries, settled or not — hidden, a
-    /// Subsession has no row of its own to say anything on, and what it owes
-    /// must never be out of sight.
-    pub fn speaking(&self) -> impl Iterator<Item = &'a ListedSession> + '_ {
-        self.speaks_for_itself
-            .then_some(self.session)
-            .into_iter()
-            .chain(self.subsessions.iter().copied())
-    }
-
-    /// The one reading this row presents: whatever holds of a Session it
-    /// speaks for, by the precedence every Standing is read by. The open
-    /// Session reads as Viewed, as opening it reports it Viewed — and only
-    /// that one: opening a Sidekick's Session views none of the Subsessions
-    /// its row carries, while opening one of them clears its outcome here.
-    pub fn reading(&self, open: Option<&SessionReference>) -> StandingReading {
-        self.speaking()
-            .map(|session| {
-                let reading = StandingReading::of(session);
-                if open == Some(session.reference()) {
-                    reading.viewed()
-                } else {
-                    reading
-                }
-            })
-            .fold(StandingReading::default(), StandingReading::alongside)
-    }
-
-    /// Whether a Subsession this row carries has something to say — work, a
-    /// Watch, an owed Intervention, or an outcome no Client has Viewed — which
-    /// holds the row among the active however its own Session settled.
-    pub fn carries_standing(&self) -> bool {
-        self.subsessions
-            .iter()
-            .any(|subsession| subsession.standing().is_some())
-    }
-
-    /// This row as a listing narrowed to the Sessions `holds` keeps draws it:
-    /// carrying only the Subsessions rooted there, speaking for its own
-    /// Session only where that is rooted there too, and gone where it would
-    /// stand for nothing. A Sidekick's Session is rooted in the Sidekick
-    /// Workspace, so narrowing anywhere else keeps its row for the
-    /// Subsessions it hides there — their one way in and the one place their
-    /// Standing shows.
-    pub fn narrowed(mut self, holds: impl Fn(&SessionListItem) -> bool) -> Option<Self> {
-        self.speaks_for_itself &= holds(self.session);
-        self.subsessions.retain(|subsession| holds(subsession));
-        (self.speaks_for_itself || !self.subsessions.is_empty()).then_some(self)
-    }
-}
-
-impl<'a> PresentedSession<'a> {
-    const fn alone(session: &'a ListedSession) -> Self {
-        Self {
-            session,
-            speaks_for_itself: true,
-            subsessions: Vec::new(),
-        }
-    }
-
-    /// The row an owner's Session stands as in view only for the Subsessions
-    /// it hides there, speaking for none of its own.
-    const fn standing_in(session: &'a ListedSession) -> Self {
-        Self {
-            session,
-            speaks_for_itself: false,
-            subsessions: Vec::new(),
-        }
-    }
-}
-
-impl Deref for PresentedSession<'_> {
-    type Target = ListedSession;
-
-    fn deref(&self) -> &Self::Target {
-        self.session
-    }
-}
-
-/// The rows `sessions` present, in the order they came: every Session its own
-/// row, except — while `hide_subsessions` holds — a Subsession whose
-/// Sidekick's Session is among them, which that Session's row carries
-/// instead.
-///
-/// A Subsession is hidden only where something leads to it. Its Sidekick's
-/// Session is looked for on the Subsession's own Origin, since a Session's
-/// identity means nothing on another, and must be one the reader can open;
-/// a Subsession whose Sidekick's Session is gone, or unreadable, is listed
-/// as any other Session is. So a surface hiding Subsessions must hold the
-/// whole of each Origin it lists, or it would take a Sidekick's Session
-/// narrowed out of sight for one that no longer exists. Only a Session's
-/// being begun by a Sidekick hides it: one a Sidekick merely acted on is
-/// never hidden. No Sidekick works in a Sidekick Workspace, so the Session a
-/// row carries Subsessions for is never itself hidden.
-///
-/// A Subsession this client's own Server's Sidekick began on a Remote names
-/// no Sidekick there, only the Peer it came from; its Sidekick's Session,
-/// listed among this client's own Server's, names it among the Sessions it
-/// began on Remotes, and so carries it wherever both are held: listed
-/// together under Everywhere, or — under that Remote's own Outlook — among
-/// `owners`, this client's own Server's Sessions held beside the Sessions in
-/// view. An owner's row stands in view only for the Subsessions it hides
-/// there, carrying their Standing and none of its own, and opening it opens
-/// the Sidekick's Session on its own Server. One a Sidekick on any other
-/// Server began stays listed, as nothing here leads to it.
-///
-/// What a Remote that does not answer — one `reachable` denies — last said is
-/// not current, so a Subsession of it is never carried by a row of another
-/// Server, which would give that Standing as current: it stands as its
-/// Remote's other rows do, marked as that Remote's.
-pub fn present<'a>(
-    sessions: impl IntoIterator<Item = &'a ListedSession>,
-    owners: impl IntoIterator<Item = &'a ListedSession>,
-    hide_subsessions: bool,
-    reachable: impl Fn(&Outlook) -> bool,
-) -> Vec<PresentedSession<'a>> {
-    let sessions = sessions.into_iter().collect::<Vec<_>>();
-    let owners = if hide_subsessions {
-        owners
-            .into_iter()
-            .filter(|owner| owner.reference().origin == Outlook::Local)
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let sidekicks = if hide_subsessions {
-        sessions
-            .iter()
-            .chain(&owners)
-            .filter(|session| session.readable().is_some())
-            .map(|session| session.reference())
-            .collect::<HashSet<_>>()
-    } else {
-        HashSet::new()
-    };
-    let began_on_remotes = if hide_subsessions {
-        sessions
-            .iter()
-            .chain(&owners)
-            .filter(|session| session.reference().origin == Outlook::Local)
-            .filter_map(|session| Some((session.reference(), session.readable()?)))
-            .flat_map(|(sidekick, summary)| {
-                summary.remote_subsessions.iter().map(move |began| {
-                    (
-                        SessionReference::new(
-                            Outlook::Remote(began.origin.clone()),
-                            began.session_id,
-                        ),
-                        sidekick,
-                    )
-                })
-            })
-            .collect::<HashMap<_, _>>()
-    } else {
-        HashMap::new()
-    };
-    let sidekick_of = |session: &ListedSession| {
-        let summary = session.readable()?;
-        let origin = &session.reference().origin;
-        let sidekick = match summary.session.sidekick() {
-            Some(sidekick) => SessionReference::new(origin.clone(), sidekick),
-            None => {
-                matches!(
-                    summary.session.begun_by,
-                    Some(shaman_protocol::Author::PeerSidekick { .. })
-                )
-                .then_some(())?;
-                (*began_on_remotes.get(session.reference())?).clone()
-            }
-        };
-        let current = sidekick.origin == *origin || reachable(origin);
-        (current && sidekicks.contains(&sidekick)).then_some(sidekick)
-    };
-    let mut rows = Vec::<PresentedSession<'a>>::with_capacity(sessions.len());
-    let mut hidden = Vec::new();
-    for session in sessions.iter().copied() {
-        match sidekick_of(session) {
-            Some(sidekick) => hidden.push((sidekick, session)),
-            None => rows.push(PresentedSession::alone(session)),
-        }
-    }
-    for (sidekick, subsession) in hidden {
-        if let Some(row) = rows.iter_mut().find(|row| row.reference() == &sidekick) {
-            row.subsessions.push(subsession);
-            continue;
-        }
-        match owners.iter().find(|owner| owner.reference() == &sidekick) {
-            Some(owner) => {
-                let mut row = PresentedSession::standing_in(owner);
-                row.subsessions.push(subsession);
-                rows.push(row);
-            }
-            // Unreachable while no Sidekick's Session is a Subsession; listed
-            // rather than lost should that ever stop holding.
-            None => rows.push(PresentedSession::alone(subsession)),
-        }
-    }
-    rows
 }
 
 /// Whether `session` is rooted at `workspace`, as a listing narrowed to it
@@ -838,20 +599,6 @@ impl SessionListing {
         }
     }
 
-    /// Records the Sessions a Sidekick's Session the server names began on
-    /// its Remotes, which a reader hiding Subsessions reads to carry each in
-    /// that Session's row.
-    fn set_remote_subsessions_origin(
-        &mut self,
-        outlook: Outlook,
-        session_id: SessionId,
-        remote_subsessions: Vec<shaman_protocol::RemoteSession>,
-    ) {
-        if let Some(summary) = self.readable_mut(&outlook, session_id) {
-            summary.remote_subsessions = remote_subsessions;
-        }
-    }
-
     /// Records when the Session the server names began its uninterrupted
     /// subtree Working interval, or `None` when the last descendant Settles —
     /// which keeps a Working label true while Subagents outlive their parent
@@ -1018,14 +765,6 @@ impl SessionListing {
             }
             ManagedEvent::SessionStandingInputsChanged(changed) => {
                 self.set_standing_inputs_origin(origin, changed.session_id, changed.inputs.clone());
-                ListingChange::Revised
-            }
-            ManagedEvent::SessionRemoteSubsessionsChanged(changed) => {
-                self.set_remote_subsessions_origin(
-                    origin,
-                    changed.session_id,
-                    changed.remote_subsessions.clone(),
-                );
                 ListingChange::Revised
             }
             ManagedEvent::WorkspaceIconChanged(changed) => {

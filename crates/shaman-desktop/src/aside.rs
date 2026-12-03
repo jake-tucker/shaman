@@ -1,12 +1,11 @@
 //! The Aside: the pane on the window's far side, beneath the band, which stands on the Landing too. It holds the
-//! Subagents Section (headed `"Sessions"` for a tree a Sidekick heads) and, under it, the Changes Section, each headed
-//! by its name and how many it counts.
+//! Subagents Section and, under it, the Changes Section, each headed by its name and how many it counts.
 //!
 //! On the Landing both stand empty, each saying `"None yet"`. From the first Prompt the Subagents Section holds the
 //! Session's own entry, the Provisional Session's until the Server answers and then the Session's, under one key
 //! ([`OWN_ENTRY`]), until its per-tree subscription delivers the full tree. Once the tree arrives, the Section lists
-//! the top-level Session first, then every Subagent (and for a Sidekick tree, every Subsession and acted-on Session)
-//! depth-first, highlighting the open Session and offering a direct Stop control on every working stoppable entry.
+//! the top-level Session first, then every Subagent depth-first — a Sidekick's as any Session's — highlighting the
+//! open Session and offering a direct Stop control on every working stoppable entry.
 //!
 //! The Aside is one unified list across its Sections: when it holds focus, list keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a
 //! Mac alone) walk every entry across both Sections, `Return` opens, `X` stops a working stoppable entry without
@@ -27,21 +26,19 @@ use shaman_client_model::model_picker::ModelPicker;
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
-use shaman_client_model::subagent_tree::{
-    SubagentTreeReading, SubagentTreeStatus, TreeEntry, TreeNode,
-};
+use shaman_client_model::subagent_tree::{SubagentTreeReading, SubagentTreeStatus, TreeEntry};
 use shaman_client_model::transcript::humanized_duration;
 use shaman_client_model::working::model_named;
 use shaman_protocol::{
     ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
-    SubagentTreeSession, Waiting,
+    Waiting,
 };
 
 use crate::chords::{list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::diff_sheet;
 use crate::icons;
-use crate::subagent::{SESSIONS_LABEL, STOP_LABEL, SUBAGENTS_LABEL, is_stop_key};
+use crate::subagent::{STOP_LABEL, SUBAGENTS_LABEL, is_stop_key};
 use crate::theme;
 use crate::transcript::mark;
 use crate::whole_window::ServerStanding;
@@ -66,12 +63,6 @@ const MONITORING: &str = "monitoring";
 
 /// What an entry whose Remote does not answer says in place of its Model and time.
 pub(crate) const NOT_ANSWERING: &str = "not answering";
-
-/// What an entry whose Remote act is not yet confirmed says in place of its Model and time.
-pub(crate) const NOT_CONFIRMED: &str = "not confirmed";
-
-/// What a Remote's Session entry says beside its Model when some Subagents beneath it are omitted.
-const NOT_ALL_SHOWN: &str = "open for all subagents";
 
 /// The key of one entry in the Subagents Section, keyed by its Session id.
 pub(crate) fn entry_key(reference: &SessionReference) -> String {
@@ -253,42 +244,19 @@ fn unified_entries(window: &Window) -> Vec<AsideEntry> {
             can_stop: false,
         });
         for entry in tree.depth_first() {
-            let reference = tree
-                .reference_to(entry.node.origin(), entry.node.session_id())
-                .unwrap_or_else(|| {
-                    SessionReference::new(tree.origin().clone(), entry.node.session_id())
-                });
-            match entry.node {
-                TreeNode::Subagent(subagent) => {
-                    let reachable = tree
-                        .reference_to(subagent.origin.as_deref(), subagent.session_id)
-                        .is_some();
-                    let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
-                    let can_open = reachable && !subagent.unanswered;
-                    let can_stop =
-                        working && reachable && window.model.entry_offers_stop(&reference);
-                    items.push(AsideEntry::Session {
-                        reference,
-                        can_open,
-                        can_stop,
-                    });
-                }
-                TreeNode::Session(session) => {
-                    let reachable = tree
-                        .reference_to(session.origin.as_deref(), session.session_id)
-                        .is_some();
-                    let silent = session.unanswered || session.unconfirmed;
-                    let working = !silent && session.status == Some(ActivityStatus::Active);
-                    let can_open = reachable && !silent;
-                    let can_stop =
-                        working && reachable && window.model.entry_offers_stop(&reference);
-                    items.push(AsideEntry::Session {
-                        reference,
-                        can_open,
-                        can_stop,
-                    });
-                }
-            }
+            let subagent = entry.node;
+            let reachable = tree.reference_to(subagent.origin.as_deref(), subagent.session_id);
+            let can_open = reachable.is_some() && !subagent.unanswered;
+            let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
+            let reference = reachable.unwrap_or_else(|| {
+                SessionReference::new(tree.origin().clone(), subagent.session_id)
+            });
+            let can_stop = working && can_open && window.model.entry_offers_stop(&reference);
+            items.push(AsideEntry::Session {
+                reference,
+                can_open,
+                can_stop,
+            });
         }
     }
     for file in window.model.changed_files().entries() {
@@ -547,7 +515,7 @@ fn changed_file_row(entry: &ChangedFile, is_focused: bool, kit: &Kit) -> El {
     }
 }
 
-/// Draws the Subagents Section (or `"Sessions"` for a Sidekick's tree).
+/// Draws the Subagents Section.
 /// Answers the built element and whether any entry ticks a live duration.
 fn subagents_section(
     window: &Window,
@@ -583,11 +551,6 @@ fn subagents_section(
     let status = window.model.subagent_tree().status(open, Instant::now());
     match status {
         SubagentTreeStatus::Ready(tree) => {
-            let name = if tree.is_sidekicks() {
-                SESSIONS_LABEL
-            } else {
-                default_name
-            };
             let count = tree.entry_count();
             let working = tree.working_count();
             let now = window.session_clock.now();
@@ -613,21 +576,17 @@ fn subagents_section(
             list = list.child(top_el);
 
             for entry in tree.depth_first() {
+                let subagent = entry.node;
                 let reference = tree
-                    .reference_to(entry.node.origin(), entry.node.session_id())
+                    .reference_to(subagent.origin.as_deref(), subagent.session_id)
                     .unwrap_or_else(|| {
-                        SessionReference::new(tree.origin().clone(), entry.node.session_id())
+                        SessionReference::new(tree.origin().clone(), subagent.session_id)
                     });
                 let is_open = *open == reference;
                 let is_focused = focused_key == Some(&AsideItemKey::Session(reference.clone()));
-                let (row_el, row_live) = match entry.node {
-                    TreeNode::Subagent(subagent) => subagent_row(
-                        window, tree, &entry, subagent, &reference, is_open, is_focused, now, kit,
-                    ),
-                    TreeNode::Session(session) => session_row(
-                        window, tree, &entry, session, &reference, is_open, is_focused, now, kit,
-                    ),
-                };
+                let (row_el, row_live) = subagent_row(
+                    window, tree, &entry, subagent, &reference, is_open, is_focused, now, kit,
+                );
                 any_live |= row_live;
                 list = list.child(row_el);
             }
@@ -635,7 +594,7 @@ fn subagents_section(
             (
                 section_shell(
                     SectionKind::Subagents,
-                    name,
+                    default_name,
                     Some(count),
                     working,
                     list,
@@ -936,47 +895,22 @@ fn top_level_row(
         ))
         .child(title_el);
 
-    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
-    if tree.is_sidekicks() && !top.workspace_path.as_os_str().is_empty() {
-        let ws_name = window
-            .model
-            .checkouts_and_paths()
-            .workspace_name(&reference.origin, &top.workspace_path);
-        let ws_icon = top
-            .workspace_icon
-            .as_deref()
-            .and_then(shaman_icons::glyph)
-            .unwrap_or(shaman_icons::FOLDER);
-        content = content.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .pl(20.0)
-                .gap(5.0)
-                .center_y()
-                .child(icons::glyph(ws_icon, 11.0, c.text_faint))
-                .child(
-                    text(ws_name)
-                        .font(kit.ty.small)
-                        .color(c.text_faint)
-                        .truncate()
-                        .min_w(0.0),
-                ),
-        );
-    }
-
     let detail = session_detail_line(
         window.model.model_picker(),
         top.provider.as_ref(),
         top.model.as_ref(),
         top.status,
-        false,
         waiting,
         time,
         reference,
         kit,
     );
-    content = content.child(detail);
+    let content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(line1)
+        .child(detail);
 
     let opens = reference.clone();
     let label = entry_spoken(&top.title, waiting, None);
@@ -1120,185 +1054,14 @@ fn subagent_row(
     (row_el, working && subagent.working_since.is_some())
 }
 
-/// A Sidekick-tracked Session's three-line entry in the `"Sessions"` Section:
-/// Marker + Title, Remote + Workspace, Provider/Model + outcome/time or
-/// `"not answering"` / `"not confirmed"`. Unanswered/unconfirmed entries take
-/// no press.
-#[allow(clippy::too_many_arguments)]
-fn session_row(
-    window: &Window,
-    tree: &SubagentTreeReading,
-    entry: &TreeEntry<'_>,
-    session: &SubagentTreeSession,
-    reference: &SessionReference,
-    is_open: bool,
-    is_focused: bool,
-    now: SessionTimestamp,
-    kit: &Kit,
-) -> (El, bool) {
-    let c = &kit.c;
-    let key = entry_key(reference);
-    let depth = entry.depth() + 1;
-    let reachable = tree
-        .reference_to(session.origin.as_deref(), session.session_id)
-        .is_some();
-    let silent = if session.unanswered {
-        Some(NOT_ANSWERING)
-    } else if session.unconfirmed {
-        Some(NOT_CONFIRMED)
-    } else {
-        None
-    };
-    let working = silent.is_none() && session.status == Some(ActivityStatus::Active);
-    let time = silent
-        .is_none()
-        .then(|| {
-            work_time(
-                working,
-                session.worked_ms,
-                session.working_since,
-                session.monitoring_since.is_some(),
-                now,
-            )
-        })
-        .flatten();
-    let waiting = session
-        .waits()
-        .filter(|_| silent.is_none() && window.model.is_origin_reachable(&reference.origin));
-    let can_open = reachable && silent.is_none();
-    let offers_stop = working && reachable && window.model.entry_offers_stop(reference);
-    let stop_disabled = window.model.connection().is_unreachable(&reference.origin);
-
-    let title_str = if let Some(s) = silent
-        && session.title.trim().is_empty()
-    {
-        s.to_owned()
-    } else {
-        session.title.clone()
-    };
-
-    // Line 1: fixed marker slot + Title
-    let standing = silent
-        .is_none()
-        .then(|| session.status.and_then(WorkStanding::of_status))
-        .flatten();
-    let line1 = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(marker_slot(standing, kit))
-        .child(
-            text(title_str.clone())
-                .key(format!("{key}-title"))
-                .font(kit.ty.ui)
-                .color(if silent.is_some() {
-                    c.text_muted
-                } else {
-                    c.text_base
-                })
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-
-    // Line 2: Remote (if any) + Workspace icon + Workspace name, aligned under the title
-    let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
-    if let Some(remote) = &session.origin {
-        let remote_glyph = crate::sessions::remote_icon(window, remote);
-        line2 = line2
-            .child(icons::glyph(remote_glyph, 11.0, c.text_faint))
-            .child(text(remote.clone()).font(kit.ty.small).color(c.text_faint))
-            .child(
-                text("·")
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .a11y_hidden(),
-            );
-    }
-    if !session.workspace_path.as_os_str().is_empty() {
-        let ws_name = window
-            .model
-            .checkouts_and_paths()
-            .workspace_name(&reference.origin, &session.workspace_path);
-        let ws_icon = session
-            .workspace_icon
-            .as_deref()
-            .and_then(shaman_icons::glyph)
-            .unwrap_or(shaman_icons::FOLDER);
-        line2 = line2
-            .child(icons::glyph(ws_icon, 11.0, c.text_faint))
-            .child(
-                text(ws_name)
-                    .font(kit.ty.small)
-                    .color(c.text_faint)
-                    .truncate()
-                    .min_w(0.0),
-            );
-    }
-
-    // Line 3: silent note OR Provider/Model + outcome + right slot, aligned under the title
-    let line3 = if let Some(silent_note) = silent {
-        row()
-            .w_full()
-            .min_w(0.0)
-            .pl(20.0)
-            .gap(5.0)
-            .center_y()
-            .child(
-                text(silent_note)
-                    .key(format!("{key}-silent"))
-                    .font(kit.ty.small)
-                    .color(c.warning.icon),
-            )
-    } else {
-        session_detail_line(
-            window.model.model_picker(),
-            session.provider.as_ref(),
-            session.model.as_ref(),
-            session.status,
-            session.subagents_unshown,
-            waiting,
-            time,
-            reference,
-            kit,
-        )
-    };
-
-    let content = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .child(line1)
-        .child(line2)
-        .child(line3);
-
-    let label = entry_spoken(&title_str, waiting, silent);
-    let stop_target = offers_stop.then(|| (reference.clone(), title_str, stop_disabled));
-    let row_el = selectable_row(
-        key,
-        label,
-        depth,
-        is_open,
-        is_focused,
-        can_open,
-        can_open.then(|| reference.clone()),
-        stop_target,
-        content,
-        kit,
-    );
-    (row_el, working && session.working_since.is_some())
-}
-
-/// The Provider / Model / outcome / right-slot detail line shared by the
-/// top-level Session entry and Sidekick-tracked Session entries.
+/// The Provider / Model / outcome / right-slot detail line of the top-level
+/// Session's entry.
 #[allow(clippy::too_many_arguments)]
 fn session_detail_line(
     picker: &ModelPicker,
     provider: Option<&ProviderId>,
     model: Option<&ModelId>,
     status: Option<ActivityStatus>,
-    subagents_unshown: bool,
     waiting: Option<Waiting>,
     time: Option<String>,
     reference: &SessionReference,
@@ -1323,9 +1086,6 @@ fn session_detail_line(
     }
     if let Some(model) = model {
         parts.push(model_named(model).to_owned());
-    }
-    if subagents_unshown {
-        parts.push(NOT_ALL_SHOWN.to_owned());
     }
     line = line.child(
         text(parts.join(" · "))

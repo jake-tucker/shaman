@@ -479,18 +479,12 @@ impl Window {
         let Some(reference) = self.model.open().reference() else {
             return false;
         };
-        if self.model.open().snapshot().is_some_and(|snapshot| {
+        self.model.open().snapshot().is_some_and(|snapshot| {
             self.model
                 .checkouts_and_paths()
                 .paths_for(&reference.origin)
                 .is_some_and(|paths| paths.is_sidekick_workspace(&snapshot.session.workspace.path))
-        }) {
-            return true;
-        }
-        self.model
-            .subagent_tree()
-            .tree_for(reference)
-            .is_some_and(|tree| tree.is_sidekicks() && tree.top_level_reference() == *reference)
+        })
     }
 
     /// Client-side facts passed to `ClientModel::command_availability` for both the Command Palette and window chords.
@@ -498,8 +492,6 @@ impl Window {
         AvailabilityContext {
             client: ClientKind::Desktop,
             in_sidekick_workspace: self.open_session_in_sidekick_workspace(),
-            sessions_beneath_working: self.model.sessions_beneath_working()
-                || !self.model.subagent_picker_rows().is_empty(),
             current_model: self.model.current_model_descriptor(),
         }
     }

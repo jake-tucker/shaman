@@ -11,9 +11,7 @@
 
 use ratatui::text::Line;
 
-use std::collections::HashMap;
-
-use crate::protocol::{Outlook, SessionReference, SessionTimestamp, WorkspacePaths};
+use crate::protocol::{SessionReference, SessionTimestamp};
 use crate::theme::Theme;
 
 use super::super::{commands::SemanticInvocation, model_picker::CatalogNames, shimmer};
@@ -39,14 +37,6 @@ pub(in crate::tui) struct SectionContext<'a> {
     pub(in crate::tui) now: SessionTimestamp,
     /// Whether Icons are drawn at all.
     pub(in crate::tui) show_icons: bool,
-    /// How the open Session's Server spells and names its paths, where it
-    /// has said; a Workspace is named by the last part of its path where it
-    /// has not.
-    pub(in crate::tui) workspace_paths: Option<&'a WorkspacePaths>,
-    /// How each Server the client has heard from — its own and each Remote —
-    /// spells and names its paths, for an entry of a Session on a Server
-    /// other than the open Session's.
-    pub(in crate::tui) remote_workspace_paths: &'a HashMap<Outlook, WorkspacePaths>,
     /// How each Server the client has heard a catalog from names its
     /// Providers and Models, for naming a Session's Agent Selection as its
     /// own Server does.

@@ -25,7 +25,7 @@ use shaman_client_model::{
     client::{ClientModel, SubagentInterventionCounts},
     commands::SemanticCommandId,
     entrance::{ClientEvent, ReaderAct, SemanticSessionCommand},
-    keys::{InterruptStage, Moment},
+    keys::InterruptStage,
     working::WorkingState,
 };
 use shaman_client_runtime::{
@@ -87,13 +87,6 @@ impl DrivenClient {
         }
     }
 
-    fn moment() -> Moment {
-        Moment {
-            now: Instant::now(),
-            sessions_beneath_working: false,
-        }
-    }
-
     fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
             outlook: self.model.outlook().clone(),
@@ -131,7 +124,7 @@ impl DrivenClient {
 
     fn open_session(&mut self, reference: SessionReference) {
         self.act(
-            ReaderAct::OpenSession(reference.clone(), Self::moment()),
+            ReaderAct::OpenSession(reference.clone(), Instant::now()),
             vec![owed::opening(reference)],
         );
     }
@@ -158,7 +151,7 @@ impl DrivenClient {
                 self.attach_failures += 1;
                 if let Ok(model_event) = taking::model_event(
                     RuntimeEvent::SessionAttachFailed { reference, failure },
-                    Self::moment(),
+                    Instant::now(),
                 ) {
                     let applied = self.model.apply(model_event).expect("apply attach failure");
                     asks.extend(owed::owed(applied));
@@ -166,7 +159,7 @@ impl DrivenClient {
             }
             other => {
                 let is_lifecycle = matches!(&other, RuntimeEvent::Lifecycle(_));
-                if let Ok(model_event) = taking::model_event(other, Self::moment()) {
+                if let Ok(model_event) = taking::model_event(other, Instant::now()) {
                     let applied = self.model.apply(model_event).expect("apply runtime event");
                     asks.extend(owed::owed(applied));
                     if is_lifecycle {
@@ -333,10 +326,7 @@ async fn stilled_turn_and_held_subagent_intervention_recover_when_remote_answers
     );
 
     // Arm Esc before the wire drops so we verify the arming disarms on loss too.
-    client.act(
-        ReaderAct::RequestInterrupt(DrivenClient::moment()),
-        Vec::new(),
-    );
+    client.act(ReaderAct::RequestInterrupt(Instant::now()), Vec::new());
     assert!(client.model.interrupt_armed());
 
     // Cut the wire to the Remote: Turn is stilled with no interrupt guidance and Subagent notice is held.
@@ -357,11 +347,8 @@ async fn stilled_turn_and_held_subagent_intervention_recover_when_remote_answers
     assert_eq!(stilled.label(), "Working when workstation last answered");
     assert_eq!(client.model.working_indicator_interrupt(), None);
     assert!(!client.model.interrupt_armed());
-    assert_eq!(client.model.interrupt_target(false), None);
-    client.act(
-        ReaderAct::RequestInterrupt(DrivenClient::moment()),
-        Vec::new(),
-    );
+    assert_eq!(client.model.interrupt_target(), None);
+    client.act(ReaderAct::RequestInterrupt(Instant::now()), Vec::new());
     assert!(!client.model.interrupt_armed());
     assert!(client.model.interventions_are_held());
     assert_eq!(client.model.subagent_intervention_counts(), None);

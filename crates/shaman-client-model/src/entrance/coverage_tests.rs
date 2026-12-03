@@ -4,7 +4,7 @@
 //! composer, what leaving a Session or turning the Outlook lets go of, the
 //! composer's mode lapsing on a Server's event, and the Transcript's Folds.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AgentSelection, ExecutionDirectory, ModelId,
@@ -19,8 +19,8 @@ use crate::{
     events::ManagedEvent,
     fixtures::{
         act, apply, catalog, command, holding, kept_going_by_a_subagent, land, model, moment,
-        moment_at, open_on, recovering, root, snapshot, start, studio, submit, submit_preparing,
-        turn, update, write,
+        open_on, recovering, root, snapshot, start, studio, submit, submit_preparing, turn, update,
+        write,
     },
     keys::{ComposerMode, INTERRUPT_CONFIRMATION_TIMEOUT},
     moves::MOVE_PENDING_SAID,
@@ -48,7 +48,7 @@ fn preparing(applied: Applied) -> (PreparationAttempt, PromptId, PrepareCheckout
     }
 }
 
-fn lifecycle_at(model: &mut ClientModel, event: ManagedEvent, moment: Moment) -> Applied {
+fn lifecycle_at(model: &mut ClientModel, event: ManagedEvent, moment: Instant) -> Applied {
     apply(
         model,
         ClientEvent::Lifecycle {
@@ -968,7 +968,7 @@ fn an_interrupts_confirmation_lapses_on_a_servers_event_as_on_the_tick() {
     let mut model = open_on(&session);
     act(&mut model, ReaderAct::RequestInterrupt(moment()));
 
-    let late = moment_at(start() + INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(1));
+    let late = start() + INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(1);
     lifecycle_at(&mut model, ManagedEvent::Connecting, late);
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
 
@@ -978,9 +978,7 @@ fn an_interrupts_confirmation_lapses_on_a_servers_event_as_on_the_tick() {
         ClientEvent::Catalog {
             origin: Outlook::Local,
             event: Box::new(ManagedEvent::ChangeSkipped),
-            moment: moment_at(
-                start() + 2 * INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(2),
-            ),
+            moment: start() + 2 * INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(2),
         },
     );
     assert_eq!(model.composer_mode(), ComposerMode::Draft);

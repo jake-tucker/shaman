@@ -71,7 +71,7 @@ fn a_prompt_to_a_working_turn_of_a_provider_taking_no_steer_queues_instead() {
     let mut model = working_on("gemini", declaring(|c| c.supports_steer = false));
     write(&mut model, "and also");
     assert_eq!(
-        model.composer_button(false),
+        model.composer_button(),
         ComposerButton {
             act: ComposerAct::Queue,
             enabled: true
@@ -83,7 +83,7 @@ fn a_prompt_to_a_working_turn_of_a_provider_taking_no_steer_queues_instead() {
     for provider in ["gemini", "codex"] {
         let mut model = working_on(provider, ProviderCapabilities::default());
         write(&mut model, "and also");
-        assert_eq!(model.composer_button(false).act, ComposerAct::Steer);
+        assert_eq!(model.composer_button().act, ComposerAct::Steer);
         assert_eq!(admitted_delivery(&mut model), PromptDelivery::Steer);
     }
 }

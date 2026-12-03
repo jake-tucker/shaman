@@ -61,15 +61,6 @@ pub(crate) fn recovering(attempt: u32) -> crate::events::RecoveryStatus {
     }
 }
 
-/// The moment a Client hands in at `now`, with no Session it lists beneath
-/// the open one at work.
-pub(crate) fn moment_at(now: std::time::Instant) -> crate::keys::Moment {
-    crate::keys::Moment {
-        now,
-        sessions_beneath_working: false,
-    }
-}
-
 /// The one moment the tests stand at, read once and handed on as a value, so
 /// no test reads the clock as it goes.
 pub(crate) fn start() -> std::time::Instant {
@@ -78,8 +69,8 @@ pub(crate) fn start() -> std::time::Instant {
 }
 
 /// The moment a Client hands in, at the tests' one moment.
-pub(crate) fn moment() -> crate::keys::Moment {
-    moment_at(start())
+pub(crate) fn moment() -> std::time::Instant {
+    start()
 }
 
 /// A Landing standing in the fixtures' root, intending no Worktree.

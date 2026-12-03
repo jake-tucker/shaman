@@ -46,7 +46,6 @@ use shaman::{
 use shaman_client_model::{
     client::ClientModel,
     entrance::{ClientEvent, ReaderAct},
-    keys::Moment,
     notice::SERVER_RESTARTED,
 };
 use shaman_client_runtime::{
@@ -895,13 +894,6 @@ impl DrivenModel {
         }
     }
 
-    fn moment() -> Moment {
-        Moment {
-            now: Instant::now(),
-            sessions_beneath_working: false,
-        }
-    }
-
     fn whereabouts(&self) -> Whereabouts {
         Whereabouts {
             outlook: self.model.outlook().clone(),
@@ -930,7 +922,7 @@ impl DrivenModel {
             .model
             .apply(ClientEvent::Reader(ReaderAct::OpenSession(
                 reference.clone(),
-                Self::moment(),
+                Instant::now(),
             )))
             .unwrap_or_default();
         let mut asks = owed::owed::<Desktop>(applied);
@@ -1013,7 +1005,7 @@ impl DrivenModel {
             return asks;
         }
         let is_lifecycle = matches!(event, RuntimeEvent::Lifecycle(_));
-        let Ok(model_event) = taking::model_event(event, Self::moment()) else {
+        let Ok(model_event) = taking::model_event(event, Instant::now()) else {
             self.trace.push(format!("{label} -> ignored"));
             return Vec::new();
         };

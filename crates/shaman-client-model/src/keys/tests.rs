@@ -12,7 +12,7 @@ use shaman_protocol::{
 use super::*;
 use crate::{
     entrance::{ClientEvent, ClientTransition, ReaderAct},
-    fixtures::{act, apply, land, model, moment_at, open_on, snapshot, submit, turn, write},
+    fixtures::{act, apply, land, model, open_on, snapshot, submit, turn, write},
 };
 
 fn queued(text: &str, order: u64) -> Prompt {
@@ -124,7 +124,7 @@ fn an_interrupt_asks_for_a_second_press_and_then_stops_the_working_turn_keeping_
     let mut model = open_on(&session);
     let now = crate::fixtures::start();
 
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(now)));
+    act(&mut model, ReaderAct::RequestInterrupt(now));
     assert_eq!(
         model.composer_mode(),
         ComposerMode::InterruptConfirmation {
@@ -135,7 +135,7 @@ fn an_interrupt_asks_for_a_second_press_and_then_stops_the_working_turn_keeping_
 
     let reference = model.in_outlook(session.session.id);
     assert_eq!(
-        act(&mut model, ReaderAct::ConfirmInterrupt(moment_at(now))).transition,
+        act(&mut model, ReaderAct::ConfirmInterrupt(now)).transition,
         ClientTransition::InterruptSession {
             session: reference.clone()
         }
@@ -155,11 +155,11 @@ fn a_confirmation_left_too_long_lapses_on_the_tick() {
     session.turns = vec![turn(None, TurnStatus::Active)];
     let mut model = open_on(&session);
     let armed = crate::fixtures::start();
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(armed)));
+    act(&mut model, ReaderAct::RequestInterrupt(armed));
 
     apply(
         &mut model,
-        ClientEvent::Tick(moment_at(armed + Duration::from_millis(1))),
+        ClientEvent::Tick(armed + Duration::from_millis(1)),
     );
     assert!(matches!(
         model.composer_mode(),
@@ -167,7 +167,7 @@ fn a_confirmation_left_too_long_lapses_on_the_tick() {
     ));
 
     let late = armed + INTERRUPT_CONFIRMATION_TIMEOUT;
-    apply(&mut model, ClientEvent::Tick(moment_at(late)));
+    apply(&mut model, ClientEvent::Tick(late));
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
 }
 
@@ -177,11 +177,11 @@ fn a_confirmation_pressed_too_late_is_a_first_press_again() {
     session.turns = vec![turn(None, TurnStatus::Active)];
     let mut model = open_on(&session);
     let armed = crate::fixtures::start();
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(armed)));
+    act(&mut model, ReaderAct::RequestInterrupt(armed));
 
     let late = armed + INTERRUPT_CONFIRMATION_TIMEOUT + Duration::from_millis(1);
     assert_eq!(
-        act(&mut model, ReaderAct::ConfirmInterrupt(moment_at(late))).transition,
+        act(&mut model, ReaderAct::ConfirmInterrupt(late)).transition,
         ClientTransition::Continue
     );
     assert_eq!(
@@ -200,16 +200,11 @@ fn with_nothing_to_stop_the_interrupt_key_is_inert() {
 
     act(
         &mut model,
-        ReaderAct::RequestInterrupt(moment_at(crate::fixtures::start())),
+        ReaderAct::RequestInterrupt(crate::fixtures::start()),
     );
 
     assert_eq!(model.composer_mode(), ComposerMode::Draft);
-    assert_eq!(model.interrupt_target(false), None);
-    assert_eq!(
-        model.interrupt_target(true),
-        Some(InterruptTarget::Subagents),
-        "working Subagents the Client lists keep the Session going"
-    );
+    assert_eq!(model.interrupt_target(), None);
 }
 
 #[test]
@@ -219,9 +214,9 @@ fn a_provisional_session_holds_a_confirmed_interrupt_until_its_session_arrives()
     submit(&mut model, PromptDelivery::Steer);
     let now = crate::fixtures::start();
 
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(now)));
+    act(&mut model, ReaderAct::RequestInterrupt(now));
     assert_eq!(
-        act(&mut model, ReaderAct::ConfirmInterrupt(moment_at(now))).transition,
+        act(&mut model, ReaderAct::ConfirmInterrupt(now)).transition,
         ClientTransition::Continue
     );
 
@@ -230,7 +225,7 @@ fn a_provisional_session_holds_a_confirmed_interrupt_until_its_session_arrives()
             .provisional()
             .is_some_and(crate::submission::ProvisionalSession::interrupt_intent)
     );
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(now)));
+    act(&mut model, ReaderAct::RequestInterrupt(now));
     assert_eq!(
         model.composer_mode(),
         ComposerMode::Draft,
@@ -246,8 +241,8 @@ fn a_monitoring_sessions_interrupt_stops_its_watches_and_says_so_until_that_fail
     let reference = model.in_outlook(session.session.id);
     let now = crate::fixtures::start();
 
-    act(&mut model, ReaderAct::RequestInterrupt(moment_at(now)));
-    act(&mut model, ReaderAct::ConfirmInterrupt(moment_at(now)));
+    act(&mut model, ReaderAct::RequestInterrupt(now));
+    act(&mut model, ReaderAct::ConfirmInterrupt(now));
     assert!(model.watch_stop_requested(&reference, SessionTimestamp(7)));
 
     apply(

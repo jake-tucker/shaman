@@ -40,7 +40,6 @@ use shaman_client_model::{
         Applied, ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
     },
     events::{ManagedEvent, SessionEvent},
-    keys::Moment,
     landing::ResolvedCheckout,
     listing::{SessionListSurface, listed_context},
     notifications::NotificationChange,
@@ -59,15 +58,6 @@ use crate::os::NotificationPress;
 use crate::run::{Ask, Desktop, Handed, Replier};
 use crate::theme::{self, Form};
 use crate::window::Window;
-
-/// A neutral moment for debug scenes and tests that feed fixtures outside a live [`Window::window_moment`] call.
-#[cfg(any(debug_assertions, test))]
-pub(crate) fn moment() -> Moment {
-    Moment {
-        now: Instant::now(),
-        sessions_beneath_working: false,
-    }
-}
 
 /// How the Sidebar's scope and listing follow an Outlook turn.
 enum OutlookScopeUpdate {
@@ -99,15 +89,6 @@ impl Window {
         Whereabouts {
             outlook: self.model.outlook().clone(),
             session: self.model.open().reference().cloned(),
-        }
-    }
-
-    /// The moment the model is handed with what it takes: now, carrying whether any Sessions beneath the open Session
-    /// are currently working.
-    pub(crate) fn window_moment(&self) -> Moment {
-        Moment {
-            now: Instant::now(),
-            sessions_beneath_working: self.model.sessions_beneath_working(),
         }
     }
 
@@ -311,7 +292,7 @@ impl Window {
                         self.model.sidebar_mut().load(&request, sessions);
                     }
                     SessionListSurface::Notifications => {
-                        let moment = self.window_moment();
+                        let moment = Instant::now();
                         let _ = self.apply(ClientEvent::SessionsListed {
                             request,
                             sessions,
@@ -626,7 +607,7 @@ impl Window {
             _ => None,
         };
         let before_origins = self.catalog_origins();
-        let Ok(event) = taking::model_event(event, self.window_moment()) else {
+        let Ok(event) = taking::model_event(event, Instant::now()) else {
             return Vec::new();
         };
         let mut applied = self.apply(event);
@@ -777,11 +758,11 @@ impl Window {
         self.model
             .sidebar_mut()
             .take_catalog_event(&Outlook::Local, &event, true);
-        let mut applied =
-            match taking::model_event(RuntimeEvent::Lifecycle(event), self.window_moment()) {
-                Ok(event) => self.apply(event),
-                Err(_) => unreachable!("the model takes every lifecycle event"),
-            };
+        let mut applied = match taking::model_event(RuntimeEvent::Lifecycle(event), Instant::now())
+        {
+            Ok(event) => self.apply(event),
+            Err(_) => unreachable!("the model takes every lifecycle event"),
+        };
         let remotes_changed = applied.remotes.take();
         let outlook_left_remote = applied.outlook_left_remote.take();
         self.adopt_settings_effects(tx, had_settings, was);
@@ -805,7 +786,7 @@ impl Window {
     }
 
     /// Reconciles desktop-side presentation effects after any Settings snapshot lands: first-arrival pane layout,
-    /// Sidebar subsession hiding, pending settings-view edits, and forcing the native frame appearance.
+    /// pending settings-view edits, and forcing the native frame appearance.
     fn adopt_settings_effects(
         &mut self,
         tx: &mut Tx,
@@ -815,12 +796,6 @@ impl Window {
         // The window opens under its Server's Settings as they first arrive.
         if !had_settings && self.model.settings_received() {
             self.take_opening();
-        } else if self.model.settings_received() {
-            let hide_subsessions = self.model.settings().sidekick.hide_subsessions;
-            let shown = self.panes.sidebar.is_open() || self.panes.sidebar.is_peeking();
-            self.model
-                .sidebar_mut()
-                .adopt_hide_subsessions(hide_subsessions, shown);
         }
         if self.model.settings_received() {
             self.settings.reconcile_settings(self.model.settings());
@@ -1248,10 +1223,9 @@ impl Window {
     }
 
     /// Opens `session` from the Subagents Section, Subagent Picker, band trail,
-    /// `"begun by …"`, or a Transcript Subagent/Subsession row. Subagent
-    /// Sessions attach without being reported Viewed (`owed::opening_subagent`);
-    /// top-level Sessions, Subsessions, and Sessions a Sidekick acted on attach
-    /// as themselves (`owed::opening`).
+    /// or a Transcript Subagent/Subsession row. Subagent Sessions attach
+    /// without being reported Viewed (`owed::opening_subagent`); top-level
+    /// Sessions attach as themselves (`owed::opening`).
     pub(crate) fn open_tree_entry(&mut self, session: SessionReference) {
         let is_subagent = self.model.is_subagent_in_tree(&session);
         self.open_session_inner(session, is_subagent, None);
@@ -1281,11 +1255,6 @@ impl Window {
                 .and_then(|listed| listed.readable())
                 .or_else(|| self.model.notifications().listing().readable(&session))
                 .map(listed_context);
-            let tree_workspace = self
-                .model
-                .remote_tree_entry_workspace(&session)
-                .flatten()
-                .map(PathBuf::from);
             let remembers = self.model.landing().remembers(&origin);
             let (fallback, remember_checkout) = if let Some(context) = context {
                 let checkout = (!remembers).then(|| ResolvedCheckout::of(&context));
@@ -1296,8 +1265,6 @@ impl Window {
                     ),
                     checkout,
                 )
-            } else if let Some(path) = tree_workspace {
-                ((Workspace::directory(path.clone()), Some(path)), None)
             } else if let Some(workspace) = fallback_workspace {
                 let path = workspace.path.clone();
                 ((workspace, Some(path)), None)
@@ -1323,7 +1290,7 @@ impl Window {
         } else {
             asks.extend(self.cancel_route_resolutions());
         }
-        let now = self.window_moment();
+        let now = Instant::now();
         asks.extend(owed::owed(self.apply(ClientEvent::Reader(
             ReaderAct::OpenSession(session.clone(), now),
         ))));
