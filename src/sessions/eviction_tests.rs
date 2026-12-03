@@ -508,7 +508,7 @@ async fn a_tree_that_cannot_be_encoded_is_kept_and_stopping_says_so() {
         let mut state = store.state.lock().unwrap();
         let record = state.sessions.get_mut(&root_id).unwrap();
         record.summary.created_at = crate::protocol::SessionTimestamp(u64::MAX);
-        record.unsaved.note_summary(None);
+        record.unsaved.note_summary();
     }
 
     assert!(

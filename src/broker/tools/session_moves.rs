@@ -400,8 +400,7 @@ impl MoveArguments {
     /// Everything a call may name.
     const TAKES: [&'static str; 3] = ["session_id", "directory", "new_worktree"];
     /// What a call must name: the Session may be left to the caller's own, and
-    /// a new Worktree still says which Repository it is of, as `begin_session`'s
-    /// does.
+    /// a new Worktree still says which Repository it is of.
     const REQUIRED: [&'static str; 1] = ["directory"];
     /// Everything a Sidekick's call may name.
     const SIDEKICK_TAKES: [&'static str; 4] = ["session_id", "origin", "directory", "new_worktree"];

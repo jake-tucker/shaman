@@ -210,7 +210,7 @@ fn sidekick_note(roots: &[String], tool_name: &impl Fn(&str) -> String) -> Strin
         "You are a Sidekick: an Agent that works across Shaman itself rather than within one body \
          of work, so Shaman offers you Tools of its own for that as well: {tools}. Their \
          descriptions say what each does, and the user sees what you send a Session as sent by \
-         you, and each Session you begin as begun by you, on their behalf. The user's other \
+         you, on their behalf. The user's other \
          machines running Shaman are Remotes, which {list_remotes} names with whether each answers \
          now; {list_sessions}, {read_session}, {list_workspaces} and every Tool that acts on a \
          Session or a Workspace take an `origin`, a Remote's name, to reach its Sessions and \
@@ -218,7 +218,7 @@ fn sidekick_note(roots: &[String], tool_name: &impl Fn(&str) -> String) -> Strin
          every Remote at once. A row from a Remote carries its \
          name as `origin`, so pass a Session's `origin` back beside its id, since an id names a \
          Session only on its own server. A Session a read names by its id alone, such as its \
-         parent, a Subagent or a Subsession begun there, is on the same server as the Session \
+         parent or a Subagent, is on the same server as the Session \
          read and is reached with the same `origin`, while one the read places on another server \
          is named with the `origin` that reaches it from here or said to be beyond your reach, \
          since a Remote's names for the servers it reaches are its own, never an `origin` of \
@@ -637,14 +637,6 @@ mod tests {
             "and that it answers Questionnaires but leaves every Approval to the user: {note}"
         );
         assert!(
-            note.contains("each Session you begin as begun by you"),
-            "and so is each Session it begins: {note}"
-        );
-        assert!(
-            note.contains(&claude_named("begin_session")),
-            "the note names the Tool a Sidekick begins a Session with: {note}"
-        );
-        assert!(
             note.contains("Shaman tells you as a new message that wakes you")
                 && note.contains("rather than polling it with mcp__shaman__read_session"),
             "and that it is told of the work it set going, so it need not poll: {note}"
@@ -664,9 +656,9 @@ mod tests {
                 && note.contains("`everywhere`")
                 && note.contains("pass a Session's `origin` back beside its id")
                 && note.contains(
-                    "A Session a read names by its id alone, such as its parent, a Subagent or a \
-                     Subsession begun there, is on the same server as the Session read and is \
-                     reached with the same `origin`, while one the read places on another server \
+                    "A Session a read names by its id alone, such as its parent or a Subagent, \
+                     is on the same server as the Session read and is reached with the same \
+                     `origin`, while one the read places on another server \
                      is named with the `origin` that reaches it from here or said to be beyond \
                      your reach, since a Remote's names for the servers it reaches are its own, \
                      never an `origin` of yours."

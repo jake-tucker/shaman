@@ -113,14 +113,14 @@ async fn completes(provider: &ControlledProviderSession, text: &str) {
         .await;
 }
 
-/// The first Report the Sidekick is given from here is of a Session it begins
-/// now: proof nothing it was not owed was reported before it.
+/// The first Report the Sidekick is given from here is of a Session it sets to
+/// work now: proof nothing it was not owed was reported before it.
 async fn next_report_is_of_a_session_begun_now(sidekick: &mut Sidekick, why: &str) {
     let descriptor = sidekick.descriptor.clone();
     let (begun, begun_provider) = sidekick.begin().await;
     fixes(&descriptor, begun, &begun_provider).await;
     let report = sidekick
-        .steered("the Session the Sidekick began is reported")
+        .steered("the Turn the Sidekick began is reported")
         .await;
     assert_eq!(
         untimed_sidekick_report(&report),
@@ -507,60 +507,6 @@ async fn a_subagent_working_on_after_the_turn_that_spawned_it_settled_still_repo
              read_session gives its Questions, and answer_questionnaire answers it."
         ),
         "the work the Sidekick set going goes on in the Subagent, so it is told"
-    );
-
-    sidekick
-        .hosted
-        .server
-        .shutdown()
-        .await
-        .expect("shut down server");
-}
-
-#[tokio::test]
-async fn a_subsession_reports_the_turns_the_sidekick_set_going_and_not_the_users_later_ones() {
-    let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let mut sidekick = sidekick(state_dir.path(), "sidekick-lifetime-subsession").await;
-    let descriptor = sidekick.descriptor.clone();
-    let (begun, mut begun_provider) = sidekick.begin().await;
-    fixes(&descriptor, begun, &begun_provider).await;
-    let first = sidekick
-        .steered("the Subsession's first Turn is reported")
-        .await;
-    assert_eq!(
-        untimed_sidekick_report(&first),
-        settled_report(begun, ASKED, "completed", FIXED)
-    );
-
-    // The user takes the Subsession on: a Turn of theirs, and its
-    // Questionnaire, are theirs alone.
-    admit_prompt(&descriptor, begun, "Now the signup test.").await;
-    timeout(PROGRESS_DEADLINE, begun_provider.next_turn())
-        .await
-        .expect("the user's Prompt begins a Turn")
-        .succeed();
-    asks(&descriptor, begun, &begun_provider).await;
-    completes(&begun_provider, "The signup test passes too.").await;
-    latest_turn_settles(&descriptor, begun, TurnStatus::Completed).await;
-    sidekick.handed_nothing("the user's later Turn in the Subsession is not reported");
-
-    // The Sidekick's own next Prompt is.
-    assert_eq!(
-        send(&mut sidekick.client, begun, "And the logout test.", "steer").await,
-        json!("new_turn")
-    );
-    timeout(PROGRESS_DEADLINE, begun_provider.next_turn())
-        .await
-        .expect("the Sidekick's Prompt begins a Turn")
-        .succeed();
-    completes(&begun_provider, "All three pass.").await;
-    let next = sidekick
-        .steered("the Turn the Sidekick's next Prompt began is reported")
-        .await;
-    assert_eq!(
-        untimed_sidekick_report(&next),
-        settled_report(begun, ASKED, "completed", "All three pass."),
-        "the first Report after the user's Turn is of the Sidekick's own"
     );
 
     sidekick
@@ -994,8 +940,8 @@ async fn a_sidekicks_interrupt_that_only_withdraws_carried_steers_leaves_it_owed
         begun,
         "the Session works on, owed the next Turn",
         |snapshot| {
-            snapshot.turns.len() == 1
-                && snapshot.turns[0].status == TurnStatus::Completed
+            snapshot.turns.len() == 2
+                && snapshot.turns[1].status == TurnStatus::Completed
                 && snapshot.session.working_since.is_some()
         },
     )

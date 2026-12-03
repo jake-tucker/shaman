@@ -397,12 +397,7 @@ mod tests {
 
     #[test]
     fn only_the_brokers_calls_that_stand_as_a_row_of_their_own_are_recorded_elsewhere() {
-        for tool in [
-            "spawn_subagent",
-            "send_to_subagent",
-            "stop_subagent",
-            "begin_session",
-        ] {
+        for tool in ["spawn_subagent", "send_to_subagent", "stop_subagent"] {
             assert!(
                 mcp("shaman", tool, "inProgress", Value::Null, Value::Null).is_recorded_elsewhere(),
                 "{tool} is its row's to record"

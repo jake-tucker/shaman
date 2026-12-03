@@ -320,13 +320,9 @@ impl SessionStoreState {
     /// Whether anything holds the tree `top_level` heads, whose Sessions are
     /// `tree`, so that it must stay in memory. When in doubt, it holds.
     fn holds_tree(&self, top_level: SessionId, tree: &[SessionId]) -> bool {
-        // A reader following this tree, or a Sidekick's tree listing it,
-        // reads it as it is held; a tree read from storage draws differently.
-        if self
-            .trees_listing(top_level)
-            .iter()
-            .any(|tree| self.subagent_trees.is_watched(*tree))
-        {
+        // A reader following this tree reads it as it is held; a tree read
+        // from storage draws differently.
+        if self.subagent_trees.is_watched(top_level) {
             return true;
         }
         if self.owes_reports_to_sidekicks_of(tree) {

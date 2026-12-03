@@ -5,8 +5,8 @@
 //! What arrives on the Remote is a Sidekick's on the Peer it came from, named
 //! by that Peer's name and by nothing the Sidekick's own Server said of the
 //! Sidekick's Session, so there is nothing there to follow back. The Remote
-//! refuses such an act on a Session of its own Sidekick Workspace, and a
-//! beginning there, though it may be read. An act on a Remote that does not
+//! refuses such an act on a Session of its own Sidekick Workspace, though it
+//! may be read. An act on a Remote that does not
 //! answer is refused saying so, and nothing is kept to do there later. A
 //! Client acts as the user, whichever Server it reaches a Session through, and
 //! can name no one else as performing its act.
@@ -779,81 +779,6 @@ async fn list_sessions_at(descriptor: &RuntimeDescriptor) -> Vec<SessionListItem
         .expect("decode the Sessions")
 }
 
-#[tokio::test]
-async fn a_session_begun_on_a_remote_is_a_sidekicks_on_this_peer_heading_its_own_tree() {
-    const ASKED: &str = "Fix the flaky login test in the auth suite.";
-    let mut pair = paired("sidekick-remote-begin", ServerTimings::default()).await;
-    let own = pair.own.descriptor().clone();
-    let remote = pair.remote.descriptor();
-    let there = tempfile::tempdir().expect("create a Workspace on the Remote");
-    let (_sidekick, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
-    let directory =
-        shaman::paths::canonical(there.path()).expect("read the Remote's Workspace canonically");
-
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({ "origin": REMOTE, "directory": directory, "prompt": ASKED }),
-    )
-    .await;
-    let selection = default_selection(&claude_models());
-    let session_id: SessionId =
-        serde_json::from_value(begun["session_id"].clone()).expect("the Session begun is named");
-    assert_eq!(
-        begun,
-        json!({
-            "session_id": session_id,
-            "origin": REMOTE,
-            "directory": directory,
-            "provider": selection.provider,
-            "model": selection.model,
-        }),
-        "it begins where it was asked, with the Agent the Remote's own Landing would, and \
-         is named by its Remote as every act on it names it"
-    );
-    let start = next_start(&mut pair.remote.provider).await;
-    assert_eq!(
-        start.execution_directory(),
-        directory,
-        "the Remote's Provider starts it"
-    );
-
-    let by_peer = by_the_peer(&remote).await;
-    let snapshot = read_session(&remote, session_id).await;
-    assert_eq!(
-        of_the_peer(snapshot.session.begun_by.clone()),
-        Some(by_peer.clone()),
-        "the Remote remembers a Sidekick on this Peer began it"
-    );
-    assert_eq!(
-        of_the_peer(snapshot.prompts[0].author.clone()),
-        Some(by_peer.clone())
-    );
-    let summary = list_sessions_at(&remote)
-        .await
-        .into_iter()
-        .find_map(|item| match item {
-            SessionListItem::Readable(summary) if summary.session.id == session_id => Some(summary),
-            _ => None,
-        })
-        .expect("the Remote lists it as a top-level Session");
-    assert_eq!(
-        of_the_peer(summary.session.begun_by),
-        Some(by_peer),
-        "and says so in the summary every Client of it receives"
-    );
-
-    let (tree, _) = crate::session_integration::subagent_tree::open_tree(&remote, session_id).await;
-    assert_eq!(
-        (tree.top_level.session_id, tree.top_level.sidekick),
-        (session_id, false),
-        "it heads its own tree on the Remote, its Sidekick being elsewhere"
-    );
-    assert!(tree.sessions.is_empty());
-
-    pair.shutdown().await;
-}
-
 /// The Subagent's Session the Session `session_id` on the Server
 /// `descriptor` describes spawned first, once its row stands.
 async fn first_subagent(descriptor: &RuntimeDescriptor, session_id: SessionId) -> SessionId {
@@ -882,8 +807,8 @@ async fn first_subagent(descriptor: &RuntimeDescriptor, session_id: SessionId) -
 
 /// Every act a Sidekick on a Peer sends to a Session of the Remote's own
 /// Sidekick Workspace — a Subagent's beneath one among them — or that would
-/// begin a Session there, in a new Worktree or not, or describe that
-/// Workspace, is refused by the Remote itself; reading there is not.
+/// describe that Workspace, is refused by the Remote itself; reading there
+/// is not.
 #[tokio::test]
 async fn a_remotes_sidekick_workspace_refuses_a_peers_sidekick_though_it_reads_there() {
     let mut pair = paired("sidekick-remote-their-sidekick", ServerTimings::default()).await;
@@ -949,27 +874,6 @@ async fn a_remotes_sidekick_workspace_refuses_a_peers_sidekick_though_it_reads_t
             refused(&mut sidekick, tool, arguments.clone()).await,
             refusal,
             "{tool} is refused on the Remote's Sidekick Workspace, by the Remote: {arguments}"
-        );
-    }
-    let beginning_refusal = format!(
-        "The Remote `{REMOTE}` refused it: The directory is the Sidekick Workspace's, and no \
-         Sidekick begins a Session there, since its Agent would be a Sidekick too."
-    );
-    for new_worktree in [false, true] {
-        assert_eq!(
-            refused(
-                &mut sidekick,
-                "begin_session",
-                json!({
-                    "origin": REMOTE,
-                    "directory": their_directory,
-                    "prompt": "Be a Sidekick for me.",
-                    "new_worktree": new_worktree,
-                }),
-            )
-            .await,
-            beginning_refusal,
-            "and so is a beginning there, in a new Worktree or not ({new_worktree})"
         );
     }
     let workspaces = acted(
@@ -1109,8 +1013,7 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
             "The Remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. \
              It may have been done there all the same: read the Session with read_session, \
              \"session_id\": \"{target}\" and \"origin\": \"{REMOTE}\", to find out before \
-             asking again. It stands among the Sessions you have a hand in, not yet confirmed, \
-             until a read of that Remote finds it; nothing is kept to do later."
+             asking again; nothing is kept to do later."
         ),
         "a Remote that takes the act and says nothing may have done it"
     );
@@ -1131,9 +1034,8 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
 
 /// An act a Remote took whose answer was lost on its way back may have been
 /// done: the Sidekick is told so, never that nothing was done, and which
-/// Session to read; it is asked of no other address the Remote was paired
-/// at, so it is not done twice; and it is kept, not yet confirmed, until a
-/// read of the Remote finds the Session.
+/// Session to read; and it is asked of no other address the Remote was
+/// paired at, so it is not done twice.
 #[tokio::test]
 async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_nor_asked_again() {
     let mut remote = Serving::start("sidekick-remote-lost-answer").await;
@@ -1184,7 +1086,7 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
         "Write the parser",
     )
     .await;
-    let (sidekick_id, sidekick, _provider) = start_sidekick(own.descriptor(), &mut claude).await;
+    let (_sidekick_id, sidekick, _provider) = start_sidekick(own.descriptor(), &mut claude).await;
 
     let interrupting = tokio::spawn(async move {
         let mut sidekick = sidekick;
@@ -1208,9 +1110,8 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
         format!(
             "The Remote `{REMOTE}` stopped answering once it had been asked. It may have been \
              done there all the same: read the Session with read_session, \"session_id\": \
-             \"{target}\" and \"origin\": \"{REMOTE}\", to find out before asking again. It \
-             stands among the Sessions you have a hand in, not yet confirmed, until a read of \
-             that Remote finds it; nothing is kept to do later."
+             \"{target}\" and \"origin\": \"{REMOTE}\", to find out before asking again; nothing \
+             is kept to do later."
         ),
         "an act the Remote took is never denied, and the Session it names is the one to read"
     );
@@ -1224,117 +1125,6 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
             .await
             .is_err(),
         "so it was done once"
-    );
-    // Kept, not yet confirmed, the act is confirmed by the first read of the
-    // Remote that finds the Session — here through the other address, the
-    // first being offline still.
-    let (tree, mut updates) =
-        crate::session_integration::subagent_tree::open_tree(own.descriptor(), sidekick_id).await;
-    let mut revision = tree.revision;
-    let confirmed = |entry: &shaman::protocol::SubagentTreeSession| {
-        entry.session_id == target && entry.origin.as_deref() == Some(REMOTE) && !entry.unconfirmed
-    };
-    if !tree.sessions.iter().any(confirmed) {
-        loop {
-            if let shaman::protocol::SubagentTreeChange::SessionChanged { entry } =
-                crate::session_integration::subagent_tree::next_change(&mut updates, &mut revision)
-                    .await
-                && confirmed(&entry)
-            {
-                break;
-            }
-        }
-    }
-
-    own.shutdown().await.expect("shut down the own Server");
-    remote.shutdown().await;
-}
-
-/// A Remote hosting other Providers and Models than this Server begins a
-/// Session with what it offers: its own Landing's Agent where none is named,
-/// and an Agent named from its own catalog. One only this Server hosts is
-/// refused, naming what the Remote hosts — never this Server's Providers, nor
-/// list_providers, which says only what this Server offers.
-#[tokio::test]
-async fn a_remote_hosting_other_agents_begins_with_what_it_offers_and_says_what_that_is() {
-    let mut remote = Serving::start_hosting(
-        "sidekick-remote-catalog",
-        ServerTimings::default().sse_keepalive_interval,
-        (ProviderId::new("codex"), codex_models()),
-    )
-    .await;
-    let (own, mut claude, _directories) =
-        own_server("sidekick-remote-catalog", ServerTimings::default(), None).await;
-    pair(own.descriptor(), &remote, REMOTE).await;
-    let there = tempfile::tempdir().expect("create a Workspace on the Remote");
-    let directory =
-        shaman::paths::canonical(there.path()).expect("read the Remote's Workspace canonically");
-    let (_sidekick, mut sidekick, _provider) = start_sidekick(own.descriptor(), &mut claude).await;
-    let codex = default_selection(&codex_models());
-
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({ "origin": REMOTE, "directory": directory, "prompt": "Tidy the docs." }),
-    )
-    .await;
-    assert_eq!(
-        (&begun["provider"], &begun["model"]),
-        (&json!(codex.provider), &json!(codex.model)),
-        "it begins with the Agent the Remote's own Landing would: {begun}"
-    );
-    next_start(&mut remote.provider).await;
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({
-            "origin": REMOTE,
-            "directory": directory,
-            "prompt": "Tidy the changelog.",
-            "agent_selection": {
-                "provider": "codex",
-                "model": codex.model,
-                "options": { "reasoning_effort": "low" },
-            },
-        }),
-    )
-    .await;
-    assert_eq!(begun["model"], json!(codex.model));
-    next_start(&mut remote.provider).await;
-    let session_id: SessionId =
-        serde_json::from_value(begun["session_id"].clone()).expect("the Session begun is named");
-    let selection = read_session(&remote.descriptor(), session_id)
-        .await
-        .session
-        .agent_selection
-        .expect("it runs the Agent named");
-    assert_eq!(
-        serde_json::to_value(&selection.options).expect("encode the Model Options"),
-        json!([{ "id": "reasoning_effort", "value": { "type": "select", "choice": "low" } }]),
-        "with the Agent named from the Remote's catalog"
-    );
-
-    let claude_default = default_selection(&claude_models());
-    assert_eq!(
-        refused(
-            &mut sidekick,
-            "begin_session",
-            json!({
-                "origin": REMOTE,
-                "directory": directory,
-                "prompt": "Tidy the docs.",
-                "agent_selection": {
-                    "provider": claude_default.provider,
-                    "model": claude_default.model,
-                },
-            }),
-        )
-        .await,
-        format!(
-            "The Remote `{REMOTE}` hosts no Provider `claude`; the Providers it hosts are \
-             `codex`."
-        ),
-        "an Agent only this Server hosts is refused by what the Remote hosts"
     );
 
     own.shutdown().await.expect("shut down the own Server");
@@ -1425,62 +1215,6 @@ async fn an_answer_named_as_a_remotes_reading_names_it_stands_there_as_the_peers
             .map(|(outcome, _, author)| (outcome, of_the_peer(author))),
         Some((QuestionnaireOutcome::Answered, Some(by_peer))),
         "and the Remote keeps it so across a stop"
-    );
-
-    pair.shutdown().await;
-}
-
-/// A beginning on a Remote in a new Worktree has the Remote make one of its
-/// own Repository, as its own Landing would, and begins the Session there.
-#[tokio::test]
-async fn a_session_begun_on_a_remote_in_a_new_worktree_works_in_one_made_there() {
-    let mut pair = paired("sidekick-remote-worktree", ServerTimings::default()).await;
-    let own = pair.own.descriptor().clone();
-    let remote = pair.remote.descriptor();
-    let temporary = tempfile::tempdir().expect("create a home for the Remote's Repository");
-    let main = shaman::paths::canonical(temporary.path())
-        .expect("read the Remote's home canonically")
-        .join("auth");
-    crate::session_integration::broker::subsessions::committed(&main);
-    let (_sidekick, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
-
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({
-            "origin": REMOTE,
-            "directory": main,
-            "prompt": "Fix the flaky login test.",
-            "new_worktree": true,
-        }),
-    )
-    .await;
-    let directory = std::path::PathBuf::from(
-        begun["directory"]
-            .as_str()
-            .expect("the answer says where the Session works"),
-    );
-    assert_eq!(
-        (directory.parent(), &begun["origin"]),
-        (Some(main.join(".worktrees").as_path()), &json!(REMOTE)),
-        "a new Worktree is made in the Remote's Repository: {begun}"
-    );
-    let start = next_start(&mut pair.remote.provider).await;
-    assert_eq!(start.execution_directory(), directory, "and it works there");
-    let session_id: SessionId =
-        serde_json::from_value(begun["session_id"].clone()).expect("the Session begun is named");
-    let snapshot = read_session(&remote, session_id).await;
-    assert_eq!(
-        snapshot
-            .session
-            .checkout
-            .as_ref()
-            .map(|checkout| checkout.kind),
-        Some(shaman::protocol::CheckoutKind::Linked)
-    );
-    assert_eq!(
-        of_the_peer(snapshot.session.begun_by.clone()),
-        Some(by_the_peer(&remote).await)
     );
 
     pair.shutdown().await;

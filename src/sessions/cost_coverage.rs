@@ -204,10 +204,8 @@ impl SessionStoreState {
     }
 
     /// What each Turn adds to this Session's tree Cost: its own Turns' and
-    /// every descendant's, native and brokered, to any depth, and those of
-    /// every Subsession its Sidekick began here, and nothing above it. A
-    /// Subsession is metered by a Provider actor of its own, so no report of
-    /// the Sidekick's covers it and its contributions add whole.
+    /// every descendant's, native and brokered, to any depth, and nothing
+    /// above it.
     pub(super) fn tree_cost_contributions(&self, session_id: SessionId) -> Vec<CostContribution> {
         tree_contributions(self, session_id)
     }
@@ -234,8 +232,6 @@ pub(super) trait CostForest {
     fn is_brokered_subagent(&self, session_id: SessionId) -> bool;
     /// This Session and every Subagent Session below it, to any depth.
     fn subtree_of(&self, session_id: SessionId) -> Vec<SessionId>;
-    /// The Sessions the Sidekick's Session `sidekick` began.
-    fn subsessions_begun_by(&self, sidekick: SessionId) -> Vec<SessionId>;
 }
 
 impl CostForest for SessionStoreState {
@@ -256,10 +252,6 @@ impl CostForest for SessionStoreState {
     fn subtree_of(&self, session_id: SessionId) -> Vec<SessionId> {
         self.subtree(session_id)
     }
-
-    fn subsessions_begun_by(&self, sidekick: SessionId) -> Vec<SessionId> {
-        self.subsessions_of(sidekick)
-    }
 }
 
 /// What each Turn adds to `session_id`'s tree Cost, read from `forest`: see
@@ -268,25 +260,7 @@ pub(super) fn tree_contributions(
     forest: &impl CostForest,
     session_id: SessionId,
 ) -> Vec<CostContribution> {
-    let mut contributions = contributions_of(forest, &forest.subtree_of(session_id));
-    for subsession in forest.subsessions_begun_by(session_id) {
-        let subtree = forest.subtree_of(subsession);
-        let theirs = contributions_of(forest, &subtree);
-        // A Subsession whose work has no known Cost leaves the sum
-        // partial, whatever its Turns could say for themselves.
-        if theirs
-            .iter()
-            .all(|contribution| contribution.amount.is_none())
-            && let Some((owner, turn_id)) = subtree.iter().find_map(|owner| {
-                let turn = forest.turns(*owner)?.first()?;
-                Some((*owner, turn.id))
-            })
-        {
-            contributions.push(CostContribution::unaccounted(owner, turn_id));
-        }
-        contributions.extend(theirs);
-    }
-    contributions
+    contributions_of(forest, &forest.subtree_of(session_id))
 }
 
 /// Applies each Provider-declared coverage window to the frozen Cost
@@ -746,21 +720,4 @@ pub(super) fn work_exceeds_coverage(
     coverage_end: SessionTimestamp,
 ) -> bool {
     last_output_at.is_some_and(|output| output > coverage_end) || active && !is_report_carrier
-}
-
-/// Two tree Costs stated as one: their sum, partial where either is.
-pub(super) fn add_cost_totals(total: Option<CostTotal>, cost: CostTotal) -> Option<CostTotal> {
-    Some(total.map_or(cost, |total| CostTotal {
-        cost: total.cost.saturating_add(cost.cost),
-        is_partial: total.is_partial || cost.is_partial,
-    }))
-}
-
-/// A known total marked partial where work beside it is unpriced; an unknown
-/// total stays absent rather than becoming a zero nobody measured.
-pub(super) fn with_unpriced_work(total: Option<CostTotal>, unpriced: bool) -> Option<CostTotal> {
-    total.map(|total| CostTotal {
-        is_partial: total.is_partial || unpriced,
-        ..total
-    })
 }

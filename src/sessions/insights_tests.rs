@@ -2,12 +2,11 @@
 //! it: every Session's Turns in memory, and nothing yet read since.
 
 use super::{
-    InsightsRefusal, Pairing, RemoteAct, SessionStore,
+    InsightsRefusal, SessionStore,
     restoration_tests::persisted,
     usage_metrics_tests::{
-        CODEX, FABLE, OPUS, PAIRING, SONNET, STUDIO, by_model, errand, errands_part, metered,
-        read as read_metrics, reported, restore, restore_deferred, restore_with_errands,
-        running_total, turn_scoped, usd,
+        CODEX, FABLE, OPUS, SONNET, by_model, errand, errands_part, metered, read as read_metrics,
+        reported, restore, restore_deferred, restore_with_errands, running_total, turn_scoped, usd,
     },
 };
 use std::collections::HashMap;
@@ -20,8 +19,8 @@ use crate::{
         ApprovalOutcome, ApprovalSubject, Author, CompactionCounts, CompactionTrigger, Cost,
         CountedCost, Decision, DelegationInsights, EstimatedSaving, FreedShare, InsightsQuery,
         InsightsReport, InsightsTool, ModelId, ProviderId, QUARTER_HOUR_MS, QuarterHourTurns,
-        SessionId, SessionListItem, SessionTimestamp, ToolTally, TranscriptItem, Turn,
-        TurnDurations, TurnId, TurnInsights, TurnStatus, Usage, UsageMetricsInterval, UsageTotal,
+        SessionId, SessionTimestamp, ToolTally, TranscriptItem, Turn, TurnDurations, TurnId,
+        TurnInsights, TurnStatus, Usage, UsageMetricsInterval,
     },
     provider::ErrandCost,
     sidekick::SidekickWorkspace,
@@ -228,15 +227,10 @@ async fn an_interval_that_runs_backwards_is_refused_and_an_empty_one_is_not() {
 }
 
 /// The Sessions the metrics read counts and no others: a Sidekick, its
-/// Subagents native and brokered, and its Subsession; not a Subagent whose
-/// parent is gone, which is in no tree Cost; and not the Session the
-/// Sidekick began on a Remote, which that Remote counts. The store holds
-/// such a Session only as its listing, apart from the Sessions living here
-/// (ADR 0049) and with no Turns to count, so leaving it out is structural:
-/// the test pins that its listing reaches the Sidekick's tree and still
-/// adds nothing.
+/// Subagents native and brokered, and a Session of the user's own; and not
+/// a Subagent whose parent is gone, which is in no tree Cost.
 #[tokio::test]
-async fn the_sessions_the_metrics_read_counts_are_read_and_a_remotes_are_not() {
+async fn the_sessions_the_metrics_read_counts_are_read_and_an_orphan_is_not() {
     let directory = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let sidekick_workspace = SidekickWorkspace::beside(data.path()).unwrap();
@@ -248,63 +242,23 @@ async fn the_sessions_the_metrics_read_counts_are_read_and_a_remotes_are_not() {
     let mut brokered = persisted(directory.path(), Some(sidekick_id));
     brokered.brokered = true;
     brokered.snapshot.turns = vec![ended(TurnStatus::Interrupted, Some(START), None)];
-    let begun_by = Some(Author::Sidekick {
-        session_id: sidekick_id,
-        title: "Sidekick".to_owned(),
-    });
-    let mut subsession = persisted(directory.path(), None);
-    subsession.snapshot.session.begun_by = begun_by.clone();
-    subsession.summary.session.begun_by = begun_by;
-    subsession.snapshot.turns = vec![took(START, 1)];
+    let mut own = persisted(directory.path(), None);
+    own.snapshot.turns = vec![took(START, 1)];
     let mut orphan = persisted(directory.path(), Some(crate::protocol::SessionId::new()));
     orphan.snapshot.turns = vec![took(START, 1)];
     let (store, writer) = restore(
         directory.path(),
-        vec![sidekick, subagent, brokered, subsession, orphan],
+        vec![sidekick, subagent, brokered, own, orphan],
     )
     .await;
-    let store = store.with_sidekicks(sidekick_workspace, Vec::new());
-    let remote_session = persisted(directory.path(), None);
-    let remote_id = remote_session.summary.session.id;
-    store.record_remote_sidekick_act(
-        sidekick_id,
-        STUDIO,
-        remote_id,
-        RemoteAct {
-            began: true,
-            resolved: true,
-            confirmed: true,
-            pairing: PAIRING.to_owned(),
-            beginning: None,
-            evidence: None,
-        },
-    );
-    let mut remote_summary = remote_session.summary;
-    remote_summary.total_usage = Some(UsageTotal {
-        output_tokens: Some(1_000_000),
-        ..Default::default()
-    });
-    store.remote_read(
-        STUDIO,
-        &Pairing {
-            fingerprint: PAIRING.to_owned(),
-            generation: 1,
-        },
-        vec![SessionListItem::Readable(Box::new(remote_summary))],
-        store.moment(),
-    );
-    assert_eq!(
-        store.remotes_listed_with(sidekick_id),
-        vec![STUDIO.to_owned()],
-        "the Sidekick's tree lists the Remote's Session"
-    );
+    let store = store.with_sidekicks(sidekick_workspace);
 
     let turns = read(&store, &over(START, END)).await.turns;
 
     assert_eq!(
         (turns.completed, turns.failed, turns.interrupted),
         (2, 1, 1),
-        "the Sidekick and its Subsession, and the two Subagents"
+        "the Sidekick and the Session of the user's own, and the two Subagents"
     );
     writer.shutdown().await.unwrap();
 }
@@ -464,7 +418,8 @@ fn role(amount: Option<Cost>, is_partial: bool) -> CountedCost {
     CountedCost { amount, is_partial }
 }
 
-/// `session`, begun by the Sidekick's Session `sidekick`: a Subsession.
+/// `session`, stored as begun by the Sidekick's Session `sidekick`, as a
+/// Subsession was before Subsessions were removed.
 fn begun_by(session: &mut PersistedSession, sidekick: SessionId) {
     let author = Some(Author::Sidekick {
         session_id: sidekick,
@@ -498,8 +453,9 @@ async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying
         turn_scoped(CODEX, at(2), 0.08),
         metered(CODEX, Some(at(3)), None, 1),
     ];
-    // A Sidekick, the Subagent it delegated to, and the Subsession it
-    // began, whose own native Subagent is a Subagent like any other.
+    // A Sidekick, and the Subagent it delegated to. A Session stored as
+    // begun by it is a Session of the user's own, and its own native
+    // Subagent a Subagent like any other.
     let sidekick_workspace = SidekickWorkspace::beside(data.path()).unwrap();
     let mut sidekick = persisted(&sidekick_workspace.ensure().unwrap(), None);
     sidekick.snapshot.turns = vec![turn_scoped(CODEX, at(4), 0.02)];
@@ -525,18 +481,18 @@ async fn delegation_divides_the_range_s_cost_by_the_role_of_the_session_carrying
         ],
     )
     .await;
-    let store = store.with_sidekicks(sidekick_workspace, Vec::new());
+    let store = store.with_sidekicks(sidekick_workspace);
 
     let delegation = read(&store, &over(START, END)).await.delegation;
 
     assert_eq!(
         delegation,
         DelegationInsights {
-            own_sessions: role(usd(0.50), false),
+            own_sessions: role(usd(0.51), false),
             native_subagents: role(usd(0.12), false),
             brokered_subagents: role(usd(0.08), true),
             sidekicks: role(usd(0.02), false),
-            subsessions: role(usd(0.01), false),
+            subsessions: CountedCost::default(),
             errands: CountedCost::default(),
         }
     );
@@ -841,8 +797,7 @@ async fn tools_are_tallied_from_the_stored_activities_of_the_interval_s_turns() 
 }
 
 /// A Session the read does not count used no Tool it reports: a Subagent
-/// whose parent is gone, which is in no tree Cost, and the Session a
-/// Sidekick began on a Remote, whose Activities storage here never holds.
+/// whose parent is gone, which is in no tree Cost.
 #[tokio::test]
 async fn tools_are_tallied_only_for_the_sessions_the_read_counts() {
     let directory = tempfile::tempdir().unwrap();
@@ -852,43 +807,13 @@ async fn tools_are_tallied_only_for_the_sessions_the_read_counts() {
     sidekick.snapshot.turns = vec![took(START, 1)];
     let turn = sidekick.snapshot.turns[0].id;
     record(&mut sidekick, command(turn, ActivityStatus::Completed));
-    let sidekick_id = sidekick.snapshot.session.id;
     let mut orphan = persisted(directory.path(), Some(crate::protocol::SessionId::new()));
     orphan.snapshot.turns = vec![took(START, 1)];
     let turn = orphan.snapshot.turns[0].id;
     record(&mut orphan, command(turn, ActivityStatus::Failed));
     record(&mut orphan, file_change(turn, ActivityStatus::Completed));
     let (store, writer) = restore_deferred(directory.path(), vec![sidekick, orphan]).await;
-    let store = store.with_sidekicks(sidekick_workspace, Vec::new());
-    let remote_session = persisted(directory.path(), None);
-    let remote_id = remote_session.summary.session.id;
-    store.record_remote_sidekick_act(
-        sidekick_id,
-        STUDIO,
-        remote_id,
-        RemoteAct {
-            began: true,
-            resolved: true,
-            confirmed: true,
-            pairing: PAIRING.to_owned(),
-            beginning: None,
-            evidence: None,
-        },
-    );
-    store.remote_read(
-        STUDIO,
-        &Pairing {
-            fingerprint: PAIRING.to_owned(),
-            generation: 1,
-        },
-        vec![SessionListItem::Readable(Box::new(remote_session.summary))],
-        store.moment(),
-    );
-    assert_eq!(
-        store.remotes_listed_with(sidekick_id),
-        vec![STUDIO.to_owned()],
-        "the Sidekick's tree lists the Remote's Session"
-    );
+    let store = store.with_sidekicks(sidekick_workspace);
 
     let tools = read(&store, &over(START, END)).await.tools;
 

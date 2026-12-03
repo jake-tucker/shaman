@@ -150,8 +150,7 @@ pub(super) fn act_refusal<R: std::fmt::Display>(refusal: ActRefusal<R>) -> ToolR
 
 /// What a Tool acting on the Session `session_id` is told of the act being
 /// refused: as [`act_refusal`] says it, except that an act a Remote may have
-/// done all the same names that Session, and its Remote, to read — where it
-/// stands among the Sessions the Sidekick has a hand in, not yet confirmed.
+/// done all the same names that Session, and its Remote, to read.
 pub(super) fn act_refusal_on<R: std::fmt::Display>(
     refusal: ActRefusal<R>,
     session_id: SessionId,
@@ -162,9 +161,7 @@ pub(super) fn act_refusal_on<R: std::fmt::Display>(
             ToolRefusal::new(format!(
                 "{} It may have been done there all the same: read the Session with \
                  read_session, \"session_id\": \"{session_id}\" and \"origin\": \"{remote}\", \
-                 to find out before asking again. It stands among the Sessions you have a hand \
-                 in, not yet confirmed, until a read of that Remote finds it; nothing is kept to \
-                 do later.",
+                 to find out before asking again; nothing is kept to do later.",
                 remote_act_sentence(refusal)
             ))
         }

@@ -17,10 +17,7 @@
 //! is, and reads what the Sidekick's Provider double is handed.
 
 use reqwest::StatusCode;
-use shaman::protocol::{
-    AgentId, Approval, ApprovalId, ApprovalSubject, MessageRole, SubagentTreeChange,
-    SubagentTreeSnapshot,
-};
+use shaman::protocol::{AgentId, Approval, ApprovalId, ApprovalSubject, MessageRole};
 use shaman::provider::{ProviderEventAttribution, ProviderSubagentId, Report};
 
 use super::*;
@@ -29,7 +26,6 @@ use crate::session_integration::broker::sidekick::answering::where_to_run;
 mod delayed;
 mod unread;
 use crate::session_integration::broker::sidekick_acts::{acted, refused};
-use crate::session_integration::subagent_tree::{TreeUpdates, next_change, open_tree};
 use crate::support::broker::untimed_sidekick_report;
 
 /// What the Sidekick asks of the Sessions it sets to work on the Remote.
@@ -87,41 +83,47 @@ impl Owed {
         self.pair.remote.descriptor()
     }
 
-    /// Begins a Session on the Remote through `begin_session`, asking it
-    /// [`ASKED`], and answers its Provider's start and first Turn there.
+    /// A Session the Remote's own user began asking [`ASKED`], whose first
+    /// Turn has settled, set to work again by the Sidekick sending it
+    /// [`ASKED`], and its tree read since: answers it and its Provider
+    /// double's view of it, the Turn the Sidekick's Prompt began working
+    /// there.
     async fn begin(&mut self) -> (SessionId, ControlledProviderSession) {
         let (session_id, _, provider) = self.begin_handing().await;
         (session_id, provider)
     }
 
-    /// As [`Self::begin`], with the Broker handoff the begun Session's
-    /// Provider start carried on the Remote, through which a test acts as
-    /// its Agent there.
+    /// As [`Self::begin`], with the Broker handoff the Session's Provider
+    /// start carried on the Remote, through which a test acts as its Agent
+    /// there.
     async fn begin_handing(&mut self) -> (SessionId, BrokerHandoff, ControlledProviderSession) {
-        let directory = shaman::paths::canonical(self.there.path())
-            .expect("read the Remote's Workspace canonically");
-        let begun = acted(
-            &mut self.sidekick,
-            "begin_session",
-            json!({ "origin": REMOTE, "directory": directory, "prompt": ASKED }),
-        )
-        .await;
-        let session_id = serde_json::from_value(begun["session_id"].clone())
-            .unwrap_or_else(|_| panic!("begin_session names the Session: {begun}"));
-        let start = next_start(&mut self.pair.remote.provider).await;
-        let handoff = start
-            .broker()
-            .cloned()
-            .expect("a Provider start on the Remote carries its Broker handoff");
-        let mut provider = start.succeed(AgentIdentity {
-            agent: AgentId::new("claude-agent"),
-            selection: default_selection(&claude_models()),
-        });
+        let remote = self.remote();
+        let (session_id, handoff, mut provider) = users_session_handing(self, ASKED).await;
+        // The user's own first Turn settles before the Sidekick has any hand
+        // in the Session, and is no Sidekick's to hear of.
+        observed(&provider, ProviderEvent::TurnCompleted).await;
+        latest_turn_settles(&remote, session_id, TurnStatus::Completed).await;
+        let read = self.pair.remote.server.outlines_served();
+        assert_eq!(self.prompt(session_id).await, json!("new_turn"));
         timeout(PROGRESS_DEADLINE, provider.next_turn())
             .await
-            .expect("the first Turn reaches the Remote's Provider")
+            .expect("the Sidekick's Prompt begins a Turn on the Remote")
             .succeed();
+        self.read_since(read).await;
         (session_id, handoff, provider)
+    }
+
+    /// Waits until the Remote has served an outline of a tree since it had
+    /// served `served`: so what is owed there has been read, the Title of
+    /// the Session heading it among what was read.
+    async fn read_since(&self, served: u64) {
+        timeout(PROGRESS_DEADLINE, async {
+            while self.pair.remote.server.outlines_served() == served {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the tree owed Reports is read");
     }
 
     /// A Session the Remote's own user began asking `text`, whose first Turn
@@ -267,29 +269,19 @@ fn settled_there(session_id: SessionId, title: &str, settled: &str, final_messag
     )
 }
 
-/// The Report that the Remote stopped answering, or that its Pairing ended,
-/// while the Sidekick was owed Reports of `sessions` there, each with its
-/// Title.
-fn lost_there(stopped_answering: bool, sessions: &[(SessionId, &str)]) -> String {
+/// The Report that the Pairing with the Remote ended while the Sidekick was
+/// owed Reports of `sessions` there, each with its Title.
+fn unpaired_there(sessions: &[(SessionId, &str)]) -> String {
     let named = sessions
         .iter()
         .map(|(session_id, title)| format!("\"{title}\" (session_id {session_id})"))
         .collect::<Vec<_>>()
         .join(", ");
-    if stopped_answering {
-        format!(
-            "Sidekick Report from Shaman: the Remote \"{REMOTE}\" stopped answering while you were \
-             owed Reports of the Sessions you set to work there, so none will come of them: \
-             {named}. read_session with origin \"{REMOTE}\" reads them once it answers again, \
-             which list_remotes tells."
-        )
-    } else {
-        format!(
-            "Sidekick Report from Shaman: the Pairing with the Remote \"{REMOTE}\" ended while you \
-             were owed Reports of the Sessions you set to work there, so none will come of them: \
-             {named}. Nothing of them can be read unless it is paired again."
-        )
-    }
+    format!(
+        "Sidekick Report from Shaman: the Pairing with the Remote \"{REMOTE}\" ended while you \
+         were owed Reports of the Sessions you set to work there, so none will come of them: \
+         {named}. Nothing of them can be read unless it is paired again."
+    )
 }
 
 /// Has `provider` write [`FIXED`] and settle its Turn as completed, and
@@ -302,30 +294,6 @@ async fn fixes(
     writes(provider, FIXED).await;
     observed(provider, ProviderEvent::TurnCompleted).await;
     latest_turn_settles(remote, session_id, TurnStatus::Completed).await;
-}
-
-/// Follows the Sidekick's tree, opened as `tree`, until it lists every one of
-/// `sessions` on the Remote as that Remote says of them.
-async fn listed(tree: SubagentTreeSnapshot, updates: &mut TreeUpdates, sessions: &[SessionId]) {
-    let mut revision = tree.revision;
-    let mut listed = tree
-        .sessions
-        .iter()
-        .filter(|entry| entry.origin.as_deref() == Some(REMOTE) && !entry.unanswered)
-        .map(|entry| entry.session_id)
-        .collect::<Vec<_>>();
-    while !sessions
-        .iter()
-        .all(|session_id| listed.contains(session_id))
-    {
-        if let SubagentTreeChange::SessionChanged { entry } =
-            next_change(updates, &mut revision).await
-            && entry.origin.as_deref() == Some(REMOTE)
-            && !entry.unanswered
-        {
-            listed.push(entry.session_id);
-        }
-    }
 }
 
 /// An Approval to run the test suite.
@@ -486,9 +454,12 @@ async fn a_remote_turn_a_sidekick_began_steers_it_with_a_report_naming_the_remot
     );
     assert_eq!(
         transcript_of(&read_session(&remote, begun).await),
-        (vec![MessageRole::User, MessageRole::Agent], 0),
-        "nor in the reported Session's on the Remote, which holds its first Prompt and its \
-         Agent's Message"
+        (
+            vec![MessageRole::User, MessageRole::User, MessageRole::Agent],
+            0
+        ),
+        "nor in the reported Session's on the Remote, which holds the user's first Prompt, \
+         the Sidekick's, and its Agent's Message"
     );
 
     owed.shutdown().await;
@@ -847,29 +818,22 @@ async fn a_remote_that_stops_answering_while_a_report_is_owed_is_reported_once_a
         .await
         .expect("the Sidekick's Prompt steers the Remote's working Turn")
         .succeed();
-    // A Client watches the Sidekick's tree, so the Remote is tried again for
-    // as long as it does not answer; and it lists both Sessions once their
-    // Remote has been read.
-    let (tree, mut updates) = open_tree(&owed.own, owed.sidekick_id).await;
-    listed(tree, &mut updates, &[begun, prompted]).await;
 
     owed.pair.remote.route.set_online(false).await;
     let lost = owed
         .steered("the Remote's not answering is reported while a Report is owed from it")
         .await;
-    assert_eq!(
-        lost,
-        lost_there(true, &[(begun, ASKED), (prompted, "Run the auth suite.")]),
-        "one Report names every Session it was owed Reports of there"
+    // A Session is named by its Title once a reading of its tree has said
+    // it, which nothing here waits on for the Session only just prompted.
+    assert!(
+        lost.starts_with(&format!(
+            "Sidekick Report from Shaman: the Remote \"{REMOTE}\" stopped answering while you \
+             were owed Reports of the Sessions you set to work there, so none will come of them: \
+             \"{ASKED}\" (session_id {begun}), "
+        )) && lost.contains(&prompted.to_string()),
+        "one Report names every Session it was owed Reports of there: {lost}"
     );
-    // It is tried again, and does not answer, over and over.
-    let opened = owed.pair.remote.route.opened_connections();
-    owed.pair
-        .remote
-        .route
-        .wait_for_opened_connections(opened + 3)
-        .await;
-    owed.handed_nothing("however often it fails again, the Sidekick is told once");
+    owed.steered_with_nothing("the Sidekick is told once").await;
 
     // What it was owed ended there: the work settling once the Remote
     // answers again tells it nothing.
@@ -878,17 +842,6 @@ async fn a_remote_that_stops_answering_while_a_report_is_owed_is_reported_once_a
     fixes(&remote, prompted, &prompted_provider).await;
     owed.steered_with_nothing("nothing is owed of the Remote past the Report that it stopped")
         .await;
-
-    // Nor is a Remote that stops answering when nothing is owed from it
-    // ever reported, however a Client watches it.
-    owed.pair.remote.route.set_online(false).await;
-    let opened = owed.pair.remote.route.opened_connections();
-    owed.pair
-        .remote
-        .route
-        .wait_for_opened_connections(opened + 2)
-        .await;
-    owed.handed_nothing("a Remote owed nothing from is no Report's to tell");
 
     owed.shutdown().await;
 }
@@ -909,7 +862,7 @@ async fn a_remote_whose_pairing_ends_while_a_report_is_owed_is_reported_once() {
     assert_eq!(
         owed.steered("the Pairing ending is reported while a Report is owed of the Remote")
             .await,
-        lost_there(false, &[(begun, ASKED)])
+        unpaired_there(&[(begun, ASKED)])
     );
     owed.pair.remote.route.wait_for_connections(0).await;
     owed.steered_with_nothing("and only once").await;
@@ -940,7 +893,7 @@ async fn a_remote_paired_again_at_once_owes_what_is_set_going_through_the_new_pa
     assert_eq!(
         owed.steered("the Pairing that ended is reported, though another stands by its name")
             .await,
-        lost_there(false, &[(before, ASKED)])
+        unpaired_there(&[(before, ASKED)])
     );
 
     // What was owed through the ended Pairing ended with it; what the
@@ -1436,9 +1389,9 @@ async fn a_remote_subagent_belongs_to_the_turn_that_last_set_it_working() {
 async fn a_remote_branch_works_on_while_a_grandchild_does_though_no_tree_is_followed() {
     let mut owed = owed(
         "sidekick-remote-report-grandchild",
-        timings().with_remote_watch_limits(shaman::server::RemoteWatchLimits {
+        timings().with_remote_follow_limits(shaman::server::RemoteFollowLimits {
             trees_per_remote: 0,
-            ..shaman::server::RemoteWatchLimits::default()
+            ..shaman::server::RemoteFollowLimits::default()
         }),
     )
     .await;
@@ -1627,9 +1580,9 @@ fn settled_beneath(users: SessionId, answered: SessionId) -> String {
 async fn a_tree_owed_reports_with_no_stream_of_its_own_is_polled() {
     let mut owed = owed(
         "sidekick-remote-report-polled",
-        timings().with_remote_watch_limits(shaman::server::RemoteWatchLimits {
+        timings().with_remote_follow_limits(shaman::server::RemoteFollowLimits {
             trees_per_remote: 0,
-            ..shaman::server::RemoteWatchLimits::default()
+            ..shaman::server::RemoteFollowLimits::default()
         }),
     )
     .await;
@@ -1642,50 +1595,11 @@ async fn a_tree_owed_reports_with_no_stream_of_its_own_is_polled() {
     owed.shutdown().await;
 }
 
-/// Review item 7: a tree owed Reports takes the stream of one only a Client
-/// watches, where there is no room for both, so what only its tree says is
-/// heard of as it moves rather than at the next poll, which here never
-/// comes in time.
-#[tokio::test]
-async fn a_tree_owed_reports_takes_the_stream_of_one_only_a_client_watches() {
-    let mut owed = owed(
-        "sidekick-remote-report-preempts",
-        timings()
-            .with_remote_watch_limits(shaman::server::RemoteWatchLimits {
-                trees_per_remote: 1,
-                ..shaman::server::RemoteWatchLimits::default()
-            })
-            .with_remote_report_reads(Duration::from_millis(10), Duration::from_secs(600)),
-    )
-    .await;
-    // A Client watches the Sidekick's tree, which lists another Session the
-    // Sidekick only set aside there, whose own tree takes the one stream.
-    let (set_aside, _set_aside_provider) = owed.users_session("Tidy the listing.").await;
-    let (tree, mut updates) = open_tree(&owed.own, owed.sidekick_id).await;
-    acted(
-        &mut owed.sidekick,
-        "settle_session",
-        json!({ "session_id": set_aside, "origin": REMOTE }),
-    )
-    .await;
-    listed(tree, &mut updates, &[set_aside]).await;
-
-    let (users, answered, report) = answered_subagent_settles_beside_a_sibling(&mut owed).await;
-    assert_eq!(
-        untimed_sidekick_report(&report),
-        settled_beneath(users, answered)
-    );
-
-    drop(updates);
-    owed.shutdown().await;
-}
-
 /// Review item 10, and the second review's item 5: a Remote is asked for
 /// the outlines of its trees no more often than the read interval allows,
-/// counted as the Remote serves them — however often a Client has its
-/// listing read again while an Answer there is not yet confirmed, which a
-/// reading of its tree judges, and however soon the Remote says something
-/// more moved in the tree owed Reports.
+/// counted as the Remote serves them — while an Answer there is not yet
+/// confirmed, which a reading of its tree judges, however soon the Remote
+/// says something more moved in the tree owed Reports.
 #[tokio::test]
 async fn a_remote_is_asked_for_outlines_no_more_often_than_the_read_interval() {
     const READ_INTERVAL: Duration = Duration::from_millis(500);
@@ -1731,7 +1645,6 @@ async fn a_remote_is_asked_for_outlines_no_more_often_than_the_read_interval() {
         "{refusal}"
     );
     owed.pair.remote.route.set_online(true).await;
-    let (_tree, updates) = open_tree(&owed.own, owed.sidekick_id).await;
     let begun = owed.pair.remote.server.outlines_served();
     timeout(PROGRESS_DEADLINE, async {
         while owed.pair.remote.server.outlines_served() == begun {
@@ -1743,11 +1656,8 @@ async fn a_remote_is_asked_for_outlines_no_more_often_than_the_read_interval() {
 
     let before = owed.pair.remote.server.outlines_served();
     let started = tokio::time::Instant::now();
-    let mut watching = Vec::new();
     for _ in 0..10 {
-        // A Client opening the Sidekick's tree has the Remote's listing read
-        // again, and an Approval asked there moves the tree owed Reports.
-        watching.push(open_tree(&owed.own, owed.sidekick_id).await);
+        // An Approval asked there moves the tree owed Reports.
         observed(
             &asking_provider,
             ProviderEvent::ApprovalRequested {
@@ -1776,7 +1686,6 @@ async fn a_remote_is_asked_for_outlines_no_more_often_than_the_read_interval() {
     );
 
     delivery.succeed();
-    drop((watching, updates));
     owed.shutdown().await;
 }
 
@@ -1790,11 +1699,14 @@ async fn renaming_a_watched_remote_keeps_owed_reports_alive_without_marking_it_u
     let remote = owed.remote();
     let (session_id, remote_provider) = owed.begin().await;
 
-    // Wait until the Sidekick's tree actively reads the Remote under its
-    // original name so `keep_in_view(REMOTE)` is live and subscribed to
-    // `pairing_changes`.
-    let (tree, mut updates) = open_tree(&owed.own, owed.sidekick_id).await;
-    listed(tree, &mut updates, &[session_id]).await;
+    // Wait until the Remote is kept in view under its original name for
+    // what is owed there, so `keep_in_view(REMOTE)` is live and subscribed
+    // to `pairing_changes`.
+    owed.pair
+        .remote
+        .route
+        .wait_for_connections_at_least(1)
+        .await;
 
     // Rename the Remote while `keep_in_view` is actively running with owed
     // Reports.
@@ -1830,6 +1742,5 @@ async fn renaming_a_watched_remote_keeps_owed_reports_alive_without_marking_it_u
         "the completion Report names the renamed Remote and carries the result: {rendered}"
     );
 
-    drop(updates);
     owed.shutdown().await;
 }

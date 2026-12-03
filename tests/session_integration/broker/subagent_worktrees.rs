@@ -470,10 +470,6 @@ async fn a_worktree_is_refused_to_an_agent_working_outside_a_repository() {
         refused.contains("You work in the Sidekick Workspace"),
         "{refused}"
     );
-    assert!(
-        refused.contains("begin_session and \"new_worktree\": true"),
-        "{refused}"
-    );
 
     delegating
         .hosted

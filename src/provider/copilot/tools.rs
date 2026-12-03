@@ -459,7 +459,6 @@ mod tests {
             ("spawn_subagent", ToolDisposition::BrokerRow),
             ("send_to_subagent", ToolDisposition::BrokerRow),
             ("stop_subagent", ToolDisposition::BrokerRow),
-            ("begin_session", ToolDisposition::BrokerRow),
             ("send_prompt", ToolDisposition::ToolCall),
             ("move_session", ToolDisposition::ToolCall),
             ("list_providers", ToolDisposition::ToolCall),

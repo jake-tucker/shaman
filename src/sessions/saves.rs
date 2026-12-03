@@ -52,10 +52,9 @@ impl HeldSessions for HeldStore {
 }
 
 impl SessionStoreState {
-    /// Takes the save each Session owes storage — of those in `only`, where
-    /// it names any — with a Sidekick's Session ahead of any whose save
-    /// carries an act naming it, so the act finds it stored. A Session that
-    /// cannot be encoded keeps owing its save, and the take says why.
+    /// Takes the save each Session owes storage — of those in `only`, where it
+    /// names any. A Session that cannot be encoded keeps owing its save, and
+    /// the take says why.
     pub(super) fn take_saves(&mut self, only: Option<&HashSet<SessionId>>) -> TakenSaves {
         // What a save that has landed since the last take wrote of a settled
         // File Change's diffs, storage now answers for.
@@ -74,16 +73,7 @@ impl SessionStoreState {
         if owing.is_empty() {
             return taken;
         }
-        let sidekicks = owing
-            .iter()
-            .flat_map(|session_id| self.sessions[session_id].unsaved.sidekicks())
-            .filter(|sidekick| owing.contains(sidekick))
-            .collect::<Vec<_>>();
-        let mut placed = HashSet::with_capacity(owing.len());
-        for session_id in sidekicks.into_iter().chain(owing) {
-            if !placed.insert(session_id) {
-                continue;
-            }
+        for session_id in owing {
             let Some(record) = self.sessions.get_mut(&session_id) else {
                 continue;
             };

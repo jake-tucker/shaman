@@ -60,7 +60,6 @@ mod prompts;
 mod remote_reports;
 pub(crate) use remote_reports::{Pairing, RemoteContribution, RemoteOwing, RemoteRaise};
 mod remote_sessions;
-pub(crate) use remote_sessions::{ConfirmedBeginning, TreeBounds};
 mod reports;
 pub(crate) use reports::ReportContinuation;
 mod restoration;
@@ -81,15 +80,13 @@ pub(crate) use session_moves::{
 };
 mod settled;
 mod settlement;
-mod sidekick_acts;
-pub(crate) use sidekick_acts::{Beginning, RemoteAct};
 mod sidekick_reports;
+mod sidekicks;
 pub(crate) use sidekick_reports::{settled_report, settled_report_past_budget};
 mod subagent_reports;
 mod subagent_tree;
 mod subagent_waits;
 mod subagents;
-mod subsessions;
 mod title;
 mod usage_metrics;
 pub(crate) use usage_metrics::{InsightsRefusal, UsageMetricsRefusal};
@@ -193,10 +190,7 @@ struct SessionStoreState {
     /// Every Subagent tree a client is subscribed to, and what each was last
     /// heard to say.
     subagent_trees: subagent_tree::SubagentTreePublisher,
-    /// Every Sidekick's latest act on each Session it acted on, which its
-    /// Session's tree lists beneath it.
-    sidekick_acts: sidekick_acts::SidekickActs,
-    /// What each Remote kept in view last said of the Sessions acted on
+    /// What each Remote kept in view last said of the Sessions owed
     /// there.
     remote_readings: remote_sessions::RemoteReadings,
     /// What Sidekicks are owed Reports of at each Remote.
@@ -622,7 +616,6 @@ impl SessionStore {
             last_timestamp,
             catalog,
             subagent_trees: Default::default(),
-            sidekick_acts: Default::default(),
             remote_readings: Default::default(),
             remote_reports: Default::default(),
             sidekick_workspace: None,
@@ -1045,13 +1038,6 @@ impl SessionStore {
         let actor_owners = std::iter::once(session_id)
             .chain(state.actor_owners_beneath(session_id))
             .collect();
-        // The Sidekicks' trees listing the Session, which it leaves.
-        let listing = state.trees_listing(session_id);
-        // The Sidekick whose tree Cost carries this Session as a Subsession.
-        let sidekick = state
-            .sessions
-            .get(&session_id)
-            .and_then(|record| record.summary.session.sidekick());
         // Every Session's joins to its Attachments land first: another
         // Session's, so the deletion keeps an Attachment it has bound but not
         // yet saved, and the doomed Sessions' own, so the deletion reclaims
@@ -1113,18 +1099,11 @@ impl SessionStore {
             .prompts
             .retain(|_, owner| !doomed.contains(&owner.session_id));
         for doomed_id in &doomed {
-            state.sidekick_acts.forget(*doomed_id);
             state.stored_subagent_rows.remove(doomed_id);
         }
         state.forget_sidekicks(&doomed);
         state.publish_catalog_change(SessionCatalogChange::Deleted { session_id });
         state.subagent_trees.invalidate(session_id);
-        if let Some(sidekick) = sidekick.filter(|sidekick| state.sessions.contains_key(sidekick)) {
-            state.reconcile_usage(&self.storage, sidekick);
-        }
-        for tree in listing.into_iter().filter(|tree| *tree != session_id) {
-            state.announce_tree_headed_by(tree);
-        }
         Ok(DeletedSession {
             repository,
             abandoned,

@@ -29,17 +29,10 @@ async fn listed_tool(client: &mut McpClient, name: &str) -> Value {
         .clone()
 }
 
-/// The Sessions that stand beneath the Sidekick in its tree, by their ids.
-async fn acted_on(descriptor: &RuntimeDescriptor, sidekick: SessionId) -> Vec<SessionId> {
-    let (tree, _updates) = open_tree(descriptor, sidekick).await;
-    tree.sessions.iter().map(|entry| entry.session_id).collect()
-}
-
 /// A Sidekick Moves a Session at work into another Workspace: the answer says
 /// the Move is pending and what holds it, nothing changes meanwhile, and the
-/// Session is in that Workspace once it settles. The Move stands beneath the
-/// Sidekick in its tree as its other acts do, from as it is asked; a Move to
-/// where the Session stands changes nothing and records nothing.
+/// Session is in that Workspace once it settles; a Move to where the Session
+/// stands changes nothing.
 #[tokio::test]
 async fn a_sidekick_moves_a_working_session_into_another_workspace_once_it_settles() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
@@ -50,7 +43,7 @@ async fn a_sidekick_moves_a_working_session_into_another_workspace_once_it_settl
     let (origin, destination) = (canonical(&origin), canonical(&destination));
     let mut hosted = host_providers(state_dir.path(), "sidekick-move-working", None).await;
     let descriptor = hosted.server.descriptor().clone();
-    let (sidekick_id, mut sidekick, _sidekick_provider) =
+    let (_sidekick_id, mut sidekick, _sidekick_provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
     let (target, target_provider) =
         started_session(&descriptor, &mut hosted.claude, &origin, "Write the parser").await;
@@ -84,11 +77,6 @@ async fn a_sidekick_moves_a_working_session_into_another_workspace_once_it_settl
             .as_ref()
             .map(|pending| &pending.destination.path),
         Some(&destination)
-    );
-    assert_eq!(
-        acted_on(&descriptor, sidekick_id).await,
-        [target],
-        "a Move still pending is an act already"
     );
 
     target_provider
@@ -139,11 +127,10 @@ async fn a_sidekick_moves_a_working_session_into_another_workspace_once_it_settl
     hosted.server.shutdown().await.expect("shut down server");
 }
 
-/// A Move to where a Session stands changes nothing, so where it is a Sidekick's
-/// first it stands in no tree of the Sidekick's. One cancelling a pending Move
-/// changes the Session, and records as any other.
+/// A Move to where a Session stands changes nothing; one there while a Move
+/// elsewhere is pending cancels that Move, and says so.
 #[tokio::test]
-async fn a_move_that_changes_nothing_records_no_act_and_one_cancelling_does() {
+async fn a_move_to_where_a_session_stands_changes_nothing_unless_it_cancels_a_pending_one() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let root = tempfile::tempdir().expect("create the fixtures' root");
     let elsewhere = root.path().join("elsewhere");
@@ -151,7 +138,7 @@ async fn a_move_that_changes_nothing_records_no_act_and_one_cancelling_does() {
     let (here, elsewhere) = (canonical(root.path()), canonical(&elsewhere));
     let mut hosted = host_providers(state_dir.path(), "sidekick-move-records", None).await;
     let descriptor = hosted.server.descriptor().clone();
-    let (sidekick_id, mut sidekick, _sidekick_provider) =
+    let (_sidekick_id, mut sidekick, _sidekick_provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
     let (target, _target_provider) =
         started_session(&descriptor, &mut hosted.claude, &here, "Write the parser").await;
@@ -163,10 +150,6 @@ async fn a_move_that_changes_nothing_records_no_act_and_one_cancelling_does() {
     )
     .await;
     assert_eq!(answer["outcome"], json!("already_there"), "{answer}");
-    assert_eq!(
-        acted_on(&descriptor, sidekick_id).await,
-        [] as [SessionId; 0]
-    );
 
     let answer = acted(
         &mut sidekick,
@@ -190,7 +173,11 @@ async fn a_move_that_changes_nothing_records_no_act_and_one_cancelling_does() {
             here.display()
         ))
     );
-    assert_eq!(acted_on(&descriptor, sidekick_id).await, [target]);
+    assert_eq!(
+        read_session(&descriptor, target).await.session.pending_move,
+        None,
+        "the pending Move is cancelled"
+    );
     hosted.server.shutdown().await.expect("shut down server");
 }
 
@@ -401,11 +388,6 @@ async fn a_sidekick_is_refused_its_own_session_and_a_destination_no_session_work
         before,
         "and nothing changed"
     );
-    assert_eq!(
-        acted_on(&descriptor, sidekick_id).await,
-        [] as [SessionId; 0],
-        "nor stands in its tree"
-    );
     hosted.server.shutdown().await.expect("shut down server");
 }
 
@@ -421,7 +403,7 @@ async fn a_sidekick_reaches_its_own_subagent_and_no_other_sidekicks_or_any_nativ
     let elsewhere = canonical(root.path());
     let mut hosted = host_providers(state_dir.path(), "sidekick-move-subagents", None).await;
     let descriptor = hosted.server.descriptor().clone();
-    let (sidekick_id, mut sidekick, _sidekick_provider) =
+    let (_sidekick_id, mut sidekick, _sidekick_provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
     let (_second, mut second, _second_provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
@@ -502,11 +484,6 @@ async fn a_sidekick_reaches_its_own_subagent_and_no_other_sidekicks_or_any_nativ
         answer["directory"],
         json!(elsewhere),
         "beyond its Workspace"
-    );
-    assert_eq!(
-        acted_on(&descriptor, sidekick_id).await,
-        [] as [SessionId; 0],
-        "its own Subagent stands in its tree already, and no further act is listed of it"
     );
     hosted.server.shutdown().await.expect("shut down server");
 }

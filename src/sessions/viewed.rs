@@ -38,7 +38,7 @@ impl SessionStore {
             .expect("Session existence was checked while holding the store lock");
         record.summary.standing_inputs.viewed_at = Some(viewed_at);
         record.viewed_operations.insert(request.operation_id);
-        record.unsaved.note_summary(None);
+        record.unsaved.note_summary();
         let summary = record.summary.clone();
         state.publish_catalog_change(SessionCatalogChange::StandingInputsChanged {
             session_id,

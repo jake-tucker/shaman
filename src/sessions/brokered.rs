@@ -501,7 +501,7 @@ pub(crate) enum BrokeredResumeError {
 }
 
 /// The Turn a row the Broker records joins in the caller's Session: a
-/// brokered Subagent's, or a Subsession's.
+/// brokered Subagent's.
 enum HoldingTurn {
     /// The Turn the caller's Agent is working in.
     Working(TurnId),

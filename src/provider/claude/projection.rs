@@ -4596,11 +4596,6 @@ mod tests {
                 None,
             ),
             (
-                "mcp__shaman__begin_session",
-                json!({"directory": "/work", "prompt": "Look."}),
-                None,
-            ),
-            (
                 "mcp__shaman__send_prompt",
                 json!({"session_id": "s", "prompt": "Look."}),
                 Some("tool_call"),

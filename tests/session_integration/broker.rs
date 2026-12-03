@@ -62,9 +62,7 @@ mod scheduled_compaction;
 mod send_wait;
 mod sidekick;
 mod sidekick_acts;
-mod sidekick_sessions;
 mod subagent_worktrees;
-mod subsessions;
 mod watches;
 mod workspaces;
 
@@ -477,6 +475,47 @@ async fn mutate_setting(descriptor: &RuntimeDescriptor, mutation: SettingMutatio
         .expect("mutate a Setting")
         .error_for_status()
         .expect("the mutation is accepted");
+}
+
+/// A Repository at `root` with one commit, as Git leaves a fresh clone's.
+fn committed(root: &Path) {
+    use crate::session_integration::repositories::git;
+    std::fs::create_dir_all(root).expect("create the Repository");
+    git(root, &["init", "-b", "main"]);
+    // Git for Windows turns on autocrlf system-wide, which would check files
+    // out with CRLF.
+    git(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("README.md"), "The auth suite.\n").expect("write a file");
+    git(root, &["add", "."]);
+    git(
+        root,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+    );
+}
+
+/// The Workspace `path` resolves to, as the Landing asks the Server for it.
+async fn resolve(
+    descriptor: &RuntimeDescriptor,
+    path: &Path,
+) -> shaman::protocol::ResolvedWorkspace {
+    crate::support::loopback_client()
+        .post(format!("{}/v1/workspaces/resolve", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&shaman::protocol::ResolveWorkspaceRequest {
+            checkout_id: None,
+            remembered_execution_directory: None,
+            workspace_id: None,
+            base: None,
+            path: path.to_owned(),
+        })
+        .send()
+        .await
+        .expect("resolve the Workspace")
+        .error_for_status()
+        .expect("the Workspace is resolved")
+        .json::<shaman::protocol::ResolvedWorkspace>()
+        .await
+        .expect("decode the Workspace")
 }
 
 fn model_discoveries(hosted: &HostedProviders) -> [usize; 3] {

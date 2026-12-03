@@ -452,13 +452,6 @@ impl SessionOperations {
         {
             self.sessions.agent_asked_pending_move(session_id, pending);
         }
-        // A Move to where the Session stood with nothing pending changed
-        // nothing, so nothing is stopped and no act recorded.
-        if let MoveAsker::Reaching { author } = asker
-            && !matches!(outcome, MoveOutcome::AlreadyThere { .. })
-        {
-            self.record_act(session_id, author);
-        }
         if let Some(abandoned) = aftermath.abandoned.take() {
             self.check_abandoned_destination(&abandoned).await;
         }

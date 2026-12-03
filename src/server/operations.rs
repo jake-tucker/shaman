@@ -17,30 +17,16 @@
 //! the Sidekick Workspace — its own included — is refused here, where every
 //! act passes, and so is a Sidekick's beginning of a Session there, so no
 //! Sidekick sets another to work however it asks (ADR 0043); reading such a
-//! Session is no act and is never refused. A Session a Sidekick begins is a
-//! Subsession: it remembers the Sidekick's Session that began it, and that
-//! Session's Transcript gains the row leading into it.
+//! Session is no act and is never refused. Nothing records that a Sidekick
+//! acted: the Session acted on stands in no tree of the Sidekick's.
 //!
-//! Every act a Sidekick performs that is not refused is recorded too, against
-//! the Sidekick's Session with the moment of the act, so the Session acted on
-//! stands beneath it in its tree. An act that changes what the Session stores
-//! — beginning it, admitting a Prompt, setting it aside or bringing it back,
-//! the Answer to a Questionnaire its Provider took — is recorded by that
-//! change, so both land together; one whose record does not ride a change —
-//! an interrupt, a Move — is recorded here once it is taken (see
-//! [`SessionOperations::record_act`]).
-//! Nothing that only reads records anything, since nothing that only reads
-//! passes through here.
-//!
-//! A Sidekick that begins a Session, sends it a Prompt, or answers its
-//! Questionnaire is also owed Sidekick Reports of the work that act set going.
-//! That is no part of the record: held in memory rather than stored, owed for
-//! those three acts alone and only until their work settles, and taken by the
-//! store in the very step that lands the act — the beginning, the admission,
-//! the Answer's delivery — so no Turn can settle, nor any Intervention come,
-//! between the act and its being owed, and an act that does not land owes
-//! nothing. Neither waits on the other, and neither's refusal or failure
-//! leaves the other undone.
+//! A Sidekick that sends a Session a Prompt, or answers its Questionnaire, is
+//! owed Sidekick Reports of the work that act set going: held in memory
+//! rather than stored, owed for those acts alone and only until their work
+//! settles, and taken by the store in the very step that lands the act — the
+//! admission, the Answer's delivery — so no Turn can settle, nor any
+//! Intervention come, between the act and its being owed, and an act that
+//! does not land owes nothing.
 
 use std::{
     path::{Path, PathBuf},
@@ -76,7 +62,6 @@ use crate::source_control::{PreparationStore, SourceControlService};
 use crate::storage::StorageError;
 
 mod acts_at;
-mod beginnings;
 mod clones;
 mod memories;
 mod origins;
@@ -84,7 +69,7 @@ mod provider_detection;
 mod provider_inventory;
 mod provider_removals;
 mod registry_installs;
-mod remote_entries;
+mod remote_following;
 mod session_moves;
 mod settings;
 mod subagent_worktrees;
@@ -92,7 +77,6 @@ mod workspace_listings;
 mod workspaces;
 
 pub(crate) use acts_at::ActRefusal;
-pub(crate) use beginnings::BeginningRefusal;
 pub(crate) use clones::{CloneRefusal, CloneRoots, DetachedClones, WorkspaceCloning};
 pub(crate) use origins::{
     Gathered, OriginRefusal, Origins, Refusal, RemoteActRefusal, RemoteReach, SessionReadRefusal,
@@ -102,7 +86,7 @@ pub(crate) use provider_detection::ProviderDetection;
 pub(crate) use provider_inventory::ManualDefined;
 pub(crate) use provider_removals::ProviderRemovals;
 pub(crate) use registry_installs::RegistryRefusal;
-pub(crate) use remote_entries::RemoteWatches;
+pub(crate) use remote_following::RemoteFollowing;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
 pub(crate) use subagent_worktrees::{SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome};
@@ -175,9 +159,6 @@ pub(crate) enum PromptRefusal {
     SidekickWorkspace,
     /// A Sidekick asked to begin a Session in the Sidekick Workspace.
     SidekickWorkspaceBeginning,
-    /// The Sidekick a Session was to be begun for has no Session on this
-    /// Server any more, so nothing would lead into what it began.
-    AuthorGone,
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -218,10 +199,6 @@ impl std::fmt::Display for PromptRefusal {
             ),
             Self::SidekickWorkspace => formatter.write_str(SIDEKICK_WORKSPACE_REFUSAL),
             Self::SidekickWorkspaceBeginning => formatter.write_str(SIDEKICK_WORKSPACE_BEGINNING),
-            Self::AuthorGone => formatter.write_str(
-                "The Sidekick's own Session no longer exists on this Shaman server, so no Session \
-                 was begun for it.",
-            ),
             Self::Storage => formatter.write_str(STORAGE_FAILED),
         }
     }
@@ -472,7 +449,7 @@ pub(crate) struct SessionOperations {
     /// The Memories this Server keeps for its Sidekicks.
     memories: MemoryStore,
     /// The Remotes kept in view for the trees listing their Sessions.
-    remote_watches: RemoteWatches,
+    remote_following: RemoteFollowing,
 }
 
 impl SessionOperations {
@@ -500,7 +477,7 @@ impl SessionOperations {
         root_discovery: RootDiscovery,
         registry_standing: RegistryStanding,
         memories: MemoryStore,
-        remote_watches: RemoteWatches,
+        remote_following: RemoteFollowing,
     ) -> Self {
         let provider_removals = ProviderRemovals::new(registry.clone(), sessions.clone());
         Self {
@@ -529,7 +506,7 @@ impl SessionOperations {
             registry_standing,
             workspace_listings: workspace_listings::WorkspaceListings::new(),
             memories,
-            remote_watches,
+            remote_following,
         }
     }
 
@@ -568,39 +545,10 @@ impl SessionOperations {
     /// Turn scheduled, and only then its Title derived.
     ///
     /// `author` names who begins it on the user's behalf, where the user does
-    /// not. A Session a Sidekick begins is a Subsession: it remembers the
-    /// Sidekick's Session as the one that began it, its first Prompt names
-    /// the Sidekick as its author, and the Sidekick's Transcript gains the
-    /// row leading into it. Nor does it move the Landing's Agent Selection,
-    /// which is the user's own to choose. A Sidekick is refused a beginning
-    /// in the Sidekick Workspace. A beginning that finds the Subsession an
-    /// earlier attempt began puts its row right (see
-    /// [`SessionStore::reconcile_subsession_row`]).
-    ///
-    /// [`SessionStore::reconcile_subsession_row`]: crate::sessions::SessionStore::reconcile_subsession_row
+    /// not: its first Prompt names them as its author. Nor does it move the
+    /// Landing's Agent Selection, which is the user's own to choose. A
+    /// Sidekick is refused a beginning in the Sidekick Workspace.
     pub(crate) async fn begin_session(
-        &self,
-        request: CreateSessionRequest,
-        author: Option<Author>,
-    ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
-        // The row leading into a Subsession stands in its Sidekick's
-        // Transcript in the step that begins it, so that Transcript is read
-        // back first.
-        if let Some(Author::Sidekick { session_id, .. }) = &author {
-            self.hydrate(*session_id)
-                .await
-                .map_err(|_| PromptRefusal::Storage)?;
-        }
-        let begun = self.begin_or_rejoin(request, author).await?;
-        if let StoreOutcome::Existing(snapshot) = &begun {
-            self.reconcile_subsession_row(snapshot);
-        }
-        Ok(begun)
-    }
-
-    /// [`Self::begin_session`] up to the Session it begins, or the one an
-    /// earlier attempt at the same beginning already made.
-    async fn begin_or_rejoin(
         &self,
         mut request: CreateSessionRequest,
         author: Option<Author>,
@@ -805,11 +753,6 @@ impl SessionOperations {
             }
             Err(CreateSessionError::PromptConflict | CreateSessionError::SessionConflict) => {
                 return Err(PromptRefusal::PromptConflict);
-            }
-            Err(CreateSessionError::AuthorGone) => return Err(PromptRefusal::AuthorGone),
-            Err(CreateSessionError::Unrecorded(error)) => {
-                tracing::warn!("a Subsession was not begun, its row unrecorded: {error}");
-                return Err(PromptRefusal::Storage);
             }
         };
         let title_guard = title_pending.then(|| {
@@ -1429,7 +1372,6 @@ impl SessionOperations {
                     InterruptRefusal::Storage
                 }
             })
-            .inspect(|_| self.record_act(session_id, author))
     }
 
     /// Sets a Session aside as done for now, or brings it back, for `author`,
@@ -1447,7 +1389,7 @@ impl SessionOperations {
             return Err(SettleRefusal::SidekickWorkspace);
         }
         self.sessions
-            .settle(session_id, settled, author)
+            .settle(session_id, settled)
             .map_err(|SettleSessionError::SessionNotFound| SettleRefusal::SessionNotFound)
     }
 
@@ -1667,13 +1609,6 @@ impl SessionOperations {
         }
         plan.admitted_session = Some(snapshot.session.id);
         self.preparations.delete_after_admission(plan)?;
-        // A Subsession found again by its preparation may have lost its row
-        // where the beginning that made it stopped short.
-        if let Some(sidekick) = snapshot.session.sidekick()
-            && self.hydrate(sidekick).await.is_ok()
-        {
-            self.reconcile_subsession_row(&snapshot);
-        }
         Ok(Some(snapshot))
     }
 
@@ -1772,34 +1707,6 @@ impl SessionOperations {
                 self.sidekick_workspace.holds(workspace)
             }
             Some(Author::Unknown) => true,
-        }
-    }
-
-    /// Records the act `author` just performed on `session_id`, where a
-    /// Sidekick performed it and the act changed nothing the Session stores
-    /// to carry the record with it: the Session stands beneath the
-    /// Sidekick's Session in its tree from now on, ordered by this act. The
-    /// user's own acts record nothing.
-    fn record_act(&self, session_id: SessionId, author: Option<&Author>) {
-        if let Some(sidekick) = author.and_then(Author::sidekick_session) {
-            self.sessions.record_sidekick_act(sidekick, session_id);
-        }
-    }
-
-    /// Puts right the row leading into `subsession` from the Transcript of
-    /// the Sidekick that began it, where it is a Subsession found again rather
-    /// than begun just now.
-    fn reconcile_subsession_row(&self, subsession: &SessionSnapshot) {
-        if let Some(sidekick) = subsession.session.sidekick()
-            && let Err(error) = self
-                .sessions
-                .reconcile_subsession_row(sidekick, subsession.session.id)
-        {
-            tracing::warn!(
-                %sidekick,
-                subsession = %subsession.session.id,
-                "a Subsession found again did not have its row put right: {error:#}"
-            );
         }
     }
 

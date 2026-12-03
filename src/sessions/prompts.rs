@@ -31,12 +31,6 @@ pub(crate) enum CreateSessionError {
     EmptyPrompt,
     InvalidWorkspace,
     PromptConflict,
-    /// The Session would be begun on behalf of a Sidekick whose own Session
-    /// this store no longer holds, so nothing would lead into it.
-    AuthorGone,
-    /// The row leading into a Subsession could not be recorded in its
-    /// Sidekick's Transcript, for the reason given, so nothing was begun.
-    Unrecorded(String),
     /// The identity the Session was to have is another Session's.
     SessionConflict,
 }
@@ -472,9 +466,8 @@ impl SessionStore {
     /// Attachments `described` describes: what admission answered for each
     /// binding the Prompt carries. A Session a Worktree preparation intended
     /// takes the identity it was intended under. `author` names who began it
-    /// on the user's behalf, where the user did not: the Session remembers it
-    /// as the one that began it, and its first Prompt, and the Message that
-    /// Prompt becomes, name it as their author.
+    /// on the user's behalf, where the user did not: its first Prompt, and
+    /// the Message that Prompt becomes, name it as their author.
     pub(crate) fn create_in(
         &self,
         request: CreateSessionRequest,
@@ -527,15 +520,6 @@ impl SessionStore {
         {
             return Err(CreateSessionError::InvalidWorkspace);
         }
-        // A Subsession is begun with the row leading into it, which needs the
-        // Sidekick's Session held to stand in.
-        let sidekick = author.as_ref().and_then(Author::sidekick_session);
-        if let Some(sidekick) = sidekick
-            && (state.is_deferred(sidekick) || !state.sessions.contains_key(&sidekick))
-        {
-            return Err(CreateSessionError::AuthorGone);
-        }
-
         // The Workspace it is begun in is known from now on, by the root it is
         // presented by, whether or not this Session outlives it; and
         // whatever another identity was entered for its directory, or for
@@ -617,7 +601,7 @@ impl SessionStore {
                 working_since: Some(timestamp),
                 monitoring_since: None,
                 parent: None,
-                begun_by: author.clone(),
+                begun_by: None,
             },
             revision: SessionRevision::INITIAL,
             prompts: vec![prompt],
@@ -706,49 +690,16 @@ impl SessionStore {
                 moved_from: None,
                 // Storage has never held it, so its first save writes it
                 // whole.
-                unsaved: crate::storage::Unsaved::created(Vec::new()),
+                unsaved: crate::storage::Unsaved::created(),
                 used_at: std::time::Instant::now(),
-                // The Sidekick that begins it is owed Reports of the work its
-                // first Prompt sets going, from the step that begins it.
+                // No Sidekick here begins a Session, so none is owed Reports
+                // of what its first Prompt sets going: a Peer's Sidekick is
+                // owed them by its own Server.
                 sidekick_work: Default::default(),
-                sidekick_prompts: sidekick
-                    .map(|sidekick| SentPrompt::new(sidekick, prompt_id))
-                    .into_iter()
-                    .collect(),
+                sidekick_prompts: Vec::new(),
                 delegated_work: Default::default(),
             },
         );
-        // A Sidekick's beginning of it rides its creation, so the record of
-        // the act lands with the Session it began.
-        if let Some(act) =
-            sidekick.and_then(|sidekick| state.note_sidekick_act(sidekick, session_id))
-        {
-            state
-                .sessions
-                .get_mut(&session_id)
-                .expect("the Session was just created")
-                .unsaved
-                .hold_act(act);
-        }
-        // In the same lock, so no reader finds the Subsession without the row
-        // leading into it; one that cannot stand takes the Subsession with it.
-        // A stop between the two writes is put right where the Sidekick's
-        // Session is next read (see `reconcile_subsession_rows`).
-        if let Some(sidekick) = sidekick
-            && let Err(error) = state.stand_subsession_row(&self.storage, sidekick, session_id)
-        {
-            state.sessions.remove(&session_id);
-            state.prompts.remove(&prompt_id);
-            state.sidekick_acts.forget(session_id);
-            state.announce_tree_headed_by(sidekick);
-            if let Err(error) = self.storage.deleted(Vec::new(), session_id) {
-                tracing::warn!(
-                    %session_id,
-                    "a Subsession whose row could not stand was not unstored: {error}"
-                );
-            }
-            return Err(CreateSessionError::Unrecorded(format!("{error:#}")));
-        }
         state.publish_catalog_change(SessionCatalogChange::Created { session_id });
         drop(state);
         if inherited {
@@ -878,20 +829,6 @@ impl SessionStore {
         changes.push(SessionChange::PromptAdded {
             prompt: prompt.clone(),
         });
-        // A Sidekick's sending it rides the commit admitting it, so the record
-        // of the act lands with the Prompt.
-        if let Some(act) = author
-            .as_ref()
-            .and_then(Author::sidekick_session)
-            .and_then(|sidekick| state.note_sidekick_act(sidekick, session_id))
-        {
-            state
-                .sessions
-                .get_mut(&session_id)
-                .expect("Session existence was checked while holding the store lock")
-                .unsaved
-                .hold_act(act);
-        }
         // And it is owed Reports of the work the Prompt sets going, from the
         // step that admits it, before any Turn can take it — while its own
         // Session is held to be told.

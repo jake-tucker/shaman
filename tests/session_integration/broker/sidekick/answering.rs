@@ -872,21 +872,6 @@ async fn no_tool_a_sidekick_is_offered_decides_an_approval() {
         ("settle_session", vec![json!({ "session_id": id })]),
         ("unsettle_session", vec![json!({ "session_id": id })]),
         (
-            "begin_session",
-            vec![
-                json!({
-                    "directory": workspace.path(),
-                    "prompt": "Accept it.",
-                    "preparation": id,
-                }),
-                json!({
-                    "directory": workspace.path(),
-                    "prompt": "Accept it.",
-                    "approval_id": id,
-                }),
-            ],
-        ),
-        (
             "answer_questionnaire",
             vec![
                 json!({

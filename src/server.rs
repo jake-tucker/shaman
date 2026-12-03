@@ -112,35 +112,23 @@ pub(crate) fn attachment_too_large_response() -> Response {
     })
 }
 
-/// How much a Server keeping Remotes in view for its Sidekicks' trees takes
-/// on, so no Remote — nor many — can have it ask, follow or hold without
+/// How much a Server keeping Remotes in view for what its Sidekicks are owed
+/// there takes on, so no Remote — nor many — can have it follow without
 /// bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RemoteWatchLimits {
-    /// How many Sessions acted on whose heading there is not yet known one
-    /// reading of a Remote asks after; the rest are asked after at the next.
-    pub resolutions_per_read: usize,
+pub struct RemoteFollowLimits {
     /// How many trees of one Remote's Sessions are followed at once.
     pub trees_per_remote: usize,
     /// How many trees of Remotes' Sessions are followed at once, across
     /// every Remote.
     pub trees_overall: usize,
-    /// How many Subagents of one Remote Session's tree are held, those past
-    /// it going unshown.
-    pub tree_entries: usize,
-    /// How deep beneath a Remote's Session a Subagent of its tree is held,
-    /// those deeper going unshown.
-    pub tree_depth: usize,
 }
 
-impl Default for RemoteWatchLimits {
+impl Default for RemoteFollowLimits {
     fn default() -> Self {
         Self {
-            resolutions_per_read: 16,
             trees_per_remote: 16,
             trees_overall: 64,
-            tree_entries: 256,
-            tree_depth: 16,
         }
     }
 }
@@ -279,16 +267,16 @@ pub struct ServerTimings {
     /// The most bytes a Sidekick's read of a Remote takes of one answer before
     /// refusing what the Remote said rather than reading on.
     pub remote_reach_budget: usize,
-    /// How long a Remote kept in view for a Sidekick's tree waits, once it
+    /// How long a Remote kept in view for what a Sidekick is owed waits, once it
     /// does not answer, before it is tried again.
     pub remote_retry_interval: Duration,
-    /// How long a Remote kept in view for a Sidekick's tree may say nothing
+    /// How long a Remote kept in view for what a Sidekick is owed may say nothing
     /// at all — not even the keep-alive its stream sends every
     /// `sse_keepalive_interval` of its own — before it is held as not
     /// answering.
     pub remote_silence_limit: Duration,
-    /// How much keeping Remotes in view for Sidekicks' trees takes on.
-    pub remote_watch_limits: RemoteWatchLimits,
+    /// How much keeping Remotes in view for what Sidekicks are owed takes on.
+    pub remote_follow_limits: RemoteFollowLimits,
     /// How many requests may await one Remote's answer at once — carried to
     /// it, probing it, or waiting their turn on its connection — past
     /// which another is refused at once rather than waiting.
@@ -482,7 +470,7 @@ impl Default for ServerTimings {
             remote_reach_budget: 64 * 1024 * 1024,
             remote_retry_interval: Duration::from_secs(5),
             remote_silence_limit: Duration::from_secs(30),
-            remote_watch_limits: RemoteWatchLimits::default(),
+            remote_follow_limits: RemoteFollowLimits::default(),
             remote_requests_at_once: crate::pairing::AWAITED_AT_ONCE,
             serving_handshake_timeout: redeemer.handshake_timeout,
             short_invite_reading_timeout: Duration::from_secs(2),
@@ -557,7 +545,7 @@ impl ServerTimings {
         self
     }
 
-    /// Bounds how long a Remote kept in view for a Sidekick's tree waits to
+    /// Bounds how long a Remote kept in view for what a Sidekick is owed waits to
     /// be tried again once it does not answer; injectable so tests see it
     /// answer again without waiting out the default.
     pub fn with_remote_retry_interval(mut self, interval: Duration) -> Self {
@@ -565,7 +553,7 @@ impl ServerTimings {
         self
     }
 
-    /// Bounds how long a Remote kept in view for a Sidekick's tree may say
+    /// Bounds how long a Remote kept in view for what a Sidekick is owed may say
     /// nothing before it is held as not answering; injectable so tests see
     /// a silent Remote let go without waiting out the default.
     pub fn with_remote_silence_limit(mut self, limit: Duration) -> Self {
@@ -573,11 +561,11 @@ impl ServerTimings {
         self
     }
 
-    /// Bounds how much keeping Remotes in view for Sidekicks' trees takes
+    /// Bounds how much keeping Remotes in view for what Sidekicks are owed takes
     /// on; injectable so tests see each bound reached without making that
     /// much.
-    pub fn with_remote_watch_limits(mut self, limits: RemoteWatchLimits) -> Self {
-        self.remote_watch_limits = limits;
+    pub fn with_remote_follow_limits(mut self, limits: RemoteFollowLimits) -> Self {
+        self.remote_follow_limits = limits;
         self
     }
 
@@ -1829,10 +1817,6 @@ async fn start(
         .workspaces()
         .await
         .context("load Workspace Icons and Descriptions")?;
-    let sidekick_acts = repository
-        .sidekick_acts()
-        .await
-        .context("load the Sessions each Sidekick acted on")?;
 
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1990,7 +1974,7 @@ async fn start(
     )
     .with_settings(settings.subscribe())
     .with_provider_kinds(Arc::new(registry.clone()))
-    .with_sidekicks(sidekick_workspace.clone(), sidekick_acts);
+    .with_sidekicks(sidekick_workspace.clone());
     // Every file read for a picture, a Message's or a Tool Call's, is read
     // on the same few threads.
     let picture_keeper =
@@ -2239,11 +2223,11 @@ async fn start(
         root_discovery.clone(),
         registry_standing.clone(),
         memories,
-        operations::RemoteWatches::new(
+        operations::RemoteFollowing::new(
             timings.remote_retry_interval,
             timings.sse_keepalive_interval,
             timings.remote_silence_limit,
-            timings.remote_watch_limits,
+            timings.remote_follow_limits,
         )
         .with_report_reads(
             timings.remote_report_read_interval,
@@ -4247,7 +4231,6 @@ fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
             StatusCode::CONFLICT,
             SessionErrorCode::SidekickWorkspaceSession,
         ),
-        PromptRefusal::AuthorGone => (StatusCode::CONFLICT, SessionErrorCode::SessionNotFound),
         PromptRefusal::Storage => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     session_error_response(status, code, message)
@@ -5767,9 +5750,8 @@ fn session_event_stream(
 }
 
 /// The live tree the Session belongs to, headed by its top-level Session
-/// whichever Session in the tree is asked through — by its Sidekick's
-/// Session, for a Subsession — a snapshot, then every change to it, beside
-/// the Session's own event stream.
+/// whichever Session in the tree is asked through — a snapshot, then every
+/// change to it, beside the Session's own event stream.
 async fn subagent_tree_events(
     State(state): State<AppState>,
     AxumPath(session_id): AxumPath<SessionId>,
@@ -5782,8 +5764,8 @@ async fn subagent_tree_events(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     // The hydration boundary has read back the tree `session_id` belongs to;
-    // a Sidekick's tree spans the Sessions it has a hand in besides, drawn
-    // from what was stored of them.
+    // the Sessions of it whose histories are not read are drawn from what
+    // was stored of them.
     if let Err(error) = state.sessions.prepare_subagent_tree(session_id).await {
         tracing::warn!("Session hydration failed: {error}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -5795,9 +5777,6 @@ async fn subagent_tree_events(
             "Session does not exist on this server instance",
         );
     };
-    // A Sidekick's tree lists what it did on Remotes as each Remote says of
-    // it now, so each is kept in view while this subscription watches it.
-    state.operations.keep_remotes_in_view(session_id);
     let revision = feed.snapshot.revision;
     Sse::new(snapshot_first_event_stream(
         feed.snapshot,

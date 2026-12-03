@@ -1056,22 +1056,8 @@ impl SessionOperations {
         &self,
         origins: &Origins,
     ) -> Result<Gathered<Vec<SessionListItem>>, OriginRefusal> {
-        let asked_at = self.sessions.moment();
-        let gathered = self
-            .gather(origins, async { self.sessions.list(None) }, SESSIONS_PATH)
-            .await?;
-        // What a Remote lists now confirms what it holds, and what it no
-        // longer holds.
-        for (origin, listed) in &gathered.answered {
-            if let Outlook::Remote(name) = origin {
-                let pairing = self.pairing_of(name);
-                let confirmed = self
-                    .sessions
-                    .remote_listed(name, &pairing, listed, asked_at);
-                self.stand_confirmed_beginnings(name, confirmed);
-            }
-        }
-        Ok(gathered)
+        self.gather(origins, async { self.sessions.list(None) }, SESSIONS_PATH)
+            .await
     }
 
     /// The Workspaces known at `origins`, as each Origin lists them.
@@ -1219,10 +1205,10 @@ impl SessionOperations {
     /// What a reading of the Session `session_id` on the Remote `name` finds,
     /// `request` asking for it, as the Remote takes it in one moment, asked
     /// of it in one request no larger answered than this Server reads of
-    /// one. A read finding the Session there judges what this Server's
-    /// Sidekicks did to it and have not yet seen confirmed, by an outline of
-    /// its tree, as following the Remote judges it; one finding it gone
-    /// forgets what was done to it.
+    /// one. A read finding the Session there judges a Prompt or Answer this
+    /// Server's Sidekicks carried to it and have not yet seen confirmed, by
+    /// an outline of its tree, as following the Remote judges it; one
+    /// finding it gone lets go of what was owed of it.
     async fn remote_reading(
         &self,
         name: &str,
@@ -1242,8 +1228,18 @@ impl SessionOperations {
             .still_paired(&paired.remote)
             .map_err(SessionReadRefusal::Origin)?;
         match &read {
-            Ok(_) if self.sessions.holds_unconfirmed_remote_act(name, session_id) => {
-                self.judge_by_outlines(&paired, vec![session_id]).await;
+            // The outline of its tree judges an act on it whose answer never
+            // came back, as following the Remote would (ADR 0049). That read
+            // is refused only where the Pairing it went through has ended
+            // meanwhile, which refuses this read as it would have before.
+            Ok(_)
+                if self
+                    .sessions
+                    .stir_unconfirmed_remote_reports(name, session_id) =>
+            {
+                self.follow_owed_reports(&paired, false)
+                    .await
+                    .map_err(SessionReadRefusal::Origin)?;
             }
             Err(RemoteReadFailure::SessionNotFound) => {
                 self.sessions.forget_remote_session(name, session_id);

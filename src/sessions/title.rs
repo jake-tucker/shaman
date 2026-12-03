@@ -802,7 +802,6 @@ impl SessionStore {
             icon,
             title_pending: false,
         });
-        state.follow_subsession_title(&self.storage, session_id);
         state.announce_subagent_tree(session_id);
         true
     }
@@ -941,7 +940,6 @@ impl SessionStore {
             icon,
             title_pending: false,
         });
-        state.follow_subsession_title(&self.storage, session_id);
         state.announce_subagent_tree(session_id);
         Ok(summary)
     }

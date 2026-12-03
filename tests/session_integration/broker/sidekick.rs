@@ -46,7 +46,7 @@ pub(super) const ORDINARY_TOOLS: [&str; 8] = [
 ];
 
 /// The Tools a Sidekick is offered: the ordinary ones, then its own.
-pub(super) const SIDEKICK_TOOLS: [&str; 27] = [
+pub(super) const SIDEKICK_TOOLS: [&str; 26] = [
     "list_providers",
     "spawn_subagent",
     "read_subagent",
@@ -61,7 +61,6 @@ pub(super) const SIDEKICK_TOOLS: [&str; 27] = [
     "interrupt_session",
     "settle_session",
     "unsettle_session",
-    "begin_session",
     "answer_questionnaire",
     "set_workspace_description",
     "clone_workspace",

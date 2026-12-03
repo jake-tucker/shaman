@@ -5897,11 +5897,6 @@ impl Session {
     pub const fn is_subagent(&self) -> bool {
         self.parent.is_some()
     }
-
-    /// The Sidekick's Session that began this one, when this is a Subsession.
-    pub fn sidekick(&self) -> Option<SessionId> {
-        self.begun_by.as_ref().and_then(Author::sidekick_session)
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

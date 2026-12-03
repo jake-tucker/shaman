@@ -558,8 +558,8 @@ async fn a_report_leaves_as_a_stdin_user_message_waking_the_idle_parent() {
         .expect("shut the server down");
 }
 
-/// A Sidekick Report reaches a Sidekick on Claude as a Subagent Report does: the Session it began
-/// settling wakes the idle Sidekick with one stdin user message, whose one text block is the
+/// A Sidekick Report reaches a Sidekick on Claude as a Subagent Report does: the Turn its Prompt
+/// began settling wakes the idle Sidekick with one stdin user message, whose one text block is the
 /// Report as Shaman words it.
 #[tokio::test]
 async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sidekick() {
@@ -609,23 +609,43 @@ async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sideki
     );
     sidekick.initialize().await;
 
-    // The idle Sidekick's Agent begins a Session, whose own process answers and settles.
-    let begun = sidekick
+    // The user begins a Session, which answers and settles.
+    let prompted_id = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Look over the auth suite".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .await
+        .expect("create the user's Session")
+        .session
+        .id;
+    settled_session(&client, prompted_id, 0).await;
+    // The idle Sidekick's Agent sends it a Prompt, whose Turn answers and settles.
+    let sent = sidekick
         .call_tool(
-            "begin_session",
-            json!({ "directory": workspace.path(), "prompt": "Fix the flaky login test." }),
+            "send_prompt",
+            json!({ "session_id": prompted_id, "prompt": "Fix the flaky login test." }),
         )
         .await;
-    let begun_id = begun["structuredContent"]["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("begin_session names the Session: {begun}"))
-        .to_owned();
+    assert_ne!(sent["isError"], json!(true), "send_prompt answers: {sent}");
+    settled_session(&client, prompted_id, 1).await;
 
-    // Its Report wakes the Sidekick into a Continuation — its third Turn, after its first and
-    // the Continuation that holds the Subsession's row — which the Sidekick's process settles.
-    let woken = settled_session(&client, sidekick_id, 2).await;
-    assert_eq!(woken.turns[2].status, TurnStatus::Completed);
-    assert_eq!(woken.turns[2].prompt_id, None, "a Continuation");
+    // Its Report wakes the Sidekick into a Continuation, its second Turn, which the Sidekick's
+    // process settles.
+    let woken = settled_session(&client, sidekick_id, 1).await;
+    assert_eq!(woken.turns[1].status, TurnStatus::Completed);
+    assert_eq!(woken.turns[1].prompt_id, None, "a Continuation");
     let user_messages = claude
         .requests()
         .into_iter()
@@ -655,11 +675,11 @@ async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sideki
         .expect("the Report's text");
     let (_, told) = report
         .split_once("\" you set to work")
-        .unwrap_or_else(|| panic!("the Report names the Session it began: {report}"));
+        .unwrap_or_else(|| panic!("the Report names the Session it was told of: {report}"));
     assert_eq!(
         untimed_sidekick_report(told),
         format!(
-            " has settled its Turn, which completed. Its session_id is {begun_id}, which \
+            " has settled its Turn, which completed. Its session_id is {prompted_id}, which \
              read_session takes.\n\nIts Agent's final Message:\n\nDone"
         ),
         "as Shaman words it"
@@ -668,7 +688,7 @@ async fn a_sidekick_report_leaves_as_a_stdin_user_message_waking_the_idle_sideki
         woken
             .messages
             .iter()
-            .filter(|message| message.turn_id == woken.turns[2].id)
+            .filter(|message| message.turn_id == woken.turns[1].id)
             .all(|message| message.role == MessageRole::Agent),
         "the Report stands nowhere in the Sidekick's Transcript"
     );
@@ -810,8 +830,7 @@ async fn the_brokers_reading_calls_are_tool_calls_and_its_subagent_calls_make_no
 }
 
 /// A Turn calling `answer_questionnaire` twice, each call carrying a secret Answer — its input
-/// streamed in after the block starts, then carried whole on the block start — and
-/// `begin_session` once.
+/// streamed in after the block starts, then carried whole on the block start.
 const ANSWERING_TURN: &str = r#"      emit '{"type":"stream_event","event":{"type":"message_start","message":{"role":"assistant"}},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_streamed","name":"mcp__shaman__answer_questionnaire","input":{}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"session_id\":\"0198b27e-3a01-7c4c-a83b-a83a4787453f\",\"questionnaire_id\":\"0198b27e-4b02-7c4c-a83b-a83a4787453f\","}},"parent_tool_use_id":null,"session_id":"prov-session"}'
@@ -819,18 +838,15 @@ const ANSWERING_TURN: &str = r#"      emit '{"type":"stream_event","event":{"typ
       emit '{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_whole","name":"mcp__shaman__answer_questionnaire","input":{"session_id":"0198b27e-3a01-7c4c-a83b-a83a4787453f","questionnaire_id":"0198b27e-4b02-7c4c-a83b-a83a4787453f","answers":[{"choices":"tok-5ecret-1234"}]}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null,"session_id":"prov-session"}'
-      emit '{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_begin","name":"mcp__shaman__begin_session","input":{"directory":"/work","prompt":"Tidy the docs."}}},"parent_tool_use_id":null,"session_id":"prov-session"}'
-      emit '{"type":"stream_event","event":{"type":"content_block_stop","index":2},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null,"session_id":"prov-session"}'
-      emit '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_streamed","content":[{"type":"text","text":"answered"}],"is_error":false},{"type":"tool_result","tool_use_id":"toolu_whole","content":"refused","is_error":true},{"type":"tool_result","tool_use_id":"toolu_begin","content":"begun","is_error":false}]},"parent_tool_use_id":null,"session_id":"prov-session"}'
+      emit '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_streamed","content":[{"type":"text","text":"answered"}],"is_error":false},{"type":"tool_result","tool_use_id":"toolu_whole","content":"refused","is_error":true}]},"parent_tool_use_id":null,"session_id":"prov-session"}'
       emit '{"type":"result","subtype":"success","is_error":false,"duration_ms":900,"num_turns":1,"result":"Answered.","session_id":"prov-session"}'
 "#;
 
 /// A call answering a Questionnaire is a Tool Call like any other Broker call that reads, but what
 /// its Answers said — one of them secret, for all a Transcript can tell — stands nowhere in it:
 /// it records which Session and Questionnaire the call named and how many Answers it gave,
-/// whether Claude knew the input as the block started or only once it closed. A call beginning
-/// a Session beside them is its row's to record, and no Tool Call.
+/// whether Claude knew the input as the block started or only once it closed.
 #[tokio::test]
 async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
     let claude = conversation_fixture(ANSWERING_TURN);

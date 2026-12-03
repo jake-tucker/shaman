@@ -6,9 +6,8 @@
 //! carries that name, while one from the Sidekick's own Server carries none.
 //! A Remote that does not answer is named as not answering, and nothing it
 //! said before is answered in its place. What a Sidekick does on a Remote is
-//! covered in [`acts`], how the Sessions it has a hand in there stand in its
-//! tree in [`sessions_section`], and the Reports it is owed of them in
-//! [`reports`].
+//! covered in [`acts`], and the Reports it is owed of what it set going there
+//! in [`reports`].
 //!
 //! Each test pairs two Servers in-process, as the Pairing suite does: the
 //! Sidekick's own, and the Remote it redeemed an Invite from as
@@ -19,7 +18,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_types::Text};
+use diesel::{Connection, RunQueryDsl, SqliteConnection};
 
 use reqwest::header::{ACCEPT, AUTHORIZATION, HOST};
 use shaman::{
@@ -46,7 +45,6 @@ mod pairings;
 mod readings;
 mod references;
 mod reports;
-mod sessions_section;
 mod unconfirmed;
 
 /// The name the Sidekick's own Server knows its Remote by.
@@ -653,38 +651,6 @@ impl OwnServer {
             timings,
             _directories,
         }
-    }
-
-    /// Every act on a Remote's Session this Server holds a record of, as
-    /// (Origin, the Session acted on).
-    fn stored_remote_acts(&self) -> Vec<(String, String)> {
-        self.stored_remote_act_states()
-            .into_iter()
-            .map(|(origin, session_id, _)| (origin, session_id))
-            .collect()
-    }
-
-    /// Every act on a Remote's Session this Server holds a record of, as
-    /// (Origin, the Session acted on, whether the act is confirmed).
-    fn stored_remote_act_states(&self) -> Vec<(String, String, bool)> {
-        #[derive(QueryableByName)]
-        struct Act {
-            #[diesel(sql_type = Text)]
-            origin: String,
-            #[diesel(sql_type = Text)]
-            session_id: String,
-            #[diesel(sql_type = diesel::sql_types::Bool)]
-            confirmed: bool,
-        }
-        let mut database = running_database(&self.config);
-        diesel::sql_query(
-            "SELECT origin, session_id, confirmed FROM sidekick_acts WHERE origin <> ''",
-        )
-        .load::<Act>(&mut database)
-        .expect("read the recorded acts")
-        .into_iter()
-        .map(|act| (act.origin, act.session_id, act.confirmed))
-        .collect()
     }
 }
 

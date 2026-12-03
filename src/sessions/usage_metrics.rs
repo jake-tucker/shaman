@@ -39,10 +39,9 @@
 //! The Sessions that cost the most across the buckets are the top-level
 //! Sessions a reader can open, each owning the Cost its Turns and those of
 //! every Subagent beneath it contribute there: a Subagent's work is what the
-//! conversation that delegated it drove, and is opened from it. A Subsession
-//! owns its own, apart from the Sidekick that began it, since it is a Session
-//! of its own, listed and counted as one. Each is ranked once its Cost is
-//! added, the few asked for picked out without sorting the rest.
+//! conversation that delegated it drove, and is opened from it. Each is
+//! ranked once its Cost is added, the few asked for picked out without
+//! sorting the rest.
 //!
 //! The Errands this Server ran count beside the Sessions (ADR 0057). Shaman
 //! never holds their records in memory, so the read asks storage, on a
@@ -64,12 +63,12 @@ use std::{
 };
 
 use crate::protocol::{
-    Author, Cost, CostBasis, CountedCost, DividedUsage, KeyedUsageMetrics,
-    MAX_USAGE_METRICS_BUCKETS, MAX_USAGE_METRICS_TOP_SESSIONS, ModelCatalog, ModelId, ProviderId,
-    SessionId, SessionTimestamp, Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate,
-    UsageMetricsBreakdown, UsageMetricsBucket, UsageMetricsKey, UsageMetricsKeyLabel,
-    UsageMetricsModelView, UsageMetricsQuery, UsageMetricsReport, UsageMetricsSession, Workspace,
-    WorkspaceId, WorkspacePaths,
+    Cost, CostBasis, CountedCost, DividedUsage, KeyedUsageMetrics, MAX_USAGE_METRICS_BUCKETS,
+    MAX_USAGE_METRICS_TOP_SESSIONS, ModelCatalog, ModelId, ProviderId, SessionId, SessionTimestamp,
+    Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate, UsageMetricsBreakdown,
+    UsageMetricsBucket, UsageMetricsKey, UsageMetricsKeyLabel, UsageMetricsModelView,
+    UsageMetricsQuery, UsageMetricsReport, UsageMetricsSession, Workspace, WorkspaceId,
+    WorkspacePaths,
 };
 
 use super::{
@@ -352,22 +351,7 @@ struct CopiedSession {
     parent: Option<SessionId>,
     workspace: WorkspaceId,
     is_brokered_subagent: bool,
-    /// The Sidekick that began it, this Server's or a Peer's, where one did:
-    /// a Subsession.
-    begun_by: Option<Author>,
     turns: Vec<Turn>,
-}
-
-impl CopiedSession {
-    /// The Sidekick's Session here that began it, where one did.
-    fn sidekick(&self) -> Option<SessionId> {
-        self.begun_by.as_ref().and_then(Author::sidekick_session)
-    }
-
-    /// Whether a Sidekick began it, this Server's or a Peer's.
-    fn is_subsession(&self) -> bool {
-        self.begun_by.is_some()
-    }
 }
 
 impl SessionStoreState {
@@ -383,7 +367,6 @@ impl SessionStoreState {
                     parent: record.snapshot.session.parent,
                     workspace: record.snapshot.session.workspace.id.clone(),
                     is_brokered_subagent: record.is_brokered_subagent(),
-                    begun_by: record.summary.session.begun_by.clone(),
                     turns: record.snapshot.turns.clone(),
                 };
                 (*session_id, copied)
@@ -419,39 +402,18 @@ impl SessionStoreState {
 struct MeteredForest {
     sessions: HashMap<SessionId, CopiedSession>,
     children: HashMap<SessionId, Vec<SessionId>>,
-    subsessions: HashMap<SessionId, Vec<SessionId>>,
 }
 
 impl MeteredForest {
     fn index(sessions: HashMap<SessionId, CopiedSession>) -> Self {
         let mut children = HashMap::<SessionId, Vec<SessionId>>::new();
-        let mut subsessions = HashMap::<SessionId, Vec<SessionId>>::new();
         for (session_id, session) in &sessions {
             record_work(1);
             if let Some(parent) = session.parent {
                 children.entry(parent).or_default().push(*session_id);
             }
-            if let Some(sidekick) = session.sidekick() {
-                subsessions.entry(sidekick).or_default().push(*session_id);
-            }
         }
-        Self {
-            sessions,
-            children,
-            subsessions,
-        }
-    }
-
-    /// Whether this Session's tree Cost is one of those the Server's Cost
-    /// adds up: a top-level Session's, unless it is a Subsession whose
-    /// Sidekick lives here, since the Sidekick's tree Cost carries it. Every
-    /// Session reached from one of these is then counted once: a Subagent in
-    /// its root's tree, and a Subsession in its Sidekick's.
-    fn heads_a_cost_tree(&self, session: &CopiedSession) -> bool {
-        session.parent.is_none()
-            && session
-                .sidekick()
-                .is_none_or(|sidekick| !self.sessions.contains_key(&sidekick))
+        Self { sessions, children }
     }
 
     /// The Turns of every Session in a tree headed here, and every Cost
@@ -528,29 +490,24 @@ impl MeteredForest {
     fn cost_tree_heads(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
-            .filter(|(_, session)| self.heads_a_cost_tree(session))
+            .filter(|(_, session)| session.parent.is_none())
             .map(|(session_id, _)| *session_id)
             .collect()
     }
 
-    /// Every Session in a tree headed by one of `roots`, each once, beside
-    /// the top-level Session owning its Cost: every Session a read of Usage
-    /// Metrics or Insights counts. A Subsession heads a tree of its own,
-    /// owning its Cost, though its Sidekick's tree Cost carries it.
+    /// Every Session in a tree headed by one of `roots`, beside the
+    /// top-level Session owning its Cost: every Session a read of Usage
+    /// Metrics or Insights counts. A Session has one parent, so it stands in
+    /// one tree alone.
     fn counted_sessions(&self, roots: &[SessionId]) -> Vec<CountedSession> {
-        let mut counted = HashSet::new();
-        let mut sessions = Vec::new();
-        for root in roots {
-            let trees = std::iter::once(*root).chain(self.subsessions_begun_by(*root));
-            for owner in trees {
-                for session_id in self.subtree_of(owner) {
-                    if counted.insert(session_id) {
-                        sessions.push(CountedSession { owner, session_id });
-                    }
-                }
-            }
-        }
-        sessions
+        roots
+            .iter()
+            .flat_map(|&owner| {
+                self.subtree_of(owner)
+                    .into_iter()
+                    .map(move |session_id| CountedSession { owner, session_id })
+            })
+            .collect()
     }
 }
 
@@ -597,10 +554,6 @@ impl CostForest for MeteredForest {
             visit += 1;
         }
         walk
-    }
-
-    fn subsessions_begun_by(&self, sidekick: SessionId) -> Vec<SessionId> {
-        self.subsessions.get(&sidekick).cloned().unwrap_or_default()
     }
 }
 

@@ -1,6 +1,6 @@
 //! Sidekick Reports: a Sidekick is told of work it set going instead of
-//! polling for it. Once it has begun a Session, sent one a Prompt, or answered
-//! one's Questionnaire, Shaman gives it an account of that Session when the
+//! polling for it. Once it has sent a Session a Prompt, or answered one's
+//! Questionnaire, Shaman gives it an account of that Session when the
 //! Turn it had a hand in settles — how it settled and a bounded excerpt of the
 //! final Message — and whenever the Session comes to owe a Questionnaire or an
 //! Approval meanwhile, naming which. The Report is the Sidekick's own Provider
@@ -75,34 +75,30 @@ async fn sidekick(state_dir: &Path, channel: &str) -> Sidekick {
 }
 
 impl Sidekick {
-    /// Begins a Session on Codex through `begin_session`, asking it
-    /// [`ASKED`], and answers its Provider's start and first Turn.
+    /// A Session the user began on Codex asking [`ASKED`], whose first Turn
+    /// has settled, set to work again by the Sidekick sending it [`ASKED`]:
+    /// answers it and its Provider double's view of it, the Turn the
+    /// Sidekick's Prompt began working.
     async fn begin(&mut self) -> (SessionId, ControlledProviderSession) {
         let (session_id, _, provider) = self.begin_handing().await;
         (session_id, provider)
     }
 
-    /// As [`Self::begin`], with the Broker handoff the begun Session's
-    /// Provider start carried, through which a test acts as its Agent.
+    /// As [`Self::begin`], with the Broker handoff the Session's Provider
+    /// start carried, through which a test acts as its Agent.
     async fn begin_handing(&mut self) -> (SessionId, BrokerHandoff, ControlledProviderSession) {
-        let selection = default_selection(&codex_models());
-        let answer = acted(
-            &mut self.client,
-            "begin_session",
-            json!({
-                "directory": self.hosted.workspace.path(),
-                "prompt": ASKED,
-                "agent_selection": {
-                    "provider": "codex",
-                    "model": selection.model,
-                    "options": {},
-                },
-            }),
-        )
-        .await;
-        let session_id = serde_json::from_value(answer["session_id"].clone())
-            .unwrap_or_else(|_| panic!("begin_session names the Session: {answer}"));
-        let (handoff, provider) = self.run_first_turn(selection).await;
+        let (session_id, handoff, mut provider) = self.users_session(ASKED).await;
+        // The user's own first Turn settles before the Sidekick has any hand
+        // in the Session, and is no Sidekick's to hear of.
+        provider
+            .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+            .await;
+        latest_turn_settles(&self.descriptor, session_id, TurnStatus::Completed).await;
+        assert_eq!(self.prompt(session_id).await, json!("new_turn"));
+        timeout(PROGRESS_DEADLINE, provider.next_turn())
+            .await
+            .expect("the Sidekick's Prompt begins a Turn")
+            .succeed();
         (session_id, handoff, provider)
     }
 
@@ -133,15 +129,6 @@ impl Sidekick {
             .expect("the first Turn reaches the Provider")
             .succeed();
         (created.session.id, handoff, provider)
-    }
-
-    /// Starts the Codex Provider just asked to start for a Session on
-    /// `selection`, and takes up its first Turn.
-    async fn run_first_turn(
-        &mut self,
-        selection: AgentSelection,
-    ) -> (BrokerHandoff, ControlledProviderSession) {
-        run_on_codex(&mut self.hosted.codex, selection).await
     }
 
     /// Sends `session_id` [`ASKED`] through `send_prompt`, answering how the

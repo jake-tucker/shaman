@@ -119,7 +119,7 @@ impl SessionStore {
             .map(|(session_id, _)| session_id)
             .collect::<Vec<_>>();
         for session_id in lineage {
-            state.set_settled(&self.storage, session_id, false, None);
+            state.set_settled(&self.storage, session_id, false);
         }
     }
 
@@ -210,7 +210,7 @@ impl SessionRecord {
     /// save — and then every Report waiting for it.
     fn take_turn_head(&mut self) -> Vec<Report> {
         let note = self.moved_from.take().map(|from| {
-            self.unsaved.note_summary([]);
+            self.unsaved.note_summary();
             Report::from(MoveNote {
                 from,
                 to: self.snapshot.session.execution_directory.clone(),
@@ -227,7 +227,7 @@ impl SessionRecord {
     /// the Session's next save.
     fn owe_move_note(&mut self, from: crate::protocol::ExecutionDirectory) {
         self.moved_from = (from != self.snapshot.session.execution_directory).then_some(from);
-        self.unsaved.note_summary([]);
+        self.unsaved.note_summary();
     }
 }
 

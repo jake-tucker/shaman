@@ -52,11 +52,8 @@
 //! All of it is held in memory beside the Session: lost with everything else
 //! held when Shaman stops, so a Turn a restart settles tells no one; gone with
 //! the Session when it is deleted; and dropped when the Sidekick's own
-//! Session is. It is apart from the stored record of the Sidekick's acts its
-//! tree lists (see `sidekick_acts`), which outlives a stop and counts every
-//! act. Like that record, which lists a Session acted on by the top-level
-//! Session heading its tree, a Report names the top-level Session it is
-//! about, and the Subagent's Session where what it tells of happened in one.
+//! Session is. A Report names the top-level Session it is about, and the
+//! Subagent's Session where what it tells of happened in one.
 //!
 //! Nothing here reaches a Transcript: a Report stands in none.
 
@@ -655,7 +652,7 @@ mod tests {
         protocol::{
             ActivityId, AdmitPromptRequest, AgentId, AgentIdentity, AgentSelection, Answer, Author,
             CreateSessionRequest, ExecutionDirectory, InitialPrompt, ModelId, PromptDelivery,
-            ProviderId, QuestionAnswer, Questionnaire, QuestionnaireId, ResolvedWorkspace,
+            ProviderId, QuestionAnswer, Questionnaire, QuestionnaireId,
         },
         provider::ProviderWatchId,
         questionnaire::Question,
@@ -870,42 +867,6 @@ mod tests {
         writer.shutdown().await.unwrap();
     }
 
-    /// A Session a Sidekick begins is owed in the step that begins it.
-    #[tokio::test]
-    async fn a_session_a_sidekick_begins_is_owed_in_the_very_step_that_begins_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = crate::paths::canonical(directory.path()).unwrap();
-        let (writer, store) = empty_store(&workspace).await;
-        let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-
-        let StoreOutcome::Created(begun) = store
-            .create_in(
-                beginning(&workspace, "Fix the flaky login test."),
-                ResolvedWorkspace::directory(workspace.clone()),
-                Vec::new(),
-                None,
-                Some(sidekick(sidekick_id)),
-                false,
-            )
-            .unwrap()
-        else {
-            panic!("the Session is begun afresh");
-        };
-        let begun_id = begun.session.id;
-        assert_eq!(
-            work_in(&store, begun_id),
-            [Owing::Sent(SentPrompt::new(
-                sidekick_id,
-                begun.prompts[0].id
-            ))]
-        );
-        let turn = deliver(&store, begun_id, begun.prompts[0].id);
-        asks(&store, begun_id, turn);
-        assert_eq!(held_for(&store, sidekick_id).len(), 1);
-
-        writer.shutdown().await.unwrap();
-    }
-
     /// An Answer whose delivery completes after its Sidekick's Session was
     /// deleted owes nothing: no Agent is left to tell, and nothing of the
     /// deleted Sidekick lingers to be owed.
@@ -1015,28 +976,31 @@ mod tests {
         }
     }
 
-    /// A Session the Sidekick of `sidekick_id` began in `workspace`, its
-    /// first Turn begun, and that Turn.
-    fn begun_by(
+    /// A Session the user began in `workspace`, its first Turn settled,
+    /// that the Sidekick of `sidekick_id` then prompted, and the Turn its
+    /// Prompt began.
+    fn prompted_by(
         store: &SessionStore,
         workspace: &Path,
         sidekick_id: SessionId,
     ) -> (SessionId, TurnId) {
-        let StoreOutcome::Created(begun) = store
-            .create_in(
-                beginning(workspace, "Build the release."),
-                ResolvedWorkspace::directory(workspace.to_owned()),
+        let (session_id, first) = working(store, workspace, "Look over the release.");
+        completes(store, session_id, first);
+        let StoreOutcome::Created(admission) = store
+            .admit(
+                session_id,
+                AdmitPromptRequest {
+                    prompt: asking("Build the release."),
+                    delivery: PromptDelivery::Steer,
+                },
                 Vec::new(),
-                None,
                 Some(sidekick(sidekick_id)),
-                false,
             )
             .unwrap()
         else {
-            panic!("the Session is begun afresh");
+            panic!("the Prompt is admitted afresh");
         };
-        let session_id = begun.session.id;
-        (session_id, deliver(store, session_id, begun.prompts[0].id))
+        (session_id, deliver(store, session_id, admission.prompt.id))
     }
 
     /// Has `session_id`'s Agent leave the Watch `watch` running.
@@ -1058,7 +1022,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, target, "cargo build --release");
 
         completes(&store, target, turn);
@@ -1096,7 +1060,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         watches(&store, target, "tail -f deploy.log");
         completes(&store, target, turn);
         held_for(&store, sidekick_id);
@@ -1176,7 +1140,7 @@ mod tests {
             );
         };
 
-        let (stopped, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (stopped, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, stopped, "cargo build");
         let tests = watches(&store, stopped, "cargo test");
         completes(&store, stopped, turn);
@@ -1191,14 +1155,14 @@ mod tests {
         ended(held_for(&store, sidekick_id));
         assert_eq!(work_in(&store, stopped), []);
 
-        let (lost, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (lost, turn) = prompted_by(&store, &workspace, sidekick_id);
         watches(&store, lost, "cargo build");
         completes(&store, lost, turn);
         held_for(&store, sidekick_id);
         store.lose_watches(lost);
         ended(held_for(&store, sidekick_id));
 
-        let (woken, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (woken, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, woken, "cargo build");
         completes(&store, woken, turn);
         held_for(&store, sidekick_id);
@@ -1245,7 +1209,7 @@ mod tests {
         };
 
         // Settling while the user's Turn works.
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, target, "cargo build");
         completes(&store, target, turn);
         held_for(&store, sidekick_id);
@@ -1262,7 +1226,7 @@ mod tests {
         assert_eq!(work_in(&store, target), []);
 
         // Settled, its wake landing in the Turn the user began first.
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, target, "cargo build");
         completes(&store, target, turn);
         held_for(&store, sidekick_id);
@@ -1285,7 +1249,7 @@ mod tests {
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
         let left_watching = || {
-            let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+            let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
             let build = watches(&store, target, "cargo build");
             completes(&store, target, turn);
             held_for(&store, sidekick_id);
@@ -1329,7 +1293,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, target, "cargo build");
         completes(&store, target, turn);
         let continuation = store.begin_continuation(target, agent()).unwrap();
@@ -1407,7 +1371,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         completes(&store, target, turn);
         held_for(&store, sidekick_id);
 
@@ -1431,7 +1395,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         let build = watches(&store, target, "cargo build");
         completes(&store, target, turn);
         held_for(&store, sidekick_id);
@@ -1490,7 +1454,7 @@ mod tests {
         let workspace = crate::paths::canonical(directory.path()).unwrap();
         let (writer, store) = empty_store(&workspace).await;
         let (sidekick_id, _) = working(&store, &workspace, "Plan the work");
-        let (target, turn) = begun_by(&store, &workspace, sidekick_id);
+        let (target, turn) = prompted_by(&store, &workspace, sidekick_id);
         completes(&store, target, turn);
         assert_eq!(held_for(&store, sidekick_id).len(), 1);
         assert_eq!(work_in(&store, target), []);

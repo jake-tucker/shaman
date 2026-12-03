@@ -33,7 +33,7 @@ use crate::protocol::{
 };
 
 use super::{
-    SessionSave, StorageError, StoredSidekickAct, StoredSubagentIdentity,
+    SessionSave, StorageError, StoredSubagentIdentity,
     rows::{ActivityRow, MovedPayload, StoredRows},
 };
 
@@ -105,10 +105,9 @@ impl HeldDiffs {
     }
 }
 
-/// What one Session owes storage: whether it owes a save at all, which of its
-/// rows that save writes, and the acts of Sidekicks on it that land in the
-/// same transaction. Kept beside the Session by whoever holds its history,
-/// which is the one copy a save is encoded from.
+/// What one Session owes storage: whether it owes a save at all, and which
+/// of its rows that save writes. Kept beside the Session by whoever holds
+/// its history, which is the one copy a save is encoded from.
 #[derive(Debug)]
 pub(crate) struct Unsaved {
     /// Whether the Session's history is held beside this at all. One whose
@@ -120,9 +119,6 @@ pub(crate) struct Unsaved {
     /// What that save writes. Rows a reading of the Session moved may wait
     /// here while it owes nothing, until something else it owes lands them.
     rows: UnsavedRows,
-    /// The acts of Sidekicks on this Session that the changes not yet saved
-    /// follow, which land in the same transaction as those changes.
-    acts: Vec<StoredSidekickAct>,
     /// When the Session last came to owe more: a save waits for a quiet
     /// moment, so a Message streaming in is not encoded at every chunk.
     moved_at: Option<Instant>,
@@ -135,20 +131,17 @@ impl Unsaved {
             held: false,
             owed: false,
             rows: UnsavedRows::whole(),
-            acts: Vec::new(),
             moved_at: None,
         }
     }
 
-    /// A Session just created, which storage has never held, and `acts`, the
-    /// acts of Sidekicks its creation follows: its first save writes it
-    /// whole, with them.
-    pub(crate) fn created(acts: Vec<StoredSidekickAct>) -> Self {
+    /// A Session just created, which storage has never held: its first save
+    /// writes it whole.
+    pub(crate) fn created() -> Self {
         Self {
             held: true,
             owed: true,
             rows: UnsavedRows::whole(),
-            acts,
             moved_at: Some(Instant::now()),
         }
     }
@@ -161,7 +154,6 @@ impl Unsaved {
             held: true,
             owed: false,
             rows: UnsavedRows::whole(),
-            acts: Vec::new(),
             moved_at: None,
         }
     }
@@ -180,7 +172,6 @@ impl Unsaved {
             held: true,
             owed: false,
             rows,
-            acts: Vec::new(),
             moved_at: None,
         }
     }
@@ -195,12 +186,6 @@ impl Unsaved {
         self.moved_at.filter(|_| self.owed)
     }
 
-    /// The Sidekicks' Sessions the acts waiting here name, each of which
-    /// lands before the act naming it where both are saved together.
-    pub(crate) fn sidekicks(&self) -> impl Iterator<Item = SessionId> + '_ {
-        self.acts.iter().map(|act| act.sidekick)
-    }
-
     /// Notes a committed revision: the rows `changes` moved, given where each
     /// landed as [`crate::session_projection::ValidatedChanges::apply`]
     /// answers, and the Session's own row, which every revision moves.
@@ -213,23 +198,14 @@ impl Unsaved {
     }
 
     /// Notes that the Session's own row moved without a revision — whether it
-    /// is set aside, or when it was viewed — with `acts`, the acts of
-    /// Sidekicks the move follows. One whose history is not held drops both,
-    /// as storage never held a Session it is told of after deleting it.
-    pub(crate) fn note_summary(&mut self, acts: impl IntoIterator<Item = StoredSidekickAct>) {
+    /// is set aside, or when it was viewed. One whose history is not held
+    /// drops it, as storage never held a Session it is told of after deleting
+    /// it.
+    pub(crate) fn note_summary(&mut self) {
         if !self.held {
             return;
         }
-        self.acts.extend(acts);
         self.owe();
-    }
-
-    /// Holds `act`, an act of a Sidekick the Session's next revision follows,
-    /// to land with that revision's save.
-    pub(crate) fn hold_act(&mut self, act: StoredSidekickAct) {
-        if self.held {
-            self.acts.push(act);
-        }
     }
 
     /// Has the Session's next save write it whole, because storage was found
@@ -282,11 +258,11 @@ impl Unsaved {
         }
     }
 
-    /// Encodes what storage lacks of the Session `session` reads, with the
-    /// acts waiting here, into a save of its own, and owes nothing from then
-    /// on: `None` where nothing is owed. Only the rows that moved are encoded,
-    /// from borrows of the one copy of the Session, which is never cloned.
-    /// A Session that cannot be encoded keeps owing what it did.
+    /// Encodes what storage lacks of the Session `session` reads into a save of
+    /// its own, and owes nothing from then on: `None` where nothing is owed.
+    /// Only the rows that moved are encoded, from borrows of the one copy of
+    /// the Session, which is never cloned. A Session that cannot be encoded
+    /// keeps owing what it did.
     pub(crate) fn take(
         &mut self,
         session: SessionRows<'_>,
@@ -300,7 +276,6 @@ impl Unsaved {
         self.moved_at = None;
         Ok(Some(SessionSave {
             rows,
-            acts: std::mem::take(&mut self.acts),
             landed: SaveLanded::default(),
         }))
     }

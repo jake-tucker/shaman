@@ -273,15 +273,13 @@ enum SessionRole {
     NativeSubagent,
     BrokeredSubagent,
     Sidekick,
-    Subsession,
 }
 
 impl SessionRole {
     /// The role `session` plays, where `sidekick_workspace` names the
     /// Sidekick Workspace, if the store knows it yet. A Subagent is one
-    /// whoever spawned it, a Sidekick's or a Subsession's included; a
-    /// Sidekick is a top-level Session of the Sidekick Workspace, and a
-    /// Subsession one a Sidekick began, never in that Workspace.
+    /// whoever spawned it, a Sidekick's included; a Sidekick is a top-level
+    /// Session of the Sidekick Workspace.
     fn of(session: &CopiedSession, sidekick_workspace: Option<&WorkspaceId>) -> Self {
         if session.parent.is_some() {
             if session.is_brokered_subagent {
@@ -291,8 +289,6 @@ impl SessionRole {
             }
         } else if sidekick_workspace == Some(&session.workspace) {
             Self::Sidekick
-        } else if session.is_subsession() {
-            Self::Subsession
         } else {
             Self::Own
         }
@@ -324,7 +320,6 @@ impl DelegationTally {
             SessionRole::NativeSubagent => &mut insights.native_subagents,
             SessionRole::BrokeredSubagent => &mut insights.brokered_subagents,
             SessionRole::Sidekick => &mut insights.sidekicks,
-            SessionRole::Subsession => &mut insights.subsessions,
         };
         cost.add(contribution.counted());
     }

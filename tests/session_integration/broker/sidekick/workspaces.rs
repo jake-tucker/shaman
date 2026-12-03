@@ -26,8 +26,8 @@ use shaman::{
 use super::*;
 use crate::session_integration::{
     broker::{
+        committed, resolve,
         sidekick_acts::{acted, refused},
-        subsessions::{committed, resolve},
     },
     server_support::next_workspace_description_changed,
 };
@@ -556,6 +556,48 @@ async fn a_workspace_is_named_by_its_path_exactly_as_given() {
     hosted.server.shutdown().await.expect("shut down server");
 }
 
+/// Begins a Session on Claude in a new Managed Worktree of the Repository at
+/// `main`, as the Landing does when the user asks for one, answering the
+/// Worktree's directory. Its Provider start is never answered.
+async fn in_a_new_worktree(descriptor: &RuntimeDescriptor, main: &Path, text: &str) -> PathBuf {
+    use shaman::protocol::{
+        ExecutionDirectory, PreparationPrompt, PrepareCheckoutRequest, PrepareCheckoutResult,
+    };
+    let prepared = crate::support::loopback_client()
+        .post(format!("{}/v1/checkouts/prepare", descriptor.base_url))
+        .bearer_auth(&descriptor.token)
+        .json(&PrepareCheckoutRequest {
+            intended_session: None,
+            id: Default::default(),
+            source: ExecutionDirectory {
+                path: main.to_owned(),
+            },
+            prompt: PreparationPrompt {
+                text: text.to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            provider: ProviderId::new("claude"),
+        })
+        .send()
+        .await
+        .expect("prepare a Worktree")
+        .error_for_status()
+        .expect("the Worktree is prepared")
+        .json::<PrepareCheckoutResult>()
+        .await
+        .expect("decode the preparation");
+    assert_eq!(prepared.error, None, "the Worktree is prepared");
+    let mut request = session_request(
+        &prepared.preparation.destination.path,
+        default_selection(&claude_models()),
+        text,
+    );
+    request.preparation_id = Some(prepared.preparation.id);
+    create_session(descriptor, &request).await;
+    prepared.preparation.destination.path
+}
+
 /// A Managed Worktree's Session works in its Repository's Workspace, which is
 /// listed once, by its presented root's path; a directory within it, the
 /// Worktree's own included, names that Workspace.
@@ -572,17 +614,7 @@ async fn a_managed_worktrees_session_is_listed_under_its_repositorys_workspace()
     let (_sidekick, mut sidekick, _provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
 
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({ "directory": main, "prompt": "Bump the auth dependency.", "new_worktree": true }),
-    )
-    .await;
-    let worktree = PathBuf::from(
-        begun["directory"]
-            .as_str()
-            .expect("begin_session says where the Session works"),
-    );
+    let worktree = in_a_new_worktree(&descriptor, &main, "Bump the auth dependency.").await;
     assert_ne!(worktree, main, "the Session works in a Worktree of its own");
     let repository = resolve(&descriptor, &main).await.workspace;
 
@@ -971,97 +1003,6 @@ async fn every_workspace_refusal_is_a_tool_error_in_words_the_sidekick_can_relay
         listed_row(&mut sidekick, &atlas_workspace).await["description"],
         description("Where the atlas is charted.", true),
         "no refused call changed the Description"
-    );
-
-    hosted.server.shutdown().await.expect("shut down server");
-}
-
-/// A Sidekick's beginning Tool takes no Approval Posture parameter, and a
-/// Subsession it begins follows its Provider's Setting even where the
-/// Sidekick's own Session holds a pinned override.
-#[tokio::test]
-async fn a_sidekick_subsession_begins_following_its_providers_setting_with_no_posture_parameter() {
-    use shaman::protocol::{
-        ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, SessionApprovalPosture,
-        SessionId, UpdateApprovalPostureRequest,
-    };
-
-    let workspace = tempfile::tempdir().expect("create a Workspace");
-    let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let mut hosted = host_providers(state_dir.path(), "sidekick-subsession-posture", None).await;
-    let descriptor = hosted.server.descriptor().clone();
-    let (sidekick_id, mut sidekick, _provider) =
-        start_sidekick(&descriptor, &mut hosted.claude).await;
-
-    // Pin the Sidekick's own Session to bypassPermissions while Claude's Setting stays default.
-    let http = crate::support::loopback_client();
-    let pinned = http
-        .post(format!(
-            "{}/v1/sessions/{sidekick_id}/approval-posture",
-            descriptor.base_url
-        ))
-        .bearer_auth(&descriptor.token)
-        .json(&UpdateApprovalPostureRequest {
-            posture: Some(ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::BypassPermissions,
-            }),
-        })
-        .send()
-        .await
-        .expect("pin Sidekick posture");
-    assert!(pinned.status().is_success(), "{}", pinned.status());
-
-    // Passing approval_posture to begin_session is refused by the Tool.
-    let refusal = refused(
-        &mut sidekick,
-        "begin_session",
-        json!({
-            "directory": workspace.path(),
-            "prompt": "Try to set a posture.",
-            "approval_posture": { "provider": "claude", "permission_mode": "bypassPermissions" },
-        }),
-    )
-    .await;
-    assert!(
-        refusal.contains("takes no argument `approval_posture`"),
-        "{refusal}"
-    );
-
-    // Beginning a Subsession without a posture begins it following its Provider's Setting.
-    let begun = acted(
-        &mut sidekick,
-        "begin_session",
-        json!({
-            "directory": workspace.path(),
-            "prompt": "Work under the Setting.",
-            "agent_selection": { "provider": "claude", "model": "opus" },
-        }),
-    )
-    .await;
-    let subsession_id: SessionId = serde_json::from_value(begun["session_id"].clone())
-        .expect("begin_session returns session_id");
-    let snapshot: shaman::protocol::SessionSnapshot = http
-        .get(format!(
-            "{}/v1/sessions/{subsession_id}",
-            descriptor.base_url
-        ))
-        .bearer_auth(&descriptor.token)
-        .send()
-        .await
-        .expect("read Subsession")
-        .json()
-        .await
-        .expect("decode Subsession");
-    assert_eq!(
-        snapshot.session.approval_posture,
-        Some(SessionApprovalPosture {
-            value: ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::Auto,
-            },
-            pinned: false,
-            application: ApprovalPostureApplication::Applied,
-        }),
-        "a Subsession begins following its Provider's Setting, unpinned"
     );
 
     hosted.server.shutdown().await.expect("shut down server");

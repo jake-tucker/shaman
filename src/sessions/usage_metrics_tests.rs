@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, path::Path};
 
-use super::{Pairing, RemoteAct, SessionStore, UsageMetricsRefusal, restoration_tests::persisted};
+use super::{SessionStore, UsageMetricsRefusal, restoration_tests::persisted};
 use crate::protocol::{
     CostTotal, CountedCost, MAX_USAGE_METRICS_TOP_SESSIONS, SessionId, UsageMetricsSession,
 };
@@ -13,10 +13,9 @@ use crate::{
         AgentId, AgentIdentity, AgentSelection, Author, Cost, CostBasis, CostCoverage, CostDetails,
         KeyedUsageMetrics, MAX_USAGE_METRICS_BUCKETS, ModelAvailability, ModelCatalog,
         ModelDescriptor, ModelId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
-        SessionListItem, SessionTimestamp, Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate,
+        SessionTimestamp, Turn, TurnId, TurnStatus, Usage, UsageMetricsAggregate,
         UsageMetricsBreakdown, UsageMetricsBucket, UsageMetricsInterval, UsageMetricsKey,
-        UsageMetricsKeyLabel, UsageMetricsQuery, UsageMetricsReport, UsageTotal, WorkspaceId,
-        WorkspacePaths,
+        UsageMetricsKeyLabel, UsageMetricsQuery, UsageMetricsReport, WorkspaceId, WorkspacePaths,
     },
     provider::ErrandCost,
     sidekick::SidekickWorkspace,
@@ -61,11 +60,6 @@ pub(super) fn metered(
         model_shares: Vec::new(),
     }
 }
-
-/// The Remote a Sidekick here began a Session on, and the key of the
-/// Pairing it was begun through.
-pub(super) const STUDIO: &str = "studio";
-pub(super) const PAIRING: &str = "SHA256:studio";
 
 pub(super) const FABLE: Option<(&str, &str)> = Some(("claude", "claude-fable-5-1"));
 
@@ -193,7 +187,7 @@ pub(super) async fn restore_with_errands(
     let repository = StorageRepository::open(directory).await.unwrap();
     let (writer, sink) = StorageWriter::spawn(repository.clone());
     for record in records {
-        sink.created(record, Vec::new());
+        sink.created(record);
     }
     for errand in errands {
         ErrandLedger::record(&sink, errand).expect("the writer is running");
@@ -983,7 +977,9 @@ async fn two_workspaces_presented_at_one_path_are_still_told_apart() {
 }
 
 #[tokio::test]
-async fn subagent_and_subsession_turns_count_and_a_remotes_sessions_do_not() {
+/// A Session stored as begun by a Sidekick, as a Subsession was before
+/// Subsessions were removed, counts as a Session of its own.
+async fn subagent_turns_count_and_a_session_begun_by_a_sidekick_counts_as_its_own() {
     let directory = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let sidekick_workspace = SidekickWorkspace::beside(data.path()).unwrap();
@@ -1008,50 +1004,14 @@ async fn subagent_and_subsession_turns_count_and_a_remotes_sessions_do_not() {
         vec![sidekick, subagent, brokered, subsession],
     )
     .await;
-    let store = store.with_sidekicks(sidekick_workspace, Vec::new());
-    // The Sidekick began a Session on a Remote, which the Remote says has
-    // consumed a great deal: it is the Remote's to count.
-    let remote_session = persisted(directory.path(), None);
-    let remote_id = remote_session.summary.session.id;
-    store.record_remote_sidekick_act(
-        sidekick_id,
-        STUDIO,
-        remote_id,
-        RemoteAct {
-            began: true,
-            resolved: true,
-            confirmed: true,
-            pairing: PAIRING.to_owned(),
-            beginning: None,
-            evidence: None,
-        },
-    );
-    let mut remote_summary = remote_session.summary;
-    remote_summary.total_usage = Some(UsageTotal {
-        output_tokens: Some(1_000_000),
-        ..Default::default()
-    });
-    store.remote_read(
-        STUDIO,
-        &Pairing {
-            fingerprint: PAIRING.to_owned(),
-            generation: 1,
-        },
-        vec![SessionListItem::Readable(Box::new(remote_summary))],
-        store.moment(),
-    );
-    assert_eq!(
-        store.remotes_listed_with(sidekick_id),
-        vec![STUDIO.to_owned()],
-        "the Sidekick's tree lists the Remote's Session"
-    );
+    let store = store.with_sidekicks(sidekick_workspace);
 
     let report = read(&store, &by_model(&[(10, 20)])).await;
 
     assert_eq!(
         report.buckets,
         vec![worked_by(only(fable(), 1111), 2, 2)],
-        "the Sidekick and its Subsession, and the two Subagents"
+        "the Sidekick and the Session it began, and the two Subagents"
     );
     writer.shutdown().await.unwrap();
 }
@@ -1325,8 +1285,11 @@ async fn a_whole_tree_report_counts_under_the_model_carrying_it_and_a_brokered_s
     writer.shutdown().await.unwrap();
 }
 
+/// A Session stored as begun by a Sidekick's, as a Subsession was before
+/// Subsessions were removed, heads a tree of its own: its Cost is counted
+/// once, as its own, and adds nothing to the Sidekick's tree Cost.
 #[tokio::test]
-async fn a_sidekick_s_subsessions_are_counted_once() {
+async fn a_session_begun_by_a_sidekick_is_counted_once_and_rolls_nothing_up_into_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut sidekick = persisted(directory.path(), None);
     sidekick.snapshot.turns = vec![turn_scoped(OPUS, 11, 0.10)];
@@ -1349,13 +1312,14 @@ async fn a_sidekick_s_subsessions_are_counted_once() {
     assert_eq!(
         cost(&report.buckets[0].total),
         (usd(0.17), false, None),
-        "the Subsession is counted beneath its Sidekick, and not again as a root"
+        "each Session is counted once"
     );
     assert_eq!(
         cost(&keyed(&report.buckets[0], &key(CODEX))),
         (usd(0.07), false, None)
     );
-    assert_eq!(tree_cost(&store, sidekick_id), usd(0.17));
+    assert_eq!(tree_cost(&store, sidekick_id), usd(0.10));
+    assert_eq!(tree_cost(&store, subsession_id), usd(0.07));
     writer.shutdown().await.unwrap();
 }
 
@@ -1835,7 +1799,7 @@ async fn a_partly_priced_session_is_flagged_and_one_of_no_known_cost_is_not_list
 }
 
 #[tokio::test]
-async fn a_subagent_s_cost_counts_toward_its_top_level_session_and_a_subsession_stands_alone() {
+async fn a_subagent_s_cost_counts_toward_its_top_level_session_and_a_sidekick_s_stands_alone() {
     let directory = tempfile::tempdir().unwrap();
     let parent = titled(
         directory.path(),
@@ -1881,7 +1845,7 @@ async fn a_subagent_s_cost_counts_toward_its_top_level_session_and_a_subsession_
             (sidekick_id, usd(0.01), false),
         ],
         "the Subagent's Cost rolls up into the Session it works for, and a \
-         Subsession, a Session of its own, is listed apart from its Sidekick"
+         Session begun by a Sidekick is listed apart from it"
     );
     assert_eq!(
         report.top_sessions[0].model.as_deref(),

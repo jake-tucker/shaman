@@ -8,9 +8,8 @@
 //! `sidekick_reports`) — the very same code, fed from what the Remote says
 //! rather than from this Server's commits.
 //!
-//! What it holds is each act that set work going there: a Prompt sent — the
-//! first of a Session begun among them — or an Answer given, by the
-//! identities this Server chose for it. To learn what came of them it reads
+//! What it holds is each act that set work going there: a Prompt sent, or
+//! an Answer given, by the identities this Server chose for it. To learn what came of them it reads
 //! the outline of the tree each was made in, which the Remote gives in one
 //! moment and stamps with it (see [`crate::protocol::SessionTreeOutline`]),
 //! and replays it through the rule from the acts alone, in the order the
@@ -49,8 +48,9 @@
 //! it done — its Prompt standing there as this Peer's, its Answer delivered
 //! as this act of this Peer's — and then owes what a confirmed act does; one
 //! an outline read after it was held shows was never done is let go. Until
-//! then the Remote is kept in view so that a read can tell. An Answer still
-//! being submitted owes nothing yet.
+//! then the Remote is kept in view so that a read can tell, and a Sidekick's
+//! own read of the Session asks for one at once (ADR 0049). Nothing of it is
+//! stored. An Answer still being submitted owes nothing yet.
 //!
 //! A Remote that stops answering while Reports are owed from it, or whose
 //! Pairing ends, is told to each Sidekick owed them once, naming the
@@ -119,7 +119,7 @@ pub(crate) struct RemoteOwing {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RemoteContribution {
-    /// A Prompt it sent, the first of a Session it began among them.
+    /// A Prompt it sent.
     Prompt(PromptId),
     /// An Answer it gave a Questionnaire there, as the act `act`.
     Answer {
@@ -319,6 +319,17 @@ impl RemoteReports {
             .flat_map(|owed| owed.acts.iter().filter_map(|act| act.owing.head))
             .collect()
     }
+
+    /// Every Session of the Remote `remote` anything is owed of: each acted
+    /// on, and each known to head one.
+    pub(super) fn sessions_at(&self, remote: &str) -> HashSet<SessionId> {
+        self.by_remote
+            .get(remote)
+            .into_iter()
+            .flat_map(|owed| owed.acts.iter())
+            .flat_map(|act| std::iter::once(act.owing.session_id).chain(act.owing.head))
+            .collect()
+    }
 }
 
 impl SessionStore {
@@ -419,6 +430,32 @@ impl SessionStore {
             owed.stirred.insert(head);
         }
         stirred
+    }
+
+    /// Marks the tree of each act on the Session `session_id` of the Remote
+    /// `remote` whose answer never came back to be read again, so the read
+    /// judges whether it was done: what a read of that Session asks before it
+    /// is answered (ADR 0049). Answers whether there is any such act.
+    pub(crate) fn stir_unconfirmed_remote_reports(
+        &self,
+        remote: &str,
+        session_id: SessionId,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(owed) = state.remote_reports.by_remote.get_mut(remote) else {
+            return false;
+        };
+        let unconfirmed = owed
+            .acts
+            .iter()
+            .any(|act| act.owing.session_id == session_id && !act.owing.confirmed);
+        if unconfirmed {
+            owed.stirred.insert(session_id);
+        }
+        unconfirmed
     }
 
     /// Marks every tree of the Remote `remote` acted in to be read again —
@@ -987,6 +1024,26 @@ impl SessionStore {
             return HashSet::new();
         };
         owed.trees.keys().copied().collect()
+    }
+
+    /// Whether the act of the Sidekick of `sidekick` on the Session
+    /// `session_id` of the Remote `remote` is held as confirmed, where one is
+    /// held at all.
+    fn remote_act_confirmed(
+        &self,
+        remote: &str,
+        sidekick: SessionId,
+        session_id: SessionId,
+    ) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        state
+            .remote_reports
+            .by_remote
+            .get(remote)?
+            .acts
+            .iter()
+            .find(|act| act.sidekick == sidekick && act.owing.session_id == session_id)
+            .map(|act| act.owing.confirmed)
     }
 }
 
@@ -2246,7 +2303,7 @@ mod tests {
             "the Turn another act answered is not this Sidekick's to hear of"
         );
         assert!(
-            !store.is_remote_watched(STUDIO),
+            !store.is_owed_at_remote(STUDIO),
             "nothing waits on a read there"
         );
         writer.shutdown().await.unwrap();
@@ -2289,7 +2346,7 @@ mod tests {
             "the Pairing that ended owed nothing to tell of"
         );
         assert!(
-            store.is_remote_watched(STUDIO),
+            store.is_owed_at_remote(STUDIO),
             "what is owed through the Pairing standing now is kept"
         );
 
@@ -2314,7 +2371,7 @@ mod tests {
 
         store.remote_reports_lost(STUDIO, 2, SidekickOriginLoss::Unpaired);
         assert_eq!(store.take_held_reports(sidekick).len(), 1);
-        assert!(!store.is_remote_watched(STUDIO), "nothing is owed there");
+        assert!(!store.is_owed_at_remote(STUDIO), "nothing is owed there");
         writer.shutdown().await.unwrap();
     }
 
@@ -2372,13 +2429,13 @@ mod tests {
         writer.shutdown().await.unwrap();
     }
 
-    /// Review item 4, the record of the acts a Sidekick has a hand in: an
-    /// act on a Remote whose answer never came back stands confirmed only
-    /// once a read shows what it left there as this Peer's — a Prompt by its
-    /// identity, an Answer as that very act — and a read of its whole tree
-    /// asked for after it, showing none of it, finds it never done. A
-    /// listing, which shows the Session and nothing an act left in it,
-    /// confirms none of it.
+    /// An act on a Remote whose answer never came back is held in memory
+    /// alone, not yet confirmed, and stands confirmed only once a read of its
+    /// tree shows what it left there as this Peer's — a Prompt by its
+    /// identity, an Answer as that very act — while a read asked for after
+    /// it, showing none of it, lets it go as never done. A read of its
+    /// Session asks for its tree to be read for it, so that read judges it
+    /// (ADR 0049); once nothing there waits to be judged, it asks nothing.
     #[tokio::test]
     async fn an_unknown_act_stands_confirmed_only_by_a_read_showing_what_it_left() {
         let directory = tempfile::tempdir().unwrap();
@@ -2389,38 +2446,32 @@ mod tests {
         let (there, turn) = working(&store, &workspace, "Run the auth suite.");
         let (asked, questionnaire) = asks(&store, there, turn);
         let steered = steered_by_this_peer(&store, there, "Fix the flaky login test.");
-        let unknown = |evidence| crate::sessions::RemoteAct {
-            pairing: PAIRING.to_owned(),
-            evidence: Some(evidence),
-            ..crate::sessions::RemoteAct::default()
-        };
-        store.record_remote_sidekick_act(
+        owe(
+            &store,
             answering,
-            STUDIO,
             there,
-            unknown(RemoteContribution::Answer {
+            RemoteContribution::Answer {
                 questionnaire,
                 act: ActId::new(),
-            }),
+            },
+            false,
         );
-        store.record_remote_sidekick_act(
+        let covered = owe(
+            &store,
             prompting,
-            STUDIO,
             there,
-            unknown(RemoteContribution::Prompt(steered)),
+            RemoteContribution::Prompt(steered),
+            false,
         );
-        let confirmed = |sidekick| {
-            store
-                .remote_sidekick_act(sidekick, STUDIO, there)
-                .map(|act| act.confirmed)
-        };
-
-        let asked_at = store.moment();
-        store.remote_listed(STUDIO, &paired(1), &store.list(None), asked_at);
+        let confirmed = |sidekick| store.remote_act_confirmed(STUDIO, sidekick, there);
         assert_eq!(
             (confirmed(answering), confirmed(prompting)),
             (Some(false), Some(false)),
-            "a listing shows the Session, and nothing either act left there"
+            "neither is known to have been done"
+        );
+        assert!(
+            store.stir_unconfirmed_remote_reports(STUDIO, there),
+            "a read of the Session asks for its tree to be read for them"
         );
 
         store
@@ -2429,19 +2480,7 @@ mod tests {
                 vec![SessionChange::QuestionnaireAccepted { activity_id: asked }],
             )
             .unwrap();
-        let outline = |store: &SessionStore| {
-            let store = store.clone();
-            async move { store.tree_outline(there).await.unwrap().unwrap() }
-        };
-        let asked_at = store.moment();
-        store.judge_remote_acts(
-            STUDIO,
-            &paired(1),
-            Some(OWN),
-            &outline(&store).await.sessions,
-            true,
-            asked_at,
-        );
+        read(&store, there, covered, answering).await;
         assert_eq!(
             (confirmed(answering), confirmed(prompting)),
             (Some(false), Some(true)),
@@ -2450,19 +2489,15 @@ mod tests {
 
         // Another act of this Peer's — another Sidekick's — answers it.
         settles(&store, there, asked, Some(of_this_peer(ActId::new())));
-        let asked_at = store.moment();
-        store.judge_remote_acts(
-            STUDIO,
-            &paired(1),
-            Some(OWN),
-            &outline(&store).await.sessions,
-            true,
-            asked_at,
-        );
+        read(&store, there, covered, answering).await;
         assert_eq!(
             confirmed(answering),
             None,
-            "an Answer another act gave was never this one's: it is forgotten"
+            "an Answer another act gave was never this one's: it is let go"
+        );
+        assert!(
+            !store.stir_unconfirmed_remote_reports(STUDIO, there),
+            "nothing there waits to be judged"
         );
         completes(&store, there, turn);
         writer.shutdown().await.unwrap();
@@ -2555,12 +2590,55 @@ mod tests {
             HashSet::from([open]),
             "the tree owed nothing more is forgotten, though another stays owed"
         );
-        assert!(store.is_remote_watched(STUDIO));
+        assert!(store.is_owed_at_remote(STUDIO));
 
         completes(&store, open, open_turn);
         assert_eq!(read(&store, open, covered, sidekick).await.len(), 1);
         assert!(store.remote_trees_kept(STUDIO).is_empty());
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
+        writer.shutdown().await.unwrap();
+    }
+
+    /// Which trees of a Remote are followed is what is owed there and
+    /// nothing else, whatever its listing holds: the one owed of, once a
+    /// read says which Session heads it, and none once nothing is owed.
+    #[tokio::test]
+    async fn a_remotes_listing_is_held_and_its_trees_followed_for_what_is_owed_there_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = crate::paths::canonical(directory.path()).unwrap();
+        let (writer, store) = empty_store(&workspace).await;
+        let (sidekick, _) = working(&store, &workspace, "Plan the work");
+        let (there, turn) = working(&store, &workspace, "Run the auth suite.");
+        let (_unowed, _) = working(&store, &workspace, "Bump the deps.");
+        let (asked, questionnaire) = asks(&store, there, turn);
+        let act = ActId::new();
+        let covered = owe(
+            &store,
+            sidekick,
+            there,
+            RemoteContribution::Answer { questionnaire, act },
+            true,
+        );
+        answered(&store, there, asked, Some(of_this_peer(act)));
+        store.remote_read(STUDIO, &paired(1), store.list(None));
+        assert!(
+            store.remote_trees_wanted(STUDIO).is_empty(),
+            "no tree is followed before a read says which Session heads it"
+        );
+
+        assert!(read(&store, there, covered, sidekick).await.is_empty());
+        store.remote_read(STUDIO, &paired(1), store.list(None));
+        assert_eq!(
+            store.remote_trees_wanted(STUDIO),
+            HashSet::from([there]),
+            "only the tree owed of is followed"
+        );
+
+        completes(&store, there, turn);
+        assert_eq!(read(&store, there, covered, sidekick).await.len(), 1);
+        store.remote_read(STUDIO, &paired(1), store.list(None));
+        assert!(store.remote_trees_wanted(STUDIO).is_empty());
+        assert!(!store.is_owed_at_remote(STUDIO));
         writer.shutdown().await.unwrap();
     }
     /// The Peer's Sidekick steers the settled Session `session_id` of the
@@ -2628,12 +2706,12 @@ mod tests {
             "{told:?}"
         );
         assert!(read(&store, there, covered, sidekick).await.is_empty());
-        assert!(store.is_remote_watched(STUDIO), "the Watch runs on");
+        assert!(store.is_owed_at_remote(STUDIO), "the Watch runs on");
 
         store.settle_watch(there, &build, true);
         assert!(read(&store, there, covered, sidekick).await.is_empty());
         assert!(
-            store.is_remote_watched(STUDIO),
+            store.is_owed_at_remote(STUDIO),
             "the Continuation it woke may be yet to begin"
         );
 
@@ -2647,7 +2725,7 @@ mod tests {
                 && !told[0].contains("left Watches running"),
             "{told:?}"
         );
-        assert!(!store.is_remote_watched(STUDIO), "nothing more is owed");
+        assert!(!store.is_owed_at_remote(STUDIO), "nothing more is owed");
         writer.shutdown().await.unwrap();
     }
 
@@ -2737,7 +2815,7 @@ mod tests {
         store.settle_watch(there, &build, false);
         for _ in 0..2 {
             assert!(read(&store, there, covered, sidekick).await.is_empty());
-            assert!(store.is_remote_watched(STUDIO), "a Continuation may come");
+            assert!(store.is_owed_at_remote(STUDIO), "a Continuation may come");
         }
         let told = read_waiting(&store, there, covered, sidekick, Duration::ZERO).await;
         assert_eq!(told.len(), 1, "{told:?}");
@@ -2746,7 +2824,7 @@ mod tests {
                 && told[0].contains("origin \"studio\""),
             "{told:?}"
         );
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
 
         // Read first only once the Watch had ended: its Turn's settling is
         // all there is to tell.
@@ -2758,7 +2836,7 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(!told[0].contains("left Watches running"), "{told:?}");
         assert!(read(&store, unseen, covered, sidekick).await.is_empty());
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
 
         // Stopped by the Sidekick itself.
         let (stopped, first) = working(&store, &workspace, "Ship the docs.");
@@ -2790,7 +2868,7 @@ mod tests {
             told[0].contains("ended without waking its Agent"),
             "{told:?}"
         );
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
         writer.shutdown().await.unwrap();
     }
 
@@ -2836,7 +2914,7 @@ mod tests {
             read(&store, there, covered, sidekick).await.is_empty(),
             "the Watch runs on beneath their Turn"
         );
-        assert!(store.is_remote_watched(STUDIO));
+        assert!(store.is_owed_at_remote(STUDIO));
 
         store.settle_watch(there, &build, true);
         let told = read(&store, there, covered, sidekick).await;
@@ -2849,7 +2927,7 @@ mod tests {
         let continuation = store.begin_continuation(there, agent()).unwrap();
         completes(&store, there, continuation);
         assert!(read(&store, there, covered, sidekick).await.is_empty());
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
         writer.shutdown().await.unwrap();
     }
     /// A Remote's Continuation read of only once it had settled, the Watch
@@ -2886,7 +2964,7 @@ mod tests {
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[0].contains("has settled its Turn"), "{told:?}");
         assert!(told[1].contains("has settled a Continuation"), "{told:?}");
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
 
         let (plain, first) = working(&store, &workspace, "Bump the deps.");
         completes(&store, plain, first);
@@ -2897,7 +2975,7 @@ mod tests {
         let told = read(&store, plain, covered, sidekick).await;
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].contains("has settled its Turn"), "{told:?}");
-        assert!(!store.is_remote_watched(STUDIO));
+        assert!(!store.is_owed_at_remote(STUDIO));
         writer.shutdown().await.unwrap();
     }
 }

@@ -17,7 +17,6 @@
 mod memories;
 mod origins;
 mod session_acts;
-mod session_beginning;
 mod session_listing;
 mod session_moves;
 mod session_reading;
@@ -89,8 +88,6 @@ pub(super) enum BrokerTool {
     SettleSession,
     /// A Sidekick's: a settled Session brought back.
     UnsettleSession,
-    /// A Sidekick's: a Session begun on the user's behalf, a Subsession.
-    BeginSession,
     /// A Sidekick's: a Session's Questionnaire answered on the user's behalf.
     AnswerQuestionnaire,
     /// A Sidekick's: a Workspace's Description set, as the user sets one.
@@ -125,7 +122,7 @@ pub(super) enum BrokerTool {
 impl BrokerTool {
     /// Every Tool, in the order `tools/list` lists those a caller is offered:
     /// every Agent's first, then a Sidekick's own.
-    pub(super) const ALL: [Self; 27] = [
+    pub(super) const ALL: [Self; 26] = [
         Self::ListProviders,
         Self::SpawnSubagent,
         Self::ReadSubagent,
@@ -140,7 +137,6 @@ impl BrokerTool {
         Self::InterruptSession,
         Self::SettleSession,
         Self::UnsettleSession,
-        Self::BeginSession,
         Self::AnswerQuestionnaire,
         Self::SetWorkspaceDescription,
         Self::CloneWorkspace,
@@ -169,7 +165,6 @@ impl BrokerTool {
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::BeginSession
             | Self::AnswerQuestionnaire
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
@@ -210,7 +205,6 @@ impl BrokerTool {
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::BeginSession
             | Self::AnswerQuestionnaire
             | Self::ListWorkspaces
             | Self::MoveSession
@@ -263,7 +257,6 @@ impl BrokerTool {
             Self::InterruptSession => "interrupt_session",
             Self::SettleSession => "settle_session",
             Self::UnsettleSession => "unsettle_session",
-            Self::BeginSession => "begin_session",
             Self::AnswerQuestionnaire => "answer_questionnaire",
             Self::ListWorkspaces => "list_workspaces",
             Self::SetWorkspaceDescription => "set_workspace_description",
@@ -296,7 +289,6 @@ impl BrokerTool {
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::BeginSession
             | Self::AnswerQuestionnaire
             | Self::ListWorkspaces
             | Self::MoveSession
@@ -315,11 +307,10 @@ impl BrokerTool {
     }
 
     /// Whether a call of the Tool is recorded by the row it opens or settles
-    /// in the caller's Transcript — a Subagent's, or the Subsession's row
-    /// beginning a Session stands as — so that no Provider records it as a
-    /// Tool Call besides.
+    /// in the caller's Transcript — a Subagent's — so that no Provider
+    /// records it as a Tool Call besides.
     pub(super) const fn is_recorded_by_its_row(self) -> bool {
-        self.affects_a_subagent_row() || matches!(self, Self::BeginSession)
+        self.affects_a_subagent_row()
     }
 
     pub(super) fn title(self) -> &'static str {
@@ -337,7 +328,6 @@ impl BrokerTool {
             Self::InterruptSession => "Interrupt Session",
             Self::SettleSession => "Settle Session",
             Self::UnsettleSession => "Unsettle Session",
-            Self::BeginSession => "Begin Session",
             Self::AnswerQuestionnaire => "Answer Questionnaire",
             Self::ListWorkspaces => "List Workspaces",
             Self::SetWorkspaceDescription => "Set Workspace Description",
@@ -375,7 +365,6 @@ impl BrokerTool {
             Self::InterruptSession => session_acts::INTERRUPT_SESSION_DESCRIPTION,
             Self::SettleSession => session_acts::SETTLE_SESSION_DESCRIPTION,
             Self::UnsettleSession => session_acts::UNSETTLE_SESSION_DESCRIPTION,
-            Self::BeginSession => session_beginning::DESCRIPTION,
             Self::AnswerQuestionnaire => session_acts::ANSWER_QUESTIONNAIRE_DESCRIPTION,
             Self::ListWorkspaces => match role {
                 BrokerRole::Sidekick => workspaces::LIST_WORKSPACES_DESCRIPTION,
@@ -512,7 +501,6 @@ impl BrokerTool {
             Self::InterruptSession | Self::SettleSession | Self::UnsettleSession => {
                 session_acts::session_schema()
             }
-            Self::BeginSession => session_beginning::input_schema(),
             Self::AnswerQuestionnaire => session_acts::answer_questionnaire_schema(),
             Self::ListWorkspaces => workspaces::list_workspaces_schema(role),
             Self::SetWorkspaceDescription => workspaces::set_workspace_description_schema(),
@@ -556,7 +544,6 @@ impl BrokerTool {
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::BeginSession
             | Self::ListWorkspaces
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
@@ -594,7 +581,6 @@ impl BrokerTool {
             | Self::InterruptSession
             | Self::SettleSession
             | Self::UnsettleSession
-            | Self::BeginSession
             | Self::AnswerQuestionnaire
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
@@ -927,7 +913,6 @@ impl BrokerTools {
             BrokerTool::InterruptSession => self.interrupt_session(call).await,
             BrokerTool::SettleSession => self.settle_session(tool, call, true).await,
             BrokerTool::UnsettleSession => self.settle_session(tool, call, false).await,
-            BrokerTool::BeginSession => self.begin_session(call).await,
             BrokerTool::AnswerQuestionnaire => self.answer_questionnaire(call).await,
             BrokerTool::ListWorkspaces => self.list_workspaces(&call).await,
             BrokerTool::SetWorkspaceDescription => self.set_workspace_description(&call).await,
@@ -1581,34 +1566,12 @@ fn worktree_name(name: &str) -> Result<String, ToolRefusal> {
     }
 }
 
-/// The Server an Agent is chosen on, as a refusal of the choice names it:
-/// this one, whose Providers `list_providers` gives, or a Remote, whose
-/// Providers only the refusal can name, `list_providers` saying nothing of
-/// them.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ChosenOn<'a> {
-    Here,
-    Remote(&'a str),
-}
-
 /// The Agent Selection a spawn asked for, checked against the Model Catalog
 /// as `list_providers` reads it: the Provider hosted, turned on, and usable
 /// now; the Model one it offers and will run; and each Model Option named one
 /// the Model has, set to a value it takes. Options left out take the Model's
 /// defaults. A refusal names what was wrong and what may be chosen instead.
 fn requested_selection(
-    catalog: &ModelCatalog,
-    provider: &str,
-    model: &str,
-    options: &Map<String, Value>,
-) -> Result<AgentSelection, ToolRefusal> {
-    requested_selection_on(ChosenOn::Here, catalog, provider, model, options)
-}
-
-/// [`requested_selection`] on the Server `on` names, whose Model Catalog is
-/// `catalog`.
-pub(super) fn requested_selection_on(
-    on: ChosenOn<'_>,
     catalog: &ModelCatalog,
     provider: &str,
     model: &str,
@@ -1625,29 +1588,17 @@ pub(super) fn requested_selection_on(
                 .iter()
                 .map(|hosted| hosted.provider.as_str()),
         );
-        return Err(ToolRefusal::new(match on {
-            ChosenOn::Here => format!(
-                "Shaman hosts no Provider `{provider}`; the Providers it hosts are {hosted}. Call \
-                 list_providers to see which may be chosen."
-            ),
-            ChosenOn::Remote(remote) => format!(
-                "The Remote `{remote}` hosts no Provider `{provider}`; the Providers it hosts \
-                 are {hosted}."
-            ),
-        }));
+        return Err(ToolRefusal::new(format!(
+            "Shaman hosts no Provider `{provider}`; the Providers it hosts are {hosted}. Call \
+             list_providers to see which may be chosen."
+        )));
     };
     let mut models = match choosable(hosted) {
         Choosable::Disabled => {
-            return Err(ToolRefusal::new(match on {
-                ChosenOn::Here => format!(
-                    "Provider `{provider}` is turned off in Shaman; ask the user to turn it back \
-                     on, or choose another Provider."
-                ),
-                ChosenOn::Remote(remote) => format!(
-                    "Provider `{provider}` is turned off on the Remote `{remote}`; ask the user \
-                     to turn it back on there, or choose another Provider."
-                ),
-            }));
+            return Err(ToolRefusal::new(format!(
+                "Provider `{provider}` is turned off in Shaman; ask the user to turn it back \
+                 on, or choose another Provider."
+            )));
         }
         Choosable::Unavailable { detail, fix, .. } => {
             return Err(ToolRefusal::new(format!(

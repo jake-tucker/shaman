@@ -17,8 +17,8 @@ use crate::{
         Activity, ActivityId, ActivityStatus, AgentId, AgentIdentity, AgentSelection,
         AttachmentBinding, Author, ContextBreakdown, Cost, CostBasis, FileChange, FileChangeDiffs,
         Message, MessageId, MessageRole, MessageStatus, ModelDescriptor, ModelId,
-        ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Outlook,
-        Prompt, PromptCache, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal,
+        ModelOptionChoiceId, ModelOptionId, ModelOptionSelection, ModelOptionValue, Prompt,
+        PromptCache, PromptDelivery, PromptId, PromptOrder, PromptStatus, PromptWithdrawal,
         ProviderId, Session, SessionId, SessionRevision, SessionStandingInputs, SessionSummary,
         SessionTimestamp, SkillId, SkillInvocation, TextSpan, TranscriptItem, Turn, TurnId,
         TurnStatus, UnreadableSessionSummary, Usage, Workspace, WorkspaceDescription, WorkspaceId,
@@ -27,11 +27,11 @@ use crate::{
 };
 
 use super::{
-    StorageError, StoredResumeState, StoredSidekickAct, StoredSubagentIdentity, StoredWorkspace,
+    StorageError, StoredResumeState, StoredSubagentIdentity, StoredWorkspace,
     UnreadableStoredSession, WorkspacePresentation, WorkspaceProvenance, activities,
     file_change_diffs, landing_agent_selection, messages, model_catalog, onboarded, prompts,
     provider_resume_states, provider_subagent_identities, session_context_breakdowns, sessions,
-    sidekick_acts, turns,
+    turns,
     unsaved::{SessionRows, UnsavedRows},
     workspaces,
 };
@@ -244,69 +244,6 @@ impl WorkspaceRow {
 /// presents it — as its column spells it.
 pub(super) fn json_column(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("a Registry entry's facts always serialize")
-}
-
-/// One Sidekick's latest act on one Session, as the `sidekick_acts` table
-/// keeps it. The Session acted on is named with its Origin, which is empty
-/// for a Session of this Server and otherwise the name of the Remote it
-/// lives on.
-#[derive(Insertable, Queryable, Selectable)]
-#[diesel(table_name = sidekick_acts)]
-pub(super) struct SidekickActRow {
-    sidekick_session_id: String,
-    origin: String,
-    session_id: String,
-    acted_at: i64,
-    began: bool,
-    resolved: bool,
-    confirmed: bool,
-    pairing: String,
-    beginning: Option<String>,
-    evidence: String,
-}
-
-impl SidekickActRow {
-    /// The Origin a Session of this Server is kept under.
-    pub(super) const THIS_SERVER: &'static str = "";
-
-    pub(super) fn from_stored(act: &StoredSidekickAct) -> Self {
-        Self {
-            sidekick_session_id: act.sidekick.to_string(),
-            origin: act
-                .origin
-                .remote_name()
-                .unwrap_or(Self::THIS_SERVER)
-                .to_owned(),
-            session_id: act.session_id.to_string(),
-            acted_at: i64::try_from(act.acted_at.0).unwrap_or(i64::MAX),
-            began: act.began,
-            resolved: act.resolved,
-            confirmed: act.confirmed,
-            pairing: act.pairing.clone(),
-            beginning: act.beginning.clone(),
-            evidence: act.evidence.clone(),
-        }
-    }
-
-    /// The act as the Session store holds it, or nothing for a row whose
-    /// identities no longer decode.
-    pub(super) fn into_stored(self) -> Option<StoredSidekickAct> {
-        Some(StoredSidekickAct {
-            sidekick: SessionId::from_uuid(Uuid::parse_str(&self.sidekick_session_id).ok()?),
-            origin: match self.origin.as_str() {
-                Self::THIS_SERVER => Outlook::Local,
-                remote => Outlook::Remote(remote.to_owned()),
-            },
-            session_id: SessionId::from_uuid(Uuid::parse_str(&self.session_id).ok()?),
-            acted_at: SessionTimestamp(u64::try_from(self.acted_at).unwrap_or(0)),
-            began: self.began,
-            resolved: self.resolved,
-            confirmed: self.confirmed,
-            pairing: self.pairing,
-            beginning: self.beginning,
-            evidence: self.evidence,
-        })
-    }
 }
 
 #[derive(AsChangeset, Insertable, Queryable, Selectable)]

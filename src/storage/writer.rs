@@ -46,7 +46,7 @@ use crate::{
 
 use super::{
     Landing, LocationLanding, SessionSave, StorageError, StorageRepository, StoredResumeState,
-    StoredSidekickAct, WorkspacePresentation, WorkspaceProvenance, WorkspaceWrite,
+    WorkspacePresentation, WorkspaceProvenance, WorkspaceWrite,
 };
 
 /// How long the writer waits without a command before an idle tick, and how
@@ -200,21 +200,6 @@ enum WriterCommand {
         session_id: SessionId,
         breakdown: Option<crate::protocol::ContextBreakdown>,
     },
-    /// A Sidekick's latest act on a Session that no change to that Session
-    /// carries — every act on a Remote's Session among them.
-    RecordSidekickAct(StoredSidekickAct),
-    /// Every Sidekick's act on a Remote's Session found deleted there — or
-    /// the one Sidekick's alone, where it names one.
-    ForgetRemoteSidekickActs {
-        sidekick: Option<SessionId>,
-        remote: String,
-        session_id: SessionId,
-    },
-    /// Re-keys every Sidekick act on `from` to `to` when a Remote is renamed.
-    RenameRemoteSidekickActs {
-        from: String,
-        to: String,
-    },
     Shutdown,
 }
 
@@ -272,10 +257,6 @@ struct Writer {
     /// at the next save taken of it. A save of one taken before then builds
     /// on what storage does not hold, and is let go.
     rewrite: HashSet<SessionId>,
-    /// The acts kept until each is written, however often writing one
-    /// fails: those no change to their Session carried, and those whose
-    /// Sidekick's Session storage held no row of when their save landed.
-    unwritten_acts: Vec<StoredSidekickAct>,
     refusal: Refusal,
     /// How long the writer waits without a command before an idle tick, and
     /// how long nothing held must have moved for that tick to take saves.
@@ -304,7 +285,6 @@ impl StorageWriter {
             held: Vec::new(),
             pending: VecDeque::new(),
             rewrite: HashSet::new(),
-            unwritten_acts: Vec::new(),
             worked: false,
         };
         let task = thread::spawn(move || {
@@ -395,10 +375,6 @@ impl Writer {
                     }
                     repository.delete_session(session_id)?;
                     self.rewrite.remove(&session_id);
-                    // An act naming the Session either way has nothing left
-                    // to stand for.
-                    self.unwritten_acts
-                        .retain(|act| act.sidekick != session_id && act.session_id != session_id);
                     Ok(Deletion::Deleted)
                 });
                 let _ = durability.send(result.map_err(|error| error.to_string()));
@@ -562,47 +538,6 @@ impl Writer {
                     );
                 }
             }
-            // Kept until it is written: it is tried at once, and again at
-            // every idle flush until it lands.
-            WriterCommand::RecordSidekickAct(act) => {
-                self.unwritten_acts.push(act);
-                self.write_unwritten_acts();
-            }
-            // An act on it still waiting to be written goes with it, so it is
-            // not written after it was forgotten.
-            WriterCommand::ForgetRemoteSidekickActs {
-                sidekick,
-                remote,
-                session_id,
-            } => {
-                self.unwritten_acts.retain(|act| {
-                    act.origin.remote_name() != Some(remote.as_str())
-                        || act.session_id != session_id
-                        || sidekick.is_some_and(|sidekick| act.sidekick != sidekick)
-                });
-                if let Err(error) =
-                    repository.forget_remote_sidekick_acts(sidekick, &remote, session_id)
-                {
-                    tracing::warn!(
-                        %session_id,
-                        "the acts on a Remote's Session found deleted were not forgotten: {error}"
-                    );
-                }
-            }
-            WriterCommand::RenameRemoteSidekickActs { from, to } => {
-                for act in &mut self.unwritten_acts {
-                    if act.origin.remote_name() == Some(from.as_str()) {
-                        act.origin = crate::protocol::Outlook::Remote(to.clone());
-                    }
-                }
-                if let Err(error) = repository.rename_remote_sidekick_acts(&from, &to) {
-                    tracing::warn!(
-                        %from,
-                        %to,
-                        "the acts on a renamed Remote were not re-keyed in storage: {error}"
-                    );
-                }
-            }
             WriterCommand::Shutdown => return ControlFlow::Break(()),
         }
         ControlFlow::Continue(())
@@ -616,9 +551,7 @@ impl Writer {
             if save.is_whole() {
                 self.rewrite.remove(&save.session_id());
             }
-            if self.rewrite.contains(&save.session_id()) {
-                self.unwritten_acts.extend(save.into_acts());
-            } else {
+            if !self.rewrite.contains(&save.session_id()) {
                 self.pending.push_back(save);
             }
         }
@@ -639,9 +572,8 @@ impl Writer {
         let mut connection = self.repository.save_connection()?;
         while let Some(save) = self.pending.front() {
             match self.repository.land_save(&mut connection, save) {
-                Landing::Landed(kept_back) => {
-                    let save = self.pending.pop_front().expect("a save was landed");
-                    self.landed_acts(save.into_acts(), kept_back);
+                Landing::Landed => {
+                    self.pending.pop_front().expect("a save was landed");
                     self.worked = true;
                 }
                 Landing::OutOfStep(found) => {
@@ -652,32 +584,12 @@ impl Writer {
                          next save: {found}"
                     );
                     self.rewrite.insert(session_id);
-                    let (gone, kept) = std::mem::take(&mut self.pending)
-                        .into_iter()
-                        .partition::<Vec<_>, _>(|save| save.session_id() == session_id);
-                    self.pending = kept.into();
-                    self.unwritten_acts
-                        .extend(gone.into_iter().flat_map(SessionSave::into_acts));
+                    self.pending.retain(|save| save.session_id() != session_id);
                 }
                 Landing::Refused(error) => return Err(error),
             }
         }
         Ok(())
-    }
-
-    /// Notes the acts a landed save carried: those it kept back wait to be
-    /// written, and an older act waiting on the same Session than one that
-    /// landed is let go, so it never writes over the later one.
-    fn landed_acts(&mut self, carried: Vec<StoredSidekickAct>, kept_back: Vec<StoredSidekickAct>) {
-        for act in carried.iter().filter(|act| !kept_back.contains(act)) {
-            self.unwritten_acts.retain(|waiting| {
-                waiting.sidekick != act.sidekick
-                    || waiting.origin != act.origin
-                    || waiting.session_id != act.session_id
-                    || waiting.acted_at > act.acted_at
-            });
-        }
-        self.unwritten_acts.extend(kept_back);
     }
 
     /// Takes the saves the held Sessions owe, once nothing has moved for
@@ -714,16 +626,14 @@ impl Writer {
         }
     }
 
-    /// An idle tick: what the held Sessions owe lands, then the acts waiting
-    /// to be written, then — once every Session has landed its joins —
-    /// orphaned Attachments are swept.
+    /// An idle tick: what the held Sessions owe lands, then — once every
+    /// Session has landed its joins — orphaned Attachments are swept.
     fn idle(&mut self) {
         if self.refusal.holds_idle_flush() {
             return;
         }
         let taken = self.take_held(Some(self.idle_flush_delay));
         let landed = self.land();
-        self.write_unwritten_acts();
         // Every Session held has landed its joins, so an Attachment none is
         // joined to is bound by no stored Prompt or Message. A Session that
         // could not be encoded, or that storage was found out of step with
@@ -741,14 +651,14 @@ impl Writer {
         }
     }
 
-    /// Lands everything the held Sessions owe, and every act waiting, before
-    /// the writer stops. The store's lock may be held by a caller waiting on
-    /// the writer for a command it has yet to read, so the writer reads on
-    /// while it waits for the lock rather than wait on it. A Session storage
-    /// is found out of step with on the way is taken again whole, until none
-    /// is left to be. Nothing is left to try a refused save again, so one
-    /// still refused here — or a Session that could not be encoded, or one
-    /// still owed whole — is the writer's own failure.
+    /// Lands everything the held Sessions owe before the writer stops. The
+    /// store's lock may be held by a caller waiting on the writer for a command
+    /// it has yet to read, so the writer reads on while it waits for the lock
+    /// rather than wait on it. A Session storage is found out of step with on
+    /// the way is taken again whole, until none is left to be. Nothing is left
+    /// to try a refused save again, so one still refused here — or a Session
+    /// that could not be encoded, or one still owed whole — is the writer's own
+    /// failure.
     fn stop(&mut self, receiver: &std_mpsc::Receiver<WriterCommand>) -> Result<(), StorageError> {
         // Told before the last take, which waits for the store's lock, so a
         // commit either lands before that take or is refused.
@@ -780,7 +690,6 @@ impl Writer {
                 break;
             }
         }
-        self.write_unwritten_acts();
         if let Some(session_id) = self.rewrite.iter().next() {
             return Err(StorageError::Write {
                 session_id: *session_id,
@@ -793,23 +702,6 @@ impl Writer {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-
-    /// Writes every act waiting whose Sidekick's Session storage holds,
-    /// keeping each whose write fails, or whose Sidekick's Session has yet to
-    /// land, for the next attempt rather than losing it.
-    fn write_unwritten_acts(&mut self) {
-        let repository = &self.repository;
-        self.unwritten_acts
-            .retain(|act| match repository.record_sidekick_act(act) {
-                Ok(written) => !written,
-                Err(error) => {
-                    tracing::warn!(
-                        "a Sidekick's act is not written yet, and will be tried again: {error}"
-                    );
-                    true
-                }
-            });
     }
 }
 
@@ -844,11 +736,11 @@ impl StorageSink {
         })
     }
 
-    /// Stores a Session whole, as creating it does, with `acts`, the acts of
-    /// Sidekicks its creation follows, without a store to hold it.
+    /// Stores a Session whole, as creating it does, without a store to hold
+    /// it.
     #[cfg(test)]
-    pub(crate) fn created(&self, persisted: super::PersistedSession, acts: Vec<StoredSidekickAct>) {
-        let save = super::Unsaved::created(acts)
+    pub(crate) fn created(&self, persisted: super::PersistedSession) {
+        let save = super::Unsaved::created()
             .take(super::SessionRows {
                 summary: &persisted.summary,
                 snapshot: &persisted.snapshot,
@@ -1017,47 +909,6 @@ impl StorageSink {
         let _ = self
             .commands
             .send(WriterCommand::ForgetWorkspace(workspace_id));
-    }
-
-    /// Records a Sidekick's latest act on a Session that no change to the
-    /// Session carries, off the Session store's own path: the act already
-    /// stands in memory by the time this fires, and the writer keeps trying
-    /// until it is written.
-    pub(crate) fn record_sidekick_act(&self, act: StoredSidekickAct) {
-        let _ = self.commands.send(WriterCommand::RecordSidekickAct(act));
-    }
-
-    /// Forgets every Sidekick's act on the Session `session_id` of the
-    /// Remote `remote`, which the Remote no longer holds.
-    pub(crate) fn forget_remote_sidekick_acts(&self, remote: String, session_id: SessionId) {
-        let _ = self.commands.send(WriterCommand::ForgetRemoteSidekickActs {
-            sidekick: None,
-            remote,
-            session_id,
-        });
-    }
-
-    /// Forgets the act of the Sidekick of `sidekick` alone on the Session
-    /// `session_id` of the Remote `remote`.
-    pub(crate) fn forget_sidekick_act(
-        &self,
-        sidekick: SessionId,
-        remote: String,
-        session_id: SessionId,
-    ) {
-        let _ = self.commands.send(WriterCommand::ForgetRemoteSidekickActs {
-            sidekick: Some(sidekick),
-            remote,
-            session_id,
-        });
-    }
-
-    /// Re-keys every stored Sidekick act on `from` to `to` when a Remote is
-    /// renamed.
-    pub(crate) fn rename_remote_sidekick_acts(&self, from: String, to: String) {
-        let _ = self
-            .commands
-            .send(WriterCommand::RenameRemoteSidekickActs { from, to });
     }
 
     /// Saves a Session's Resume State after `save`, what the Session owed
@@ -1537,7 +1388,7 @@ mod tests {
     ) -> PersistedSession {
         let session_id = persisted.snapshot.session.id;
         let (writer, sink) = StorageWriter::spawn(repository.clone());
-        sink.created(persisted, Vec::new());
+        sink.created(persisted);
         writer.shutdown().await.unwrap();
         repository.session(session_id).await.unwrap().unwrap()
     }

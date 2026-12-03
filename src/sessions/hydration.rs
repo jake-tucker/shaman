@@ -37,20 +37,6 @@ impl SessionStore {
     /// it held. An access to a tree already held marks it used, so it is not
     /// evicted from under the access that just entered.
     pub(crate) async fn hydrate(&self, session_id: SessionId) -> Result<(), StorageError> {
-        // A Sidekick's Session read back has its rows put right against the
-        // Subsessions it began, which may have moved on without it — once the
-        // tree is installed and its admission released, since that can read a
-        // Subsession back too.
-        for top_level in self.hydrate_tree(session_id).await? {
-            self.reconcile_subsession_rows(top_level).await;
-        }
-        Ok(())
-    }
-
-    /// Reads the tree `session_id` belongs to back from storage and installs
-    /// it, answering the top-level Sessions it installed: none where the tree
-    /// was held already.
-    async fn hydrate_tree(&self, session_id: SessionId) -> Result<Vec<SessionId>, StorageError> {
         // Active trees need no admission gate and never wait behind another
         // tree's first read. Recheck after the gate to coalesce waiting readers.
         {
@@ -60,7 +46,7 @@ impl SessionStore {
                 .expect("Session store lock is not poisoned");
             if !state.is_deferred(session_id) {
                 state.mark_used(session_id);
-                return Ok(Vec::new());
+                return Ok(());
             }
         }
         let _admission = self.hydration.lock().await;
@@ -70,10 +56,10 @@ impl SessionStore {
                 .lock()
                 .expect("Session store lock is not poisoned");
             if !state.is_deferred(session_id) {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let Some(deferred) = &state.deferred else {
-                return Ok(Vec::new());
+                return Ok(());
             };
             let mut root = session_id;
             let mut visited = std::collections::HashSet::new();
@@ -116,7 +102,7 @@ impl SessionStore {
             if let Err(error) = &loaded
                 && !matches!(error, StorageError::InvalidSession { .. })
             {
-                return loaded.map(|_| Vec::new());
+                return loaded.map(drop);
             }
             histories.push((id, loaded));
         }
@@ -235,15 +221,7 @@ impl SessionStore {
         // Nor is what is pending of a scheduled Compaction, which is judged
         // again from the penalty just forecast, in place, as it is.
         state.derive_pending_compactions_in_place(&hydrated);
-        Ok(hydrated
-            .into_iter()
-            .filter(|id| {
-                state
-                    .sessions
-                    .get(id)
-                    .is_some_and(|record| !record.snapshot.session.is_subagent())
-            })
-            .collect())
+        Ok(())
     }
 
     /// Prompt IDs are globally unique, including Prompts in deferred Sessions.

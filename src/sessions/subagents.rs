@@ -627,7 +627,7 @@ impl SessionStoreState {
                 moved_from: None,
                 // Storage has never held it, so its first save writes it
                 // whole, with what its spawn fixed about it.
-                unsaved: crate::storage::Unsaved::created(Vec::new()),
+                unsaved: crate::storage::Unsaved::created(),
                 used_at: std::time::Instant::now(),
                 sidekick_work: Default::default(),
                 sidekick_prompts: Vec::new(),

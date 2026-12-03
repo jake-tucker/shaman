@@ -927,9 +927,9 @@ async fn a_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_parent() {
     server.shutdown().await.expect("shut down server");
 }
 
-/// A Sidekick Report reaches a Sidekick on Codex as a Subagent Report does: the Session it began
-/// settling wakes the idle Sidekick with a `turn/start` on its thread whose whole input is the
-/// Report as Shaman words it.
+/// A Sidekick Report reaches a Sidekick on Codex as a Subagent Report does: the Turn its Prompt
+/// began settling wakes the idle Sidekick with a `turn/start` on its thread whose whole input is
+/// the Report as Shaman words it.
 #[tokio::test]
 async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_sidekick() {
     let codex = ScriptedCodex::new_multiprocess(ANSWERING_EVERY_TURN);
@@ -991,26 +991,46 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
     );
     sidekick.initialize().await;
 
-    // The idle Sidekick's Agent begins a Session, whose own app-server answers and settles.
-    let begun = sidekick
+    // The user begins a Session, which answers and settles.
+    let prompted_id = client
+        .create_session(CreateSessionRequest {
+            session_id: None,
+            preparation_id: None,
+            agent_selection: None,
+            execution_directory: shaman::protocol::ExecutionDirectory {
+                path: workspace.path().to_owned(),
+            },
+            prompt: InitialPrompt {
+                id: PromptId::new(),
+                text: "Look over the auth suite".to_owned(),
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+            },
+            approval_posture: None,
+        })
+        .await
+        .expect("create the user's Session")
+        .session
+        .id;
+    turn_settles(&client, prompted_id, 0).await;
+    // The idle Sidekick's Agent sends it a Prompt, whose Turn answers and settles.
+    let sent = sidekick
         .call_tool(
-            "begin_session",
-            json!({ "directory": workspace.path(), "prompt": "Fix the flaky login test." }),
+            "send_prompt",
+            json!({ "session_id": prompted_id, "prompt": "Fix the flaky login test." }),
         )
         .await;
-    let begun_id = begun["structuredContent"]["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("begin_session names the Session: {begun}"))
-        .to_owned();
+    assert_ne!(sent["isError"], json!(true), "send_prompt answers: {sent}");
+    turn_settles(&client, prompted_id, 1).await;
 
-    // Its Report wakes the Sidekick into a Continuation — its third Turn, after its first and
-    // the Continuation that holds the Subsession's row — which the Sidekick's app-server completes.
-    turn_settles(&client, sidekick_id, 2).await;
+    // Its Report wakes the Sidekick into a Continuation, its second Turn, which the Sidekick's
+    // app-server completes.
+    turn_settles(&client, sidekick_id, 1).await;
     let woken = client
         .read_session(sidekick_id)
         .await
         .expect("read Session");
-    assert_eq!(woken.turns[2].prompt_id, None, "a Continuation");
+    assert_eq!(woken.turns[1].prompt_id, None, "a Continuation");
     let reporting = codex
         .requests()
         .into_iter()
@@ -1037,11 +1057,11 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
     let report = input[0]["text"].as_str().expect("the Report's text");
     let (_, told) = report
         .split_once("\" you set to work")
-        .unwrap_or_else(|| panic!("the Report names the Session it began: {report}"));
+        .unwrap_or_else(|| panic!("the Report names the Session it was told of: {report}"));
     assert_eq!(
         untimed_sidekick_report(told),
         format!(
-            " has settled its Turn, which completed. Its session_id is {begun_id}, which \
+            " has settled its Turn, which completed. Its session_id is {prompted_id}, which \
              read_session takes.\n\nIts Agent's final Message:\n\nDone."
         ),
         "as Shaman words it"
@@ -1715,20 +1735,17 @@ async fn the_brokers_reading_calls_are_tool_calls_and_its_subagent_calls_make_no
 }
 
 /// Two calls of `answer_questionnaire` as Codex reports an MCP tool call, each carrying a secret
-/// Answer in the arguments its start and its completion both give, and one of `begin_session`.
+/// Answer in the arguments its start and its completion both give.
 const ANSWERING_TURN: &str = r#"      printf '%s\n' '{"method":"item/started","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"mcpToolCall","id":"call-answer","server":"shaman","tool":"answer_questionnaire","status":"inProgress","arguments":{"session_id":"0198b27e-3a01-7c4c-a83b-a83a4787453f","questionnaire_id":"0198b27e-4b02-7c4c-a83b-a83a4787453f","answers":[{"text":"tok-5ecret-1234"},{"choices":["eu"]}]},"result":null,"error":null,"durationMs":null}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"mcpToolCall","id":"call-answer","server":"shaman","tool":"answer_questionnaire","status":"completed","arguments":{"session_id":"0198b27e-3a01-7c4c-a83b-a83a4787453f","questionnaire_id":"0198b27e-4b02-7c4c-a83b-a83a4787453f","answers":[{"text":"tok-5ecret-1234"},{"choices":["eu"]}]},"result":{"content":[{"type":"text","text":"answered"}],"structuredContent":null},"error":null,"durationMs":4}}}'
       printf '%s\n' '{"method":"item/completed","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"mcpToolCall","id":"call-unseen","server":"shaman","tool":"answer_questionnaire","status":"failed","arguments":{"session_id":"0198b27e-3a01-7c4c-a83b-a83a4787453f","questionnaire_id":"0198b27e-4b02-7c4c-a83b-a83a4787453f","answers":[{"choices":"tok-5ecret-1234"}]},"result":null,"error":{"message":"refused"},"durationMs":2}}}'
-      printf '%s\n' '{"method":"item/started","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"mcpToolCall","id":"call-begin","server":"shaman","tool":"begin_session","status":"inProgress","arguments":{"directory":"/work","prompt":"Tidy the docs."},"result":null,"error":null,"durationMs":null}}}'
-      printf '%s\n' '{"method":"item/completed","params":{"threadId":"native-thread","turnId":"native-turn","item":{"type":"mcpToolCall","id":"call-begin","server":"shaman","tool":"begin_session","status":"completed","arguments":{"directory":"/work","prompt":"Tidy the docs."},"result":{"content":[{"type":"text","text":"begun"}],"structuredContent":null},"error":null,"durationMs":3}}}'
       printf '%s\n' '{"method":"turn/completed","params":{"threadId":"native-thread","turn":{"id":"native-turn","status":"completed","items":[]}}}'
 "#;
 
 /// A call answering a Questionnaire is a Tool Call like any other Broker call that reads, but what
 /// its Answers said — one of them secret, for all a Transcript can tell — stands nowhere in it:
 /// it records which Session and Questionnaire the call named and how many Answers it gave, as
-/// Codex opens it and as Codex reports one it never opened. A call beginning a Session beside
-/// them is its row's to record, and no Tool Call.
+/// Codex opens it and as Codex reports one it never opened.
 #[tokio::test]
 async fn a_calls_answers_stand_nowhere_in_the_tool_call_it_is_recorded_as() {
     let codex = conversation_codex(ANSWERING_TURN);

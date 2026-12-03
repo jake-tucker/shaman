@@ -138,12 +138,7 @@ fn worktree_refusal(name: &str, refusal: SubagentWorktreeRefusal) -> ToolRefusal
         SubagentWorktreeRefusal::CallerNotFound => format!(
             "Shaman holds your Session no longer, so no Worktree `{name}` was made. {NOT_SPAWNED}"
         ),
-        SubagentWorktreeRefusal::Sidekick => format!(
-            "{} To have work done in a new Worktree of a Repository, begin a Session there with \
-             begin_session and \"new_worktree\": true. {NOT_SPAWNED}",
-            in_the_sidekick_workspace(name)
-        ),
-        SubagentWorktreeRefusal::SidekicksSubagent => {
+        SubagentWorktreeRefusal::Sidekick | SubagentWorktreeRefusal::SidekicksSubagent => {
             format!("{} {NOT_SPAWNED}", in_the_sidekick_workspace(name))
         }
         SubagentWorktreeRefusal::OutsideRepository { directory } => format!(
@@ -236,10 +231,7 @@ mod tests {
             ),
             (
                 SubagentWorktreeRefusal::Sidekick,
-                vec![
-                    "Sidekick Workspace",
-                    "begin_session and \"new_worktree\": true",
-                ],
+                vec!["Sidekick Workspace"],
             ),
             (
                 SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::NotAWorktree {
@@ -285,12 +277,6 @@ mod tests {
             }
             assert!(refused.ends_with("Nothing was spawned."), "{refused}");
         }
-        assert!(
-            !worktree_refusal("impl-936", SubagentWorktreeRefusal::SidekicksSubagent)
-                .to_string()
-                .contains("begin_session"),
-            "a Sidekick's Subagent is offered no begin_session"
-        );
         assert!(
             worktree_refusal(
                 "impl-936",

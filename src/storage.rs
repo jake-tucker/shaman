@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     model_catalog::RememberedProviderCatalog,
     protocol::{
-        AgentSelection, CheckoutAssociation, ExecutionDirectory, Outlook, PromptId, ProviderId,
+        AgentSelection, CheckoutAssociation, ExecutionDirectory, PromptId, ProviderId,
         RepositoryLocation, SessionId, SessionSnapshot, SessionSummary, SessionTimestamp,
         TranscriptItem, UnreadableSessionSummary, Workspace, WorkspaceDescription, WorkspaceId,
     },
@@ -49,7 +49,7 @@ pub(crate) use writer::{
 use rows::{
     ActivityRow, ContextBreakdownRow, FileChangeDiffsRow, LandingAgentSelectionRow, MessageRow,
     ModelCatalogRow, MovedPayload, OnboardedRow, PromptRow, ProviderResumeStateRow,
-    ProviderSubagentIdentityRow, SessionRow, SidekickActRow, StoredRows, TurnRow, WorkspaceRow,
+    ProviderSubagentIdentityRow, SessionRow, StoredRows, TurnRow, WorkspaceRow,
 };
 
 const DATABASE_FILE: &str = "shaman.db";
@@ -406,38 +406,6 @@ pub(crate) enum WorkspaceProvenance {
     Discovered { root: String },
 }
 
-/// One act of a Sidekick on a Session, as the `sidekick_acts` table keeps it:
-/// the Sidekick's Session, the Session it acted on — on this Server or on the
-/// Remote `origin` names, since only this Server knows both ends — and the
-/// moment of its latest act on that Session.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StoredSidekickAct {
-    pub(crate) sidekick: SessionId,
-    pub(crate) origin: Outlook,
-    pub(crate) session_id: SessionId,
-    pub(crate) acted_at: SessionTimestamp,
-    /// Whether the Sidekick began the Session, where it lives on a Remote: a
-    /// Subsession there. Once so, always so.
-    pub(crate) began: bool,
-    /// Whether the Session is known to head its own tree, where it lives on a
-    /// Remote: false for an act on a Session the Remote did not yet say was
-    /// no Subagent's.
-    pub(crate) resolved: bool,
-    /// Whether the act is known to have been done, where the Session lives
-    /// on a Remote: false for one whose answer never came back whole. Once
-    /// so, always so.
-    pub(crate) confirmed: bool,
-    /// The key fingerprint of the Pairing the act was carried through, where
-    /// the Session lives on a Remote; empty for one of this Server's own.
-    pub(crate) pairing: String,
-    /// What a beginning on a Remote not yet confirmed asks for, as JSON, so
-    /// asking again is the same request.
-    pub(crate) beginning: Option<String>,
-    /// What a read of a Remote must find to confirm an act there not yet
-    /// confirmed, as JSON: the Session standing, or what the act left there.
-    pub(crate) evidence: String,
-}
-
 pub(crate) struct StoredResumeState {
     pub(crate) session_id: SessionId,
     pub(crate) provider: ProviderId,
@@ -495,7 +463,6 @@ pub(crate) enum StorageError {
     WriteWorkspaceDescription(String),
     WriteWorkspaceEntry(String),
     WriteAttachment(String),
-    WriteSidekickAct(String),
     WriteMemory(String),
     WriteErrand(String),
     BlockingTask {
@@ -558,9 +525,6 @@ impl fmt::Display for StorageError {
                 write!(formatter, "save a Workspace Registry entry: {message}")
             }
             Self::WriteAttachment(message) => write!(formatter, "save an Attachment: {message}"),
-            Self::WriteSidekickAct(message) => {
-                write!(formatter, "save a Sidekick's act on a Session: {message}")
-            }
             Self::WriteMemory(message) => write!(formatter, "save a Memory: {message}"),
             Self::WriteErrand(message) => write!(formatter, "record an Errand: {message}"),
             Self::BlockingTask { operation, message } => write!(
@@ -807,27 +771,6 @@ impl StorageRepository {
         .await
     }
 
-    /// Every act of a Sidekick on a Session — this Server's or a Remote's —
-    /// the `sidekick_acts` table keeps, each the latest on its Session. A row
-    /// that no longer decodes is left out rather than failing startup: it
-    /// costs only its entry beneath the Sidekick's Session, until the
-    /// Sidekick acts on that Session again.
-    pub(crate) async fn sidekick_acts(&self) -> Result<Vec<StoredSidekickAct>, StorageError> {
-        let database_path = self.database_path.as_ref().clone();
-        on_blocking_task("reading Sidekicks' acts", move || {
-            let mut connection = connect(&database_path)?;
-            let rows = sidekick_acts::table
-                .select(SidekickActRow::as_select())
-                .load::<SidekickActRow>(&mut connection)
-                .map_err(|error| StorageError::Read(error.to_string()))?;
-            Ok(rows
-                .into_iter()
-                .filter_map(SidekickActRow::into_stored)
-                .collect())
-        })
-        .await
-    }
-
     /// The rows recording the Subagents each of `session_ids` spawned, in the
     /// order its Transcript holds them, read alone: nothing else of a
     /// Session's history is read, so a tree can be drawn from Sessions whose
@@ -869,77 +812,6 @@ impl StorageRepository {
             Ok(spawned)
         })
         .await
-    }
-
-    /// Records a Sidekick's latest act on a Session on its own, where no
-    /// change to that Session carries it, answering whether it was: one
-    /// whose Sidekick's Session storage holds no row of yet waits for that
-    /// Session's first save.
-    fn record_sidekick_act(&self, act: &StoredSidekickAct) -> Result<bool, StorageError> {
-        let mut connection = connect(&self.database_path)?;
-        if !holds_session(&mut connection, act.sidekick)
-            .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))?
-        {
-            return Ok(false);
-        }
-        upsert_sidekick_act(&mut connection, &SidekickActRow::from_stored(act))
-            .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))?;
-        Ok(true)
-    }
-
-    /// Forgets every Sidekick's act on the Session `session_id` of the Remote
-    /// `remote`, found deleted there — or the act of the Sidekick of
-    /// `sidekick` alone, where it names one.
-    fn forget_remote_sidekick_acts(
-        &self,
-        sidekick: Option<SessionId>,
-        remote: &str,
-        session_id: SessionId,
-    ) -> Result<(), StorageError> {
-        let mut connection = connect(&self.database_path)?;
-        let acts = sidekick_acts::table
-            .filter(sidekick_acts::origin.eq(remote))
-            .filter(sidekick_acts::session_id.eq(session_id.to_string()));
-        match sidekick {
-            Some(sidekick) => diesel::delete(
-                acts.filter(sidekick_acts::sidekick_session_id.eq(sidekick.to_string())),
-            )
-            .execute(&mut connection),
-            None => diesel::delete(acts).execute(&mut connection),
-        }
-        .map(|_| ())
-        .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))
-    }
-
-    /// Re-keys every stored Sidekick act on `from` to `to` when a Remote is
-    /// renamed. Any stale act already stored under `to` for the same
-    /// `(sidekick, session_id)` is replaced by the renamed Remote's act.
-    fn rename_remote_sidekick_acts(&self, from: &str, to: &str) -> Result<(), StorageError> {
-        let mut connection = connect(&self.database_path)?;
-        connection
-            .immediate_transaction::<(), diesel::result::Error, _>(|connection| {
-                let moving: Vec<(String, String)> = sidekick_acts::table
-                    .filter(sidekick_acts::origin.eq(from))
-                    .select((
-                        sidekick_acts::sidekick_session_id,
-                        sidekick_acts::session_id,
-                    ))
-                    .load(connection)?;
-                for (sidekick_id, session_id) in moving {
-                    diesel::delete(
-                        sidekick_acts::table
-                            .filter(sidekick_acts::sidekick_session_id.eq(&sidekick_id))
-                            .filter(sidekick_acts::origin.eq(to))
-                            .filter(sidekick_acts::session_id.eq(&session_id)),
-                    )
-                    .execute(connection)?;
-                }
-                diesel::update(sidekick_acts::table.filter(sidekick_acts::origin.eq(from)))
-                    .set(sidekick_acts::origin.eq(to))
-                    .execute(connection)?;
-                Ok(())
-            })
-            .map_err(|error| StorageError::WriteSidekickAct(error.to_string()))
     }
 
     fn save_model_catalog(
@@ -1113,22 +985,18 @@ impl StorageRepository {
         connect(&self.database_path)
     }
 
-    /// Lands one Session's save in a transaction of its own, with the acts
-    /// of Sidekicks the change it records follows.
+    /// Lands one Session's save in a transaction of its own.
     ///
     /// A save that builds on what storage holds finds storage out of step
     /// with the Session where it holds no row the Session's last save wrote,
     /// or already holds one it never did; what storage holds of it can no
     /// longer be built on, and the Session is to be written whole instead.
     fn land_save(&self, connection: &mut SqliteConnection, save: &SessionSave) -> Landing {
-        match save_rows(connection, &save.rows, &save.acts) {
-            Ok(kept_back) => Landing::Landed({
+        match save_rows(connection, &save.rows) {
+            Ok(()) => {
                 save.landed.mark();
-                kept_back
-                    .into_iter()
-                    .map(|index| save.acts[index].clone())
-                    .collect()
-            }),
+                Landing::Landed
+            }
             Err(SaveRefusal::OutOfStep(found)) => Landing::OutOfStep(found),
             Err(SaveRefusal::Refused(error)) => Landing::Refused(error),
         }
@@ -1186,14 +1054,6 @@ impl StorageRepository {
         let referenced_before = self.grace_cutoff();
         in_transaction(&mut connection, |connection| {
             let joined = attachment_table::session_attachment_ids(connection, &id)?;
-            // A Sidekick's own acts go with its Session's row; any
-            // Sidekick's act on this Session goes here.
-            diesel::delete(
-                sidekick_acts::table
-                    .filter(sidekick_acts::origin.eq(SidekickActRow::THIS_SERVER))
-                    .filter(sidekick_acts::session_id.eq(&id)),
-            )
-            .execute(connection)?;
             diesel::delete(sessions::table.filter(sessions::id.eq(&id))).execute(connection)?;
             attachment_table::delete_unjoined_attachments(connection, &joined, referenced_before)
         })
@@ -1545,12 +1405,11 @@ fn load_session(
 }
 
 /// One Session's save, encoded where the Session's history is held and
-/// handed to the writer to land: the rows storage lacks of it, and the acts
-/// of Sidekicks the changes it records follow. It owns what it encoded, so
-/// nothing of the Session is borrowed, or held, while storage takes it.
+/// handed to the writer to land: the rows storage lacks of it. It owns what
+/// it encoded, so nothing of the Session is borrowed, or held, while storage
+/// takes it.
 pub(crate) struct SessionSave {
     rows: StoredRows,
-    acts: Vec<StoredSidekickAct>,
     /// Set once storage has taken the save.
     landed: SaveLanded,
 }
@@ -1574,18 +1433,12 @@ impl SessionSave {
     fn is_whole(&self) -> bool {
         self.rows.whole
     }
-
-    /// The acts the save carries, for a save that will never land.
-    fn into_acts(self) -> Vec<StoredSidekickAct> {
-        self.acts
-    }
 }
 
 /// How one Session's save went.
 enum Landing {
-    /// It landed, keeping back the acts whose Sidekick's Session storage
-    /// holds no row of yet, to be written once it does.
-    Landed(Vec<StoredSidekickAct>),
+    /// It landed.
+    Landed,
     /// Storage does not hold what was last saved of the Session.
     OutOfStep(String),
     Refused(StorageError),
@@ -1598,23 +1451,8 @@ enum SaveRefusal {
     Refused(StorageError),
 }
 
-/// Whether storage holds a row for the Session `session_id`.
-fn holds_session(connection: &mut SqliteConnection, session_id: SessionId) -> QueryResult<bool> {
-    sessions::table
-        .filter(sessions::id.eq(session_id.to_string()))
-        .count()
-        .get_result::<i64>(connection)
-        .map(|count| count > 0)
-}
-
-/// Writes `rows`, and each of `acts` whose Sidekick's Session storage holds a
-/// row of, in one transaction, answering with the positions of the acts it
-/// kept back.
-fn save_rows(
-    connection: &mut SqliteConnection,
-    rows: &StoredRows,
-    acts: &[StoredSidekickAct],
-) -> Result<Vec<usize>, SaveRefusal> {
+/// Writes `rows` in one transaction.
+fn save_rows(connection: &mut SqliteConnection, rows: &StoredRows) -> Result<(), SaveRefusal> {
     let session_id = rows.session_id;
     let session = rows.session.id.as_str();
     // Where a save that builds on what storage holds finds it holding
@@ -1748,17 +1586,7 @@ fn save_rows(
                 .set(identity)
                 .execute(connection)?;
         }
-        // An act names its Sidekick's Session, which must be stored before
-        // it; one whose Sidekick's Session has yet to be is kept back.
-        let mut kept_back = Vec::new();
-        for (index, act) in acts.iter().enumerate() {
-            if holds_session(connection, act.sidekick)? {
-                upsert_sidekick_act(connection, &SidekickActRow::from_stored(act))?;
-            } else {
-                kept_back.push(index);
-            }
-        }
-        Ok(kept_back)
+        Ok(())
     });
     saved.map_err(|message| match out_of_step {
         Some(found) if !rows.whole => SaveRefusal::OutOfStep(found),
@@ -1783,40 +1611,6 @@ fn in_transaction<T>(
             work(connection).inspect_err(|error| refused = Some(error.to_string()))
         })
         .map_err(|error: diesel::result::Error| refused.unwrap_or_else(|| error.to_string()))
-}
-
-/// Writes a Sidekick's latest act on a Session, replacing the moment of any
-/// earlier act of its on that Session.
-fn upsert_sidekick_act(
-    connection: &mut SqliteConnection,
-    act: &SidekickActRow,
-) -> Result<(), diesel::result::Error> {
-    diesel::insert_into(sidekick_acts::table)
-        .values(act)
-        .on_conflict((
-            sidekick_acts::sidekick_session_id,
-            sidekick_acts::origin,
-            sidekick_acts::session_id,
-        ))
-        .do_update()
-        .set(
-            (
-                sidekick_acts::acted_at.eq(diesel::upsert::excluded(sidekick_acts::acted_at)),
-                sidekick_acts::began
-                    .eq(sidekick_acts::began.or(diesel::upsert::excluded(sidekick_acts::began))),
-                sidekick_acts::resolved
-                    .eq(sidekick_acts::resolved
-                        .or(diesel::upsert::excluded(sidekick_acts::resolved))),
-                sidekick_acts::confirmed
-                    .eq(sidekick_acts::confirmed
-                        .or(diesel::upsert::excluded(sidekick_acts::confirmed))),
-                sidekick_acts::pairing.eq(diesel::upsert::excluded(sidekick_acts::pairing)),
-                sidekick_acts::beginning.eq(diesel::upsert::excluded(sidekick_acts::beginning)),
-                sidekick_acts::evidence.eq(diesel::upsert::excluded(sidekick_acts::evidence)),
-            ),
-        )
-        .execute(connection)
-        .map(|_| ())
 }
 
 fn initialize_database(database_path: &Path) -> Result<(), StorageError> {

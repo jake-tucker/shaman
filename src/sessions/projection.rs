@@ -133,14 +133,10 @@ impl SessionStoreState {
             .get(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?
             .check_revision(session_id, changes)?;
-        let answered = self.note_sidekicks_answers(session_id, revision.changes());
         let record = self
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| anyhow!("Session does not exist on this server instance"))?;
-        for act in answered {
-            record.unsaved.hold_act(act);
-        }
         let previous_standing = record.summary.standing_inputs.clone();
         // Nothing past the check refuses the batch, so it lands on the
         // snapshot itself, and the Session's own Working and Monitoring are
@@ -464,23 +460,6 @@ impl SessionStoreState {
                     own_cost,
                 });
             }
-        }
-        // A Subsession heads a tree of its own, yet its Sidekick's tree Cost
-        // carries it too, so a move anywhere in it moves the Sidekick's. No
-        // Sidekick's Session is itself a Subsession, so this climbs once.
-        if let Some(sidekick) = ancestry
-            .listed
-            .then(|| ancestry.sessions.last())
-            .flatten()
-            .and_then(|root| self.sessions.get(root))
-            .and_then(|record| record.summary.session.sidekick())
-            .filter(|sidekick| {
-                self.sessions
-                    .get(sidekick)
-                    .is_some_and(|record| record.summary.session.sidekick().is_none())
-            })
-        {
-            self.reconcile_usage(storage, sidekick);
         }
     }
 
@@ -814,12 +793,6 @@ impl Ancestry {
 struct CheckedRevision {
     validated: ValidatedChanges,
     revision: OpenRevision,
-}
-
-impl CheckedRevision {
-    fn changes(&self) -> &[SessionChange] {
-        &self.revision.changes
-    }
 }
 
 /// Whether `changes` starts or rebinds a Turn onto a different Model than the

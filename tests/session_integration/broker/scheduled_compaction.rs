@@ -1,9 +1,9 @@
 //! A scheduled Compaction across a Session tree (ADR 0073): a brokered
 //! Subagent's Session is never compacted this way, since its context dies
 //! with its work; a Session whose brokered Subagent works beneath it is left
-//! alone when the moment comes; and a Subsession a Sidekick began is
-//! compacted as any top-level Session is, a Prompt its Sidekick sends while
-//! it runs held and delivered as the user's would be.
+//! alone when the moment comes; and a Prompt a Sidekick sends a Session
+//! while its scheduled Compaction runs is held and delivered as the user's
+//! would be.
 
 use shaman::{
     protocol::{CompactionRequest, SessionTimestamp},
@@ -16,12 +16,7 @@ use crate::session_integration::{
     scheduled_compaction::pending,
 };
 
-use super::{
-    sidekick::start_sidekick,
-    sidekick_acts::acted,
-    subsessions::{begun, begun_id, run_first_turn},
-    *,
-};
+use super::{sidekick::start_sidekick, sidekick_acts::acted, *};
 
 const LIFETIME: Duration = Duration::from_secs(10 * 60);
 const LEAD: Duration = Duration::from_secs(30);
@@ -298,111 +293,55 @@ async fn turning_the_provider_off_withdraws_a_pending_compaction_and_on_again_re
         .expect("shut down server");
 }
 
-/// A Subsession is a top-level Session in every way that matters here: idle
-/// past the minimum, it is compacted when its moment comes.
-#[tokio::test]
-async fn a_subsession_is_compacted_as_a_top_level_session_is() {
-    let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let mut scheduling = scheduling(state_dir.path(), "scheduled-compaction-subsession").await;
-    let workspace = scheduling.hosted.workspace.path().to_owned();
-    let (_sidekick, mut sidekick, _sidekick_provider) =
-        start_sidekick(&scheduling.descriptor, &mut scheduling.hosted.claude).await;
-    let subsession = begun_id(
-        &begun(
-            &mut sidekick,
-            json!({ "directory": workspace, "prompt": "Fix the flaky login test." }),
-        )
-        .await,
-    );
-    let (mut subsession_provider, _) = run_first_turn(
-        &mut scheduling.hosted.claude,
-        default_selection(&claude_models()),
-    )
-    .await;
-    subsession_provider
-        .emit_and_wait_until_observed(filled(1, 400_000))
-        .await;
-    answered(&subsession_provider).await;
-    subsession_provider
-        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
-        .await;
-    let due_at = scheduling.due_at(subsession).await;
-    scheduling.advance_to(due_at);
-    let asked = timeout(PROGRESS_DEADLINE, subsession_provider.next_compaction())
-        .await
-        .expect("the Subsession's scheduled Compaction reaches its Provider");
-    let snapshot = read_session(&scheduling.descriptor, subsession).await;
-    assert_eq!(asked.input().turn_id, snapshot.turns[1].id);
-    assert_eq!(
-        snapshot.turns[1].compaction_requested,
-        Some(CompactionRequest::Scheduled)
-    );
-    asked.succeed();
-    scheduling
-        .hosted
-        .server
-        .shutdown()
-        .await
-        .expect("shut down server");
-}
-
-/// A Subsession a Sidekick began, at work in its scheduled Compaction with a
-/// Prompt the Sidekick sent while it runs held behind it.
+/// A Session the user started, at work in its scheduled Compaction with a
+/// Prompt a Sidekick sent while it runs held behind it.
 struct HeldForASidekick {
     scheduling: Scheduling,
-    subsession: SessionId,
+    session: SessionId,
     sidekick: McpClient,
     sidekick_provider: ControlledProviderSession,
-    subsession_provider: ControlledProviderSession,
+    session_provider: ControlledProviderSession,
 }
 
-/// The Sidekick begins a Subsession, is told of its first Turn, and sends it
-/// "Now the lexer." while the scheduled Compaction that falls due after runs.
+/// The user starts a Session whose first Turn settles, and a Sidekick sends
+/// it "Now the lexer." while the scheduled Compaction that falls due after
+/// runs.
 async fn held_for_a_sidekick(channel: &str, state_dir: &Path) -> HeldForASidekick {
     let mut scheduling = scheduling(state_dir, channel).await;
     let workspace = scheduling.hosted.workspace.path().to_owned();
-    let (_sidekick, mut sidekick, mut sidekick_provider) =
+    let (_sidekick, mut sidekick, sidekick_provider) =
         start_sidekick(&scheduling.descriptor, &mut scheduling.hosted.claude).await;
-    let subsession = begun_id(
-        &begun(
-            &mut sidekick,
-            json!({ "directory": workspace, "prompt": "Fix the flaky login test." }),
-        )
-        .await,
-    );
-    let (mut subsession_provider, _) = run_first_turn(
+    let (session, _handoff, mut session_provider) = start_session(
+        &scheduling.descriptor,
         &mut scheduling.hosted.claude,
+        &workspace,
         default_selection(&claude_models()),
     )
     .await;
-    subsession_provider
+    session_provider
         .emit_and_wait_until_observed(filled(1, 400_000))
         .await;
-    answered(&subsession_provider).await;
-    subsession_provider
+    answered(&session_provider).await;
+    session_provider
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
-    timeout(PROGRESS_DEADLINE, sidekick_provider.next_steer())
-        .await
-        .expect("the Sidekick is told of the Turn its beginning set going")
-        .succeed();
 
-    let due_at = scheduling.due_at(subsession).await;
+    let due_at = scheduling.due_at(session).await;
     scheduling.advance_to(due_at);
-    timeout(PROGRESS_DEADLINE, subsession_provider.next_compaction())
+    timeout(PROGRESS_DEADLINE, session_provider.next_compaction())
         .await
-        .expect("the Subsession's scheduled Compaction reaches its Provider")
+        .expect("the Session's scheduled Compaction reaches its Provider")
         .succeed();
-    subsession_provider
+    session_provider
         .emit_and_wait_until_observed(ProviderEvent::CompactionStarted)
         .await;
     acted(
         &mut sidekick,
         "send_prompt",
-        json!({ "session_id": subsession, "prompt": "Now the lexer." }),
+        json!({ "session_id": session, "prompt": "Now the lexer." }),
     )
     .await;
-    let holding = read_session(&scheduling.descriptor, subsession).await;
+    let holding = read_session(&scheduling.descriptor, session).await;
     assert_eq!(holding.turns.len(), 2, "no Turn begins over the Compaction");
     assert!(
         holding
@@ -415,10 +354,10 @@ async fn held_for_a_sidekick(channel: &str, state_dir: &Path) -> HeldForASidekic
     );
     HeldForASidekick {
         scheduling,
-        subsession,
+        session,
         sidekick,
         sidekick_provider,
-        subsession_provider,
+        session_provider,
     }
 }
 
@@ -437,14 +376,14 @@ impl HeldForASidekick {
         report
     }
 
-    /// Asserts `report` tells of a Turn of the Subsession that completed with
+    /// Asserts `report` tells of a Turn of the Session that completed with
     /// the Agent's "Done.".
     fn assert_of_a_completed_turn(&self, report: &str) {
         assert!(
-            report.contains(&format!("Its session_id is {}", self.subsession))
+            report.contains(&format!("Its session_id is {}", self.session))
                 && report.contains("has settled its Turn, which completed")
                 && report.ends_with("Done."),
-            "the Report is of a Turn of the Subsession that completed: {report}"
+            "the Report is of a Turn of the Session that completed: {report}"
         );
     }
 
@@ -458,32 +397,31 @@ impl HeldForASidekick {
     }
 }
 
-/// A Prompt the Sidekick sends a Subsession while a scheduled Compaction runs
+/// A Prompt the Sidekick sends a Session while a scheduled Compaction runs
 /// there is held as the user's would be, and begins the next Turn though the
 /// Compaction fails. The Sidekick is told of that Turn, as of any Turn its
 /// Prompt began, and of nothing of the Compaction's, which was Shaman's own.
 #[tokio::test]
-async fn a_sidekicks_prompt_held_behind_a_subsessions_scheduled_compaction_is_delivered_and_reported()
- {
+async fn a_sidekicks_prompt_held_behind_a_scheduled_compaction_is_delivered_and_reported() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut held =
-        held_for_a_sidekick("scheduled-compaction-subsession-held", state_dir.path()).await;
+        held_for_a_sidekick("scheduled-compaction-sidekick-held", state_dir.path()).await;
     for event in [
         ProviderEvent::CompactionFailed {
             error: Some("Conversation too long".to_owned()),
         },
         ProviderEvent::TurnCompleted,
     ] {
-        held.subsession_provider
+        held.session_provider
             .emit_and_wait_until_observed(event)
             .await;
     }
-    let turn = timeout(PROGRESS_DEADLINE, held.subsession_provider.next_turn())
+    let turn = timeout(PROGRESS_DEADLINE, held.session_provider.next_turn())
         .await
         .expect("the held Prompt begins the next Turn though the Compaction failed");
     assert_eq!(turn.prompt(), "Now the lexer.");
     turn.succeed();
-    let delivered = read_session(&held.scheduling.descriptor, held.subsession).await;
+    let delivered = read_session(&held.scheduling.descriptor, held.session).await;
     assert_eq!(delivered.turns[1].status, TurnStatus::Failed);
     assert_eq!(
         delivered.turns[1].compaction_requested,
@@ -494,8 +432,8 @@ async fn a_sidekicks_prompt_held_behind_a_subsessions_scheduled_compaction_is_de
         "the Sidekick is told nothing of the Compaction's Turn"
     );
 
-    answered(&held.subsession_provider).await;
-    held.subsession_provider
+    answered(&held.session_provider).await;
+    held.session_provider
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
     let report = held
@@ -506,41 +444,37 @@ async fn a_sidekicks_prompt_held_behind_a_subsessions_scheduled_compaction_is_de
 }
 
 /// A Prompt the Sidekick sent that an interrupt withdraws from behind a
-/// Subsession's scheduled Compaction set nothing going, so the Sidekick is
+/// Session's scheduled Compaction set nothing going, so the Sidekick is
 /// told nothing of it — not that it was withdrawn, nor of the Compaction's
 /// Turn — as of any Prompt of its own that no Turn took; its text goes back
 /// to no composer. The next Prompt it sends is reported as any is.
 #[tokio::test]
-async fn a_sidekicks_prompt_withdrawn_from_behind_a_subsessions_scheduled_compaction_is_never_reported()
- {
+async fn a_sidekicks_prompt_withdrawn_from_behind_a_scheduled_compaction_is_never_reported() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let mut held = held_for_a_sidekick(
-        "scheduled-compaction-subsession-withdrawn",
-        state_dir.path(),
-    )
-    .await;
+    let mut held =
+        held_for_a_sidekick("scheduled-compaction-sidekick-withdrawn", state_dir.path()).await;
     let client = crate::support::loopback_client();
     let (response, ()) = tokio::join!(
         crate::session_integration::support::interrupt(
             &client,
             &held.scheduling.descriptor,
-            held.subsession,
+            held.session,
         ),
         async {
-            timeout(PROGRESS_DEADLINE, held.subsession_provider.next_interrupt())
+            timeout(PROGRESS_DEADLINE, held.session_provider.next_interrupt())
                 .await
-                .expect("the interrupt reaches the Subsession's Provider")
+                .expect("the interrupt reaches the Session's Provider")
                 .succeed();
         }
     );
     assert!(response.status().is_success(), "{}", response.status());
-    held.subsession_provider
+    held.session_provider
         .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
         .await;
     let withdrawn = read_session_until(
         &crate::support::loopback_client(),
         &held.scheduling.descriptor,
-        held.subsession,
+        held.session,
         "the Compaction's Turn settles",
         |snapshot| snapshot.turns[1].status.is_terminal(),
     )
@@ -562,16 +496,16 @@ async fn a_sidekicks_prompt_withdrawn_from_behind_a_subsessions_scheduled_compac
     acted(
         &mut held.sidekick,
         "send_prompt",
-        json!({ "session_id": held.subsession, "prompt": "Start over on the lexer." }),
+        json!({ "session_id": held.session, "prompt": "Start over on the lexer." }),
     )
     .await;
-    let turn = timeout(PROGRESS_DEADLINE, held.subsession_provider.next_turn())
+    let turn = timeout(PROGRESS_DEADLINE, held.session_provider.next_turn())
         .await
         .expect("the Sidekick's next Prompt begins a Turn");
     assert_eq!(turn.prompt(), "Start over on the lexer.");
     turn.succeed();
-    answered(&held.subsession_provider).await;
-    held.subsession_provider
+    answered(&held.session_provider).await;
+    held.session_provider
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
         .await;
     let report = held

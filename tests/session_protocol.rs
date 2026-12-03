@@ -1935,7 +1935,6 @@ fn a_subsession_names_the_sidekick_that_began_it_and_its_row_names_the_subsessio
         serde_json::from_value::<Session>(encoded).expect("decode a Subsession"),
         begun
     );
-    assert_eq!(begun.sidekick(), Some(sidekick));
     let users_own = serde_json::to_value(session_at(subsession, &workspace))
         .expect("encode the user's own Session");
     assert!(

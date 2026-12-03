@@ -3,44 +3,12 @@
 //! the path, and the Remote decides it as it decides every act: the path against
 //! its own home and the Session's directory there, refusals in its own words,
 //! and a Sidekick on its Peer named as asking, so that its own Sidekick Workspace
-//! refuses that Sidekick. The act is recorded here, against the Sidekick's Session,
-//! as a Sidekick's acts on a Remote are, unless it changed nothing.
+//! refuses that Sidekick.
 
 use super::*;
 use crate::session_integration::broker::agent_moves::{canonical, head};
+use crate::session_integration::broker::committed;
 use crate::session_integration::broker::sidekick_acts::{acted, refused};
-use crate::session_integration::broker::subsessions::committed;
-
-/// Waits until the Sidekick's tree lists `session_id` as the Remote's, the act
-/// on it confirmed.
-async fn stands_in_the_tree(
-    descriptor: &RuntimeDescriptor,
-    sidekick: SessionId,
-    session_id: SessionId,
-) -> shaman::protocol::SubagentTreeSnapshot {
-    let (tree, mut updates) =
-        crate::session_integration::subagent_tree::open_tree(descriptor, sidekick).await;
-    let mut revision = tree.revision;
-    let stands = |entry: &shaman::protocol::SubagentTreeSession| {
-        entry.session_id == session_id
-            && entry.origin.as_deref() == Some(REMOTE)
-            && !entry.unconfirmed
-    };
-    if !tree.sessions.iter().any(stands) {
-        loop {
-            if let shaman::protocol::SubagentTreeChange::SessionChanged { entry } =
-                crate::session_integration::subagent_tree::next_change(&mut updates, &mut revision)
-                    .await
-                && stands(&entry)
-            {
-                break;
-            }
-        }
-    }
-    crate::session_integration::subagent_tree::open_tree(descriptor, sidekick)
-        .await
-        .0
-}
 
 /// The Remote's Session Moves on the Remote's account: a relative path read from
 /// where that Session works there, and `~` from the Remote's own home, neither
@@ -61,7 +29,7 @@ async fn a_remotes_session_is_moved_by_the_remote_reading_the_path_itself() {
     let mut pair = paired_homed("sidekick-remote-move", home.path()).await;
     let own = pair.own.descriptor().clone();
     let remote = pair.remote.descriptor();
-    let (sidekick_id, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
+    let (_sidekick_id, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
     let (target, target_provider) = started_session(
         &remote,
         &mut pair.remote.provider,
@@ -100,7 +68,6 @@ async fn a_remotes_session_is_moved_by_the_remote_reading_the_path_itself() {
             .map(|pending| &pending.destination.path),
         Some(&beside)
     );
-    stands_in_the_tree(&own, sidekick_id, target).await;
 
     target_provider
         .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
@@ -264,18 +231,18 @@ async fn a_new_worktree_at_a_remote_is_waited_on_past_the_reach_timeout() {
     pair.shutdown().await;
 }
 
-/// A Remote's refusals come back in its own words, and with nothing recorded of
-/// them here. Its Sidekick's Session never Moves, a Subagent beneath that Sidekick
-/// stays, the Sidekick asking being another, on a Peer; and no Session Moves into
-/// its Sidekick Workspace. A Move to where the Session stands records nothing.
+/// A Remote's refusals come back in its own words. Its Sidekick's Session never
+/// Moves, a Subagent beneath that Sidekick stays, the Sidekick asking being
+/// another, on a Peer; and no Session Moves into its Sidekick Workspace. A Move
+/// to where the Session stands changes nothing, unless it cancels a pending one.
 #[tokio::test]
-async fn a_remote_refuses_in_its_own_words_and_only_what_changed_is_recorded() {
+async fn a_remote_refuses_a_move_in_its_own_words() {
     let mut pair = paired("sidekick-remote-move-refused", ServerTimings::default()).await;
     let own = pair.own.descriptor().clone();
     let remote = pair.remote.descriptor();
     let there = tempfile::tempdir().expect("create a Workspace on the Remote");
     let there = canonical(there.path());
-    let (sidekick_id, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
+    let (_sidekick_id, mut sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
     let (target, _target_provider) = started_session(
         &remote,
         &mut pair.remote.provider,
@@ -383,7 +350,6 @@ async fn a_remote_refuses_in_its_own_words_and_only_what_changed_is_recorded() {
         ))
     );
 
-    // The last act answered stands in the tree, and none before it does.
     let elsewhere = there.join("elsewhere");
     std::fs::create_dir(&elsewhere).expect("create a directory on the Remote");
     let answer = acted(
@@ -393,15 +359,6 @@ async fn a_remote_refuses_in_its_own_words_and_only_what_changed_is_recorded() {
     )
     .await;
     assert_eq!(answer["outcome"], json!("pending"), "{answer}");
-    let tree = stands_in_the_tree(&own, sidekick_id, acted_on).await;
-    assert_eq!(
-        tree.sessions
-            .iter()
-            .map(|entry| entry.session_id)
-            .collect::<Vec<_>>(),
-        [acted_on],
-        "nothing refused or changing nothing stands beneath the Sidekick"
-    );
     let answer = acted(
         &mut sidekick,
         "move_session",
@@ -497,8 +454,7 @@ async fn a_move_at_a_remote_that_does_not_answer_is_refused_and_kept_for_nothing
             "The Remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. It \
              may have been done there all the same: read the Session with read_session, \
              \"session_id\": \"{target}\" and \"origin\": \"{REMOTE}\", to find out before asking \
-             again. It stands among the Sessions you have a hand in, not yet confirmed, until a \
-             read of that Remote finds it; nothing is kept to do later."
+             again; nothing is kept to do later."
         ),
     );
     pair.remote.route.set_online(true).await;
@@ -506,10 +462,10 @@ async fn a_move_at_a_remote_that_does_not_answer_is_refused_and_kept_for_nothing
 }
 
 /// A Tool call whose client has gone is dropped where it stands. A Move carried to
-/// a Remote is not: it runs on apart from its call, so the act the Remote took
-/// stands recorded here all the same.
+/// a Remote is not: it runs on apart from its call, so the Remote takes it all
+/// the same.
 #[tokio::test]
-async fn a_move_at_a_remote_whose_client_has_gone_still_lands_and_is_recorded() {
+async fn a_move_at_a_remote_whose_client_has_gone_still_lands() {
     let mut pair = paired("sidekick-remote-move-client-gone", ServerTimings::default()).await;
     let own = pair.own.descriptor().clone();
     let remote = pair.remote.descriptor();
@@ -517,7 +473,7 @@ async fn a_move_at_a_remote_whose_client_has_gone_still_lands_and_is_recorded() 
     let there = canonical(there.path());
     let beside = there.join("beside");
     std::fs::create_dir(&beside).expect("create a directory on the Remote");
-    let (sidekick_id, sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
+    let (_sidekick_id, sidekick, _provider) = start_sidekick(&own, &mut pair.claude).await;
     let (target, _target_provider) = started_session(
         &remote,
         &mut pair.remote.provider,
@@ -563,6 +519,5 @@ async fn a_move_at_a_remote_whose_client_has_gone_still_lands_and_is_recorded() 
         },
     )
     .await;
-    stands_in_the_tree(&own, sidekick_id, target).await;
     pair.shutdown().await;
 }

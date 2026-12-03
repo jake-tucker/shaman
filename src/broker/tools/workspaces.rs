@@ -177,7 +177,7 @@ server's Workspace Roots — the directories the user named for their work — \
 and nowhere else, or within one of a Remote's own. Answers once the Clone is \
 done with the new Workspace as a row of list_workspaces, {\"workspace_id\": \
 \"...\", \"name\": \"...\", \"path\": \"...\", \"description\": null, \
-\"icon\": null}, ready for begin_session; Shaman derives its Icon and \
+\"icon\": null}, ready to work in; Shaman derives its Icon and \
 Description at once, as for a Workspace a first Session begins in, and \
 list_workspaces shows them once they land. Takes \"repository_url\", the \
 address to Clone from as Git reads one: an https or ssh URL, user@host:path, \
@@ -1120,7 +1120,7 @@ mod tests {
             "directly within one of this server's Workspace Roots",
             "and nowhere else",
             "as a row of list_workspaces",
-            "begin_session",
+            "ready to work in",
             "\"repository_url\"",
             "\"root\"",
             "\"name\"",
