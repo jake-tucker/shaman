@@ -1,9 +1,9 @@
 //! The Command Palette: a second surface beside the composer's `/` list over one shared catalog and one matcher
 //! (`shaman_client_model::palette`, ADR-0084, spec E11).
 //!
-//! Opens by `⇧⌘P` / `Ctrl+Shift+P` (`SemanticCommandId::CommandPaletteOpen`) and by the button in the band right after
-//! the Sidebar's toggle (absent in whole-window states). Stands at the top centre of the window just under the band,
-//! 560 points wide, showing up to twelve rows, with a search field reading `"Search commands"` and no scrim.
+//! Opens by `⇧⌘P` / `Ctrl+Shift+P` (`SemanticCommandId::CommandPaletteOpen`) and by the button at the band's trailing
+//! end, before the Aside's toggle (absent in whole-window states). Stands at the top centre of the window just under
+//! the band, 560 points wide, showing up to twelve rows, with a search field reading `"Search commands"` and no scrim.
 //!
 //! - Empty query: the five groups stand in order under small headers the list keys pass over; dimmed rows keep their
 //!   place.
@@ -19,9 +19,7 @@ use rune::{
     Cursor, El, GrowthSpec, Icon, Key, KeyEvent, TextEdit, Tx, col, el, icon, row, text, text_input,
 };
 use rune_kit::popover::fit_scroll;
-use rune_kit::{
-    ControlSize, IconButton, IconButtonMetrics, IconButtonVariant, Kit, PopupRowMetrics,
-};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Kit, PopupRowMetrics};
 use shaman_client_model::client::{AvailabilityContext, PaneVisibility};
 use shaman_client_model::commands::{CommandGroup, SemanticCommandId};
 use shaman_client_model::keys::{ComposerMode, FocusedSurface, KeySurface};
@@ -30,7 +28,6 @@ use shaman_protocol::ClientKind;
 
 use crate::chords::{command_label, list_step, pressed, tooltip_with_chord};
 use crate::composer::bare;
-use crate::platform::Controls;
 use crate::window::{BAND, Window};
 
 #[cfg(test)]
@@ -48,12 +45,6 @@ const PALETTE_PAGE_STEP: isize = PALETTE_MAX_VISIBLE_ROWS as isize;
 /// Vertical breathing room between the band's bottom edge and the palette panel, in points.
 const PALETTE_TOP_OFFSET: f32 = 8.0;
 
-/// Points between the Sidebar's toggle and the palette button in the band.
-const PALETTE_BUTTON_GAP: f32 = 4.0;
-
-/// Points between the palette button and the toolbar's first item while the Sidebar is closed.
-const PALETTE_AFTER_GAP: f32 = 8.0;
-
 /// Element keys for the palette button and overlay surfaces.
 pub(crate) const PALETTE_BUTTON_KEY: &str = "palette-button";
 pub(crate) const PALETTE_LAYER_KEY: &str = "palette-layer";
@@ -67,18 +58,13 @@ pub(crate) const PALETTE_BUTTON_LABEL: &str = "Command palette";
 pub(crate) const PALETTE_PLACEHOLDER: &str = "Search commands";
 pub(crate) const IN_THE_TERMINAL: &str = "in the terminal";
 
-/// The band button's glyph: a command-prompt frame matching Rune's `SIDEBAR` and `INSPECTOR` 1pt stroke icons.
+/// The band button's glyph: a looped-square command symbol (`⌘`) matching Rune's `SIDEBAR` and `INSPECTOR` 1pt stroke
+/// icons.
 static PALETTE_ICON: Icon = Icon {
     name: "shaman-command-palette",
     view: 16.0,
-    body: r#"<rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1" fill="none"/><path d="M5 6.5L7.5 8.5L5 10.5M8.5 10.5H11" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M6 6V4.25a1.75 1.75 0 1 0-1.75 1.75H11.75a1.75 1.75 0 1 0-1.75-1.75V11.75a1.75 1.75 0 1 0 1.75-1.75H4.25a1.75 1.75 0 1 0 1.75 1.75Z" stroke="currentColor" stroke-width="1" fill="none" stroke-linejoin="round"/>"#,
 };
-
-/// The gap passed to `SidebarToggle::gap` so the toolbar clears both the Sidebar's toggle and the palette button when
-/// the Sidebar is closed.
-pub(crate) fn sidebar_toggle_gap(button_side: f32) -> f32 {
-    PALETTE_BUTTON_GAP + button_side + PALETTE_AFTER_GAP
-}
 
 /// Element key for a group header row in the palette.
 pub(crate) const fn palette_header_key(group: CommandGroup) -> &'static str {
@@ -128,29 +114,9 @@ impl Default for PaletteViewState {
     }
 }
 
-/// The square size of a regular icon button in `kit`, in points.
-pub(crate) fn band_button_side(kit: &Kit) -> f32 {
-    kit.metrics
-        .icon_button
-        .unwrap_or_else(|| IconButtonMetrics::kit(kit))
-        .get(ControlSize::Regular)
-        .size
-}
-
-/// The button in the band after the Sidebar's toggle, standing on all three platforms when attached (and absent in
-/// whole-window states, where `panes` is not drawn).
-pub(crate) fn band_button(window: &Window, kit: &Kit, controls: Controls) -> El {
-    let side = band_button_side(kit);
-    // Matches `SplitView`'s own placement of `sidebar-toggle`: 8 points past the traffic lights, or 12 from the edge
-    // when there are none.
-    let lights = if controls.leading > 0.0 {
-        controls.leading + 8.0
-    } else {
-        12.0
-    };
-    let x = lights + side + PALETTE_BUTTON_GAP;
-    let y = (BAND - side) / 2.0;
-
+/// The button at the band's trailing end, before the Aside's toggle, standing on all three platforms when attached
+/// (and absent in whole-window states, where `panes` is not drawn).
+pub(crate) fn band_button(window: &Window, kit: &Kit) -> El {
     let mut button = IconButton::new(&PALETTE_ICON)
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Regular)
@@ -167,11 +133,7 @@ pub(crate) fn band_button(window: &Window, kit: &Kit, controls: Controls) -> El 
     } else {
         button = button.help(PALETTE_BUTTON_LABEL);
     }
-    let mut positioned = button.absolute(x, y);
-    if window.panes.sidebar.is_peeking() {
-        positioned = positioned.raise();
-    }
-    positioned
+    button
 }
 
 /// Draws the Command Palette panel into `layer` when open, at top-centre just under the band with no scrim.

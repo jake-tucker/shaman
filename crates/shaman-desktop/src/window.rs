@@ -786,8 +786,7 @@ fn panes(
     if let Some(veil) = crate::composer::attachments::drop_veil(window, kit) {
         main = main.child(veil);
     }
-    let side = crate::palette::band_button_side(kit);
-    let split = SplitView::new(main)
+    SplitView::new(main)
         .sidebar(
             &window.panes.sidebar,
             |window: &mut Window| &mut window.panes.sidebar,
@@ -801,19 +800,12 @@ fn panes(
         .toolbar(band::view(window, kit, controls))
         .titlebar_inset(controls.leading)
         .sidebar_toggle(
-            SidebarToggle::new()
-                .shortcut(crate::chords::sidebar_toggle_shortcut_spec())
-                .gap(crate::palette::sidebar_toggle_gap(side)),
+            SidebarToggle::new().shortcut(crate::chords::sidebar_toggle_shortcut_spec()),
         )
         .flat_main(true)
         .sidebar_peek(SidebarPeek::new().below(BAND))
         .reduced_motion(reduced_motion)
-        .build(kit);
-    rune::el()
-        .w_full()
-        .h_full()
-        .child(split)
-        .child(crate::palette::band_button(window, kit, controls))
+        .build(kit)
 }
 
 /// What names the styles a view is drawn in, the theme and its form, so a drawing kept against it is drawn again in

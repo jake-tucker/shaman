@@ -136,21 +136,27 @@ fn find_a11y_node<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serd
 }
 
 #[test]
-fn band_button_stands_after_sidebar_toggle_on_all_platforms_and_is_absent_in_whole_window_states() {
+fn band_button_stands_before_aside_toggle_on_all_platforms_and_is_absent_in_whole_window_states() {
     for platform in Platform::ALL {
         let mut rt = Opening::new().open().rt;
         pose(&mut rt, platform.name());
         settled(&mut rt);
 
-        let toggle = rect(&rt, "sidebar-toggle");
+        let aside_toggle = rect(&rt, "aside-toggle");
+        let header = rect(&rt, "band-header");
         let button_el = element(&rt, PALETTE_BUTTON_KEY);
         let button = rect(&rt, PALETTE_BUTTON_KEY);
 
         assert_eq!(button_el.role, "button");
         assert_eq!(button_el.label.as_deref(), Some(PALETTE_BUTTON_LABEL));
         assert!(
-            button.x > toggle.right(),
-            "{}: palette button stands after sidebar toggle ({button:?} vs {toggle:?})",
+            button.x >= header.right(),
+            "{}: palette button stands after band header ({button:?} vs {header:?})",
+            platform.name()
+        );
+        assert!(
+            button.right() <= aside_toggle.x,
+            "{}: palette button stands left of aside toggle ({button:?} vs {aside_toggle:?})",
             platform.name()
         );
         assert!(
@@ -167,14 +173,14 @@ fn band_button_stands_after_sidebar_toggle_on_all_platforms_and_is_absent_in_who
             node.get("name").and_then(|v| v.as_str()),
             Some(PALETTE_BUTTON_LABEL)
         );
-        // Closing the Sidebar keeps the button clear of the band header.
-        rt.update(|w, _| w.panes.sidebar.set_open(false));
+        // Closing the Aside keeps the button immediately left of the Aside toggle.
+        rt.update(|w, _| w.panes.aside.set_open(false));
         settled(&mut rt);
         let button_closed = rect(&rt, PALETTE_BUTTON_KEY);
-        let header = rect(&rt, "band-header");
+        let aside_toggle_closed = rect(&rt, "aside-toggle");
         assert!(
-            header.x >= button_closed.right(),
-            "{}: band header clears palette button when sidebar is closed ({header:?} vs {button_closed:?})",
+            button_closed.right() <= aside_toggle_closed.x,
+            "{}: palette button stays left of aside toggle when aside is closed ({button_closed:?} vs {aside_toggle_closed:?})",
             platform.name()
         );
         assert_eq!(
