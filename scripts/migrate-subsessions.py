@@ -11,7 +11,7 @@ setting from the active config document:
     it never got one; the sidekick's messages in it become delegations; and its
     prompts are let go.
   * A subsession a paired peer's sidekick began, or one whose sidekick is gone
-    or is itself a subagent, stays a standalone session.
+    or is (or becomes) a subagent itself, stays a standalone session.
   * A row for a subsession on a remote, or for one that is gone or stays
     standalone, becomes a status row naming it.
   * What a sidekick acted on (`sidekick_acts`) is emptied.
@@ -24,10 +24,11 @@ up to `<db>.bak-<YYYYMMDDTHHMMSS>` and the config document to
 `<config>.bak-<YYYYMMDDTHHMMSS>` (UTC); a second run changes nothing and backs
 nothing up.
 
-Stop Shaman first: the script refuses to run while a Server holds a targeted
-channel. To roll back, stop Shaman, put the backups back in place of
-`shaman.db` (deleting any `shaman.db-wal` and `shaman.db-shm` beside it) and the
-config document, and reinstall the older Shaman.
+Stop Shaman first: the script waits a few seconds for a stopping Shaman server
+to let its channel go, and refuses to run while a server still holds any
+targeted channel. To roll back, stop Shaman, put the backups back in place of
+`shaman.db` (deleting any `shaman.db-wal` and `shaman.db-shm` beside it) and
+the config document, and reinstall the older Shaman.
 
 Needs Python 3.8 or later and nothing beyond its standard library.
 """
@@ -44,9 +45,10 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 RELEASE = "release"
 CHANNEL_ALPHABET = re.compile(r"[A-Za-z0-9._-]+\Z")
@@ -56,6 +58,9 @@ FALLBACK_CONFIG_FILE = "shaman.json"
 LOCK_FILE = "server.lock"
 RUNTIME_FILE = "runtime.json"
 SETTING = "sidekick.hideSubsessions"
+# How long a server that is stopping is given to let its channel go.
+SERVER_WAIT_SECONDS = 5.0
+POLL_SECONDS = 0.05
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -80,11 +85,14 @@ class Roots(NamedTuple):
     config_root: PurePath
 
 
-def resolve_roots(environ: Mapping[str, str], platform: str, home: str) -> Roots:
+def resolve_roots(
+    environ: Mapping[str, str], platform: str, home: str, local_app_data: Optional[str] = None
+) -> Roots:
     """The roots Shaman resolves on `platform` (a `sys.platform` value) for a
     user whose home is `home`: the `dirs` crate's data and state directories,
     each overridden by `SHAMAN_DATA_DIR` and `SHAMAN_STATE_DIR`, and the config
-    root `crates/shaman-managed-client/src/channel.rs` resolves."""
+    root `crates/shaman-managed-client/src/channel.rs` resolves. On Windows,
+    `local_app_data` is the Local AppData known folder, where it is known."""
     flavour = PureWindowsPath if platform == "win32" else PurePosixPath
     home_path = flavour(home)
 
@@ -100,8 +108,8 @@ def resolve_roots(environ: Mapping[str, str], platform: str, home: str) -> Roots
         data_base = home_path / "Library" / "Application Support" / "shaman"
         state_base = data_base
     elif platform == "win32":
-        local = absolute("LOCALAPPDATA") or home_path / "AppData" / "Local"
-        data_base = local / "shaman"
+        local = flavour(local_app_data) if local_app_data else absolute("LOCALAPPDATA")
+        data_base = (local or home_path / "AppData" / "Local") / "shaman"
         state_base = data_base
     else:
         data_base = (absolute("XDG_DATA_HOME") or home_path / ".local" / "share") / "shaman"
@@ -117,14 +125,20 @@ def resolve_roots(environ: Mapping[str, str], platform: str, home: str) -> Roots
     )
 
 
-def home_of(environ: Mapping[str, str]) -> str:
-    variable = "USERPROFILE" if sys.platform == "win32" else "HOME"
-    return environ.get(variable) or str(Path.home())
+def this_users_roots(environ: Mapping[str, str]) -> Roots:
+    """The roots of the user running this, found as Shaman finds them: on
+    Windows from the Profile and Local AppData known folders, as the `dirs`
+    crate does, and their environment variables only where those cannot be
+    read."""
+    if sys.platform == "win32":
+        home = known_folder(PROFILE_FOLDER) or environ.get("USERPROFILE") or str(Path.home())
+        return resolve_roots(environ, sys.platform, home, known_folder(LOCAL_APP_DATA_FOLDER))
+    return resolve_roots(environ, sys.platform, environ.get("HOME") or str(Path.home()))
 
 
 class Target(NamedTuple):
     """One database to migrate, and the state directory of the channel whose
-    Server would hold it, where one is known."""
+    server would hold it, where one is known."""
 
     label: str
     database: Path
@@ -180,35 +194,47 @@ def active_config_document(config_root: Path) -> Optional[Path]:
 
 
 # --------------------------------------------------------------------------
-# Refusing to run beside a Server
+# Refusing to run beside a server
 # --------------------------------------------------------------------------
 
 
 class ChannelGuard:
-    """A channel's election lock, held while this migrates it, so no Server
-    starts on it meanwhile; taking it fails while a Server runs."""
+    """A channel's election lock, held while this migrates it, so no server
+    starts on it meanwhile; taking it fails while a server runs."""
 
     def __init__(self, state_dir: Path):
         self.state_dir = state_dir
         self._descriptor: Optional[int] = None
+        self._locked = False
 
-    def take(self) -> Optional[str]:
-        """Takes the lock, or says why the channel's Server is running."""
+    def take(self, deadline: float) -> Optional[str]:
+        """Takes the lock, waiting until `deadline` (on `time.monotonic`'s
+        clock) for a server that is stopping to let it go and to end, or says
+        why the channel's server is running."""
         lock = self.state_dir / LOCK_FILE
         self._descriptor = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o600)
-        if not _try_lock(self._descriptor):
-            self.release()
-            return f"a Shaman server holds {lock}"
-        pid = _recorded_pid(self.state_dir / RUNTIME_FILE)
-        if pid is not None and _is_running(pid):
-            return f"the process {pid} named in {self.state_dir / RUNTIME_FILE} is running"
-        return None
+        while not _try_lock(self._descriptor):
+            if time.monotonic() >= deadline:
+                return f"a Shaman server holds {lock}"
+            time.sleep(POLL_SECONDS)
+        self._locked = True
+        descriptor = self.state_dir / RUNTIME_FILE
+        while True:
+            pid = _recorded_pid(descriptor)
+            if pid is None or not _is_running(pid):
+                return None
+            if time.monotonic() >= deadline:
+                return f"the process {pid} named in {descriptor} is running"
+            time.sleep(POLL_SECONDS)
 
     def release(self) -> None:
-        if self._descriptor is not None:
+        if self._descriptor is None:
+            return
+        if self._locked:
             _unlock(self._descriptor)
-            os.close(self._descriptor)
-            self._descriptor = None
+            self._locked = False
+        os.close(self._descriptor)
+        self._descriptor = None
 
 
 def _recorded_pid(descriptor: Path) -> Optional[int]:
@@ -220,12 +246,17 @@ def _recorded_pid(descriptor: Path) -> Optional[int]:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
 
+PROFILE_FOLDER = "5E6C858F-0E22-4760-9AFD-DB0B3BEBF9A9"
+LOCAL_APP_DATA_FOLDER = "F1B32785-6FBA-4FCF-9D55-7B8E7F157091"
+
 if sys.platform == "win32":
     import ctypes
     import msvcrt
     from ctypes import wintypes
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _shell32 = ctypes.WinDLL("shell32")
+    _ole32 = ctypes.WinDLL("ole32")
 
     class _Overlapped(ctypes.Structure):
         _fields_ = [
@@ -234,6 +265,14 @@ if sys.platform == "win32":
             ("Offset", wintypes.DWORD),
             ("OffsetHigh", wintypes.DWORD),
             ("hEvent", wintypes.HANDLE),
+        ]
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
         ]
 
     _kernel32.LockFileEx.argtypes = [
@@ -259,6 +298,16 @@ if sys.platform == "win32":
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(_Guid),
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    # An HRESULT restype raises OSError on failure.
+    _shell32.SHGetKnownFolderPath.restype = ctypes.HRESULT
+    _ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    _ole32.CoTaskMemFree.restype = None
 
     _LOCKFILE_FAIL_IMMEDIATELY = 0x1
     _LOCKFILE_EXCLUSIVE_LOCK = 0x2
@@ -268,8 +317,22 @@ if sys.platform == "win32":
     _STILL_ACTIVE = 259
     _WHOLE = 0xFFFFFFFF
 
+    def known_folder(folder: str) -> Optional[str]:
+        """The path of the known folder `folder` (a KNOWNFOLDERID), as the
+        `dirs` crate reads it, or None where it cannot be read."""
+        guid = _Guid.from_buffer_copy(uuid.UUID(folder).bytes_le)
+        path = ctypes.c_wchar_p()
+        try:
+            _shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path))
+        except OSError:
+            return None
+        try:
+            return path.value or None
+        finally:
+            _ole32.CoTaskMemFree(ctypes.cast(path, ctypes.c_void_p))
+
     def _try_lock(descriptor: int) -> bool:
-        # The whole file, as fs2 locks it for the Server.
+        # The whole file, as fs2 locks it for the server.
         handle = msvcrt.get_osfhandle(descriptor)
         flags = _LOCKFILE_EXCLUSIVE_LOCK | _LOCKFILE_FAIL_IMMEDIATELY
         if _kernel32.LockFileEx(handle, flags, 0, _WHOLE, _WHOLE, ctypes.byref(_Overlapped())):
@@ -300,8 +363,11 @@ else:
     import errno
     import fcntl
 
+    def known_folder(folder: str) -> Optional[str]:
+        return None
+
     def _try_lock(descriptor: int) -> bool:
-        # flock, as fs2 locks it for the Server.
+        # flock, as fs2 locks it for the server.
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
@@ -324,7 +390,7 @@ else:
 
 
 # --------------------------------------------------------------------------
-# The database
+# Reading the database
 # --------------------------------------------------------------------------
 
 
@@ -348,6 +414,7 @@ class StoredSession(NamedTuple):
     created_at: int
     parent: Optional[str]
     peer_owned: bool
+    # The author who began it, `{}` where one is stored but unreadable.
     begun_by: Optional[dict]
     model: Optional[str]
 
@@ -363,21 +430,128 @@ class SubsessionRow(NamedTuple):
     prompt: str
 
 
+class StoredState(NamedTuple):
+    """What the database holds of subsessions, read once."""
+
+    mode: str
+    sessions: Dict[str, StoredSession]
+    rows: List[SubsessionRow]
+    begun_by: int
+    sidekick_acts: Optional[int]
+
+
+def columns_of(connection: sqlite3.Connection, table: str) -> List[str]:
+    return [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+
+
+def has_table(connection: sqlite3.Connection, table: str) -> bool:
+    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
+    return found.fetchone() is not None
+
+
+def read_state(connection: sqlite3.Connection) -> StoredState:
+    """The sessions and the subsession rows the database holds, from either
+    the schema an older server keeps or the one an upgraded server leaves."""
+    session_columns = columns_of(connection, "sessions")
+    if not session_columns:
+        raise MigrationError("it holds no sessions table, so it is not a Shaman database")
+    has_begun_by = "begun_by" in session_columns
+    selected = ["id", "title", "created_at", "parent_session_id", "agent_selection"]
+    selected.append("remote_parent" if "remote_parent" in session_columns else "NULL")
+    selected.append("begun_by" if has_begun_by else "NULL")
+    sessions: Dict[str, StoredSession] = {}
+    begun_by_count = 0
+    for row in connection.execute(f"SELECT {', '.join(selected)} FROM sessions"):
+        session_id, title, created_at, parent, agent_selection, remote_parent, begun_by = row
+        selection = decoded(agent_selection)
+        author = decoded(begun_by)
+        sessions[session_id] = StoredSession(
+            id=session_id,
+            title=title or "",
+            created_at=created_at,
+            parent=parent,
+            peer_owned=remote_parent is not None,
+            begun_by=author if isinstance(author, dict) else ({} if begun_by is not None else None),
+            model=selection.get("model") if isinstance(selection, dict) else None,
+        )
+        if begun_by is not None:
+            begun_by_count += 1
+
+    rows: List[SubsessionRow] = []
+    for activity_id, sidekick, payload in connection.execute(
+        "SELECT id, session_id, payload FROM activities WHERE payload LIKE '%subsession%' "
+        "ORDER BY session_id, row_order"
+    ):
+        stored = decoded(payload)
+        if not isinstance(stored, dict) or stored.get("kind") != "subsession":
+            continue
+        rows.append(
+            SubsessionRow(
+                id=activity_id,
+                sidekick=sidekick,
+                target=str(stored.get("session_id", "")),
+                origin=stored.get("origin") or None,
+                title=str(stored.get("title") or ""),
+                prompt=str(stored.get("prompt") or ""),
+            )
+        )
+
+    sidekick_acts = None
+    if has_table(connection, "sidekick_acts"):
+        (sidekick_acts,) = connection.execute("SELECT COUNT(*) FROM sidekick_acts").fetchone()
+    return StoredState(
+        mode="pre-upgrade" if has_begun_by else "recovery",
+        sessions=sessions,
+        rows=rows,
+        begun_by=begun_by_count,
+        sidekick_acts=sidekick_acts,
+    )
+
+
+# --------------------------------------------------------------------------
+# Deciding what becomes of each subsession
+# --------------------------------------------------------------------------
+
+
+class Conversion(NamedTuple):
+    subsession: str
+    sidekick: str
+
+
+class LeftStanding(NamedTuple):
+    session_id: str
+    reason: str
+
+
+class Rewrite(NamedTuple):
+    id: str
+    payload: str
+
+
+class SubagentRowInsert(NamedTuple):
+    id: str
+    session_id: str
+    turn_id: str
+    row_order: int
+    transcript_order: int
+    payload: str
+
+
 class Plan:
     """Everything a database holds still to migrate, as the writes that
     migrate it, with what each category amounts to for the report."""
 
     def __init__(self, mode: str):
         self.mode = mode
-        self.conversions: List[Tuple[str, str]] = []
-        self.standalone: List[Tuple[str, str]] = []
-        self.activity_rewrites: List[Tuple[str, str]] = []
-        self.activity_inserts: List[Tuple[str, str, str, int, int, str]] = []
-        self.message_rewrites: List[Tuple[str, str]] = []
-        self.prompts: int = 0
-        self.unlinked_turns: int = 0
-        self.begun_by: int = 0
-        self.sidekick_acts: int = 0
+        self.conversions: List[Conversion] = []
+        self.left_standing: List[LeftStanding] = []
+        self.activity_rewrites: List[Rewrite] = []
+        self.activity_inserts: List[SubagentRowInsert] = []
+        self.message_rewrites: List[Rewrite] = []
+        self.prompts = 0
+        self.unlinked_turns = 0
+        self.begun_by = 0
+        self.sidekick_acts = 0
         self.counts: Dict[str, int] = {}
 
     def count(self, category: str) -> None:
@@ -415,18 +589,102 @@ class Plan:
         say(self.counts.get("standalone", 0), "rows for standalone sessions rewritten as status rows")
         say(self.begun_by, "sessions whose begun_by is cleared")
         say(self.sidekick_acts, "sidekick_acts rows deleted")
-        for session_id, reason in self.standalone:
-            lines.append(f"  session {session_id} stays where it is: {reason}")
+        for left in self.left_standing:
+            lines.append(f"  session {left.session_id} stays where it is: {left.reason}")
         return lines
 
 
-def columns_of(connection: sqlite3.Connection, table: str) -> List[str]:
-    return [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+def who_began(state: StoredState, plan: Plan) -> Dict[str, str]:
+    """The sidekick that began each session a local sidekick began: as its
+    `begun_by` says where that is kept, and otherwise as a sidekick's own row
+    for it says."""
+    began: Dict[str, str] = {}
+    for session in state.sessions.values():
+        if session.begun_by is None:
+            continue
+        sidekick = session.begun_by.get("session_id")
+        if session.begun_by.get("kind") == "sidekick" and isinstance(sidekick, str):
+            began[session.id] = sidekick
+        elif session.begun_by.get("kind") == "peer_sidekick":
+            plan.left_standing.append(LeftStanding(session.id, "a paired peer's sidekick began it"))
+        else:
+            plan.left_standing.append(LeftStanding(session.id, "who began it cannot be read"))
+    for row in state.rows:
+        target = state.sessions.get(row.target)
+        if row.origin is None and row.target not in began and target is not None and target.begun_by is None:
+            began[row.target] = row.sidekick
+    return began
 
 
-def has_table(connection: sqlite3.Connection, table: str) -> bool:
-    found = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
-    return found.fetchone() is not None
+def why_not_intact(state: StoredState, subsession_id: str, sidekick_id: str) -> Optional[str]:
+    """Why the session `subsession_id` cannot become a subagent of the session
+    `sidekick_id` as both stand now, or None where it can."""
+    subsession, sidekick = state.sessions.get(subsession_id), state.sessions.get(sidekick_id)
+    if subsession is None:
+        return "it is gone"
+    if subsession.parent is not None or subsession.peer_owned:
+        return "it is already a subagent"
+    if sidekick is None:
+        return "the sidekick that began it is gone"
+    if sidekick_id == subsession_id:
+        return "it names itself as the sidekick that began it"
+    if sidekick.parent is not None or sidekick.peer_owned:
+        return "the sidekick that began it is a subagent"
+    return None
+
+
+def without_cycles(candidates: Dict[str, str], plan: Plan) -> Dict[str, str]:
+    """`candidates` less every session on a cycle of sessions that began each
+    other, which would otherwise each become another's parent."""
+    in_cycle: Set[str] = set()
+    for start in candidates:
+        seen, current = set(), start
+        while current in candidates and current not in seen:
+            seen.add(current)
+            current = candidates[current]
+        if current == start:
+            in_cycle.add(start)
+    for subsession_id in sorted(in_cycle):
+        plan.left_standing.append(LeftStanding(subsession_id, "it and the sidekick that began it began each other"))
+    return {subsession: sidekick for subsession, sidekick in candidates.items() if subsession not in in_cycle}
+
+
+def settle_conversions(
+    connection: sqlite3.Connection,
+    candidates: Dict[str, str],
+    rows_for: Dict[Tuple[str, str], List[SubsessionRow]],
+    plan: Plan,
+) -> Dict[str, str]:
+    """Which of `candidates` become subagents, judged as the database will
+    stand once migrated: a subsession whose sidekick becomes a subagent
+    itself stays standalone, as does one with no row in its sidekick's
+    transcript and no turn of the sidekick's to add one to."""
+    decided: Dict[str, bool] = {}
+
+    def has_a_turn(session_id: str) -> bool:
+        found = connection.execute("SELECT 1 FROM turns WHERE session_id = ? LIMIT 1", (session_id,))
+        return found.fetchone() is not None
+
+    def converts(subsession_id: str) -> bool:
+        if subsession_id in decided:
+            return decided[subsession_id]
+        sidekick_id = candidates[subsession_id]
+        reason = None
+        if sidekick_id in candidates and converts(sidekick_id):
+            reason = "the sidekick that began it becomes a subagent itself"
+        elif not rows_for.get((sidekick_id, subsession_id)) and not has_a_turn(sidekick_id):
+            reason = "the sidekick that began it has no turn to show it in"
+        if reason is not None:
+            plan.left_standing.append(LeftStanding(subsession_id, reason))
+        decided[subsession_id] = reason is None
+        return decided[subsession_id]
+
+    return {subsession: sidekick for subsession, sidekick in sorted(candidates.items()) if converts(subsession)}
+
+
+# --------------------------------------------------------------------------
+# Planning the writes
+# --------------------------------------------------------------------------
 
 
 def turn_payloads(connection: sqlite3.Connection, session_id: str) -> List[dict]:
@@ -486,129 +744,29 @@ def subagent_payload(
     }
 
 
-def plan_database(connection: sqlite3.Connection) -> Plan:
-    """What `connection`'s database holds still to migrate, read without
-    writing anything."""
-    session_columns = columns_of(connection, "sessions")
-    if not session_columns:
-        raise MigrationError("it holds no sessions table, so it is not a Shaman database")
-    has_begun_by = "begun_by" in session_columns
-    has_remote_parent = "remote_parent" in session_columns
-    plan = Plan("pre-upgrade" if has_begun_by else "recovery")
-
-    selected = ["id", "title", "created_at", "parent_session_id", "agent_selection"]
-    selected.append("remote_parent" if has_remote_parent else "NULL")
-    selected.append("begun_by" if has_begun_by else "NULL")
-    sessions: Dict[str, StoredSession] = {}
-    for row in connection.execute(f"SELECT {', '.join(selected)} FROM sessions"):
-        session_id, title, created_at, parent, agent_selection, remote_parent, begun_by = row
-        selection = decoded(agent_selection)
-        author = decoded(begun_by)
-        sessions[session_id] = StoredSession(
-            id=session_id,
-            title=title or "",
-            created_at=created_at,
-            parent=parent,
-            peer_owned=remote_parent is not None,
-            begun_by=author if isinstance(author, dict) else ({} if begun_by is not None else None),
-            model=selection.get("model") if isinstance(selection, dict) else None,
-        )
-        if begun_by is not None:
-            plan.begun_by += 1
-
-    rows: List[SubsessionRow] = []
-    for activity_id, sidekick, payload in connection.execute(
-        "SELECT id, session_id, payload FROM activities WHERE payload LIKE '%subsession%' "
-        "ORDER BY session_id, row_order"
-    ):
-        stored = decoded(payload)
-        if not isinstance(stored, dict) or stored.get("kind") != "subsession":
-            continue
-        rows.append(
-            SubsessionRow(
-                id=activity_id,
-                sidekick=sidekick,
-                target=str(stored.get("session_id", "")),
-                origin=stored.get("origin") or None,
-                title=str(stored.get("title") or ""),
-                prompt=str(stored.get("prompt") or ""),
-            )
-        )
-
-    # Which sidekick began each session: its begun_by says so where it is
-    # kept, and otherwise a sidekick's own row for it does.
-    began: Dict[str, str] = {}
-    for session in sessions.values():
-        if session.begun_by is None:
-            continue
-        if session.begun_by.get("kind") == "sidekick" and isinstance(session.begun_by.get("session_id"), str):
-            began[session.id] = session.begun_by["session_id"]
-        elif session.begun_by.get("kind") == "peer_sidekick":
-            plan.standalone.append((session.id, "a paired peer's sidekick began it"))
-        else:
-            plan.standalone.append((session.id, "who began it cannot be read"))
-    for row in rows:
-        if row.origin is None and row.target not in began and sessions.get(row.target, None) is not None:
-            target = sessions[row.target]
-            if target.begun_by is None:
-                began[row.target] = row.sidekick
-
-    def intact(subsession_id: str, sidekick_id: str) -> Optional[str]:
-        subsession, sidekick = sessions.get(subsession_id), sessions.get(sidekick_id)
-        if subsession is None:
-            return "it is gone"
-        if subsession.parent is not None or subsession.peer_owned:
-            return "it is already a subagent"
-        if sidekick is None:
-            return "the sidekick that began it is gone"
-        if sidekick_id == subsession_id:
-            return "it names itself as the sidekick that began it"
-        if sidekick.parent is not None or sidekick.peer_owned:
-            return "the sidekick that began it is a subagent"
-        return None
-
-    parents: Dict[str, str] = {}
-    for subsession_id, sidekick_id in began.items():
-        reason = intact(subsession_id, sidekick_id)
-        if reason is None:
-            parents[subsession_id] = sidekick_id
-        elif subsession_id in sessions:
-            plan.standalone.append((subsession_id, reason))
-    # Sessions that began each other would make one another's parent.
-    in_cycle = set()
-    for start in parents:
-        seen, current = set(), start
-        while current in parents and current not in seen:
-            seen.add(current)
-            current = parents[current]
-        if current == start:
-            in_cycle.add(start)
-    for subsession_id in sorted(in_cycle):
-        del parents[subsession_id]
-        plan.standalone.append((subsession_id, "it and the sidekick that began it began each other"))
-
-    rows_for: Dict[Tuple[str, str], List[SubsessionRow]] = {}
-    for row in rows:
-        if row.origin is None:
-            rows_for.setdefault((row.sidekick, row.target), []).append(row)
-    rewritten = set()
+def plan_subagent_rows(
+    connection: sqlite3.Connection,
+    state: StoredState,
+    converted: Dict[str, str],
+    rows_for: Dict[Tuple[str, str], List[SubsessionRow]],
+    plan: Plan,
+) -> Set[str]:
+    """Plans each converted subsession's subagent row in its sidekick's
+    transcript, rewriting the subsession row there or adding one on the
+    sidekick's latest turn, and answers the subsession rows rewritten."""
+    rewritten: Set[str] = set()
     next_orders: Dict[str, Tuple[int, int]] = {}
-    for subsession_id in sorted(parents):
-        sidekick_id = parents[subsession_id]
-        subsession = sessions[subsession_id]
+    for subsession_id, sidekick_id in converted.items():
+        subsession = state.sessions[subsession_id]
         own_rows = rows_for.get((sidekick_id, subsession_id), [])
-        if own_rows:
-            for row in own_rows:
-                plan.activity_rewrites.append((row.id, compact(subagent_payload(connection, subsession, row))))
-                plan.count("subagent")
-                rewritten.add(row.id)
-        else:
-            latest_turn = connection.execute(
+        for row in own_rows:
+            plan.activity_rewrites.append(Rewrite(row.id, compact(subagent_payload(connection, subsession, row))))
+            plan.count("subagent")
+            rewritten.add(row.id)
+        if not own_rows:
+            (latest_turn,) = connection.execute(
                 "SELECT id FROM turns WHERE session_id = ? ORDER BY row_order DESC LIMIT 1", (sidekick_id,)
             ).fetchone()
-            if latest_turn is None:
-                plan.standalone.append((subsession_id, "the sidekick that began it has no turn to show it in"))
-                continue
             if sidekick_id not in next_orders:
                 (row_order,) = connection.execute(
                     "SELECT COALESCE(MAX(row_order) + 1, 0) FROM activities WHERE session_id = ?", (sidekick_id,)
@@ -623,20 +781,25 @@ def plan_database(connection: sqlite3.Connection) -> Plan:
             row_order, transcript_order = next_orders[sidekick_id]
             next_orders[sidekick_id] = (row_order + 1, transcript_order + 1)
             plan.activity_inserts.append(
-                (
-                    str(uuid.uuid4()),
-                    sidekick_id,
-                    latest_turn[0],
-                    row_order,
-                    transcript_order,
-                    compact(subagent_payload(connection, subsession, None)),
+                SubagentRowInsert(
+                    id=str(uuid.uuid4()),
+                    session_id=sidekick_id,
+                    turn_id=latest_turn,
+                    row_order=row_order,
+                    transcript_order=transcript_order,
+                    payload=compact(subagent_payload(connection, subsession, None)),
                 )
             )
-        plan.conversions.append((subsession_id, sidekick_id))
+        plan.conversions.append(Conversion(subsession_id, sidekick_id))
+    return rewritten
 
-    for subsession_id, sidekick_id in plan.conversions:
+
+def plan_converted_history(connection: sqlite3.Connection, plan: Plan) -> None:
+    """Plans each converted subsession's own history: its sidekick's
+    messages become delegations, and its prompts go."""
+    for conversion in plan.conversions:
         for message_id, payload in connection.execute(
-            "SELECT id, payload FROM messages WHERE session_id = ? ORDER BY row_order", (subsession_id,)
+            "SELECT id, payload FROM messages WHERE session_id = ? ORDER BY row_order", (conversion.subsession,)
         ):
             message = decoded(payload)
             if not isinstance(message, dict) or message.get("role") != "user":
@@ -644,28 +807,32 @@ def plan_database(connection: sqlite3.Connection) -> Plan:
             author = message.get("author")
             if not (isinstance(author, dict) and author.get("kind") == "sidekick"):
                 continue
-            if author.get("session_id") != sidekick_id:
+            if author.get("session_id") != conversion.sidekick:
                 continue
             delegation = {}
             for key, value in message.items():
                 if key == "role":
-                    delegation[key] = {"delegation": {"session_id": sidekick_id, "name": None}}
+                    delegation[key] = {"delegation": {"session_id": conversion.sidekick, "name": None}}
                 elif key != "author":
                     delegation[key] = value
-            plan.message_rewrites.append((message_id, compact(delegation)))
+            plan.message_rewrites.append(Rewrite(message_id, compact(delegation)))
         (prompts,) = connection.execute(
-            "SELECT COUNT(*) FROM prompts WHERE session_id = ?", (subsession_id,)
+            "SELECT COUNT(*) FROM prompts WHERE session_id = ?", (conversion.subsession,)
         ).fetchone()
         (linked,) = connection.execute(
-            "SELECT COUNT(*) FROM turns WHERE session_id = ? AND prompt_id IS NOT NULL", (subsession_id,)
+            "SELECT COUNT(*) FROM turns WHERE session_id = ? AND prompt_id IS NOT NULL", (conversion.subsession,)
         ).fetchone()
         plan.prompts += prompts
         plan.unlinked_turns += linked
 
-    for row in rows:
+
+def plan_status_rows(state: StoredState, rewritten: Set[str], plan: Plan) -> None:
+    """Plans every subsession row no subagent row replaces as a status row
+    naming the session it began."""
+    for row in state.rows:
         if row.id in rewritten:
             continue
-        target = sessions.get(row.target)
+        target = state.sessions.get(row.target)
         title = row.title or (target.title if target is not None else "")
         if row.origin is not None:
             text, category = f'Started remote session "{title}" on {row.origin}', "remote"
@@ -673,12 +840,41 @@ def plan_database(connection: sqlite3.Connection) -> Plan:
             text, category = f'Started session "{title}" (deleted)', "deleted"
         else:
             text, category = f'Started session "{title}"', "standalone"
-        plan.activity_rewrites.append((row.id, compact({"kind": "status", "text": text})))
+        plan.activity_rewrites.append(Rewrite(row.id, compact({"kind": "status", "text": text})))
         plan.count(category)
 
-    if has_table(connection, "sidekick_acts"):
-        (plan.sidekick_acts,) = connection.execute("SELECT COUNT(*) FROM sidekick_acts").fetchone()
+
+def plan_database(connection: sqlite3.Connection) -> Plan:
+    """What `connection`'s database holds still to migrate, read without
+    writing anything."""
+    state = read_state(connection)
+    plan = Plan(state.mode)
+    plan.begun_by = state.begun_by
+    plan.sidekick_acts = state.sidekick_acts or 0
+
+    candidates: Dict[str, str] = {}
+    for subsession_id, sidekick_id in who_began(state, plan).items():
+        reason = why_not_intact(state, subsession_id, sidekick_id)
+        if reason is None:
+            candidates[subsession_id] = sidekick_id
+        elif subsession_id in state.sessions:
+            plan.left_standing.append(LeftStanding(subsession_id, reason))
+    candidates = without_cycles(candidates, plan)
+
+    rows_for: Dict[Tuple[str, str], List[SubsessionRow]] = {}
+    for row in state.rows:
+        if row.origin is None:
+            rows_for.setdefault((row.sidekick, row.target), []).append(row)
+    converted = settle_conversions(connection, candidates, rows_for, plan)
+    rewritten = plan_subagent_rows(connection, state, converted, rows_for, plan)
+    plan_converted_history(connection, plan)
+    plan_status_rows(state, rewritten, plan)
     return plan
+
+
+# --------------------------------------------------------------------------
+# Migrating
+# --------------------------------------------------------------------------
 
 
 def apply_plan(connection: sqlite3.Connection, plan: Plan) -> None:
@@ -686,25 +882,25 @@ def apply_plan(connection: sqlite3.Connection, plan: Plan) -> None:
     never the schema."""
     columns = columns_of(connection, "sessions")
     clear_begun_by = ", begun_by = NULL" if "begun_by" in columns else ""
-    for subsession_id, sidekick_id in plan.conversions:
+    for conversion in plan.conversions:
         connection.execute(
             "UPDATE sessions SET parent_session_id = ?, brokered = 1, settled_at = NULL, icon = NULL"
             f"{clear_begun_by} WHERE id = ?",
-            (sidekick_id, subsession_id),
+            (conversion.sidekick, conversion.subsession),
         )
-        connection.execute("UPDATE turns SET prompt_id = NULL WHERE session_id = ?", (subsession_id,))
-        connection.execute("DELETE FROM prompts WHERE session_id = ?", (subsession_id,))
+        connection.execute("UPDATE turns SET prompt_id = NULL WHERE session_id = ?", (conversion.subsession,))
+        connection.execute("DELETE FROM prompts WHERE session_id = ?", (conversion.subsession,))
     if clear_begun_by:
         connection.execute("UPDATE sessions SET begun_by = NULL WHERE begun_by IS NOT NULL")
-    for activity_id, payload in plan.activity_rewrites:
-        connection.execute("UPDATE activities SET payload = ? WHERE id = ?", (payload, activity_id))
+    for rewrite in plan.activity_rewrites:
+        connection.execute("UPDATE activities SET payload = ? WHERE id = ?", (rewrite.payload, rewrite.id))
     connection.executemany(
         "INSERT INTO activities (id, session_id, turn_id, row_order, transcript_order, payload) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         plan.activity_inserts,
     )
-    for message_id, payload in plan.message_rewrites:
-        connection.execute("UPDATE messages SET payload = ? WHERE id = ?", (payload, message_id))
+    for rewrite in plan.message_rewrites:
+        connection.execute("UPDATE messages SET payload = ? WHERE id = ?", (rewrite.payload, rewrite.id))
     if has_table(connection, "sidekick_acts"):
         connection.execute("DELETE FROM sidekick_acts")
 
@@ -712,6 +908,17 @@ def apply_plan(connection: sqlite3.Connection, plan: Plan) -> None:
 def connect(path: Path) -> sqlite3.Connection:
     # Autocommit, so the one transaction is the one this script opens.
     return sqlite3.connect(str(path), isolation_level=None, timeout=5)
+
+
+def connect_read_only(database: Path) -> sqlite3.Connection:
+    """A connection reading `database` that leaves nothing behind. One whose
+    WAL files are absent was closed cleanly, so the file alone holds all of
+    it, and it is read as it is rather than have SQLite make them."""
+    uri = database.resolve().as_uri()
+    sidecars = (database.with_name(database.name + suffix) for suffix in ("-wal", "-shm"))
+    if any(sidecar.exists() for sidecar in sidecars):
+        return sqlite3.connect(f"{uri}?mode=ro", uri=True)
+    return sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
 
 
 def backup_path(original: Path, stamp: str) -> Path:
@@ -724,8 +931,8 @@ def backup_path(original: Path, stamp: str) -> Path:
 
 
 def back_up_database(connection: sqlite3.Connection, database: Path, stamp: str) -> Path:
-    """An online backup of the database `connection` holds, WAL and all,
-    readable by no one the database itself is not."""
+    """An online backup of the database `connection` holds, WAL and all, in
+    one file readable by no one the database itself is not."""
     path = backup_path(database, stamp)
     os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     if sys.platform != "win32":
@@ -733,12 +940,22 @@ def back_up_database(connection: sqlite3.Connection, database: Path, stamp: str)
     copy = sqlite3.connect(str(path))
     try:
         connection.backup(copy)
+        # The copy inherits WAL mode; out of it, everything is in the one file.
+        (mode,) = copy.execute("PRAGMA journal_mode = DELETE").fetchone()
     finally:
         copy.close()
+    if mode != "delete":
+        raise MigrationError(f"the backup {path} could not be taken out of WAL mode")
+    # Some SQLite builds keep an empty index beside a file that was in WAL
+    # mode; nothing else has this new file open, so it goes too.
+    for suffix in ("-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
     return path
 
 
-def migrate_in_transaction(connection: sqlite3.Connection, on_pending=None) -> Plan:
+def migrate_in_transaction(connection: sqlite3.Connection, on_pending: Optional[Callable[[], None]] = None) -> Plan:
     """Migrates the database `connection` holds in one `BEGIN IMMEDIATE`
     transaction, calling `on_pending` first where anything is to change, and
     checks once committed that nothing is left."""
@@ -753,7 +970,11 @@ def migrate_in_transaction(connection: sqlite3.Connection, on_pending=None) -> P
         apply_plan(connection, plan)
         connection.execute("COMMIT")
     except BaseException:
-        connection.execute("ROLLBACK")
+        try:
+            connection.execute("ROLLBACK")
+        except sqlite3.Error:
+            # What failed is what to report, not that nothing was left to roll back.
+            pass
         raise
     left = plan_database(connection)
     if not left.is_empty():
@@ -768,10 +989,9 @@ def migrate_database(target: Target, dry_run: bool, stamp: str) -> None:
     if dry_run:
         scratch = tempfile.mkdtemp(prefix="shaman-migrate-")
         try:
-            copy_path = Path(scratch) / DATABASE_FILE
-            source = sqlite3.connect(str(target.database))
-            copy = connect(copy_path)
+            copy = connect(Path(scratch) / DATABASE_FILE)
             try:
+                source = connect_read_only(target.database)
                 try:
                     source.backup(copy)
                 finally:
@@ -825,6 +1045,8 @@ class Token(NamedTuple):
 
 _NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 _KEYWORD = re.compile(r"true|false|null")
+# A byte-order mark reads as whitespace, as it does to Shaman.
+_BLANK = " \t\r\n\ufeff"
 
 
 def tokenize(text: str) -> List[Token]:
@@ -836,8 +1058,8 @@ def tokenize(text: str) -> List[Token]:
     while position < length:
         character = text[position]
         start = position
-        if character in " \t\r\n﻿":
-            while position < length and text[position] in " \t\r\n﻿":
+        if character in _BLANK:
+            while position < length and text[position] in _BLANK:
                 position += 1
             tokens.append(Token("space", start, position))
         elif text.startswith("//", position):
@@ -908,6 +1130,15 @@ class Document:
     def has_comment(self, start: int, end: int) -> bool:
         return any(start <= comment.start and comment.end <= end for comment in self.comments)
 
+    def past_line_comment(self, position: int) -> int:
+        """Where the blanks after `position` end, and past a line comment
+        that follows them on the same line."""
+        after = _skip_blanks(self.text, position)
+        for comment in self.comments:
+            if comment.start == after and self.text.startswith("//", after):
+                return comment.end
+        return after
+
     def _next(self) -> Token:
         if self._index >= len(self._significant):
             raise JsoncError("the document ends early")
@@ -970,37 +1201,36 @@ def _skip_blanks(text: str, position: int) -> int:
     return position
 
 
+def _past_newline(text: str, position: int) -> Optional[int]:
+    """Past the line ending at `position`, or None where the line goes on."""
+    if text.startswith("\r\n", position):
+        return position + 2
+    if text.startswith("\n", position):
+        return position + 1
+    return position if position == len(text) else None
+
+
 def _member_removal(document: Document, holder: Node, member: Member) -> List[Tuple[int, int]]:
-    """The spans of `document` to delete to take `member` out of `holder`,
-    leaving the separators and lines around it as tidy as a hand would."""
+    """The spans of `document` to delete to take `member`, and anything
+    written inside it, out of `holder`, leaving the separators and lines
+    around it as tidy as a hand would."""
     text = document.text
     index = holder.members.index(member)
+    comma_before = holder.members[index - 1].comma if index > 0 else None
     start, end = member.key_token.start, member.value.end
-    if member.comma is None and index > 0:
-        before = holder.members[index - 1].comma
-        if before is not None and not document.has_comment(before.end, start):
-            # The last member takes the comma before it with it.
-            after = _skip_blanks(text, end)
-            if text.startswith("//", after):
-                end = next(token.end for token in document.comments if token.start == after)
-            return [(before.start, end)]
     deletions = []
-    if member.comma is None and index > 0:
-        before = holder.members[index - 1].comma
-        if before is not None:
-            deletions.append((before.start, before.end))
+    if member.comma is None and comma_before is not None:
+        if not document.has_comment(comma_before.end, start):
+            # The last member takes the comma before it with it.
+            return [(comma_before.start, document.past_line_comment(end))]
+        deletions.append((comma_before.start, comma_before.end))
     if member.comma is not None:
         end = member.comma.end
     line_start = text.rfind("\n", 0, start) + 1
-    if text[line_start:start].strip(" \t") == "" and line_start > holder.start:
-        after = _skip_blanks(text, end)
-        if text.startswith("//", after):
-            after = next(token.end for token in document.comments if token.start == after)
-        if text.startswith("\r\n", after):
-            deletions.append((line_start, after + 2))
-            return deletions
-        if text.startswith("\n", after) or after == len(text):
-            deletions.append((line_start, after + 1 if after < len(text) else after))
+    if text[line_start:start].strip(" \t") == "":
+        line_end = _past_newline(text, document.past_line_comment(end))
+        if line_end is not None:
+            deletions.append((line_start, line_end))
             return deletions
     if member.comma is not None:
         end = _skip_blanks(text, end)
@@ -1008,11 +1238,17 @@ def _member_removal(document: Document, holder: Node, member: Member) -> List[Tu
     return deletions
 
 
+def _deleted(text: str, deletions: List[Tuple[int, int]]) -> str:
+    for start, end in sorted(deletions, reverse=True):
+        text = text[:start] + text[end:]
+    return text
+
+
 def strip_hide_subsessions(text: str) -> Tuple[Optional[str], Optional[str]]:
     """`text` without `sidekick.hideSubsessions`, and without the `sidekick`
-    group too where the setting was all it held: `(None, None)` where the
-    document does not pin the setting, and `(None, warning)` where it is
-    written in a way this will not edit."""
+    group too, comments and all, where the setting was all it held:
+    `(None, None)` where the document does not pin the setting, and
+    `(None, warning)` where it is written in a way this will not edit."""
     if "hideSubsessions" not in text:
         return None, None
 
@@ -1044,30 +1280,24 @@ def strip_hide_subsessions(text: str) -> Tuple[Optional[str], Optional[str]]:
     setting = settings[0]
     if document.has_comment(setting.key_token.start, setting.value.end):
         return unusual("a comment is written inside it")
+    if len(group.value.members) == 1:
+        # Nothing would be left of the group but what was written about the
+        # setting, and a `sidekick` group the server knows nothing of would
+        # be reported at every start.
+        deletions = _member_removal(document, root, group)
+    else:
+        deletions = _member_removal(document, group.value, setting)
+    edited = _deleted(text, deletions)
     try:
-        edited = _deleted(text, _member_removal(document, group.value, setting))
-        # A group left holding nothing, not even a comment, goes with the
-        # setting, as the Server's own editor drops a group it emptied.
-        document = Document(edited)
-        group = next(member for member in document.root.members if member.key == "sidekick")
-        if not group.value.members and not document.has_comment(group.key_token.start, group.value.end):
-            edited = _deleted(edited, _member_removal(document, document.root, group))
-            Document(edited)
+        Document(edited)
     except JsoncError as error:
         return unusual(f"taking it out would leave the document invalid ({error})")
     return edited, None
 
 
-def _deleted(text: str, deletions: List[Tuple[int, int]]) -> str:
-    for start, end in sorted(deletions, reverse=True):
-        text = text[:start] + text[end:]
-    return text
-
-
 def clean_config(path: Path, dry_run: bool, stamp: str) -> None:
     try:
-        original = path.read_bytes()
-        text = original.decode("utf-8")
+        text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as error:
         print(f"warning: {path}: left {SETTING} in place because the file cannot be read: {error}", file=sys.stderr)
         return
@@ -1095,15 +1325,15 @@ def clean_config(path: Path, dry_run: bool, stamp: str) -> None:
 # --------------------------------------------------------------------------
 
 
+class _UsageError(Exception):
+    pass
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):
         self.print_usage(sys.stderr)
         print(f"{self.prog}: error: {message}", file=sys.stderr)
         raise _UsageError()
-
-
-class _UsageError(Exception):
-    pass
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1124,15 +1354,46 @@ def parser() -> argparse.ArgumentParser:
     return command
 
 
-def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, str]] = None) -> int:
+def refusals_to_run(targets: List[Target], guards: List[ChannelGuard], server_wait: float) -> List[str]:
+    """Takes every targeted channel's lock into `guards`, giving a stopping
+    server `server_wait` seconds in all, and answers why each channel still
+    held cannot be migrated."""
+    deadline = time.monotonic() + server_wait
+    refusals = []
+    for target in targets:
+        if target.state_dir is None:
+            print(
+                f"warning: {target.database} lies in no channel's data directory, so whether a Shaman "
+                "server is using it cannot be told; make sure none is.",
+                file=sys.stderr,
+            )
+            continue
+        if not target.database.is_file() or not target.state_dir.is_dir():
+            continue
+        guard = ChannelGuard(target.state_dir)
+        guards.append(guard)
+        try:
+            refusal = guard.take(deadline)
+        except OSError as error:
+            refusal = f"whether a Shaman server is running cannot be told: {error}"
+        if refusal is not None:
+            refusals.append(f"  {target.label}: {refusal}")
+    return refusals
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    environ: Optional[Mapping[str, str]] = None,
+    server_wait: float = SERVER_WAIT_SECONDS,
+) -> int:
     environ = os.environ if environ is None else environ
     try:
         arguments = parser().parse_args(list(sys.argv[1:] if argv is None else argv))
     except _UsageError:
         return EXIT_USAGE
-    except SystemExit as exit:
-        return exit.code if isinstance(exit.code, int) else EXIT_OK
-    roots = resolve_roots(environ, sys.platform, home_of(environ))
+    except SystemExit as stopped:
+        return stopped.code if isinstance(stopped.code, int) else EXIT_OK
+    roots = this_users_roots(environ)
 
     if arguments.db is not None:
         targets = [database_target(roots, Path(arguments.db))]
@@ -1151,34 +1412,18 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
         config = None
     elif arguments.config is not None:
         config = Path(arguments.config)
+        if not config.is_file():
+            print(f"error: no config document at {config}", file=sys.stderr)
+            return EXIT_USAGE
     elif arguments.db is not None:
         config = None
     else:
         config = active_config_document(Path(roots.config_root))
 
-    if config is not None and arguments.config is not None and not config.is_file():
-        print(f"error: no config document at {config}", file=sys.stderr)
-        return EXIT_USAGE
-
     guards: List[ChannelGuard] = []
     try:
         if not arguments.dry_run:
-            refusals = []
-            for target in targets:
-                if target.state_dir is None:
-                    print(f"warning: {target.database} lies in no channel's data directory, so whether a Shaman "
-                          "server is using it cannot be told; make sure none is.", file=sys.stderr)
-                    continue
-                if not target.database.is_file() or not target.state_dir.is_dir():
-                    continue
-                guard = ChannelGuard(target.state_dir)
-                guards.append(guard)
-                try:
-                    refusal = guard.take()
-                except OSError as error:
-                    refusal = f"whether a Shaman server is running cannot be told: {error}"
-                if refusal is not None:
-                    refusals.append(f"  {target.label}: {refusal}")
+            refusals = refusals_to_run(targets, guards, server_wait)
             if refusals:
                 print("error: stop Shaman before migrating; nothing was changed:", file=sys.stderr)
                 for refusal in refusals:

@@ -4,9 +4,9 @@ Run from the repository root on any platform:
 
     python3 -m unittest scripts/test_migrate_subsessions.py
 
-Every database these tests migrate is built from the Server's own Diesel
-migrations under `migrations/`, so the script is held to the schema the Server
-actually writes; the post-upgrade schema is that one with `sessions.begun_by`
+Every database these tests migrate is built from the server's own Diesel
+migrations under `migrations/`, in WAL mode as the server keeps it, so the
+script is held to the schema the server actually writes; the post-upgrade schema is that one with `sessions.begun_by`
 and `sidekick_acts` dropped and `sessions.remote_parent` added, as the
 structural migration that removes subsessions leaves it. Rows are written in
 the JSON shapes `src/storage/rows.rs` stores.
@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -44,7 +45,15 @@ def load_script():
 migrate = load_script()
 
 IS_WINDOWS = sys.platform == "win32"
-DROPS_COLUMNS = sqlite3.sqlite_version_info >= (3, 35, 0)
+
+
+def setUpModule():
+    # The script itself asks no such thing of SQLite; its tests' databases do.
+    if sqlite3.sqlite_version_info < (3, 35, 0):
+        raise RuntimeError(
+            "these tests build databases from Shaman's migrations, some of which drop a column, so they "
+            f"need SQLite 3.35 or later; this Python has SQLite {sqlite3.sqlite_version}"
+        )
 
 
 def new_id() -> str:
@@ -77,10 +86,11 @@ def dump(path: Path) -> list:
 
 
 class Store:
-    """A Shaman database built from the real Diesel migrations.
+    """A Shaman database built from the real Diesel migrations, in WAL mode
+    as the server always keeps it.
 
-    `schema` is "pre-upgrade" for a database the current Server wrote, or
-    "post-upgrade" for one the Server that drops subsessions has migrated.
+    `schema` is "pre-upgrade" for a database the current server wrote, or
+    "post-upgrade" for one the server that drops subsessions has migrated.
     """
 
     def __init__(self, path: Path, schema: str = "pre-upgrade"):
@@ -88,6 +98,7 @@ class Store:
         self.schema = schema
         connection = sqlite3.connect(str(path))
         try:
+            connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 "CREATE TABLE __diesel_schema_migrations ("
                 "version VARCHAR(50) PRIMARY KEY NOT NULL, "
@@ -339,6 +350,20 @@ class Store:
     def dump(self) -> list:
         return dump(self.path)
 
+    def close_cleanly(self) -> None:
+        """Leaves the database as a server closing it cleanly does where SQLite
+        removes its WAL files: everything in the one file, nothing beside it."""
+        connection = sqlite3.connect(str(self.path))
+        try:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            connection.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = self.path.with_name(self.path.name + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        assert os.listdir(self.path.parent) == [self.path.name], os.listdir(self.path.parent)
+
     def schema_and_migrations(self) -> tuple:
         return (
             self.query("SELECT type, name, sql FROM sqlite_master ORDER BY name"),
@@ -372,31 +397,44 @@ class Workspace(unittest.TestCase):
             handle.close()
         self._scratch.cleanup()
 
-    def store(self, channel: str = "release", schema: str = "pre-upgrade") -> Store:
-        directory = self.data if channel == "release" else self.data / channel
-        directory.mkdir(parents=True, exist_ok=True)
-        (self.state if channel == "release" else self.state / channel).mkdir(parents=True, exist_ok=True)
-        return Store(directory / "shaman.db", schema)
+    def data_dir(self, channel: str = "release") -> Path:
+        return self.data if channel == "release" else self.data / channel
 
-    def run_script(self, *argv: str, environ: dict | None = None) -> tuple:
+    def state_dir(self, channel: str = "release") -> Path:
+        directory = self.state if channel == "release" else self.state / channel
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def store(self, channel: str = "release", schema: str = "pre-upgrade") -> Store:
+        self.data_dir(channel).mkdir(parents=True, exist_ok=True)
+        self.state_dir(channel)
+        return Store(self.data_dir(channel) / "shaman.db", schema)
+
+    def pending_store(self, channel: str = "release") -> Store:
+        """A channel's database holding one subsession still to migrate."""
+        store = self.store(channel)
+        sidekick = store.session("Sidekick")
+        store.subsession_row(sidekick, store.turn(sidekick), store.session("Sub", begun_by=sidekick_author(sidekick)))
+        return store
+
+    def run_script(self, *argv: str, environ: dict | None = None, server_wait: float = 0.05) -> tuple:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = migrate.main(list(argv), environ=dict(self.environ, **(environ or {})))
+            code = migrate.main(list(argv), environ=dict(self.environ, **(environ or {})), server_wait=server_wait)
         return code, out.getvalue(), err.getvalue()
 
-    def migrated(self, *argv: str, environ: dict | None = None) -> str:
-        code, out, err = self.run_script(*argv, environ=environ)
+    def migrated(self, *argv: str, environ: dict | None = None, server_wait: float = 0.05) -> str:
+        code, out, err = self.run_script(*argv, environ=environ, server_wait=server_wait)
         self.assertEqual(code, 0, f"stdout:\n{out}\nstderr:\n{err}")
         return out
 
     def backups(self, directory: Path) -> list:
         return sorted(path.name for path in directory.iterdir() if ".bak-" in path.name)
 
-    def hold_lock(self, channel: str = "release") -> None:
-        """Holds the channel's election lock as a running Server would."""
-        state = self.state if channel == "release" else self.state / channel
-        state.mkdir(parents=True, exist_ok=True)
-        handle = open(state / "server.lock", "a+b")
+    def hold_lock(self, channel: str = "release"):
+        """Holds the channel's election lock as a running server would, until
+        `let_go` is called with what this answers."""
+        handle = open(self.state_dir(channel) / "server.lock", "a+b")
         handle.seek(0)
         if IS_WINDOWS:
             import msvcrt
@@ -407,11 +445,18 @@ class Workspace(unittest.TestCase):
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         self._held.append(handle)
+        return handle
+
+    def let_go(self, handle) -> None:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        handle.close()
 
     def write_runtime(self, pid: int, channel: str = "release") -> None:
-        state = self.state if channel == "release" else self.state / channel
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "runtime.json").write_text(
+        (self.state_dir(channel) / "runtime.json").write_text(
             json.dumps(
                 {
                     "base_url": "http://127.0.0.1:1",
@@ -424,6 +469,9 @@ class Workspace(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+
+    def listing(self, *directories: Path) -> list:
+        return [sorted(os.listdir(directory)) for directory in directories]
 
     def write_config(self, text: str, name: str = "shaman.jsonc") -> Path:
         path = self.config / name
@@ -448,7 +496,7 @@ CLEANED_CONFIG = """{
 
 
 class PreUpgradeConversion(Workspace):
-    """A database the current Server wrote: subsessions named by `begun_by`."""
+    """A database the current server wrote: subsessions named by `begun_by`."""
 
     def sidekick_with_subsession(self, store: Store, **subsession_row):
         sidekick = store.session("Sidekick")
@@ -762,6 +810,34 @@ class StandaloneAndDanglingSubsessions(Workspace):
         for session_id in (first, second):
             self.assertIsNone(store.session_row(session_id)["parent_session_id"])
 
+    def test_a_subsession_whose_sidekick_becomes_a_subagent_stays_standalone(self):
+        store = self.store()
+        root = store.session("Root sidekick")
+        root_turn = store.turn(root)
+        middle = store.session("Middle", begun_by=sidekick_author(root))
+        middle_turn = store.turn(middle)
+        leaf = store.session("Leaf", begun_by=sidekick_author(middle))
+        leaf_turn = store.turn(leaf)
+        below = store.session("Below", begun_by=sidekick_author(leaf))
+        store.turn(below)
+        store.subsession_row(root, root_turn, middle, title="Middle")
+        leaf_row = store.subsession_row(middle, middle_turn, leaf, title="Leaf")
+        below_row = store.subsession_row(leaf, leaf_turn, below, title="Below")
+
+        out = self.migrated()
+
+        self.assertEqual(store.session_row(middle)["parent_session_id"], root)
+        leaf_after = store.session_row(leaf)
+        self.assertIsNone(leaf_after["parent_session_id"])
+        self.assertIsNone(leaf_after["begun_by"])
+        self.assertEqual(leaf_after["brokered"], 0)
+        self.assertEqual(store.activity_payload(leaf_row), {"kind": "status", "text": 'Started session "Leaf"'})
+        self.assertIn(leaf, out)
+        # Judged as the database will stand: the leaf stays top-level, so
+        # what it began is a subagent of a top-level session after all.
+        self.assertEqual(store.session_row(below)["parent_session_id"], leaf)
+        self.assertEqual(store.activity_payload(below_row)["kind"], "subagent")
+
     def test_a_remote_subsession_row_becomes_a_status(self):
         store = self.store()
         sidekick = store.session("Sidekick")
@@ -807,9 +883,8 @@ class StandaloneAndDanglingSubsessions(Workspace):
         self.assertEqual(store.activity_payload(stray), {"kind": "status", "text": 'Started session "Begun"'})
 
 
-@unittest.skipUnless(DROPS_COLUMNS, "this SQLite cannot drop a column to build the post-upgrade schema")
 class PostUpgradeRecovery(Workspace):
-    """A database the Server that drops subsessions already migrated."""
+    """A database the server that drops subsessions already migrated."""
 
     def test_an_intact_local_subsession_is_found_from_its_row_alone(self):
         store = self.store(schema="post-upgrade")
@@ -882,26 +957,33 @@ class PostUpgradeRecovery(Workspace):
 
 
 class RunningTheScript(Workspace):
-    def pending_store(self, channel: str = "release") -> Store:
-        store = self.store(channel)
-        sidekick = store.session("Sidekick")
-        turn = store.turn(sidekick)
-        store.subsession_row(sidekick, turn, store.session("Sub", begun_by=sidekick_author(sidekick)))
-        return store
-
     def test_a_dry_run_reports_what_would_change_and_changes_nothing(self):
         store = self.pending_store()
         config = self.write_config(HIDING_CONFIG)
         dumped = store.dump()
-        listing = sorted(os.listdir(self.data)), sorted(os.listdir(self.config))
+        listing = self.listing(self.data, self.state, self.config)
+        modified = store.path.stat().st_mtime_ns
 
         out = self.migrated("--dry-run")
 
+        self.assertEqual(self.listing(self.data, self.state, self.config), listing)
+        self.assertEqual(store.path.stat().st_mtime_ns, modified)
         self.assertEqual(store.dump(), dumped)
-        self.assertEqual(config.read_text(encoding="utf-8"), HIDING_CONFIG)
-        self.assertEqual((sorted(os.listdir(self.data)), sorted(os.listdir(self.config))), listing)
+        self.assertEqual(config.read_bytes().decode("utf-8"), HIDING_CONFIG)
         self.assertIn("would change", out)
         self.assertIn("hideSubsessions", out)
+
+    def test_a_dry_run_of_a_cleanly_closed_database_leaves_nothing_beside_it(self):
+        store = self.pending_store()
+        store.close_cleanly()
+        listing = self.listing(self.data)
+        modified = store.path.stat().st_mtime_ns
+
+        out = self.migrated("--dry-run")
+
+        self.assertIn("subsessions converted into brokered subagents: 1", out)
+        self.assertEqual(self.listing(self.data), listing)
+        self.assertEqual(store.path.stat().st_mtime_ns, modified)
 
     def test_a_dry_run_is_not_stopped_by_a_running_server(self):
         self.pending_store()
@@ -923,8 +1005,8 @@ class RunningTheScript(Workspace):
         self.assertRegex(database_backup, r"^shaman\.db" + stamp)
         self.assertRegex(config_backup, r"^shaman\.jsonc" + stamp)
         self.assertEqual(dump(self.data / database_backup), dumped)
-        self.assertEqual((self.config / config_backup).read_text(encoding="utf-8"), HIDING_CONFIG)
-        self.assertEqual(config.read_text(encoding="utf-8"), CLEANED_CONFIG)
+        self.assertEqual((self.config / config_backup).read_bytes().decode("utf-8"), HIDING_CONFIG)
+        self.assertEqual(config.read_bytes().decode("utf-8"), CLEANED_CONFIG)
         migrated = store.dump()
 
         out = self.migrated()
@@ -977,7 +1059,7 @@ class RunningTheScript(Workspace):
             self.assertEqual(len(self.backups(store.path.parent)), 1, store.path)
         self.assertEqual(self.backups(stray), [])
         self.assertEqual(len(self.backups(self.config)), 1)
-        self.assertEqual((self.config / "shaman.jsonc").read_text(encoding="utf-8"), CLEANED_CONFIG)
+        self.assertEqual((self.config / "shaman.jsonc").read_bytes().decode("utf-8"), CLEANED_CONFIG)
 
     def test_db_names_a_database_and_cleans_a_config_only_when_named_too(self):
         store = Store(self.root / "elsewhere.db")
@@ -987,14 +1069,14 @@ class RunningTheScript(Workspace):
 
         self.migrated("--db", str(store.path))
 
-        self.assertEqual((self.config / "shaman.jsonc").read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual((self.config / "shaman.jsonc").read_bytes().decode("utf-8"), HIDING_CONFIG)
         named = self.root / "named.jsonc"
-        named.write_text(HIDING_CONFIG, encoding="utf-8")
+        named.write_bytes(HIDING_CONFIG.encode("utf-8"))
 
         self.migrated("--db", str(store.path), "--config", str(named))
 
-        self.assertEqual(named.read_text(encoding="utf-8"), CLEANED_CONFIG)
-        self.assertEqual((self.config / "shaman.jsonc").read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual(named.read_bytes().decode("utf-8"), CLEANED_CONFIG)
+        self.assertEqual((self.config / "shaman.jsonc").read_bytes().decode("utf-8"), HIDING_CONFIG)
 
     def test_a_named_config_that_is_missing_stops_the_run_before_anything_changes(self):
         store = self.pending_store()
@@ -1014,7 +1096,10 @@ class RunningTheScript(Workspace):
             [sys.executable, str(SCRIPT), "--dry-run"],
             capture_output=True,
             text=True,
-            env=dict(os.environ, **self.environ),
+            env=dict(
+                {name: value for name, value in os.environ.items() if not name.startswith(("SHAMAN_", "XDG_"))},
+                **self.environ,
+            ),
         )
 
         self.assertEqual(finished.returncode, 0, finished.stderr)
@@ -1027,7 +1112,7 @@ class RunningTheScript(Workspace):
 
         self.migrated("--no-config")
 
-        self.assertEqual((self.config / "shaman.jsonc").read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual((self.config / "shaman.jsonc").read_bytes().decode("utf-8"), HIDING_CONFIG)
 
     def test_db_and_channel_flags_cannot_be_combined(self):
         for flags in (["--db", "x.db", "--channel", "dev"], ["--db", "x.db", "--all-channels"], ["--config", "c", "--no-config"]):
@@ -1042,8 +1127,8 @@ class RunningTheScript(Workspace):
 
         self.migrated()
 
-        self.assertEqual(primary.read_text(encoding="utf-8"), CLEANED_CONFIG)
-        self.assertEqual(fallback.read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual(primary.read_bytes().decode("utf-8"), CLEANED_CONFIG)
+        self.assertEqual(fallback.read_bytes().decode("utf-8"), HIDING_CONFIG)
 
     def test_the_fallback_config_document_is_cleaned_when_alone(self):
         self.pending_store()
@@ -1051,7 +1136,7 @@ class RunningTheScript(Workspace):
 
         self.migrated()
 
-        self.assertEqual(fallback.read_text(encoding="utf-8"), CLEANED_CONFIG)
+        self.assertEqual(fallback.read_bytes().decode("utf-8"), CLEANED_CONFIG)
 
     @unittest.skipIf(IS_WINDOWS, "Windows keeps no POSIX mode bits")
     def test_the_config_document_keeps_its_permissions(self):
@@ -1071,7 +1156,7 @@ class RunningTheScript(Workspace):
         code, out, err = self.run_script()
 
         self.assertEqual(code, 0)
-        self.assertEqual(config.read_text(encoding="utf-8"), text)
+        self.assertEqual(config.read_bytes().decode("utf-8"), text)
         self.assertIn(str(config), err)
         self.assertIn("sidekick.hideSubsessions", err)
         self.assertEqual(self.backups(self.config), [])
@@ -1095,12 +1180,6 @@ class RunningTheScript(Workspace):
 
 
 class RunningServerPreflight(Workspace):
-    def pending_store(self, channel: str = "release") -> Store:
-        store = self.store(channel)
-        sidekick = store.session("Sidekick")
-        store.subsession_row(sidekick, store.turn(sidekick), store.session("Sub", begun_by=sidekick_author(sidekick)))
-        return store
-
     def assert_refused(self, *argv: str) -> str:
         code, _, err = self.run_script(*argv)
         self.assertEqual(code, 1, err)
@@ -1116,7 +1195,7 @@ class RunningServerPreflight(Workspace):
 
         self.assertIn("server.lock", err)
         self.assertEqual(store.dump(), dumped)
-        self.assertEqual(config.read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual(config.read_bytes().decode("utf-8"), HIDING_CONFIG)
         self.assertEqual(self.backups(self.data), [])
 
     def test_a_live_process_in_the_runtime_descriptor_refuses_the_run(self):
@@ -1149,7 +1228,7 @@ class RunningServerPreflight(Workspace):
 
         self.assertIn("zeta", err)
         self.assertEqual([store.dump() for store in stores], dumps)
-        self.assertEqual(config.read_text(encoding="utf-8"), HIDING_CONFIG)
+        self.assertEqual(config.read_bytes().decode("utf-8"), HIDING_CONFIG)
         for store in stores:
             self.assertEqual(self.backups(store.path.parent), [])
 
@@ -1158,6 +1237,18 @@ class RunningServerPreflight(Workspace):
         self.hold_lock("dev")
 
         self.assert_refused("--db", str(store.path))
+
+    def test_a_server_letting_its_lock_go_while_the_script_waits_does_not_refuse_the_run(self):
+        self.pending_store()
+        held = self.hold_lock()
+        stopping = threading.Timer(0.1, self.let_go, (held,))
+        stopping.start()
+        try:
+            self.migrated(server_wait=10)
+        finally:
+            stopping.join()
+
+        self.assertEqual(len(self.backups(self.data)), 1)
 
     def test_the_lock_is_let_go_after_the_run(self):
         self.pending_store()
@@ -1197,9 +1288,11 @@ class ConfigDocumentEditing(unittest.TestCase):
         text = '{\n  "a": 1,\n  "sidekick": {\n    "hideSubsessions": true,\n  },\n}\n'
         self.assertEqual(self.edited(text), '{\n  "a": 1,\n}\n')
 
-    def test_a_group_holding_a_comment_stays(self):
-        text = '{\n  "sidekick": {\n    // Mine.\n    "hideSubsessions": true\n  }\n}\n'
-        self.assertEqual(self.edited(text), '{\n  "sidekick": {\n    // Mine.\n  }\n}\n')
+    def test_a_group_left_holding_only_comments_goes_with_them(self):
+        text = '{\n  "a": 1,\n  "sidekick": { // hide the clutter\n    "hideSubsessions": true\n  }\n}\n'
+        self.assertEqual(self.edited(text), '{\n  "a": 1\n}\n')
+        text = '{\n  // Mine.\n  "sidekick": {\n    /* Why. */\n    "hideSubsessions": true,\n  },\n}\n'
+        self.assertEqual(self.edited(text), '{\n  // Mine.\n}\n')
 
     def test_a_trailing_line_comment_goes_with_its_line(self):
         text = '{\n  "sidekick": {\n    "x": 2,\n    "hideSubsessions": true // tidy\n  }\n}\n'
@@ -1215,6 +1308,9 @@ class ConfigDocumentEditing(unittest.TestCase):
         self.assertEqual(
             self.edited('{"sidekick": {"hideSubsessions": true, "b": 2}}'), '{"sidekick": {"b": 2}}'
         )
+
+    def test_a_byte_order_mark_is_kept(self):
+        self.assertEqual(self.edited("\ufeff" + HIDING_CONFIG), "\ufeff" + CLEANED_CONFIG)
 
     def test_crlf_line_endings_are_kept(self):
         text = HIDING_CONFIG.replace("\n", "\r\n")
@@ -1267,11 +1363,26 @@ class PlatformRoots(unittest.TestCase):
         bare = self.roots("linux", "/home/ada")
         self.assertEqual(bare.data_base, PurePosixPath("/home/ada/.local/share/shaman"))
 
+    def test_windows_prefers_the_known_folder_to_the_environment(self):
+        roots = migrate.resolve_roots(
+            {"LOCALAPPDATA": r"C:\Stale"}, "win32", r"C:\Users\ada", local_app_data=r"D:\Local"
+        )
+        self.assertEqual(roots.data_base, PureWindowsPath(r"D:\Local\shaman"))
+
     def test_windows_keeps_both_in_local_app_data(self):
         roots = self.roots("win32", r"C:\Users\ada", LOCALAPPDATA=r"C:\Users\ada\AppData\Local", XDG_CONFIG_HOME="/x")
         self.assertEqual(roots.data_base, PureWindowsPath(r"C:\Users\ada\AppData\Local\shaman"))
         self.assertEqual(roots.state_base, roots.data_base)
         self.assertEqual(roots.config_root, PureWindowsPath(r"C:\Users\ada\.config\shaman"))
+
+    @unittest.skipUnless(IS_WINDOWS, "known folders are Windows' own")
+    def test_windows_reads_its_known_folders(self):
+        local = migrate.known_folder(migrate.LOCAL_APP_DATA_FOLDER)
+        profile = migrate.known_folder(migrate.PROFILE_FOLDER)
+        self.assertEqual(os.path.normcase(local), os.path.normcase(os.environ["LOCALAPPDATA"]))
+        self.assertEqual(os.path.normcase(profile), os.path.normcase(os.environ["USERPROFILE"]))
+        roots = migrate.this_users_roots({})
+        self.assertEqual(str(roots.data_base).lower(), os.path.join(local, "shaman").lower())
 
     def test_shamans_own_variables_win(self):
         roots = self.roots(
@@ -1303,7 +1414,7 @@ class Portability(unittest.TestCase):
                 imported.add(node.module.split(".")[0])
         standard = {
             "__future__", "argparse", "ctypes", "datetime", "errno", "fcntl", "json", "msvcrt", "os", "re",
-            "shutil", "sqlite3", "stat", "sys", "tempfile", "typing", "uuid", "pathlib",
+            "shutil", "sqlite3", "stat", "sys", "tempfile", "time", "typing", "uuid", "pathlib",
         }
         self.assertLessEqual(imported, standard)
 
