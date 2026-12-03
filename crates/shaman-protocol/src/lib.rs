@@ -2860,6 +2860,10 @@ travels_as!(PenaltyThreshold, f64);
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BrokerSettings {
     pub enabled: bool,
+    /// Whether an Agent other than a Sidekick may spawn brokered Subagents in
+    /// other Workspaces and on paired Remotes, rather than in its own
+    /// Workspace alone. A Sidekick may whatever this holds.
+    pub cross_workspace_subagents: bool,
     /// How many Sessions deep a tree may stand through the Broker, its
     /// top-level Session counting as the first: a spawn that would place its
     /// Subagent deeper is refused.
@@ -2874,8 +2878,9 @@ impl Default for BrokerSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_depth: 3,
-            max_concurrent_subagents: 6,
+            cross_workspace_subagents: true,
+            max_depth: 4,
+            max_concurrent_subagents: 10,
         }
     }
 }
@@ -3891,6 +3896,9 @@ pub enum SettingMutation {
         value: Option<IpAddr>,
     },
     BrokerEnabled {
+        value: Option<bool>,
+    },
+    BrokerCrossWorkspaceSubagents {
         value: Option<bool>,
     },
     BrokerMaxDepth {

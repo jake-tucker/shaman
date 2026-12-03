@@ -837,7 +837,7 @@ needed**, once GitHub says.
 ### Serving with no port open
 
 A Server Serving through a Relay needs no listening port at all. The **Serving listener** setting, in the
-Experimental tab of the settings panel (`/settings`), is on unless turned off: off, the Server binds no port while it
+Orchestration tab of the settings panel (`/settings`), is on unless turned off: off, the Server binds no port while it
 Serves, and is reached only through the Relays it Serves through, and `/serve` offers none of the machine's own
 addresses.
 
@@ -900,7 +900,7 @@ replacing the file.
 ```
 
 Each address appears in `/relay` marked **pinned**, reading **Login needed**, with nothing typed on that machine. The
-list is also on the Experimental tab of `/settings`, which edits the same Config Document.
+list is also on the Orchestration tab of `/settings`, which edits the same Config Document.
 
 A pinned address is an entry and that is all. It logs in to nothing and opens nothing, and it sends the Relay no traffic
 at all until a user logs in there. Each machine's Login is still formed by its own user, as under

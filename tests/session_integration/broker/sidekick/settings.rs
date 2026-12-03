@@ -248,7 +248,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         ("notifications.events", json!("all"), "desktop"),
         ("appearance.showIcons", json!(false), "tui"),
         ("appearance.mode", json!("dark"), "every_client"),
-        ("broker.maxDepth", json!(3), "server"),
+        ("broker.maxDepth", json!(4), "server"),
     ] {
         assert_eq!(
             rows.iter().find(|row| row["key"] == json!(key)),
@@ -263,7 +263,7 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         &json!("panda"),
         "a Setting nothing pins lists its built-in default"
     );
-    assert_eq!(listed_value(&rows, "broker.maxDepth"), &json!(3));
+    assert_eq!(listed_value(&rows, "broker.maxDepth"), &json!(4));
     assert_eq!(
         listed_value(&rows, "provider.claude.enabled"),
         &json!(false)
@@ -285,17 +285,23 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         "a group lists its own Settings alone"
     );
     assert_eq!(
-        keys(&list_settings(&mut sidekick, json!({ "group": "experimental" })).await),
+        keys(&list_settings(&mut sidekick, json!({ "group": "orchestration" })).await),
         [
             "broker.enabled",
+            "broker.crossWorkspaceSubagents",
             "broker.maxDepth",
             "broker.maxConcurrentSubagents",
+        ],
+        "and the Serving Settings in the same group are left out of it"
+    );
+    assert_eq!(
+        keys(&list_settings(&mut sidekick, json!({ "group": "experimental" })).await),
+        [
             "provider.copilot.fusionTiers",
             "compaction.scheduled.enabled",
             "compaction.scheduled.minimumPenalty",
             "compaction.scheduled.sessions"
-        ],
-        "and the Serving Settings in the same group are left out of it"
+        ]
     );
     assert_eq!(
         set(
@@ -315,7 +321,8 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
     assert_eq!(
         refusal,
         "list_settings' `group` must be one of `appearance`, `general`, `transcript`, \
-         `providers`, `source_control`, `experimental`; `serving` is none of them."
+         `providers`, `source_control`, `orchestration`, `experimental`; `serving` is none of \
+         them."
     );
 
     server.shutdown().await.expect("shut down server");
@@ -886,7 +893,7 @@ async fn a_relay_a_config_document_pins_is_told_to_no_sidekick_and_set_by_none()
     let descriptor = server.descriptor().clone();
     let (_sidekick, mut sidekick, _provider) = start_sidekick(&descriptor, &mut claude).await;
 
-    for arguments in [json!({}), json!({ "group": "experimental" })] {
+    for arguments in [json!({}), json!({ "group": "orchestration" })] {
         let rows = list_settings(&mut sidekick, arguments).await;
         assert!(!keys(&rows).contains(&"serving.relays"));
         let listed = serde_json::to_string(&rows).expect("rows serialize");
@@ -1221,8 +1228,9 @@ async fn a_change_a_sidekick_makes_adopts_no_outside_edit_of_its_own_posture() {
 }
 
 /// A Setting bounding what Agents may do — those an Approval Posture is made
-/// of, and the Workspace Roots — or doing what no later change undoes —
-/// automatic Worktree Reclaim — is
+/// of, the Workspace Roots, and whether Agents may spawn Subagents beyond
+/// their own Workspace — or doing what no later change undoes — automatic
+/// Worktree Reclaim — is
 /// listed and described, so a Sidekick can tell the user what it says, but
 /// never changed, its pin neither set nor removed, the refusal saying why and
 /// that the user may change it.
@@ -1253,6 +1261,7 @@ async fn a_setting_a_sidekick_may_only_read_is_listed_and_described_but_never_ch
         "provider.claude.permissionMode",
         "worktree.autoReclaim",
         "workspace.roots",
+        "broker.crossWorkspaceSubagents",
     ] {
         assert!(keys_read_only.contains(&key), "{keys_read_only:?}");
     }

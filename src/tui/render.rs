@@ -4768,6 +4768,10 @@ fn render_theme_picker(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
 /// the drawing does.
 const SETTINGS_TAB_GAP: &str = "  ";
 
+/// What a tab bar too narrow for every tab draws in place of those it leaves
+/// out at either end.
+const SETTINGS_TAB_ELIDED: &str = "…";
+
 /// What stands between two controls the footer teaches.
 const SETTINGS_HINT_GAP: &str = " · ";
 
@@ -4848,12 +4852,13 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
             .saturating_add(area.width)
             .saturating_sub(1)
             .max(content_left);
-    // Every tab, always, so the reader can see what the panel holds without
-    // visiting it; the active one is drawn as the accent. A box too short for
+    // Every tab where the box is wide enough, so the reader can see what the
+    // panel holds without visiting it, and otherwise the run around the active
+    // one; the active one is drawn as the accent. A box too short for
     // its own content gives this line up first, because a tab bar over no rows
     // says nothing about the Settings the reader came for.
-    let tabs =
-        (content_height >= 4).then(|| settings_tab_bar(state, content_left, content_top, theme));
+    let tabs = (content_height >= 4)
+        .then(|| settings_tab_bar(state, content_left, content_top, content_width, theme));
     let footer_rows = usize::from(content_height >= 3);
     let footer = Line::styled(
         settings_footer(&rows, provider, panel.lists_providers(), content_width),
@@ -5190,40 +5195,103 @@ fn render_split_settings_panel(
     );
 }
 
-/// The tab bar heading the panel at `top`, its labels from `left`, and where
-/// each label was drawn, which is what a pointer over the bar resolves
-/// against.
+/// The tab bar heading the panel at `top`, its labels from `left` across
+/// `room` columns, and where each label was drawn, which is what a pointer
+/// over the bar resolves against. A bar with too little room for every tab
+/// draws the run [`settings_tab_window`] picks, an ellipsis at each end it
+/// leaves tabs out of, unless the active tab alone is too wide for it.
 fn settings_tab_bar(
     state: &TuiState,
     left: u16,
     top: u16,
+    room: usize,
     theme: &Theme,
 ) -> (Line<'static>, TabBar) {
+    let tabs = state.settings_panel.tabs();
+    let widths = tabs.iter().map(|tab| tab.title.width()).collect::<Vec<_>>();
+    let active = tabs.iter().position(|tab| tab.active).unwrap_or_default();
+    let window = settings_tab_window(&widths, active, room);
+    // Ellipses only where they fit beside the run: a bar too narrow for even
+    // the active tab with them draws it alone.
+    let elide = run_width(&widths, &window) <= room;
     let mut spans = Vec::new();
     let mut labels = Vec::new();
     let mut column = left;
-    for tab in state.settings_panel.tabs() {
+    let push = |spans: &mut Vec<Span<'static>>, span: Span<'static>, column: &mut u16| {
         if !spans.is_empty() {
             spans.push(Span::raw(SETTINGS_TAB_GAP));
-            column =
+            *column =
                 column.saturating_add(u16::try_from(SETTINGS_TAB_GAP.width()).unwrap_or(u16::MAX));
         }
-        let width = u16::try_from(tab.title.width()).unwrap_or(u16::MAX);
+        let width = u16::try_from(span.width()).unwrap_or(u16::MAX);
+        let drawn = *column..column.saturating_add(width);
+        *column = drawn.end;
+        spans.push(span);
+        drawn
+    };
+    if elide && window.start > 0 {
+        push(
+            &mut spans,
+            Span::styled(SETTINGS_TAB_ELIDED, theme.text.subdued),
+            &mut column,
+        );
+    }
+    for tab in &tabs[window.clone()] {
+        let columns = push(
+            &mut spans,
+            Span::styled(
+                tab.title,
+                if tab.active {
+                    theme.accent.primary.add_modifier(Modifier::BOLD)
+                } else {
+                    theme.text.subdued
+                },
+            ),
+            &mut column,
+        );
         labels.push(TabSpan {
             tab: tab.tab,
-            columns: column..column.saturating_add(width),
+            columns,
         });
-        column = column.saturating_add(width);
-        spans.push(Span::styled(
-            tab.title,
-            if tab.active {
-                theme.accent.primary.add_modifier(Modifier::BOLD)
-            } else {
-                theme.text.subdued
-            },
-        ));
+    }
+    if elide && window.end < tabs.len() {
+        push(
+            &mut spans,
+            Span::styled(SETTINGS_TAB_ELIDED, theme.text.subdued),
+            &mut column,
+        );
     }
     (Line::from(spans), TabBar { row: top, labels })
+}
+
+/// Which run of tabs, each as wide as `widths` says, a bar `room` columns wide
+/// draws around the `active` one: every tab where they all fit, and otherwise
+/// the run that fits the most of them, an ellipsis counted at each end it
+/// leaves tabs out of. Of runs fitting as many, it keeps a tab beside the
+/// active one on either side where it can, so the reader sees where Left and
+/// Right lead, and otherwise starts as early as it can, so the bar moves only
+/// once the reader walks it past its end. Where no run fits, it is the active
+/// tab alone, which [`settings_tab_bar`] draws without ellipses, cut short.
+fn settings_tab_window(widths: &[usize], active: usize, room: usize) -> std::ops::Range<usize> {
+    (0..=active)
+        .flat_map(|start| (active + 1..=widths.len()).map(move |end| start..end))
+        .filter(|run| run_width(widths, run) <= room)
+        .max_by_key(|run| {
+            let beside = usize::from(run.start < active) + usize::from(active + 1 < run.end);
+            (run.len(), beside, std::cmp::Reverse(run.start))
+        })
+        .unwrap_or(active..active + 1)
+}
+
+/// How many columns a bar drawing `run` of the tabs `widths` measures takes:
+/// its labels, the gaps between them, and an ellipsis and its gap at each end
+/// it leaves tabs out of.
+fn run_width(widths: &[usize], run: &std::ops::Range<usize>) -> usize {
+    let gap = SETTINGS_TAB_GAP.width();
+    let elided_width = SETTINGS_TAB_ELIDED.width() + gap;
+    widths[run.clone()].iter().sum::<usize>()
+        + gap * run.len().saturating_sub(1)
+        + elided_width * (usize::from(run.start > 0) + usize::from(run.end < widths.len()))
 }
 
 fn render_onboarding(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {

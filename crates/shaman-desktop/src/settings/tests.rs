@@ -301,6 +301,8 @@ fn real_schema_lists_desktop_fixed_client_settings_under_four_groups_with_foot_n
         assert_eq!(text_of(&rt, &group_key(*group)), group_heading(*group));
     }
     assert!(find(&rt, &group_key(SettingGroup::Providers)).is_none());
+    // Orchestration holds Server Settings alone, so no Client Setting brings it here.
+    assert!(find(&rt, &group_key(SettingGroup::Orchestration)).is_none());
     assert!(find(&rt, &group_key(SettingGroup::Experimental)).is_none());
 
     let listed = listed_rows(SCHEMA);

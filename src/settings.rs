@@ -582,6 +582,20 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        SettingMutation::BrokerCrossWorkspaceSubagents { .. } => ServerDeclaration {
+            // Turned on, it widens where every other Agent may spawn Subagents,
+            // which no Sidekick may do for them (ADR 0043).
+            sidekick: SidekickAccess::ReadOnly {
+                why: "it widens which workspaces and paired remotes ordinary agents may spawn \
+                      subagents in, which is the user's alone to allow",
+            },
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |enabled| {
+                    settings.broker.cross_workspace_subagents = enabled;
+                })
+            },
+        },
         SettingMutation::BrokerMaxDepth { .. } => ServerDeclaration {
             sidekick: SidekickAccess::ReadAndChange,
             outside_edit: OutsideEdit::AtNextStart,
@@ -1356,6 +1370,9 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::ServingBindAddress { value } => (SERVING_BIND_ADDRESS, pinned(value)),
         SettingMutation::ServingRelays { value } => (SERVING_RELAYS, pinned(value)),
         SettingMutation::BrokerEnabled { value } => (BROKER_ENABLED, pinned(value)),
+        SettingMutation::BrokerCrossWorkspaceSubagents { value } => {
+            (BROKER_CROSS_WORKSPACE_SUBAGENTS, pinned(value))
+        }
         SettingMutation::BrokerMaxDepth { value } => (BROKER_MAX_DEPTH, pinned(value)),
         SettingMutation::BrokerMaxConcurrentSubagents { value } => {
             (BROKER_MAX_CONCURRENT_SUBAGENTS, pinned(value))
@@ -2231,16 +2248,18 @@ mod tests {
                 "one of \"ask\", \"auto\", or \"allowAll\"".to_owned(),
                 "one of true or false".to_owned(),
                 "one of \"default\", \"acceptEdits\", \"dontAsk\", \"bypassPermissions\", or \"auto\"".to_owned(),
-                "one of false or true".to_owned(),
+                // Broker on, and Subagents beyond their own Workspace.
                 "one of true or false".to_owned(),
-                "a port from 0 to 65535".to_owned(),
-                "one of \"127.0.0.1\", \"::1\", \"0.0.0.0\", \"::\", or an IP address".to_owned(),
-                "a list of http:// or https:// addresses each naming a relay's host".to_owned(),
                 "one of true or false".to_owned(),
                 // A Broker cap names both ends of what it takes, the upper one
                 // being the most the count it is kept in can hold.
                 "an integer from 1 to 4294967295".to_owned(),
                 "an integer from 1 to 4294967295".to_owned(),
+                "one of false or true".to_owned(),
+                "one of true or false".to_owned(),
+                "a port from 0 to 65535".to_owned(),
+                "one of \"127.0.0.1\", \"::1\", \"0.0.0.0\", \"::\", or an IP address".to_owned(),
+                "a list of http:// or https:// addresses each naming a relay's host".to_owned(),
                 "one of false or true".to_owned(),
                 "one of false or true".to_owned(),
                 // An amount of money is described, since no word lists it.
@@ -3009,6 +3028,7 @@ mod tests {
                 "provider.codex.sandboxMode",
                 "provider.copilot.permissions",
                 "provider.claude.permissionMode",
+                "broker.crossWorkspaceSubagents",
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
@@ -3017,7 +3037,7 @@ mod tests {
         );
         assert_eq!(
             declaring(|access| access == SidekickAccess::ReadAndChange).len(),
-            SCHEMA.len() - 15
+            SCHEMA.len() - 16
         );
         for descriptor in SCHEMA {
             if let SidekickAccess::ReadOnly { why } = descriptor.sidekick() {

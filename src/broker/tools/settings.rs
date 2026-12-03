@@ -80,8 +80,8 @@ pub(super) const LIST_SETTINGS_DESCRIPTION: &str = concat!(
      Providers behave and how its Clients present it — each as its key, the \
      value in force and what it governs, so you can find the one to describe or \
      set. Takes one optional argument, \"group\": one of \"appearance\", \"general\", \
-     \"transcript\", \"providers\", \"source_control\" or \"experimental\", the \
-     tab of Shaman's settings panel by that name, to list only its Settings. \
+     \"transcript\", \"providers\", \"source_control\", \"orchestration\" or \
+     \"experimental\", the tab of Shaman's settings panel by that name, to list only its Settings. \
      Answers with JSON of the shape {\"settings\": [{\"key\": \"...\", \"value\": \
      ..., \"governs\": \"...\"}, ...]}, each value as a Config Document spells it — \
      a string, true or false, a number, a list, or an object — whether the user \
@@ -1108,17 +1108,23 @@ mod tests {
             })
         );
         assert_eq!(
-            listed_keys(&listing(&in_force, Some(SettingGroup::Experimental))),
+            listed_keys(&listing(&in_force, Some(SettingGroup::Orchestration))),
             [
                 "broker.enabled",
+                "broker.crossWorkspaceSubagents",
                 "broker.maxDepth",
                 "broker.maxConcurrentSubagents",
+            ],
+            "the Serving Settings beside them are left out"
+        );
+        assert_eq!(
+            listed_keys(&listing(&in_force, Some(SettingGroup::Experimental))),
+            [
                 "provider.copilot.fusionTiers",
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
                 "compaction.scheduled.sessions"
-            ],
-            "the Serving Settings beside them are left out"
+            ]
         );
     }
 
@@ -1127,6 +1133,22 @@ mod tests {
         assert_eq!(
             group_argument(&arguments(json!({ "group": "source_control" }))),
             Ok(Some(SettingGroup::SourceControl))
+        );
+        assert_eq!(
+            group_argument(&arguments(json!({ "group": "orchestration" }))),
+            Ok(Some(SettingGroup::Orchestration))
+        );
+        assert_eq!(
+            list_settings_schema()["properties"]["group"]["enum"],
+            json!([
+                "appearance",
+                "general",
+                "transcript",
+                "providers",
+                "source_control",
+                "orchestration",
+                "experimental"
+            ])
         );
         assert_eq!(group_argument(&arguments(json!({}))), Ok(None));
         let refusal = group_argument(&arguments(json!({ "group": "Serving" })))
@@ -1158,13 +1180,15 @@ mod tests {
     /// take exactly what each Tool reads.
     #[test]
     fn the_schemas_take_what_the_tools_read_and_name_every_group() {
-        for group in SettingGroup::ALL {
-            assert!(
-                LIST_SETTINGS_DESCRIPTION.contains(&format!("\"{}\"", group.name())),
-                "{}",
-                group.name()
-            );
-        }
+        // The description lists the groups by hand, so it is held to every
+        // group, in the order the schema declares them, and no other.
+        let quoted = SettingGroup::ALL.map(|group| format!("\"{}\"", group.name()));
+        let (last, rest) = quoted.split_last().expect("there is a group");
+        let groups = format!("one of {} or {last}, the tab", rest.join(", "));
+        assert!(
+            LIST_SETTINGS_DESCRIPTION.contains(&groups),
+            "list_settings' description names {groups}: {LIST_SETTINGS_DESCRIPTION}"
+        );
         let properties = |schema: Value| {
             let mut properties = schema["properties"]
                 .as_object()

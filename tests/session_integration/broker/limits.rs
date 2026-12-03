@@ -101,7 +101,7 @@ fn config_pinning(document: &str) -> tempfile::TempDir {
 }
 
 #[tokio::test]
-async fn the_seventh_working_brokered_subagent_beneath_a_top_level_session_is_refused_naming_the_cap()
+async fn the_eleventh_working_brokered_subagent_beneath_a_top_level_session_is_refused_naming_the_cap()
  {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut delegating = delegating(state_dir.path(), "broker-limits-concurrency", None).await;
@@ -136,8 +136,8 @@ async fn the_seventh_working_brokered_subagent_beneath_a_top_level_session_is_re
     )
     .await;
 
-    // Six brokered Subagents working anywhere beneath the top-level Session:
-    // one it spawned, one that Subagent spawned in its turn, and four more of
+    // Ten brokered Subagents working anywhere beneath the top-level Session:
+    // one it spawned, one that Subagent spawned in its turn, and eight more of
     // its own.
     let researcher_id = delegating
         .client
@@ -148,7 +148,7 @@ async fn the_seventh_working_brokered_subagent_beneath_a_top_level_session_is_re
     researcher_client.spawn_subagent(scout()).await;
     let (_scout, _) = handed_child(&mut delegating.hosted.claude, haiku()).await;
     let mut working = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..8 {
         working.push(spawn_working_child(&mut delegating).await);
     }
 
@@ -157,18 +157,18 @@ async fn the_seventh_working_brokered_subagent_beneath_a_top_level_session_is_re
             .client
             .refusal("spawn_subagent", researcher("codex", "gpt-5.5", json!({})))
             .await,
-        too_many_working(6, 6),
-        "a seventh is refused naming the cap and the Setting that pins it"
+        too_many_working(10, 10),
+        "an eleventh is refused naming the cap and the Setting that pins it"
     );
     assert_eq!(
         researcher_client.refusal("spawn_subagent", scout()).await,
-        too_many_working(6, 6),
+        too_many_working(10, 10),
         "and so is one from a Subagent beneath it: the cap counts the whole tree"
     );
 
     assert_eq!(
         brokered_rows(&descriptor, delegating.caller).await.len(),
-        5,
+        9,
         "nothing of a refused spawn stands in the caller's Transcript"
     );
     assert_eq!(
@@ -259,29 +259,33 @@ async fn a_settled_brokered_subagent_frees_its_slot_and_a_refused_spawn_is_never
 }
 
 #[tokio::test]
-async fn a_spawn_that_would_stand_four_sessions_deep_is_refused_naming_the_cap() {
+async fn a_spawn_that_would_stand_five_sessions_deep_is_refused_naming_the_cap() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut delegating = delegating(state_dir.path(), "broker-limits-depth", None).await;
     let descriptor = delegating.descriptor.clone();
 
     // The top-level Session is the first Session deep, the Subagent it
-    // spawns the second, and that Subagent's own the third.
+    // spawns the second, that Subagent's own the third, and its own the
+    // fourth.
     delegating
         .client
         .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
         .await;
     let (_researcher, mut researcher_client) =
         handed_child(&mut delegating.hosted.codex, codex_selection("high")).await;
-    let scout_id = researcher_client.spawn_subagent(scout()).await;
+    researcher_client.spawn_subagent(scout()).await;
     let (_scout, mut scout_client) = handed_child(&mut delegating.hosted.claude, haiku()).await;
+    let deeper_scout_id = scout_client.spawn_subagent(scout()).await;
+    let (_deeper_scout, mut deeper_scout_client) =
+        handed_child(&mut delegating.hosted.claude, haiku()).await;
 
     assert_eq!(
-        scout_client.refusal("spawn_subagent", scout()).await,
-        too_deep(3, 4),
-        "a Subagent three Sessions deep is refused a spawn of its own"
+        deeper_scout_client.refusal("spawn_subagent", scout()).await,
+        too_deep(4, 5),
+        "a Subagent four Sessions deep is refused a spawn of its own"
     );
     assert!(
-        brokered_rows(&descriptor, scout_id).await.is_empty(),
+        brokered_rows(&descriptor, deeper_scout_id).await.is_empty(),
         "nothing of the refused spawn stands in its Transcript"
     );
     assert!(
@@ -290,7 +294,7 @@ async fn a_spawn_that_would_stand_four_sessions_deep_is_refused_naming_the_cap()
         "and no Provider was asked to start one"
     );
     assert_eq!(
-        scout_client.list_providers().await["providers"][0]["id"],
+        deeper_scout_client.list_providers().await["providers"][0]["id"],
         json!("claude"),
         "the Broker is still offered to it: only spawning deeper is refused"
     );

@@ -81,6 +81,7 @@ pub mod keys {
     pub const SERVING_BIND_ADDRESS: &str = "serving.bindAddress";
     pub const SERVING_RELAYS: &str = "serving.relays";
     pub const BROKER_ENABLED: &str = "broker.enabled";
+    pub const BROKER_CROSS_WORKSPACE_SUBAGENTS: &str = "broker.crossWorkspaceSubagents";
     pub const BROKER_MAX_DEPTH: &str = "broker.maxDepth";
     pub const BROKER_MAX_CONCURRENT_SUBAGENTS: &str = "broker.maxConcurrentSubagents";
     pub const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
@@ -112,6 +113,10 @@ pub enum SettingGroup {
     Providers,
     /// Settings governing source-control behavior owned by the Server.
     SourceControl,
+    /// Settings governing how Agents reach beyond their own Session: the
+    /// Broker through which they spawn Subagents, and Serving, through which
+    /// this Server is reached by the Servers paired with it.
+    Orchestration,
     /// Settings still finding their shape, kept apart so a reader meets them
     /// knowing as much. Nothing else follows from the group: an experimental
     /// Setting is loaded, pinned, and edited exactly like any other, and
@@ -121,12 +126,13 @@ pub enum SettingGroup {
 
 impl SettingGroup {
     /// Every group, in the order the schema declares them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::General,
         Self::Transcript,
         Self::Providers,
         Self::SourceControl,
+        Self::Orchestration,
         Self::Experimental,
     ];
 
@@ -140,6 +146,7 @@ impl SettingGroup {
             Self::Transcript => "transcript",
             Self::Providers => "providers",
             Self::SourceControl => "source_control",
+            Self::Orchestration => "orchestration",
             Self::Experimental => "experimental",
         }
     }
@@ -974,6 +981,11 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
         SettingMutation::BrokerEnabled { .. } => SettingMutation::BrokerEnabled {
             value: Some(settings.broker.enabled),
         },
+        SettingMutation::BrokerCrossWorkspaceSubagents { .. } => {
+            SettingMutation::BrokerCrossWorkspaceSubagents {
+                value: Some(settings.broker.cross_workspace_subagents),
+            }
+        }
         SettingMutation::BrokerMaxDepth { .. } => SettingMutation::BrokerMaxDepth {
             value: Some(settings.broker.max_depth),
         },
@@ -1966,12 +1978,90 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         ]),
         reset: SettingMutation::ProviderClaudePermissionMode { value: None },
     },
-    // The experimental Settings stand last, as the tab presenting them does.
+    // The orchestration Settings stand next to last, as the tab presenting
+    // them does: the Broker's, then Serving's.
+    SettingDescriptor {
+        key: BROKER_ENABLED,
+        label: "Broker",
+        description: "Whether every provider session is offered the broker's tools",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::BrokerEnabled { value: Some(true) },
+            },
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::BrokerEnabled { value: Some(false) },
+            },
+        ]),
+        reset: SettingMutation::BrokerEnabled { value: None },
+    },
+    SettingDescriptor {
+        key: BROKER_CROSS_WORKSPACE_SUBAGENTS,
+        label: "Cross-workspace subagents",
+        description: "Whether non-sidekick agents may spawn brokered subagents in other workspaces and on paired remotes",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "true",
+                plain: None,
+                build_mutation: || SettingMutation::BrokerCrossWorkspaceSubagents {
+                    value: Some(true),
+                },
+            },
+            SettingChoice {
+                value: "false",
+                plain: None,
+                build_mutation: || SettingMutation::BrokerCrossWorkspaceSubagents {
+                    value: Some(false),
+                },
+            },
+        ]),
+        reset: SettingMutation::BrokerCrossWorkspaceSubagents { value: None },
+    },
+    SettingDescriptor {
+        key: BROKER_MAX_DEPTH,
+        label: "Broker depth limit",
+        description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: BROKER_CAP_ACCEPTS,
+            spell: |settings| BROKER_MAX_DEPTH_NUMERIC.spell(u64::from(settings.broker.max_depth)),
+            chosen_at: Some(SettingChoiceSurface::Numeric(BROKER_MAX_DEPTH_NUMERIC)),
+        },
+        reset: SettingMutation::BrokerMaxDepth { value: None },
+    },
+    SettingDescriptor {
+        key: BROKER_MAX_CONCURRENT_SUBAGENTS,
+        label: "Broker concurrency limit",
+        description: "How many brokered subagents may work at once beneath one top-level session",
+        group: SettingGroup::Orchestration,
+        scope: SettingScope::Server,
+        values: SettingValues::Open {
+            named: &[],
+            accepts: BROKER_CAP_ACCEPTS,
+            spell: |settings| {
+                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC
+                    .spell(u64::from(settings.broker.max_concurrent_subagents))
+            },
+            chosen_at: Some(SettingChoiceSurface::Numeric(
+                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC,
+            )),
+        },
+        reset: SettingMutation::BrokerMaxConcurrentSubagents { value: None },
+    },
     SettingDescriptor {
         key: SERVING_ENABLED,
         label: "Serving",
         description: "Whether this server accepts paired servers at all, on its listener or through the relays it serves through",
-        group: SettingGroup::Experimental,
+        group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
         values: SettingValues::Fixed(&[
             SettingChoice {
@@ -1991,7 +2081,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_LISTENER,
         label: "Serving listener",
         description: "Whether, while serving, this server listens for paired servers at the serving bind address and port, beside the relays it serves through",
-        group: SettingGroup::Experimental,
+        group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
         values: SettingValues::Fixed(&[
             SettingChoice {
@@ -2011,7 +2101,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_PORT,
         label: "Serving port",
         description: "The TCP port the serving listener binds",
-        group: SettingGroup::Experimental,
+        group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
         values: SettingValues::Open {
             named: &[],
@@ -2025,7 +2115,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_BIND_ADDRESS,
         label: "Serving bind address",
         description: "Which local network address the serving listener binds",
-        group: SettingGroup::Experimental,
+        group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
         values: SettingValues::Open {
             named: &[
@@ -2068,7 +2158,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         key: SERVING_RELAYS,
         label: "Relays",
         description: "The relays this server holds an entry for, each logged in to and served through only by its user's own choice on this machine; taken out of here, an entry stays until its user removes it",
-        group: SettingGroup::Experimental,
+        group: SettingGroup::Orchestration,
         scope: SettingScope::Server,
         values: SettingValues::Open {
             named: &[],
@@ -2081,59 +2171,7 @@ pub const SCHEMA: &[SettingDescriptor] = &[
         },
         reset: SettingMutation::ServingRelays { value: None },
     },
-    SettingDescriptor {
-        key: BROKER_ENABLED,
-        label: "Broker",
-        description: "Whether every provider session is offered the broker's tools",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        values: SettingValues::Fixed(&[
-            SettingChoice {
-                value: "true",
-                plain: None,
-                build_mutation: || SettingMutation::BrokerEnabled { value: Some(true) },
-            },
-            SettingChoice {
-                value: "false",
-                plain: None,
-                build_mutation: || SettingMutation::BrokerEnabled { value: Some(false) },
-            },
-        ]),
-        reset: SettingMutation::BrokerEnabled { value: None },
-    },
-    SettingDescriptor {
-        key: BROKER_MAX_DEPTH,
-        label: "Broker depth limit",
-        description: "How many sessions deep the broker may spawn subagents, the top-level session counting as one",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: BROKER_CAP_ACCEPTS,
-            spell: |settings| BROKER_MAX_DEPTH_NUMERIC.spell(u64::from(settings.broker.max_depth)),
-            chosen_at: Some(SettingChoiceSurface::Numeric(BROKER_MAX_DEPTH_NUMERIC)),
-        },
-        reset: SettingMutation::BrokerMaxDepth { value: None },
-    },
-    SettingDescriptor {
-        key: BROKER_MAX_CONCURRENT_SUBAGENTS,
-        label: "Broker concurrency limit",
-        description: "How many brokered subagents may work at once beneath one top-level session",
-        group: SettingGroup::Experimental,
-        scope: SettingScope::Server,
-        values: SettingValues::Open {
-            named: &[],
-            accepts: BROKER_CAP_ACCEPTS,
-            spell: |settings| {
-                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC
-                    .spell(u64::from(settings.broker.max_concurrent_subagents))
-            },
-            chosen_at: Some(SettingChoiceSurface::Numeric(
-                BROKER_MAX_CONCURRENT_SUBAGENTS_NUMERIC,
-            )),
-        },
-        reset: SettingMutation::BrokerMaxConcurrentSubagents { value: None },
-    },
+    // The experimental Settings stand last, as the tab presenting them does.
     SettingDescriptor {
         key: PROVIDER_COPILOT_FUSION_TIERS,
         label: "Copilot Fusion tiers",
@@ -2611,6 +2649,109 @@ mod tests {
             assert_eq!(posture(native, None), posture(native, Some(Native)));
             assert!(posture(native, None).is_some(), "{native}");
         }
+    }
+
+    /// Orchestration stands immediately before Experimental, and holds the
+    /// Broker's and Serving's Settings, which no longer stand among the
+    /// experimental ones: each group lists its own in the schema's order.
+    #[test]
+    fn orchestration_stands_before_experimental_and_holds_the_brokers_and_servings_settings() {
+        assert_eq!(
+            SettingGroup::ALL.map(SettingGroup::name),
+            [
+                "appearance",
+                "general",
+                "transcript",
+                "providers",
+                "source_control",
+                "orchestration",
+                "experimental",
+            ]
+        );
+        assert_eq!(
+            SettingGroup::named("orchestration"),
+            Some(SettingGroup::Orchestration)
+        );
+        let grouped = |group: SettingGroup| {
+            SCHEMA
+                .iter()
+                .filter(|descriptor| descriptor.group == group)
+                .map(|descriptor| descriptor.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            grouped(SettingGroup::Orchestration),
+            [
+                keys::BROKER_ENABLED,
+                keys::BROKER_CROSS_WORKSPACE_SUBAGENTS,
+                keys::BROKER_MAX_DEPTH,
+                keys::BROKER_MAX_CONCURRENT_SUBAGENTS,
+                keys::SERVING_ENABLED,
+                keys::SERVING_LISTENER,
+                keys::SERVING_PORT,
+                keys::SERVING_BIND_ADDRESS,
+                keys::SERVING_RELAYS,
+            ]
+        );
+        assert_eq!(
+            grouped(SettingGroup::Experimental),
+            [
+                keys::PROVIDER_COPILOT_FUSION_TIERS,
+                keys::COMPACTION_SCHEDULED_ENABLED,
+                keys::COMPACTION_SCHEDULED_MINIMUM_PENALTY,
+                keys::COMPACTION_SCHEDULED_SESSIONS,
+            ]
+        );
+    }
+
+    /// Whether non-Sidekick Agents may spawn Subagents in other Workspaces and
+    /// on paired Remotes is a Server Setting, on until the user turns it off.
+    #[test]
+    fn cross_workspace_subagents_is_a_server_setting_on_by_default() {
+        let descriptor = setting(keys::BROKER_CROSS_WORKSPACE_SUBAGENTS);
+        assert_eq!(descriptor.label, "Cross-workspace subagents");
+        assert_eq!(descriptor.scope, SettingScope::Server);
+        assert_eq!(descriptor.group, SettingGroup::Orchestration);
+        assert!(
+            EffectiveSettings::default()
+                .broker
+                .cross_workspace_subagents
+        );
+        assert_eq!(descriptor.default_spelling().as_deref(), Some("true"));
+        assert_eq!(
+            descriptor
+                .values
+                .named()
+                .iter()
+                .map(|choice| choice.mutation())
+                .collect::<Vec<_>>(),
+            [
+                SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(true) },
+                SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
+            ]
+        );
+    }
+
+    /// The shared Broker caps every Session's tree is held to: four Sessions
+    /// deep, the top-level one counting as the first, and ten brokered
+    /// Subagents working at once beneath it.
+    #[test]
+    fn the_broker_caps_default_to_four_deep_and_ten_at_once() {
+        let defaults = EffectiveSettings::default();
+        assert_eq!(defaults.broker.max_depth, 4);
+        assert_eq!(defaults.broker.max_concurrent_subagents, 10);
+        assert_eq!(
+            setting(keys::BROKER_MAX_DEPTH)
+                .default_spelling()
+                .as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            setting(keys::BROKER_MAX_CONCURRENT_SUBAGENTS)
+                .default_spelling()
+                .as_deref(),
+            Some("10")
+        );
     }
 
     /// The Server declares what it adds to a Setting by the mutation that

@@ -2936,11 +2936,52 @@ async fn broker_enabled_defaults_on_pins_through_the_config_document_and_resets(
     server.shutdown().await.unwrap();
 }
 
-/// A brokered Subagent may stand three Sessions deep unless the user says
+/// Whether Agents other than a Sidekick may spawn brokered Subagents in other
+/// Workspaces and on paired Remotes is on unless the user turns it off, and
+/// turning it off is a pin like any other: it lands in the Config Document,
+/// reads back, and a reset lets the built-in default resume.
+#[tokio::test]
+async fn broker_cross_workspace_subagents_defaults_on_pins_through_the_config_document_and_resets()
+{
+    let state_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let server = server::spawn(
+        ServerConfig::new(state_dir.path(), "settings-broker-cross-workspace")
+            .unwrap()
+            .with_config_dir(config_dir.path()),
+    )
+    .await
+    .unwrap();
+    let (client, initial) = attach(state_dir.path(), "settings-broker-cross-workspace").await;
+    assert!(
+        initial.settings.broker.cross_workspace_subagents,
+        "agents may spawn subagents beyond their own workspace unless the user turns it off"
+    );
+
+    let pinned = client
+        .mutate_setting(SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) })
+        .await
+        .unwrap();
+    assert!(!pinned.settings.broker.cross_workspace_subagents);
+    assert_eq!(pinned.pinned_keys(), ["broker.crossWorkspaceSubagents"]);
+    assert!(config_document(config_dir.path()).contains("\"broker\": {"));
+    assert!(config_document(config_dir.path()).contains("\"crossWorkspaceSubagents\": false"));
+
+    let reset = client
+        .mutate_setting(SettingMutation::BrokerCrossWorkspaceSubagents { value: None })
+        .await
+        .unwrap();
+    assert!(reset.settings.broker.cross_workspace_subagents);
+    assert_eq!(reset.pinned_keys(), [] as [String; 0]);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+/// A brokered Subagent may stand four Sessions deep unless the user says
 /// otherwise — the top-level Session counting as the first — and a deeper or
 /// shallower cap is a pin like any other.
 #[tokio::test]
-async fn broker_max_depth_defaults_to_three_pins_through_the_config_document_and_resets() {
+async fn broker_max_depth_defaults_to_four_pins_through_the_config_document_and_resets() {
     let state_dir = tempfile::tempdir().unwrap();
     let config_dir = tempfile::tempdir().unwrap();
     let server = server::spawn(
@@ -2952,8 +2993,8 @@ async fn broker_max_depth_defaults_to_three_pins_through_the_config_document_and
     .unwrap();
     let (client, initial) = attach(state_dir.path(), "settings-broker-max-depth").await;
     assert_eq!(
-        initial.settings.broker.max_depth, 3,
-        "a tree reaches three sessions deep through the broker unless the user says otherwise"
+        initial.settings.broker.max_depth, 4,
+        "a tree reaches four sessions deep through the broker unless the user says otherwise"
     );
 
     let pinned = client
@@ -2969,17 +3010,17 @@ async fn broker_max_depth_defaults_to_three_pins_through_the_config_document_and
         .mutate_setting(SettingMutation::BrokerMaxDepth { value: None })
         .await
         .unwrap();
-    assert_eq!(reset.settings.broker.max_depth, 3);
+    assert_eq!(reset.settings.broker.max_depth, 4);
     assert_eq!(reset.pinned_keys(), [] as [String; 0]);
     drop(client);
     server.shutdown().await.unwrap();
 }
 
-/// Six brokered Subagents may work at once beneath a top-level Session unless
+/// Ten brokered Subagents may work at once beneath a top-level Session unless
 /// the user says otherwise, and a tighter or looser cap is a pin like any
 /// other.
 #[tokio::test]
-async fn broker_max_concurrent_subagents_defaults_to_six_pins_through_the_config_document_and_resets()
+async fn broker_max_concurrent_subagents_defaults_to_ten_pins_through_the_config_document_and_resets()
  {
     let state_dir = tempfile::tempdir().unwrap();
     let config_dir = tempfile::tempdir().unwrap();
@@ -2992,8 +3033,8 @@ async fn broker_max_concurrent_subagents_defaults_to_six_pins_through_the_config
     .unwrap();
     let (client, initial) = attach(state_dir.path(), "settings-broker-concurrency").await;
     assert_eq!(
-        initial.settings.broker.max_concurrent_subagents, 6,
-        "six brokered subagents may work at once unless the user says otherwise"
+        initial.settings.broker.max_concurrent_subagents, 10,
+        "ten brokered subagents may work at once unless the user says otherwise"
     );
 
     let pinned = client
@@ -3009,7 +3050,7 @@ async fn broker_max_concurrent_subagents_defaults_to_six_pins_through_the_config
         .mutate_setting(SettingMutation::BrokerMaxConcurrentSubagents { value: None })
         .await
         .unwrap();
-    assert_eq!(reset.settings.broker.max_concurrent_subagents, 6);
+    assert_eq!(reset.settings.broker.max_concurrent_subagents, 10);
     assert_eq!(reset.pinned_keys(), [] as [String; 0]);
     drop(client);
     server.shutdown().await.unwrap();
@@ -3111,11 +3152,11 @@ async fn a_broker_cap_outside_its_bound_is_ignored_alone_naming_the_bound() {
         );
         assert_eq!(snapshot.pinned_keys(), ["broker.enabled"], "{case}");
         assert_eq!(
-            snapshot.settings.broker.max_depth, 3,
+            snapshot.settings.broker.max_depth, 4,
             "{case} keeps the built-in depth cap"
         );
         assert_eq!(
-            snapshot.settings.broker.max_concurrent_subagents, 6,
+            snapshot.settings.broker.max_concurrent_subagents, 10,
             "{case} keeps the built-in concurrency cap"
         );
         let [concurrency, depth] = snapshot.diagnostics.as_slice() else {

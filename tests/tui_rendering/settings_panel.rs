@@ -184,7 +184,8 @@ fn click(application: &mut Application, column: u16, row: u16) -> ApplicationTra
 /// Clicks the label the tab bar draws for `title`, which is where a reader
 /// points to switch tabs.
 fn click_tab(application: &mut Application, title: &str) -> ApplicationTransition {
-    let buffer = rendered_application_buffer(application, 80, 15);
+    // Wide enough for the bar to draw every tab, as a narrow one cannot.
+    let buffer = rendered_application_buffer(application, WIDE.0, WIDE.1);
     let (column, row) = text_position(&buffer, title);
     click(application, column, row)
 }
@@ -213,6 +214,13 @@ fn open_providers_tab(application: &mut Application) {
 /// arriving here never passes through the Providers and the read they begin.
 fn open_experimental_tab(application: &mut Application) {
     open_panel(application);
+    press(application, KeyCode::Left, KeyModifiers::NONE);
+}
+
+/// The panel as it opens, on the Orchestration tab: the one before the
+/// Experimental tab, reached backwards as that one is.
+fn open_orchestration_tab(application: &mut Application) {
+    open_experimental_tab(application);
     press(application, KeyCode::Left, KeyModifiers::NONE);
 }
 
@@ -285,6 +293,19 @@ fn focus_setting(application: &mut Application, key: &str) {
         press(application, KeyCode::Down, KeyModifiers::NONE);
     }
     panic!("the settings panel never focused {key:?}");
+}
+
+/// Moves focus down to the Setting the wide panel's pane leads with `label`,
+/// for a tab where something besides the headline also names the key — a
+/// diagnostic, say — so [`focus_setting`] would stop wherever focus stood.
+fn focus_setting_labelled(application: &mut Application, label: &str) {
+    for _ in 0..shaman::settings::SCHEMA.len() {
+        if pane(application)[0] == label {
+            return;
+        }
+        press(application, KeyCode::Down, KeyModifiers::NONE);
+    }
+    panic!("the settings panel never focused the setting labelled {label:?}");
 }
 
 /// The Setting the panel says it would edit: the focused row is the only one
@@ -444,11 +465,12 @@ fn the_leader_key_and_the_slash_command_both_open_the_panel_and_escape_closes_it
     );
 }
 
-/// The tab bar is the panel's map: every tab is always named, the active one
-/// is drawn as such, and Left and Right walk between them in a ring so neither
-/// end of the bar is a dead end.
+/// The tab bar is the panel's map: the active tab is always named and drawn as
+/// such — a narrow bar naming the run of tabs around it, as this one does —
+/// and Left and Right walk between them in a ring so neither end of the bar is
+/// a dead end.
 #[test]
-fn the_tab_bar_names_every_tab_and_left_and_right_switch_between_them_with_wrap() {
+fn the_tab_bar_names_the_active_tab_and_left_and_right_switch_between_them_with_wrap() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
     open_panel(&mut application);
@@ -509,6 +531,14 @@ fn the_tab_bar_names_every_tab_and_left_and_right_switch_between_them_with_wrap(
     );
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    let orchestration = rendered_application_buffer(&application, 80, 15);
+    assert_eq!(
+        styling(&orchestration, "Orchestration"),
+        active,
+        "Orchestration follows Source Control"
+    );
+
+    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     let last = rendered_application_buffer(&application, 80, 15);
     assert_eq!(
         styling(&last, "Experimental"),
@@ -549,6 +579,7 @@ fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone(
         "Appearance",
         "Transcript",
         "Source Control",
+        "Orchestration",
         "Experimental",
     ] {
         click_tab(&mut application, tab);
@@ -964,7 +995,7 @@ fn the_workspace_roots_list_editor_adds_edits_and_removes_rows_and_saves_them_as
 /// Serving Settings, each entry held to what a Relay's address is, and the list
 /// saved holds each address once, the one way a Relay's is written.
 #[test]
-fn the_experimental_tab_presents_and_edits_the_relays_pinned() {
+fn the_orchestration_tab_presents_and_edits_the_relays_pinned() {
     const COMPANY: &str = "https://relay.example.com";
     let workspace = workspace_dir();
     let mut application = client_showing(
@@ -978,10 +1009,10 @@ fn the_experimental_tab_presents_and_edits_the_relays_pinned() {
         },
         &["serving.relays"],
     );
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
+    focus_setting(&mut application, "serving.relays");
     assert_eq!(shown(&application, "Relays"), format!("{COMPANY} ●"));
 
-    focus_setting(&mut application, "serving.relays");
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
     let opened = screen(&application);
     assert!(
@@ -1602,29 +1633,30 @@ fn space_cycles_appearance_mode_through_system_dark_and_light_then_wraps() {
     );
 }
 
-/// The Experimental tab is the last of the bar, past the Providers, and it is
-/// the one surface an experimental Setting reaches the reader from: a Setting
-/// declared experimental must not also stand among the General ones, and the
-/// General tab must not lose its own.
+/// The Orchestration tab stands just before the Experimental one, past the
+/// Providers, and it is the one surface the Serving Settings reach the reader
+/// from: none of them stands among the General or the Experimental ones, and
+/// the General tab keeps its own.
 #[test]
-fn the_experimental_tab_stands_past_the_providers_and_lists_the_settings_declared_experimental() {
+fn the_orchestration_tab_stands_before_the_experimental_one_and_presents_the_serving_settings() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
 
+    assert_eq!(
+        focused_key(&application),
+        "broker.enabled",
+        "the Broker's settings head the tab, and the focused setting names the key a config \
+         document would spell"
+    );
     let serving = shown(&application, "Serving");
     assert_eq!(
         serving, "false",
         "Serving is off until the reader turns it on: {serving:?}"
     );
-    assert_eq!(
-        focused_key(&application),
-        "serving.enabled",
-        "the focused setting names the key a config document would spell"
-    );
     assert!(
         !has_row(&application, "Session content width") && !has_row(&application, "Codex"),
-        "the Experimental tab lists its own settings and nobody else's"
+        "the Orchestration tab lists its own settings and nobody else's"
     );
     for label in [
         "Serving",
@@ -1634,7 +1666,7 @@ fn the_experimental_tab_stands_past_the_providers_and_lists_the_settings_declare
     ] {
         assert!(
             has_row(&application, label),
-            "the Experimental tab presents the {label} server setting"
+            "the Orchestration tab presents the {label} server setting"
         );
     }
     let listener = shown(&application, "Serving listener");
@@ -1654,10 +1686,11 @@ fn the_experimental_tab_stands_past_the_providers_and_lists_the_settings_declare
             .iter()
             .find(|descriptor| descriptor.key == key)
             .unwrap_or_else(|| panic!("the schema does not declare {key}"));
-        assert_eq!(descriptor.group, SettingGroup::Experimental);
+        assert_eq!(descriptor.group, SettingGroup::Orchestration);
         assert_eq!(descriptor.scope, SettingScope::Server);
     }
 
+    focus_setting(&mut application, "serving.enabled");
     assert_eq!(
         press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
         MutatesSetting(SettingMutation::ServingEnabled { value: Some(true) }),
@@ -1666,23 +1699,25 @@ fn the_experimental_tab_stands_past_the_providers_and_lists_the_settings_declare
 
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(
-        !has_row(&application, "Serving"),
-        "an experimental setting is not also a General one"
+        !has_row(&application, "Serving") && has_row(&application, "Scheduled compaction"),
+        "an orchestration setting is not also an Experimental one"
     );
+    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    assert!(!has_row(&application, "Serving"), "nor a General one");
     assert!(
         has_row(&application, "Session content width"),
         "and the General tab keeps every setting it had"
     );
 }
 
-/// The Broker is still finding its shape, so the Setting that turns it off is
-/// met under the Experimental tab: on until the reader says otherwise, and
-/// cycled off like any other Server Setting.
+/// The Setting that turns the Broker off is met under the Orchestration tab:
+/// on until the reader says otherwise, and cycled off like any other Server
+/// Setting.
 #[test]
-fn the_broker_setting_stands_under_the_experimental_tab_and_is_on_by_default() {
+fn the_broker_setting_stands_under_the_orchestration_tab_and_is_on_by_default() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
 
     let broker = shown(&application, "Broker");
     assert_eq!(
@@ -1693,7 +1728,7 @@ fn the_broker_setting_stands_under_the_experimental_tab_and_is_on_by_default() {
         .iter()
         .find(|descriptor| descriptor.key == "broker.enabled")
         .expect("the schema declares broker.enabled");
-    assert_eq!(descriptor.group, SettingGroup::Experimental);
+    assert_eq!(descriptor.group, SettingGroup::Orchestration);
     assert_eq!(descriptor.scope, SettingScope::Server);
 
     focus_setting(&mut application, "broker.enabled");
@@ -1706,27 +1741,86 @@ fn the_broker_setting_stands_under_the_experimental_tab_and_is_on_by_default() {
     press(&mut application, KeyCode::Right, KeyModifiers::NONE);
     assert!(
         !has_row(&application, "Broker"),
-        "an experimental setting is not also a General one"
+        "an orchestration setting is not also an Experimental one"
+    );
+}
+
+/// Whether Agents other than a Sidekick may spawn Subagents in other
+/// Workspaces and on paired Remotes stands beside the Broker under the
+/// Orchestration tab: on until the reader turns it off, and cycled off like
+/// any other Server Setting.
+#[test]
+fn cross_workspace_subagents_stand_under_the_orchestration_tab_and_are_on_by_default() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_orchestration_tab(&mut application);
+
+    let shown_value = shown(&application, "Cross-workspace subagents");
+    assert_eq!(
+        shown_value, "true",
+        "agents may reach other workspaces until the reader says otherwise: {shown_value:?}"
+    );
+    focus_setting(&mut application, "broker.crossWorkspaceSubagents");
+    assert_eq!(
+        press(&mut application, KeyCode::Char(' '), KeyModifiers::NONE),
+        MutatesSetting(SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) }),
+        "Space cycles it off, as it cycles any other setting"
+    );
+}
+
+/// A panel too narrow for the whole tab bar draws the run of tabs around the
+/// one being shown, an ellipsis standing for those it leaves out, so the
+/// reader always sees which tab they are on.
+#[test]
+fn a_narrow_panel_keeps_the_tab_being_shown_in_its_bar() {
+    let workspace = workspace_dir();
+    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    open_panel(&mut application);
+    let active = styling(
+        &rendered_application_buffer(&application, 80, 15),
+        "General",
+    );
+
+    open_orchestration_tab(&mut application);
+    let buffer = rendered_application_buffer(&application, 80, 15);
+    assert_eq!(styling(&buffer, "Orchestration"), active);
+    let bar = super::support::buffer_rows(&buffer)
+        .into_iter()
+        .find(|row| row.contains("Orchestration"))
+        .expect("the bar draws the tab being shown");
+    assert!(
+        bar.contains("Experimental") && bar.contains('…') && !bar.contains("General"),
+        "the bar draws the tabs around it, and says it left the others out: {bar:?}"
+    );
+
+    press(&mut application, KeyCode::Right, KeyModifiers::NONE);
+    let buffer = rendered_application_buffer(&application, 80, 15);
+    assert_eq!(styling(&buffer, "Experimental"), active);
+    let (column, row) = text_position(&buffer, "Orchestration");
+    click(&mut application, column, row);
+    assert!(
+        has_row(&application, "Serving"),
+        "a tab the narrow bar draws is clicked like any other"
     );
 }
 
 /// The limits on brokered Subagents stand beside the Broker under the
-/// Experimental tab, each at its built-in cap until the reader pins another.
+/// Orchestration tab, each at its built-in cap until the reader pins another.
 /// A cap is typed rather than cycled, as a side column's width is: Space has
 /// no list to step through, and Enter opens the numeric editor on the cap in
 /// force, where the reader types the count Enter pins.
 #[test]
-fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
+fn the_broker_limits_stand_under_the_orchestration_tab_and_take_a_typed_cap() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
 
     for (label, key, default) in [
-        ("Broker depth limit", "broker.maxDepth", "3"),
+        ("Broker depth limit", "broker.maxDepth", "4"),
         (
             "Broker concurrency limit",
             "broker.maxConcurrentSubagents",
-            "6",
+            "10",
         ),
     ] {
         let limit = shown(&application, label);
@@ -1738,7 +1832,7 @@ fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
             .iter()
             .find(|descriptor| descriptor.key == key)
             .unwrap_or_else(|| panic!("the schema declares {key}"));
-        assert_eq!(descriptor.group, SettingGroup::Experimental);
+        assert_eq!(descriptor.group, SettingGroup::Orchestration);
         assert_eq!(descriptor.scope, SettingScope::Server);
     }
 
@@ -1750,7 +1844,7 @@ fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
     );
     assert_eq!(
         shown(&application, "Broker depth limit"),
-        "3",
+        "4",
         "so Space leaves the depth limit where it was"
     );
     assert_eq!(
@@ -1760,7 +1854,7 @@ fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
     );
     let rendered = rendered_application_rows(&application).join("\n");
     assert!(
-        rendered.contains("Sessions deep") && rendered.contains("› 3"),
+        rendered.contains("Sessions deep") && rendered.contains("› 4"),
         "Enter opens the numeric editor on the depth cap in force: {rendered}"
     );
     press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
@@ -1775,9 +1869,10 @@ fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
     let rendered = rendered_application_rows(&application).join("\n");
     assert!(
-        rendered.contains("Subagents at once") && rendered.contains("› 6"),
+        rendered.contains("Subagents at once") && rendered.contains("› 10"),
         "Enter opens the numeric editor on the concurrency cap in force: {rendered}"
     );
+    press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
     press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
     type_terminal_text(&mut application, "20");
     assert_eq!(
@@ -1820,10 +1915,11 @@ fn the_broker_limits_stand_under_the_experimental_tab_and_take_a_typed_cap() {
 fn a_broker_limit_outside_its_bound_stays_in_the_editor_and_escape_discards_the_edit() {
     let workspace = workspace_dir();
     let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
     focus_setting(&mut application, "broker.maxConcurrentSubagents");
     press(&mut application, KeyCode::Enter, KeyModifiers::NONE);
 
+    press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
     press(&mut application, KeyCode::Backspace, KeyModifiers::NONE);
     type_terminal_text(&mut application, "0");
     assert_eq!(
@@ -1876,7 +1972,7 @@ fn a_broker_limit_outside_its_bound_stays_in_the_editor_and_escape_discards_the_
     );
     assert_eq!(
         shown(&application, "Broker concurrency limit"),
-        "6",
+        "10",
         "and leaves the cap where it was"
     );
 }
@@ -2264,6 +2360,13 @@ fn entering_the_providers_tab_reads_availability_every_time() {
         press(&mut application, KeyCode::Left, KeyModifiers::NONE),
         ApplicationTransition::Continue,
         "wrapping backwards off the first tab lands on one presenting no provider"
+    );
+    assert!(
+        matches!(
+            press(&mut application, KeyCode::Left, KeyModifiers::NONE),
+            ApplicationTransition::Continue
+        ),
+        "crossing Orchestration reads no provider"
     );
     assert!(
         matches!(
@@ -5257,7 +5360,7 @@ fn the_pane_says_where_a_setting_applies_and_why_a_sidekick_may_only_read_it() {
     );
 
     press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
     focus_setting(&mut application, "serving.enabled");
     let details = pane(&application);
     pane_row(&details, "Sidekicks hidden from them");
@@ -5417,7 +5520,9 @@ fn a_setting_a_document_is_ahead_on_shows_the_value_in_force_and_says_so() {
             },
         )))
         .expect("receive the snapshot and its diagnostics");
-    open_experimental_tab(&mut application);
+    open_orchestration_tab(&mut application);
+    // The diagnostic names the key too, wherever focus stands.
+    focus_setting_labelled(&mut application, "Serving");
 
     assert_eq!(
         shown(&application, "Serving"),
@@ -5536,7 +5641,7 @@ fn a_click_on_a_wide_panel_focuses_the_row_it_lands_on_and_never_the_pane() {
     let (column, row) = text_position(&buffer, "Experimental");
     click(&mut application, column, row);
     assert!(
-        pane_text(&application).contains("serving.enabled"),
+        pane_text(&application).contains("provider.copilot.fusionTiers"),
         "a tab label beyond the rows' columns still shows its tab"
     );
 }

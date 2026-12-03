@@ -111,6 +111,7 @@ pub(super) enum SettingsTab {
     Transcript,
     Providers,
     SourceControl,
+    Orchestration,
     Experimental,
 }
 
@@ -123,6 +124,7 @@ impl SettingsTab {
         Self::Appearance,
         Self::Transcript,
         Self::SourceControl,
+        Self::Orchestration,
         Self::Experimental,
     ];
 
@@ -133,6 +135,7 @@ impl SettingsTab {
             Self::Transcript => "Transcript",
             Self::Providers => "Providers",
             Self::SourceControl => "Source Control",
+            Self::Orchestration => "Orchestration",
             Self::Experimental => "Experimental",
         }
     }
@@ -145,6 +148,7 @@ impl SettingsTab {
             Self::Transcript => SettingGroup::Transcript,
             Self::Providers => SettingGroup::Providers,
             Self::SourceControl => SettingGroup::SourceControl,
+            Self::Orchestration => SettingGroup::Orchestration,
             Self::Experimental => SettingGroup::Experimental,
         }
     }
@@ -2119,6 +2123,7 @@ impl SettingsPanel {
             | SettingsTab::Appearance
             | SettingsTab::Transcript
             | SettingsTab::SourceControl
+            | SettingsTab::Orchestration
             | SettingsTab::Experimental => SCHEMA
                 .iter()
                 .filter(|descriptor| {
