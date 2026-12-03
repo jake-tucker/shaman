@@ -1148,3 +1148,239 @@ fn skill_refusal_dismisses_message_only_completion_and_omits_dangling_controls()
         "composer-line explains the Skill refusal: {refusal:?}"
     );
 }
+
+#[test]
+fn stationary_pointer_over_another_option_does_not_steal_top_completion_on_enter() {
+    let idle = session("StationaryPointer", 2, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    deliver_skills(
+        &mut rt,
+        vec![
+            skill("wayfinder", "Navigate routes", None),
+            skill("wayfinder-plan", "Plan routes", None),
+            skill("wayfinder-review", "Review routes", None),
+        ],
+        None,
+    );
+
+    // Measure where the second Skill option stands, then close the list and park
+    // the pointer there before typing `$way` again.
+    typed(&mut rt, "$way");
+    settle(&mut rt);
+    let skill_options = completion_option_keys(&rt);
+    assert_eq!(skill_options.len(), 3);
+    let second_skill = skill_options[1].clone();
+    let (second_x, second_y) = rt
+        .find(&second_skill)
+        .expect("second skill option has geometry");
+
+    for _ in 0.."$way".len() {
+        tap(&mut rt, Key::Backspace);
+    }
+    settle(&mut rt);
+    assert!(find(&rt, COMPLETION_PANEL_KEY).is_none());
+
+    // Park the pointer over where the second option will appear, then type `$way`
+    // without moving the pointer.
+    rt.pointer_move(second_x, second_y);
+    settle(&mut rt);
+
+    typed(&mut rt, "$way");
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(skill_options[0].as_str()),
+        "stationary pointer over another skill must leave the top skill selected"
+    );
+
+    tap(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(
+        draft(&rt),
+        "$wayfinder ",
+        "pressing Enter accepts the top skill rather than the row under a stationary pointer"
+    );
+
+    // Same for Slash Commands: park the pointer where the second command stands,
+    // clear, then type `/` without moving the pointer.
+    for _ in 0..rt.state.composer.text.len() {
+        tap(&mut rt, Key::Backspace);
+    }
+    typed(&mut rt, "/");
+    settle(&mut rt);
+    let cmd_options = completion_option_keys(&rt);
+    assert!(cmd_options.len() >= 2);
+    let second_cmd = cmd_options[1].clone();
+    let (cmd_x, cmd_y) = rt
+        .find(&second_cmd)
+        .expect("second command option has geometry");
+    tap(&mut rt, Key::Backspace);
+    settle(&mut rt);
+
+    rt.pointer_move(cmd_x, cmd_y);
+    settle(&mut rt);
+
+    typed(&mut rt, "/");
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(cmd_options[0].as_str()),
+        "stationary pointer over another slash command must leave the top command selected"
+    );
+
+    // Once the user actually moves the pointer over that row, it selects that row.
+    rt.pointer_move(cmd_x + 2.0, cmd_y);
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(second_cmd.as_str()),
+        "moving the pointer selects the command row under the cursor"
+    );
+}
+
+#[test]
+fn filtering_completion_under_stationary_pointer_resets_to_top_until_pointer_moves() {
+    let idle = session("FilterPointer", 2, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    deliver_skills(
+        &mut rt,
+        vec![
+            skill("alpha", "First alphabetically", None),
+            skill("beta", "Second alphabetically", None),
+            skill("wayfinder", "Navigate routes", None),
+            skill("wayfinder-plan", "Plan routes", None),
+        ],
+        None,
+    );
+
+    // Open `$` and actively move the pointer onto the second row (`$beta`).
+    typed(&mut rt, "$");
+    settle(&mut rt);
+    let initial_options = completion_option_keys(&rt);
+    assert_eq!(initial_options.len(), 4);
+    let (row1_x, row1_y) = rt
+        .find(&initial_options[1])
+        .expect("second option has geometry");
+    rt.pointer_move(row1_x, row1_y);
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(initial_options[1].as_str()),
+        "moving pointer selects the hovered skill"
+    );
+
+    // Now type `way` without moving the pointer. The list narrows to 2 options
+    // (`$wayfinder` and `$wayfinder-plan`); the second row sits where the
+    // stationary cursor already rests, yet `$wayfinder` must stay selected.
+    typed(&mut rt, "way");
+    settle(&mut rt);
+    let filtered = completion_option_keys(&rt);
+    assert_eq!(
+        filtered,
+        vec![
+            skill_row_key(&SkillId::new("skill:wayfinder")),
+            skill_row_key(&SkillId::new("skill:wayfinder-plan")),
+        ]
+    );
+    let (second_x, second_y) = rt
+        .find(&filtered[1])
+        .expect("second filtered option has geometry");
+    // Ensure the stationary pointer really sits inside the second filtered row
+    // if the list height stayed anchored at the bottom; otherwise park over it
+    // directly before typing the final character `f`.
+    rt.pointer_move(second_x, second_y);
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(filtered[1].as_str()),
+        "moving pointer onto second filtered option selects it"
+    );
+
+    // Refine `$way` -> `$wayf` while the pointer stays stationary on row 1.
+    typed(&mut rt, "f");
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(filtered[0].as_str()),
+        "refining query resets selection to the top match despite stationary pointer on row 1"
+    );
+
+    // Moving the pointer within row 1 now selects row 1.
+    rt.pointer_move(second_x + 2.0, second_y);
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(filtered[1].as_str()),
+        "moving the pointer selects the row under the cursor"
+    );
+
+    tap(&mut rt, Key::Enter);
+    settle(&mut rt);
+    assert_eq!(draft(&rt), "$wayfinder-plan ");
+}
+
+#[test]
+fn short_window_keyboard_navigation_reveals_selection_while_pointer_move_does_not_scroll() {
+    let idle = session("ShortScroll", 3, false);
+    let (mut rt, _, _) = open_session(&idle, Platform::Mac);
+    // Size the window so the completion listbox is shorter than 10 rows and clips a row at the edge.
+    rt.set_viewport((1280.0, 265.0), 2.0);
+    settle(&mut rt);
+
+    typed(&mut rt, "/");
+    settle(&mut rt);
+    let options = completion_option_keys(&rt);
+    assert_eq!(options.len(), AUTOCOMPLETE_LIMIT);
+    let list_rect = rect(&rt, COMPLETION_LIST_KEY);
+
+    // Up wraps to the last option and reveals it inside the listbox viewport.
+    tap(&mut rt, Key::Up);
+    settle(&mut rt);
+    let last_key = options.last().expect("at least one option");
+    assert_eq!(active_descendant(&rt).as_deref(), Some(last_key.as_str()));
+    let last_el = element(&rt, last_key);
+    assert!(
+        last_el.visible[3] > 0.0,
+        "wrapped last option must be scrolled into view: visible={:?} list={list_rect:?}",
+        last_el.visible
+    );
+
+    // Stepping Down wraps back to the first option and reveals it.
+    tap(&mut rt, Key::Down);
+    settle(&mut rt);
+    assert_eq!(active_descendant(&rt).as_deref(), Some(options[0].as_str()));
+
+    // Find a mounted row that is partly clipped by the listbox viewport and
+    // verify moving the pointer onto its visible portion selects it without
+    // shifting its rect.
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|el| {
+            !el.exiting
+                && el.role == "option"
+                && el
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("composer-completion-cmd-"))
+                && el.visible[3] > 1.0
+                && el.visible[3] + 0.5 < el.rect[3]
+        })
+        .expect("short viewport clips at least one visible option row");
+    let row_key = row.key.clone().expect("clipped option key");
+    let before = row.rect;
+    let px = row.visible[0] + 10.0;
+    let py = row.visible[1] + (row.visible[3] * 0.5);
+    rt.pointer_move(px, py);
+    settle(&mut rt);
+    assert_eq!(
+        active_descendant(&rt).as_deref(),
+        Some(row_key.as_str()),
+        "pointer move selects the partly-clipped row"
+    );
+    let after = element(&rt, &row_key).rect;
+    assert_eq!(
+        before, after,
+        "moving the pointer over a partly-clipped row must not auto-scroll it"
+    );
+}

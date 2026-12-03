@@ -243,8 +243,17 @@ pub(crate) fn composer(window: &Window, kit: &Kit) -> El {
         })
         .pill_copy_text(move |id| paste_copy_map.get(id).cloned())
         .on_edit(|window: &mut Window| &mut window.composer)
-        .on_input_change(|window: &mut Window, _| window.composed())
-        .on_input_selection(|window: &mut Window, _| window.composer_selection_changed())
+        .on_input_change(|window: &mut Window, tx| {
+            window.composed();
+            completion::reveal_active(window, tx);
+        })
+        .on_input_selection(|window: &mut Window, tx| {
+            let before = window.composer_completion.active_row_key();
+            window.composer_selection_changed();
+            if window.composer_completion.active_row_key() != before {
+                completion::reveal_active(window, tx);
+            }
+        })
         .on_input_paste(|window: &mut Window, content, _| window.handle_paste_content(content))
         .on_pill_secondary(|window: &mut Window, id, press, tx| {
             window.handle_pill_secondary(id, press, tx)
@@ -733,6 +742,7 @@ pub(crate) fn key(window: &mut Window, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ListStep::Previous => window.composer_completion.select_previous(),
                 ListStep::Next => window.composer_completion.select_next(),
             }
+            completion::reveal_active(window, tx);
             return true;
         }
         if bare(ev.mods) && matches!(ev.key, Key::Enter | Key::Tab) {

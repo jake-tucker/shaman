@@ -217,12 +217,17 @@ impl ComposerCompletion {
         }
     }
 
-    /// Highlights candidate `index` directly (e.g. on pointer hover).
-    pub(crate) fn select_index(&mut self, index: usize) {
+    /// Highlights candidate `index` directly (e.g. on pointer motion),
+    /// returning whether the selection changed.
+    pub(crate) fn select_index(&mut self, index: usize) -> bool {
         if let Some(mode) = self.mode.as_mut()
             && index < mode.candidates.len()
+            && mode.selected != index
         {
             mode.selected = index;
+            true
+        } else {
+            false
         }
     }
 
@@ -741,6 +746,18 @@ impl ComposerPills {
     }
 }
 
+/// Scrolls the completion listbox so the active candidate row stands in view.
+///
+/// Workaround over Rune at rev `07bf8c5`: companion to dropping
+/// `El::reveal_selected(true)` in [`panel`] (because `reveal_selected` only
+/// suppresses auto-scroll on `Action::Hover`, not `Action::PointerMove`); goes
+/// away together with that workaround.
+pub(crate) fn reveal_active(window: &Window, tx: &mut Tx) {
+    if let Some(key) = window.composer_completion.active_row_key() {
+        tx.scroll_into_view_in(COMPLETION_LIST_KEY, key);
+    }
+}
+
 /// Draws the zero-height holder directly above `composer-box`, carrying the
 /// completion list panel when open so nothing on screen moves as it opens.
 pub(crate) fn holder(window: &Window, kit: &Kit) -> El {
@@ -820,12 +837,19 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
         .preserve_focus_on_press(true);
 
     if row_count > 0 {
+        // Workaround over Rune at rev `07bf8c5`: rows use `on_pointer_move_local`
+        // rather than `on_hover` so a stationary pointer never steals selection
+        // when the list opens or refilters, and Rune's `El::reveal_selected(true)`
+        // only suppresses auto-scroll on `Action::Hover`, not `Action::PointerMove`.
+        // Keyboard and edit paths reveal the active row explicitly via
+        // `Tx::scroll_into_view_in` instead; goes away once Rune suppresses
+        // `reveal_selected` on pointer-motion selection (or distinguishes
+        // pointer-moved hover from layout-induced hover).
         let mut virtual_rows = col()
             .key("composer-completion-rows")
             .w_full()
             .growth(GrowthSpec::default())
-            .virtualize(row_h)
-            .reveal_selected(true);
+            .virtualize(row_h);
 
         for (index, candidate) in mode.candidates.iter().enumerate() {
             let is_active = index == mode.selected;
@@ -927,6 +951,25 @@ fn panel(window: &Window, mode: &CompletionMode, kit: &Kit) -> El {
     content
 }
 
+/// Binds pointer selection and activation for a selectable completion row.
+///
+/// Workaround over Rune at rev `07bf8c5`: `El::on_hover` fires on frame builds
+/// whenever rows mount or shift under a stationary pointer, stealing selection
+/// from the top match. `on_pointer_move_local` fires only on actual pointer
+/// motion; goes away once Rune distinguishes pointer-moved hover from
+/// layout-induced hover.
+fn bind_candidate_row(item: El, index: usize) -> El {
+    item.on_pointer_move_local(move |window: &mut Window, _, tx: &mut Tx| {
+        if !window.composer_completion.select_index(index) {
+            tx.live_only();
+        }
+    })
+    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+        window.composer_completion.select_index(index);
+        window.accept_completion(tx);
+    })
+}
+
 fn command_row(
     window: &Window,
     id: SemanticCommandId,
@@ -988,13 +1031,7 @@ fn command_row(
                 .a11y_hidden(),
         );
     }
-    item.on_hover(move |window: &mut Window| {
-        window.composer_completion.select_index(index);
-    })
-    .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-        window.composer_completion.select_index(index);
-        window.accept_completion(tx);
-    })
+    bind_candidate_row(item, index)
 }
 
 enum SkillRowKind {
@@ -1086,15 +1123,9 @@ fn skill_row(skill: &SkillDescriptor, kind: SkillRowKind, layout: RowLayout, kit
     }
 
     match kind {
-        SkillRowKind::Offered { index, .. } => item
-            .cursor(Cursor::Pointer)
-            .on_hover(move |window: &mut Window| {
-                window.composer_completion.select_index(index);
-            })
-            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-                window.composer_completion.select_index(index);
-                window.accept_completion(tx);
-            }),
+        SkillRowKind::Offered { index, .. } => {
+            bind_candidate_row(item.cursor(Cursor::Pointer), index)
+        }
         SkillRowKind::Disabled | SkillRowKind::Stale => item.on_press(|_: &mut Window| {}),
     }
 }
