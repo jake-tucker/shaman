@@ -11,7 +11,10 @@
 //! Detailed and Balanced keep the Rail, and the Standing's word in its colour. The open Session's row is filled.
 //! `[unreadable]` follows a Title and is never cut: the Title is cut instead.
 
-use rune::{Align, Color, El, PointerPress, Side, Tx, col, el, row, text};
+use rune::{
+    Align, Beat, Color, Easing, El, PointerPress, Sequence, Side, Transition, Tx, col, el, row,
+    text,
+};
 use rune_kit::{Kit, Loader, Spinner};
 use shaman_client_model::checkouts_and_paths::{
     CheckoutStateForm, CheckoutStateLabel, CheckoutStateReading,
@@ -26,7 +29,9 @@ use shaman_client_model::sidebar::shelves::{
 use shaman_client_model::sidebar::words::{
     self, Liveness, RightSlot, RowSays, standing_presentation,
 };
-use shaman_protocol::{Outlook, SessionReference, SessionStanding, SidebarRowDensity};
+use shaman_protocol::{
+    Outlook, SessionReference, SessionStanding, SessionTimestamp, SidebarRowDensity,
+};
 
 use super::{
     Entry, is_origin_unreachable, key_of, place, remote_icon, row_key, title,
@@ -46,6 +51,14 @@ pub(crate) const TRY_AGAIN: &str = "Try again";
 
 /// The width of an active row's Rail, in points.
 const RAIL: f32 = 3.0;
+
+/// A two-second fade to half opacity and two seconds back, beginning at full strength, as the TUI's
+/// working Standing Rail fades (`src/tui/shimmer.rs`).
+const WORKING_RAIL_BEATS: &[Beat] = &[
+    Beat::new(0.0).opacity(1.0),
+    Beat::new(2.0).opacity(0.5).easing(Easing::EASE_IN_OUT),
+    Beat::new(4.0).opacity(1.0).easing(Easing::EASE_IN_OUT),
+];
 
 /// The height of a slim row, a settled one's or a one-line active one's, in points.
 const SLIM: f32 = 28.0;
@@ -105,6 +118,8 @@ struct Said {
     workspace_icon: char,
     checkout: Option<(Option<char>, String)>,
     standing: Option<SessionStanding>,
+    /// When the Session's active Working stretch began, so a fresh stretch restarts the Rail's fade.
+    working_since: Option<SessionTimestamp>,
     /// What the right slot says: an active row's, or when a settled row's work ended.
     slot: RightSlot,
     /// How long ago the Session last moved.
@@ -119,11 +134,12 @@ impl Said {
         let standing = active
             .then(|| row.reading(drawing.open).standing())
             .flatten();
+        let working_since = active.then(|| working_since(row)).flatten();
         let slot = if active {
             words::active_slot(
                 standing,
                 Liveness {
-                    working_since: working_since(row),
+                    working_since,
                     monitoring_since: monitoring_since(row),
                 },
                 session.updated_at(),
@@ -172,6 +188,7 @@ impl Said {
                 .unwrap_or(shaman_icons::FOLDER),
             checkout,
             standing,
+            working_since,
             slot,
             moved: words::compact_age(session.updated_at(), drawing.now),
             settled: !active,
@@ -376,15 +393,44 @@ fn balanced(said: &Said, kit: &Kit) -> El {
     )
 }
 
-/// A row of lines beside the Rail, which stands in the Standing's colour, or in none.
+/// A row of lines beside the Rail, which stands in the Standing's colour, or in none. While a reachable Session is
+/// Working, the Rail fades smoothly between full and half opacity; a Monitoring Rail holds steady in the same colour.
 fn railed(said: &Said, lines: El, kit: &Kit) -> El {
-    let rail = el()
+    let working_rail = said.standing == Some(SessionStanding::Working) && !said.unreachable;
+    let mut rail = el()
         .key(format!("{}-rail", said.key))
         .w(RAIL)
-        .self_stretch()
+        .h_full()
         .radius(RAIL / 2.0)
         .fill(said.tone(kit).unwrap_or(kit.c.bg_base.alpha(0.0)))
         .a11y_hidden();
+    if working_rail {
+        rail = rail.sequence(Sequence::new(WORKING_RAIL_BEATS).repeating());
+    }
+    // Key the Rail's wrapper by the active stretch of work so a fresh Working stretch restarts the fade at full
+    // strength, and stopping removes the loop track cleanly rather than keeping a cooled track on the same node.
+    let slot_key = if working_rail {
+        match said.working_since {
+            Some(since) => format!("{}-rail-working-{}", said.key, since.0),
+            None => format!("{}-rail-working", said.key),
+        }
+    } else {
+        format!("{}-rail-steady", said.key)
+    };
+    let rail_slot = el()
+        .key(format!("{}-rail-slot", said.key))
+        .w(RAIL)
+        .self_stretch()
+        .a11y_hidden()
+        .child(
+            el().key(slot_key)
+                .absolute(0.0, 0.0)
+                .w(RAIL)
+                .h_full()
+                .transition(Transition::none())
+                .a11y_hidden()
+                .child(rail),
+        );
     let built = row()
         .w_full()
         .gap(8.0)
@@ -392,7 +438,7 @@ fn railed(said: &Said, lines: El, kit: &Kit) -> El {
         .pl(2.0)
         .pr(8.0)
         .radius(kit.radius.md)
-        .child(rail)
+        .child(rail_slot)
         .child(lines);
     pressed(said, built, kit)
 }

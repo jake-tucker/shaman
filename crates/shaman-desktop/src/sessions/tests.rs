@@ -215,6 +215,193 @@ fn detailed_and_balanced_keep_the_rail_and_the_standings_word_in_its_colour() {
 }
 
 #[test]
+fn working_rails_fade_in_and_out_over_four_seconds_while_other_standings_hold_steady() {
+    for scene in ["sidebar-detailed", "sidebar-balanced"] {
+        let mut rt = Opening::new().open().rt;
+        holding_time(&mut rt);
+        pose(&mut rt, scene);
+
+        let working = part(&rt, 0, "rail");
+        let approval = part(&rt, 1, "rail");
+        let failed = part(&rt, 2, "rail");
+        let monitoring = part(&rt, 3, "rail");
+        let quiet = part(&rt, 4, "rail");
+
+        // Starts at full strength, matching the TUI's working Rail fade.
+        let at_start = element(&rt, &working);
+        assert!(at_start.loop_phase.is_some(), "{scene}: Working Rail loops");
+        assert!(
+            (at_start.opacity - 1.0).abs() < 0.02,
+            "{scene}: starts at full opacity, got {}",
+            at_start.opacity
+        );
+        // Non-working Rails — including Monitoring in the same info colour — hold steady.
+        for steady in [&approval, &failed, &monitoring, &quiet] {
+            let rail = element(&rt, steady);
+            assert_eq!(rail.loop_phase, None, "{scene}: {steady} does not loop");
+            assert!(
+                (rail.opacity - 1.0).abs() < 0.01,
+                "{scene}: {steady} stays at full opacity, got {}",
+                rail.opacity
+            );
+        }
+
+        // Two seconds in: faded to half opacity.
+        rt.frame(2.0);
+        let at_trough = element(&rt, &working);
+        assert!(
+            (at_trough.opacity - 0.5).abs() < 0.02,
+            "{scene}: fades to half opacity at 2s, got {}",
+            at_trough.opacity
+        );
+        // Monitoring remains steady at full opacity at the trough too.
+        assert!(
+            (element(&rt, &monitoring).opacity - 1.0).abs() < 0.01,
+            "{scene}: Monitoring Rail holds steady"
+        );
+
+        // Two seconds back (4s total): back to full opacity.
+        rt.frame(2.0);
+        let at_peak = element(&rt, &working);
+        assert!(
+            (at_peak.opacity - 1.0).abs() < 0.02,
+            "{scene}: returns to full opacity at 4s, got {}",
+            at_peak.opacity
+        );
+    }
+}
+
+#[test]
+fn working_rail_respects_reduced_motion_and_restarts_with_each_working_stretch() {
+    let mut rt = Opening::new().open().rt;
+    holding_time(&mut rt);
+    pose(&mut rt, "sidebar-detailed");
+    let first = active(&rt)[0].clone();
+    let rail_key = format!("{}-rail", key_of(&first));
+
+    // Under Reduce Motion, the Working Rail holds full opacity instead of fading.
+    rt.set_system_reduced_motion(true);
+    rt.frame(2.0);
+    assert!(
+        (element(&rt, &rail_key).opacity - 1.0).abs() < 0.01,
+        "reduced motion holds the Rail at full opacity"
+    );
+
+    // Turning Reduce Motion back off at t = 2s reveals the fade at its trough (0.5), then stopping work drops it.
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    assert!(
+        (element(&rt, &rail_key).opacity - 0.5).abs() < 0.02,
+        "reaches trough before stopping, got {}",
+        element(&rt, &rail_key).opacity
+    );
+    let session_id = first.session_id;
+    rt.update(move |window, _| {
+        window.model.sidebar_mut().take_catalog_event(
+            &shaman_protocol::Outlook::Local,
+            &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
+                shaman_protocol::SessionWorkingChanged {
+                    session_id,
+                    working_since: None,
+                },
+            ),
+            true,
+        );
+    });
+    rt.frame(0.0);
+    let stopped = element(&rt, &rail_key);
+    assert_eq!(
+        stopped.loop_phase, None,
+        "stopping work drops the fade loop"
+    );
+    assert!(
+        (stopped.opacity - 1.0).abs() < 0.01,
+        "stopped Rail returns to steady full opacity"
+    );
+
+    // Advance time while idle, then start a fresh Working stretch: the fade restarts at full strength.
+    rt.frame(1.5);
+    rt.update(move |window, _| {
+        window.model.sidebar_mut().take_catalog_event(
+            &shaman_protocol::Outlook::Local,
+            &shaman_client_model::events::ManagedEvent::SessionWorkingChanged(
+                shaman_protocol::SessionWorkingChanged {
+                    session_id,
+                    working_since: Some(SessionTimestamp(NOW + 5_000)),
+                },
+            ),
+            true,
+        );
+    });
+    rt.frame(0.0);
+    let restarted = element(&rt, &rail_key);
+    assert!(
+        restarted.loop_phase.is_some(),
+        "new Working stretch fades again"
+    );
+    assert!(
+        (restarted.opacity - 1.0).abs() < 0.02,
+        "new Working stretch restarts at full opacity, got {}",
+        restarted.opacity
+    );
+    rt.frame(2.0);
+    assert!(
+        (element(&rt, &rail_key).opacity - 0.5).abs() < 0.02,
+        "new Working stretch reaches half opacity at 2s"
+    );
+}
+
+#[test]
+fn unreachable_remotes_working_rail_holds_steady_until_recovered() {
+    use shaman_client_runtime::RuntimeEvent;
+    use shaman_protocol::Outlook;
+
+    let (mut rt, _) = running_posed("sidebar-remote");
+    let studio = Outlook::Remote("studio".to_owned());
+    let first = active(&rt)[0].clone();
+    let rail_key = format!("{}-rail", key_of(&first));
+    assert!(
+        element(&rt, &rail_key).loop_phase.is_some(),
+        "reachable Remote Working Rail fades"
+    );
+
+    // While studio is unreachable, its cached row is dimmed and its Rail holds steady rather than fading.
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: shaman_managed_client::ManagedEvent::Recovering(
+                shaman_managed_client::RecoveryStatus {
+                    attempt: 1,
+                    retry_in: std::time::Duration::from_millis(50),
+                    unreachable: None,
+                },
+            ),
+        },
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        element(&rt, &rail_key).loop_phase,
+        None,
+        "unreachable Remote Working Rail does not fade"
+    );
+
+    // Once studio recovers, the Working Rail resumes fading.
+    crate::testing::hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio,
+            event: shaman_managed_client::ManagedEvent::RemoteRecovered,
+        },
+    );
+    rt.frame(0.0);
+    assert!(
+        element(&rt, &rail_key).loop_phase.is_some(),
+        "recovered Remote Working Rail fades again"
+    );
+}
+
+#[test]
 fn settled_rows_are_one_slim_line_under_the_divider_at_every_density() {
     for scene in ["sidebar-detailed", "sidebar-balanced", "sidebar-compact"] {
         let rt = posed(scene);
