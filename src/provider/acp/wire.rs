@@ -615,12 +615,16 @@ pub(super) struct PromptResponse {
     pub(super) usage: Option<PromptUsage>,
 }
 
-/// The Usage a `session/prompt` answer gives its Turn: cache reads and writes part of its input,
-/// and thought tokens part of its output. Each count is read where it is a number and is absent
-/// otherwise, so one oddly spelled count never loses the rest.
+/// The Usage a `session/prompt` answer gives its Turn, thought tokens part of its output. ACP
+/// leaves open whether cache reads and writes are part of its input, and Providers answer both
+/// ways; its total, input and output added up, with the cache counts too where the input holds
+/// none of them, says which. Each count is read where it is a number and is absent otherwise, so
+/// one oddly spelled count never loses the rest.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptUsage {
+    #[serde(default, deserialize_with = "lenient")]
+    pub(super) total_tokens: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]
     pub(super) input_tokens: Option<i64>,
     #[serde(default, deserialize_with = "lenient")]

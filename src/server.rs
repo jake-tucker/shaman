@@ -1665,7 +1665,8 @@ pub fn spawn_with_timings(config: ServerConfig, timings: ServerTimings) -> impl 
 /// it runs on, so a test's Server finds nothing its developer installed.
 pub fn spawn_on_this_machine(config: ServerConfig, timings: ServerTimings) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
-    let runtimes = built_in_runtimes(config.data_dir());
+    let pricing = Arc::new(crate::pricing::PricingSource::new(config.data_dir()));
+    let runtimes = crate::provider::built_in_runtimes_priced_by(pricing.clone());
     let machine = crate::provider::detection::Machine::this_one(config.home_dir());
     spawn_over(
         config,
@@ -1673,6 +1674,7 @@ pub fn spawn_on_this_machine(config: ServerConfig, timings: ServerTimings) -> im
         timings,
         Arc::new(crate::source_control::GitSourceControl::default()),
         Some(machine),
+        Some(pricing),
     )
 }
 
@@ -1704,20 +1706,23 @@ pub fn spawn_with_source_control(
     timings: ServerTimings,
     source_control: Arc<dyn crate::source_control::SourceControl>,
 ) -> impl ServerLaunch {
-    spawn_over(config, runtimes, timings, source_control, None)
+    spawn_over(config, runtimes, timings, source_control, None, None)
 }
 
 /// Hosts `runtimes`, beside the ACP Providers found installed on `machine`
-/// where it is given one to look at.
+/// where it is given one to look at, every ACP Provider it hosts estimating
+/// the Costs it does not report from `pricing` where it is given that. A test's
+/// Server is given neither, so it never reaches models.dev.
 fn spawn_over(
     config: ServerConfig,
     runtimes: Vec<Arc<dyn ProviderRuntime>>,
     timings: ServerTimings,
     source_control: Arc<dyn crate::source_control::SourceControl>,
     machine: Option<crate::provider::detection::Machine>,
+    pricing: Option<Arc<crate::pricing::PricingSource>>,
 ) -> impl ServerLaunch {
     let config = election::follow_last_stop(config);
-    let registry = ProviderRegistry::probing_under(runtimes, config.data_dir());
+    let registry = ProviderRegistry::probing_under(runtimes, config.data_dir(), pricing);
     start(config, registry, timings, source_control, machine)
 }
 

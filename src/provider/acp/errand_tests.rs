@@ -12,9 +12,10 @@ use super::{
     tests::{DEADLINE, SHORT, Workspace, message_chunk, permission_request, runtime, update},
 };
 use crate::{
+    pricing::PricingSource,
     protocol::{
-        AgentSelection, Cost, ModelId, ModelOptionChoiceId, ModelOptionId, ModelOptionSelection,
-        ModelOptionValue, ProviderId, Usage,
+        AgentSelection, Cost, CostBasis, ModelId, ModelOptionChoiceId, ModelOptionId,
+        ModelOptionSelection, ModelOptionValue, ProviderId, Usage,
     },
     provider::{ErrandAnswer, ErrandCost, ErrandFailed, ProviderErrand, ProviderRuntime},
 };
@@ -279,6 +280,42 @@ async fn an_errand_answered_with_no_json_fails_carrying_what_it_consumed() {
         Some(5)
     );
     assert_eq!(failed.consumption.cost, None);
+}
+
+#[tokio::test]
+async fn an_errand_whose_provider_reports_no_cost_is_estimated_at_its_models_rates() {
+    let fake = Fake::new();
+    let script = provider_answering(
+        json!({}),
+        Rule::on("session/prompt")
+            .send(message_chunk("{\"title\": \"Priced\"}"))
+            .result(json!({
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1_000_000, "cachedReadTokens": 1_000_000,
+                    "outputTokens": 100_000, "totalTokens": 2_100_000
+                }
+            })),
+    );
+    let pricing = PricingSource::holding(&json!({
+        "google": { "models": { "pro": {
+            "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.15 }
+        } } }
+    }));
+    let runtime = runtime(&fake, &script).with_pricing_source(std::sync::Arc::new(pricing));
+
+    let answer = run(&runtime, errand(&Workspace::new()))
+        .await
+        .expect("the Errand answers");
+
+    assert_eq!(
+        answer
+            .consumption
+            .cost
+            .map(|cost| (cost.cost(), cost.basis())),
+        Some((Cost::from_usd(4.65).unwrap(), CostBasis::Estimated)),
+        "$3 of fresh input, $0.15 of cache reads and $1.50 of output"
+    );
 }
 
 #[tokio::test]

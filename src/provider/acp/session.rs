@@ -38,6 +38,7 @@ use super::{
     catalog::Surface,
     default_selection,
     elicitation::{ElicitationHandling, ElicitationRequests},
+    estimate::CostEstimator,
     memory::SessionMemory,
     permission::{Handling, PermissionRequests, Reply},
     projection::{CarriedCost, Projection, SessionMark, TurnEnding, TurnOutcome},
@@ -53,6 +54,7 @@ use super::{
     },
 };
 use crate::{
+    pricing::PricingRefresh,
     protocol::{
         AgentId, AgentIdentity, AgentSelection, ApprovalId, ApprovalPosture, Decision,
         ProviderUnavailability, QuestionnaireId, QuestionnaireSubmission,
@@ -288,6 +290,8 @@ pub(super) struct SessionStart {
     pub(super) broker_stdio: Option<BrokerStdio>,
     /// Where the Skills a Prompt invokes are read from as its Turn begins.
     pub(super) skills: SkillPlaces,
+    /// How a Cost the Provider does not report is estimated.
+    pub(super) estimator: CostEstimator,
     pub(super) request: ProviderSessionRequest,
 }
 
@@ -305,6 +309,7 @@ pub(super) async fn start(
         learned,
         broker_stdio,
         skills,
+        estimator,
         request,
     } = start;
     let name: Arc<str> = Arc::from(provider.display_name.as_str());
@@ -467,7 +472,8 @@ pub(super) async fn start(
             resume,
             selection.clone(),
         )
-        .holding_broker(broker),
+        .holding_broker(broker)
+        .estimating_by(estimator.clone()),
     ));
     let core = Arc::new(SessionCore {
         name,
@@ -490,6 +496,7 @@ pub(super) async fn start(
         stopping,
         turn,
         first_turn_note: StdMutex::new(note.into_first_turn()),
+        pricing_refresh: StdMutex::new(estimator.keep_fresh()),
         next_turn: AtomicU64::new(1),
         shutdown_started: AtomicBool::new(false),
         goodbye_started: AtomicBool::new(false),
@@ -645,6 +652,8 @@ pub(super) struct SessionCore {
     /// What heads the input of the first Turn this process runs, for the Provider alone: the
     /// Broker's note, or what has changed of it, where the Provider took none as it opened.
     first_turn_note: StdMutex<Option<String>>,
+    /// Keeps the rates an unreported Cost is estimated from current until the session stops.
+    pricing_refresh: StdMutex<Option<PricingRefresh>>,
     next_turn: AtomicU64,
     shutdown_started: AtomicBool,
     goodbye_started: AtomicBool,
@@ -1180,6 +1189,10 @@ impl ProviderSession for AcpSession {
                 return core.process.wait_until_stopped().await;
             }
             let _stopped = StopOnDrop(&core.process);
+            core.pricing_refresh
+                .lock()
+                .expect("ACP pricing refresh lock is not poisoned")
+                .take();
             core.say_goodbye().await;
             core.process.begin_shutdown();
             core.transport.close().await;

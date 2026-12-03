@@ -11,7 +11,9 @@
 //!
 //! What it consumed is read opportunistically: the Usage the `session/prompt` answer gives, which
 //! ACP leaves unstable, and the cost the Provider last reported of the session in US dollars,
-//! which, the session being the Errand's own, is the Errand's.
+//! which, the session being the Errand's own, is the Errand's. Where the Provider reports none,
+//! the Cost is estimated from the Usage at the rates of the Errand's Model's maker, read only
+//! from rates already in hand, as a Turn reads them.
 //!
 //! An Errand that ends of itself has its session deleted where the Provider offers that, else
 //! closed, before its process is asked to stop. One let go of before then — at its deadline, by a
@@ -25,6 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::{
     AcpProvider, AcpTimings,
     catalog::Surface,
+    estimate::CostEstimator,
     memory::SessionMemory,
     permission::Reply,
     selection::{Belonging, SelectionApplier},
@@ -33,7 +36,7 @@ use super::{
     wire::{ContentBlock, OutgoingContent, PromptParams, PromptResponse, SessionUpdate},
 };
 use crate::{
-    protocol::Cost,
+    protocol::{Cost, ModelId, Usage},
     provider::{
         ErrandAnswer, ErrandConsumption, ErrandCost, ErrandFailed, ProviderErrand, ProviderError,
         ProviderModelDiscovery, errand_reply_json,
@@ -47,6 +50,8 @@ pub(super) struct ErrandStart<'a> {
     pub(super) processes: ProcessRegistry,
     pub(super) timings: AcpTimings,
     pub(super) learned: broadcast::Sender<ProviderModelDiscovery>,
+    /// How a Cost the Provider does not report is estimated.
+    pub(super) estimator: &'a CostEstimator,
 }
 
 /// Runs `errand` on a process of its own and answers the JSON the Provider replied, unchecked
@@ -60,6 +65,7 @@ pub(super) async fn run(
         processes,
         timings,
         learned,
+        estimator,
     } = start;
     let name = provider.display_name.as_str();
     let cwd = errand
@@ -125,10 +131,14 @@ pub(super) async fn run(
 
     let (response, consumption) = match answered {
         Ok(response) => {
-            let consumption = heard.consumption(response.usage.map(|usage| usage.usage()));
+            let usage = response.usage.map(|usage| usage.usage());
+            let consumption = heard.consumption(usage, estimator, &errand.selection.model);
             (Ok(response), consumption)
         }
-        Err(error) => (Err(error), heard.consumption(None)),
+        Err(error) => (
+            Err(error),
+            heard.consumption(None, estimator, &errand.selection.model),
+        ),
     };
     let reply = response.and_then(|_| {
         errand_reply_json(heard.reply()).ok_or_else(|| {
@@ -267,12 +277,24 @@ impl Heard {
     }
 
     /// What the Errand consumed: the Usage its answer gave, where it gave one, and the cost the
-    /// Provider last reported in US dollars, where it reported one.
-    fn consumption(&self, usage: Option<crate::protocol::Usage>) -> ErrandConsumption {
-        ErrandConsumption {
-            usage,
-            cost: self.cost.map(ErrandCost::reported),
-        }
+    /// Provider last reported in US dollars, else one `estimator` makes of that Usage at `model`.
+    fn consumption(
+        &self,
+        usage: Option<Usage>,
+        estimator: &CostEstimator,
+        model: &ModelId,
+    ) -> ErrandConsumption {
+        let cost = match self.cost {
+            Some(cost) => {
+                estimator.heard_a_report();
+                Some(ErrandCost::reported(cost))
+            }
+            None => usage
+                .as_ref()
+                .and_then(|usage| estimator.estimate(model, usage))
+                .map(ErrandCost::from),
+        };
+        ErrandConsumption { usage, cost }
     }
 }
 

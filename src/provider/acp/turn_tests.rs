@@ -13,7 +13,11 @@ use super::{
     },
 };
 use crate::{
-    protocol::{ContextFill, Cost, FileChange, FileRead, ReadLayout, Usage},
+    pricing::PricingSource,
+    protocol::{
+        ContextFill, Cost, CostBasis, CostCoverage, FileChange, FileRead, ModelId, ReadLayout,
+        Usage,
+    },
     provider::{
         ContextFillReport, MeteredCost, ProviderActivityId, ProviderAttachment,
         ProviderCommandStatus, ProviderEvent, ProviderFileChangeStatus, ProviderInterruption,
@@ -824,6 +828,196 @@ async fn usage_updates_fill_the_context_and_report_a_running_usd_cost_a_later_tu
         "the next Turn carries it"
     );
     opened.session.shutdown().await.expect("the Session stops");
+}
+
+/// Antigravity's answer, as `agy acp` gave it: its `totalTokens` adds the cache reads to the input
+/// rather than counting them within it, so its input is fresh input already.
+#[tokio::test]
+async fn a_turns_input_holds_no_cache_reads_where_its_total_counts_them_beside_it() {
+    let events = one_turn(prompt(Rule::on("session/prompt").result(json!({
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 77_802, "outputTokens": 939, "cachedReadTokens": 89_917,
+            "cachedWriteTokens": 0, "thoughtTokens": 669, "totalTokens": 168_658
+        }
+    }))))
+    .await;
+
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::Usage {
+                usage: Usage {
+                    fresh_input_tokens: Some(77_802),
+                    cache_read_tokens: Some(89_917),
+                    cache_write_tokens: Some(0),
+                    output_tokens: Some(270),
+                    reasoning_tokens: Some(669),
+                    native_meter: None,
+                },
+                cost: None,
+                model_shares: Vec::new(),
+            },
+            ProviderEvent::TurnCompleted,
+        ]
+    );
+}
+
+/// A table pricing `pro` as its maker, Google, does: $3 a million fresh input tokens, $0.15 cache
+/// reads and $15 output.
+fn priced_pro() -> std::sync::Arc<PricingSource> {
+    std::sync::Arc::new(PricingSource::holding(&json!({
+        "google": { "models": { "pro": {
+            "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.15 }
+        } } }
+    })))
+}
+
+/// A turn as [`turn`] makes one, run on `pro`.
+fn turn_on_pro(text: &str) -> crate::provider::ProviderTurnInput {
+    let mut input = turn(text);
+    input.selection.model = ModelId::new("pro");
+    input
+}
+
+/// A Provider whose session runs `pro`, answering each prompt as `prompt` does.
+fn running_pro(prompt: Rule) -> Script {
+    Script::acp(json!({}))
+        .rule(prompt)
+        .rule(Rule::on("session/new").result(json!({
+            "sessionId": "acp-session",
+            "configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "pro", "options": [{ "value": "pro" }]
+            }],
+        })))
+}
+
+/// What a Turn of a million fresh input tokens, a million cache reads and a hundred thousand
+/// output tokens answers, its cache reads beside its input as Antigravity counts them.
+fn answered_with_a_million_of_each() -> Value {
+    json!({
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 1_000_000, "cachedReadTokens": 1_000_000, "outputTokens": 100_000,
+            "totalTokens": 2_100_000
+        }
+    })
+}
+
+async fn one_priced_turn(script: Script) -> Vec<ProviderEvent> {
+    let fake = Fake::new();
+    let runtime = runtime(&fake, &script).with_pricing_source(priced_pro());
+    let mut opened = open(&runtime, Workspace::new().request(None)).await;
+    opened.session.start_turn(turn_on_pro("Go.")).await.unwrap();
+    let events = settled(&mut opened).await;
+    opened.session.shutdown().await.expect("the Session stops");
+    events
+}
+
+#[tokio::test]
+async fn a_turn_whose_provider_reports_no_cost_is_estimated_at_its_models_rates() {
+    let events = one_priced_turn(running_pro(
+        Rule::on("session/prompt").result(answered_with_a_million_of_each()),
+    ))
+    .await;
+
+    let [
+        ProviderEvent::Usage {
+            cost: Some(cost), ..
+        },
+        ProviderEvent::TurnCompleted,
+    ] = events.as_slice()
+    else {
+        panic!("a priced Usage, then the Turn completes: {events:?}");
+    };
+    assert_eq!(
+        (
+            cost.cost(),
+            cost.basis(),
+            cost.coverage(),
+            cost.is_partial()
+        ),
+        (
+            Cost::from_usd(4.65).unwrap(),
+            CostBasis::Estimated,
+            &CostCoverage::Turn,
+            false
+        ),
+        "$3 of fresh input, $0.15 of cache reads and $1.50 of output, this Turn's alone"
+    );
+}
+
+#[tokio::test]
+async fn a_cost_the_provider_reports_stands_over_an_estimate() {
+    let events = one_priced_turn(running_pro(
+        Rule::on("session/prompt")
+            .send(usage_update(1_000, 200_000, Some((0.5, "USD"))))
+            .result(answered_with_a_million_of_each()),
+    ))
+    .await;
+
+    let costs: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProviderEvent::Usage { cost, .. } => Some(cost.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        costs,
+        vec![
+            Some(MeteredCost::reported_subtree(
+                Cost::from_usd(0.5).unwrap(),
+                "acp:fake-acp:acp-session"
+            ));
+            2
+        ]
+    );
+}
+
+/// A Provider that has reported a cost reports its own: a later Turn it reports none of is left
+/// unpriced rather than estimated, as a running total it reports later would count that Turn's
+/// work again on top of the estimate (ADR 0054).
+#[tokio::test]
+async fn a_provider_that_has_reported_a_cost_is_never_estimated_after() {
+    let fake = Fake::new();
+    let script = running_pro(Rule::on("session/prompt").result(answered_with_a_million_of_each()))
+        .rule(
+            Rule::on("session/prompt")
+                .matching("Report.")
+                .send(usage_update(1_000, 200_000, Some((0.5, "USD"))))
+                .result(answered_with_a_million_of_each()),
+        );
+    let runtime = runtime(&fake, &script).with_pricing_source(priced_pro());
+    let mut reporting = open(&runtime, Workspace::new().request(None)).await;
+    reporting
+        .session
+        .start_turn(turn_on_pro("Report."))
+        .await
+        .unwrap();
+    settled(&mut reporting).await;
+    reporting
+        .session
+        .shutdown()
+        .await
+        .expect("the Session stops");
+
+    let mut later = open(&runtime, Workspace::new().request(None)).await;
+    later.session.start_turn(turn_on_pro("Go.")).await.unwrap();
+    let events = settled(&mut later).await;
+    later.session.shutdown().await.expect("the Session stops");
+
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                ProviderEvent::Usage { cost: None, .. },
+                ProviderEvent::TurnCompleted
+            ]
+        ),
+        "{events:?}"
+    );
 }
 
 // --- Compaction ---------------------------------------------------------------------------------

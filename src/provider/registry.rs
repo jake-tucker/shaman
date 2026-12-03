@@ -30,7 +30,10 @@ use std::{
 
 use tokio::sync::watch;
 
-use crate::protocol::{AcpLaunch, EffectiveSettings, ProviderId, ProviderSource};
+use crate::{
+    pricing::PricingSource,
+    protocol::{AcpLaunch, EffectiveSettings, ProviderId, ProviderSource},
+};
 
 use super::{AcpProvider, AcpRuntime, ProviderRuntime};
 
@@ -199,13 +202,22 @@ impl ProviderRegistry {
 
     /// A registry hosting `fixed`, in that order, which runs each ACP Provider it comes to host
     /// on an [`AcpRuntime`] asking its Provider about itself in `acp-probe` under `data_dir`, a
-    /// directory that is Shaman's own and holds nothing.
-    pub fn probing_under(fixed: Vec<Arc<dyn ProviderRuntime>>, data_dir: &Path) -> Self {
+    /// directory that is Shaman's own and holds nothing, and estimating each Cost its Provider
+    /// does not report from `pricing`, where it is given one.
+    pub fn probing_under(
+        fixed: Vec<Arc<dyn ProviderRuntime>>,
+        data_dir: &Path,
+        pricing: Option<Arc<PricingSource>>,
+    ) -> Self {
         let directory = data_dir.join(ACP_PROBE_DIRECTORY);
         Self::launching_acp_with(
             fixed,
             Arc::new(move |provider| {
-                Arc::new(AcpRuntime::new(provider).with_probe_directory(directory.clone()))
+                let runtime = AcpRuntime::new(provider).with_probe_directory(directory.clone());
+                Arc::new(match &pricing {
+                    Some(pricing) => runtime.with_pricing_source(pricing.clone()),
+                    None => runtime,
+                })
             }),
         )
     }

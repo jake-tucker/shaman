@@ -21,6 +21,24 @@ const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_FILE: &str = "models-dev-pricing.json";
 const USD_PER_MILLION_TOKENS: f64 = 1_000_000.0;
 
+/// The models.dev catalogs a Model maker prices its own Models in, makers before the resellers
+/// some of them are listed by too: Alibaba resells GLM and Kimi, so Z.AI and Moonshot AI come
+/// before it. A Model named without a catalog is priced in the first of them listing it.
+const MAKER_CATALOGS: [&str; 12] = [
+    "anthropic",
+    "openai",
+    "google",
+    "xai",
+    "mistral",
+    "deepseek",
+    "moonshotai",
+    "zai",
+    "minimax",
+    "meta",
+    "cohere",
+    "alibaba",
+];
+
 /// One Model as models.dev identifies it. The Provider identifier belongs to
 /// the pricing catalog rather than Shaman's Provider vocabulary: for example,
 /// Codex Models use models.dev's `openai` catalog.
@@ -361,6 +379,29 @@ impl PricingSource {
         }
     }
 
+    /// A source holding `source`, a models.dev table, fresh in memory for the whole of a test:
+    /// it never reads a cache or fetches.
+    #[cfg(test)]
+    pub(crate) fn holding(source: &Value) -> Self {
+        let now = now_millis();
+        let catalog = RateCatalog::from_models_dev(source).expect("a models.dev table");
+        Self {
+            cache_path: PathBuf::new(),
+            source_endpoint: String::new(),
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            fetch_timeout: DEFAULT_FETCH_TIMEOUT,
+            http: OnceCell::new(),
+            state: Mutex::new(PricingState {
+                cache_loaded: true,
+                document: Some(CacheDocument {
+                    last_attempted_at_millis: now,
+                    catalog,
+                }),
+                last_attempted_at_millis: Some(now),
+            }),
+        }
+    }
+
     /// Replaces the models.dev endpoint. Intended for fixture-backed tests and
     /// deployments that mirror the catalog.
     pub fn with_source_endpoint(mut self, source_endpoint: impl Into<String>) -> Self {
@@ -404,6 +445,22 @@ impl PricingSource {
     pub fn estimate_cached(&self, model: &ModelsDevModel, usage: &Usage) -> Option<EstimatedCost> {
         let state = self.state.try_lock().ok()?;
         self.fresh_catalog(&state)?.estimate(model, usage)
+    }
+
+    /// [`Self::estimate_cached`] for a Model named without the catalog it is priced in, as an
+    /// ACP Provider names one: priced at its maker's rates, in the first of the makers' catalogs
+    /// listing it, and in no reseller's.
+    pub fn estimate_cached_at_maker(
+        &self,
+        model: &ModelId,
+        usage: &Usage,
+    ) -> Option<EstimatedCost> {
+        let state = self.state.try_lock().ok()?;
+        let catalog = self.fresh_catalog(&state)?;
+        let maker = MAKER_CATALOGS
+            .into_iter()
+            .find(|maker| catalog.lists(maker, model))?;
+        catalog.estimate(&ModelsDevModel::new(maker, model.clone()), usage)
     }
 
     /// Prices a Turn's reading by the per-Share rule ([`ShareEstimate`]) from
@@ -616,6 +673,13 @@ impl RateCatalog {
     fn estimate(&self, model: &ModelsDevModel, usage: &Usage) -> Option<EstimatedCost> {
         let cost = self.price(&model.provider, &model.model, usage)?;
         Some(EstimatedCost { cost })
+    }
+
+    /// Whether `provider`'s catalog prices `model`.
+    fn lists(&self, provider: &str, model: &ModelId) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|models| models.contains_key(model.as_str()))
     }
 
     /// What `usage` costs at `model` of `provider`'s catalog.
@@ -1715,5 +1779,44 @@ mod tests {
             Cost::from_usd(1.0)
         );
         server.abort();
+    }
+
+    /// A Model a Provider names without the catalog it is priced in is priced at its maker's own
+    /// rates: in no reseller's, even one listing it, and nowhere where no maker lists it.
+    #[tokio::test]
+    async fn a_model_named_without_a_catalog_is_priced_at_its_makers_rates() {
+        let app = Router::new().route(
+            "/api.json",
+            get(|| async {
+                Json(json!({
+                    "alibaba": { "models": { "glm-9": { "cost": { "input": 5.0, "output": 5.0 } } } },
+                    "zai": { "models": { "glm-9": { "cost": { "input": 1.0, "output": 1.0 } } } },
+                    "google": { "models": { "gemini-9": { "cost": { "input": 3.0, "output": 15.0 } } } },
+                    "openrouter": { "models": { "resold-9": { "cost": { "input": 2.0, "output": 2.0 } } } }
+                }))
+            }),
+        );
+        let (endpoint, server) = serve_fixture(app).await;
+        let data_dir = tempfile::tempdir().expect("create data directory");
+        let pricing = PricingSource::new(data_dir.path())
+            .with_http_client(crate::runtime::loopback_http_client())
+            .with_source_endpoint(endpoint)
+            .with_refresh_interval(TEST_REFRESH_INTERVAL);
+        pricing.prime().await;
+        server.abort();
+        let at_maker = |model: &str| {
+            pricing
+                .estimate_cached_at_maker(&ModelId::new(model), &fresh(1_000_000))
+                .map(EstimatedCost::cost)
+        };
+
+        assert_eq!(at_maker("gemini-9"), Cost::from_usd(3.0));
+        assert_eq!(
+            at_maker("glm-9"),
+            Cost::from_usd(1.0),
+            "its maker's, not a reseller's"
+        );
+        assert_eq!(at_maker("resold-9"), None, "listed by no maker");
+        assert_eq!(at_maker("default"), None);
     }
 }

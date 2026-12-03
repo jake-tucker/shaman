@@ -28,6 +28,7 @@ use tokio::{
 };
 
 use crate::{
+    pricing::PricingSource,
     protocol::{
         AgentSelection, ManualCompaction, ModelId, ProviderId, ProviderKind, ProviderSource,
         ProviderUnavailability, SkillCatalog,
@@ -43,6 +44,7 @@ mod broker;
 mod catalog;
 mod elicitation;
 mod errand;
+mod estimate;
 mod memory;
 mod permission;
 mod projection;
@@ -412,6 +414,9 @@ pub struct AcpRuntime {
     broker_stdio: Option<broker::BrokerStdio>,
     /// Where the Provider's Skills are found, which Shaman reads for it (ADR 0014).
     skills: skills::SkillPlaces,
+    /// How a Cost the Provider does not report is estimated: by nothing for a runtime built
+    /// without rates, whose unreported Costs stay unknown.
+    estimator: estimate::CostEstimator,
 }
 
 impl AcpRuntime {
@@ -432,7 +437,15 @@ impl AcpRuntime {
             learned: broadcast::channel(LEARNED_BACKLOG).0,
             broker_stdio: broker::BrokerStdio::shaman(),
             skills,
+            estimator: estimate::CostEstimator::default(),
         }
+    }
+
+    /// Estimates each Cost the Provider does not report from `pricing`, at the rates of the
+    /// Model's maker, until it reports one ([`estimate`]).
+    pub fn with_pricing_source(mut self, pricing: Arc<PricingSource>) -> Self {
+        self.estimator = estimate::CostEstimator::from(pricing);
+        self
     }
 
     /// Reads the user's Skills under `home` rather than the user's own home.
@@ -689,6 +702,7 @@ impl ProviderRuntime for AcpRuntime {
                 learned: self.learned.clone(),
                 broker_stdio: self.broker_stdio.clone(),
                 skills: self.skills.clone(),
+                estimator: self.estimator.clone(),
                 request,
             })
             .await?;
@@ -708,6 +722,7 @@ impl ProviderRuntime for AcpRuntime {
                     processes: self.processes.clone(),
                     timings: self.timings,
                     learned: self.learned.clone(),
+                    estimator: &self.estimator,
                 },
                 errand,
             )

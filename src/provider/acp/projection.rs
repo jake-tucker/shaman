@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     broker::BrokerHold,
     catalog::Surface,
+    estimate::CostEstimator,
     session::AcpResumeState,
     wire::{
         CompactionStatus, CompactionSummaryChunk, CompactionUpdate, ContentBlock, ContentChunk,
@@ -249,6 +250,8 @@ pub(super) struct Projection {
     fill: Option<ContextFill>,
     fill_readings: u64,
     cost: RunningCost,
+    /// How a Turn's Cost is estimated where the Provider reports none.
+    estimator: CostEstimator,
 }
 
 impl Projection {
@@ -279,7 +282,14 @@ impl Projection {
             fill: None,
             fill_readings: 0,
             cost,
+            estimator: CostEstimator::default(),
         }
+    }
+
+    /// The projection estimating each Turn's Cost by `estimator` where the Provider reports none.
+    pub(super) fn estimating_by(mut self, estimator: CostEstimator) -> Self {
+        self.estimator = estimator;
+        self
     }
 
     /// The projection of a session holding the Broker where `broker` says so: a call of one of
@@ -726,6 +736,7 @@ impl Projection {
         let Some(cost) = usage.cost.as_ref().and_then(|cost| cost.usd()) else {
             return events;
         };
+        self.estimator.heard_a_report();
         if self.cost.report(cost) == CostReport::Unchanged {
             return events;
         }
@@ -752,12 +763,18 @@ impl Projection {
     fn usage_event(&mut self, usage: Usage) -> ProviderEvent {
         self.cost.carried_by_usage = self.cost.carried.map(|carried| carried.nano_usd);
         let lifetime = self.cost.lifetime();
+        // A total the Provider reported stands over any estimate, and is the only Cost a Usage
+        // carrying no Turn's own counts, as one between them does, has.
+        let cost = match self.cost.total() {
+            Some(total) => Some(MeteredCost::reported_subtree(total, lifetime)),
+            None => self
+                .estimator
+                .estimate(&self.selection.model, &usage)
+                .map(MeteredCost::from),
+        };
         ProviderEvent::Usage {
             usage,
-            cost: self
-                .cost
-                .total()
-                .map(|cost| MeteredCost::reported_subtree(cost, lifetime)),
+            cost,
             model_shares: Vec::new(),
         }
     }
@@ -946,19 +963,38 @@ fn text_of<'a>(blocks: impl IntoIterator<Item = &'a ContentBlock>) -> String {
 
 impl PromptUsage {
     /// The five parts of Usage the answer states, each counted once: cache reads and writes taken
-    /// out of the input they are part of, and thought tokens out of the output.
+    /// out of the input where it holds them, and thought tokens out of the output.
     pub(super) fn usage(&self) -> Usage {
-        Usage {
-            fresh_input_tokens: exclusive_count(
+        let fresh_input_tokens = if self.input_holds_no_cache() {
+            reported_count(self.input_tokens)
+        } else {
+            exclusive_count(
                 self.input_tokens,
                 [self.cached_read_tokens, self.cached_write_tokens],
-            ),
+            )
+        };
+        Usage {
+            fresh_input_tokens,
             cache_read_tokens: reported_count(self.cached_read_tokens),
             cache_write_tokens: reported_count(self.cached_write_tokens),
             output_tokens: exclusive_count(self.output_tokens, [self.thought_tokens]),
             reasoning_tokens: reported_count(self.thought_tokens),
             native_meter: None,
         }
+    }
+
+    /// Whether the input counts no cache reads or writes, as the total says where it adds them
+    /// beside the input and output. A total that says nothing, or matches no way of counting,
+    /// leaves the cache counts read as part of the input, as most Providers count them.
+    fn input_holds_no_cache(&self) -> bool {
+        let cached = [self.cached_read_tokens, self.cached_write_tokens]
+            .into_iter()
+            .flatten()
+            .try_fold(0_i64, i64::checked_add);
+        let beside = [self.input_tokens, self.output_tokens, cached]
+            .into_iter()
+            .try_fold(0_i64, |sum, count| sum.checked_add(count?));
+        cached.is_some_and(|cached| cached > 0) && beside.is_some() && beside == self.total_tokens
     }
 }
 

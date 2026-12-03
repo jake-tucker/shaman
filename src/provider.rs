@@ -207,7 +207,13 @@ pub struct CacheWritten {
 /// the models.dev rate table a Codex Cost and any cache saving are estimated
 /// from — live between runs.
 pub fn built_in_runtimes(data_dir: &Path) -> Vec<Arc<dyn ProviderRuntime>> {
-    runtimes(Some(Arc::new(PricingSource::new(data_dir))))
+    built_in_runtimes_priced_by(Arc::new(PricingSource::new(data_dir)))
+}
+
+/// The same set, estimating from `pricing`, a rate table shared with whatever else a Server
+/// estimates from: the ACP Providers it comes to host.
+pub fn built_in_runtimes_priced_by(pricing: Arc<PricingSource>) -> Vec<Arc<dyn ProviderRuntime>> {
+    runtimes(Some(pricing))
 }
 
 /// The same set, with the rate table left out for callers that only ask the
