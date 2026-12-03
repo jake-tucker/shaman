@@ -133,8 +133,8 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
         "Window is Rune's own standard menu"
     );
 
-    // Shaman menu: separator after About, Settings… (⌘,), separator, Retry remote (⌘R), Restart server —
-    // above Rune's own Services, Hide, and Quit (and no duplicate Quit Shaman).
+    // Shaman menu: separator after About, Settings… (⌘,), Onboarding, separator, Retry remote (⌘R),
+    // Restart server — above Rune's own Services, Hide, and Quit (and no duplicate Quit Shaman).
     let app_entries: Vec<&MenuEntry> = entries
         .iter()
         .filter(|entry| match entry {
@@ -142,7 +142,7 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
             MenuEntry::Item(spec) => spec.location == MenuLocation::App,
         })
         .collect();
-    assert_eq!(app_entries.len(), 5);
+    assert_eq!(app_entries.len(), 6);
     assert_eq!(app_entries[0], &MenuEntry::Separator(MenuLocation::App));
     let settings = match app_entries[1] {
         MenuEntry::Item(spec) => spec,
@@ -154,8 +154,15 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
         settings.key_equivalent,
         Some(Shortcut::parse_on("cmd+comma", KeyPlatform::Mac).unwrap())
     );
-    assert_eq!(app_entries[2], &MenuEntry::Separator(MenuLocation::App));
-    let retry = match app_entries[3] {
+    let onboarding = match app_entries[2] {
+        MenuEntry::Item(spec) => spec,
+        other => panic!("expected Onboarding item, got {other:?}"),
+    };
+    assert_eq!(onboarding.id, SemanticCommandId::OnboardingOpen);
+    assert_eq!(onboarding.title, "Onboarding");
+    assert_eq!(onboarding.key_equivalent, None);
+    assert_eq!(app_entries[3], &MenuEntry::Separator(MenuLocation::App));
+    let retry = match app_entries[4] {
         MenuEntry::Item(spec) => spec,
         other => panic!("expected Retry remote item, got {other:?}"),
     };
@@ -165,7 +172,7 @@ fn top_level_menus_and_shaman_and_view_layout_match_e11() {
         retry.key_equivalent,
         Some(Shortcut::parse_on("cmd+r", KeyPlatform::Mac).unwrap())
     );
-    let restart = match app_entries[4] {
+    let restart = match app_entries[5] {
         MenuEntry::Item(spec) => spec,
         other => panic!("expected Restart server item, got {other:?}"),
     };

@@ -197,7 +197,7 @@ fn the_header_switches_between_general_at_680_and_providers_at_900_by_640() {
 }
 
 #[test]
-fn settings_are_usable_before_onboarding_which_stays_the_tuis() {
+fn settings_are_usable_after_skipping_onboarding() {
     let mut rt = Opening::new().open().rt;
     let (replier, mut replies) = shaman_client_runtime::replies();
     land(&mut rt, crate::start::StartEvent::Running(replier));
@@ -205,6 +205,8 @@ fn settings_are_usable_before_onboarding_which_stays_the_tuis() {
     land(&mut rt, answered_with_onboarding(uuid::Uuid::nil(), false));
     land(&mut rt, settings_as(fixtures::provider_settings));
     settled(&mut rt);
+    assert!(rt.state.onboarding.is_open());
+    press(&mut rt, crate::onboarding::SKIP_KEY);
     let _ = asked(&mut replies);
 
     on_providers(&mut rt, &mut replies);

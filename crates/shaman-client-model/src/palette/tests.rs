@@ -206,7 +206,6 @@ fn all_six_tui_commands_appear_only_on_a_match_last_and_dimmed() {
         ("serve", SemanticCommandId::ServeOpen),
         ("relay", SemanticCommandId::RelayOpen),
         ("themes", SemanticCommandId::ThemeList),
-        ("onboarding", SemanticCommandId::OnboardingOpen),
     ];
 
     // MetricsShow is now a first-class enabled desktop command.

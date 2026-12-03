@@ -682,11 +682,6 @@ fn all_seven_tui_commands_are_omitted_from_completions_and_answered_with_draft_k
             SemanticCommandId::ThemeList,
             "/themes isn't in the desktop app yet. Run `shaman` in a terminal and use /themes there.",
         ),
-        (
-            "/onboarding",
-            SemanticCommandId::OnboardingOpen,
-            "/onboarding isn't in the desktop app yet. Run `shaman` in a terminal and use /onboarding there.",
-        ),
     ];
 
     let idle = session("TuiCommands", 1, false);

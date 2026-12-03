@@ -75,6 +75,21 @@ impl TestServer {
         TestServer::start_in(state, config_root, data_dir, channel).await
     }
 
+    async fn start_unonboarded(channel: &'static str) -> TestServer {
+        let state = tempfile::tempdir().expect("the Server's state directory");
+        let config_root = tempfile::tempdir().expect("the Server's config root");
+        let data_dir = tempfile::tempdir().expect("the Server's data directory");
+        TestServer::start_with_provider(
+            state,
+            config_root,
+            data_dir,
+            channel,
+            Arc::new(Scripted::claude()),
+            false,
+        )
+        .await
+    }
+
     async fn start_claude(channel: &'static str) -> TestServer {
         let state = tempfile::tempdir().expect("the Server's state directory");
         let config_root = tempfile::tempdir().expect("the Server's config root");
@@ -85,6 +100,7 @@ impl TestServer {
             data_dir,
             channel,
             Arc::new(Scripted::claude()),
+            true,
         )
         .await
     }
@@ -101,6 +117,7 @@ impl TestServer {
             data_dir,
             channel,
             Arc::new(Scripted::default()),
+            true,
         )
         .await
     }
@@ -111,6 +128,7 @@ impl TestServer {
         data_dir: tempfile::TempDir,
         channel: &'static str,
         provider: Arc<Scripted>,
+        onboard: bool,
     ) -> TestServer {
         // It stands in the OS's temporary directory rather than this process's, which is the
         // developer's checkout: the window's Landing, given no base, is resolved there.
@@ -127,10 +145,35 @@ impl TestServer {
         let server = server::spawn_with_provider_and_timings(config, provider.clone(), timings)
             .await
             .expect("spawn the Server");
-        TestServer {
-            user: ManagedClient::connect(client_config(&state, &config_root, channel))
+        let user = ManagedClient::connect(client_config(&state, &config_root, channel))
+            .await
+            .expect("attach the Server's own user");
+        if onboard {
+            let enable = match provider.provider_name {
+                "claude" => {
+                    shaman::protocol::SettingMutation::ProviderClaudeEnabled { value: Some(true) }
+                }
+                "copilot" => {
+                    shaman::protocol::SettingMutation::ProviderCopilotEnabled { value: Some(true) }
+                }
+                "codex" => {
+                    shaman::protocol::SettingMutation::ProviderCodexEnabled { value: Some(true) }
+                }
+                other => shaman::protocol::SettingMutation::ProviderAcp {
+                    provider: ProviderId::new(other),
+                    pin: shaman::protocol::AcpProviderPin::Enabled(Some(true)),
+                },
+            };
+            user.administration()
+                .mutate_setting(enable)
                 .await
-                .expect("attach the Server's own user"),
+                .expect("enable scripted provider");
+            user.mark_onboarded()
+                .await
+                .expect("mark test Server onboarded");
+        }
+        TestServer {
+            user,
             state,
             config_root,
             _data_dir: data_dir,
@@ -1328,35 +1371,57 @@ fn two_servers_in_process_list_and_open_a_remotes_session_live() {
 }
 
 #[test]
-fn a_server_never_onboarded_works_and_shows_the_onboarding_notice_without_marking_it_onboarded() {
+fn a_server_never_onboarded_opens_onboarding_enables_provider_and_marks_onboarded() {
     let tokio = runtime();
-    let server = tokio.block_on(TestServer::start("desktop-not-onboarded"));
+    let server = tokio.block_on(TestServer::start_unonboarded("desktop-not-onboarded"));
     let (mut served, _holder) = on_its_landing(&server);
 
-    // The notice strip tells the reader to finish setup in a terminal (backticks rendered as monospace).
-    served.until("the onboarding notice appears in the strip", |rt| {
-        (crate::testing::said_by(rt, "notice-strip-text").as_deref()
-            == Some("Finish setting up Shaman in a terminal: run shaman"))
+    // Desktop opens onboarding automatically on Step 1 (Providers) with Claude initially disabled.
+    served.until(
+        "onboarding opens with the provider inventory loaded",
+        |rt| {
+            (rt.state.onboarding.is_open()
+                && find(
+                    rt,
+                    &crate::onboarding::provider_card_key(&ProviderId::new("claude")),
+                )
+                .is_some())
+            .then_some(())
+        },
+    );
+    assert!(find(&served.rt, "notice-strip-text").is_none());
+    assert!(!served.rt.state.model.settings().provider.claude.enabled);
+
+    // Enable Claude through the real onboarding card and wait for the Server's Settings to confirm it.
+    press(
+        &mut served.rt,
+        &crate::onboarding::provider_card_key(&ProviderId::new("claude")),
+    );
+    served.until("Claude enablement lands from the Server", |rt| {
+        (rt.state.model.settings().provider.claude.enabled
+            && rt.state.settings.providers.pending_toggles_empty())
         .then_some(())
     });
-    assert_eq!(
-        served
-            .rt
-            .state
-            .notices
-            .current()
-            .map(|notice| notice.text.as_str()),
-        Some(shaman_client_model::notice::NOT_ONBOARDED)
-    );
 
-    // The app works normally on the Settings as they stand.
-    sends_first_prompt(&mut served, "Work before onboarding");
-    served.until("the Session opens and delivers the prompt", |rt| {
-        rt.state.model.open().snapshot()?;
-        (server.prompts() == ["Work before onboarding"]).then_some(())
+    // Step through Derivation -> Workspace roots -> Start using Shaman.
+    press(&mut served.rt, crate::onboarding::NEXT_KEY);
+    assert_eq!(
+        served.rt.state.onboarding.step,
+        crate::onboarding::OnboardingStep::Derivation
+    );
+    press(&mut served.rt, crate::onboarding::NEXT_KEY);
+    assert_eq!(
+        served.rt.state.onboarding.step,
+        crate::onboarding::OnboardingStep::WorkspaceRoots
+    );
+    press(&mut served.rt, crate::onboarding::NEXT_KEY);
+
+    served.until("onboarding closes and the Server reports onboarded", |rt| {
+        (!rt.state.onboarding.is_open() && rt.state.model.local_onboarded() == Some(true))
+            .then_some(())
     });
 
-    // The app did not mark the Server onboarded.
+    // Probe Server status directly: health.onboarded is now true.
     let status = tokio
         .block_on(shaman::managed_client::server_status(
             &server.client_config(),
@@ -1365,10 +1430,18 @@ fn a_server_never_onboarded_works_and_shows_the_onboarding_notice_without_markin
     assert!(
         matches!(
             &status,
-            shaman::managed_client::ServerStatus::Ready(health) if !health.onboarded
+            shaman::managed_client::ServerStatus::Ready(health) if health.onboarded
         ),
-        "the desktop app must not mark the Server onboarded: {status:?}"
+        "finishing desktop onboarding must mark the Server onboarded: {status:?}"
     );
+
+    // The reader can immediately start a Session on the newly enabled provider.
+    sends_first_prompt(&mut served, "Work after onboarding");
+    served.until("the Session opens and delivers the prompt", |rt| {
+        rt.state.model.open().snapshot()?;
+        (server.prompts() == ["Work after onboarding"]).then_some(())
+    });
+
     served.close();
     drop(server);
 }

@@ -47,6 +47,7 @@ pub(crate) const LISTED_ORDER: &[SemanticCommandId] = &[
     SemanticCommandId::ComposerPasteExpand,
     // App
     SemanticCommandId::SettingsOpen,
+    SemanticCommandId::OnboardingOpen,
     SemanticCommandId::RemoteRetry,
     SemanticCommandId::ServerRestart,
     SemanticCommandId::ApplicationExit,
@@ -2671,9 +2672,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // The flow onboards the Client's own Server whichever way the Outlook
         // is turned, and opening it asks nothing of any Server.
         reach: SemanticReach::Client,
-        description: "Take onboarding again: providers, derivation, workspace roots, and icons",
-        only: Some(ClientKind::Tui),
-        listed: None,
+        description: "Take onboarding again: providers, derivation, and workspace roots",
+        only: None,
+        listed: Some(ListedCommand::in_group(CommandGroup::App)),
         slash: Some(SlashCommand {
             name: "onboarding",
             aliases: &[],

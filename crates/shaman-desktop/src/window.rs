@@ -136,6 +136,8 @@ pub(crate) struct Window {
     /// active range/measure/breakdown/lens choices, cached Usage/Insights/Workspaces reports,
     /// and chart drill-down selection.
     pub(crate) metrics: crate::metrics::MetricsView,
+    /// What the window holds of the desktop onboarding flow: whether it is open, which step is on show, and its drafts.
+    pub(crate) onboarding: crate::onboarding::OnboardingView,
     /// Whether the window's title has been set to name its Channel. A workaround: Rune's `AppSpec::title` is a
     /// `&'static str`, so a title made at launch is set on the first poll instead; a title Rune took as a `String` as
     /// the app is built would remove this and the poll's step.
@@ -271,6 +273,7 @@ impl Window {
             palette: crate::palette::PaletteViewState::default(),
             settings: crate::settings::SettingsView::default(),
             metrics: crate::metrics::MetricsView::default(),
+            onboarding: crate::onboarding::OnboardingView::default(),
             titled: false,
             resolution: Resolution::default(),
             session_clock: SessionClock::system(),
@@ -323,6 +326,7 @@ impl Window {
             || self.has_picker_open()
             || self.dialogs.is_open()
             || self.settings.is_open()
+            || self.onboarding.is_open()
             || self.viewer_open()
             || self.model.command_palette().is_open()
     }
@@ -535,6 +539,7 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.restart_dialog_open()
         || window.dialogs.is_open()
         || window.settings.is_open()
+        || window.onboarding.is_open()
         || window.viewer_open()
     {
         window.synced_surface = None;
@@ -688,6 +693,14 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             .child(whole_window_band(kit, controls))
             .child(whole_window::view(window, state, kit)),
         ServerStanding::Attached => {
+            if window.onboarding.is_open() {
+                let mut layer = Vec::new();
+                let canvas = crate::onboarding::view(window, kit, controls);
+                crate::pickers::view(window, kit, &mut layer);
+                restart::view(window, kit, &mut layer);
+                reconnect::view(window, kit, &mut layer);
+                return rune_kit::root(root.child(canvas), layer);
+            }
             let version = styles_version(window.theme, form);
             // What stands over the panes: the Sidebar's card and menus, any open sheet or picker dialog, and — last,
             // above everything else — the reconnect overlay when this machine's own Server is lost past its 1-second

@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use shaman_client_model::{
     client::ClientModel,
     keys::FocusedSurface,
-    notice::{NOT_ONBOARDED, NoticeIdentity, NoticeKind, NoticeSeverity},
+    notice::{NoticeIdentity, NoticeKind, NoticeSeverity},
     status::StatusRole,
 };
 
@@ -28,7 +28,6 @@ pub(crate) const DISMISS_NOTICE: &str = "Dismiss notice";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeKind {
     Model(NoticeKind),
-    NotOnboarded,
     ShellEnvironment,
     #[cfg(test)]
     Custom(&'static str),
@@ -39,7 +38,6 @@ pub(crate) enum StripNoticeKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StripNoticeId {
     Model(NoticeIdentity),
-    NotOnboarded,
     ShellEnvironment(u64),
     #[cfg(test)]
     Custom(&'static str, u64),
@@ -136,8 +134,7 @@ impl NoticeStrip {
         Some(notice.id)
     }
 
-    /// Synchronises the strip with the model's shared Notices and with whether
-    /// this machine's Server has been onboarded.
+    /// Synchronises the strip with the model's shared Notices.
     pub(crate) fn sync_from_model(&mut self, model: &ClientModel, has_log: bool) {
         let active_model = model.notices().active();
         // Withdraw any model-backed Notice that the model itself has withdrawn.
@@ -145,19 +142,6 @@ impl NoticeStrip {
             StripNoticeKind::Model(kind) => active_model.iter().any(|notice| &notice.kind == kind),
             _ => true,
         });
-        // Keep onboarding standing beneath newer model Notices (such as an
-        // unasked Server restart) so the fresher Notice stands on top.
-        match model.local_onboarded() {
-            Some(false) => self.raise(StripNotice {
-                kind: StripNoticeKind::NotOnboarded,
-                id: StripNoticeId::NotOnboarded,
-                severity: NoticeSeverity::Info,
-                text: NOT_ONBOARDED.to_owned(),
-                action: None,
-            }),
-            Some(true) => self.withdraw_kind(&StripNoticeKind::NotOnboarded),
-            None => {}
-        }
         for notice in active_model {
             let action = match notice.kind {
                 NoticeKind::SettingsDiagnostics if has_log => Some(NoticeAction::ShowLog),
@@ -175,8 +159,7 @@ impl NoticeStrip {
 }
 
 impl Window {
-    /// Synchronises the notice strip with the model's Notices and onboarding
-    /// standing.
+    /// Synchronises the notice strip with the model's Notices.
     pub(crate) fn sync_notices(&mut self) {
         let has_log = self.server_log.is_some();
         self.notices.sync_from_model(&self.model, has_log);
@@ -382,7 +365,6 @@ mod tests {
      {
         for scene in [
             "notice-strip",
-            "notice-strip-not-onboarded",
             "notice-strip-action",
             "notice-strip-shell-fallback",
             "notice-strip-shell-failed",
@@ -589,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn on_a_server_never_onboarded_the_app_works_does_not_mark_onboarded_and_shows_the_notice() {
+    fn on_a_server_never_onboarded_the_app_opens_onboarding_without_a_terminal_notice() {
         let Opened { mut rt, .. } = Opening::new().open();
         let (replier, mut replies) = shaman_client_runtime::replies();
         land(&mut rt, crate::start::StartEvent::Running(replier));
@@ -601,48 +583,19 @@ mod tests {
         land(&mut rt, settings(AppearanceMode::System));
         land(&mut rt, server(ManagedEvent::Onboarded(false)));
 
-        // The app is attached and works on the Settings as they stand.
-        assert!(find(&rt, "main").is_some());
-        assert!(find(&rt, "composer").is_some());
-        // The exact not-onboarded Notice stands in the strip (backticks rendered as mono span).
-        assert_eq!(
-            text_of(&rt, "notice-strip-text"),
-            "Finish setting up Shaman in a terminal: run shaman"
-        );
-        let (read, spans) = prose(NOT_ONBOARDED);
-        assert_eq!(read, "Finish setting up Shaman in a terminal: run shaman");
-        assert_eq!(spans.len(), 1);
-        assert!(spans[0].mono);
-        assert_eq!(
-            &read[spans[0].start as usize..spans[0].end as usize],
-            "shaman"
-        );
-        // Nothing asked the Server to mark itself onboarded.
+        // Desktop presents its own onboarding flow rather than the terminal notice strip.
+        assert!(rt.state.onboarding.is_open());
+        assert!(find(&rt, "notice-strip-text").is_none());
         let asks = asked(&mut replies);
         assert!(
             asks.iter()
-                .all(|ask| !format!("{ask:?}").contains("Onboard")),
-            "app never marks the Server onboarded: {asks:?}"
+                .all(|ask| !format!("{ask:?}").contains("MarkOnboarded")),
+            "opening onboarding alone must not mark the Server onboarded: {asks:?}"
         );
 
-        // An unasked Server restart stands on top of a standing NotOnboarded notice, and closing it reveals the
-        // NotOnboarded notice beneath.
-        land(
-            &mut rt,
-            answered_with_onboarding(uuid::Uuid::new_v4(), false),
-        );
-        assert_eq!(
-            text_of(&rt, "notice-strip-text"),
-            shaman_client_model::notice::SERVER_RESTARTED
-        );
-        press(&mut rt, "notice-strip-close");
-        assert_eq!(
-            text_of(&rt, "notice-strip-text"),
-            "Finish setting up Shaman in a terminal: run shaman"
-        );
-
-        // When the user finishes onboarding in a terminal, Onboarded(true) withdraws the notice.
+        // When onboarding finishes elsewhere, Onboarded(true) withdraws onboarding cleanly.
         land(&mut rt, server(ManagedEvent::Onboarded(true)));
+        assert!(!rt.state.onboarding.is_open());
         assert!(find(&rt, "notice-strip-text").is_none());
     }
 

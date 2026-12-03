@@ -9,7 +9,7 @@
 //! in words derived from their Config Document spelling, and applies or resets each change through the same Server
 //! administration call the TUI's settings panel makes. The Providers tab changes its Settings through that call too.
 //!
-//! Onboarding stays the TUI's: the settings view is usable before it, every value in it being its Server's.
+//! The settings view is usable at any time once attached, every value in it being its Server's.
 
 use std::collections::HashMap;
 
@@ -419,7 +419,7 @@ impl SettingsView {
         true
     }
 
-    fn take_request_id(&mut self) -> u64 {
+    pub(crate) fn take_request_id(&mut self) -> u64 {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         id

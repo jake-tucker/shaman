@@ -514,6 +514,7 @@ fn every_listed_command_declares_its_group_and_matches_the_specs_table_order() {
         (SemanticCommandId::ComposerPasteExpand, CommandGroup::View),
         // App (4)
         (SemanticCommandId::SettingsOpen, CommandGroup::App),
+        (SemanticCommandId::OnboardingOpen, CommandGroup::App),
         (SemanticCommandId::RemoteRetry, CommandGroup::App),
         (SemanticCommandId::ServerRestart, CommandGroup::App),
         (SemanticCommandId::ApplicationExit, CommandGroup::App),
@@ -597,7 +598,6 @@ fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
-        SemanticCommandId::OnboardingOpen,
     ]
     .into_iter()
     .collect();

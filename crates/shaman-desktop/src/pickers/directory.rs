@@ -28,12 +28,25 @@ use crate::window::Window;
 /// What the Directory Browser dialog is titled.
 pub(crate) const TITLE: &str = "Browse for a workspace";
 
+/// What the Directory Browser dialog is titled when choosing a workspace root during onboarding.
+pub(crate) const ONBOARDING_TITLE: &str = "Choose a workspace root";
+
 /// Draws the Directory Browser dialog into `layer`.
 pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let browser = window.model.directory_browser();
-    let outlook = window.model.outlook().remote_name();
+    let for_onboarding = browser.opened_from_onboarding();
+    let outlook = if for_onboarding {
+        None
+    } else {
+        window.model.outlook().remote_name()
+    };
     let unreachable = window.model.connection().is_unreachable(browser.server());
-    let banner = crate::unreachable::dialog_banner(window, "directory-browser", kit);
+    let banner = crate::unreachable::dialog_banner_for_origin(
+        window,
+        browser.server(),
+        "directory-browser",
+        kit,
+    );
     let c = &kit.c;
 
     let up_button = IconButton::new(kit.glyph.chevron_up)
@@ -321,6 +334,7 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             .workspace_name(browser.server(), dir)
     });
     let (choose_label, choose_enabled) = match focused_name {
+        Some(name) if for_onboarding => (format!("Add {name}"), true),
         Some(name) if moving => (format!("Move to {name}"), true),
         Some(name) => (format!("Start in {name}"), true),
         None => ("Choose a directory".to_owned(), false),
@@ -377,7 +391,9 @@ pub(super) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .key("directory-browser-choose"),
         );
 
-    let title = if moving {
+    let title = if for_onboarding {
+        ONBOARDING_TITLE
+    } else if moving {
         super::worktree::MOVE_TITLE
     } else {
         TITLE
@@ -630,8 +646,11 @@ impl Window {
                 self.model.worktree_picker_mut().close();
                 purpose
             }
-            DirectoryBrowserProvenance::FromListEditor
-            | DirectoryBrowserProvenance::FromOnboarding => return,
+            DirectoryBrowserProvenance::FromOnboarding => {
+                self.onboarding_choose_root_directory(chosen.path);
+                return;
+            }
+            DirectoryBrowserProvenance::FromListEditor => return,
         };
         self.conclude_directory(purpose, chosen);
     }
@@ -666,6 +685,7 @@ impl Window {
             Some(DirectoryBrowserProvenance::FromMovePicker(_)) => {
                 self.model.worktree_picker_mut().step_back();
             }
+            Some(DirectoryBrowserProvenance::FromOnboarding) => {}
             _ => {
                 self.set_model_focus(FocusedSurface::Main);
                 self.composer.focused = true;

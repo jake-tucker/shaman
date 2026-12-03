@@ -291,7 +291,11 @@ impl Window {
     /// Ends any remaining 1-second grace so the dialog's own unreachable notice shows at once, leaving the dialog open
     /// and its rows intact.
     pub(super) fn refuse_dialog_act_if_unreachable(&mut self) -> bool {
-        let outlook = self.model.outlook().clone();
+        let outlook = if self.model.directory_browser().is_open() {
+            self.model.directory_browser().server().clone()
+        } else {
+            self.model.outlook().clone()
+        };
         if !self.model.connection().is_unreachable(&outlook) {
             return false;
         }
@@ -458,9 +462,10 @@ impl Window {
     }
 
     /// Opens the Directory Browser rooted at the Landing's (or, during a Move, the open Session's) directory on the
-    /// Outlook's Server.
+    /// Outlook's Server, or at the local home directory when opened from Onboarding.
     pub(crate) fn open_directory_browser(&mut self, provenance: DirectoryBrowserProvenance) {
-        if self.refuse_if_unreachable() {
+        let for_onboarding = provenance == DirectoryBrowserProvenance::FromOnboarding;
+        if !for_onboarding && self.refuse_if_unreachable() {
             return;
         }
         self.leave_aside();
@@ -495,8 +500,18 @@ impl Window {
                 self.model.workspace_picker_mut().close();
             }
         }
-        let outlook = self.model.outlook().clone();
-        let start = if moving {
+        let outlook = if for_onboarding {
+            Outlook::Local
+        } else {
+            self.model.outlook().clone()
+        };
+        let start = if for_onboarding {
+            self.model
+                .checkouts_and_paths()
+                .paths_for(&Outlook::Local)
+                .and_then(|paths| paths.home.as_ref().map(PathBuf::from))
+                .unwrap_or_else(|| self.directory_browser_start())
+        } else if moving {
             self.open_session_directory()
                 .unwrap_or_else(|| self.directory_browser_start())
         } else {

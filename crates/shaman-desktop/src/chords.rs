@@ -251,6 +251,26 @@ impl Window {
             }
             return true;
         }
+        if matches!(self.server, ServerStanding::Attached)
+            && !self.reconnect_overlay_open()
+            && !self.restart_dialog_open()
+            && !self.has_picker_open()
+            && self.onboarding.is_open()
+            && ev.key == RuneKey::Escape
+            && ev.mods == rune::Mods::default()
+        {
+            if !tx.key_repeat() {
+                if self.onboarding.step == crate::onboarding::OnboardingStep::Providers
+                    && self.settings.providers.subview
+                        == crate::settings::providers::ProvidersSubview::Registry
+                {
+                    let _ = self.leave_providers_subview(tx);
+                } else {
+                    self.onboarding_skip();
+                }
+            }
+            return true;
+        }
         if self.window_covered() || !self.model.key_surface().takes_window_chords() {
             return false;
         }
@@ -528,6 +548,12 @@ impl Window {
             SemanticCommandId::SettingsOpen => {
                 if !tx.key_repeat() {
                     self.open_settings(tx);
+                }
+                true
+            }
+            SemanticCommandId::OnboardingOpen => {
+                if !tx.key_repeat() {
+                    self.open_onboarding_requested(tx);
                 }
                 true
             }

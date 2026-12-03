@@ -203,6 +203,7 @@ impl Window {
         self.restart.clear();
         self.settings.close_and_clear();
         self.metrics.clear_in_flight();
+        self.onboarding.close();
         let _ = self.dialogs.close_all();
         self.close_palette_quietly();
         let _ = self.close_all_pickers();
@@ -472,12 +473,15 @@ impl Window {
                 self.settings.complete_request(request_id);
                 let applied = self.apply(ClientEvent::SettingsReported(snapshot));
                 self.adopt_settings_effects(tx, had_settings, was);
+                self.onboarding_settle_setting(request_id, None);
                 let mut asks = owed::owed(applied);
                 asks.extend(self.listing_asks());
                 return asks;
             }
-            RuntimeEvent::SettingMutationFailed { request_id, .. } => {
-                self.handle_setting_mutation_failed(tx, request_id);
+            RuntimeEvent::SettingMutationFailed { request_id, error } => {
+                if !self.onboarding_settle_setting(request_id, Some(&error)) {
+                    self.handle_setting_mutation_failed(tx, request_id);
+                }
                 return Vec::new();
             }
             RuntimeEvent::TitleProposalOffered {
@@ -704,6 +708,7 @@ impl Window {
         if matches!(event, ManagedEvent::Connected(_)) {
             self.restart.clear_overlay();
             self.settings.clear_transient();
+            self.onboarding.reset_for_connection();
         }
         // Another window, the TUI or the Server itself may have changed a Provider: read them again where shown.
         let providers_pushed = matches!(
@@ -752,6 +757,7 @@ impl Window {
         }
         asks.extend(owed::after_lifecycle(&self.whereabouts()));
         asks.extend(self.listing_asks());
+        asks.extend(self.sync_onboarding());
         if providers_pushed {
             asks.extend(self.providers_follow_push());
         }
@@ -1566,6 +1572,7 @@ impl Window {
             self.reply(vec![ask]);
         }
         self.settings.close();
+        self.onboarding.close();
         self.close_palette_quietly();
         if self.model.diff_sheet().is_some() {
             self.close_diff_sheet();

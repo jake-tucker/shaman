@@ -976,15 +976,21 @@ pub(crate) const SCENES: &[Scene] = &[
             });
         }
     }),
-    // On a Server never onboarded: the notice strip points at the terminal while the app works as normal.
-    ("notice-strip-not-onboarded", |w| {
-        attached(w, Platform::current());
-        listed(w);
-        fixtures::landing_in_repository(w);
-        let _ = w.apply(ClientEvent::Lifecycle {
-            event: Box::new(shaman_client_model::events::ManagedEvent::Onboarded(false)),
-            moment: crate::model::moment(),
-        });
+    // Desktop onboarding Step 1 (Providers): split guide with native, ACP, and detected provider cards.
+    ("onboarding-providers", |w| {
+        pose_onboarding(w, crate::onboarding::OnboardingStep::Providers, false);
+    }),
+    // Desktop onboarding Step 1 with the ACP Registry browser open inline.
+    ("onboarding-registry", |w| {
+        pose_onboarding(w, crate::onboarding::OnboardingStep::Providers, true);
+    }),
+    // Desktop onboarding Step 2 (Derivation): quick picks, model chips, and model options.
+    ("onboarding-derivation", |w| {
+        pose_onboarding(w, crate::onboarding::OnboardingStep::Derivation, false);
+    }),
+    // Desktop onboarding Step 3 (Workspace roots): configured roots list with Browse… button.
+    ("onboarding-roots", |w| {
+        pose_onboarding(w, crate::onboarding::OnboardingStep::WorkspaceRoots, false);
     }),
     // A Notice carrying an action button ("Show log") beside its close button.
     ("notice-strip-action", |w| {
@@ -4063,4 +4069,33 @@ fn pose_removal(w: &mut Window, provider: &str, failure: Option<crate::run::own:
         removing: None,
         failure,
     });
+}
+
+/// Poses the desktop onboarding flow on `step`, optionally with the ACP Registry browser open.
+fn pose_onboarding(w: &mut Window, step: crate::onboarding::OnboardingStep, open_registry: bool) {
+    attached(w, Platform::current());
+    listed(w);
+    fixtures::landing_in_repository(w);
+    let _ = w.model.apply(fixtures::settings_event(|settings| {
+        settings.provider.claude.enabled = true;
+        settings.provider.codex.enabled = true;
+        settings.workspace.roots = vec!["~/Projects".to_owned(), "~/Work".to_owned()];
+    }));
+    w.settings
+        .providers
+        .pose(fixtures::provider_inventory(), None);
+    w.model
+        .model_picker_mut()
+        .adopt_catalog(Outlook::Local, fixtures::sample_model_catalog());
+    let current = w.model.settings().clone();
+    w.onboarding
+        .open_fresh(crate::onboarding::OnboardingOpening::Offered, &current);
+    w.onboarding.step = step;
+    if open_registry {
+        w.settings.providers.subview = crate::settings::providers::ProvidersSubview::Registry;
+        w.settings
+            .providers
+            .registry
+            .pose(fixtures::registry_catalog(false), Some("opencode"));
+    }
 }

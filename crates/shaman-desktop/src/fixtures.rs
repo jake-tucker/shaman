@@ -1465,6 +1465,9 @@ pub(crate) fn provider_settings(settings: &mut EffectiveSettings) {
     use shaman_protocol::{
         AcpPermissions, AcpProviderSettings, ProviderId, ReasoningSummaryDetail,
     };
+    settings.provider.codex.enabled = true;
+    settings.provider.copilot.enabled = true;
+    settings.provider.claude.enabled = true;
     settings.provider.acp.insert(
         ProviderId::new("qwen-code"),
         AcpProviderSettings {

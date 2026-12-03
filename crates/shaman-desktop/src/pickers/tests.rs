@@ -112,6 +112,7 @@ fn announce_server_agent(rt: &mut Runtime<Window>, provider: Option<&str>) {
         },
         LifecycleState::Ready,
     )
+    .with_onboarded(true)
     .with_workspace_paths(workspace_paths())
     .with_new_session_agent_selection(provider.map(|name| AgentSelection {
         provider: ProviderId::new(name),

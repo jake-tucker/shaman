@@ -218,7 +218,7 @@ pub(crate) struct RemovalDialog {
 
 /// What the footer says in place of its note, after a check.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum FootNotice {
+pub(crate) enum FootNotice {
     /// A check that went through, with something to say of it.
     Note(String),
     /// A check that failed.
@@ -228,18 +228,18 @@ enum FootNotice {
 /// What the window holds of the Providers tab.
 #[derive(Clone, Debug)]
 pub(crate) struct ProvidersView {
-    inventory: Option<ProviderInventory>,
+    pub(crate) inventory: Option<ProviderInventory>,
     /// The read in flight, while one is.
-    reading: Option<u64>,
+    pub(crate) reading: Option<u64>,
     /// Whether another read is owed once the one in flight answers: something the Server pushed, or an act's
     /// answer, landed while it ran. Never more than one read is in flight and one owed.
     read_owed: bool,
-    read_failure: Option<String>,
+    pub(crate) read_failure: Option<String>,
     selected: Option<ProviderId>,
     pub(crate) subview: ProvidersSubview,
     checking_updates: Option<u64>,
-    rechecking: Option<u64>,
-    foot_notice: Option<FootNotice>,
+    pub(crate) rechecking: Option<u64>,
+    pub(crate) foot_notice: Option<FootNotice>,
     /// Updates asked from a Provider's detail: each reads the ACP Registry's catalog first, and asks the reader's word
     /// before installing what the ACP Registry quarantined.
     updates: provider_management::DetailsUpdates<u64>,
@@ -293,7 +293,7 @@ impl ProvidersView {
 
     /// The read of the Providers to ask now: one, where none is in flight, and else none, the one in flight owing
     /// another as it answers.
-    fn begin_read(&mut self) -> Option<Ask> {
+    pub(crate) fn begin_read(&mut self) -> Option<Ask> {
         if self.reading.is_some() {
             self.read_owed = true;
             return None;
@@ -399,7 +399,11 @@ impl ProvidersView {
     }
 
     /// Whether `entry` is on as shown now: a change in flight, else the Settings, else the inventory.
-    fn shown_enabled(&self, entry: &ProviderInventoryEntry, settings: &EffectiveSettings) -> bool {
+    pub(crate) fn shown_enabled(
+        &self,
+        entry: &ProviderInventoryEntry,
+        settings: &EffectiveSettings,
+    ) -> bool {
         match self
             .pending
             .get(&(entry.id.clone(), PendingSetting::Enabled))
@@ -436,6 +440,25 @@ impl ProvidersView {
             self.rechecking.is_some(),
         )
     }
+
+    /// The Provider whose last enablement or posture save failed, if any.
+    pub(crate) fn failed_provider(&self) -> Option<&ProviderId> {
+        self.failed.as_ref()
+    }
+
+    /// Whether no provider enablement toggle is currently in flight.
+    pub(crate) fn pending_toggles_empty(&self) -> bool {
+        !self
+            .pending
+            .keys()
+            .any(|(_, setting)| *setting == PendingSetting::Enabled)
+    }
+
+    /// Whether an enablement toggle for `provider` is currently in flight.
+    pub(crate) fn is_toggling(&self, provider: &ProviderId) -> bool {
+        self.pending
+            .contains_key(&(provider.clone(), PendingSetting::Enabled))
+    }
 }
 
 impl Window {
@@ -445,9 +468,10 @@ impl Window {
         self.reply(asks);
     }
 
-    /// Whether the Providers tab is on show, so what the Server pushes about its Providers is read again.
+    /// Whether the Providers tab or onboarding is on show, so what the Server pushes about its Providers is read again.
     pub(crate) fn providers_shown(&self) -> bool {
-        self.settings.is_open() && self.settings.tab == super::SettingsTab::Providers
+        (self.settings.is_open() && self.settings.tab == super::SettingsTab::Providers)
+            || self.onboarding.is_open()
     }
 
     /// The asks owed after the Server pushed its Settings or its Model Catalog: the Providers read again, where they
@@ -528,7 +552,13 @@ impl Window {
     /// Takes the answer to one of the window's own requests, answering the asks it owes: most read the Providers
     /// again, and what the ACP Registry browser and the manual form asked is theirs to take.
     pub(crate) fn take_own(&mut self, tx: &mut Tx, answer: OwnAnswer) -> Vec<Ask> {
-        let OwnAnswer::Providers(answer) = answer;
+        let answer = match answer {
+            OwnAnswer::Providers(answer) => answer,
+            OwnAnswer::MarkedOnboarded { request_id, result } => {
+                self.onboarding_mark_answered(request_id, result);
+                return Vec::new();
+            }
+        };
         match answer {
             ProvidersAnswer::RegistryRead { request_id, result } => {
                 if let Some(asks) = self.take_update_catalog(tx, request_id, &result) {
@@ -718,13 +748,12 @@ impl Window {
 
     /// Turns `provider` on or off.
     pub(crate) fn set_provider_enabled(&mut self, provider: &ProviderId, on: bool) {
-        let Some(mutation) = self
-            .settings
-            .providers
-            .inventory
-            .as_ref()
-            .and_then(|inventory| inventory.entry(provider))
-            .and_then(|entry| provider_management::enablement_change(entry, on))
+        let listed =
+            provider_management::listed_with_natives(self.settings.providers.inventory.as_ref());
+        let Some(mutation) = listed
+            .iter()
+            .find(|(entry, _)| &entry.id == provider)
+            .and_then(|(entry, _)| provider_management::enablement_change(entry, on))
         else {
             return;
         };
@@ -881,10 +910,15 @@ impl Window {
         Some(Vec::new())
     }
 
-    /// Opens `subview` inside the sheet.
+    /// Opens `subview` inside the sheet or onboarding flow.
     pub(crate) fn open_providers_subview(&mut self, subview: ProvidersSubview, tx: &mut Tx) {
         self.settings.providers.subview = subview;
-        tx.focus_when_shown(super::SETTINGS_BACK_KEY, false);
+        let back_key = if self.onboarding.is_open() {
+            crate::onboarding::REGISTRY_BACK_KEY
+        } else {
+            super::SETTINGS_BACK_KEY
+        };
+        tx.focus_when_shown(back_key, false);
     }
 
     /// Steps back from a subview to the Providers, answering whether there was one to step back from. The manual form
@@ -895,7 +929,11 @@ impl Window {
         if was == ProvidersSubview::Detail {
             return false;
         }
-        self.focus_providers_list(tx);
+        if self.onboarding.is_open() {
+            tx.focus_when_shown(crate::onboarding::BROWSE_REGISTRY_KEY, false);
+        } else {
+            self.focus_providers_list(tx);
+        }
         true
     }
 }

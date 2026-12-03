@@ -48,6 +48,7 @@ mod metrics;
 mod model;
 mod notice_strip;
 mod notifications;
+mod onboarding;
 mod os;
 #[cfg(test)]
 mod pairing_ended_tests;

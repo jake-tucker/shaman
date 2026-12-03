@@ -1,8 +1,7 @@
 //! The window's own requests: those of surfaces whose requests have not moved to the runtime, carried out on the run's
-//! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's
-//! Providers tab is the one surface asking any: it reads and sets up the Providers its own Server hosts through the
-//! loopback `/v1/providers` routes, which are the Server's administration and no Peer may ask: the inventory, the ACP
-//! Registry and installs from it, and definitions by hand.
+//! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's Providers
+//! tab and the onboarding flow use this channel for loopback-only Server administration routes: `/v1/providers`
+//! (inventory, ACP Registry, installs, manual definitions) and `PUT /v1/onboarded`.
 //!
 //! A refusal keeps its kind, so a surface tells a conflict (`409`, such as a Session on the Provider Working) from
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
@@ -23,12 +22,20 @@ pub const NOT_ANSWERING: &str = "Shaman's server isn't answering.";
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnRequest {
     Providers(ProvidersRequest),
+    /// `PUT /v1/onboarded`: marks this machine's own Server onboarded after finishing or skipping Onboarding.
+    MarkOnboarded {
+        request_id: u64,
+    },
 }
 
 /// What one of the window's own requests answered.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OwnAnswer {
     Providers(ProvidersAnswer),
+    MarkedOnboarded {
+        request_id: u64,
+        result: Result<(), ProviderFailure>,
+    },
 }
 
 /// What the Providers tab asks of its own Server, each under the request number its answer names.
@@ -164,106 +171,121 @@ pub(crate) fn carry_out(
     managed: &ManagedClient,
     answers: UnboundedSender<OwnAnswer>,
 ) {
-    let OwnRequest::Providers(request) = request;
     let administration = managed.administration();
     let commands = managed.session_commands();
     tokio::spawn(async move {
         let failure = |error: anyhow::Error| ProviderFailure::of(&error);
-        let answer = match request {
-            ProvidersRequest::Read { request_id } => ProvidersAnswer::Read {
-                request_id,
-                result: administration.provider_inventory().await.map_err(failure),
-            },
-            ProvidersRequest::CheckForUpdates { request_id } => ProvidersAnswer::UpdatesChecked {
-                request_id,
-                result: administration
-                    .acp_registry_catalog(true)
-                    .await
-                    .map(|catalog| {
-                        if catalog.stale {
-                            CatalogRead::Stale
-                        } else {
-                            CatalogRead::Fresh
-                        }
-                    })
-                    .map_err(failure),
-            },
-            ProvidersRequest::RecheckAvailability { request_id } => {
-                ProvidersAnswer::AvailabilityRechecked {
-                    request_id,
-                    result: commands.refresh_models().await.map(drop).map_err(failure),
-                }
+        match request {
+            OwnRequest::MarkOnboarded { request_id } => {
+                let result = administration.mark_onboarded().await.map_err(failure);
+                let _ = answers.send(OwnAnswer::MarkedOnboarded { request_id, result });
             }
-            ProvidersRequest::ReadRegistry {
-                request_id,
-                refresh,
-            } => ProvidersAnswer::RegistryRead {
-                request_id,
-                result: administration
-                    .acp_registry_catalog(refresh)
-                    .await
-                    .map_err(failure),
-            },
-            ProvidersRequest::Install {
-                request_id,
-                provider,
-                channel,
-            } => ProvidersAnswer::Installed {
-                request_id,
-                result: administration
-                    .install_registry_provider(&provider, &RegistryInstallRequest { channel })
-                    .await
-                    .map_err(failure),
-                provider,
-            },
-            ProvidersRequest::Update {
-                request_id,
-                provider,
-                channel,
-            } => ProvidersAnswer::Updated {
-                request_id,
-                result: administration
-                    .update_registry_provider(&provider, &RegistryInstallRequest { channel })
-                    .await
-                    .map_err(failure),
-                provider,
-            },
-            ProvidersRequest::DefineManual {
-                request_id,
-                provider,
-                definition,
-            } => ProvidersAnswer::ManualDefined {
-                request_id,
-                result: administration
-                    .define_manual_provider(&provider, &definition)
-                    .await
-                    .map(Box::new)
-                    .map_err(failure),
-            },
-            ProvidersRequest::Uninstall {
-                request_id,
-                provider,
-            } => ProvidersAnswer::Removed {
-                request_id,
-                result: administration
-                    .uninstall_registry_provider(&provider)
-                    .await
-                    .map_err(failure),
-                provider,
-            },
-            ProvidersRequest::RemoveManual {
-                request_id,
-                provider,
-            } => ProvidersAnswer::Removed {
-                request_id,
-                result: administration
-                    .remove_manual_provider(&provider)
-                    .await
-                    .map_err(failure),
-                provider,
-            },
-        };
-        let _ = answers.send(OwnAnswer::Providers(answer));
+            OwnRequest::Providers(request) => {
+                let answer = match request {
+                    ProvidersRequest::Read { request_id } => ProvidersAnswer::Read {
+                        request_id,
+                        result: administration.provider_inventory().await.map_err(failure),
+                    },
+                    ProvidersRequest::CheckForUpdates { request_id } => {
+                        ProvidersAnswer::UpdatesChecked {
+                            request_id,
+                            result: administration
+                                .acp_registry_catalog(true)
+                                .await
+                                .map(|catalog| {
+                                    if catalog.stale {
+                                        CatalogRead::Stale
+                                    } else {
+                                        CatalogRead::Fresh
+                                    }
+                                })
+                                .map_err(failure),
+                        }
+                    }
+                    ProvidersRequest::RecheckAvailability { request_id } => {
+                        ProvidersAnswer::AvailabilityRechecked {
+                            request_id,
+                            result: commands.refresh_models().await.map(drop).map_err(failure),
+                        }
+                    }
+                    ProvidersRequest::ReadRegistry {
+                        request_id,
+                        refresh,
+                    } => ProvidersAnswer::RegistryRead {
+                        request_id,
+                        result: administration
+                            .acp_registry_catalog(refresh)
+                            .await
+                            .map_err(failure),
+                    },
+                    ProvidersRequest::Install {
+                        request_id,
+                        provider,
+                        channel,
+                    } => ProvidersAnswer::Installed {
+                        request_id,
+                        result: administration
+                            .install_registry_provider(
+                                &provider,
+                                &RegistryInstallRequest { channel },
+                            )
+                            .await
+                            .map_err(failure),
+                        provider,
+                    },
+                    ProvidersRequest::Update {
+                        request_id,
+                        provider,
+                        channel,
+                    } => ProvidersAnswer::Updated {
+                        request_id,
+                        result: administration
+                            .update_registry_provider(
+                                &provider,
+                                &RegistryInstallRequest { channel },
+                            )
+                            .await
+                            .map_err(failure),
+                        provider,
+                    },
+                    ProvidersRequest::DefineManual {
+                        request_id,
+                        provider,
+                        definition,
+                    } => ProvidersAnswer::ManualDefined {
+                        request_id,
+                        result: administration
+                            .define_manual_provider(&provider, &definition)
+                            .await
+                            .map(Box::new)
+                            .map_err(failure),
+                    },
+                    ProvidersRequest::Uninstall {
+                        request_id,
+                        provider,
+                    } => ProvidersAnswer::Removed {
+                        request_id,
+                        result: administration
+                            .uninstall_registry_provider(&provider)
+                            .await
+                            .map_err(failure),
+                        provider,
+                    },
+                    ProvidersRequest::RemoveManual {
+                        request_id,
+                        provider,
+                    } => ProvidersAnswer::Removed {
+                        request_id,
+                        result: administration
+                            .remove_manual_provider(&provider)
+                            .await
+                            .map_err(failure),
+                        provider,
+                    },
+                };
+                let _ = answers.send(OwnAnswer::Providers(answer));
+            }
+        }
     });
 }
 

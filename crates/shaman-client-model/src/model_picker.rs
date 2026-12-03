@@ -500,6 +500,26 @@ impl ModelPicker {
         self.catalog_revision
     }
 
+    /// Cached Providers and Models last heard for `outlook`, or empty if none has arrived yet.
+    pub fn catalog_for(&self, outlook: &Outlook) -> &[ProviderModels] {
+        self.cached_providers
+            .get(outlook)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Last heard availability status for `provider` on `outlook`, if catalogued.
+    pub fn status_for(
+        &self,
+        outlook: &Outlook,
+        provider: &ProviderId,
+    ) -> Option<&ProviderCatalogStatus> {
+        self.catalog_for(outlook)
+            .iter()
+            .find(|entry| &entry.provider == provider)
+            .map(|entry| &entry.status)
+    }
+
     pub fn is_loading(&self) -> bool {
         self.active_request.is_some() && self.providers.is_empty()
     }
