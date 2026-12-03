@@ -12,7 +12,7 @@ use shaman::{
         ProviderUnavailability, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -190,7 +190,7 @@ done
 async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_failure() {
     let codex = ScriptedCodex::new(MODEL_CATALOG_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-model-catalog").expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -353,7 +353,7 @@ async fn codex_model_catalog_is_paginated_normalized_and_kept_across_refresh_fai
 async fn an_outdated_codex_cli_warns_without_withholding_its_models() {
     let codex = ScriptedCodex::new(OUTDATED_CODEX_MODEL_CATALOG);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "outdated-codex-model-catalog")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
@@ -387,7 +387,7 @@ async fn an_outdated_codex_cli_warns_without_withholding_its_models() {
 async fn malformed_codex_model_results_are_reported_for_the_codex_provider() {
     let codex = ScriptedCodex::new(MALFORMED_MODEL_CATALOG_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-malformed-model-catalog")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
@@ -420,7 +420,7 @@ async fn selected_model_is_lowered_to_codex_and_effective_model_is_projected_bac
     let fixture = ScriptedCodex::new(SELECTED_MODEL_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-selected-model").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -552,7 +552,7 @@ async fn codex_materializes_thread_options_and_handles_native_omission_and_clear
     let fixture = ScriptedCodex::new(THREAD_DEFAULT_OPTIONS_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-thread-default-options")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -660,7 +660,7 @@ async fn codex_adapter_distinguishes_explicit_option_defaults_from_native_omissi
     let fixture = ScriptedCodex::new(SELECTED_MODEL_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-option-defaults").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -771,7 +771,7 @@ async fn codex_lowers_every_advertised_effort_and_tier_combination_independently
     let fixture = ScriptedCodex::new(SELECTED_MODEL_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-option-combinations").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -862,7 +862,7 @@ async fn codex_model_rejection_never_falls_back_and_restores_the_prompt() {
     let fixture = ScriptedCodex::new(SELECTED_MODEL_REJECTION);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-selected-model-rejection")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -950,7 +950,7 @@ async fn codex_option_rejection_never_falls_back_and_restores_the_prompt() {
     let fixture = ScriptedCodex::new(SELECTED_OPTION_REJECTION);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-selected-option-rejection")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -1058,7 +1058,7 @@ async fn generic_codex_turn_rejection_does_not_mark_the_model_unavailable() {
     let fixture = ScriptedCodex::new(NON_MODEL_BAD_REQUEST);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-generic-turn-rejection")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -1133,7 +1133,7 @@ async fn a_missing_codex_binary_is_reported_as_a_provider_that_is_not_installed(
     let uninstalled = codex.executable().with_extension("uninstalled");
     std::fs::rename(codex.executable(), &uninstalled).expect("uninstall the scripted Codex");
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-not-installed").expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )

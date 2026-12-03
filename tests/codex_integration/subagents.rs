@@ -2585,7 +2585,7 @@ async fn hosting(
     name: &'static str,
     state_dir: &std::path::Path,
 ) -> (server::RunningServer, ManagedClient) {
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir, name).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )

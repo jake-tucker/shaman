@@ -1347,6 +1347,10 @@ mod tests {
             "Stub"
         }
 
+        fn source(&self) -> ProviderSource {
+            ProviderSource::Manual
+        }
+
         fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             let failure = self.failure.clone();
@@ -1448,6 +1452,10 @@ mod tests {
 
         fn display_name(&self) -> &str {
             "Stub"
+        }
+
+        fn source(&self) -> ProviderSource {
+            ProviderSource::Manual
         }
 
         fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
@@ -2012,7 +2020,9 @@ mod tests {
     #[tokio::test]
     async fn a_published_catalog_carries_the_kind_and_capabilities_its_runtime_declares() {
         use crate::protocol::{ProviderCapabilities, ProviderKind};
-        let (settings, settings_rx) = watch::channel(SettingsSnapshot::default());
+        let mut initial = SettingsSnapshot::default();
+        initial.settings.provider.codex.enabled = true;
+        let (settings, settings_rx) = watch::channel(initial);
         let service = ModelCatalogService::new(
             ProviderRegistry::new(vec![Arc::new(DeclaringRuntime) as Arc<dyn ProviderRuntime>]),
             settings_rx,
@@ -2692,6 +2702,10 @@ mod tests {
 
         fn display_name(&self) -> &str {
             "Stub"
+        }
+
+        fn source(&self) -> ProviderSource {
+            ProviderSource::Manual
         }
 
         fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {

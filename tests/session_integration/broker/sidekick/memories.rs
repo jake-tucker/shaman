@@ -53,7 +53,7 @@ async fn host(
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
     let (codex_runtime, codex) =
         ControlledProvider::with_provider(ProviderId::new("codex"), codex_models());
-    let server = server::spawn_with_providers_and_timings(
+    let server = crate::support::enabled_server::spawn_with_providers_and_timings(
         ServerConfig::new(state_dir, channel).expect("configure server"),
         vec![claude_runtime, codex_runtime],
         ServerTimings::default().with_clock(clock),

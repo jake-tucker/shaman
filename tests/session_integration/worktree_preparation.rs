@@ -2,10 +2,7 @@
 use crate::session_integration::{
     provider_support::ControlledProvider, repositories::git, support,
 };
-use shaman::{
-    protocol::*,
-    server::{self, ServerConfig},
-};
+use shaman::{protocol::*, server::ServerConfig};
 use std::path::{Path, PathBuf};
 
 fn committed(root: &Path) {
@@ -143,7 +140,7 @@ async fn managed_preparation_captures_local_commit_once_and_reuses_checkout_and_
     std::fs::write(linked.join("tracked"), "uncommitted").unwrap();
     std::fs::write(linked.join("local-only"), "not copied").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "preview.1").unwrap(),
         runtime,
     )
@@ -236,7 +233,7 @@ async fn admission_deletes_the_intent_and_restart_withdraws_its_undelivered_prom
     committed(&main);
     let config = ServerConfig::new(root.join("state"), "retired-admission").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let preparation_request = request(&main, "Retire after admission");
@@ -258,7 +255,9 @@ async fn admission_deletes_the_intent_and_restart_withdraws_its_undelivered_prom
     drop(startup);
 
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(config, runtime).await.unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let restored = support::read_session(server.descriptor(), admitted.session.id).await;
     assert_eq!(restored.prompts[0].status, PromptStatus::Cancelled);
     assert_eq!(restored.session.status, SessionStatus::Idle);
@@ -298,7 +297,7 @@ async fn naming_bare_storage_and_destination_validation_preserve_existing_resour
         ],
     );
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "naming").unwrap(),
         runtime,
     )
@@ -346,7 +345,7 @@ async fn local_names_leave_out_filler_and_bound_skills_but_keep_unbound_tokens_a
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "local-names").unwrap(),
         runtime,
     )
@@ -414,7 +413,7 @@ async fn local_names_leave_out_bound_attachment_labels_but_keep_unbound_ones_as_
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "local-attachment-names").unwrap(),
         runtime,
     )
@@ -485,7 +484,7 @@ async fn a_taken_name_is_numbered_and_whatever_holds_it_is_left_untouched() {
     std::fs::create_dir_all(container.join("tidy-docs")).unwrap();
     std::fs::write(container.join("tidy-docs/keep"), "unrelated").unwrap();
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "numbered-names").unwrap(),
         runtime,
     )
@@ -552,7 +551,7 @@ async fn a_name_clashing_by_case_or_as_a_directory_is_taken() {
     git(&main, &["branch", "feature/Fix-Parser"]);
     git(&main, &["branch", "feature/fix-parser-2/old"]);
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "clashing-names").unwrap(),
         runtime,
     )
@@ -578,7 +577,7 @@ async fn a_branch_named_as_the_prefix_does_not_refuse_every_name() {
     committed(&main);
     git(&main, &["branch", "feature"]);
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "prefix-named-branch").unwrap(),
         runtime,
     )
@@ -609,7 +608,7 @@ async fn the_tui_prepares_a_worktree_named_from_its_prompt_and_starts_its_sessio
         ProviderId::new("controlled"),
         vec![support::hosted_model("controlled", "controlled-model")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "tui-local-names").unwrap(),
         runtime,
     )
@@ -766,7 +765,7 @@ async fn every_provider_automatically_rebinds_selected_skill_names_to_destinatio
             provider_id.clone(),
             vec![support::hosted_model(provider_name, &model)],
         );
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(
                 root.join("state"),
                 format!("{provider_name}-destination-skill"),
@@ -818,7 +817,7 @@ async fn missing_or_ambiguous_destination_names_block_atomically_and_explicit_ch
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "destination-skill-errors").unwrap(),
         runtime,
     )
@@ -951,7 +950,7 @@ async fn creation_leaves_recursive_submodules_uninitialized_and_still_discovers_
     let config = root.join("git-config");
     std::fs::write(&config, "[protocol \"file\"]\nallow = always\n").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "submodules").unwrap(),
         vec![runtime.clone()],
         Default::default(),
@@ -1005,7 +1004,7 @@ async fn preparation_is_durable_and_unborn_creation_returns_reason_without_mutat
     let state = root.join("state");
     let (runtime, _) = ControlledProvider::new();
     let config = ServerConfig::new(&state, "durable").unwrap();
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let intent = request(&main, "Durable intent");
@@ -1024,7 +1023,9 @@ async fn preparation_is_durable_and_unborn_creation_returns_reason_without_mutat
         ],
     );
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_provider(config, runtime).await.unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let second = prepare(server.descriptor(), &intent).await;
     assert_eq!(second.error, None);
     assert_eq!(second.preparation, first.preparation);
@@ -1103,7 +1104,7 @@ async fn branch_collision_does_not_reset_or_duplicate_intention_and_unknown_main
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "collisions").unwrap(),
         vec![runtime],
         Default::default(),
@@ -1194,7 +1195,7 @@ async fn a_provider_that_cannot_move_still_begins_a_session_in_a_worktree_made_o
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
     runtime.withdraw_move();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "unmoving-landing").unwrap(),
         runtime,
     )
@@ -1228,7 +1229,7 @@ async fn a_session_with_no_selection_is_refused_a_move_its_first_enabled_provide
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
     runtime.withdraw_move();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "unmoving-unselected").unwrap(),
         runtime,
     )

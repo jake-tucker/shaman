@@ -870,7 +870,7 @@ async fn why_a_held_prompt_was_withdrawn_is_stored_and_survives_a_restart() {
         let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
         let restarted = timeout(
             PROGRESS_DEADLINE,
-            shaman::server::spawn_with_provider(config, runtime),
+            crate::support::enabled_server::spawn_with_provider(config, runtime),
         )
         .await
         .expect("the server restarts in time")

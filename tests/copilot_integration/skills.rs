@@ -53,7 +53,7 @@ async fn an_incompatible_pinned_cli_reports_copilot_skills_actionably_unavailabl
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let channel = "copilot-skill-incompatible-handshake";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -190,7 +190,7 @@ async fn host_skills(
 ) {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )

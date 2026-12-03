@@ -9383,6 +9383,10 @@ running 1 test",
             "By Hand"
         }
 
+        fn source(&self) -> crate::protocol::ProviderSource {
+            crate::protocol::ProviderSource::Manual
+        }
+
         fn launches_a_process_per_session(&self) -> bool {
             self.per_session_process
         }

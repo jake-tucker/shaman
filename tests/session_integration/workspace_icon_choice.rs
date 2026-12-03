@@ -17,7 +17,7 @@ use shaman::{
         CreateSessionRequest, InitialPrompt, PromptId, ProviderId, SessionError, SessionErrorCode,
         SetWorkspaceIconRequest, WorkspaceId,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -270,7 +270,7 @@ async fn a_chosen_workspace_icon_stands_against_a_later_derivation() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-choice-precedence")
             .expect("configure server"),
         runtime,
@@ -331,7 +331,7 @@ async fn a_chosen_workspace_icon_stands_while_the_errand_fills_the_absent_descri
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-choice-then-description")
             .expect("configure server"),
         runtime,

@@ -3341,7 +3341,7 @@ async fn a_scheduled_compaction_is_copilots_manual_compact_asked_ahead_of_its_re
     .unwrap();
     let (clock, hand) = shaman::server::ServerClock::manual();
     let channel = "copilot-scheduled-compaction";
-    let server = shaman::server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         shaman::server::ServerConfig::new(state_dir.path(), channel)
             .unwrap()
             .with_config_dir(config_dir.path()),

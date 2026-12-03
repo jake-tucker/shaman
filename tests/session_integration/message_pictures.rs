@@ -20,7 +20,7 @@ use shaman::{
         SessionSnapshot,
     },
     provider::{ProviderEvent, ProviderEventAttribution, ProviderSubagentId},
-    server::{self, ServerClock, ServerConfig, ServerTimings},
+    server::{ServerClock, ServerConfig, ServerTimings},
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -216,7 +216,7 @@ async fn a_message_keeps_the_pictures_it_names_and_a_client_fetches_them_by_id()
 
     // Kept with the Session across a restart, and gone with it.
     let (clock, hand_again) = ServerClock::manual();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "message-pictures-test").expect("configure server"),
         Arc::new(FailingProviderRuntime),
         ServerTimings::default()

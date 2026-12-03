@@ -123,17 +123,20 @@ pub async fn opened_session_configured(
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let config_dir = document.map(|document| {
         let directory = tempfile::tempdir().expect("create isolated config directory");
-        std::fs::write(directory.path().join("shaman.jsonc"), document)
-            .expect("write Config Document");
+        crate::support::write_config_enabling(directory.path(), document, "codex");
         directory
     });
     let mut config = ServerConfig::new(state_dir.path(), channel).expect("configure server");
     if let Some(directory) = &config_dir {
         config = config.with_config_dir(directory.path());
     }
-    let server = server::spawn_with_provider_and_timings(config, Arc::new(runtime), timings)
-        .await
-        .expect("spawn server");
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        Arc::new(runtime),
+        timings,
+    )
+    .await
+    .expect("spawn server");
     let mut client = ManagedClient::connect(
         ManagedClientConfig::new(state_dir.path(), channel).expect("configure client"),
     )

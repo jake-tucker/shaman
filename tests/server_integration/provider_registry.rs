@@ -704,7 +704,7 @@ async fn a_client_defines_a_provider_by_hand_over_one_found_and_takes_it_away_ag
     assert_eq!(
         listed,
         [
-            ("controlled".to_owned(), ProviderSource::Native, true),
+            ("controlled".to_owned(), ProviderSource::Native, false),
             ("found".to_owned(), ProviderSource::AutoDetected, false),
         ],
         "one merely found is listed here, off, though no Model Catalog lists it"

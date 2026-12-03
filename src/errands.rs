@@ -441,8 +441,14 @@ mod tests {
         _settings: watch::Sender<SettingsSnapshot>,
     }
 
+    fn enabled_settings() -> SettingsSnapshot {
+        let mut snapshot = SettingsSnapshot::default();
+        snapshot.settings.provider.codex.enabled = true;
+        snapshot
+    }
+
     fn harness(script: Script) -> Harness {
-        harness_with(script, SettingsSnapshot::default(), Ledger::default())
+        harness_with(script, enabled_settings(), Ledger::default())
     }
 
     fn harness_with(script: Script, settings: SettingsSnapshot, ledger: Ledger) -> Harness {
@@ -726,7 +732,7 @@ mod tests {
     async fn a_record_refused_leaves_the_answer_unchanged() {
         let harness = harness_with(
             answered(Some(usage()), Some(reported(0.01))),
-            SettingsSnapshot::default(),
+            enabled_settings(),
             Ledger {
                 refuses: true,
                 ..Ledger::default()

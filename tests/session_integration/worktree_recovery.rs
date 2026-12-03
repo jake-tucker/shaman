@@ -173,9 +173,12 @@ async fn restarted(provider: &mut ControlledProvider, path: &Path) -> Controlled
 async fn two_warm_sessions_recover_one_external_worktree_from_current_branch_tip_and_both_resume() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("shared-recovery"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("shared-recovery"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let (a, _old_a) = open(&server, &mut provider, &layout.linked.join("nested")).await;
     let (b, _old_b) = open(&server, &mut provider, &layout.linked).await;
     std::fs::remove_dir_all(&layout.linked).unwrap();
@@ -218,9 +221,12 @@ async fn missing_subdirectory_failure_still_invalidates_other_warm_sessions_and_
     let untracked = layout.linked.join("untracked-directory");
     std::fs::create_dir(&untracked).unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("missing-subdir"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("missing-subdir"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let (a, _old_a) = open(&server, &mut provider, &untracked).await;
     let (b, _old_b) = open(&server, &mut provider, &layout.linked).await;
     std::fs::remove_dir_all(&layout.linked).unwrap();
@@ -254,14 +260,16 @@ async fn detached_recovery_after_restart_preserves_history_exact_subdir_and_opaq
     let commit = read_git(&layout.linked, &["rev-parse", "HEAD"]);
     let (runtime, mut provider) = ControlledProvider::new();
     let config = layout.config("detached-restart");
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let (original, _connection) = open(&server, &mut provider, &layout.linked.join("nested")).await;
     server.shutdown().await.unwrap();
     std::fs::remove_dir_all(&layout.linked).unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(config, runtime).await.unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     assert_success(
         admit(
             server.descriptor(),
@@ -303,7 +311,7 @@ async fn recovery_conflicts_preserve_retained_identity_and_never_start_native_wo
         let retained_commit = read_git(&layout.linked, &["rev-parse", "HEAD"]);
         let (runtime, mut provider) = ControlledProvider::new();
         let config = layout.config("recovery-conflict");
-        let server = server::spawn_with_provider(config.clone(), runtime)
+        let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
             .await
             .unwrap();
         let exact = layout.linked.join("nested");
@@ -377,7 +385,9 @@ async fn recovery_conflicts_preserve_retained_identity_and_never_start_native_wo
             _ => unreachable!(),
         }
         let (runtime, mut provider) = ControlledProvider::new();
-        let server = server::spawn_with_provider(config, runtime).await.unwrap();
+        let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+            .await
+            .unwrap();
         let restored = support::read_session(server.descriptor(), original.session.id).await;
         assert_eq!(
             restored.session.workspace.id, original.session.workspace.id,
@@ -463,7 +473,7 @@ async fn recovery_leaves_recursive_submodules_uninitialized_when_their_sources_a
     );
     let (runtime, mut provider) = ControlledProvider::new();
     let config = layout.config("recursive-recovery");
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime],
         server::ServerTimings::default().with_checkout_skill_timeout(Duration::from_millis(300)),
@@ -495,9 +505,12 @@ async fn recovery_leaves_recursive_submodules_uninitialized_when_their_sources_a
 async fn prompt_gate_persists_external_branch_switch_without_catalog_interest_before_recovery() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("no-interest-recovery"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("no-interest-recovery"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let (original, mut connection) = open(&server, &mut provider, &layout.linked).await;
     git(&layout.linked, &["checkout", "-b", "latest-observed"]);
     assert_success(
@@ -554,7 +567,7 @@ async fn interrupted_registration_retries_without_overwriting_staged_or_switched
         let layout = Layout::new();
         let (runtime, mut provider) = ControlledProvider::new();
         let config = layout.config("partial-recovery");
-        let server = server::spawn_with_provider(config.clone(), runtime)
+        let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
             .await
             .unwrap();
         let (original, _old) = open(&server, &mut provider, &layout.linked).await;
@@ -596,7 +609,9 @@ async fn interrupted_registration_retries_without_overwriting_staged_or_switched
         );
         std::fs::remove_dir_all(&unrelated).unwrap();
         let (runtime, mut provider) = ControlledProvider::new();
-        let server = server::spawn_with_provider(config, runtime).await.unwrap();
+        let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+            .await
+            .unwrap();
         let retry = prompt("Finish interrupted recovery");
         let response = admit(server.descriptor(), original.session.id, retry).await;
         if partial == "registration" {
@@ -634,9 +649,12 @@ async fn interrupted_registration_retries_without_overwriting_staged_or_switched
 async fn shared_recovery_does_not_interrupt_working_session_and_refuses_stale_native_steering() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("active-recovery"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("active-recovery"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let (a, mut old_a) = open(&server, &mut provider, &layout.linked).await;
     let (b, _old_b) = open(&server, &mut provider, &layout.linked).await;
     assert_success(admit(server.descriptor(), a.session.id, prompt("Keep working")).await).await;
@@ -686,9 +704,12 @@ async fn shared_recovery_does_not_interrupt_working_session_and_refuses_stale_na
 async fn already_admitted_queued_prompt_recovers_at_native_start_and_revalidates_skills() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("queued-recovery"), runtime.clone())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("queued-recovery"),
+        runtime.clone(),
+    )
+    .await
+    .unwrap();
     let (original, mut connection) = open(&server, &mut provider, &layout.linked).await;
     assert_success(
         admit(
@@ -758,9 +779,12 @@ async fn already_admitted_queued_prompt_recovers_at_native_start_and_revalidates
 async fn promoting_a_queued_prompt_into_a_worktree_recreated_under_a_working_agent_is_refused() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("promotion-recreated"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("promotion-recreated"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let descriptor = server.descriptor().clone();
     let snapshot = support::create_session(
         &descriptor,

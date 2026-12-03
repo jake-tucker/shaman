@@ -16,7 +16,7 @@ use shaman::{
         ProviderUnavailability, TurnStatus,
     },
     provider::ClaudeRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use std::sync::Arc;
 use tokio::time::Duration;
@@ -353,7 +353,7 @@ async fn a_turn_reaching_an_unavailable_claude_fails_with_the_condition_leading_
     ));
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-unavailable-turn").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )

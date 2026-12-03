@@ -46,7 +46,7 @@ use shaman::{
         TurnStatus,
     },
     provider::{CodexRuntime, ProviderEvent, SubagentReport, SubagentReportOutcome},
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use tokio::time::timeout;
 
@@ -112,7 +112,7 @@ impl ResumedThread {
         let workspace = tempfile::tempdir().expect("create valid Workspace");
         std::fs::write(config_dir.path().join("shaman.jsonc"), document)
             .expect("write Config Document");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel)
                 .expect("configure server")
                 .with_config_dir(config_dir.path()),
@@ -419,7 +419,7 @@ async fn first_thread_start(channel: &str, sidekick: bool) -> (Value, Vec<String
     let codex = conversation_codex("");
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -567,7 +567,7 @@ async fn a_sidekicks_thread_started_once_memories_exist_is_told_their_titles_and
     let codex = ScriptedCodex::new_multiprocess(ANSWERING_EVERY_TURN);
     let channel = "codex-sidekick-memories";
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -687,7 +687,7 @@ async fn a_codex_subagent_of_a_claude_session_set_to_bypass_permissions_starts_i
     )
     .expect("write Config Document");
     let channel = "codex-broker-derived-posture";
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), channel)
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -822,7 +822,7 @@ async fn a_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_parent() {
     let channel = "codex-broker-report";
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -936,7 +936,7 @@ async fn a_sidekick_report_leaves_as_the_input_of_a_turn_start_waking_the_idle_s
     let channel = "codex-sidekick-report";
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -1092,7 +1092,7 @@ async fn a_report_reaching_a_working_parent_leaves_as_a_turn_steer_pinned_to_its
     let channel = "codex-broker-report-steer";
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )
@@ -1317,7 +1317,7 @@ impl NativeCodexChild {
         );
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
-        let server = server::spawn_with_providers(
+        let server = crate::support::enabled_server::spawn_with_providers(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             vec![
                 Arc::new(CodexRuntime::new(codex.executable())),

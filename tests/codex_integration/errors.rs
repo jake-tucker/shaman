@@ -10,7 +10,7 @@ use shaman::{
         TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
 };
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
@@ -188,7 +188,7 @@ async fn unknown_server_request_gets_method_not_found_without_corrupting_respons
     let fixture = ScriptedCodex::new(UNKNOWN_SERVER_REQUEST);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-unknown-server-request")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -275,7 +275,7 @@ async fn unsupported_elicitation_and_dynamic_tools_are_rejected_without_ending_t
         let fixture = ScriptedCodex::new(&script);
         let state = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), channel).unwrap(),
             Arc::new(CodexRuntime::new(fixture.executable())),
         )
@@ -432,7 +432,7 @@ async fn assert_provider_failure(
 ) {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(
             CodexRuntime::new(executable)

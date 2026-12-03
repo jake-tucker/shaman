@@ -21,7 +21,7 @@ use shaman::{
         SetWorkspaceDescriptionRequest, WorkspaceDescription, WorkspaceDescriptionChanged,
         WorkspaceId,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -207,7 +207,7 @@ async fn the_workspace_errand_asks_for_a_description_and_lands_it_beside_the_ico
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-derived")
             .expect("configure server"),
         runtime,
@@ -269,7 +269,7 @@ async fn a_workspace_that_already_carries_an_icon_still_gains_a_description() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-after-icon")
             .expect("configure server"),
         runtime,
@@ -325,7 +325,7 @@ async fn a_set_description_stands_against_a_later_derivation() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-precedence")
             .expect("configure server"),
         runtime,
@@ -413,7 +413,7 @@ async fn clearing_a_set_description_lets_the_next_session_derive_one() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-clear").expect("configure"),
         runtime,
     )
@@ -566,7 +566,7 @@ async fn a_derived_description_outlives_a_restart_and_is_not_derived_again() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-restart").expect("configure"),
         runtime,
     )
@@ -590,7 +590,7 @@ async fn a_derived_description_outlives_a_restart_and_is_not_derived_again() {
     server.shutdown().await.expect("shut down server");
 
     let (runtime, mut provider) = controlled_provider();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-restart").expect("reconfigure"),
         runtime,
     )
@@ -697,7 +697,7 @@ async fn an_overlong_description_is_refused_and_changes_nothing() {
 async fn the_sidekick_workspace_is_described_only_by_a_description_set_for_it() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-sidekick").expect("configure"),
         runtime,
     )
@@ -809,7 +809,7 @@ async fn a_description_set_before_the_first_session_stands_once_one_is_begun() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let directory = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = controlled_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-description-before").expect("configure"),
         runtime,
     )

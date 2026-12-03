@@ -2423,8 +2423,19 @@ mod tests {
             };
             let mut settings = EffectiveSettings::default();
             assert!(
+                !settings.provider_enabled(&provider, crate::protocol::ProviderSource::Native),
+                "{} must leave its provider off until the user enables it",
+                descriptor.key
+            );
+            assert_eq!(
+                apply(descriptor, &mut settings, &Value::Bool(true)),
+                Applied::Whole,
+                "{} must accept a JSON boolean",
+                descriptor.key
+            );
+            assert!(
                 settings.provider_enabled(&provider, crate::protocol::ProviderSource::Native),
-                "{} must leave its provider on unless the user says otherwise",
+                "{} does not reach the gate that reads provider `{provider}`'s enablement",
                 descriptor.key
             );
             assert_eq!(

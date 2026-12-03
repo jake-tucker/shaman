@@ -631,7 +631,7 @@ pub fn listed_with_natives(
     natives.into_iter().chain(acp).collect()
 }
 
-/// A Native Provider as a list shows it where no inventory tells of it: on,
+/// A Native Provider as a list shows it where no inventory tells of it: off,
 /// as its source has it until the Settings say otherwise, named as Shaman
 /// names it, and nothing known of how it stands.
 pub fn native_floor_entry(id: &str) -> ProviderInventoryEntry {
@@ -642,7 +642,7 @@ pub fn native_floor_entry(id: &str) -> ProviderInventoryEntry {
         kind: ProviderKind::Native,
         source: ProviderSource::Native,
         shadowed: Vec::new(),
-        enabled: true,
+        enabled: ProviderSource::Native.enabled_by_default(),
         availability: ProviderCatalogStatus::Disabled,
         launch: None,
         registry: None,
@@ -1724,6 +1724,8 @@ mod tests {
         );
 
         let codex = native("codex");
+        assert!(!enabled_in(&codex, &settings));
+        settings.provider.codex.enabled = true;
         assert!(enabled_in(&codex, &settings));
         assert_eq!(
             enablement_change(&codex, false),

@@ -829,10 +829,13 @@ async fn hosting_runtime_configured(
     if let Some(config_dir) = config_dir {
         config = config.with_config_dir(config_dir);
     }
-    let server =
-        server::spawn_with_provider_and_timings(config, std::sync::Arc::new(runtime), timings)
-            .await
-            .expect("spawn server");
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        std::sync::Arc::new(runtime),
+        timings,
+    )
+    .await
+    .expect("spawn server");
     let mut client = ManagedClient::connect(
         ManagedClientConfig::new(state_dir, name).expect("configure client"),
     )
@@ -929,7 +932,7 @@ pub async fn opened_session_in(
     workspace: tempfile::TempDir,
 ) -> OpenedSession {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), name).expect("configure server"),
         std::sync::Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -1036,17 +1039,19 @@ impl LiveTurn {
         let workspace = tempfile::tempdir().expect("create valid Workspace");
         let config_dir = document.map(|document| {
             let directory = tempfile::tempdir().expect("create isolated config directory");
-            std::fs::write(directory.path().join("shaman.jsonc"), document)
-                .expect("write Config Document");
+            crate::support::write_config_enabling(directory.path(), document, "claude");
             directory
         });
         let mut config = ServerConfig::new(state_dir.path(), name).expect("configure server");
         if let Some(directory) = &config_dir {
             config = config.with_config_dir(directory.path());
         }
-        let server = server::spawn_with_provider(config, std::sync::Arc::new(runtime))
-            .await
-            .expect("spawn server");
+        let server = crate::support::enabled_server::spawn_with_provider(
+            config,
+            std::sync::Arc::new(runtime),
+        )
+        .await
+        .expect("spawn server");
         let client = connect(state_dir.path(), name).await;
         let execution_directory = if sidekick {
             client
@@ -1204,8 +1209,7 @@ impl DurableSession {
     ) -> Self {
         let config_dir = document.map(|document| {
             let directory = tempfile::tempdir().expect("create isolated config directory");
-            std::fs::write(directory.path().join("shaman.jsonc"), document)
-                .expect("write Config Document");
+            crate::support::write_config_enabling(directory.path(), document, "claude");
             directory
         });
         let state_dir = tempfile::tempdir().expect("create isolated state directory");

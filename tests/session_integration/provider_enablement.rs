@@ -39,14 +39,17 @@ fn provider(id: &str) -> (Arc<ControlledProviderRuntime>, ControlledProvider) {
     )
 }
 
-/// A config root whose Config Document turns `disabled` off before the server
-/// ever starts, which is how a user who never wants a Provider consulted
-/// configures Shaman.
+/// A config root whose Config Document turns `disabled` off and the other
+/// built-in Native Providers on before the server ever starts, which models a
+/// user who turned some built-in Providers on and left others off.
 fn config_dir_disabling(disabled: &[&str]) -> tempfile::TempDir {
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
-    let pins = disabled
-        .iter()
-        .map(|provider| format!("    \"{provider}\": {{ \"enabled\": false }}"))
+    let pins = ["codex", "copilot", "claude"]
+        .into_iter()
+        .map(|provider| {
+            let enabled = !disabled.contains(&provider);
+            format!("    \"{provider}\": {{ \"enabled\": {enabled} }}")
+        })
         .collect::<Vec<_>>()
         .join(",\n");
     std::fs::write(
@@ -170,18 +173,32 @@ async fn spawn(
     runtimes: Vec<Arc<ControlledProviderRuntime>>,
 ) -> RunningServer {
     let mut config = ServerConfig::new(state_dir, channel).expect("configure server");
+    let runtimes: Vec<Arc<dyn shaman::provider::ProviderRuntime>> = runtimes
+        .into_iter()
+        .map(|runtime| runtime as Arc<dyn shaman::provider::ProviderRuntime>)
+        .collect();
     if let Some(config_dir) = config_dir {
+        let doc = config_dir.join("shaman.jsonc");
+        if !doc.exists() {
+            let mut provider_map = serde_json::Map::new();
+            for runtime in &runtimes {
+                provider_map.insert(
+                    runtime.provider_id().as_str().to_owned(),
+                    serde_json::json!({ "enabled": true }),
+                );
+            }
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "provider": provider_map,
+            }))
+            .expect("serialize test Provider enablement config");
+            std::fs::write(&doc, format!("{body}\n")).expect("seed Provider enablement config");
+        }
         config = config.with_config_dir(config_dir);
     }
-    server::spawn_with_providers(
-        config,
-        runtimes
-            .into_iter()
-            .map(|runtime| runtime as Arc<dyn shaman::provider::ProviderRuntime>)
-            .collect(),
-    )
-    .await
-    .expect("spawn server")
+    let config = crate::support::seed_enabled_providers(config, &runtimes);
+    server::spawn_with_providers(config, runtimes)
+        .await
+        .expect("spawn server")
 }
 
 #[tokio::test]
@@ -337,6 +354,16 @@ async fn a_persisted_landing_selection_naming_a_disabled_provider_yields_to_the_
     .await
     .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
+    mutate_setting(
+        &original_descriptor,
+        SettingMutation::ProviderCodexEnabled { value: Some(true) },
+    )
+    .await;
+    mutate_setting(
+        &original_descriptor,
+        SettingMutation::ProviderCopilotEnabled { value: Some(true) },
+    )
+    .await;
     crate::support::loopback_client()
         .put(format!(
             "{}/v1/landing-agent-selection",
@@ -630,7 +657,7 @@ async fn a_disable_enable_round_trip_costs_a_provider_that_already_discovered_it
 
     mutate_setting(
         &descriptor,
-        SettingMutation::ProviderCodexEnabled { value: None },
+        SettingMutation::ProviderCodexEnabled { value: Some(true) },
     )
     .await;
     let restored = timeout(PROGRESS_DEADLINE, async {

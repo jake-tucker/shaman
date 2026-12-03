@@ -20,7 +20,7 @@ use shaman::{
         SessionListItem, SessionTitleChanged,
     },
     provider::ClaudeRuntime,
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::time::{Duration, timeout};
 
@@ -67,7 +67,7 @@ async fn titled_session_with_timings(
     workspace: &std::path::Path,
     timings: ServerTimings,
 ) -> (RunningServer, ManagedClient, SessionId) {
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir, name).expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
         timings,

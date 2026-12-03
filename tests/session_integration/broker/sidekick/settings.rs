@@ -39,6 +39,61 @@ const SETTINGS_TOOLS: [&str; 3] = ["list_settings", "describe_setting", "set_set
 /// comma, Settings in no order of Shaman's, and a Serving port of their own.
 const HAND_WRITTEN: &str = "{\n\t// Codex should say as much about its thinking as it likes.\n\t\"provider\": {\n\t\t\"codex\": { \"reasoningSummary\":    \"detailed\" }\n\t},\n\n\t// I read my Sessions folded.\n\t\"transcript\": { \"defaultFoldPosture\": \"folded\" },\n\t\"serving\": { \"port\": 9443 },\n}\n";
 
+fn sidekick_host_models() -> Vec<ModelDescriptor> {
+    vec![model(
+        "sidekick-host",
+        "sidekick-1",
+        "Sidekick 1",
+        "",
+        true,
+        Vec::new(),
+    )]
+}
+
+fn sidekick_host_provider() -> (Arc<ControlledProviderRuntime>, ControlledProvider) {
+    let (runtime, provider) =
+        ControlledProvider::with_provider(ProviderId::new("sidekick-host"), sidekick_host_models());
+    runtime.declare_acp(shaman::protocol::ProviderSource::Manual, "Sidekick Host");
+    (runtime, provider)
+}
+
+/// Hosts a manually-configured ACP Provider double for Sidekick Settings tests
+/// so the Sidekick Session can run regardless of whether `config_dir` is empty,
+/// hand-written, or intentionally unparseable JSONC.
+async fn host_claude(
+    state_dir: &Path,
+    config_dir: &Path,
+    channel: &str,
+) -> (RunningServer, ControlledProvider) {
+    let (runtime, provider) = sidekick_host_provider();
+    let server = shaman::server::spawn_with_provider(
+        ServerConfig::new(state_dir, channel)
+            .expect("configure server")
+            .with_config_dir(config_dir),
+        runtime,
+    )
+    .await
+    .expect("spawn server");
+    (server, provider)
+}
+
+async fn start_sidekick(
+    descriptor: &RuntimeDescriptor,
+    provider: &mut ControlledProvider,
+) -> (SessionId, McpClient, ControlledProviderSession) {
+    let directory = sidekick_directory(descriptor).await;
+    let (session_id, handoff, session) = start_session(
+        descriptor,
+        provider,
+        &directory,
+        default_selection(&sidekick_host_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+    (session_id, client, session)
+}
+
 /// The Config Document under `config_dir`, or `None` where there is none.
 fn config_document(config_dir: &Path) -> Option<String> {
     std::fs::read_to_string(config_dir.join("shaman.jsonc")).ok()
@@ -209,7 +264,10 @@ async fn list_settings_lists_every_setting_but_servings_by_key_and_value_in_forc
         "a Setting nothing pins lists its built-in default"
     );
     assert_eq!(listed_value(&rows, "broker.maxDepth"), &json!(3));
-    assert_eq!(listed_value(&rows, "provider.claude.enabled"), &json!(true));
+    assert_eq!(
+        listed_value(&rows, "provider.claude.enabled"),
+        &json!(false)
+    );
     let listed = serde_json::to_string(&rows).expect("rows serialize");
     assert!(
         !listed.contains("serving") && !listed.contains("9443"),
@@ -533,10 +591,24 @@ async fn a_server_setting_set_by_a_sidekick_takes_effect_and_outlives_a_restart(
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     let channel = "sidekick-set-server-setting";
-    let mut hosted = host_providers(state_dir.path(), channel, Some(config_dir.path())).await;
-    let descriptor = hosted.server.descriptor().clone();
+    let spawn = || async {
+        let (sidekick_rt, sidekick_prov) = sidekick_host_provider();
+        let (codex_rt, _codex) =
+            ControlledProvider::with_provider(ProviderId::new("codex"), codex_models());
+        let server = shaman::server::spawn_with_providers(
+            ServerConfig::new(state_dir.path(), channel)
+                .expect("configure server")
+                .with_config_dir(config_dir.path()),
+            vec![sidekick_rt, codex_rt],
+        )
+        .await
+        .expect("spawn server");
+        (server, sidekick_prov)
+    };
+    let (server, mut sidekick_prov) = spawn().await;
+    let descriptor = server.descriptor().clone();
     let (_sidekick, mut sidekick, _provider) =
-        start_sidekick(&descriptor, &mut hosted.claude).await;
+        start_sidekick(&descriptor, &mut sidekick_prov).await;
     let (mut client, _) = attached_client(state_dir.path(), channel).await;
     let codex = |listing: &Value| {
         listing["providers"]
@@ -544,23 +616,23 @@ async fn a_server_setting_set_by_a_sidekick_takes_effect_and_outlives_a_restart(
             .and_then(|providers| providers.iter().find(|provider| provider["id"] == "codex"))
             .map(|codex| codex["enabled"].clone())
     };
-    assert_eq!(codex(&sidekick.list_providers().await), Some(json!(true)));
+    assert_eq!(codex(&sidekick.list_providers().await), Some(json!(false)));
 
     assert_eq!(
         set(
             &mut sidekick,
-            json!({ "key": "provider.codex.enabled", "value": false })
+            json!({ "key": "provider.codex.enabled", "value": true })
         )
         .await,
-        json!({ "key": "provider.codex.enabled", "value": false, "pinned": true })
+        json!({ "key": "provider.codex.enabled", "value": true, "pinned": true })
     );
     assert_eq!(
         codex(&sidekick.list_providers().await),
-        Some(json!(false)),
-        "the Server stops offering Codex at once, as it does for the panel's change"
+        Some(json!(true)),
+        "the Server begins offering Codex at once, as it does for the panel's change"
     );
     assert!(
-        !next_settings(&mut client)
+        next_settings(&mut client)
             .await
             .settings
             .provider
@@ -570,28 +642,28 @@ async fn a_server_setting_set_by_a_sidekick_takes_effect_and_outlives_a_restart(
     );
     assert_eq!(
         config_document(config_dir.path()).as_deref(),
-        Some("{\n  \"provider\": {\n    \"codex\": {\n      \"enabled\": false\n    }\n  }\n}\n")
+        Some("{\n  \"provider\": {\n    \"codex\": {\n      \"enabled\": true\n    }\n  }\n}\n")
     );
 
     drop(client);
     drop(sidekick);
-    hosted.server.shutdown().await.expect("stop the server");
-    let mut hosted = host_providers(state_dir.path(), channel, Some(config_dir.path())).await;
-    let descriptor = hosted.server.descriptor().clone();
+    server.shutdown().await.expect("stop the server");
+    let (server, mut sidekick_prov) = spawn().await;
+    let descriptor = server.descriptor().clone();
     let (_sidekick, mut sidekick, _provider) =
-        start_sidekick(&descriptor, &mut hosted.claude).await;
+        start_sidekick(&descriptor, &mut sidekick_prov).await;
     let described = describe(&mut sidekick, "provider.codex.enabled").await;
     assert_eq!(
         (&described["value"], &described["pinned"]),
-        (&json!(false), &json!(true)),
+        (&json!(true), &json!(true)),
         "the change outlives a restart: {described}"
     );
-    assert_eq!(codex(&sidekick.list_providers().await), Some(json!(false)));
-
-    set(&mut sidekick, json!({ "key": "provider.codex.enabled" })).await;
     assert_eq!(codex(&sidekick.list_providers().await), Some(json!(true)));
 
-    hosted.server.shutdown().await.expect("shut down server");
+    set(&mut sidekick, json!({ "key": "provider.codex.enabled" })).await;
+    assert_eq!(codex(&sidekick.list_providers().await), Some(json!(false)));
+
+    server.shutdown().await.expect("shut down server");
 }
 
 #[tokio::test]
@@ -951,10 +1023,9 @@ async fn an_agents_outside_edit_moves_nothing_in_force_but_the_relays_pinned() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     let channel = "sidekick-outside-edit";
-    let (runtime, mut claude) =
-        ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
+    let (runtime, mut claude) = sidekick_host_provider();
     let spawn = |runtime| {
-        server::spawn_with_provider_and_timings(
+        shaman::server::spawn_with_provider_and_timings(
             ServerConfig::new(state_dir.path(), channel)
                 .expect("configure server")
                 .with_config_dir(config_dir.path()),
@@ -985,7 +1056,7 @@ async fn an_agents_outside_edit_moves_nothing_in_force_but_the_relays_pinned() {
             "provider": {
                 "claude": { "permissionMode": "bypassPermissions" },
                 "codex": { "sandboxMode": "danger-full-access", "approvalPolicy": "never" },
-                "copilot": { "permissions": "allowAll", "enabled": false },
+                "copilot": { "permissions": "allowAll", "enabled": true },
             },
             "serving": {
                 "enabled": true,
@@ -1080,8 +1151,7 @@ async fn an_agents_outside_edit_moves_nothing_in_force_but_the_relays_pinned() {
 
     drop((client, _late));
     server.shutdown().await.expect("shut down server");
-    let (runtime, _claude) =
-        ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
+    let (runtime, _claude) = sidekick_host_provider();
     let server = spawn(runtime).await.expect("spawn server again");
     let (_client, started) = attached_client(state_dir.path(), channel).await;
     assert_eq!(
@@ -1389,21 +1459,37 @@ async fn a_sidekick_turning_the_broker_off_switches_its_own_tools_off_and_is_tol
 async fn only_a_sidekick_is_offered_the_settings_tools() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
-    let mut hosted = host_providers(
-        state_dir.path(),
-        "sidekick-settings-tools-by-caller",
-        Some(config_dir.path()),
+    let workspace = tempfile::tempdir().expect("create valid Workspace");
+    let (sidekick_rt, mut sidekick_prov) = sidekick_host_provider();
+    let ordinary_models = vec![model(
+        "ordinary-host",
+        "ordinary-1",
+        "Ordinary 1",
+        "",
+        true,
+        Vec::new(),
+    )];
+    let (ordinary_rt, mut ordinary_prov) = ControlledProvider::with_provider(
+        ProviderId::new("ordinary-host"),
+        ordinary_models.clone(),
+    );
+    ordinary_rt.declare_acp(shaman::protocol::ProviderSource::Manual, "Ordinary Host");
+    let server = shaman::server::spawn_with_providers(
+        ServerConfig::new(state_dir.path(), "sidekick-settings-tools-by-caller")
+            .expect("configure server")
+            .with_config_dir(config_dir.path()),
+        vec![sidekick_rt, ordinary_rt],
     )
-    .await;
-    let descriptor = hosted.server.descriptor().clone();
-    let workspace = hosted.workspace.path().to_owned();
+    .await
+    .expect("spawn server");
+    let descriptor = server.descriptor().clone();
     let (_sidekick, mut sidekick, _sidekick_provider) =
-        start_sidekick(&descriptor, &mut hosted.claude).await;
+        start_sidekick(&descriptor, &mut sidekick_prov).await;
     let (_ordinary, handoff, _ordinary_provider) = start_session(
         &descriptor,
-        &mut hosted.codex,
-        &workspace,
-        default_selection(&codex_models()),
+        &mut ordinary_prov,
+        workspace.path(),
+        default_selection(&ordinary_models),
     )
     .await;
     let mut ordinary = McpClient::handed(&handoff);
@@ -1438,7 +1524,7 @@ async fn only_a_sidekick_is_offered_the_settings_tools() {
     }
     assert_eq!(config_document(config_dir.path()), None);
 
-    hosted.server.shutdown().await.expect("shut down server");
+    server.shutdown().await.expect("shut down server");
 }
 
 /// Each kind of Setting a value is typed for — a number, free text, an Agent
@@ -1675,8 +1761,13 @@ async fn a_serving_listener_that_cannot_start_tells_a_sidekick_nothing_of_where(
 async fn a_sidekicks_change_waits_for_one_under_way_and_lands_though_it_stops_waiting() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
+    write_config_document(
+        config_dir.path(),
+        "{ \"provider\": { \"claude\": { \"enabled\": true } } }\n",
+    );
     let channel = "sidekick-settings-one-at-a-time";
-    let (server, mut claude) = host_claude(state_dir.path(), config_dir.path(), channel).await;
+    let (server, mut claude) =
+        super::host_claude(state_dir.path(), config_dir.path(), channel).await;
     let descriptor = server.descriptor().clone();
     let directory = sidekick_directory(&descriptor).await;
     let (_sidekick, handoff, mut provider) = start_session(

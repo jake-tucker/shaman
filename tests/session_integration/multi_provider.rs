@@ -19,7 +19,7 @@ use shaman::{
         TurnStatus, UpdateAgentSelectionRequest,
     },
     provider::ProviderEvent,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -56,7 +56,7 @@ async fn model_catalog_lists_every_hosted_provider_and_refreshes_each_independen
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "multi-provider-catalog-test")
             .expect("configure server"),
         vec![
@@ -121,7 +121,7 @@ async fn sessions_on_different_providers_coexist_and_each_keeps_its_provider() {
         ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
     let (beta_runtime, mut beta) =
         ControlledProvider::with_provider(ProviderId::new("beta"), Vec::new());
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "multi-provider-session-test")
             .expect("configure server"),
         vec![alpha_runtime, beta_runtime],
@@ -216,7 +216,7 @@ async fn agent_selections_naming_an_unhosted_provider_are_rejected() {
         ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
     let (beta_runtime, _beta) =
         ControlledProvider::with_provider(ProviderId::new("beta"), Vec::new());
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "unhosted-provider-test").expect("configure server"),
         vec![alpha_runtime, beta_runtime],
     )
@@ -280,7 +280,7 @@ async fn a_fresh_landing_defaults_to_the_first_provider_in_the_built_in_order() 
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "landing-default-test").expect("configure server"),
         vec![alpha_runtime, beta_runtime],
     )
@@ -340,9 +340,10 @@ async fn a_stored_session_on_an_unhosted_provider_fails_its_next_prompt_legibly(
         .with_data_dir(data_dir.path());
     let (alpha_runtime, mut alpha) =
         ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
-    let original = server::spawn_with_providers(config.clone(), vec![alpha_runtime])
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_providers(config.clone(), vec![alpha_runtime])
+            .await
+            .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
     let session = create_session(
         &original_descriptor,
@@ -375,9 +376,10 @@ async fn a_stored_session_on_an_unhosted_provider_fails_its_next_prompt_legibly(
 
     let (beta_runtime, _beta) =
         ControlledProvider::with_provider(ProviderId::new("beta"), Vec::new());
-    let replacement = server::spawn_with_providers(config, vec![beta_runtime])
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_providers(config, vec![beta_runtime])
+            .await
+            .expect("spawn replacement server");
     let replacement_descriptor = replacement.descriptor().clone();
     crate::support::loopback_client()
         .post(format!(
@@ -447,9 +449,10 @@ async fn a_stale_landing_selection_on_an_unhosted_provider_yields_to_the_built_i
         ProviderId::new("alpha"),
         vec![hosted_model("alpha", "alpha-default")],
     );
-    let original = server::spawn_with_providers(config.clone(), vec![alpha_runtime])
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_providers(config.clone(), vec![alpha_runtime])
+            .await
+            .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
     crate::support::loopback_client()
         .put(format!(
@@ -469,9 +472,10 @@ async fn a_stale_landing_selection_on_an_unhosted_provider_yields_to_the_built_i
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let replacement = server::spawn_with_providers(config, vec![beta_runtime])
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_providers(config, vec![beta_runtime])
+            .await
+            .expect("spawn replacement server");
     let replacement_descriptor = replacement.descriptor().clone();
     crate::support::loopback_client()
         .post(format!(
@@ -524,7 +528,7 @@ async fn the_landing_default_falls_to_the_next_provider_when_the_first_has_no_ca
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "default-fallthrough-test").expect("configure server"),
         vec![Arc::new(FailingProviderRuntime), beta_runtime],
     )
@@ -582,7 +586,7 @@ async fn an_unavailable_provider_is_listed_with_its_reason_until_a_refresh_finds
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "provider-unavailability-test")
             .expect("configure server"),
         vec![alpha_runtime, beta_runtime],
@@ -662,7 +666,7 @@ async fn an_unavailable_provider_keeps_its_condition_through_a_re_check_of_its_c
         vec![hosted_model("alpha", "alpha-default")],
     );
     let alpha_handle = Arc::clone(&alpha_runtime);
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "unavailable-re-check-test").expect("configure server"),
         vec![alpha_runtime],
     )
@@ -708,7 +712,7 @@ async fn a_fresh_landing_default_skips_an_unavailable_provider() {
         ProviderId::new("beta"),
         vec![hosted_model("beta", "beta-default")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "unavailable-landing-default-test")
             .expect("configure server"),
         vec![alpha_runtime, beta_runtime],
@@ -782,7 +786,7 @@ async fn a_turn_that_starts_on_an_unavailable_provider_fails_with_the_typed_cond
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (alpha_runtime, mut alpha) =
         ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "unavailable-startup-test").expect("configure server"),
         vec![alpha_runtime],
     )

@@ -12,7 +12,7 @@ use shaman::{
         ModelOptionId, ModelOptionSelection, ModelOptionValue, PromptId, ProviderId,
         RuntimeDescriptor, SessionId, SessionRevision, SessionSnapshot, SessionUpdate,
     },
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::time::timeout;
 
@@ -294,9 +294,13 @@ async fn working_turn_hooked(
     if let Some(config_dir) = config_dir {
         config = config.with_config_dir(config_dir);
     }
-    let server = server::spawn_with_provider_and_timings(config, runtime.clone(), timings)
-        .await
-        .expect("spawn server");
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        runtime.clone(),
+        timings,
+    )
+    .await
+    .expect("spawn server");
     let client = crate::support::loopback_client();
     let descriptor = server.descriptor().clone();
     let created = client

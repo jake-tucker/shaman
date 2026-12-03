@@ -16,7 +16,7 @@ use shaman::{
         TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
     tui::{Application, ApplicationEvent},
 };
 use std::{process::Stdio, sync::Arc};
@@ -184,11 +184,11 @@ async fn the_pinned_reasoning_summary_setting_is_what_a_turn_asks_codex_for() {
         config_dir.path().join("shaman.jsonc"),
         r#"{
             // Say as much about the thinking as the Model will.
-            "provider": { "codex": { "reasoningSummary": "detailed" } },
+            "provider": { "codex": { "enabled": true, "reasoningSummary": "detailed" } },
         }"#,
     )
     .expect("write Config Document");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-reasoning-summary")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -244,7 +244,7 @@ async fn a_mutated_reasoning_summary_setting_governs_the_next_turn() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-reasoning-summary-mutation")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -306,7 +306,7 @@ async fn scripted_codex_runs_initial_prompt_through_stdio_and_session_sse() {
     let fixture = ScriptedCodex::new(SCRIPTED_CODEX);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-scripted-success").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -721,6 +721,10 @@ async fn abrupt_restart_keeps_completed_turns_and_idle_coalesced_tail() {
     .await
     .expect("connect boundary client");
     receive_initial_state(&mut boundary_client).await;
+    boundary_client
+        .mutate_setting(SettingMutation::ProviderCodexEnabled { value: Some(true) })
+        .await
+        .expect("enable Codex for durability test");
     let boundary_created = boundary_client
         .create_session(CreateSessionRequest {
             session_id: None,
@@ -942,7 +946,7 @@ async fn reopened_session_resumes_its_persisted_codex_thread_after_a_server_rest
         .with_data_dir(data_dir.path())
         .with_config_dir(config_dir.path());
 
-    let original = server::spawn_with_provider(
+    let original = crate::support::enabled_server::spawn_with_provider(
         config.clone(),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -995,10 +999,12 @@ async fn reopened_session_resumes_its_persisted_codex_thread_after_a_server_rest
     drop(original_client);
     original.shutdown().await.expect("stop original server");
 
-    let replacement =
-        server::spawn_with_provider(config, Arc::new(CodexRuntime::new(fixture.executable())))
-            .await
-            .expect("spawn replacement server");
+    let replacement = crate::support::enabled_server::spawn_with_provider(
+        config,
+        Arc::new(CodexRuntime::new(fixture.executable())),
+    )
+    .await
+    .expect("spawn replacement server");
     let mut replacement_client = ManagedClient::connect(
         ManagedClientConfig::new(state_dir.path(), channel)
             .expect("configure replacement client")
@@ -1171,7 +1177,7 @@ async fn run_terminal_fixture(
     let fixture = ScriptedCodex::new(script);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -1301,6 +1307,8 @@ fn spawn_server_process(
         .arg("--state-dir")
         .arg(servers.state_dir())
         .arg("--data-dir")
+        .arg(data_root)
+        .arg("--config-dir")
         .arg(data_root)
         .arg("--channel")
         .arg(channel)

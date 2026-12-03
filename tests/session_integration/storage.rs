@@ -22,7 +22,7 @@ use shaman::{
         MeteredCost, ProviderActivityId, ProviderCommandStatus, ProviderEvent,
         ProviderToolCallStatus, ToolCallInput,
     },
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
 use tokio::time::{Duration, timeout};
@@ -365,9 +365,10 @@ async fn session_metadata_remains_listed_after_a_server_restart() {
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, _original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
     let session = crate::support::loopback_client()
         .post(format!("{}/v1/sessions", original_descriptor.base_url))
@@ -437,9 +438,10 @@ async fn session_metadata_remains_listed_after_a_server_restart() {
     original.shutdown().await.expect("stop original server");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let replacement_descriptor = replacement.descriptor().clone();
     let after_restart = crate::support::loopback_client()
         .get(format!("{}/v1/sessions", replacement_descriptor.base_url))
@@ -487,9 +489,10 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -636,9 +639,10 @@ async fn completed_transcript_is_readable_after_a_server_restart() {
         .expect("add unknown fields to persisted JSON payloads");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let reopened = crate::support::loopback_client()
         .get(format!(
             "{}/v1/sessions/{}",
@@ -725,9 +729,10 @@ async fn tool_calls_are_readable_after_a_server_restart() {
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -949,9 +954,10 @@ async fn tool_calls_are_readable_after_a_server_restart() {
     original.shutdown().await.expect("stop original server");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let reopened = crate::support::loopback_client()
         .get(format!(
             "{}/v1/sessions/{}",
@@ -1050,9 +1056,10 @@ async fn resume_after_summary_mutation(resume_state: Option<serde_json::Value>, 
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -1130,9 +1137,10 @@ async fn resume_after_summary_mutation(resume_state: Option<serde_json::Value>, 
     // The first operation after restart mutates only the summary, but the
     // writer must retain complete durable history and opaque Resume State.
     let (checkpoint_runtime, _checkpoint_provider) = ControlledProvider::new();
-    let checkpoint = server::spawn_with_provider(config.clone(), checkpoint_runtime)
-        .await
-        .unwrap();
+    let checkpoint =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), checkpoint_runtime)
+            .await
+            .unwrap();
     checkpoint.workspace_discovery_settled().await;
     let listed = client
         .get(format!("{}/v1/sessions", checkpoint.descriptor().base_url))
@@ -1167,9 +1175,10 @@ async fn resume_after_summary_mutation(resume_state: Option<serde_json::Value>, 
     checkpoint.shutdown().await.unwrap();
 
     let (replacement_runtime, mut replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     replacement.workspace_discovery_settled().await;
     let replacement_descriptor = replacement.descriptor().clone();
     client
@@ -1409,9 +1418,10 @@ async fn turn_timing_survives_a_restart_and_a_session_stored_before_it_stays_rea
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -1469,9 +1479,10 @@ async fn turn_timing_survives_a_restart_and_a_session_stored_before_it_stays_rea
     original.shutdown().await.expect("stop original server");
 
     let (restart_runtime, _restart_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config.clone(), restart_runtime)
-        .await
-        .expect("spawn restarted server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), restart_runtime)
+            .await
+            .expect("spawn restarted server");
     let reopened = read_persisted_session(restarted.descriptor(), created.session.id).await;
     assert_eq!(
         reopened.turns, completed.turns,
@@ -1517,9 +1528,10 @@ async fn turn_timing_survives_a_restart_and_a_session_stored_before_it_stays_rea
     drop(database);
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let aged = read_persisted_session(replacement.descriptor(), created.session.id).await;
     assert_eq!(
         aged.turns[0].started_at, None,
@@ -1549,9 +1561,10 @@ async fn turn_usage_survives_a_restart() {
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -1617,9 +1630,10 @@ async fn turn_usage_survives_a_restart() {
     original.shutdown().await.expect("stop original server");
 
     let (restart_runtime, _restart_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config.clone(), restart_runtime)
-        .await
-        .expect("spawn restarted server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), restart_runtime)
+            .await
+            .expect("spawn restarted server");
     let reopened = read_persisted_session(restarted.descriptor(), created.session.id).await;
     assert_eq!(
         reopened.turns, completed.turns,
@@ -1643,7 +1657,7 @@ async fn turn_usage_survives_a_restart() {
     drop(database);
 
     let (aged_runtime, _aged_provider) = ControlledProvider::new();
-    let aged = server::spawn_with_provider(config.clone(), aged_runtime)
+    let aged = crate::support::enabled_server::spawn_with_provider(config.clone(), aged_runtime)
         .await
         .expect("spawn server over the aged database");
     let migrated = read_persisted_session(aged.descriptor(), created.session.id).await;
@@ -1663,9 +1677,10 @@ async fn a_restored_summary_reads_the_turn_it_cut_off_as_settled() {
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, mut original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
     let created = client
@@ -1721,7 +1736,7 @@ async fn a_restored_summary_reads_the_turn_it_cut_off_as_settled() {
     // running; nothing survives a stop to finish it, so the restart settles
     // it and the listing reads no live work off it (ADR 0029).
     let (restart_runtime, _restart_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, restart_runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, restart_runtime)
         .await
         .expect("spawn restarted server");
     let summaries = readable_session_summaries(

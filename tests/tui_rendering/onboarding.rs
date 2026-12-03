@@ -53,11 +53,22 @@ fn attached_to_a_fresh_server(workspace: &Path) -> Application {
     application
 }
 
+/// Effective settings with the three built-in Native Providers enabled, for
+/// onboarding tests that exercise toggling providers off, checking unavailable
+/// provider fixes, or stepping through Derivation, Workspace Roots, and Icons.
+fn settings_with_native_providers_enabled() -> EffectiveSettings {
+    let mut settings = EffectiveSettings::default();
+    settings.provider.codex.enabled = true;
+    settings.provider.copilot.enabled = true;
+    settings.provider.claude.enabled = true;
+    settings
+}
+
 /// A fresh Server's Client once it holds the settings snapshot too, which is
 /// the moment it offers Onboarding.
 fn offered_onboarding(workspace: &Path) -> Application {
     let mut application = attached_to_a_fresh_server(workspace);
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     application
 }
 
@@ -112,7 +123,7 @@ fn a_client_offers_onboarding_over_the_landing_once_it_holds_health_and_settings
         screen(&application)
     );
 
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     let offered = screen(&application);
     assert!(offered.contains("Step 1 of 4"), "{offered}");
     assert!(offered.contains("Providers"), "{offered}");
@@ -122,7 +133,10 @@ fn a_client_offers_onboarding_over_the_landing_once_it_holds_health_and_settings
     );
 
     let mut settings_first = Application::new(workspace.path(), TerminalFacts::default());
-    deliver_settings(&mut settings_first, EffectiveSettings::default());
+    deliver_settings(
+        &mut settings_first,
+        settings_with_native_providers_enabled(),
+    );
     assert!(!onboarding_shown(&settings_first), "nor are settings alone");
     connect(&mut settings_first, unonboarded_health());
     assert!(screen(&settings_first).contains("Step 1 of 4"));
@@ -132,7 +146,7 @@ fn a_client_offers_onboarding_over_the_landing_once_it_holds_health_and_settings
 fn a_client_of_an_onboarded_server_offers_nothing() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     assert!(!onboarding_shown(&application), "{}", screen(&application));
 }
 
@@ -177,7 +191,7 @@ fn onboarding_offered_beneath_connect_is_withdrawn_once_a_remote_is_chosen() {
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
     open_connect(&mut application);
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
 
     press(&mut application, KeyCode::Down);
     assert_eq!(
@@ -213,7 +227,7 @@ fn a_client_viewing_a_remote_offers_no_onboarding_there() {
         }
     );
 
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     assert!(
         !onboarding_shown(&application),
         "the remote's onboarding is its own server's affair: {}",
@@ -266,7 +280,7 @@ fn the_header_counts_the_steps_as_next_and_back_move_between_them() {
     press(&mut application, KeyCode::Left);
     assert!(screen(&application).contains("Step 1 of 4"));
     confirm_step(&mut application);
-    pass_the_derivation_step(&mut application, EffectiveSettings::default());
+    pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
     let third = screen(&application);
     assert!(third.contains("Step 3 of 4 · Workspace roots"), "{third}");
     focus_confirm(&mut application);
@@ -298,7 +312,7 @@ fn leaving_at_any_step_marks_the_server_onboarded_and_closes_for_good() {
             confirm_step(&mut application);
         }
         if step >= 2 {
-            pass_the_derivation_step(&mut application, EffectiveSettings::default());
+            pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
         }
         if step >= 3 {
             confirm_step(&mut application);
@@ -312,7 +326,7 @@ fn leaving_at_any_step_marks_the_server_onboarded_and_closes_for_good() {
             step + 1
         );
         assert!(!onboarding_shown(&application), "{}", screen(&application));
-        deliver_settings(&mut application, EffectiveSettings::default());
+        deliver_settings(&mut application, settings_with_native_providers_enabled());
         assert!(
             !onboarding_shown(&application),
             "leaving counts as taking it: {}",
@@ -364,7 +378,7 @@ fn left_then_reconnected_unmarked(workspace: &Path) -> Application {
         ApplicationTransition::MarkOnboarded,
         "no second mark is asked for"
     );
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     application
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Onboarded(false)))
         .expect("hear the reconnected stream's opening word on onboarding");
@@ -405,7 +419,11 @@ fn finishing_the_last_step_marks_the_server_onboarded_and_closes() {
     );
     let derivation = press(&mut application, KeyCode::Enter);
     assert_eq!(derivation, derivation_pin(DerivationErrand::FollowSession));
-    settle_mutation(&mut application, &derivation, EffectiveSettings::default());
+    settle_mutation(
+        &mut application,
+        &derivation,
+        settings_with_native_providers_enabled(),
+    );
     assert!(screen(&application).contains("Step 3 of 4"));
     assert_eq!(
         confirm_step(&mut application),
@@ -446,7 +464,7 @@ fn hearing_the_server_was_onboarded_elsewhere_closes_the_flow() {
         .handle_event(ApplicationEvent::Managed(ManagedEvent::Onboarded(true)))
         .expect("hear that another client onboarded the server");
     assert!(!onboarding_shown(&application), "{}", screen(&application));
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     assert!(!onboarding_shown(&application), "{}", screen(&application));
 }
 
@@ -472,7 +490,7 @@ fn a_reconnect_saying_the_server_was_onboarded_meanwhile_closes_the_offered_flow
 fn a_retake_the_reader_asked_for_stays_open_whatever_the_server_says() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "/onboarding");
     press(&mut application, KeyCode::Enter);
     confirm_step(&mut application);
@@ -496,7 +514,7 @@ fn a_retake_the_reader_asked_for_stays_open_whatever_the_server_says() {
 fn slash_onboarding_takes_the_flow_again_from_the_first_step() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
 
     type_terminal_text(&mut application, "/onboarding");
     press(&mut application, KeyCode::Enter);
@@ -524,7 +542,7 @@ fn slash_onboarding_takes_the_flow_again_from_the_first_step() {
 fn slash_onboarding_opens_over_an_open_session() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     enter_session(&mut application, workspace.path());
     assert!(screen(&application).contains("Initial prompt"));
 
@@ -556,7 +574,7 @@ fn the_launch_notice_waits_beneath_onboarding_and_is_read_once_it_closes() {
                         initial_visibility: SidebarVisibility::Hidden,
                         ..SidebarSettings::default()
                     },
-                    ..EffectiveSettings::default()
+                    ..settings_with_native_providers_enabled()
                 },
                 pinned: Default::default(),
                 diagnostics: vec![startup_diagnostic()],
@@ -594,7 +612,7 @@ fn the_launch_notice_waits_beneath_onboarding_and_is_read_once_it_closes() {
 /// Settings in which each built-in Provider is enabled as given, in their
 /// fixed order: Codex, Copilot, Claude.
 fn with_enablement(codex: bool, copilot: bool, claude: bool) -> EffectiveSettings {
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.provider.codex.enabled = codex;
     settings.provider.copilot.enabled = copilot;
     settings.provider.claude.enabled = claude;
@@ -1154,7 +1172,7 @@ fn a_recheck_the_server_did_not_answer_says_so_and_leaves_the_rows() {
 fn the_recheck_reads_the_clients_own_server_over_a_remote_and_its_listing_still_settles() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
     turn_outlook(&mut application, KeyCode::Down);
     let ApplicationTransition::ListModels(listing) = application
         .handle_event(ApplicationEvent::Command(CommandId::InvokeSemantic(
@@ -1495,7 +1513,7 @@ fn a_short_screen_keeps_the_lock_line_and_keys_and_follows_the_cursor() {
 fn a_narrow_screen_keeps_enter_and_leave_and_the_whole_lock_line() {
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     deliver_settings(&mut application, settings);
     push_catalog(&mut application, &every_cli_missing());
@@ -1538,7 +1556,7 @@ fn a_narrow_screen_keeps_enter_and_leave_and_the_whole_lock_line() {
 fn a_tiny_screen_acts_on_no_provider_it_does_not_draw() {
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     deliver_settings(&mut application, settings);
     push_catalog(&mut application, &every_cli_missing());
@@ -1619,7 +1637,7 @@ fn a_narrow_terminal_teaches_next_or_finish_and_leave_whole_at_every_step() {
             "step {step} teaches {go_on} beside it: {shown}"
         );
         if step == 2 {
-            pass_the_derivation_step(&mut application, EffectiveSettings::default());
+            pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
         } else {
             press(&mut application, KeyCode::Enter);
         }
@@ -1636,7 +1654,7 @@ fn a_wrapped_fix_on_the_providers_step_copies_as_one_unbroken_line() {
         "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli";
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.text_selection.copy = TextSelectionCopy::Release;
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     deliver_settings(&mut application, settings);
@@ -1854,7 +1872,7 @@ fn going_back_to_the_providers_step_finds_it_as_left() {
 fn slash_onboarding_shows_providers_turned_off_in_the_settings_panel() {
     let workspace = workspace_dir();
     let mut application = connected_application(workspace.path());
-    deliver_settings(&mut application, EffectiveSettings::default());
+    deliver_settings(&mut application, settings_with_native_providers_enabled());
 
     press_with(&mut application, KeyCode::Char('x'), KeyModifiers::CONTROL);
     press(&mut application, KeyCode::Char(','));
@@ -2008,7 +2026,7 @@ fn deliver_catalog(application: &mut Application, catalog: ModelCatalog) {
 fn settings_deriving_with(errand: DerivationErrand) -> EffectiveSettings {
     let mut settings = EffectiveSettings {
         derivation: DerivationSettings { errand },
-        ..EffectiveSettings::default()
+        ..settings_with_native_providers_enabled()
     };
     settings.provider.copilot.enabled = false;
     settings
@@ -3100,7 +3118,7 @@ const NERD_FONT_NOTE: &str = "To get icons, install a Nerd Font and select it in
 /// Walks the flow on to its last step, drawn, the Server accepting the
 /// derivation pin with the default Settings in force.
 fn on_the_icons_step(application: &mut Application) {
-    on_the_icons_step_holding(application, EffectiveSettings::default());
+    on_the_icons_step_holding(application, settings_with_native_providers_enabled());
 }
 
 /// Walks the flow on to its last step, drawn, the Server accepting the
@@ -3142,7 +3160,7 @@ fn retaking_the_icons_step(workspace: &Path, settings: EffectiveSettings) -> App
 }
 
 fn with_show_icons(show_icons: bool) -> EffectiveSettings {
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.appearance.show_icons = show_icons;
     settings
 }
@@ -3403,7 +3421,7 @@ fn going_back_from_the_icons_step_finds_the_choice_as_left() {
     press(&mut application, KeyCode::Left);
     press(&mut application, KeyCode::Left);
     assert!(screen(&application).contains("Step 2 of 4"));
-    pass_the_derivation_step(&mut application, EffectiveSettings::default());
+    pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
     press(&mut application, KeyCode::Enter);
     let shown = screen(&application);
     assert!(shown.contains("› They draw as boxes or blanks"), "{shown}");
@@ -3419,7 +3437,7 @@ fn going_back_from_the_icons_step_finds_the_choice_as_left() {
 fn the_nerd_font_note_wraps_and_copies_as_one_line() {
     let workspace = workspace_dir();
     let mut application = attached_to_a_fresh_server(workspace.path());
-    let mut settings = EffectiveSettings::default();
+    let mut settings = settings_with_native_providers_enabled();
     settings.text_selection.copy = TextSelectionCopy::Release;
     settings.sidebar.initial_visibility = SidebarVisibility::Hidden;
     deliver_settings(&mut application, settings.clone());
@@ -4141,7 +4159,7 @@ fn with_workspace_roots(roots: &[&str]) -> EffectiveSettings {
         workspace: WorkspaceSettings {
             roots: roots.iter().map(|root| (*root).to_owned()).collect(),
         },
-        ..EffectiveSettings::default()
+        ..settings_with_native_providers_enabled()
     }
 }
 
@@ -4215,7 +4233,8 @@ fn answer_listing(
 #[test]
 fn the_roots_step_says_what_roots_are_for_and_teaches_its_keys() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     let shown = screen(&application);
     assert!(shown.contains("Directories your work lives in."), "{shown}");
     assert!(shown.contains("› add a root"), "{shown}");
@@ -4241,7 +4260,8 @@ fn the_roots_step_says_what_roots_are_for_and_teaches_its_keys() {
 #[test]
 fn roots_typed_on_the_step_are_pinned_as_one_list_once_next_is_pressed() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/code");
     press(&mut application, KeyCode::Down);
     type_terminal_text(&mut application, WORK_ROOT);
@@ -4303,7 +4323,8 @@ fn the_roots_in_force_fill_the_step_and_pass_unpinned_until_edited() {
     );
     assert!(screen(&application).contains("Step 4 of 4 · Icons"));
 
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     focus_confirm(&mut application);
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
@@ -4335,7 +4356,8 @@ fn an_edited_roots_draft_follows_the_roots_in_force_no_more() {
 #[test]
 fn a_root_neither_absolute_nor_beginning_with_a_tilde_holds_the_step_naming_it() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "projects");
     assert_eq!(
         confirm_step(&mut application),
@@ -4365,7 +4387,8 @@ fn a_root_neither_absolute_nor_beginning_with_a_tilde_holds_the_step_naming_it()
 #[test]
 fn going_back_keeps_the_roots_draft_unsaved_and_leaving_drops_it() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/code");
     assert_eq!(
         press(&mut application, KeyCode::Left),
@@ -4374,7 +4397,7 @@ fn going_back_keeps_the_roots_draft_unsaved_and_leaving_drops_it() {
     );
     assert!(screen(&application).contains("Step 2 of 4"));
 
-    pass_the_derivation_step(&mut application, EffectiveSettings::default());
+    pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
     let shown = screen(&application);
     assert!(shown.contains("› ~/code"), "{shown}");
     assert_eq!(
@@ -4417,7 +4440,7 @@ fn roots_step_commands_can_be_invoked_semantically() {
         ),
     );
     confirm_step(&mut application);
-    pass_the_derivation_step(&mut application, EffectiveSettings::default());
+    pass_the_derivation_step(&mut application, settings_with_native_providers_enabled());
     assert!(!screen(&application).contains("~/early"));
 
     for command in [
@@ -4457,7 +4480,8 @@ fn invoke(application: &mut Application, command: CommandId) -> ApplicationTrans
 #[test]
 fn space_or_enter_on_the_add_row_browses_for_a_root_over_the_flow() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     assert!(screen(&application).contains("› add a root"));
     let (listing_id, root) = expect_listing(press(&mut application, KeyCode::Char(' ')));
     assert_eq!(root, workspace.path());
@@ -4501,7 +4525,8 @@ fn space_or_enter_on_the_add_row_browses_for_a_root_over_the_flow() {
         "nothing typed while the browser held the keys reached the draft"
     );
 
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     expect_listing(press(&mut application, KeyCode::Enter));
     assert!(
         screen(&application).contains("Path:"),
@@ -4529,7 +4554,8 @@ fn enter_on_a_root_browses_for_one_to_take_its_place() {
 #[test]
 fn space_on_a_root_types_a_space() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/my");
     assert_eq!(
         press(&mut application, KeyCode::Char(' ')),
@@ -4546,7 +4572,8 @@ fn space_on_a_root_types_a_space() {
 #[test]
 fn tab_on_the_roots_step_browses_for_nothing() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     assert_eq!(
         press(&mut application, KeyCode::Tab),
         ApplicationTransition::Continue
@@ -4559,7 +4586,8 @@ fn tab_on_the_roots_step_browses_for_nothing() {
 #[test]
 fn the_browser_onboarding_opened_closes_with_it_when_another_client_takes_it() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     let (listing_id, root) = expect_listing(press(&mut application, KeyCode::Enter));
     answer_listing(&mut application, listing_id, &root, &["projects"]);
 
@@ -4579,7 +4607,8 @@ fn the_browser_onboarding_opened_closes_with_it_when_another_client_takes_it() {
 fn a_refused_roots_pin_keeps_the_step_open_with_the_failure_and_next_retries() {
     const REFUSAL: &str = "Config document is not editable";
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/code");
     let pin = confirm_step(&mut application);
     assert_eq!(pin, pins_roots(&["~/code"]));
@@ -4625,7 +4654,8 @@ fn a_short_screen_keeps_the_focused_root_and_the_keys() {
 #[test]
 fn browsing_finds_nothing_while_the_roots_pin_is_saved() {
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/code");
     assert_eq!(confirm_step(&mut application), pins_roots(&["~/code"]));
     assert_eq!(
@@ -4644,7 +4674,8 @@ fn browsing_finds_nothing_while_the_roots_pin_is_saved() {
 fn passing_the_roots_step_unpinned_leaves_no_earlier_refusal_standing() {
     const REFUSAL: &str = "Config document is not editable";
     let workspace = workspace_dir();
-    let mut application = on_the_roots_step(workspace.path(), EffectiveSettings::default());
+    let mut application =
+        on_the_roots_step(workspace.path(), settings_with_native_providers_enabled());
     type_terminal_text(&mut application, "~/code");
     let pin = confirm_step(&mut application);
     refuse(&mut application, request_of(&pin), REFUSAL);

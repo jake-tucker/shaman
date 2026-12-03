@@ -17,7 +17,7 @@ use shaman::{
         MeteredCost, ProviderEvent, ProviderEventAttribution, ProviderSubagentId,
         ProviderSubagentStatus,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 /// Usage a Provider reports in one call, sized so each caller's figures stay
@@ -288,7 +288,7 @@ async fn a_whole_tree_cost_counts_once_and_retains_proven_later_cost_as_partial(
     fixture.server.shutdown().await.expect("shut down server");
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )
@@ -369,7 +369,7 @@ async fn an_ancestor_report_suppresses_an_overlapping_nested_report() {
     fixture.server.shutdown().await.expect("shut down server");
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )
@@ -464,7 +464,7 @@ async fn output_without_a_price_keeps_a_known_total_partial_after_restart() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )
@@ -513,7 +513,7 @@ async fn a_settled_turn_with_output_and_its_own_price_stays_complete_after_resta
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )
@@ -586,7 +586,7 @@ async fn independent_reporting_lifetimes_on_one_turn_survive_restart() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )
@@ -826,7 +826,7 @@ async fn a_restarted_server_derives_the_roll_up_again_from_the_turns_it_stored()
         .expect("stop original server");
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure restarted server"),
         runtime,
     )

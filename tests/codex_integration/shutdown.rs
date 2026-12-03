@@ -13,7 +13,7 @@ use shaman::{
         SessionSnapshot, SessionStatus, ShutdownReason, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
 };
 use std::os::unix::fs::FileTypeExt;
 use std::sync::Arc;
@@ -208,7 +208,7 @@ async fn server_shutdown_interrupts_active_codex_and_allows_cooperative_exit() {
     let fixture = ScriptedCodex::new(COOPERATIVE_SHUTDOWN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-cooperative-shutdown")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -314,7 +314,7 @@ async fn server_shutdown_interrupts_a_turn_whose_start_response_is_pending() {
     let fixture = ScriptedCodex::new(PENDING_TURN_START_SHUTDOWN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-pending-turn-shutdown")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -372,7 +372,7 @@ async fn server_shutdown_releases_pending_rpc_and_forces_an_unresponsive_codex_t
     let fixture = ScriptedCodex::new(UNRESPONSIVE_SHUTDOWN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-forced-shutdown").expect("configure server"),
         Arc::new(
             CodexRuntime::new(fixture.executable())
@@ -447,7 +447,7 @@ async fn server_shutdown_takes_down_a_codex_that_ignores_being_stopped_with_ever
     let _withdrawn = WithdrawReleaseOnDrop(&fixture);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "codex-stubborn-shutdown").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable()).with_process_exit_grace(NEVER_WAITED_OUT)),
         ServerTimings::default().with_provider_stop_timeout(Duration::from_millis(50)),
@@ -528,7 +528,7 @@ async fn server_shutdown_closes_transport_with_a_startup_request_pending() {
     let fixture = ScriptedCodex::new(PENDING_INITIALIZE_SHUTDOWN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-pending-startup-shutdown")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -758,7 +758,7 @@ async fn a_stop_held_up_by_an_upload_and_a_heedless_codex_is_cut_short_at_its_de
     let _withdrawn = WithdrawReleaseOnDrop(&fixture);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "codex-stop-deadline").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable()).with_process_exit_grace(NEVER_WAITED_OUT)),
         ServerTimings::default()
@@ -884,7 +884,10 @@ async fn a_second_signal_cuts_a_held_up_stop_short_and_ends_the_server_process()
         .with_data_dir(roots.data.path());
     let successor = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(config, Arc::new(CodexRuntime::new(fixture.executable()))),
+        crate::support::enabled_server::spawn_with_provider(
+            config,
+            Arc::new(CodexRuntime::new(fixture.executable())),
+        ),
     )
     .await
     .expect("the successor's election ends")
@@ -1095,7 +1098,7 @@ async fn a_fifo_in_place_of_its_descriptor_holds_up_neither_a_stop_nor_its_succe
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config =
         ServerConfig::new(state_dir.path(), "codex-fifo-descriptor").expect("configure server");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         config.clone(),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -1127,7 +1130,7 @@ async fn a_fifo_in_place_of_its_descriptor_holds_up_neither_a_stop_nor_its_succe
 
     let successor = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             config.clone(),
             Arc::new(CodexRuntime::new(fixture.executable())),
         ),
@@ -1243,6 +1246,16 @@ async fn serve_working_codex<'a>(
     config
         .create_private_runtime_dir()
         .expect("make the server's directories");
+    let config_dir = roots.data.path().join("test-config");
+    std::fs::create_dir_all(&config_dir).expect("create test config dir");
+    let document_path = config_dir.join("shaman.jsonc");
+    if !document_path.exists() {
+        std::fs::write(
+            &document_path,
+            "{\n  \"provider\": {\n    \"codex\": { \"enabled\": true }\n  }\n}\n",
+        )
+        .expect("seed Codex enabled for shutdown test");
+    }
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_shaman"));
     command
         .arg("__server")
@@ -1250,6 +1263,8 @@ async fn serve_working_codex<'a>(
         .arg(roots.state.state_dir())
         .arg("--data-dir")
         .arg(roots.data.path())
+        .arg("--config-dir")
+        .arg(&config_dir)
         .arg("--channel")
         .arg(channel)
         // Looking this often to see that it still stands for its Channel,

@@ -18,7 +18,7 @@ use shaman::{
         SkillCatalogRequest, SkillCatalogStatus, SkillDescriptor, SkillId, SkillInvocation,
         SkillPromptDelivery, TextSpan, TurnStatus,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::{Duration, timeout};
 
@@ -94,7 +94,7 @@ async fn every_provider_revalidates_queued_skills_before_native_delivery() {
         };
         runtime.offer_skills(catalog(original.clone()));
         let channel = format!("{provider_name}-queued-skill-revalidation");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), &channel).expect("configure server"),
             Arc::new((*runtime).clone()),
         )
@@ -294,7 +294,7 @@ async fn every_provider_revalidates_initial_skills_after_session_startup() {
         };
         runtime.offer_skills(catalog(original.clone()));
         let channel = format!("{provider_name}-initial-skill-revalidation");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), &channel).expect("configure server"),
             Arc::new((*runtime).clone()),
         )
@@ -425,7 +425,7 @@ async fn steer_capable_providers_revalidate_skills_before_native_delivery() {
         };
         runtime.offer_skills(catalog(original.clone()));
         let channel = format!("{provider_name}-steer-skill-revalidation");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), &channel).expect("configure server"),
             Arc::new((*runtime).clone()),
         )
@@ -598,7 +598,7 @@ async fn cancelled_validation_leaves_the_following_prompt_deliverable(replace_sk
     };
     runtime.offer_skills(catalog(original.clone()));
     let channel = "queued-skill-cancellation-race";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new((*runtime).clone()),
     )
@@ -774,7 +774,7 @@ async fn cached_catalog_invalidation_is_failure_isolated_and_pushed_to_every_cli
         status: SkillCatalogStatus::Fresh { warning: None },
     });
     let channel = "live-skill-catalog-test";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new((*runtime).clone()),
     )
@@ -972,7 +972,7 @@ async fn force_refresh_during_discovery_discards_the_superseded_result() {
     };
     runtime.offer_skills(catalog("superseded"));
     let release = runtime.block_next_skill_discovery();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "skill-discovery-race-test").expect("configure server"),
         Arc::new((*runtime).clone()),
     )
@@ -1064,7 +1064,7 @@ async fn catalog_cache_is_scoped_by_provider_and_canonical_workspace() {
     };
     alpha.offer_skills(catalog("alpha", first_canonical.clone(), "alpha-first"));
     beta.offer_skills(catalog("beta", first_canonical.clone(), "beta-first"));
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "skill-cache-scope-test").expect("configure server"),
         vec![Arc::new((*alpha).clone()), Arc::new((*beta).clone())],
     )
@@ -1147,7 +1147,7 @@ async fn server_lists_and_admits_only_the_current_workspace_skill() {
         },
         status: SkillCatalogStatus::Fresh { warning: None },
     });
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "skill-admission-test").expect("configure server"),
         Arc::new((*runtime).clone()),
     )
@@ -1290,7 +1290,7 @@ async fn disabled_providers_are_not_discovered_and_native_discovery_errors_are_r
         vec![hosted_model("codex", "controlled-model")],
     );
     runtime.fail_skill_discovery("could not read /private/codex/skills/review/SKILL.md");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "skill-safety-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -1423,7 +1423,7 @@ async fn steer_skill_prompt_on_idle_session_starts_as_a_queued_delivery() {
             status: SkillCatalogStatus::Fresh { warning: None },
         });
         let channel = format!("{provider_name}-idle-steer-skill");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), &channel).expect("configure server"),
             Arc::new((*runtime).clone()),
         )

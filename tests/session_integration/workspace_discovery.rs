@@ -105,7 +105,7 @@ pub(super) async fn server_beneath(
         .expect("configure")
         .with_config_dir(home.join("config"))
         .with_home_dir(home);
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         config.clone(),
         Arc::new(FailingProviderRuntime),
         ServerTimings::default()
@@ -893,7 +893,7 @@ async fn no_errand_is_asked_for_a_discovered_workspace_until_a_session_begins_th
         ProviderId::new(PROVIDER),
         vec![hosted_model(PROVIDER, MODEL)],
     );
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(home.join("state"), CHANNEL)
             .expect("configure")
             .with_config_dir(home.join("config")),
@@ -1072,7 +1072,7 @@ async fn a_root_whose_reading_stalls_holds_back_no_change_of_the_roots_and_no_li
     let gate = Arc::new(Gate::default());
     let stall = OpensOnDrop(gate.clone());
     let stalled_readings = Arc::new(AtomicUsize::new(0));
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(home.join("state"), CHANNEL)
             .expect("configure")
             .with_config_dir(home.join("config")),
@@ -1199,7 +1199,7 @@ async fn a_listing_answers_at_once_while_discovery_stalls() {
     let gate = Arc::new(Gate::default());
     let stall = OpensOnDrop(gate.clone());
     let stalled_readings = Arc::new(AtomicUsize::new(0));
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(home.join("state"), CHANNEL)
             .expect("configure")
             .with_config_dir(home.join("config")),
@@ -1427,7 +1427,7 @@ async fn a_main_checkout_read_by_a_superseded_scan_is_learned_nowhere() {
     let gate = Arc::new(Gate::default());
     let held = OpensOnDrop(gate.clone());
     let readings = Arc::new(AtomicUsize::new(0));
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(home.join("state"), CHANNEL)
             .expect("configure")
             .with_config_dir(home.join("config")),

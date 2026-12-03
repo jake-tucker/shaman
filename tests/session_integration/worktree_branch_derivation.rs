@@ -11,7 +11,7 @@ use shaman::{
     managed_client::{ManagedClient, ManagedClientConfig},
     protocol::*,
     provider::ProviderEvent,
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
 use std::{
@@ -317,7 +317,7 @@ async fn spawn(
     if let Some(config) = config {
         server_config = server_config.with_config_dir(config.path());
     }
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         server_config,
         vec![runtime.clone()],
         timings,

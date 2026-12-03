@@ -245,6 +245,10 @@ impl ProviderRuntime for Scripted {
         "none"
     }
 
+    fn source(&self) -> shaman::protocol::ProviderSource {
+        shaman::protocol::ProviderSource::Manual
+    }
+
     fn list_models(&self) -> ProviderFuture<'_, ProviderModelDiscovery> {
         Box::pin(async { Err(ProviderError::new("Model discovery is unavailable.")) })
     }

@@ -675,7 +675,7 @@ async fn a_prompt_held_behind_a_scheduled_compaction_when_shaman_stops_is_stored
         let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
         let restarted = timeout(
             PROGRESS_DEADLINE,
-            shaman::server::spawn_with_provider(config, runtime),
+            crate::support::enabled_server::spawn_with_provider(config, runtime),
         )
         .await
         .expect("the server restarts in time")

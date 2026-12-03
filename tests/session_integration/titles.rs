@@ -20,7 +20,7 @@ use shaman::{
         SessionCatalogChange, SessionId, SessionListItem, SessionTitleChanged,
     },
     provider::ProviderEvent,
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
 };
 use tokio::time::{Duration, timeout};
 
@@ -164,7 +164,7 @@ async fn an_answered_errand_updates_the_open_session_title_and_icon() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-derivation-test").expect("configure server"),
         runtime,
     )
@@ -289,7 +289,7 @@ async fn an_errand_runs_at_the_providers_declared_errand_selection() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = errand_titling_provider();
     runtime.declare_errand_selection(declared_errand_selection());
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-errand-selection-test")
             .expect("configure server"),
         runtime,
@@ -324,7 +324,7 @@ async fn a_withdrawn_errand_model_falls_back_to_the_providers_default_model() {
     let (runtime, mut provider) = errand_titling_provider();
     runtime.declare_errand_selection(declared_errand_selection());
     let catalog = std::sync::Arc::clone(&runtime);
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-errand-withdrawal-test")
             .expect("configure server"),
         runtime,
@@ -379,7 +379,7 @@ async fn a_provider_with_no_model_to_run_an_errand_at_is_asked_for_none() {
     // resolve nor a default Model to fall back to.
     let (runtime, mut provider) =
         ControlledProvider::with_provider(ProviderId::new(PROVIDER), Vec::new());
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-no-errand-model-test")
             .expect("configure server"),
         runtime,
@@ -413,7 +413,7 @@ async fn a_long_first_prompt_reaches_the_errand_as_its_opening_alone() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-truncation-test").expect("configure server"),
         runtime,
     )
@@ -446,7 +446,7 @@ async fn a_failed_errand_leaves_the_prompt_derived_title_standing() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-failure-test").expect("configure server"),
         runtime,
     )
@@ -486,7 +486,7 @@ async fn an_errand_that_never_answers_leaves_the_prompt_derived_title_standing()
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "title-timeout-test").expect("configure server"),
         runtime,
         ServerTimings::default().with_errand_timeout(Duration::from_millis(20)),
@@ -527,7 +527,7 @@ async fn an_errand_answering_outside_its_schema_yields_no_partial_title() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-schema-test").expect("configure server"),
         runtime,
     )
@@ -570,7 +570,7 @@ async fn an_invalid_icon_name_lands_the_title_alone() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-invalid-icon-test").expect("configure server"),
         runtime,
     )
@@ -614,7 +614,7 @@ async fn a_badly_behaved_title_is_cleaned_up_before_it_is_stored() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-sanitizing-test").expect("configure server"),
         runtime,
     )
@@ -677,7 +677,7 @@ async fn a_session_with_no_agent_selection_asks_for_no_errand_at_all() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     // No Models, so a Session created without a selection acquires none.
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-no-selection-test").expect("configure server"),
         runtime,
     )
@@ -720,7 +720,7 @@ async fn interrupting_the_first_turn_still_yields_a_derived_title() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-interruption-test").expect("configure server"),
         runtime,
     )
@@ -790,7 +790,7 @@ async fn an_errand_run_through_a_provider_side_session_creates_no_shaman_session
     // A harness with no one-shot mode: ADR 0011's escape hatch, exercised
     // rather than asserted in prose.
     runtime.run_errands_through_a_session();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-fallback-test").expect("configure server"),
         runtime,
     )
@@ -865,7 +865,7 @@ async fn a_derived_title_outlives_a_restart_and_is_never_derived_again() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-restart-test").expect("configure server"),
         runtime,
     )
@@ -905,7 +905,7 @@ async fn a_derived_title_outlives_a_restart_and_is_never_derived_again() {
     server.shutdown().await.expect("shut down server");
 
     let (runtime, mut provider) = titling_provider();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-restart-test").expect("reconfigure server"),
         runtime,
     )
@@ -964,7 +964,7 @@ async fn title_derivation_turned_off_asks_for_no_errand_at_all() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let config_dir = config_root_pinning(&DerivationErrand::Off);
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-off-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -1007,7 +1007,7 @@ async fn a_pinned_selection_titles_a_session_whatever_that_session_converses_at(
     };
     let config_dir = config_root_pinning(&DerivationErrand::Pinned(pinned));
     let (runtime, mut provider) = errand_titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-pinned-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -1072,7 +1072,7 @@ async fn a_pinned_selection_titles_a_session_that_has_selected_no_provider() {
     let config_dir = config_root_pinning(&DerivationErrand::Pinned(pinned.clone()));
     let (runtime, mut provider) =
         ControlledProvider::with_provider(ProviderId::new(PROVIDER), vec![only_model]);
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-pinned-unselected-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -1125,7 +1125,7 @@ async fn a_pinned_model_that_has_gone_falls_back_to_its_providers_default_model(
     }));
     let (runtime, mut provider) = errand_titling_provider();
     let catalog = std::sync::Arc::clone(&runtime);
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "title-pinned-withdrawal-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),

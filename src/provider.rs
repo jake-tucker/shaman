@@ -2958,11 +2958,11 @@ mod tests {
             let provider = runtime.provider_id();
             assert!(
                 provider_enablement(&provider).is_some(),
-                "Provider `{provider}` has no provider.{provider}.enabled Setting, so nothing can turn it off"
+                "Provider `{provider}` has no provider.{provider}.enabled Setting, so nothing can turn it on or off"
             );
             assert!(
-                runtime.is_enabled(&EffectiveSettings::default()),
-                "Provider `{provider}` must be enabled unless the user says otherwise"
+                !runtime.is_enabled(&EffectiveSettings::default()),
+                "Provider `{provider}` must be disabled unless the user turns it on"
             );
         }
     }

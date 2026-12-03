@@ -14,7 +14,7 @@ use shaman::{
         UpdateApprovalPostureRequest,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use std::{collections::HashMap, sync::Arc};
 use tokio::time::{Duration, timeout};
@@ -133,7 +133,7 @@ async fn an_existing_thread_receives_the_current_policy_and_sandbox_on_every_tur
     let fixture = ScriptedCodex::new(TWO_TURN_POSTURE);
     let state = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-two-turn-posture").unwrap(),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -244,7 +244,7 @@ async fn native_approvals_preserve_subjects_callback_identity_decisions_and_inte
     )
     .unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-native-approvals")
             .unwrap()
             .with_config_dir(config.path()),
@@ -466,7 +466,7 @@ async fn immediate_native_completion_waits_for_definitive_decision_history() {
         let state = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let channel = format!("codex-immediate-{native}");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), &channel).unwrap(),
             Arc::new(CodexRuntime::new(fixture.executable())),
         )
@@ -556,7 +556,7 @@ async fn permission_interrupt_rejection_and_timeout_remain_visible_after_deliver
             .with_interrupt_request_timeout(Duration::from_millis(20))
             .with_shutdown_interrupt_timeout(Duration::from_millis(20))
             .with_process_exit_grace(Duration::from_millis(20));
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), &channel).unwrap(),
             Arc::new(runtime),
         )
@@ -654,7 +654,7 @@ done
         sandbox_mode: CodexSandboxMode::DangerFullAccess,
     };
 
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -730,7 +730,7 @@ done
         .unwrap();
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -821,7 +821,7 @@ async fn codex_server_refuses_mismatched_or_unknown_posture_without_creating_a_s
     let fixture = ScriptedCodex::new(TWO_TURN_POSTURE);
     let state = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-begin-posture-refusal").unwrap(),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )

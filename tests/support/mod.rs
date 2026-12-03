@@ -4,6 +4,7 @@ pub mod connect_proxy;
 pub mod deadlines;
 pub mod detached_servers;
 pub mod drawn;
+pub mod enabled_server;
 pub mod failing_provider;
 #[cfg(unix)]
 pub mod managed_worktree;
@@ -87,6 +88,99 @@ pub async fn mark_onboarded(descriptor: &RuntimeDescriptor) {
         .expect("mark the Server onboarded")
         .error_for_status()
         .expect("the Server marks itself onboarded");
+}
+
+/// Seeds `shaman.jsonc` before spawning a test Server so its explicitly hosted
+/// (non-`AutoDetected`) Providers start enabled, without opening any HTTP or
+/// SSE connections.
+///
+/// - When `config` has no `config_dir`, a `test-config` directory inside its
+///   isolated `state_dir` is used so nothing ever touches the host machine's
+///   config directory.
+/// - When `shaman.jsonc` already exists and parses as a JSON object, any hosted
+///   Provider that does not already carry an explicit `"enabled"` pin gets
+///   `"enabled": true` merged in (leaving explicit `"enabled": false` pins,
+///   unreadable directories, and non-JSON files untouched).
+pub fn seed_enabled_providers(
+    config: shaman::server::ServerConfig,
+    runtimes: &[std::sync::Arc<dyn shaman::provider::ProviderRuntime>],
+) -> shaman::server::ServerConfig {
+    let providers: Vec<shaman::protocol::ProviderId> = runtimes
+        .iter()
+        .filter(|runtime| runtime.source() != shaman::protocol::ProviderSource::AutoDetected)
+        .map(|runtime| runtime.provider_id())
+        .collect();
+    if providers.is_empty() {
+        return config;
+    }
+    let (config, dir) = match config.config_dir().map(std::path::Path::to_path_buf) {
+        Some(dir) => (config, dir),
+        None => {
+            let dir = config.state_dir().join("test-config");
+            (config.with_config_dir(&dir), dir)
+        }
+    };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let document_path = dir.join("shaman.jsonc");
+        let existing = std::fs::read_to_string(&document_path);
+        let mut root = match existing {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(serde_json::Value::Object(map)) => map,
+                // Leave custom JSONC (with comments/trailing commas) or malformed documents alone.
+                _ => return config,
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            // Unreadable document/directory (e.g. chmod 000 tests): leave untouched.
+            Err(_) => return config,
+        };
+        let mut provider_map = root
+            .remove("provider")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut changed = false;
+        for provider in providers {
+            let entry = provider_map
+                .entry(provider.as_str().to_owned())
+                .or_insert_with(|| {
+                    changed = true;
+                    serde_json::Value::Object(serde_json::Map::new())
+                });
+            if let Some(obj) = entry.as_object_mut()
+                && !obj.contains_key("enabled")
+            {
+                obj.insert("enabled".to_owned(), serde_json::Value::Bool(true));
+                changed = true;
+            }
+        }
+        if changed {
+            root.insert(
+                "provider".to_owned(),
+                serde_json::Value::Object(provider_map),
+            );
+            let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+                .expect("serialize test Provider enablement config");
+            let _ = std::fs::write(&document_path, format!("{body}\n"));
+        }
+    }
+    config
+}
+
+/// Writes `document` as `shaman.jsonc` under `config_dir`, adding
+/// `"provider": { <provider>: { "enabled": true } }` when `document` does not
+/// already contain a `"provider"` key.
+pub fn write_config_enabling(config_dir: &std::path::Path, document: &str, provider: &str) {
+    let content = match serde_json::from_str::<serde_json::Value>(document) {
+        Ok(serde_json::Value::Object(mut map)) if !map.contains_key("provider") => {
+            map.insert(
+                "provider".to_owned(),
+                serde_json::json!({ provider: { "enabled": true } }),
+            );
+            serde_json::to_string_pretty(&serde_json::Value::Object(map))
+                .expect("serialize merged test Config Document")
+        }
+        _ => document.to_owned(),
+    };
+    std::fs::write(config_dir.join("shaman.jsonc"), content).expect("write Config Document");
 }
 
 /// Begins a Session in the Sidekick Workspace through `client`, as `/sidekick` does, so its Agent

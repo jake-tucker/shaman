@@ -42,8 +42,8 @@ impl PreparationObserver for Fault {
         Ok(())
     }
 }
-fn timings() -> server::ServerTimings {
-    server::ServerTimings {
+fn timings() -> shaman::server::ServerTimings {
+    shaman::server::ServerTimings {
         shutdown_grace: Duration::from_millis(5),
         checkout_skill_timeout: Duration::from_secs(2),
         ..Default::default()
@@ -77,7 +77,7 @@ async fn restart_reconciles_each_git_preparation_window_and_duplicate_edited_ret
         let config = ServerConfig::new(root.join("state"), "restart-preparation").unwrap();
         let (runtime, mut provider) = ControlledProvider::new();
         let fault = Fault::once(point);
-        let server = server::spawn_with_source_control(
+        let server = crate::support::enabled_server::spawn_with_source_control(
             config.clone(),
             vec![runtime.clone()],
             timings(),
@@ -149,7 +149,7 @@ async fn restart_reconciles_each_git_preparation_window_and_duplicate_edited_ret
             std::fs::remove_dir_all(&captured.destination.path).unwrap(); // Own stale registration, not global prune.
         }
         request.prompt.text = "Edited draft after replacement".into();
-        let server = server::spawn_with_source_control(
+        let server = crate::support::enabled_server::spawn_with_source_control(
             config,
             vec![runtime],
             timings(),
@@ -215,7 +215,7 @@ async fn an_unfinished_intention_keeps_its_name_from_a_later_preparation() {
     let main = root.join("main");
     committed(&main);
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "held-name").unwrap(),
         vec![runtime],
         timings(),
@@ -275,7 +275,7 @@ async fn interrupted_request_and_server_replacement_keep_the_same_preparation_id
         reached: Default::default(),
         release: Some(tokio::sync::Semaphore::new(0)),
     });
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -295,7 +295,7 @@ async fn interrupted_request_and_server_replacement_keep_the_same_preparation_id
     fault.release.as_ref().unwrap().add_permits(1);
     server.shutdown().await.unwrap();
     assert!(provider.try_next_start().is_none());
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -318,7 +318,7 @@ async fn persisted_initial_session_shell_resumes_original_prompt_once_after_rest
     committed(&main);
     let config = ServerConfig::new(root.join("state"), "pending-admission").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -404,7 +404,7 @@ async fn persisted_initial_session_shell_resumes_original_prompt_once_after_rest
             .unwrap();
     }
 
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -475,7 +475,7 @@ async fn persisted_initial_session_shell_resumes_original_prompt_once_after_rest
     assert_eq!(settled.prompts.len(), 1);
     assert!(provider.try_next_start().is_none());
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -496,7 +496,7 @@ async fn ambiguous_checkout_proof_external_locks_and_deleted_ready_branches_are_
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "ownership").unwrap(),
         vec![runtime],
         timings(),
@@ -553,7 +553,7 @@ async fn matching_branch_commit_and_destination_do_not_prove_external_checkout_o
     let main = root.join("main");
     committed(&main);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "replaced-checkout").unwrap(),
         vec![runtime],
         timings(),
@@ -651,7 +651,7 @@ async fn real_metadata_write_failure_after_git_success_recovers_same_checkout_on
     let config = ServerConfig::new(root.join("state"), "metadata-failure").unwrap();
     let data = config.data_dir().to_owned();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -683,7 +683,7 @@ async fn real_metadata_write_failure_after_git_success_recovers_same_checkout_on
     )
     .unwrap();
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -709,7 +709,7 @@ async fn lost_admission_response_rejoins_delivered_work_without_another_provider
     committed(&main);
     let config = ServerConfig::new(root.join("state"), "lost-admission").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -763,7 +763,7 @@ async fn lost_admission_response_rejoins_delivered_work_without_another_provider
     );
     drop(running);
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -806,7 +806,7 @@ async fn restart_reuses_checkout_without_initializing_an_unavailable_submodule()
     std::fs::rename(&module, &saved_module).unwrap();
     let config = ServerConfig::new(root.join("state"), "module-restart").unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -829,7 +829,7 @@ async fn restart_reuses_checkout_without_initializing_an_unavailable_submodule()
     );
     assert!(provider.try_next_start().is_none());
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),

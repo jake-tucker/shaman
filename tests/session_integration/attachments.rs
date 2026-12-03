@@ -484,7 +484,7 @@ async fn turn_beginning_and_steer_prompts_carry_their_bindings_to_every_client()
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "attachment-binding-test").expect("configure server"),
         runtime.clone(),
     )
@@ -646,7 +646,7 @@ async fn the_provider_receives_each_attachments_bytes_in_label_order_on_turn_sta
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "attachment-delivery-test").expect("configure server"),
         runtime.clone(),
     )
@@ -746,7 +746,7 @@ async fn a_prompt_resent_with_the_same_bindings_hands_the_provider_its_attachmen
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "attachment-resend-test").expect("configure server"),
         runtime.clone(),
     )
@@ -1182,7 +1182,7 @@ async fn spawn_with_timings(
     channel: &str,
     timings: ServerTimings,
 ) -> server::RunningServer {
-    server::spawn_with_provider_and_timings(
+    crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir, channel).expect("configure server"),
         Arc::new(FailingProviderRuntime),
         timings,

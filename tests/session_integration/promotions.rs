@@ -415,7 +415,7 @@ async fn a_prompt_already_owed_a_turn_promoted_with_no_turn_begins_exactly_one()
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "promotion-with-no-turn").expect("configure server"),
         runtime,
     )
@@ -590,7 +590,7 @@ async fn a_queued_prompt_owed_no_turn_promoted_on_an_idle_session_begins_one() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "promotion-idle-retry").expect("configure server"),
         runtime,
     )
@@ -702,7 +702,7 @@ async fn a_prompt_owed_a_turn_promoted_under_a_working_turn_steers_it() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "promotion-owed-under-working")
             .expect("configure server"),
         runtime,

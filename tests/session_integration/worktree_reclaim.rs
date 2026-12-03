@@ -145,10 +145,13 @@ fn first_sweep_only_timings() -> server::ServerTimings {
 
 async fn spawn(layout: &ReclaimLayout, channel: &str) -> server::RunningServer {
     let (runtime, _) = ControlledProvider::new();
-    let server =
-        server::spawn_with_provider_and_timings(layout.server_config(channel), runtime, timings())
-            .await
-            .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        layout.server_config(channel),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     remember_repository(&server, &layout.main).await;
     server
 }
@@ -598,9 +601,13 @@ async fn an_unsettled_session_idle_past_the_threshold_is_reclaimed() {
     layout.pin("1");
     let config = layout.server_config("reclaim-idle-unsettled");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     assert_eq!(
         listed_session(server.descriptor(), session.session.id)
@@ -618,7 +625,7 @@ async fn an_unsettled_session_idle_past_the_threshold_is_reclaimed() {
         release: tokio::sync::Notify::new(),
     });
     let (runtime, _provider) = ControlledProvider::new();
-    let first_restart = server::spawn_with_source_control(
+    let first_restart = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime],
         timings().with_checkout_observation_interval(Duration::from_millis(5)),
@@ -651,9 +658,10 @@ async fn an_unsettled_session_idle_past_the_threshold_is_reclaimed() {
     first_restart.shutdown().await.unwrap();
 
     let (runtime, mut provider) = ControlledProvider::new();
-    let recovered = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let recovered =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     let (_ids, _catalog) = support::open_catalog_stream_with_snapshot(recovered.descriptor()).await;
     assert!(
         wait_for_unavailable_reclaim_reason(recovered.descriptor(), session.session.id)
@@ -693,9 +701,13 @@ async fn latest_session_activity_and_a_live_numeric_threshold_govern_shared_idle
     layout.pin("2");
     let config = layout.server_config("reclaim-latest-session");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (old, _old_connection) = open(&server, &mut provider, &layout.managed).await;
     let (recent, _recent_connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
@@ -711,9 +723,10 @@ async fn latest_session_activity_and_a_live_numeric_threshold_govern_shared_idle
     );
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     restarted.workspace_discovery_settled().await;
     tokio::time::sleep(STARTUP_DELAY + RECLAIM_INTERVAL * 2).await;
     assert!(
@@ -741,17 +754,22 @@ async fn a_recent_session_that_becomes_unreadable_before_the_startup_pass_is_not
     layout.pin("1");
     let config = layout.server_config("reclaim-recent-unreadable");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
     corrupt_session_history(&config, session.session.id);
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     let unreadable = crate::support::loopback_client()
         .get(format!(
             "{}/v1/sessions/{}",
@@ -796,9 +814,13 @@ async fn a_recent_unreadable_sibling_keeps_an_old_session_from_idle_reclaim() {
     layout.pin("1");
     let config = layout.server_config("reclaim-recent-unreadable-sibling");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (old, _old_connection) = open(&server, &mut provider, &layout.managed).await;
     let (recent, _recent_connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
@@ -806,9 +828,10 @@ async fn a_recent_unreadable_sibling_keeps_an_old_session_from_idle_reclaim() {
     corrupt_session_history(&config, recent.session.id);
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     let unreadable = crate::support::loopback_client()
         .get(format!(
             "{}/v1/sessions/{}",
@@ -849,17 +872,22 @@ async fn an_unreadable_session_without_location_facts_protects_reclaim_until_del
     layout.pin("1");
     let config = layout.server_config("reclaim-unknown-unreadable-location");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
     corrupt_session_location(&config, session.session.id);
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     assert!(matches!(
         listed_session(restarted.descriptor(), session.session.id).await,
         SessionListItem::Unreadable(_)
@@ -911,9 +939,13 @@ async fn an_observation_started_during_idle_reclaim_cannot_replace_detached_reco
     git(&layout.main, &["merge", "--ff-only", "feature/idle-merged"]);
     let config = layout.server_config("reclaim-idle-merged");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
     set_session_updated_at(&config, &[session.session.id], 0);
@@ -926,7 +958,7 @@ async fn an_observation_started_during_idle_reclaim_cannot_replace_detached_reco
         processed: tokio::sync::Notify::new(),
     });
     let (runtime, mut provider) = ControlledProvider::new();
-    let running = server::spawn_with_source_control(
+    let running = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings().with_checkout_observation_interval(Duration::from_millis(5)),
@@ -1267,9 +1299,13 @@ async fn candidate_admission_leaving_a_surviving_subagent_is_rechecked_before_re
     layout.pin("1");
     let config = layout.server_config("reclaim-working-race");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     server.shutdown().await.unwrap();
     set_session_updated_at(&config, &[session.session.id], 0);
@@ -1281,10 +1317,14 @@ async fn candidate_admission_leaving_a_surviving_subagent_is_rechecked_before_re
         resume: tokio::sync::Notify::new(),
     });
     let (runtime, mut provider) = ControlledProvider::new();
-    let running =
-        server::spawn_with_source_control(config, vec![runtime], timings(), adapter.clone())
-            .await
-            .unwrap();
+    let running = crate::support::enabled_server::spawn_with_source_control(
+        config,
+        vec![runtime],
+        timings(),
+        adapter.clone(),
+    )
+    .await
+    .unwrap();
     timeout(PROGRESS_DEADLINE, adapter.inspected.notified())
         .await
         .expect("Reclaim observes the idle candidate");
@@ -1360,7 +1400,7 @@ async fn a_monitoring_session_idle_past_the_threshold_keeps_its_worktree_until_t
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-monitoring");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         config,
         runtime,
         timings().with_worktree_reclaim_day(DAY),
@@ -1433,7 +1473,7 @@ async fn deleting_the_last_session_starts_reclaim_without_delaying_the_response(
         release_removal: tokio::sync::Notify::new(),
     });
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.server_config("reclaim-eager-last-session"),
         vec![runtime],
         eager_only_timings(),
@@ -1496,7 +1536,7 @@ async fn deleting_the_last_session_starts_reclaim_without_delaying_the_response(
 async fn deleting_one_of_two_sessions_does_not_reclaim_their_worktree() {
     let layout = ReclaimLayout::new("eager-siblings");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         layout.server_config("reclaim-eager-siblings"),
         runtime,
         eager_only_timings(),
@@ -1543,7 +1583,7 @@ async fn off_disables_eager_reclaim_after_the_last_session_is_deleted() {
     let layout = ReclaimLayout::new("eager-off");
     layout.pin(r#""off""#);
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         layout.server_config("reclaim-eager-off"),
         runtime,
         eager_only_timings(),
@@ -1584,7 +1624,7 @@ async fn an_eager_exclusion_is_retried_by_a_later_sweep() {
     let config = layout.server_config("reclaim-eager-lock-retry");
     let adapter = Arc::new(CountReclaimCandidates::new());
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime],
         eager_only_timings(),
@@ -1625,9 +1665,10 @@ async fn an_eager_exclusion_is_retried_by_a_later_sweep() {
         &["worktree", "unlock", layout.managed.to_str().unwrap()],
     );
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     restarted.workspace_discovery_settled().await;
     wait_for_path(&layout.managed, false).await;
     restarted.shutdown().await.unwrap();
@@ -1638,7 +1679,7 @@ async fn a_working_subagent_refuses_delete_before_eager_reclaim_or_provider_shut
     let layout = ReclaimLayout::new("eager-working-child");
     let adapter = Arc::new(CountReclaimCandidates::new());
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.server_config("reclaim-eager-working-child"),
         vec![runtime],
         eager_only_timings(),
@@ -1744,9 +1785,13 @@ async fn startup_discovers_and_reclaims_a_prepared_worktree_after_its_last_sessi
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-prepared-after-restart");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
 
     // This surviving Session is the only durable fact needed for startup
     // discovery to remember the Repository after restart.
@@ -1824,9 +1869,10 @@ async fn startup_discovers_and_reclaims_a_prepared_worktree_after_its_last_sessi
 
     layout.pin("14");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     restarted.workspace_discovery_settled().await;
     // No resolve call or catalog subscription follows restart: discovery from
     // the surviving Session must be enough to feed the dedicated startup pass.
@@ -1850,9 +1896,13 @@ async fn restart_reclaims_an_orphan_whose_repository_only_its_registry_entry_nam
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-registry-orphan");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     let (control, _control_connection) = open(&server, &mut provider, &unregistered.managed).await;
     delete_session(&server, session.session.id).await;
@@ -1866,10 +1916,13 @@ async fn restart_reclaims_an_orphan_whose_repository_only_its_registry_entry_nam
 
     layout.pin("14");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted =
-        server::spawn_with_provider_and_timings(config, runtime, first_sweep_only_timings())
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        runtime,
+        first_sweep_only_timings(),
+    )
+    .await
+    .unwrap();
     let sessions = crate::support::loopback_client()
         .get(format!("{}/v1/sessions", restarted.descriptor().base_url))
         .bearer_auth(&restarted.descriptor().token)
@@ -1920,9 +1973,13 @@ async fn a_registry_entry_whose_directory_cannot_be_read_is_skipped_by_the_sweep
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-registry-unreadable");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (elsewhere, _elsewhere_connection) = open(&server, &mut provider, &unreadable).await;
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     delete_session(&server, elsewhere.session.id).await;
@@ -1935,10 +1992,13 @@ async fn a_registry_entry_whose_directory_cannot_be_read_is_skipped_by_the_sweep
 
     layout.pin("14");
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted =
-        server::spawn_with_provider_and_timings(config, runtime, first_sweep_only_timings())
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        runtime,
+        first_sweep_only_timings(),
+    )
+    .await
+    .unwrap();
     assert!(
         registered_paths(restarted.descriptor())
             .await
@@ -2091,9 +2151,13 @@ async fn a_registry_entry_that_does_not_answer_holds_up_no_other_reclaim() {
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-registry-silent");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(config.clone(), runtime, timings())
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        runtime,
+        timings(),
+    )
+    .await
+    .unwrap();
     let (elsewhere, _elsewhere_connection) = open(&server, &mut provider, &silent).await;
     let (session, _connection) = open(&server, &mut provider, &layout.managed).await;
     delete_session(&server, elsewhere.session.id).await;
@@ -2103,7 +2167,7 @@ async fn a_registry_entry_that_does_not_answer_holds_up_no_other_reclaim() {
     layout.pin("14");
     let adapter = Arc::new(SilentDirectory::new(silent.clone()));
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings().with_worktree_reclaim_registry_read_timeout(REGISTRY_READ_TIMEOUT),
@@ -2301,7 +2365,7 @@ async fn ignored_files_do_not_exclude_nonforce_reclaim() {
 async fn the_exact_shaman_recovery_lock_does_not_exclude_nonforce_reclaim() {
     let layout = ReclaimLayout::new("recovery-lock");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         layout.server_config("reclaim-recovery-lock"),
         runtime,
         timings(),
@@ -2610,7 +2674,7 @@ async fn a_failed_removal_is_retried_on_a_later_interval() {
         git: GitSourceControl::default(),
         failed: AtomicBool::new(false),
     });
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.server_config("reclaim-retry"),
         vec![runtime],
         timings(),
@@ -2659,7 +2723,7 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
     let layout = ReclaimLayout::new("failed-retirement-retry");
     let config = layout.server_config("reclaim-failed-retirement-retry");
     let (runtime, _) = ControlledProvider::new();
-    let preparing = server::spawn_with_source_control(
+    let preparing = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -2728,10 +2792,14 @@ async fn failed_post_removal_metadata_retirement_retries_from_the_persisted_inte
         reached_retry: Default::default(),
         release_retry: tokio::sync::Semaphore::new(0),
     });
-    let server =
-        server::spawn_with_source_control(config, vec![runtime], timings(), adapter.clone())
-            .await
-            .unwrap();
+    let server = crate::support::enabled_server::spawn_with_source_control(
+        config,
+        vec![runtime],
+        timings(),
+        adapter.clone(),
+    )
+    .await
+    .unwrap();
     server.workspace_discovery_settled().await;
     timeout(PROGRESS_DEADLINE, adapter.reached_retry.notified())
         .await
@@ -2772,7 +2840,7 @@ async fn an_unfinished_preparation_is_not_an_immediate_orphan() {
     let layout = ReclaimLayout::new("unrelated-orphan");
     let config = layout.server_config("reclaim-unfinished-preparation");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -2823,7 +2891,7 @@ async fn an_unfinished_preparation_is_not_an_immediate_orphan() {
     );
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -2860,7 +2928,7 @@ async fn restart_reclaims_an_old_failed_preparation_without_a_catalogued_reposit
     let layout = ReclaimLayout::new("failed-preparation-discovery");
     let config = layout.server_config("reclaim-failed-preparation-discovery");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -2922,7 +2990,7 @@ async fn restart_reclaims_an_old_failed_preparation_without_a_catalogued_reposit
 
     // No Workspace resolve or catalog subscription follows restart. The
     // intent is the only durable Repository discovery fact left to the pass.
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -2943,7 +3011,7 @@ async fn restart_reclaims_an_old_branch_only_preparation_and_its_merged_branch()
     let layout = ReclaimLayout::new("failed-branch-only");
     let config = layout.server_config("reclaim-failed-branch-only");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -2966,7 +3034,7 @@ async fn restart_reclaims_an_old_branch_only_preparation_and_its_merged_branch()
     assert!(!read_git(&layout.main, &["rev-parse", &ownership]).is_empty());
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -2986,7 +3054,7 @@ async fn branch_only_reclaim_retires_metadata_but_preserves_unmerged_commits() {
     let layout = ReclaimLayout::new("failed-branch-only-unmerged");
     let config = layout.server_config("reclaim-failed-branch-only-unmerged");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -3019,7 +3087,7 @@ async fn branch_only_reclaim_retires_metadata_but_preserves_unmerged_commits() {
     );
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -3042,7 +3110,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
     let layout = ReclaimLayout::new("failed-session-shell");
     let config = layout.server_config("reclaim-failed-session-shell");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -3112,7 +3180,7 @@ async fn reclaim_preserves_an_interrupted_session_shell_and_cancels_and_logs_its
     server.shutdown().await.unwrap();
     let mark = log_mark();
 
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),
@@ -3149,7 +3217,7 @@ async fn off_preserves_an_old_failed_preparation() {
     layout.pin(r#""off""#);
     let config = layout.server_config("reclaim-failed-preparation-off");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime],
         timings(),
@@ -3186,7 +3254,7 @@ async fn an_external_lock_preserves_an_old_failed_preparation_but_its_exact_sham
     let layout = ReclaimLayout::new("failed-preparation-locks");
     let config = layout.server_config("reclaim-failed-preparation-locks");
     let (runtime, _) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         timings(),
@@ -3240,7 +3308,7 @@ async fn an_external_lock_preserves_an_old_failed_preparation_but_its_exact_sham
             preparation.destination.path.to_str().unwrap(),
         ],
     );
-    let restarted = server::spawn_with_source_control(
+    let restarted = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         timings(),

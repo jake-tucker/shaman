@@ -18,7 +18,7 @@ use shaman::{
         ModelPrices, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
     },
     provider::CopilotRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 /// One Model of every shape the normalization has to tell apart: Copilot's routed default, a Model
 /// whose context tiers ride its tiered pricing, one that declares its tiers outright, and one an
@@ -408,7 +408,7 @@ async fn copilot_models_are_listed_beside_another_hosted_provider() {
         }],
     );
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "copilot-side-by-side").expect("configure server"),
         vec![other, Arc::new(CopilotRuntime::new(copilot.executable()))],
     )

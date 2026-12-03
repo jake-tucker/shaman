@@ -36,6 +36,7 @@ pub fn spawn_with_provider(
     config: ServerConfig,
     runtime: Arc<dyn ProviderRuntime>,
 ) -> impl ServerLaunch {
+    let config = crate::support::seed_enabled_providers(config, std::slice::from_ref(&runtime));
     onboarded(shaman::server::spawn_with_provider(config, runtime))
 }
 
@@ -43,6 +44,7 @@ pub fn spawn_with_providers(
     config: ServerConfig,
     runtimes: Vec<Arc<dyn ProviderRuntime>>,
 ) -> impl ServerLaunch {
+    let config = crate::support::seed_enabled_providers(config, &runtimes);
     onboarded(shaman::server::spawn_with_providers(config, runtimes))
 }
 
@@ -55,6 +57,7 @@ pub fn spawn_with_provider_and_timings(
     runtime: Arc<dyn ProviderRuntime>,
     timings: ServerTimings,
 ) -> impl ServerLaunch {
+    let config = crate::support::seed_enabled_providers(config, std::slice::from_ref(&runtime));
     onboarded(shaman::server::spawn_with_provider_and_timings(
         config, runtime, timings,
     ))
@@ -65,6 +68,7 @@ pub fn spawn_with_providers_and_timings(
     runtimes: Vec<Arc<dyn ProviderRuntime>>,
     timings: ServerTimings,
 ) -> impl ServerLaunch {
+    let config = crate::support::seed_enabled_providers(config, &runtimes);
     onboarded(shaman::server::spawn_with_providers_and_timings(
         config, runtimes, timings,
     ))
@@ -76,6 +80,7 @@ pub fn spawn_with_source_control(
     timings: ServerTimings,
     source_control: Arc<dyn SourceControl>,
 ) -> impl ServerLaunch {
+    let config = crate::support::seed_enabled_providers(config, &runtimes);
     onboarded(shaman::server::spawn_with_source_control(
         config,
         runtimes,

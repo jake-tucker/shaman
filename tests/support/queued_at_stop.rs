@@ -704,6 +704,16 @@ pub mod process {
             config
                 .create_private_runtime_dir()
                 .expect("make the server's directories");
+            let config_dir = self.data.path().join("test-config");
+            std::fs::create_dir_all(&config_dir).expect("create test config dir");
+            let document_path = config_dir.join("shaman.jsonc");
+            if !document_path.exists() {
+                std::fs::write(
+                    &document_path,
+                    "{\n  \"provider\": {\n    \"codex\": { \"enabled\": true },\n    \"copilot\": { \"enabled\": true },\n    \"claude\": { \"enabled\": true }\n  }\n}\n",
+                )
+                .expect("seed built-in providers enabled");
+            }
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_shaman"));
             command
                 .arg("__server")
@@ -711,6 +721,8 @@ pub mod process {
                 .arg(self.state.state_dir())
                 .arg("--data-dir")
                 .arg(self.data.path())
+                .arg("--config-dir")
+                .arg(&config_dir)
                 .arg("--channel")
                 .arg(&self.channel)
                 .envs(self.state.isolated_environment())

@@ -66,7 +66,7 @@ async fn a_terminal_result_records_claudes_usage_and_reported_cost_on_the_turn()
     let claude = conversation_fixture(REPORTED_USAGE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-reported-usage").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -117,7 +117,7 @@ async fn a_terminal_result_without_cost_records_tokens_without_fabricating_zero_
     let claude = conversation_fixture(USAGE_WITHOUT_COST);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-usage-without-cost").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -165,7 +165,7 @@ async fn a_terminal_result_reporting_zero_cost_keeps_it_distinct_from_unknown() 
     let claude = conversation_fixture(USAGE_WITH_ZERO_COST);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-usage-with-zero-cost")
             .expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
@@ -206,7 +206,7 @@ async fn a_prompt_streams_a_claude_message_into_the_transcript_and_settles_the_t
     let claude = conversation_fixture(STREAMED_MESSAGE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-streaming-turn").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -321,7 +321,7 @@ async fn a_turn_under_a_chosen_selection_spawns_the_child_with_its_model_and_eff
     let claude = conversation_fixture(STREAMED_MESSAGE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-chosen-selection").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -381,7 +381,7 @@ async fn a_failed_result_settles_the_turn_as_failed_with_the_clis_own_reason() {
     let claude = conversation_fixture(FAILED_TURN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-failed-result").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -441,7 +441,7 @@ async fn an_errored_success_result_settles_the_turn_as_failed_with_its_text() {
     let claude = conversation_fixture(ERRORED_SUCCESS);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-errored-success").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -507,7 +507,7 @@ async fn a_second_prompt_runs_its_turn_on_the_same_long_lived_child() {
     let claude = conversation_fixture(TWO_TURNS);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-second-turn").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -592,7 +592,7 @@ async fn deleting_the_session_terminates_the_child_and_shutdown_stays_clean() {
     let claude = conversation_fixture(STREAMED_MESSAGE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-session-shutdown").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -647,7 +647,7 @@ async fn a_child_crash_mid_turn_fails_the_turn_and_keeps_what_streamed() {
     let claude = conversation_fixture(CRASH_MID_TURN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-crash-mid-turn").expect("configure server"),
         Arc::new(ClaudeRuntime::new(claude.executable())),
     )
@@ -715,7 +715,7 @@ async fn a_prompt_to_a_session_whose_discovery_fails_settles_its_turn_as_failed(
     let runtime = ClaudeRuntime::new(claude.executable())
         .with_control_request_timeout(tokio::time::Duration::from_millis(100))
         .with_process_exit_grace(tokio::time::Duration::from_millis(50));
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "claude-startup-discovery-failure")
             .expect("configure server"),
         Arc::new(runtime),
@@ -770,7 +770,7 @@ async fn managed_worktree_native_claude_starts_at_prepared_root() {
     ));
     let state = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state.path(), "prepared-claude").unwrap(),
         Arc::new(ClaudeRuntime::new(claude.executable())),
         // This scripted harness answers no Errand, and what the Worktree is

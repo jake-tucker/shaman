@@ -440,7 +440,7 @@ async fn spawn_metered(
     codex: &ScriptedCodex,
     pricing: &Arc<PricingSource>,
 ) -> server::RunningServer {
-    server::spawn_with_provider(
+    crate::support::enabled_server::spawn_with_provider(
         config.clone(),
         Arc::new(CodexRuntime::new(codex.executable()).with_pricing_source(pricing.clone())),
     )

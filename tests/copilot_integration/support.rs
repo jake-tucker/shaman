@@ -15,7 +15,7 @@ use shaman::{
         ProviderModelCatalog, SessionId, SessionSnapshot, TranscriptItem, TurnId, TurnStatus,
     },
     provider::CopilotRuntime,
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use tokio::time::timeout;
 
@@ -748,17 +748,19 @@ impl LiveTurn {
         let workspace = tempfile::tempdir().expect("create valid Workspace");
         let config_dir = document.map(|document| {
             let directory = tempfile::tempdir().expect("create isolated config directory");
-            std::fs::write(directory.path().join("shaman.jsonc"), document)
-                .expect("write Config Document");
+            crate::support::write_config_enabling(directory.path(), document, "copilot");
             directory
         });
         let mut config = ServerConfig::new(state_dir.path(), name).expect("configure server");
         if let Some(directory) = &config_dir {
             config = config.with_config_dir(directory.path());
         }
-        let server = server::spawn_with_provider(config, std::sync::Arc::new(runtime))
-            .await
-            .expect("spawn server");
+        let server = crate::support::enabled_server::spawn_with_provider(
+            config,
+            std::sync::Arc::new(runtime),
+        )
+        .await
+        .expect("spawn server");
         let client = connect(state_dir.path(), name).await;
         let created = client
             .create_session(CreateSessionRequest {
@@ -886,7 +888,7 @@ async fn open_session(
     workspace: tempfile::TempDir,
 ) -> Opened {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), name).expect("configure server"),
         std::sync::Arc::new(runtime),
     )
@@ -927,7 +929,7 @@ pub async fn hosting(
     name: &'static str,
     state_dir: &std::path::Path,
 ) -> (RunningServer, ManagedClient) {
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir, name).expect("configure server"),
         std::sync::Arc::new(CopilotRuntime::new(copilot.executable())),
     )

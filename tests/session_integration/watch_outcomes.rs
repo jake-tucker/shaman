@@ -18,7 +18,7 @@ use shaman::{
         ProviderEvent, ProviderEventAttribution, ProviderSubagentId, ProviderSubagentStatus,
         ProviderWatchId, ProviderWatchOutcome,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -713,7 +713,7 @@ async fn a_watch_outcome_is_stored_with_the_sessions_history_and_survives_a_rest
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
     let restarted = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             runtime,
         ),

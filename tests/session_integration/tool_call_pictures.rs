@@ -25,7 +25,7 @@ use shaman::{
         ProviderActivityId, ProviderEvent, ProviderEventAttribution, ProviderSubagentId,
         ProviderToolCallStatus, ToolCallPictures,
     },
-    server::{self, ServerClock, ServerConfig, ServerTimings},
+    server::{ServerClock, ServerConfig, ServerTimings},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::time::timeout;
@@ -199,7 +199,7 @@ async fn a_tool_calls_pictures_are_kept_before_its_completion_is_published_and_g
 
     // Kept with the Session across a restart, and gone with it.
     let (clock, hand_again) = ServerClock::manual();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "tool-call-pictures-test").expect("configure server"),
         Arc::new(FailingProviderRuntime),
         ServerTimings::default()
@@ -321,7 +321,7 @@ async fn a_native_subagents_tool_call_keeps_its_pictures_in_the_subagents_own_se
     let (clock, hand_again) = ServerClock::manual();
     drop(hand);
     hand_again.advance(HOUR + Duration::from_secs(60));
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), "tool-call-pictures-subagent-test")
             .expect("configure server"),
         Arc::new(FailingProviderRuntime),

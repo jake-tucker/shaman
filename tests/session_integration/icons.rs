@@ -17,7 +17,7 @@ use shaman::{
         SessionChange, SessionError, SessionErrorCode, SessionId, SessionTitleChanged,
         SetSessionIconRequest,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -247,7 +247,7 @@ async fn a_chosen_icon_stands_against_a_later_derivation() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "icon-precedence-test").expect("configure server"),
         runtime,
     )

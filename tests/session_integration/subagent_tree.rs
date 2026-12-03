@@ -30,7 +30,7 @@ use shaman::{
         ProviderEvent, ProviderEventAttribution, ProviderSubagentId, ProviderSubagentStatus,
         ProviderWatchId, ProviderWatchOutcome,
     },
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
 };
 use tokio::time::{Duration, timeout};
 
@@ -506,7 +506,7 @@ async fn a_derived_title_retitles_the_top_level_entry() {
         shaman::protocol::ProviderId::new("controlled"),
         vec![hosted_model("controlled", "controlled-default")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "subagent-tree-title-test").expect("configure server"),
         runtime,
     )
@@ -921,9 +921,10 @@ async fn a_restart_restores_the_tree_and_its_entries() {
     fixture.server.shutdown().await.expect("shut down server");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("respawn server");
     // Asked through the deepest Subagent first, before anything else has
     // read the tree back from storage.
     let (after, _updates) = open_tree(restarted.descriptor(), deepest).await;
@@ -1928,7 +1929,7 @@ async fn a_subagent_settled_without_shaman_learning_when_its_work_ended_leaves_i
     }
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("respawn server");
     let (tree, _updates) = open_tree(restarted.descriptor(), fixture.session_id).await;

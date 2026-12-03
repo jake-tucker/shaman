@@ -18,7 +18,7 @@ use shaman::{
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
     },
     provider::ClaudeRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::Duration;
 
@@ -229,7 +229,7 @@ async fn claude_models_are_listed_beside_another_hosted_provider() {
         }],
     );
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state_dir.path(), "claude-side-by-side").expect("configure server"),
         vec![other, Arc::new(ClaudeRuntime::new(claude.executable()))],
     )

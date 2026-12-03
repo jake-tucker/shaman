@@ -440,7 +440,7 @@ async fn unreadable_child_hydration_refreshes_root_usage_and_keeps_parent_owned_
         .bind::<diesel::sql_types::Text, _>(child_id.to_string()).execute(&mut database).unwrap();
     drop(database);
     let (runtime, _provider) = ControlledProvider::new();
-    let server = shaman::server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let initial = listing(server.descriptor()).await;

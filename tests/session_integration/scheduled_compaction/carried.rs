@@ -23,7 +23,7 @@ use shaman::{
         Cost, PromptDelivery, SessionId, SessionSnapshot, SessionTimestamp, TurnStatus, Usage,
     },
     provider::{CacheLifetime, MeteredCost, ProviderEvent, ProviderResumeState},
-    server::{self, ManualClock, RunningServer, ServerClock, ServerConfig, ServerTimings},
+    server::{ManualClock, RunningServer, ServerClock, ServerConfig, ServerTimings},
 };
 use tokio::time::timeout;
 
@@ -298,7 +298,7 @@ impl Stopped {
         runtime.declare_cache_lifetime(CacheLifetime::Assumed(LIFETIME));
         runtime.price_cache(self.model, RATES);
         prepare(&runtime);
-        let server = server::spawn_with_provider_and_timings(
+        let server = crate::support::enabled_server::spawn_with_provider_and_timings(
             ServerConfig::new(state, channel)
                 .expect("configure server")
                 .with_config_dir(self.config.path()),

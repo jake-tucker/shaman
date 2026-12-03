@@ -10,7 +10,7 @@ use shaman::{
         SessionErrorCode, SessionId, TurnStatus, UpdateAgentSelectionRequest,
     },
     provider::{ContextBreakdownReport, ProviderEvent, ProviderSubagentId},
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::task::JoinHandle;
 
@@ -36,9 +36,13 @@ async fn restart_server(
 ) -> (RunningServer, ControlledProvider) {
     let (runtime, provider) = ControlledProvider::new();
     let config = ServerConfig::new(state_dir, channel).expect("configure restarted server");
-    let server = server::spawn_with_provider_and_timings(config, runtime, ServerTimings::default())
-        .await
-        .expect("spawn restarted server");
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        runtime,
+        ServerTimings::default(),
+    )
+    .await
+    .expect("spawn restarted server");
     (server, provider)
 }
 

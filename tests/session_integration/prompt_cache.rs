@@ -354,10 +354,12 @@ async fn the_moment_survives_a_restart_and_its_penalty_is_forecast_again_never_s
     // before the restart.
     let (unpriced, _provider) = ControlledProvider::new();
     unpriced.declare_cache_lifetime(CacheLifetime::Reported);
-    let restarted =
-        server::spawn_with_provider(ServerConfig::new(state.path(), channel).unwrap(), unpriced)
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).unwrap(),
+        unpriced,
+    )
+    .await
+    .unwrap();
     let restored = read_session(restarted.descriptor(), id)
         .await
         .session
@@ -377,10 +379,12 @@ async fn the_moment_survives_a_restart_and_its_penalty_is_forecast_again_never_s
     let (priced, mut provider) = ControlledProvider::new();
     priced.declare_cache_lifetime(CacheLifetime::Reported);
     priced.price_cache(model.clone(), RATES);
-    let restarted =
-        server::spawn_with_provider(ServerConfig::new(state.path(), channel).unwrap(), priced)
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).unwrap(),
+        priced,
+    )
+    .await
+    .unwrap();
     let client = crate::support::loopback_client();
     read_session_until(
         &client,
@@ -792,10 +796,12 @@ async fn a_turn_left_open_by_a_stop_or_failed_before_it_began_leaves_the_moment_
     // The restart settles the Turn the stop left open.
     let (runtime, mut provider) = ControlledProvider::new();
     runtime.declare_cache_lifetime(CacheLifetime::Reported);
-    let restarted =
-        server::spawn_with_provider(ServerConfig::new(state.path(), channel).unwrap(), runtime)
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
     let client = crate::support::loopback_client();
     let restored = read_session_until(
         &client,
@@ -866,7 +872,7 @@ async fn prices_a_provider_comes_to_know_after_a_restart_are_forecast_without_a_
     // none until its harness has run.
     let (runtime, _provider) = ControlledProvider::new();
     runtime.declare_cache_lifetime(CacheLifetime::Reported);
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel).unwrap(),
         runtime.clone(),
     )
@@ -1202,10 +1208,12 @@ async fn a_session_not_read_in_is_left_alone_at_start_and_forecast_when_read_in(
     let (runtime, _provider) = ControlledProvider::new();
     runtime.declare_cache_lifetime(CacheLifetime::Reported);
     runtime.price_cache(model.clone(), RATES);
-    let restarted =
-        server::spawn_with_provider(ServerConfig::new(state.path(), channel).unwrap(), runtime)
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
     // A catalog change asks again for whatever found no prices; a Session
     // not read in is no part of it.
     crate::session_integration::support::refresh_catalog(restarted.descriptor()).await;
@@ -1604,7 +1612,7 @@ async fn a_request_that_wrote_nothing_keeps_the_lifetime_last_observed_and_resta
     runtime.declare_cache_lifetime(CacheLifetime::Inferred {
         unobserved: ASSUMED,
     });
-    let restarted = server::spawn_with_provider_and_timings(
+    let restarted = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state.path(), channel).unwrap(),
         runtime,
         ServerTimings::default().with_clock(clock.clone()),
@@ -1881,7 +1889,7 @@ async fn a_turn_a_stop_left_open_is_settled_by_the_providers_declaration() {
     runtime.declare_cache_lifetime(CacheLifetime::Inferred {
         unobserved: ASSUMED,
     });
-    let restarted = server::spawn_with_provider_and_timings(
+    let restarted = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state.path(), channel).unwrap(),
         runtime,
         ServerTimings::default().with_clock(clock),

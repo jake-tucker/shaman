@@ -19,7 +19,7 @@ use shaman::{
         SessionSnapshot, TranscriptItem, TurnStatus,
     },
     provider::CopilotRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 /// A Turn that reasons, runs a command, reads a file, and answers. The shell Tool is reported the
@@ -170,7 +170,7 @@ async fn worked_session(
     let copilot = conversation_fixture(timeline);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), name).expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )

@@ -18,7 +18,7 @@ use shaman::{
         ProviderId,
     },
     provider::ProviderEvent,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -126,7 +126,7 @@ async fn derivation_on_the_first_session_lands_the_catalog_change_and_the_listin
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-first-session")
             .expect("configure server"),
         runtime,
@@ -177,7 +177,7 @@ async fn no_errand_is_asked_once_the_workspace_carries_an_icon_and_a_description
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-second-session")
             .expect("configure server"),
         runtime,
@@ -224,7 +224,7 @@ async fn a_failed_workspace_errand_is_retried_by_the_next_session_created_there(
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-retry").expect("configure server"),
         runtime,
     )
@@ -277,7 +277,7 @@ async fn the_prompt_carries_the_readme_of_a_workspace_with_a_known_main_root() {
         &["-c", "commit.gpgsign=false", "commit", "-m", "add README"],
     );
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-readme").expect("configure server"),
         runtime,
     )
@@ -307,7 +307,7 @@ async fn the_prompt_carries_only_the_name_for_a_workspace_with_no_repository() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-no-readme").expect("configure server"),
         runtime,
     )
@@ -347,7 +347,7 @@ async fn derivation_turned_off_asks_for_neither_errand() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let config_dir = config_root_pinning(&DerivationErrand::Off);
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-off")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
@@ -376,7 +376,7 @@ async fn derivation_turned_off_asks_for_neither_errand() {
 async fn the_sidekick_workspace_wears_its_own_icon_and_asks_for_no_workspace_errand() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-sidekick").expect("configure server"),
         runtime,
     )
@@ -425,7 +425,7 @@ async fn the_sidekick_workspace_wears_its_own_icon_and_asks_for_no_workspace_err
 async fn the_sidekick_workspace_goes_by_sidekick_for_clients_and_by_its_directory_for_agents() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let (runtime, _provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-sidekick-name").expect("configure server"),
         runtime,
     )
@@ -477,7 +477,7 @@ async fn a_derived_workspace_icon_outlives_a_restart() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = workspace_icon_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-restart").expect("configure server"),
         runtime,
     )
@@ -500,7 +500,7 @@ async fn a_derived_workspace_icon_outlives_a_restart() {
     server.shutdown().await.expect("shut down server");
 
     let (runtime, mut provider) = workspace_icon_provider();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "workspace-icon-restart").expect("reconfigure server"),
         runtime,
     )

@@ -17,7 +17,7 @@ use shaman::{
         MODEL_CATALOG_EVENT, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
         ProviderCatalogStatus, ProviderId, RuntimeDescriptor, SETTINGS_SNAPSHOT_EVENT,
     },
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use tokio::time::timeout;
 
@@ -39,7 +39,7 @@ fn provider(models: Vec<ModelDescriptor>) -> (Arc<ControlledProviderRuntime>, Co
 }
 
 async fn spawn(config: ServerConfig, runtime: Arc<ControlledProviderRuntime>) -> RunningServer {
-    server::spawn_with_provider(config, runtime)
+    crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("spawn server")
 }

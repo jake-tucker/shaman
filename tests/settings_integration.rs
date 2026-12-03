@@ -3316,32 +3316,34 @@ async fn an_unauthenticated_mutation_never_reaches_the_config_document() {
 /// a JSON boolean being first-class: pinned, reset, and diagnosed as `true` or
 /// `false` rather than as quoted strings.
 #[tokio::test]
-async fn a_provider_pinned_off_round_trips_and_the_rest_default_to_enabled() {
+async fn a_provider_pinned_on_round_trips_and_the_rest_default_to_disabled() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     std::fs::write(
         config_dir.path().join("shaman.jsonc"),
         r#"{
-            // I only ever work with Codex.
+            // I only ever work with Copilot.
             "provider": {
-                "copilot": { "enabled": false },
+                "copilot": { "enabled": true },
             },
         }"#,
     )
     .expect("write config document");
     let server = server::spawn(
-        ServerConfig::new(state_dir.path(), "settings-provider-off")
+        ServerConfig::new(state_dir.path(), "settings-provider-on-default-off")
             .expect("configure server")
             .with_config_dir(config_dir.path()),
     )
     .await
     .expect("spawn server");
 
-    let snapshot = attach(state_dir.path(), "settings-provider-off").await.1;
-    assert!(!snapshot.settings.provider.copilot.enabled);
+    let snapshot = attach(state_dir.path(), "settings-provider-on-default-off")
+        .await
+        .1;
+    assert!(snapshot.settings.provider.copilot.enabled);
     assert!(
-        snapshot.settings.provider.codex.enabled && snapshot.settings.provider.claude.enabled,
-        "a provider with no pin is enabled, so a fresh install works without finding the setting"
+        !snapshot.settings.provider.codex.enabled && !snapshot.settings.provider.claude.enabled,
+        "a built-in provider with no pin defaults to disabled"
     );
     assert_eq!(snapshot.pinned_keys(), ["provider.copilot.enabled"]);
     assert_eq!(snapshot.diagnostics, []);
@@ -3350,7 +3352,7 @@ async fn a_provider_pinned_off_round_trips_and_the_rest_default_to_enabled() {
 }
 
 #[tokio::test]
-async fn turning_a_provider_off_and_resetting_it_leaves_the_rest_of_the_document_alone() {
+async fn turning_a_provider_on_and_resetting_it_leaves_the_rest_of_the_document_alone() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     std::fs::write(config_dir.path().join("shaman.jsonc"), HAND_WRITTEN)
@@ -3364,15 +3366,15 @@ async fn turning_a_provider_off_and_resetting_it_leaves_the_rest_of_the_document
     .expect("spawn server");
     let (client, _) = attach(state_dir.path(), "settings-provider-toggle").await;
 
-    let disabled = client
-        .mutate_setting(SettingMutation::ProviderClaudeEnabled { value: Some(false) })
+    let enabled = client
+        .mutate_setting(SettingMutation::ProviderClaudeEnabled { value: Some(true) })
         .await
-        .expect("turn the provider off");
-    assert!(!disabled.settings.provider.claude.enabled);
-    assert!(disabled.pinned.contains_key("provider.claude.enabled"));
+        .expect("turn the provider on");
+    assert!(enabled.settings.provider.claude.enabled);
+    assert!(enabled.pinned.contains_key("provider.claude.enabled"));
     let document = config_document(config_dir.path());
     assert!(
-        document.contains("\"enabled\": false"),
+        document.contains("\"enabled\": true"),
         "the pin is a real JSON boolean rather than a quoted string: {document:?}"
     );
     assert!(
@@ -3389,8 +3391,8 @@ async fn turning_a_provider_off_and_resetting_it_leaves_the_rest_of_the_document
         .await
         .expect("undo the choice");
     assert!(
-        reset.settings.provider.claude.enabled,
-        "removing the pin lets the built-in default resume"
+        !reset.settings.provider.claude.enabled,
+        "removing the pin lets the built-in disabled default resume"
     );
     assert_eq!(
         config_document(config_dir.path()),
@@ -3443,8 +3445,8 @@ async fn a_mistyped_enablement_is_diagnosed_with_unquoted_booleans_and_ignored_a
         config_dir.path().join("shaman.jsonc"),
         r#"{
             "provider": {
-                "codex": { "enabled": "no" },
-                "copilot": { "enabled": false },
+                "codex": { "enabled": "yes" },
+                "copilot": { "enabled": true },
                 "gemini": { "enabled": false },
                 "Gemini CLI": { "enabled": false }
             }
@@ -3463,11 +3465,11 @@ async fn a_mistyped_enablement_is_diagnosed_with_unquoted_booleans_and_ignored_a
         .await
         .1;
     assert!(
-        snapshot.settings.provider.codex.enabled,
-        "the mistyped setting keeps its built-in default"
+        !snapshot.settings.provider.codex.enabled,
+        "the mistyped setting keeps its built-in disabled default"
     );
     assert!(
-        !snapshot.settings.provider.copilot.enabled,
+        snapshot.settings.provider.copilot.enabled,
         "one mistake does not void the rest of the document"
     );
     assert_eq!(

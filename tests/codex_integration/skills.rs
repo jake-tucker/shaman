@@ -20,7 +20,7 @@ use shaman::{
         SkillDescriptor, SkillInvocation, TextSpan, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -171,7 +171,7 @@ async fn codex_skill_changes_force_refresh_server_authority() {
         &CHANGING_SKILL_CODEX.replace("$SKILL_WORKSPACE", &workspace_json),
     );
     let channel = "codex-skill-change-test";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -257,7 +257,7 @@ async fn codex_delivers_ordered_distinct_skills_with_visible_skill_only_transcri
     let workspace_json = serde_json::to_string(&canonical_workspace).expect("encode Workspace");
     let fixture =
         ScriptedCodex::new_multiprocess(&SKILL_CODEX.replace("$SKILL_WORKSPACE", &workspace_json));
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-skill-test").expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -410,7 +410,7 @@ async fn codex_preserves_skill_bindings_through_queue_and_steer_delivery() {
         ACCEPT_SKILL_STEER,
     ));
     let channel = "codex-skill-queue-steer-test";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -629,7 +629,7 @@ async fn codex_receives_attachments_as_data_url_images_after_the_text_on_start_a
         ACCEPT_SKILL_STEER,
     ));
     let channel = "codex-attachment-delivery-test";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )
@@ -803,7 +803,7 @@ async fn codex_does_not_retry_rejected_structured_skills_as_plain_text() {
         UNEXPECTED_SKILL_STEER,
     ));
     let channel = "codex-skill-rejection-test";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )

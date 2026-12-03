@@ -19,7 +19,7 @@ use shaman::{
         TurnId, TurnStatus,
     },
     provider::{ProviderEvent, ProviderSkillInvocation},
-    server::{self, AgentOutput, ServerConfig},
+    server::{AgentOutput, ServerConfig},
 };
 use tokio::time::{Duration, timeout};
 
@@ -786,7 +786,7 @@ async fn pending_prompt_mutations_and_interruption_converge_across_clients() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "prompt-mutation-test").expect("configure server"),
         runtime,
     )

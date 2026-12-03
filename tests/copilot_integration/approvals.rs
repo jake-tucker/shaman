@@ -873,7 +873,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
         protocol::{
             ApprovalPostureApplication, ExecutionDirectory, SessionApprovalPosture, SettingMutation,
         },
-        server::{self, ServerConfig},
+        server::ServerConfig,
     };
     use std::sync::Arc;
 
@@ -894,7 +894,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "copilot-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -950,7 +950,7 @@ async fn beginning_a_copilot_session_under_allow_all_approves_from_first_turn_an
         .unwrap();
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "copilot-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1486,7 +1486,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
     use crate::copilot_integration::support::{connect, resume_session_arm, skills_reload_arm};
     use shaman::{
         protocol::{ExecutionDirectory, SettingMutation},
-        server::{self, ServerConfig},
+        server::ServerConfig,
     };
     use std::sync::Arc;
 
@@ -1526,7 +1526,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
     let config = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
 
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "copilot-write-approval-restart")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1584,7 +1584,7 @@ async fn kept_write_approval_is_not_stored_and_asks_again_after_restart() {
     server.shutdown().await.unwrap();
 
     // Restart the Server: the resumed Copilot session starts fresh with no kept write approval.
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "copilot-write-approval-restart")
             .unwrap()
             .with_config_dir(config.path()),

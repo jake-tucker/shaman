@@ -17,7 +17,7 @@ use shaman::{
         TurnStatus, Usage,
     },
     provider::CopilotRuntime,
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 
 /// One agent Message and the loop going idle — enough for a Turn to settle either side of a
@@ -156,9 +156,12 @@ impl RestartedSession {
 }
 
 async fn spawn(config: ServerConfig, copilot: &ScriptedCopilot) -> RunningServer {
-    server::spawn_with_provider(config, Arc::new(CopilotRuntime::new(copilot.executable())))
-        .await
-        .expect("spawn server")
+    crate::support::enabled_server::spawn_with_provider(
+        config,
+        Arc::new(CopilotRuntime::new(copilot.executable())),
+    )
+    .await
+    .expect("spawn server")
 }
 
 fn client_config(state_dir: &Path, data_dir: &Path, channel: &str) -> ManagedClientConfig {

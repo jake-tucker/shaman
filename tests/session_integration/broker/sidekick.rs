@@ -227,7 +227,7 @@ async fn host_claude_with_data(
 ) -> (RunningServer, ControlledProvider) {
     let (runtime, claude) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
             .with_data_dir(data_dir),
@@ -279,7 +279,7 @@ async fn the_sidekick_workspace_is_made_on_first_use_beside_each_channels_own_da
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
     let (development_runtime, _development) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let release = server::spawn_with_provider(
+    let release = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "release")
             .expect("configure the release server")
             .with_data_dir(data_dir.path()),
@@ -287,7 +287,7 @@ async fn the_sidekick_workspace_is_made_on_first_use_beside_each_channels_own_da
     )
     .await
     .expect("spawn the release server");
-    let development = server::spawn_with_provider(
+    let development = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "sidekick-development")
             .expect("configure the development server")
             .with_data_dir(data_dir.path()),
@@ -822,7 +822,7 @@ async fn list_sessions_settles_a_session_left_alone_as_the_sidebar_does() {
     let (clock, hand) = ServerClock::manual();
     let (runtime, mut claude) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let server = server::spawn_with_providers_and_timings(
+    let server = crate::support::enabled_server::spawn_with_providers_and_timings(
         ServerConfig::new(state_dir.path(), "sidekick-listing-auto-settle")
             .expect("configure server"),
         vec![runtime],

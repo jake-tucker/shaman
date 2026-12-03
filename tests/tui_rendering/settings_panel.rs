@@ -23,9 +23,9 @@ use shaman::{
     protocol::{
         AfterWorktreeCreation, AgentSelection, AppearanceMode, AppearanceSettings, AsideSettings,
         AsideVisibility, AutoReclaim, AutoSettle, BrokerSettings, ChildDirectory, CodexSettings,
-        CopilotSettings, DerivationErrand, DerivationSettings, DirectoryListing,
-        DirectorySourceControl, EffectiveSettings, FoldPosture, ModelAvailability, ModelCatalog,
-        ModelId, ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
+        DerivationErrand, DerivationSettings, DirectoryListing, DirectorySourceControl,
+        EffectiveSettings, FoldPosture, ModelAvailability, ModelCatalog, ModelId,
+        ModelOptionChoice, ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId,
         ModelOptionKind, ModelOptionRole, ModelOptionSelection, ModelOptionValue, Outlook,
         ProviderCatalogStatus, ProviderId, ProviderModelCatalog, ProviderSettings,
         ProviderUnavailability, ReasoningSummaryDetail, ReasoningVisibility, SessionContentWidth,
@@ -83,34 +83,30 @@ fn opening_at(posture: FoldPosture) -> EffectiveSettings {
     }
 }
 
-/// Effective settings whose only departure from the built-in defaults is that
-/// the reader turned Copilot off.
+/// Effective settings with all three built-in Native Providers enabled, for
+/// Providers-tab tests that exercise live availability reads, fixes, and
+/// toggling providers off.
+fn with_all_providers_enabled() -> EffectiveSettings {
+    let mut settings = EffectiveSettings::default();
+    settings.provider.codex.enabled = true;
+    settings.provider.copilot.enabled = true;
+    settings.provider.claude.enabled = true;
+    settings
+}
+
+/// Effective settings with Copilot off and the other built-in Providers on.
 fn without_copilot() -> EffectiveSettings {
-    EffectiveSettings {
-        provider: ProviderSettings {
-            copilot: CopilotSettings {
-                enabled: false,
-                ..CopilotSettings::default()
-            },
-            ..ProviderSettings::default()
-        },
-        ..EffectiveSettings::default()
-    }
+    let mut settings = with_all_providers_enabled();
+    settings.provider.copilot.enabled = false;
+    settings
 }
 
 /// Effective settings in which the reader turned Codex off, leaving the
 /// Provider that carries further Settings the one that is disabled.
 fn without_codex() -> EffectiveSettings {
-    EffectiveSettings {
-        provider: ProviderSettings {
-            codex: CodexSettings {
-                enabled: false,
-                ..CodexSettings::default()
-            },
-            ..ProviderSettings::default()
-        },
-        ..EffectiveSettings::default()
-    }
+    let mut settings = with_all_providers_enabled();
+    settings.provider.codex.enabled = false;
+    settings
 }
 
 fn with_content_width(content_width: SessionContentWidth) -> EffectiveSettings {
@@ -1978,7 +1974,7 @@ fn clicking_a_row_selects_it_without_changing_a_value() {
 #[test]
 fn clicking_a_provider_row_neither_toggles_it_nor_steps_into_it() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     open_providers_tab(&mut application);
 
     assert_eq!(
@@ -2177,7 +2173,7 @@ fn the_providers_tab_prefixes_each_provider_with_its_icon_when_enabled() {
 #[test]
 fn space_on_a_provider_row_toggles_that_providers_enablement() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     open_providers_tab(&mut application);
     focus_setting(&mut application, "provider.codex.enabled");
 
@@ -2208,7 +2204,7 @@ fn space_on_a_provider_row_toggles_that_providers_enablement() {
                         },
                         ..ProviderSettings::default()
                     },
-                    ..EffectiveSettings::default()
+                    ..with_all_providers_enabled()
                 },
                 &["provider.codex.enabled"],
             ),
@@ -2305,7 +2301,7 @@ fn entering_the_providers_tab_reads_availability_every_time() {
 #[test]
 fn an_unavailable_provider_names_its_reason_and_the_headline_carries_it_and_its_fix() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
 
     deliver_catalog(
@@ -2349,7 +2345,7 @@ fn a_providers_fix_is_given_whole_beneath_the_headline_rather_than_on_its_row() 
     const INSTALL_PAGE: &str =
         "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli";
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     deliver_catalog(
         &mut application,
@@ -2403,7 +2399,7 @@ fn the_fix_beneath_the_headline_copies_as_one_unbroken_line() {
     const INSTALL_PAGE: &str =
         "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli";
     let workspace = workspace_dir();
-    let mut settings = EffectiveSettings::default();
+    let mut settings = with_all_providers_enabled();
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     let mut application = client_showing(workspace.path(), settings, &[]);
     let request = read_providers_tab(&mut application);
@@ -2451,7 +2447,7 @@ fn a_panel_too_small_for_the_whole_fix_keeps_its_end_in_view() {
     const INSTALL_PAGE: &str =
         "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli";
     let workspace = workspace_dir();
-    let mut settings = EffectiveSettings::default();
+    let mut settings = with_all_providers_enabled();
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     let mut application = client_showing(workspace.path(), settings, &[]);
     let request = read_providers_tab(&mut application);
@@ -2497,7 +2493,7 @@ fn a_panel_too_small_for_the_whole_fix_keeps_its_end_in_view() {
 #[test]
 fn a_provider_compatibility_warning_is_shown_without_disabling_the_provider() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     let message = "Codex CLI 0.149.0 may have compatibility issues; update to \
                    Codex CLI 0.150.1 or newer";
@@ -2538,7 +2534,7 @@ fn a_provider_compatibility_warning_is_shown_without_disabling_the_provider() {
 #[test]
 fn a_failed_read_says_error_while_a_serving_catalog_says_nothing() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
 
     deliver_catalog(
@@ -2588,7 +2584,7 @@ fn a_failed_read_says_error_while_a_serving_catalog_says_nothing() {
 #[test]
 fn a_provider_shows_a_spinner_while_its_availability_is_being_read() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
 
     let reading = rendered_application_rows(&application);
@@ -2710,7 +2706,7 @@ fn a_listing_that_never_came_back_leaves_every_asked_about_provider_in_error() {
 #[test]
 fn an_answer_to_a_superseded_read_settles_nothing() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let abandoned = read_providers_tab(&mut application);
 
     press(&mut application, KeyCode::Left, KeyModifiers::NONE);
@@ -2746,7 +2742,7 @@ fn an_answer_to_a_superseded_read_settles_nothing() {
 #[test]
 fn a_provider_the_answer_passes_over_stops_waiting_and_says_so() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
 
     deliver_catalog(
@@ -2767,7 +2763,7 @@ fn a_provider_the_answer_passes_over_stops_waiting_and_says_so() {
 #[test]
 fn turning_a_provider_off_after_a_read_silences_its_row_and_the_headline() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     deliver_catalog(
         &mut application,
@@ -2824,7 +2820,7 @@ fn back_line(application: &Application, provider: &str) -> Option<String> {
 #[test]
 fn enter_lists_a_providers_own_settings_in_a_narrow_panel_and_esc_steps_back_out() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     open_providers_tab(&mut application);
     focus_setting(&mut application, "provider.codex.enabled");
     assert!(
@@ -3209,20 +3205,10 @@ fn each_provider_row_ends_on_its_condition_in_the_value_column() {
 #[test]
 fn a_wide_panel_accounts_for_the_focused_provider_and_its_own_settings() {
     let workspace = workspace_dir();
-    let mut application = client_showing(
-        workspace.path(),
-        EffectiveSettings {
-            provider: ProviderSettings {
-                codex: CodexSettings {
-                    sandbox_mode: shaman::protocol::CodexSandboxMode::ReadOnly,
-                    ..CodexSettings::default()
-                },
-                ..ProviderSettings::default()
-            },
-            ..EffectiveSettings::default()
-        },
-        &["provider.codex.sandboxMode"],
-    );
+    let mut settings = with_all_providers_enabled();
+    settings.provider.codex.sandbox_mode = shaman::protocol::CodexSandboxMode::ReadOnly;
+    let mut application =
+        client_showing(workspace.path(), settings, &["provider.codex.sandboxMode"]);
     let request = read_providers_tab(&mut application);
     deliver_catalog(
         &mut application,
@@ -4131,7 +4117,7 @@ fn resetting_a_setting_unpins_it_whether_or_not_the_panel_thinks_it_is_pinned() 
 #[test]
 fn an_edit_the_server_refuses_says_so_and_leaves_the_row_where_it_was() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     // The row the refusal is about is also one with something of its own to
     // say, so the complaint has to outrank it.
@@ -5282,7 +5268,7 @@ fn a_wide_panel_leads_its_pane_with_a_providers_condition_and_its_whole_fix() {
     const INSTALL_PAGE: &str =
         "https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli";
     let workspace = workspace_dir();
-    let mut settings = EffectiveSettings::default();
+    let mut settings = with_all_providers_enabled();
     settings.text_selection.copy = shaman::protocol::TextSelectionCopy::Release;
     let mut application = client_showing(workspace.path(), settings, &[]);
     let request = read_providers_tab(&mut application);
@@ -5354,7 +5340,7 @@ fn a_wide_panel_leads_its_pane_with_a_providers_condition_and_its_whole_fix() {
 #[test]
 fn a_refused_edit_leads_the_pane_above_the_providers_own_condition() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     deliver_catalog(
         &mut application,
@@ -5583,7 +5569,7 @@ fn a_numeric_editor_opens_over_a_wide_panel() {
 #[test]
 fn a_click_on_a_providers_own_setting_in_the_pane_takes_the_keys_onto_it() {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     open_providers_tab(&mut application);
 
     let buffer = rendered_application_buffer(&application, WIDE.0, WIDE.1);
@@ -5673,7 +5659,7 @@ fn a_diagnostic_naming_one_of_a_providers_own_settings_leads_its_pane() {
 /// detail follow.
 fn codex_unavailable_in_a_short_terminal() -> (super::support::WorkspaceDir, Application) {
     let workspace = workspace_dir();
-    let mut application = client_showing(workspace.path(), EffectiveSettings::default(), &[]);
+    let mut application = client_showing(workspace.path(), with_all_providers_enabled(), &[]);
     let request = read_providers_tab(&mut application);
     deliver_catalog(
         &mut application,

@@ -122,9 +122,12 @@ impl ProviderSource {
         }
     }
 
-    /// Whether a Provider from this source is enabled where nothing pins it.
+    /// Whether a Provider from this source is enabled where nothing pins it:
+    /// on for ACP Providers explicitly installed from the Registry or defined by
+    /// hand, off for built-in Native Providers and passively auto-detected ACP
+    /// binaries until the user turns them on.
     pub const fn enabled_by_default(self) -> bool {
-        !matches!(self, Self::AutoDetected)
+        matches!(self, Self::Manual | Self::Registry)
     }
 }
 
@@ -605,8 +608,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_provider_shaman_merely_found_is_off_by_default() {
-        assert!(ProviderSource::Native.enabled_by_default());
+    fn native_and_auto_detected_providers_are_off_by_default() {
+        assert!(!ProviderSource::Native.enabled_by_default());
         assert!(ProviderSource::Manual.enabled_by_default());
         assert!(ProviderSource::Registry.enabled_by_default());
         assert!(!ProviderSource::AutoDetected.enabled_by_default());

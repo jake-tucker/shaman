@@ -104,7 +104,7 @@ async fn questionnaire_answer_crosses_the_public_client_and_is_readable_in_durab
     );
     drop(client);
     live.server.shutdown().await.unwrap();
-    let server = shaman::server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         shaman::server::ServerConfig::new(directory.path(), "questionnaire-answer").unwrap(),
         live.runtime,
     )
@@ -1197,14 +1197,14 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
             AdmitPromptRequest, AgentId, AgentIdentity, CreateSessionRequest, InitialPrompt,
             PromptDelivery, PromptId,
         },
-        server::{self, ServerConfig},
+        server::ServerConfig,
     };
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let channel = "questionnaire-restoration";
     let config = ServerConfig::new(directory.path(), channel).unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), runtime)
+    let original = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let client = std::sync::Arc::new(
@@ -1299,7 +1299,9 @@ async fn restart_requires_a_genuinely_reissued_live_request_and_does_not_revive_
             .unwrap();
     }
     let (runtime, mut provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, runtime).await.unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let client =
         ManagedClient::connect(ManagedClientConfig::new(directory.path(), channel).unwrap())
             .await
@@ -1461,7 +1463,7 @@ async fn secret_questionnaire_answer_is_private_in_client_updates_and_persisted_
     drop(observer);
     drop(client);
     live.server.shutdown().await.unwrap();
-    let server = shaman::server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         shaman::server::ServerConfig::new(directory.path(), channel).unwrap(),
         live.runtime,
     )

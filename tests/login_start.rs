@@ -849,6 +849,12 @@ async fn a_server_started_by_its_registration_finds_the_providers_a_shells_does(
             )
             .await
             .expect("attach a client");
+            client
+                .mutate_setting(shaman::protocol::SettingMutation::ProviderClaudeEnabled {
+                    value: Some(true),
+                })
+                .await
+                .expect("enable Claude so the Server probes its CLI");
             let catalog = client.refresh_models().await.expect("read the catalog");
             catalog
                 .providers

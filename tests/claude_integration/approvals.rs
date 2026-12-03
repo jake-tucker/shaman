@@ -1857,7 +1857,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
             ApprovalPostureApplication, CreateSessionRequest, ExecutionDirectory,
             SessionApprovalPosture, SettingMutation,
         },
-        server::{self, ServerConfig},
+        server::ServerConfig,
     };
     use std::sync::Arc;
 
@@ -1877,7 +1877,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
     let state = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "claude-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1934,7 +1934,7 @@ async fn beginning_a_claude_session_under_a_posture_launches_with_it_and_survive
         .unwrap();
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "claude-begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),

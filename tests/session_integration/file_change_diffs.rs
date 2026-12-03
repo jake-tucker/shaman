@@ -15,7 +15,7 @@ use shaman::{
         ProviderActivityId, ProviderEvent, ProviderFileChangeStatus, ReportedDiffBody,
         ReportedFileDiff,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 const NATIVE: &str = "native-file-change";
@@ -427,7 +427,7 @@ async fn diffs_are_stored_with_their_session_and_deleted_with_it() {
     assert_eq!(stored_diffs(state.path(), channel, session_id), 1);
 
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel).expect("configure server"),
         runtime,
     )
@@ -532,7 +532,7 @@ async fn diffs_replaced_after_storage_took_the_proposal_are_read_back_replaced()
     );
 
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel).expect("configure server"),
         runtime,
     )

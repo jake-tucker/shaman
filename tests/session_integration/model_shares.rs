@@ -27,7 +27,7 @@ use shaman::{
         UsageMetricsModelView, UsageMetricsQuery, UsageMetricsReport, signed_nano_usd,
     },
     provider::{MeteredCost, ProviderEvent},
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use tokio::time::timeout;
 
@@ -83,7 +83,7 @@ async fn hosted(config: ServerConfig) -> Hosted {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, provider) =
         ControlledProvider::with_provider(ProviderId::new(PROVIDER), catalog());
-    let server = server::spawn_with_provider(config, runtime.clone())
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime.clone())
         .await
         .expect("spawn server");
     Hosted {

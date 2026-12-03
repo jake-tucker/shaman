@@ -9,7 +9,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use shaman::{
     protocol::*,
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
 use std::{
@@ -245,7 +245,7 @@ async fn learning_separate_main_updates_streamed_presentation_without_splitting_
     );
     // Checkout observation would otherwise keep running Git inside `main`, and Windows refuses
     // to delete a directory some process is working in.
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(root.join("state"), "repo-label").unwrap(),
         Arc::new(FailingProviderRuntime),
         ServerTimings::default()
@@ -366,7 +366,7 @@ async fn bare_root_is_grouping_only_while_missing_git_leaves_ordinary_session_cr
     assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     assert!(list(server.descriptor(), None).await.is_empty());
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("no-git-state"), "no-git").unwrap(),
         vec![Arc::new(FailingProviderRuntime)],
         ServerTimings::default(),
@@ -580,7 +580,7 @@ async fn session_creation_rejects_execution_directory_that_changed_since_discove
     let after = root.join("after");
     std::fs::create_dir(&before).unwrap();
     std::fs::create_dir(&after).unwrap();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "changed-execution").unwrap(),
         vec![Arc::new(FailingProviderRuntime)],
         ServerTimings::default(),
@@ -652,7 +652,7 @@ async fn known_repository_worktrees_are_observed_without_any_session_referencing
         ..Default::default()
     }
     .with_checkout_observation_interval(std::time::Duration::from_millis(15));
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(root.join("state"), "session-less-worktrees").unwrap(),
         Arc::new(FailingProviderRuntime),
         timings,
@@ -816,7 +816,7 @@ async fn a_failed_worktree_listing_retires_nothing_it_could_not_speak_for() {
         ..Default::default()
     }
     .with_checkout_observation_interval(std::time::Duration::from_millis(15));
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(root.join("state"), "failing-listing").unwrap(),
         vec![Arc::new(FailingProviderRuntime)],
         timings,

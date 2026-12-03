@@ -18,7 +18,7 @@ use shaman::{
         ProviderId, Reroute, SessionSnapshot, TurnStatus,
     },
     provider::CopilotRuntime,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 /// A fixed-Model Turn whose Model refuses partway through: Copilot answers once on the Model the
@@ -109,7 +109,7 @@ async fn read_across_a_restart(
             .with_data_dir(data_dir.path())
     };
     let spawn = || {
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             config.clone(),
             Arc::new(CopilotRuntime::new(copilot.executable())),
         )

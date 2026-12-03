@@ -10,7 +10,7 @@ use shaman::{
         QuestionnaireSubmission, SessionId, SessionSnapshot, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -53,7 +53,7 @@ impl Live {
     async fn start(fixture: &ScriptedCodex) -> Self {
         let state = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), "codex-questionnaires").unwrap(),
             Arc::new(CodexRuntime::new(fixture.executable())),
         )
@@ -515,7 +515,7 @@ async fn codex_secret_reaches_native_callback_but_not_streamed_errors_logs_or_re
     drop(feed);
     drop(client);
     server.shutdown().await.unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "codex-questionnaires").unwrap(),
         Arc::new(CodexRuntime::new(fixture.executable())),
     )

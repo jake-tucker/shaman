@@ -32,7 +32,7 @@ use shaman::{
         Usage,
     },
     provider::{ContextFillReport, ProviderEvent, ProviderEventAttribution, ProviderSubagentId},
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -807,7 +807,7 @@ async fn a_compaction_still_awaiting_its_after_takes_the_first_reading_after_a_r
     let (runtime, mut provider) = crate::support::provider::ControlledProvider::new();
     let restarted = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             runtime,
         ),
@@ -892,7 +892,7 @@ async fn compactions_are_stored_with_the_sessions_history_and_survive_a_restart(
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
     let restarted = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             runtime,
         ),
@@ -1561,7 +1561,7 @@ async fn a_requested_compactions_turn_is_stored_apart_from_a_continuation_and_su
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
     let restarted = timeout(
         PROGRESS_DEADLINE,
-        server::spawn_with_provider(
+        crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             runtime,
         ),
@@ -1605,7 +1605,7 @@ async fn a_requested_compactions_turn_is_stored_apart_from_a_continuation_and_su
     .expect("age the stored Turn back to when it said only that a Compaction was asked for");
     drop(database);
     let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
-    let aged = server::spawn_with_provider(config, runtime)
+    let aged = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("spawn server over the aged database");
     let migrated = read_session(aged.descriptor(), session_id).await;
@@ -1711,7 +1711,7 @@ async fn a_compaction_requested_with_instructions_hands_them_its_provider_and_ke
         let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
         let restarted = timeout(
             PROGRESS_DEADLINE,
-            server::spawn_with_provider(
+            crate::support::enabled_server::spawn_with_provider(
                 ServerConfig::new(state_dir.path(), channel).expect("configure server"),
                 runtime,
             ),
@@ -1835,7 +1835,7 @@ async fn an_interrupted_compaction_keeps_its_instructions_and_nothing_it_never_m
         let (runtime, _provider) = crate::support::provider::ControlledProvider::new();
         let restarted = timeout(
             PROGRESS_DEADLINE,
-            server::spawn_with_provider(
+            crate::support::enabled_server::spawn_with_provider(
                 ServerConfig::new(state_dir.path(), channel).expect("configure server"),
                 runtime,
             ),
@@ -1863,7 +1863,7 @@ async fn a_compaction_request_is_refused_while_a_prompt_waits_for_its_turn() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = crate::support::provider::ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "compaction-undelivered-test")
             .expect("configure server"),
         runtime,

@@ -26,7 +26,7 @@ use shaman::{
         ProviderActivityId, ProviderCommandStatus, ProviderEvent, ProviderEventAttribution,
         ProviderFileChangeStatus, ProviderSkillInvocation, ProviderSubagentId,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -52,7 +52,7 @@ async fn provider_session_receives_safe_skill_invocations_and_history_keeps_them
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "skill-prompt-provider-test")
             .expect("configure server"),
         runtime,
@@ -162,7 +162,7 @@ async fn provider_session_drives_initial_prompt_through_snapshot_first_sse_for_m
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "provider-session-test").expect("configure server"),
         runtime,
     )
@@ -558,7 +558,7 @@ async fn provider_streams_store_only_printable_text_newlines_sgr_and_osc_8() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "provider-output-normalization-test")
             .expect("configure server"),
         runtime,
@@ -802,7 +802,7 @@ async fn reasoning_streams_into_a_titled_transcript_activity_that_settles_with_a
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "reasoning-transcript-test").expect("configure server"),
         runtime,
     )
@@ -936,7 +936,7 @@ async fn an_interrupted_command_stores_its_final_unterminated_output_line() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "interrupted-output-test").expect("configure server"),
         runtime,
     )
@@ -1060,7 +1060,7 @@ async fn a_provider_actor_ending_settles_the_command_it_left_in_flight() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "actor-shutdown-settle-test")
             .expect("configure server"),
         runtime,
@@ -1198,7 +1198,7 @@ async fn a_restart_settles_the_turn_it_cut_off_and_the_command_it_left_in_flight
     let config =
         ServerConfig::new(state_dir.path(), "actorless-interrupt-test").expect("configure server");
     let (runtime, mut provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), runtime)
+    let original = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
@@ -1264,9 +1264,10 @@ async fn a_restart_settles_the_turn_it_cut_off_and_the_command_it_left_in_flight
     original.shutdown().await.expect("stop original server");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let replacement_descriptor = replacement.descriptor().clone();
     let restored = http
         .get(format!(
@@ -1351,7 +1352,7 @@ async fn provider_session_steers_the_active_turn_only_after_provider_acceptance(
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "provider-steering-test").expect("configure server"),
         runtime,
     )
@@ -1585,7 +1586,7 @@ async fn provider_failures_fail_only_the_affected_turn_and_leave_the_session_usa
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "provider-failure-test").expect("configure server"),
         runtime,
     )
@@ -1780,7 +1781,7 @@ async fn turn_timing_spans_the_delivery_commit_and_every_settle_path() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "turn-timing-test").expect("configure server"),
         runtime,
     )
@@ -1961,7 +1962,7 @@ async fn a_listed_summary_says_when_its_running_turn_began_and_stops_once_it_set
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "working-since-test").expect("configure server"),
         runtime,
     )
@@ -2098,7 +2099,7 @@ async fn turn_liveness_is_announced_on_the_session_catalog_stream() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "working-catalog-test").expect("configure server"),
         runtime,
     )
@@ -2229,7 +2230,7 @@ async fn events_attributed_to_an_unknown_subagent_leave_the_session_untouched() 
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "unknown-subagent-attribution-test")
             .expect("configure server"),
         runtime,
@@ -2361,7 +2362,7 @@ async fn each_prompt_names_the_turn_that_took_it_and_a_refused_steer_the_next_tu
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "prompt-taking-test").expect("configure server"),
         runtime,
     )

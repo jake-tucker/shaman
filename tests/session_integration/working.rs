@@ -12,7 +12,7 @@ use shaman::{
         RuntimeDescriptor, SessionCatalogChange, SessionId, SessionListItem, SessionSnapshot,
         SessionStatus,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -73,7 +73,7 @@ async fn a_restart_cancels_the_prompt_no_one_is_left_to_deliver() {
     let config =
         ServerConfig::new(state_dir.path(), "stranded-prompt-test").expect("configure server");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .expect("spawn server");
     let client = crate::support::loopback_client();
@@ -93,9 +93,10 @@ async fn a_restart_cancels_the_prompt_no_one_is_left_to_deliver() {
     drop(held);
 
     let (restarted_runtime, mut restarted_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config.clone(), restarted_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), restarted_runtime)
+            .await
+            .expect("respawn server");
     let restored = crate::session_integration::support::read_session(
         restarted.descriptor(),
         created.session.id,
@@ -126,7 +127,7 @@ async fn a_restart_cancels_the_prompt_no_one_is_left_to_deliver() {
     // The withdrawal is durable: the next process reads it back rather than
     // deciding it again.
     let (final_runtime, _final_provider) = ControlledProvider::new();
-    let final_server = server::spawn_with_provider(config, final_runtime)
+    let final_server = crate::support::enabled_server::spawn_with_provider(config, final_runtime)
         .await
         .expect("respawn server once more");
     let again = crate::session_integration::support::read_session(
@@ -149,7 +150,7 @@ async fn creation_begins_working_before_the_provider_is_reached() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "working-at-admission-test").expect("configure server"),
         runtime,
     )
@@ -215,7 +216,7 @@ async fn interrupting_a_session_owed_a_turn_withdraws_the_prompt() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "withdraw-prompt-test").expect("configure server"),
         runtime,
     )
@@ -331,7 +332,7 @@ async fn a_follow_up_prompt_on_an_idle_session_is_working_and_withdrawable() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "withdraw-follow-up-test").expect("configure server"),
         runtime,
     )

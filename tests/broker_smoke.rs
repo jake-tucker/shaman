@@ -443,7 +443,7 @@ impl Live {
         )
         .expect("write the Config Document");
         let workspace = scratch_repository();
-        let server = server::spawn_with_providers(
+        let server = crate::support::enabled_server::spawn_with_providers(
             ServerConfig::new(state_dir.path(), channel)
                 .expect("configure server")
                 .with_config_dir(config_dir.path()),

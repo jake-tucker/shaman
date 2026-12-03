@@ -30,7 +30,7 @@ use shaman::{
         CopilotRuntime, ErrandAnswer, ErrandConsumption, ErrandFailed, ProviderErrand,
         ProviderRuntime,
     },
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::time::{Duration, timeout};
 
@@ -152,7 +152,7 @@ async fn hosting_with_errand_timeout(
     state_dir: &std::path::Path,
     errand_timeout: Duration,
 ) -> (RunningServer, ManagedClient) {
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir, name).expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
         ServerTimings::default().with_errand_timeout(errand_timeout),
@@ -484,7 +484,7 @@ async fn an_errand_leaves_a_restart_nothing_of_its_own_to_resume() {
             .expect("configure client")
             .with_data_dir(data_dir.path())
     };
-    let original = server::spawn_with_provider(
+    let original = crate::support::enabled_server::spawn_with_provider(
         config.clone(),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -512,10 +512,12 @@ async fn an_errand_leaves_a_restart_nothing_of_its_own_to_resume() {
     original.shutdown().await.expect("stop the original server");
     copilot.wait_for_exit().await;
 
-    let server =
-        server::spawn_with_provider(config, Arc::new(CopilotRuntime::new(copilot.executable())))
-            .await
-            .expect("spawn the replacement server");
+    let server = crate::support::enabled_server::spawn_with_provider(
+        config,
+        Arc::new(CopilotRuntime::new(copilot.executable())),
+    )
+    .await
+    .expect("spawn the replacement server");
     let client = connect_in(client_config()).await;
     let mut feed = client
         .subscribe_session(session_id)

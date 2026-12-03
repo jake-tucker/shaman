@@ -35,7 +35,7 @@ use shaman::{
         PromptDelivery, PromptId, TurnStatus,
     },
     provider::{CopilotRuntime, SubagentReport, SubagentReportOutcome},
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use tokio::time::timeout;
 
@@ -45,9 +45,12 @@ const ANSWERED: &str = r#"      event e1 assistant.message '{"messageId":"m1","c
 "#;
 
 async fn spawn(config: ServerConfig, copilot: &ScriptedCopilot) -> RunningServer {
-    server::spawn_with_provider(config, Arc::new(CopilotRuntime::new(copilot.executable())))
-        .await
-        .expect("spawn server")
+    crate::support::enabled_server::spawn_with_provider(
+        config,
+        Arc::new(CopilotRuntime::new(copilot.executable())),
+    )
+    .await
+    .expect("spawn server")
 }
 
 fn client_config(state_dir: &Path, data_dir: &Path, channel: &str) -> ManagedClientConfig {

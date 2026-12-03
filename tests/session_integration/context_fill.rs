@@ -11,7 +11,7 @@ use shaman::{
         ContextFillReport, ProviderEvent, ProviderEventAttribution, ProviderSubagentId,
         ProviderSubagentStatus,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 fn reading(
@@ -115,10 +115,12 @@ async fn context_fill_replaces_decreases_and_survives_settlement_and_restart() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.unwrap();
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted =
-        server::spawn_with_provider(ServerConfig::new(state.path(), channel).unwrap(), runtime)
-            .await
-            .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(
+        ServerConfig::new(state.path(), channel).unwrap(),
+        runtime,
+    )
+    .await
+    .unwrap();
     let restored = read_session(restarted.descriptor(), id).await;
     assert_eq!(restored.session.context_fill, settled.session.context_fill);
     restarted.shutdown().await.unwrap();

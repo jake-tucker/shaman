@@ -2492,27 +2492,15 @@ impl Default for AppearanceSettings {
 }
 
 /// Whether the user wants Shaman to offer a Provider at all. Every Provider
-/// carries one, and each spells its own built-in default by hand rather than
-/// deriving it, because a derived `bool` is `false` and a Provider is on unless
-/// the user says otherwise.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// carries one, and built-in Native Providers default to disabled (`enabled: false`)
+/// until the user turns them on during onboarding or in Settings.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CodexSettings {
     pub enabled: bool,
     pub reasoning_summary: ReasoningSummaryDetail,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
-}
-
-impl Default for CodexSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            reasoning_summary: ReasoningSummaryDetail::default(),
-            approval_policy: CodexApprovalPolicy::default(),
-            sandbox_mode: CodexSandboxMode::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2543,7 +2531,7 @@ pub enum CodexSandboxMode {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CopilotSettings {
     pub enabled: bool,
@@ -2552,16 +2540,6 @@ pub struct CopilotSettings {
     /// Tier, and a Session may run on one (ADR 0070). Off unless the user turns
     /// it on.
     pub fusion_tiers: bool,
-}
-
-impl Default for CopilotSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            permissions: CopilotPermissions::default(),
-            fusion_tiers: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -2644,20 +2622,11 @@ impl AcpPermissions {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClaudeSettings {
     pub enabled: bool,
     pub permission_mode: ClaudePermissionMode,
-}
-
-impl Default for ClaudeSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            permission_mode: ClaudePermissionMode::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

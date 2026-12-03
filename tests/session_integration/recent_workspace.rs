@@ -8,7 +8,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use shaman::{
     managed_client::ManagedClient,
     protocol::{RecentWorkspaceRequest, ResolvedWorkspace, Session, WorkspaceUnavailability},
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
     source_control::GitSourceControl,
 };
 use tokio::time::timeout;
@@ -253,7 +253,7 @@ async fn a_workspace_whose_reading_stalls_holds_no_opening_up() {
     let gate = Arc::new(Gate::default());
     gate.open();
     let stall = OpensOnDrop(gate.clone());
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         ServerConfig::new(home.join("state"), CHANNEL).expect("configure"),
         vec![Arc::new(FailingProviderRuntime)],
         ServerTimings::default()

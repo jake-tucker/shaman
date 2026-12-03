@@ -114,7 +114,7 @@ async fn installed_codex_launches_runs_one_text_turn_and_shuts_down() {
 
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-installed-smoke").expect("configure server"),
         Arc::new(CodexRuntime::from_environment()),
     )
@@ -425,7 +425,7 @@ impl RecoveryFixture {
         let codex = ScriptedCodex::new_multiprocess(script);
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             Arc::new(CodexRuntime::new(codex.executable())),
         )
@@ -546,7 +546,7 @@ async fn managed_worktree_native_codex_starts_at_prepared_root() {
     );
     let state = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state.path(), "prepared-codex").unwrap(),
         Arc::new(CodexRuntime::new(codex.executable())),
         // This scripted harness answers no Errand, and what the Worktree is
@@ -621,7 +621,7 @@ async fn a_moved_sessions_next_turn_resumes_its_thread_in_the_new_directory() {
     let origin = tempfile::tempdir().unwrap();
     let destination = tempfile::tempdir().unwrap();
     let destination_path = shaman::paths::canonical(destination.path()).unwrap();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "moved-codex").unwrap(),
         Arc::new(CodexRuntime::new(codex.executable())),
     )

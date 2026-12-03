@@ -10,7 +10,7 @@ use shaman::{
         SessionStatus, TurnId, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 use std::sync::Arc;
 use tokio::time::timeout;
@@ -117,7 +117,7 @@ impl SteeringFixture {
         let codex = ScriptedCodex::new(script);
         let state_dir = tempfile::tempdir().expect("create isolated state directory");
         let workspace = tempfile::tempdir().expect("create valid Workspace");
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state_dir.path(), channel).expect("configure server"),
             Arc::new(CodexRuntime::new(codex.executable())),
         )
@@ -247,7 +247,7 @@ async fn scripted_codex_delivers_the_authoritative_queue_once_in_admission_order
     ));
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-scripted-queueing").expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
     )

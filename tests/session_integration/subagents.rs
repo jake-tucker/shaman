@@ -23,7 +23,7 @@ use shaman::{
         ProviderActivityId, ProviderEvent, ProviderEventAttribution, ProviderSubagentId,
         ProviderSubagentStatus, ProviderWatchId, ProviderWatchOutcome,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -741,9 +741,10 @@ async fn a_stop_settles_the_subagents_no_process_will_finish() {
     drop(fixture.provider_session);
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("respawn server");
     let listed = crate::support::loopback_client()
         .get(format!("{}/v1/sessions", restarted.descriptor().base_url))
         .bearer_auth(&restarted.descriptor().token)
@@ -865,7 +866,7 @@ async fn a_restart_settles_the_turns_the_last_process_left_open() {
     }
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config.clone(), runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .expect("respawn server");
     let listed = crate::support::loopback_client()
@@ -925,7 +926,7 @@ async fn a_restart_settles_the_turns_the_last_process_left_open() {
     // The repair is durable: the next process reads it back rather than
     // deciding it again.
     let (runtime, _provider) = ControlledProvider::new();
-    let again = server::spawn_with_provider(config, runtime)
+    let again = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("respawn server once more");
     assert_eq!(
@@ -1362,9 +1363,10 @@ async fn deleting_a_session_deletes_its_subagent_subtree_for_good() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("respawn server");
     for orphan in [fixture.session_id, child_id, grandchild_id] {
         let read = fixture
             .client
@@ -1512,9 +1514,10 @@ async fn a_restart_restores_child_sessions_and_the_rows_that_reach_them() {
     drop(fixture.provider_session);
     fixture.server.shutdown().await.expect("shut down server");
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("respawn server");
 
     let parent = fixture
         .client
@@ -2642,9 +2645,10 @@ async fn each_turn_a_delegation_begins_opens_with_it_as_a_message_from_the_deleg
     fixture.server.shutdown().await.expect("shut down server");
     drop(fixture.provider_session);
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("respawn server");
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("respawn server");
     let restored = read_session(restarted.descriptor(), child_id).await;
     assert_eq!(
         delegations(&restored),
@@ -3116,7 +3120,7 @@ async fn a_subagents_identity_is_stored_with_its_session_and_deleted_along_with_
     );
 
     let (runtime, _provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config.clone(), runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .expect("respawn server");
     let deleted = crate::support::loopback_client()
@@ -3171,7 +3175,7 @@ async fn a_resume_after_a_restart_lands_in_the_subagents_original_session() {
     fixture.server.shutdown().await.expect("shut down server");
 
     let (runtime, mut provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("respawn server");
     fixture
@@ -3361,7 +3365,7 @@ async fn a_resume_state_revised_mid_connection_is_what_the_next_start_resumes_fr
     fixture.server.shutdown().await.expect("shut down server");
 
     let (runtime, mut provider) = ControlledProvider::new();
-    let restarted = server::spawn_with_provider(config, runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("respawn server");
     fixture

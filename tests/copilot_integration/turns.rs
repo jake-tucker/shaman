@@ -192,7 +192,7 @@ async fn auto_snapshots(
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), channel)
             .expect("configure server")
             .with_config_dir(titling.path()),
@@ -432,7 +432,7 @@ async fn assert_live_models(timeline: &str, channel: &'static str, tool_gate: bo
     let state = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel)
             .expect("configure server")
             .with_config_dir(titling.path()),
@@ -559,7 +559,7 @@ async fn copilot_auto_records_each_reported_model_call_and_restores_it() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
     let host = async || {
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), "copilot-auto-calls")
                 .expect("configure server")
                 .with_data_dir(data.path())
@@ -656,7 +656,7 @@ async fn copilot_per_call_usage_is_bracketed_into_turns_with_reported_catalog_co
     let copilot = conversation_fixture(METERED_TURNS);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-metered-turns").expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -770,7 +770,7 @@ async fn copilot_cost_is_absent_when_an_applicable_cache_price_is_not_published(
     let copilot = conversation_fixture(USAGE_WITH_UNPRICED_CACHE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-incomplete-cache-price")
             .expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
@@ -818,7 +818,7 @@ async fn a_prompt_streams_a_copilot_message_into_the_transcript_and_settles_the_
     let copilot = conversation_fixture(STREAMED_MESSAGE);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-streaming-turn").expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -915,7 +915,7 @@ async fn a_turn_selected_under_another_model_switches_copilot_onto_it_first() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-model-switch")
             .expect("configure server")
             .with_config_dir(titling.path()),
@@ -995,7 +995,7 @@ async fn a_switch_naming_a_reasoning_effort_is_made_only_after_the_sessions_mode
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-cold-switch")
             .expect("configure server")
             .with_config_dir(titling.path()),
@@ -1075,7 +1075,7 @@ async fn a_session_whose_cli_reports_no_active_model_runs_under_the_selected_one
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let titling = titling_turned_off();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-modelless-startup")
             .expect("configure server")
             .with_config_dir(titling.path()),
@@ -1134,7 +1134,7 @@ async fn a_modelless_session_with_no_chosen_selection_runs_under_the_catalog_def
     ));
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-modelless-default").expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -1194,7 +1194,7 @@ async fn a_copilot_error_settles_the_turn_as_failed_with_a_concise_reason() {
     let copilot = conversation_fixture(REMOTE_ERROR);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-remote-error").expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
     )
@@ -1263,7 +1263,7 @@ async fn a_harness_crash_mid_turn_loses_the_session_and_the_next_prompt_resumes_
     let copilot = resumable_conversation_fixture(CRASH_MID_TURN);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-harness-crash-mid-turn")
             .expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
@@ -1375,7 +1375,7 @@ async fn a_prompt_queued_behind_a_failed_turn_runs_rather_than_settling_on_its_i
     let copilot = conversation_fixture(QUEUED_PROMPT_AFTER_ERROR);
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "copilot-queued-after-error")
             .expect("configure server"),
         Arc::new(CopilotRuntime::new(copilot.executable())),
@@ -1465,7 +1465,7 @@ async fn managed_worktree_native_copilot_starts_at_prepared_root() {
     ));
     let state = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state.path(), "prepared-copilot").unwrap(),
         Arc::new(CopilotRuntime::new(copilot.executable())),
         // This scripted harness answers no Errand, and what the Worktree is

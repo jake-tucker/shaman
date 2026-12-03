@@ -2527,6 +2527,21 @@ mod tests {
     /// posture, `ask` where nothing pins it, and its enablement is its pin
     /// where there is one and its source's default where there is not.
     #[test]
+    fn native_providers_default_to_disabled() {
+        let settings = EffectiveSettings::default();
+        for id in crate::NATIVE_PROVIDER_IDS {
+            let provider = ProviderId::new(id);
+            assert!(
+                !settings.provider_enabled(&provider, crate::ProviderSource::Native),
+                "{id} must default to disabled"
+            );
+        }
+        assert!(!settings.provider.codex.enabled);
+        assert!(!settings.provider.copilot.enabled);
+        assert!(!settings.provider.claude.enabled);
+    }
+
+    #[test]
     fn an_acp_provider_reads_its_posture_and_enablement_from_its_pins() {
         let gemini = ProviderId::new("gemini");
         let mut settings = EffectiveSettings::default();

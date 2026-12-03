@@ -44,7 +44,7 @@ async fn spawn_over(
     runtime: Arc<crate::session_integration::provider_support::ControlledProviderRuntime>,
     adapter: Arc<dyn SourceControl>,
 ) -> server::RunningServer {
-    server::spawn_with_source_control(
+    crate::support::enabled_server::spawn_with_source_control(
         layout.server_config(channel),
         vec![runtime],
         eager_only_timings(),
@@ -60,7 +60,7 @@ async fn spawn_eager(
     channel: &str,
 ) -> (server::RunningServer, ControlledProvider) {
     let (runtime, provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         layout.server_config(channel),
         runtime,
         eager_only_timings(),
@@ -188,7 +188,7 @@ async fn moving_the_last_session_out_reclaims_its_worktree_without_the_sweep_or_
 async fn the_sidebar_no_longer_lists_a_worktree_a_move_left_empty() {
     let layout = ReclaimLayout::new("move-sidebar");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         layout.server_config("move-reclaim-sidebar"),
         runtime,
         eager_only_timings().with_checkout_observation_interval(Duration::from_millis(10)),
@@ -467,7 +467,7 @@ async fn a_native_subagents_session_does_not_hold_the_worktree_its_parent_moves_
     let layout = ReclaimLayout::new("move-subagent");
     let config = layout.server_config("move-reclaim-subagent");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         config.clone(),
         runtime.clone(),
         eager_only_timings(),
@@ -506,9 +506,13 @@ async fn a_native_subagents_session_does_not_hold_the_worktree_its_parent_moves_
     let _connection = start.succeed(identity());
     server.shutdown().await.unwrap();
 
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, eager_only_timings())
-        .await
-        .unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config,
+        runtime,
+        eager_only_timings(),
+    )
+    .await
+    .unwrap();
     reads_where_it_was_left(&restarted, child, &layout.managed).await;
     restarted.shutdown().await.unwrap();
 }
@@ -530,7 +534,7 @@ async fn a_sweep_reclaims_around_a_native_subagents_session_whose_history_is_not
     );
     let config = layout.server_config("move-reclaim-deferred");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         config.clone(),
         runtime.clone(),
         eager_only_timings(),
@@ -546,9 +550,10 @@ async fn a_sweep_reclaims_around_a_native_subagents_session_whose_history_is_not
         &["worktree", "unlock", layout.managed.to_str().unwrap()],
     );
 
-    let restarted = server::spawn_with_provider_and_timings(config, runtime, timings())
-        .await
-        .unwrap();
+    let restarted =
+        crate::support::enabled_server::spawn_with_provider_and_timings(config, runtime, timings())
+            .await
+            .unwrap();
     restarted.workspace_discovery_settled().await;
 
     wait_for_path(&layout.managed, false).await;
@@ -997,7 +1002,7 @@ async fn the_sweep_leaves_a_pending_moves_new_worktree_standing_past_every_thres
     let layout = ReclaimLayout::new("move-pending-sweep");
     let adapter = Arc::new(CountReclaimCandidates::new());
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.server_config("move-pending-sweep"),
         vec![runtime],
         timings().with_worktree_reclaim_day(Duration::from_millis(1)),
@@ -1280,7 +1285,7 @@ impl shaman::source_control::PreparationObserver for FailCheckoutCreation {
 async fn a_failed_moves_worktree_goes_past_the_threshold_and_withholds_no_prompt_of_the_session() {
     let layout = ReclaimLayout::new("move-failed-threshold");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.server_config("move-failed-threshold"),
         vec![runtime],
         timings().with_worktree_reclaim_day(Duration::from_millis(1)),

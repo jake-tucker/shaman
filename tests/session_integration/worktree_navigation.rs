@@ -3,10 +3,7 @@ use crate::session_integration::{
     failing_provider_support::spawn_with_failing_provider, provider_support::ControlledProvider,
     repositories::git, support,
 };
-use shaman::{
-    protocol::*,
-    server::{self, ServerConfig},
-};
+use shaman::{protocol::*, server::ServerConfig};
 use std::path::Path;
 
 fn request(
@@ -80,7 +77,7 @@ async fn choosing_existing_detached_worktree_starts_multiple_agents_at_root_and_
     let nested = linked.join("packages");
     std::fs::create_dir(&nested).unwrap();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(root.join("state"), "worktree-navigation").unwrap(),
         runtime,
     )

@@ -14,7 +14,7 @@ use shaman::{
         UpdateApprovalPostureRequest,
     },
     provider::{ProviderEvent, ProviderSubagentId},
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 
 #[tokio::test]
@@ -25,7 +25,7 @@ async fn active_posture_update_reports_next_turn_and_leaves_existing_approval_an
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "approval-posture-live").unwrap(),
         runtime,
     )
@@ -170,7 +170,7 @@ async fn an_unpinned_active_session_adopts_server_posture_without_losing_its_del
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "approval-posture-setting-live")
             .unwrap()
             .with_config_dir(config_dir.path()),
@@ -261,7 +261,7 @@ async fn a_late_settings_batch_ack_cannot_restore_a_delay_after_the_next_turn_ap
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel)
             .unwrap()
             .with_config_dir(config_dir.path()),
@@ -406,7 +406,7 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let mut client = ManagedClient::connect(
@@ -558,7 +558,9 @@ async fn approval_posture_pins_resets_follows_settings_and_reaches_session_and_t
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let restarted = server::spawn_with_provider(config, runtime).await.unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let restored = crate::session_integration::support::read_session(
         restarted.descriptor(),
         created.session.id,
@@ -583,7 +585,7 @@ async fn an_override_for_another_provider_is_rejected() {
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "approval-posture-conflict").unwrap(),
         runtime,
     )
@@ -641,7 +643,7 @@ async fn a_pinned_approval_posture_survives_server_restart() {
     let model = hosted_model("codex", "gpt-test");
     let (runtime, mut provider) =
         ControlledProvider::with_provider(ProviderId::new("codex"), vec![model.clone()]);
-    let server = server::spawn_with_provider(config.clone(), runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config.clone(), runtime)
         .await
         .unwrap();
     let mut client = ManagedClient::connect(
@@ -695,7 +697,9 @@ async fn a_pinned_approval_posture_survives_server_restart() {
 
     let (runtime, _provider) =
         ControlledProvider::with_provider(ProviderId::new("codex"), vec![model]);
-    let restarted = server::spawn_with_provider(config, runtime).await.unwrap();
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let restored = crate::session_integration::support::read_session(
         restarted.descriptor(),
         created.session.id,
@@ -727,7 +731,9 @@ async fn subagent_posture_is_inherited_and_cannot_be_independently_mutated() {
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(config, runtime).await.unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
+        .await
+        .unwrap();
     let mut client = ManagedClient::connect(
         ManagedClientConfig::new(state.path(), channel)
             .unwrap()
@@ -885,7 +891,7 @@ async fn a_request_naming_a_kind_this_server_does_not_know_is_refused_as_too_old
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "unknown-kinds-refused").unwrap(),
         runtime,
     )
@@ -989,7 +995,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1078,7 +1084,7 @@ async fn a_session_begun_under_an_approval_posture_pins_it_before_opening_and_su
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let restarted = server::spawn_with_provider(
+    let restarted = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "begin-under-posture")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1171,7 +1177,7 @@ async fn beginning_a_session_with_unknown_or_mismatched_posture_is_refused_and_m
         ProviderId::new("claude"),
         vec![hosted_model("claude", "claude-test")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state.path(), "begin-posture-refusals").unwrap(),
         vec![codex_runtime, claude_runtime],
     )
@@ -1330,7 +1336,7 @@ async fn retrying_a_session_beginning_under_a_posture_answers_with_the_existing_
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "begin-posture-retry").unwrap(),
         runtime,
     )
@@ -1460,7 +1466,7 @@ async fn changing_a_posture_setting_broadcasts_the_model_catalog_with_the_new_po
         ProviderId::new("copilot"),
         vec![hosted_model("copilot", "copilot-test")],
     );
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state.path(), "model-catalog-posture-updates")
             .unwrap()
             .with_config_dir(config.path()),
@@ -1587,7 +1593,7 @@ async fn a_posture_sent_back_unread_is_refused_as_the_clients_to_update() {
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "posture-sent-back-unread").unwrap(),
         runtime,
     )
@@ -1696,7 +1702,7 @@ async fn an_acp_posture_naming_a_native_provider_is_refused_as_another_providers
         ProviderId::new("codex"),
         vec![hosted_model("codex", "gpt-test")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), "acp-posture-native-id").unwrap(),
         runtime,
     )
@@ -1795,7 +1801,7 @@ async fn a_provider_takes_the_posture_of_the_kind_it_is_hosted_as_not_of_its_id(
     acp_runtime.declare_acp(shaman::protocol::ProviderSource::Manual, "Gemini");
     let (native_runtime, mut native) =
         ControlledProvider::with_provider(ProviderId::new("alpha"), Vec::new());
-    let server = server::spawn_with_providers(
+    let server = crate::support::enabled_server::spawn_with_providers(
         ServerConfig::new(state.path(), "posture-by-kind").unwrap(),
         vec![acp_runtime, native_runtime],
     )

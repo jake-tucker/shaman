@@ -19,7 +19,7 @@ use shaman::{
         UpdateAgentSelectionRequest,
     },
     provider::{ProviderEvent, ProviderSkillInvocation},
-    server::{self, ServerConfig},
+    server::ServerConfig,
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId},
 };
 use tokio::time::{Duration, timeout};
@@ -29,7 +29,7 @@ async fn agent_selection_changes_do_not_rewrite_an_active_turn_identity() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "mutable-agent-selection-test")
             .expect("configure server"),
         runtime,
@@ -135,7 +135,7 @@ async fn session_creation_makes_the_landing_agent_selection_authoritative() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "selected-session-create-test")
             .expect("configure server"),
         runtime,
@@ -185,9 +185,10 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
         .expect("configure original server")
         .with_data_dir(data_dir.path());
     let (original_runtime, _original_provider) = ControlledProvider::new();
-    let original = server::spawn_with_provider(config.clone(), original_runtime)
-        .await
-        .expect("spawn original server");
+    let original =
+        crate::support::enabled_server::spawn_with_provider(config.clone(), original_runtime)
+            .await
+            .expect("spawn original server");
     let original_descriptor = original.descriptor().clone();
     let client = crate::support::loopback_client();
 
@@ -242,9 +243,10 @@ async fn confirmed_landing_agent_selection_defaults_new_sessions_after_a_restart
     original.shutdown().await.expect("stop original server");
 
     let (replacement_runtime, _replacement_provider) = ControlledProvider::new();
-    let replacement = server::spawn_with_provider(config, replacement_runtime)
-        .await
-        .expect("spawn replacement server");
+    let replacement =
+        crate::support::enabled_server::spawn_with_provider(config, replacement_runtime)
+            .await
+            .expect("spawn replacement server");
     let replacement_descriptor = replacement.descriptor().clone();
     let replacement_health = client
         .get(format!("{}/health", replacement_descriptor.base_url))
@@ -301,7 +303,7 @@ async fn agent_selection_commands_are_idempotent_and_converge_across_clients() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "selection-command-test").expect("configure server"),
         runtime,
     )
@@ -523,7 +525,7 @@ async fn rapid_reasoning_cycles_serialize_coalesce_and_converge_across_clients()
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "reasoning-cycle-test").expect("configure server"),
         runtime,
     )
@@ -738,7 +740,7 @@ async fn concurrent_clients_converge_in_server_acceptance_order() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, _provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "concurrent-selection-test").expect("configure server"),
         runtime,
     )
@@ -864,7 +866,7 @@ async fn turn_boundaries_capture_the_latest_selection_while_steers_keep_the_acti
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "selection-turn-order-test").expect("configure server"),
         runtime,
     )
@@ -994,7 +996,7 @@ async fn provider_effective_selection_reconciles_the_active_turn_with_visible_ac
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "effective-selection-test").expect("configure server"),
         runtime,
     )
@@ -1138,7 +1140,7 @@ async fn rejected_selection_fails_visibly_and_prepares_a_fresh_prompt_for_retry(
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "selection-rejection-test").expect("configure server"),
         runtime,
     )

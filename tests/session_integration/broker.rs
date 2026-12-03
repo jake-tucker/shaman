@@ -28,7 +28,7 @@ use shaman::{
         BrokerHandoff, ContextFillReport, MeteredCost, ProviderErrand, ProviderEvent,
         ProviderSubagentId, ProviderSubagentStatus,
     },
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
 };
 use tokio::time::{Duration, timeout};
 
@@ -336,7 +336,7 @@ async fn host_providers_with_source_control(
     if let Some(config_dir) = config_dir {
         config = config.with_config_dir(config_dir);
     }
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![
             claude_runtime.clone(),
@@ -367,7 +367,7 @@ async fn host_claude(
 ) -> (RunningServer, ControlledProvider) {
     let (runtime, claude) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
             .with_config_dir(config_dir),
@@ -1022,7 +1022,7 @@ async fn nothing_about_the_broker_is_written_into_the_runtime_descriptor() {
     let descriptor_path = config.descriptor_path();
     let (runtime, mut claude) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let server = server::spawn_with_provider(config, runtime)
+    let server = crate::support::enabled_server::spawn_with_provider(config, runtime)
         .await
         .expect("spawn server");
     let descriptor = server.descriptor().clone();

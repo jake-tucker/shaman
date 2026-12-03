@@ -137,7 +137,7 @@ async fn running_server(
     timings: ServerTimings,
 ) -> (server::RunningServer, ManagedClient, tempfile::TempDir) {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(CodexRuntime::new(codex.executable())),
         timings,

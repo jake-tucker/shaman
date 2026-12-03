@@ -552,7 +552,7 @@ async fn an_evicted_session_stops_its_claude_and_resumes_under_the_settings_in_f
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     let channel = "claude-eviction-resume";
-    let server = shaman::server::spawn_with_providers_and_timings(
+    let server = crate::support::enabled_server::spawn_with_providers_and_timings(
         shaman::server::ServerConfig::new(state_dir.path(), channel)
             .expect("configure server")
             .with_config_dir(config_dir.path()),

@@ -22,7 +22,7 @@ use shaman::{
         ErrandConsumption, ErrandCost, MeteredCost, ProviderActivityId, ProviderEvent,
         ProviderToolCallStatus,
     },
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use std::time::Duration;
 use tokio::time::timeout;
@@ -413,7 +413,7 @@ async fn errand_is_read_over_the_api(
         ProviderId::new("controlled"),
         vec![hosted_model("controlled", "controlled-default")],
     );
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), server_name).expect("configure server"),
         runtime,
     )

@@ -42,7 +42,7 @@ use shaman::{
     provider::{
         MoveNote, ProviderEvent, ProviderResumeState, ProviderSubagentId, ProviderWatchId, Report,
     },
-    server::{self, RunningServer, ServerConfig, ServerTimings},
+    server::{RunningServer, ServerConfig, ServerTimings},
     tui::{Application, ApplicationEvent, ApplicationTransition, CommandId},
 };
 use tokio::time::timeout;
@@ -494,7 +494,7 @@ async fn spawn_timed(
     runtime: &std::sync::Arc<ControlledProviderRuntime>,
     timings: ServerTimings,
 ) -> RunningServer {
-    server::spawn_with_provider_and_timings(
+    crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir, channel)
             .expect("configure server")
             .with_home_dir(home),

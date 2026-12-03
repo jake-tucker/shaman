@@ -492,10 +492,13 @@ async fn run_server(
     state: &std::path::Path,
     channel: &str,
 ) -> (server::RunningServer, ManagedClient) {
-    let server =
-        server::spawn_with_provider_and_timings(config.clone(), provider.clone(), timings.clone())
-            .await
-            .expect("spawn the Server");
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
+        config.clone(),
+        provider.clone(),
+        timings.clone(),
+    )
+    .await
+    .expect("spawn the Server");
     // A Remote the Client looks at through the Server is tried again at the
     // pace of a test.
     let mut client = ManagedClient::connect(

@@ -1695,6 +1695,10 @@ impl ProviderRuntime for TestProvider {
         }
     }
 
+    fn source(&self) -> shaman::protocol::ProviderSource {
+        shaman::protocol::ProviderSource::Manual
+    }
+
     fn supports_steer(&self) -> bool {
         !self.acp
     }

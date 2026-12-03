@@ -20,7 +20,7 @@ use shaman::{
         SessionErrorCode, SessionId, SessionTitleChanged,
     },
     provider::ProviderEvent,
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::timeout;
 
@@ -236,7 +236,7 @@ async fn a_rename_stands_against_a_derivation_still_in_flight() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "rename-precedence-test").expect("configure server"),
         runtime,
     )
@@ -275,7 +275,7 @@ async fn a_proposal_is_derived_from_the_prompts_so_far_and_changes_nothing() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "proposal-test").expect("configure server"),
         runtime,
     )
@@ -352,7 +352,7 @@ async fn a_failed_proposal_is_refused_and_changes_nothing() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "proposal-failure-test").expect("configure server"),
         runtime,
     )
@@ -394,7 +394,7 @@ async fn no_proposal_is_offered_while_derivation_is_off() {
     let workspace = tempfile::tempdir().expect("create valid Workspace");
     let config_dir = config_root_pinning(&DerivationErrand::Off);
     let (runtime, mut provider) = titling_provider();
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "proposal-off-test")
             .expect("configure server")
             .with_config_dir(config_dir.path()),

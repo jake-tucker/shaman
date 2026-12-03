@@ -9,7 +9,7 @@ use shaman::{
         PromptId, SessionStatus, TurnStatus,
     },
     provider::CodexRuntime,
-    server::{self, ServerConfig, ServerTimings},
+    server::{ServerConfig, ServerTimings},
 };
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
@@ -62,7 +62,7 @@ async fn scripted_codex_interrupt_acknowledges_before_trailing_output_and_termin
     let fixture = ScriptedCodex::new(&interruption_script(ACKNOWLEDGE_AND_COMPLETE_INTERRUPTION));
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state_dir.path(), "codex-scripted-interruption")
             .expect("configure server"),
         Arc::new(CodexRuntime::new(fixture.executable())),
@@ -242,7 +242,7 @@ async fn assert_interruption_failure(script: &str, channel: &str, expected_error
     let fixture = ScriptedCodex::new(&interruption_script(script));
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let workspace = tempfile::tempdir().expect("create valid Workspace");
-    let server = server::spawn_with_provider_and_timings(
+    let server = crate::support::enabled_server::spawn_with_provider_and_timings(
         ServerConfig::new(state_dir.path(), channel).expect("configure server"),
         Arc::new(
             CodexRuntime::new(fixture.executable())

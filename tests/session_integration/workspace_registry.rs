@@ -147,7 +147,7 @@ pub(super) fn repository(root: &Path) {
 /// keeps a Repository's directory open when a test lets go of it, which
 /// Windows refuses to delete.
 async fn quiet_server(config: ServerConfig) -> server::RunningServer {
-    server::spawn_with_provider_and_timings(
+    crate::support::enabled_server::spawn_with_provider_and_timings(
         config,
         Arc::new(FailingProviderRuntime),
         ServerTimings::default().with_checkout_observation_interval(Duration::from_secs(60 * 60)),

@@ -17,7 +17,7 @@ use shaman::{
         SessionId, SettingMutation,
     },
     provider::CopilotRuntime,
-    server::{self, RunningServer, ServerConfig},
+    server::{RunningServer, ServerConfig},
 };
 
 /// One agent Message and the loop going idle: enough for a Turn to settle.
@@ -75,7 +75,7 @@ impl Home {
     /// A Server hosting Copilot alone on `copilot` with this home's Config Document, and a client
     /// attached to it.
     pub(super) async fn host(&self, copilot: &ScriptedCopilot) -> (RunningServer, ManagedClient) {
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(self.state.path(), self.channel)
                 .expect("configure server")
                 .with_data_dir(self.data.path())

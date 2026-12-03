@@ -174,7 +174,7 @@ impl Serving {
     ) -> (RunningServer, ControlledProvider) {
         let (runtime, controlled) =
             ControlledProvider::with_provider(provider.clone(), models.clone());
-        let server = server::spawn_with_source_control(
+        let server = crate::support::enabled_server::spawn_with_source_control(
             config.clone(),
             vec![runtime],
             ServerTimings {
@@ -555,7 +555,7 @@ async fn own_server(
     }
     let (runtime, claude) =
         ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-    let own = server::spawn_with_provider_and_timings(
+    let own = crate::support::enabled_server::spawn_with_provider_and_timings(
         config,
         runtime,
         ServerTimings {
@@ -615,7 +615,7 @@ impl OwnServer {
     ) -> (RunningServer, ControlledProvider) {
         let (runtime, claude) =
             ControlledProvider::with_provider(ProviderId::new("claude"), claude_models());
-        let server = server::spawn_with_provider_and_timings(
+        let server = crate::support::enabled_server::spawn_with_provider_and_timings(
             config.clone(),
             runtime,
             ServerTimings {

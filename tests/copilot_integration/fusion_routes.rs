@@ -20,7 +20,7 @@ use shaman::{
         RouteAction, RouteDecision, RouteStep, RouteVerdict, SessionSnapshot, TurnStatus,
     },
     provider::{CopilotRuntime, provider_name},
-    server::{self, ServerConfig},
+    server::ServerConfig,
 };
 use tokio::time::{Duration, timeout};
 
@@ -616,7 +616,7 @@ async fn a_stored_transcript_reads_back_the_same() {
     let workspace = tempfile::tempdir().expect("create Workspace");
     let copilot = conversation_fixture(&replay_capture(CASCADE_REPAIRED, |_| true));
     let host = async || {
-        let server = server::spawn_with_provider(
+        let server = crate::support::enabled_server::spawn_with_provider(
             ServerConfig::new(state.path(), "fusion-restart")
                 .expect("configure server")
                 .with_data_dir(data.path()),

@@ -1027,7 +1027,7 @@ async fn restart_keeps_approval_history_but_disables_abandoned_provider_requests
     live.server.shutdown().await.unwrap();
 
     drop(delivery);
-    let restarted = shaman::server::spawn_with_provider(config, live.runtime)
+    let restarted = crate::support::enabled_server::spawn_with_provider(config, live.runtime)
         .await
         .unwrap();
     let client =

@@ -234,7 +234,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
             ProviderId, UpdateAgentSelectionRequest,
         },
         provider::CopilotRuntime,
-        server::{self, ServerConfig},
+        server::ServerConfig,
     };
     let failed_start = if reject_send {
         r#"    *'"method":"session.send"'*'Use the other Model'*)
@@ -270,7 +270,7 @@ async fn failed_start_keeps_context_invalidated(reject_send: bool) {
     let workspace = tempfile::tempdir().unwrap();
     let titling = titling_turned_off();
     let channel = "copilot-failed-model-context";
-    let server = server::spawn_with_provider(
+    let server = crate::support::enabled_server::spawn_with_provider(
         ServerConfig::new(state.path(), channel)
             .unwrap()
             .with_config_dir(titling.path()),

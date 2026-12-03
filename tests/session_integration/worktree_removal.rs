@@ -58,9 +58,10 @@ async fn removal_previews_all_content_conditions_force_retains_branch_and_main_i
     for condition in ["clean", "tracked", "untracked", "ignored", "locked"] {
         let layout = Layout::new();
         let (runtime, _) = ControlledProvider::new();
-        let server = server::spawn_with_provider(layout.config(condition), runtime)
-            .await
-            .unwrap();
+        let server =
+            crate::support::enabled_server::spawn_with_provider(layout.config(condition), runtime)
+                .await
+                .unwrap();
         match condition {
             "tracked" => {
                 std::fs::write(layout.linked.join("nested/tracked"), "local changes").unwrap()
@@ -127,9 +128,12 @@ async fn removal_previews_all_content_conditions_force_retains_branch_and_main_i
 async fn merged_managed_branch_is_previewed_deleted_and_recovers_its_session_detached() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("merged-managed"), runtime)
-        .await
-        .unwrap();
+    let server = crate::support::enabled_server::spawn_with_provider(
+        layout.config("merged-managed"),
+        runtime,
+    )
+    .await
+    .unwrap();
     let prepared = crate::support::loopback_client()
         .post(format!(
             "{}/v1/checkouts/prepare",
@@ -253,9 +257,10 @@ async fn merged_managed_branch_is_previewed_deleted_and_recovers_its_session_det
 async fn removal_reconfirms_new_ignored_contents_and_retains_fresh_revision_history_for_recovery() {
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("retained"), runtime)
-        .await
-        .unwrap();
+    let server =
+        crate::support::enabled_server::spawn_with_provider(layout.config("retained"), runtime)
+            .await
+            .unwrap();
     let (original, _connected) = open(&server, &mut provider, &layout.linked).await;
     let target = target(&layout.linked).await;
     let old = preview(&server, &target).await;
@@ -314,9 +319,10 @@ async fn removal_waits_for_native_startup_and_force_cannot_remove_surviving_suba
     use shaman::provider::{ProviderSubagentId, ProviderSubagentStatus};
     let layout = Layout::new();
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("working"), runtime)
-        .await
-        .unwrap();
+    let server =
+        crate::support::enabled_server::spawn_with_provider(layout.config("working"), runtime)
+            .await
+            .unwrap();
     let target = target(&layout.linked).await;
     let old = preview(&server, &target).await;
     let snapshot = support::create_session(
@@ -424,9 +430,10 @@ async fn removal_initialized_submodules_require_force_and_session_settlement_del
     );
     commit(&layout.linked, "add module");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_provider(layout.config("modules"), runtime)
-        .await
-        .unwrap();
+    let server =
+        crate::support::enabled_server::spawn_with_provider(layout.config("modules"), runtime)
+            .await
+            .unwrap();
     let (session, _connection) = open(&server, &mut provider, &layout.linked).await;
     let response = crate::support::loopback_client()
         .post(format!(
@@ -532,7 +539,7 @@ async fn failed_removal_restores_branch_recovery_facts() {
         &["config", "branch.topic.shaman-base-branch", "main"],
     );
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         layout.config("failed-removal-recovery"),
         vec![runtime],
         Default::default(),
@@ -593,7 +600,7 @@ async fn removal_of_failed_preparation_needs_no_session_and_force_refuses_replac
     let layout = Layout::new();
     let (runtime, _) = ControlledProvider::new();
     let config = layout.config("failed-preparation");
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime],
         Default::default(),
@@ -703,7 +710,7 @@ async fn removal_retires_an_interrupted_admission_and_restart_keeps_its_prompt_c
     let layout = Layout::new();
     let config = layout.config("removed-interrupted-admission");
     let (runtime, mut provider) = ControlledProvider::new();
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         Default::default(),
@@ -763,7 +770,7 @@ async fn removal_retires_an_interrupted_admission_and_restart_keeps_its_prompt_c
     assert!(provider.try_next_start().is_none());
     server.shutdown().await.unwrap();
 
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config.clone(),
         vec![runtime.clone()],
         Default::default(),
@@ -803,7 +810,7 @@ async fn removal_retires_an_interrupted_admission_and_restart_keeps_its_prompt_c
     assert!(provider.try_next_start().is_none());
     server.shutdown().await.unwrap();
 
-    let server = server::spawn_with_source_control(
+    let server = crate::support::enabled_server::spawn_with_source_control(
         config,
         vec![runtime],
         Default::default(),
