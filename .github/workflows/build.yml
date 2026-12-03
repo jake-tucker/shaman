@@ -96,30 +96,37 @@ jobs:
         run: Invoke-ScriptAnalyzer -Path scripts/test-install.ps1 -ExcludeRule PSAvoidUsingWriteHost -EnableExit
 
   # scripts/migrate-subsessions.py migrates a user's own database and config document on whichever platform they run
-  # Shaman, with nothing but the Python standard library, so its suite runs on each, on the Python the runner has.
+  # Shaman, with nothing but the Python standard library from 3.8 on, so its suite runs on each platform and
+  # architecture Shaman ships for, on a current Python and, wherever a 3.8 build exists, on 3.8 itself.
   migration-script:
-    name: Migration script (${{ matrix.runner }})
+    name: Migration script (${{ matrix.runner }}, Python ${{ matrix.python }})
     if: ${{ !inputs.tag }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, python: python3 }
-          - { runner: macos-15, python: python3 }
-          - { runner: windows-2025, python: python }
+          - { runner: ubuntu-24.04, python: "3.8" }
+          - { runner: ubuntu-24.04, python: "3.x" }
+          - { runner: ubuntu-24.04-arm, python: "3.x" }
+          # No Python 3.8 is built for Apple silicon.
+          - { runner: macos-15, python: "3.x" }
+          - { runner: windows-2025, python: "3.8" }
+          - { runner: windows-2025, python: "3.x" }
+          - { runner: windows-11-arm, python: "3.x" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
       - name: Test the subsession migration script
-        env:
-          PYTHON: ${{ matrix.python }}
         shell: bash
         run: |
-          "$PYTHON" --version
-          "$PYTHON" -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
-          "$PYTHON" -m unittest -v scripts/test_migrate_subsessions.py
+          python --version
+          python -c 'import sqlite3; print("SQLite", sqlite3.sqlite_version)'
+          python -m unittest -v scripts/test_migrate_subsessions.py
 
   # What a Peer may ask of a Serving Server is held to compatibility (ADR-0078). A PR's schema of that wire is judged
   # against its base's: a removal, rename, retype, newly required field or dropped default fails unless PROTOCOL_FLOOR
