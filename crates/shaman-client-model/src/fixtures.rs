@@ -473,6 +473,24 @@ pub(crate) fn hear_catalog(
     }
 }
 
+/// What a Serving Server keeps of the Peer named `peer_name` that spawned a
+/// peer-owned remote Subagent from its Session `parent`.
+pub(crate) fn remote_parent(
+    peer_name: &str,
+    parent: shaman_protocol::SessionId,
+) -> shaman_protocol::RemoteParent {
+    shaman_protocol::RemoteParent {
+        peer_fingerprint: format!("{peer_name}-fp"),
+        peer_name: peer_name.to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
+    }
+}
+
 /// A Remote named `name` whose key is `fingerprint`, standing as `status`.
 pub(crate) fn remote(
     name: &str,

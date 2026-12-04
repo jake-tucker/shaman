@@ -255,6 +255,24 @@ pub const PANDA: IndexedPanda = IndexedPanda {
     info: Color::Indexed(111),
 };
 
+/// What a Serving Server keeps of the Peer named `peer_name` that spawned a
+/// peer-owned remote Subagent from its Session `parent`.
+pub fn remote_parent(
+    peer_name: &str,
+    parent: shaman::protocol::SessionId,
+) -> shaman::protocol::RemoteParent {
+    shaman::protocol::RemoteParent {
+        peer_fingerprint: format!("{peer_name}-key"),
+        peer_name: peer_name.to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+    }
+}
+
 pub fn connected_application(workspace: &std::path::Path) -> Application {
     connected_application_with_terminal_facts(workspace, TerminalFacts::default())
 }

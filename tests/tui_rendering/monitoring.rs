@@ -268,16 +268,9 @@ fn a_monitoring_peer_owned_subagent_says_whose_it_is_and_that_escape_stops_its_w
     let workspace = workspace_dir();
     let mut snapshot = monitoring_snapshot(workspace.path(), seconds_ago(3), &["cargo test"]);
     let parent = SessionId::new();
-    snapshot.session.remote_parent = Some(shaman::protocol::RemoteParent {
-        peer_fingerprint: "laptop-key".to_owned(),
-        peer_name: "laptop".to_owned(),
-        parent_session_id: parent,
-        root_session_id: parent,
-        delegator_name: None,
-        ancestor_depth: 1,
-        origin_max_depth: 3,
-        origin_max_concurrent: 4,
-    });
+    snapshot.session.remote_parent = Some(crate::tui_rendering::support::remote_parent(
+        "laptop", parent,
+    ));
     let mut application = attached(workspace.path(), snapshot);
 
     let monitoring = drawn(&application);

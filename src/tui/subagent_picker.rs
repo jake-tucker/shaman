@@ -5,8 +5,9 @@
 //! Subagent Picker rows, read live from the open Session's tree — on
 //! whichever Server each Subagent lives — or, until that tree is in hand,
 //! from the open Session's snapshot, so a Subagent spawning or settling moves
-//! the picker the moment either stream says so. All the picker holds is that it is open, the entry the reader is on,
-//! and the geometry the frame in force drew so the pointer can answer a row.
+//! the picker the moment either stream says so. All the picker holds is that
+//! it is open, the entry the reader is on, and the geometry the frame in force
+//! drew so the pointer can answer a row.
 
 use std::cell::RefCell;
 use std::ops::Range;

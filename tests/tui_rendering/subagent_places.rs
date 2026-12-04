@@ -779,16 +779,9 @@ fn peer_owned_subagent(
         &remote_workspace("ledger"),
     );
     snapshot.session.parent = None;
-    snapshot.session.remote_parent = Some(shaman::protocol::RemoteParent {
-        peer_fingerprint: "laptop-key".to_owned(),
-        peer_name: peer_name.to_owned(),
-        parent_session_id: parent,
-        root_session_id: parent,
-        delegator_name: None,
-        ancestor_depth: 1,
-        origin_max_depth: 3,
-        origin_max_concurrent: 4,
-    });
+    snapshot.session.remote_parent = Some(crate::tui_rendering::support::remote_parent(
+        peer_name, parent,
+    ));
     snapshot
 }
 
@@ -1162,5 +1155,126 @@ fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths(
         drawn(&application).contains("Subagent: Explore · studio › Sidekick:"),
         "the row already on screen is named in studio's own spelling: {}",
         drawn(&application)
+    );
+}
+
+/// `application` with a tree headed here holding the remote Subagent
+/// `ledger` on studio, which the reader opened from the Aside.
+fn opened_remote_subagent(
+    application: &mut Application,
+    here: &Path,
+    top: SessionId,
+    ledger: SessionId,
+    snapshot: SessionSnapshot,
+) {
+    open_tree(
+        application,
+        here,
+        top,
+        tree(
+            top_level(top, here),
+            vec![on_remote(
+                entry(
+                    ledger,
+                    top,
+                    0,
+                    ("Ledger", "Bind the ledger"),
+                    &remote_workspace("ledger"),
+                ),
+                false,
+            )],
+        ),
+    );
+    click_aside_row(application, "Bind the ledger");
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttached {
+            reference: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), ledger),
+            snapshot,
+        })
+        .expect("attach the remote subagent");
+}
+
+#[test]
+fn the_headers_remote_icon_chooses_the_icon_of_the_remote_the_open_subagent_lives_on() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let mut application = client(here, true, Some(None));
+    opened_remote_subagent(
+        &mut application,
+        here,
+        top,
+        ledger,
+        peer_owned_subagent(ledger, top, "laptop"),
+    );
+
+    let header = &main_rows(&application)[0];
+    assert!(
+        header.contains(&format!("{MONITOR} studio")),
+        "the header names the open subagent's remote beside its glyph: {header:?}"
+    );
+    press_text(&mut application, &MONITOR.to_string());
+    let chosen = press_key(&mut application, crossterm::event::KeyCode::Enter);
+    let ApplicationTransition::SetRemoteIcon { name, .. } = chosen else {
+        panic!("the header's remote glyph opens the icon picker over a remote: {chosen:?}");
+    };
+    assert_eq!(
+        name, OUR_NAME,
+        "the icon chosen is the open subagent's remote's, not the outlook's server's"
+    );
+}
+
+#[test]
+fn a_subagents_icon_in_the_header_is_no_way_into_choosing_it() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let mut snapshot = peer_owned_subagent(SessionId::new(), SessionId::new(), "laptop");
+    snapshot.title = "Bind the ledger".to_owned();
+    snapshot.icon = Some("md-bug".to_owned());
+    let mut application = attached(client(here, true, None), snapshot);
+    let bug = shaman_icons::glyph("md-bug").expect("the catalog carries md-bug");
+
+    assert!(
+        main_rows(&application)[0].contains(&format!("{bug} Bind the ledger")),
+        "the subagent's icon stands beside its title: {:?}",
+        main_rows(&application)[0]
+    );
+    assert_eq!(
+        press_text(&mut application, &bug.to_string()),
+        ApplicationTransition::Continue,
+        "a subagent's icon is not the user's to choose"
+    );
+    assert!(
+        !main_rows(&application).join("\n").contains("Choose"),
+        "and no icon picker opens: {:#?}",
+        main_rows(&application)
+    );
+}
+
+#[test]
+fn an_attach_from_another_server_than_the_route_or_the_outlook_is_taken_nowhere() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let open = SessionId::new();
+    let mut application = attached(
+        client(here, false, Some(None)),
+        failed_session_snapshot(open, PromptId::new(), "Open work", here),
+    );
+
+    let stranger = SessionId::new();
+    assert_eq!(
+        application
+            .handle_event(ApplicationEvent::OriginSessionAttached {
+                reference: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), stranger),
+                snapshot: peer_owned_subagent(stranger, SessionId::new(), "laptop"),
+            })
+            .expect("take the stray attach"),
+        ApplicationTransition::Continue
+    );
+    let rows = main_rows(&application).join("\n");
+    assert!(
+        rows.contains("Open work") && !rows.contains("Bind the ledger"),
+        "a session neither the route nor the outlook names does not replace the open one: \
+         {rows}"
     );
 }

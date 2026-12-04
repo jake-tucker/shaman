@@ -2761,7 +2761,7 @@ impl TuiState {
     fn follow_move(&mut self, left: &crate::protocol::WorkspaceId) {
         // Any Session's Move leaves the picker open on it saying where it stood.
         self.move_picker_stale = true;
-        if self.in_subagent_view() {
+        if self.model.is_subagent_session() {
             return;
         }
         let Some(session) = self
@@ -2892,26 +2892,12 @@ impl TuiState {
             .map(|current| SessionReference::new(current.origin.clone(), session_id))
     }
 
-    /// Whether the reader is in a Subagent's Session — one spawned here, or a
-    /// peer-owned one a Peer spawned on this Server. Every property of
-    /// viewing one keys off this one reading: the composer standing down and
-    /// the input mode that keeps Prompt delivery out of reach.
-    pub(super) fn in_subagent_view(&self) -> bool {
-        self.model.is_subagent_session()
-    }
-
-    /// The working Subagents the Subagent Picker browses, as the shared
-    /// model lists them: every working Subagent beneath the open Session at
-    /// any depth, on whichever Server it lives, as the tree they spawned in.
-    pub(super) fn subagent_picker_rows(&self) -> Vec<SubagentPickerRow> {
-        self.model.subagent_picker_rows()
-    }
-
     /// The Sessions the Subagent Picker's selection walks: each row choosing
     /// opens, a row on a Server this Client holds no Pairing with standing
     /// among them unchosen.
     fn working_subagent_references(&self) -> Vec<SessionReference> {
-        self.subagent_picker_rows()
+        self.model
+            .subagent_picker_rows()
             .into_iter()
             .filter(SubagentPickerRow::opens)
             .map(|row| row.session)
@@ -2950,7 +2936,8 @@ impl TuiState {
     /// (brokered, or its Provider stopping one alone as its Origin's catalog
     /// declares, on a Server this Client reaches and that answers).
     pub(super) fn subagent_stop_offered(&self, subagent: &SessionReference) -> bool {
-        self.subagent_picker_rows()
+        self.model
+            .subagent_picker_rows()
             .iter()
             .any(|row| row.session == *subagent && row.stoppable())
     }
@@ -8585,7 +8572,7 @@ impl Application {
     /// paste the reader pointed at. Answers whether one is drawn there: a
     /// right press anywhere else in the draft opens nothing here.
     fn open_composer_menu_at(&mut self, position: Position) -> bool {
-        if self.state.overlay_owns_input() || self.state.in_subagent_view() {
+        if self.state.overlay_owns_input() || self.state.model.is_subagent_session() {
             return false;
         }
         let Some(paste) = self
@@ -9434,7 +9421,7 @@ impl Application {
     fn paste_from_clipboard(&mut self) -> ApplicationTransition {
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
-            || self.state.in_subagent_view()
+            || self.state.model.is_subagent_session()
             || !matches!(self.state.model.composer_mode(), ComposerMode::Draft)
         {
             return ApplicationTransition::Continue;
@@ -10302,10 +10289,6 @@ impl Application {
         }
     }
 
-    /// Opens `session` on the Server it lives on, which is not the one the
-    /// Outlook faces: a Subagent of the open tree on a Remote. The Outlook
-    /// turns toward it as opening a row of it under Everywhere does, toward
-    /// the Workspace the client remembers there.
     /// Opens `session`, a Session of the tree the reader is in, on the
     /// Server it lives on, which is not the one the Outlook faces: a remote
     /// Subagent, or the Session a Subagent there steps back to. The Outlook
@@ -10317,6 +10300,12 @@ impl Application {
         ApplicationTransition::AttachSession(session)
     }
 
+    /// Opens `session`, a top-level Session heading a tree of its own — a
+    /// Sidekick's, opened from a Prompt it sent — on the Server it lives on,
+    /// which is not the one the Outlook faces. The Outlook turns toward it as
+    /// opening a row of it under Everywhere does, toward the Workspace the
+    /// client remembers there, since that Session is now what the main view
+    /// is for.
     fn open_across_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
         self.state.turn_outlook_for_session(
             session.clone(),
@@ -10540,7 +10529,7 @@ impl Application {
             SemanticCommandId::ComposerPlaceCursor => {
                 if !self.state.overlay_owns_input()
                     && !self.state.reconnect_overlay_visible()
-                    && !self.state.in_subagent_view()
+                    && !self.state.model.is_subagent_session()
                     && let SemanticSubject::ComposerCursor(target) = invocation.subject
                 {
                     self.state
@@ -13478,7 +13467,7 @@ impl Application {
         // own key table: Escape leaves for the parent instead of arming an
         // interrupt, the reading keys stay, and the composer's keys — text,
         // history, submission — reach nothing.
-        if self.state.in_subagent_view() {
+        if self.state.model.is_subagent_session() {
             // A settled Subagent whose Watches outlive it is still stopped
             // from its own Session: Escape there arms stopping the Watches in
             // its subtree and none above it, and leaves the view once there

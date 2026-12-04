@@ -6305,6 +6305,7 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
     let places = state.places();
     let catalog = state.model_picker.catalog_names();
     state
+        .model
         .subagent_picker_rows()
         .into_iter()
         .map(|row| {

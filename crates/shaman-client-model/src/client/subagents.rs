@@ -874,16 +874,7 @@ mod tests {
     /// spawned by `parent` on the Server paired with studio.
     fn remote_subagent_snapshot(session_id: SessionId, parent: SessionId) -> SessionSnapshot {
         let mut snapshot = blank_snapshot(session_id, "Remote work");
-        snapshot.session.remote_parent = Some(shaman_protocol::RemoteParent {
-            peer_fingerprint: "laptop-fp".to_owned(),
-            peer_name: "laptop".to_owned(),
-            parent_session_id: parent,
-            root_session_id: parent,
-            delegator_name: None,
-            ancestor_depth: 1,
-            origin_max_depth: 4,
-            origin_max_concurrent: 10,
-        });
+        snapshot.session.remote_parent = Some(crate::fixtures::remote_parent("laptop", parent));
         snapshot
     }
 
