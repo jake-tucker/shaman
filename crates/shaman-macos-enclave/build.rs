@@ -12,6 +12,7 @@ use std::{
 };
 
 /// The oldest macOS Shaman runs on, as Rust's own `aarch64-apple-darwin` target sets it.
+/// `scripts/check-macos-linkage.sh` reads it from this line, to check the binary asks for exactly it.
 const MINIMUM_MACOS: (u32, u32) = (11, 0);
 
 fn main() {

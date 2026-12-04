@@ -214,6 +214,9 @@ shaman-pairing-wire = { path = "crates/shaman-pairing-wire" }
 rand_core = "0.6.4"
 # A real Relay in-process, which the Relay tests drive a Server against.
 shaman-relay = { path = "crates/shaman-relay" }
+# What the Secure Enclave answers, which the Secure Enclave store's tests answer as on every platform, where a stand-in
+# for the chip answers in its place.
+shaman-macos-enclave = { path = "crates/shaman-macos-enclave" }
 # Marks the test binaries the way `src/main.rs` marks Shaman's, so a Server a test starts in-process identifies its
 # executable without hashing the whole of it; see `tests/support/build_id.rs`.
 shaman-build-id = { path = "crates/shaman-build-id" }

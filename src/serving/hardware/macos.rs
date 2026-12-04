@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use shaman_macos_enclave::{Created, Error as EnclaveError, ErrorKind as EnclaveErrorKind};
 
 use super::{
     HardwareCause, HardwareError, HardwareKeyRef, HardwareKeyStore, HardwareProbe, HardwareSigning,
@@ -33,11 +34,11 @@ pub(crate) trait Enclave: Send + Sync + 'static {
     fn is_available(&self) -> bool;
 
     /// A new key: its opaque blob, and its DER SubjectPublicKeyInfo.
-    fn create(&self) -> Result<(Vec<u8>, Vec<u8>), EnclaveFailure>;
+    fn create(&self) -> Result<Created, EnclaveError>;
 
     /// The key `blob` names. A blob another Mac's chip made may open, and be
     /// refused only as it first signs.
-    fn open(&self, blob: &[u8]) -> Result<Self::Key, EnclaveFailure>;
+    fn open(&self, blob: &[u8]) -> Result<Self::Key, EnclaveError>;
 }
 
 /// A key the Secure Enclave opened from its blob.
@@ -47,50 +48,23 @@ pub(crate) trait EnclaveKey: Send + 'static {
 
     /// The key's ASN.1 DER ECDSA signature over the SHA-256 digest of
     /// `message`.
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveFailure>;
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError>;
 }
 
-/// Why the Secure Enclave did not do as asked: by kind, and as it said.
-#[derive(Debug)]
-pub(crate) struct EnclaveFailure {
-    pub(crate) kind: EnclaveFailureKind,
-    pub(crate) said: String,
-}
-
-/// What kind of failure an [`EnclaveFailure`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnclaveFailureKind {
-    /// This Mac has no Secure Enclave.
-    Unavailable,
-    /// The chip refuses the key for good (`CryptoTokenKit` `-3`, `-10`, or
-    /// the Apple Keystore's refusal).
-    PermanentChipRefusal,
-    /// The chip asks for this Mac to be unlocked first (`CryptoTokenKit`
-    /// `-9`).
-    AuthOrLock,
-    /// It failed otherwise.
-    Other,
-}
-
-impl EnclaveFailure {
-    /// The hardware error it is.
-    fn hardware_error(self) -> HardwareError {
-        match self.kind {
-            EnclaveFailureKind::Unavailable => HardwareError::Unavailable(no_enclave()),
-            EnclaveFailureKind::PermanentChipRefusal => {
-                tracing::warn!("the Secure Enclave refuses the key for good: {}", self.said);
-                HardwareError::PermanentRefusal(PermanentLossReason::MacosChipRefusal)
-            }
-            EnclaveFailureKind::AuthOrLock => {
-                tracing::warn!(
-                    "the Secure Enclave asks for this Mac to be unlocked: {}",
-                    self.said
-                );
-                HardwareError::FixableBlock(HardwareCause::MacosEnclaveAuthLocked)
-            }
-            EnclaveFailureKind::Other => {
-                HardwareError::Transient(anyhow!("the Secure Enclave failed: {}", self.said))
-            }
+/// The hardware error the Secure Enclave's `error` is.
+fn hardware_error(error: EnclaveError) -> HardwareError {
+    match error.kind() {
+        EnclaveErrorKind::Unavailable => HardwareError::Unavailable(no_enclave()),
+        EnclaveErrorKind::PermanentChipRefusal => {
+            tracing::warn!("the Secure Enclave refuses the key for good: {error}");
+            HardwareError::PermanentRefusal(PermanentLossReason::MacosChipRefusal)
+        }
+        EnclaveErrorKind::AuthOrLock => {
+            tracing::warn!("the Secure Enclave asks for this Mac to be unlocked: {error}");
+            HardwareError::FixableBlock(HardwareCause::MacosEnclaveAuthLocked)
+        }
+        EnclaveErrorKind::Other => {
+            HardwareError::Transient(anyhow!("the Secure Enclave failed: {error}"))
         }
     }
 }
@@ -98,6 +72,17 @@ impl EnclaveFailure {
 /// Why no key can be kept on a Mac with no Secure Enclave.
 fn no_enclave() -> HardwareCause {
     HardwareCause::NoHardware("CryptoKit finds none on this Mac".to_owned())
+}
+
+/// The item a Secure Enclave key's blob is kept as, of the key `key_ref`
+/// names: a key of another platform's hardware is refused for good.
+fn item_of(key_ref: &HardwareKeyRef) -> Result<&ItemId, HardwareError> {
+    match key_ref {
+        HardwareKeyRef::MacosSecureEnclave { item } => Ok(item),
+        HardwareKeyRef::WindowsTpm { .. } | HardwareKeyRef::LinuxTpm { .. } => Err(
+            HardwareError::PermanentRefusal(PermanentLossReason::PlatformMismatch),
+        ),
+    }
 }
 
 /// Whether the login keychain is there and unlocked, as a probe asks it,
@@ -137,9 +122,7 @@ impl<E: Enclave> MacosSecureEnclaveKeyStore<E> {
         let enclave = Arc::clone(&self.enclave);
         HardwareSigner::spawn(
             move || {
-                let key = enclave
-                    .open(&blob)
-                    .map_err(EnclaveFailure::hardware_error)?;
+                let key = enclave.open(&blob).map_err(hardware_error)?;
                 Ok((key.public_key(), EnclaveHandle(key)))
             },
             self.signing,
@@ -214,10 +197,7 @@ impl<E: Enclave> HardwareKeyStore for MacosSecureEnclaveKeyStore<E> {
         if !self.enclave.is_available() {
             return Err(HardwareError::Unavailable(no_enclave()));
         }
-        let (blob, public_key) = self
-            .enclave
-            .create()
-            .map_err(EnclaveFailure::hardware_error)?;
+        let Created { blob, public_key } = self.enclave.create().map_err(hardware_error)?;
         let item = self.keep(label, &blob)?;
         let signed = self.signer(blob).and_then(|signer| {
             if crate::signer::Signer::public_key(&signer) != public_key {
@@ -237,11 +217,7 @@ impl<E: Enclave> HardwareKeyStore for MacosSecureEnclaveKeyStore<E> {
     }
 
     fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
-        let HardwareKeyRef::MacosSecureEnclave { item } = key_ref else {
-            return Err(HardwareError::PermanentRefusal(
-                PermanentLossReason::PlatformMismatch,
-            ));
-        };
+        let item = item_of(key_ref)?;
         if !self.enclave.is_available() {
             return Err(HardwareError::Unavailable(no_enclave()));
         }
@@ -268,13 +244,8 @@ impl<E: Enclave> HardwareKeyStore for MacosSecureEnclaveKeyStore<E> {
     }
 
     fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
-        let HardwareKeyRef::MacosSecureEnclave { item } = key_ref else {
-            return Err(HardwareError::PermanentRefusal(
-                PermanentLossReason::PlatformMismatch,
-            ));
-        };
         // The chip keeps nothing of the key: the blob is all there is of it.
-        self.blobs.delete(item).map_err(|left| {
+        self.blobs.delete(item_of(key_ref)?).map_err(|left| {
             HardwareError::Transient(
                 anyhow!("{left:#}").context("delete a Secure Enclave key from the login keychain"),
             )
@@ -289,7 +260,7 @@ impl<K: EnclaveKey> SigningHandle for EnclaveHandle<K> {
     fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
         self.0
             .sign(message)
-            .map_err(|failed| HandleFailure::Failed(failed.hardware_error()))
+            .map_err(|failed| HandleFailure::Failed(hardware_error(failed)))
     }
 
     /// Never asked: the Secure Enclave never answers that a key's handle is
@@ -304,23 +275,6 @@ impl<K: EnclaveKey> SigningHandle for EnclaveHandle<K> {
 pub(crate) struct SecureEnclave;
 
 #[cfg(target_os = "macos")]
-impl SecureEnclave {
-    fn failure(error: shaman_macos_enclave::Error) -> EnclaveFailure {
-        use shaman_macos_enclave::ErrorKind;
-
-        EnclaveFailure {
-            kind: match error.kind() {
-                ErrorKind::Unavailable => EnclaveFailureKind::Unavailable,
-                ErrorKind::PermanentChipRefusal => EnclaveFailureKind::PermanentChipRefusal,
-                ErrorKind::AuthOrLock => EnclaveFailureKind::AuthOrLock,
-                ErrorKind::Other => EnclaveFailureKind::Other,
-            },
-            said: error.to_string(),
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 impl Enclave for SecureEnclave {
     type Key = shaman_macos_enclave::Key;
 
@@ -328,13 +282,12 @@ impl Enclave for SecureEnclave {
         shaman_macos_enclave::is_available()
     }
 
-    fn create(&self) -> Result<(Vec<u8>, Vec<u8>), EnclaveFailure> {
-        let created = shaman_macos_enclave::create().map_err(Self::failure)?;
-        Ok((created.blob, created.public_key))
+    fn create(&self) -> Result<Created, EnclaveError> {
+        shaman_macos_enclave::create()
     }
 
-    fn open(&self, blob: &[u8]) -> Result<Self::Key, EnclaveFailure> {
-        shaman_macos_enclave::Key::open(blob).map_err(Self::failure)
+    fn open(&self, blob: &[u8]) -> Result<Self::Key, EnclaveError> {
+        shaman_macos_enclave::Key::open(blob)
     }
 }
 
@@ -344,8 +297,8 @@ impl EnclaveKey for shaman_macos_enclave::Key {
         shaman_macos_enclave::Key::public_key(self).to_vec()
     }
 
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveFailure> {
-        shaman_macos_enclave::Key::sign(self, message).map_err(SecureEnclave::failure)
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
+        shaman_macos_enclave::Key::sign(self, message)
     }
 }
 
@@ -394,7 +347,7 @@ mod tests {
         chip: [u8; CHIP_LEN],
         available: AtomicBool,
         /// How the chip fails every create, open and signature, if at all.
-        failing: Mutex<Option<EnclaveFailureKind>>,
+        failing: Mutex<Option<EnclaveErrorKind>>,
         creates: AtomicUsize,
         opens: AtomicUsize,
     }
@@ -412,12 +365,13 @@ mod tests {
     }
 
     impl FakeEnclave {
-        fn failure(&self) -> Result<(), EnclaveFailure> {
+        fn failure(&self) -> Result<(), EnclaveError> {
             match *self.failing.lock().unwrap() {
-                Some(kind) => Err(EnclaveFailure {
+                Some(kind) => Err(EnclaveError::new(
                     kind,
-                    said: format!("the fake chip fails as {kind:?}"),
-                }),
+                    -1,
+                    format!("the fake chip fails as {kind:?}"),
+                )),
                 None => Ok(()),
             }
         }
@@ -438,21 +392,27 @@ mod tests {
             self.available.load(Ordering::SeqCst)
         }
 
-        fn create(&self) -> Result<(Vec<u8>, Vec<u8>), EnclaveFailure> {
+        fn create(&self) -> Result<Created, EnclaveError> {
             self.creates.fetch_add(1, Ordering::SeqCst);
             self.failure()?;
             let key = rcgen::KeyPair::generate().unwrap();
             let mut blob = self.chip.to_vec();
             blob.extend(key.serialize_der());
-            Ok((blob, rcgen::PublicKeyData::subject_public_key_info(&key)))
+            Ok(Created {
+                blob,
+                public_key: rcgen::PublicKeyData::subject_public_key_info(&key),
+            })
         }
 
-        fn open(&self, blob: &[u8]) -> Result<FakeKey, EnclaveFailure> {
+        fn open(&self, blob: &[u8]) -> Result<FakeKey, EnclaveError> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             self.failure()?;
-            let refused = || EnclaveFailure {
-                kind: EnclaveFailureKind::PermanentChipRefusal,
-                said: "CryptoTokenKit -3: corrupted objectID detected".to_owned(),
+            let refused = || {
+                EnclaveError::new(
+                    EnclaveErrorKind::PermanentChipRefusal,
+                    -3,
+                    "CryptoTokenKit -3: corrupted objectID detected",
+                )
             };
             let (chip, key) = blob.split_at_checked(CHIP_LEN).ok_or_else(refused)?;
             Ok(FakeKey {
@@ -468,13 +428,14 @@ mod tests {
             Signer::public_key(&self.key)
         }
 
-        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveFailure> {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, EnclaveError> {
             self.enclave.failure()?;
             if self.foreign {
-                return Err(EnclaveFailure {
-                    kind: EnclaveFailureKind::PermanentChipRefusal,
-                    said: "CryptoTokenKit -3".to_owned(),
-                });
+                return Err(EnclaveError::new(
+                    EnclaveErrorKind::PermanentChipRefusal,
+                    -3,
+                    "CryptoTokenKit -3",
+                ));
             }
             Ok(Signer::sign(&self.key, message).unwrap())
         }
@@ -521,7 +482,7 @@ mod tests {
     }
 
     /// The item a key ref names.
-    fn item_of(key_ref: &HardwareKeyRef) -> ItemId {
+    fn item_named(key_ref: &HardwareKeyRef) -> ItemId {
         let HardwareKeyRef::MacosSecureEnclave { item } = key_ref else {
             panic!("a Secure Enclave key ref: {key_ref:?}");
         };
@@ -534,6 +495,20 @@ mod tests {
             .chain()
             .find_map(|cause| cause.downcast_ref::<HardwareError>())
             .unwrap_or_else(|| panic!("a hardware error: {error:#}"))
+    }
+
+    /// Asserts that what `signer` signs proves it to a Relay, as a proof
+    /// verified under its key.
+    fn assert_proves(signer: &IdentitySigner) {
+        let nonce = [3; shaman_relay_protocol::NONCE_LEN];
+        let public_key = signer.public_key();
+        let message =
+            shaman_relay_protocol::proof_message("wss://relay.example", &nonce, public_key);
+        let proof = signer.sign(&message).unwrap();
+        assert_eq!(
+            shaman_relay_protocol::verify_proof("wss://relay.example", public_key, &nonce, &proof),
+            Ok(())
+        );
     }
 
     /// A probe finds the Secure Enclave available where the chip is there
@@ -569,19 +544,12 @@ mod tests {
     fn a_key_made_is_kept_as_its_blob_and_opens_again() {
         let (_, blobs, _, store) = fixture();
         let (key_ref, signer) = store.create(LABEL).unwrap();
-        let item = item_of(&key_ref);
+        let item = item_named(&key_ref);
         assert_eq!(blobs.contents().len(), 1);
         assert_eq!(blobs.label(&item).as_deref(), Some(LABEL));
 
-        let nonce = [3; shaman_relay_protocol::NONCE_LEN];
         let public_key = signer.public_key().to_vec();
-        let message =
-            shaman_relay_protocol::proof_message("wss://relay.example", &nonce, &public_key);
-        let proof = signer.sign(&message).unwrap();
-        assert_eq!(
-            shaman_relay_protocol::verify_proof("wss://relay.example", &public_key, &nonce, &proof),
-            Ok(())
-        );
+        assert_proves(&signer);
 
         let opened = store.open(&key_ref).unwrap();
         assert_eq!(opened.public_key(), public_key);
@@ -589,7 +557,7 @@ mod tests {
 
         let (other, _) = store.create(LABEL).unwrap();
         assert_ne!(
-            item_of(&other),
+            item_named(&other),
             item,
             "each key is kept as an item of its own"
         );
@@ -647,7 +615,7 @@ mod tests {
 
         for (kind, matches) in [
             (
-                EnclaveFailureKind::AuthOrLock,
+                EnclaveErrorKind::AuthOrLock,
                 (|error: &HardwareError| {
                     matches!(
                         error,
@@ -655,16 +623,16 @@ mod tests {
                     )
                 }) as fn(&HardwareError) -> bool,
             ),
-            (EnclaveFailureKind::Other, |error| {
+            (EnclaveErrorKind::Other, |error| {
                 matches!(error, HardwareError::Transient(_))
             }),
-            (EnclaveFailureKind::Unavailable, |error| {
+            (EnclaveErrorKind::Unavailable, |error| {
                 matches!(
                     error,
                     HardwareError::Unavailable(HardwareCause::NoHardware(_))
                 )
             }),
-            (EnclaveFailureKind::PermanentChipRefusal, |error| {
+            (EnclaveErrorKind::PermanentChipRefusal, |error| {
                 matches!(
                     error,
                     HardwareError::PermanentRefusal(PermanentLossReason::MacosChipRefusal)
@@ -679,7 +647,7 @@ mod tests {
 
         *enclave.failing.lock().unwrap() = None;
         let (key_ref, signer) = store.create(LABEL).unwrap();
-        *enclave.failing.lock().unwrap() = Some(EnclaveFailureKind::AuthOrLock);
+        *enclave.failing.lock().unwrap() = Some(EnclaveErrorKind::AuthOrLock);
         assert!(matches!(
             refused(&signer.sign(b"message").unwrap_err()),
             HardwareError::FixableBlock(HardwareCause::MacosEnclaveAuthLocked)
@@ -708,7 +676,7 @@ mod tests {
         ));
         blobs.set_available(true);
 
-        blobs.delete(&item_of(&key_ref)).unwrap();
+        blobs.delete(&item_named(&key_ref)).unwrap();
         assert!(matches!(
             store.open(&key_ref).err().unwrap(),
             HardwareError::FixableBlock(HardwareCause::MacosKeychainItemMissing)
@@ -744,7 +712,7 @@ mod tests {
     fn another_macs_key_is_refused_for_good_as_it_first_signs() {
         let (_, elsewhere_blobs, _, elsewhere) = fixture();
         let (made_elsewhere, _) = elsewhere.create(LABEL).unwrap();
-        let Stored::Found(blob) = elsewhere_blobs.get(&item_of(&made_elsewhere)).unwrap() else {
+        let Stored::Found(blob) = elsewhere_blobs.get(&item_named(&made_elsewhere)).unwrap() else {
             panic!("the other Mac keeps the blob");
         };
 
@@ -825,23 +793,11 @@ mod tests {
             assert_eq!(store.probe(), HardwareProbe::Available);
 
             let (key_ref, signer) = store.create(LABEL).unwrap();
-            let item = item_of(&key_ref);
+            let item = item_named(&key_ref);
             assert_eq!(blobs.label(&item).as_deref(), Some(LABEL));
             let public_key = signer.public_key().to_vec();
             assert_eq!(public_key.len(), 91);
-            let nonce = [5; shaman_relay_protocol::NONCE_LEN];
-            let message =
-                shaman_relay_protocol::proof_message("wss://relay.example", &nonce, &public_key);
-            let proof = signer.sign(&message).unwrap();
-            assert_eq!(
-                shaman_relay_protocol::verify_proof(
-                    "wss://relay.example",
-                    &public_key,
-                    &nonce,
-                    &proof
-                ),
-                Ok(())
-            );
+            assert_proves(&signer);
             drop(signer);
 
             let opened = store.open(&key_ref).unwrap();
@@ -866,7 +822,7 @@ mod tests {
             let store = store_over(&blobs);
             let (key_ref, signer) = store.create(LABEL).unwrap();
             drop(signer);
-            let item = item_of(&key_ref);
+            let item = item_named(&key_ref);
             let Stored::Found(mut blob) = blobs.get(&item).unwrap() else {
                 panic!("the blob is kept");
             };
@@ -937,26 +893,7 @@ mod tests {
                 "no key is kept in the data directory"
             );
 
-            let nonce = [8; shaman_relay_protocol::NONCE_LEN];
-            let proof = identity
-                .signer()
-                .await
-                .unwrap()
-                .sign(&shaman_relay_protocol::proof_message(
-                    "wss://relay.example",
-                    &nonce,
-                    &public_key,
-                ))
-                .unwrap();
-            assert_eq!(
-                shaman_relay_protocol::verify_proof(
-                    "wss://relay.example",
-                    &public_key,
-                    &nonce,
-                    &proof
-                ),
-                Ok(())
-            );
+            assert_proves(&identity.signer().await.unwrap());
             drop(identity);
 
             let restarted = IdentityKey::kept_in(directory.path(), keeping());

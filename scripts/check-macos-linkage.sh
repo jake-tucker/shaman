@@ -2,13 +2,21 @@
 # Checks that a macOS build of shaman links only what every Mac it runs on already carries, so it runs from anywhere,
 # as a bare executable or inside Shaman.app, with no entitlement, no provisioning profile and nothing bundled beside it
 # (ADR-0097): every dylib it links is under /usr/lib or /System/Library, it has no LC_RPATH to look anywhere else
-# from, and it asks for no newer macOS than the oldest Shaman runs on.
+# from, and the macOS it names as its minimum is exactly the oldest Shaman runs on.
 #
-#   scripts/check-macos-linkage.sh target/aarch64-apple-darwin/release/shaman [minimum macOS, default 11.0]
+#   scripts/check-macos-linkage.sh target/aarch64-apple-darwin/release/shaman [minimum macOS]
+#
+# The minimum defaults to MINIMUM_MACOS in crates/shaman-macos-enclave/build.rs, which the Secure Enclave bridge is
+# built for, and Rust's aarch64-apple-darwin target sets for the binary; keep the two in step.
 set -euo pipefail
 
 binary=${1:?usage: $0 <binary> [minimum macOS]}
-minimum=${2:-11.0}
+minimum=${2:-$(sed -nE 's/^const MINIMUM_MACOS: \(u32, u32\) = \(([0-9]+), ([0-9]+)\);$/\1.\2/p' \
+  "$(dirname "$0")/../crates/shaman-macos-enclave/build.rs")}
+if [ -z "$minimum" ]; then
+  echo "::error::MINIMUM_MACOS could not be read from crates/shaman-macos-enclave/build.rs."
+  exit 1
+fi
 failed=0
 
 # The first line names the binary; each after it, one dylib it links.

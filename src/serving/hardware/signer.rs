@@ -13,10 +13,10 @@
 //! workers to spare, hands its worker's other tasks to another while it
 //! waits.
 #![cfg_attr(
-    not(test),
+    not(any(test, target_os = "macos")),
     expect(
         dead_code,
-        reason = "no platform's hardware is kept in until its backend is"
+        reason = "no platform's hardware but the Secure Enclave is kept in until its backend is"
     )
 )]
 
@@ -85,9 +85,20 @@ pub(crate) trait SigningHandle: Send + 'static {
 #[derive(Debug)]
 pub(crate) enum HandleFailure {
     /// The chip is busy, and may sign when asked again shortly.
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(dead_code, reason = "only a TPM is busy, and macOS has none")
+    )]
     Busy(anyhow::Error),
     /// The handle no longer reaches the key, and may once the key is opened
     /// again.
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(
+            dead_code,
+            reason = "only a TPM loses a key's handle, and macOS has none"
+        )
+    )]
     HandleLost(anyhow::Error),
     /// The signature failed as said, and asking again would not help.
     Failed(HardwareError),
