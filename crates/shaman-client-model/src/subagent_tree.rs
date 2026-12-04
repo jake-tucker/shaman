@@ -59,6 +59,39 @@ fn parent_key_of(entry: &SubagentTreeEntry) -> EntryKey<'_> {
     (entry.parent_origin.as_deref(), entry.parent_session_id)
 }
 
+/// The Server and Workspace `entry`'s immediate parent in `tree` works in,
+/// as the tree's Server names them: the top-level Session's where the tree
+/// holds no entry for its spawner.
+fn parent_place<'a>(
+    tree: &'a SubagentTreeSnapshot,
+    entry: &SubagentTreeEntry,
+) -> (Option<&'a str>, &'a Path) {
+    let (origin, session_id) = parent_key_of(entry);
+    tree.subagents
+        .iter()
+        .find(|parent| parent.origin.as_deref() == origin && parent.session_id == session_id)
+        .map_or((None, tree.top_level.workspace_path.as_path()), |parent| {
+            (parent.origin.as_deref(), parent.workspace_path.as_path())
+        })
+}
+
+/// Whether `entry` of `tree` lives on another Server, or works in another
+/// Workspace, than the Session that spawned it: where an entry names where
+/// it works, on every Client.
+pub fn differs_from_parent(tree: &SubagentTreeSnapshot, entry: &SubagentTreeEntry) -> bool {
+    parent_place(tree, entry) != (entry.origin.as_deref(), entry.workspace_path.as_path())
+}
+
+/// Whether any Subagent of `tree` lives on another Server or works in
+/// another Workspace than the top-level Session, so the top-level entry
+/// names its own Workspace too, on every Client.
+pub fn spans_locations(tree: &SubagentTreeSnapshot) -> bool {
+    let top = &tree.top_level.workspace_path;
+    tree.subagents
+        .iter()
+        .any(|entry| entry.origin.is_some() || entry.workspace_path != *top)
+}
+
 impl TreeEntry<'_> {
     /// How deep beneath the top-level Session this entry stands (0 for direct
     /// children of the top-level Session).
@@ -402,20 +435,10 @@ impl SubagentTreeReading {
         }
     }
 
-    /// The Server and Workspace `entry`'s immediate parent works in, as the
-    /// tree's Server names them: the top-level Session's where the tree
-    /// holds no entry for its spawner.
-    fn parent_place(&self, entry: &SubagentTreeEntry) -> (Option<&str>, &Path) {
-        match self.entry_at(parent_key_of(entry)) {
-            Some(parent) => (parent.origin.as_deref(), &parent.workspace_path),
-            None => (None, &self.tree.top_level.workspace_path),
-        }
-    }
-
     /// Whether `entry` lives on another Server, or works in another
     /// Workspace, than the Session that spawned it.
     pub fn differs_from_parent(&self, entry: &SubagentTreeEntry) -> bool {
-        self.parent_place(entry) != (entry.origin.as_deref(), entry.workspace_path.as_path())
+        differs_from_parent(&self.tree, entry)
     }
 
     /// What `entry`'s middle line names, where it has one: its location,
@@ -430,11 +453,7 @@ impl SubagentTreeReading {
     /// another Workspace than the top-level Session, so the top-level entry
     /// names its own Workspace too.
     pub fn top_level_spans_locations(&self) -> bool {
-        let top = &self.tree.top_level.workspace_path;
-        self.tree
-            .subagents
-            .iter()
-            .any(|entry| entry.origin.is_some() || entry.workspace_path != *top)
+        spans_locations(&self.tree)
     }
 
     /// Where the top-level Session works, which its entry names where

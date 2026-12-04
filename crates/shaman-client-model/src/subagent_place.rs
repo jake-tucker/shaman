@@ -188,8 +188,9 @@ impl SpawnPlaces<'_> {
 }
 
 /// The name of the Workspace at `path` where the client has not heard how its
-/// Server spells paths: the last part of it, on either separator.
-fn any_workspace_name(path: &Path) -> String {
+/// Server spells paths: the last part of it, on either separator, since that
+/// Server's paths may be another platform's.
+pub fn any_workspace_name(path: &Path) -> String {
     let spelled = path.to_string_lossy();
     let trimmed = spelled.trim_end_matches(['/', '\\']);
     match trimmed.rsplit(['/', '\\']).next() {
