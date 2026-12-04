@@ -439,6 +439,7 @@ impl SessionStoreState {
                 }
             }
             let parent = snapshot.session.parent;
+            let child = snapshot.session.is_subagent();
             let summary = UnreadableSessionSummary {
                 id: session_id,
                 title: record.summary.title.clone(),
@@ -456,7 +457,7 @@ impl SessionStoreState {
                 .expect("a tree is evicted only where storage can read it back");
             deferred.summaries.insert(session_id, summary);
             deferred.parents.insert(session_id, parent);
-            if parent.is_some() {
+            if child {
                 deferred.child_ids.insert(session_id);
             }
         }

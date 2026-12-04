@@ -413,6 +413,9 @@ pub(crate) struct UnreadableStoredSession {
     pub(crate) summary: UnreadableSessionSummary,
     pub(crate) checkout: Option<CheckoutAssociation>,
     pub(crate) execution_directory: Option<ExecutionDirectory>,
+    /// The fingerprint of the Peer owning it, where a Peer's Session spawned
+    /// it (ADR 0095), so that Peer's Pairing ending deletes it too.
+    pub(crate) peer_fingerprint: Option<String>,
 }
 
 pub(crate) struct DeferredSessions {

@@ -922,8 +922,24 @@ impl SessionRow {
         Ok((summary, revision))
     }
 
+    /// Whether the row is a Subagent's: spawned beneath a Session here, or
+    /// by a Peer's (ADR 0095). Read from the columns alone, so a row whose
+    /// Session cannot be read is still never one of the top-level Sessions.
     pub(super) fn is_child(&self) -> bool {
-        self.parent_session_id.is_some()
+        self.parent_session_id.is_some() || self.remote_parent.is_some()
+    }
+
+    /// The fingerprint of the Peer owning the row's Session, where a Peer
+    /// owns it, read as leniently as its column allows: a row whose remote
+    /// parent cannot be read whole still names its Peer where that much of
+    /// it reads, so the Peer's Pairing ending still deletes it.
+    fn peer_fingerprint(&self) -> Option<String> {
+        let parent = serde_json::from_str::<serde_json::Value>(self.remote_parent.as_deref()?);
+        parent
+            .ok()?
+            .get("peer_fingerprint")?
+            .as_str()
+            .map(str::to_owned)
     }
 
     /// Whether the row is a brokered Subagent's Session, read apart from the
@@ -967,6 +983,7 @@ impl SessionRow {
             },
             checkout,
             execution_directory,
+            peer_fingerprint: self.peer_fingerprint(),
         })
     }
 }

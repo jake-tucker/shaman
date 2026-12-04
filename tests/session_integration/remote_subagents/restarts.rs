@@ -88,3 +88,59 @@ async fn a_subagent_whose_peer_is_no_longer_served_is_deleted_as_the_server_star
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_peers_subagent_that_cannot_be_read_is_listed_nowhere_and_goes_as_its_pairing_ends() {
+    use diesel::{Connection, RunQueryDsl};
+
+    let mut paired = PairedServers::start("remote-unreadable", timings()).await;
+    let (session_id, provider) = working_subagent(&mut paired).await;
+    complete(&provider).await;
+    drop(provider);
+    paired.serving = paired
+        .serving
+        .restart_with(|data_dir| {
+            let mut database = diesel::SqliteConnection::establish(
+                data_dir
+                    .join("shaman.db")
+                    .to_str()
+                    .expect("the database path is UTF-8"),
+            )
+            .expect("open the database");
+            diesel::sql_query("UPDATE sessions SET status = 'no longer a status' WHERE id = ?")
+                .bind::<diesel::sql_types::Text, _>(session_id.to_string())
+                .execute(&mut database)
+                .expect("leave the Subagent unreadable");
+        })
+        .await;
+
+    let listed = paired
+        .serving
+        .ask(Method::GET, "/v1/sessions", None)
+        .await
+        .text()
+        .await
+        .expect("read the listing");
+    assert!(
+        !listed.contains(&session_id.to_string()),
+        "a Peer's Subagent is listed nowhere, read or not: {listed}"
+    );
+
+    let withdrawn = paired
+        .peer
+        .ask(
+            Method::DELETE,
+            &format!("/v1/pairing/remotes/{REMOTE}"),
+            None,
+        )
+        .await;
+    assert!(withdrawn.status().is_success(), "{:?}", withdrawn.status());
+    until_gone(
+        &paired.serving,
+        session_id,
+        "the withdrawn Peer's unreadable Subagent is deleted",
+    )
+    .await;
+
+    paired.shutdown().await;
+}

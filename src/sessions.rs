@@ -1031,7 +1031,8 @@ impl SessionStore {
             Some(record) if record.snapshot.session.is_subagent() && peer.is_none() => {
                 return Err(DeleteSessionError::SubagentSession);
             }
-            _ if state.is_stored_child(session_id) => {
+            // Its owning Peer deletes a Subagent it spawned here, read or not.
+            _ if peer.is_none() && state.is_stored_child(session_id) => {
                 return Err(DeleteSessionError::SubagentSession);
             }
             _ => {}

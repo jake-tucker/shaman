@@ -180,6 +180,12 @@ impl SessionStore {
                             execution_directory: Some(
                                 record.summary.session.execution_directory.clone(),
                             ),
+                            peer_fingerprint: record
+                                .summary
+                                .session
+                                .remote_parent
+                                .as_ref()
+                                .map(|parent| parent.peer_fingerprint.clone()),
                         },
                     );
                     invalidated = true;

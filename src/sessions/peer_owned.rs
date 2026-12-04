@@ -385,7 +385,8 @@ impl SessionStore {
     }
 
     /// Every remote brokered Subagent a Peer owns here, history read or not —
-    /// a restored Session's summary names its Peer from startup — beside the
+    /// a restored Session's summary names its Peer from startup, and one
+    /// that cannot be read names it where its row does — beside the
     /// fingerprint of the Peer owning it.
     pub(crate) fn peer_owned(&self) -> Vec<(SessionId, String)> {
         let state = self
@@ -399,6 +400,14 @@ impl SessionStore {
                 let parent = record.snapshot.session.remote_parent.as_ref()?;
                 Some((*session_id, parent.peer_fingerprint.clone()))
             })
+            .chain(
+                state
+                    .unreadable_sessions
+                    .iter()
+                    .filter_map(|(session_id, unreadable)| {
+                        Some((*session_id, unreadable.peer_fingerprint.clone()?))
+                    }),
+            )
             .collect()
     }
 
@@ -555,12 +564,22 @@ impl SessionStoreState {
         self.owning_peer(self.top_level_of(session_id)?)
     }
 
-    /// [`SessionStore::owning_peer`], under the store's lock.
+    /// [`SessionStore::owning_peer`], under the store's lock: as its
+    /// Session names its Peer, or — one that cannot be read — as its row
+    /// does.
     pub(super) fn owning_peer(&self, session_id: SessionId) -> Option<String> {
-        self.sessions
-            .get(&session_id)
-            .and_then(|record| record.snapshot.session.remote_parent.as_ref())
-            .map(|parent| parent.peer_fingerprint.clone())
+        match self.sessions.get(&session_id) {
+            Some(record) => record
+                .snapshot
+                .session
+                .remote_parent
+                .as_ref()
+                .map(|parent| parent.peer_fingerprint.clone()),
+            None => self
+                .unreadable_sessions
+                .get(&session_id)
+                .and_then(|unreadable| unreadable.peer_fingerprint.clone()),
+        }
     }
 
     /// [`SessionStore::note_peer_delegator`], under the store's lock.
