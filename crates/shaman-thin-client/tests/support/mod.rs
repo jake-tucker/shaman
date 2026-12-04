@@ -1236,7 +1236,7 @@ impl Window {
         Self::reading(self.window.open_session(reference.to_owned()))
     }
 
-    fn reading(session: Arc<OpenSession>) -> Reading {
+    pub fn reading(session: Arc<OpenSession>) -> Reading {
         let (frame_heard, frame) = watch::channel(None);
         let (conversation_heard, conversation) = watch::channel(Conversation::default());
         let frame_subscription = session.watch_frame(Arc::new(Heard(frame_heard)));

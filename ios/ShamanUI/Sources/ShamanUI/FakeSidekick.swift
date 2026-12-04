@@ -90,7 +90,7 @@
       guard let subagent = subagent(session) else { return nil }
       return SessionFrame(
         title: subagent.title, place: "\(subagent.name) · \(subagent.model)", gone: nil, bar: nil, composer: nil,
-        queued: [], intervention: nil, tree: button, waiting: [])
+        queued: [], intervention: nil, tree: button, waiting: [], stepsBack: false)
     }
 
     /// The button the tree is opened by.
@@ -104,13 +104,13 @@
     /// The sheet over `open`, as of `now`.
     static func sheet(for open: String, now: Date = Date()) -> SubagentTree {
       let top = TreeRow(
-        id: top, session: top, depth: 0, marker: .running, title: title, line: "Claude · opus",
+        id: top, session: top, depth: 0, marker: .running, title: title, place: nil, line: "Claude · opus",
         providerGlyph: FakeProvider.claude, note: nil, dimmed: false, trailing: nil, needsYou: false,
         since: now.addingTimeInterval(-95), open: open == top, stop: nil)
       let rows = subagents.map { subagent in
         TreeRow(
           id: subagent.session, session: subagent.session, depth: 1, marker: subagent.tone, title: subagent.title,
-          line: "\(subagent.name) · \(subagent.model)", providerGlyph: nil, note: nil, dimmed: false,
+          place: nil, line: "\(subagent.name) · \(subagent.model)", providerGlyph: nil, note: nil, dimmed: false,
           trailing: subagent.worked, needsYou: false, since: subagent.since(now), open: open == subagent.session,
           stop: subagent.works ? "Stop" : nil)
       }

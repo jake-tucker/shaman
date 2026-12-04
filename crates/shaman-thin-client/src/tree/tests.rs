@@ -61,7 +61,7 @@ fn entry(
         parent_origin: None,
         workspace_path: std::path::PathBuf::from("shaman"),
         workspace_icon: None,
-        brokered: true,
+        brokered: false,
         provider: None,
         queued_delegations: 0,
     }
@@ -107,7 +107,12 @@ fn the_sheet_stands_the_top_level_first_then_working_branches_ahead_newest_spawn
             beneath.clone(),
         ],
     ));
-    let sheet = sheet(&state, REMOTE, beneath.session_id, &Pairings::default());
+    let sheet = sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, beneath.session_id),
+        &Pairings::default(),
+    );
     assert_eq!(
         titles(&sheet),
         [
@@ -156,7 +161,12 @@ fn an_entry_reads_as_the_sections_does() {
             approving,
         ],
     ));
-    let sheet = sheet(&state, REMOTE, top, &Pairings::default());
+    let sheet = sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, top),
+        &Pairings::default(),
+    );
     let row = |name: &str| {
         sheet
             .rows
@@ -243,7 +253,12 @@ fn an_entry_waiting_on_the_reader_says_what_it_waits_on_as_a_session_open_above_
             ..Known::default()
         },
     );
-    let sheet = sheet(&state, REMOTE, top, &Pairings::default());
+    let sheet = sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, top),
+        &Pairings::default(),
+    );
     let said = |name: &str| {
         let row = sheet
             .rows
@@ -269,7 +284,12 @@ fn an_entry_waiting_on_the_reader_says_what_it_waits_on_as_a_session_open_above_
             ..Known::default()
         },
     );
-    let sheet = super::sheet(&state, REMOTE, top, &Pairings::default());
+    let sheet = super::sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, top),
+        &Pairings::default(),
+    );
     let grepper = sheet
         .rows
         .iter()
@@ -285,7 +305,12 @@ fn an_entry_waiting_on_the_reader_says_what_it_waits_on_as_a_session_open_above_
 #[test]
 fn a_tree_not_in_hand_says_loading_and_one_that_cannot_be_read_says_why() {
     let open = SessionId::new();
-    let loading = sheet(&TreeState::default(), REMOTE, open, &Pairings::default());
+    let loading = sheet(
+        &TreeState::default(),
+        REMOTE,
+        &reference(REMOTE, open),
+        &Pairings::default(),
+    );
     assert_eq!(loading.loading.as_deref(), Some("Loading"));
     assert!(loading.rows.is_empty());
     let failed = sheet(
@@ -294,7 +319,7 @@ fn a_tree_not_in_hand_says_loading_and_one_that_cannot_be_read_says_why() {
             known: HashMap::new(),
         },
         REMOTE,
-        open,
+        &reference(REMOTE, open),
         &Pairings::default(),
     );
     assert_eq!(
@@ -308,11 +333,25 @@ fn a_tree_not_in_hand_says_loading_and_one_that_cannot_be_read_says_why() {
 fn the_button_stands_only_where_the_tree_has_subagents_and_counts_those_working() {
     let top = SessionId::new();
     assert_eq!(
-        in_tree(&read(tree(top, Vec::new())), top, None, &UNCATALOGUED).button,
+        in_tree(
+            &read(tree(top, Vec::new())),
+            REMOTE,
+            &reference(REMOTE, top),
+            None,
+            &Pairings::default()
+        )
+        .button,
         None
     );
     assert_eq!(
-        in_tree(&TreeState::default(), top, None, &UNCATALOGUED).button,
+        in_tree(
+            &TreeState::default(),
+            REMOTE,
+            &reference(REMOTE, top),
+            None,
+            &Pairings::default()
+        )
+        .button,
         None
     );
 
@@ -320,9 +359,10 @@ fn the_button_stands_only_where_the_tree_has_subagents_and_counts_those_working(
     let working = entry("Explorer", top, 1, ActivityStatus::Active);
     let one = in_tree(
         &read(tree(top, vec![settled.clone()])),
-        top,
+        REMOTE,
+        &reference(REMOTE, top),
         None,
-        &UNCATALOGUED,
+        &Pairings::default(),
     );
     assert_eq!(
         one.button,
@@ -335,9 +375,10 @@ fn the_button_stands_only_where_the_tree_has_subagents_and_counts_those_working(
     assert!(!one.subagent, "the top-level Session is no Subagent's");
     let two = in_tree(
         &read(tree(top, vec![settled, working])),
-        top,
+        REMOTE,
+        &reference(REMOTE, top),
         None,
-        &UNCATALOGUED,
+        &Pairings::default(),
     );
     assert_eq!(
         two.button,
@@ -356,9 +397,10 @@ fn a_subagents_session_is_named_by_its_name_and_model() {
     explorer.model = Some(ModelId::new("haiku"));
     let framed = in_tree(
         &read(tree(top, vec![explorer.clone()])),
-        explorer.session_id,
+        REMOTE,
+        &reference(REMOTE, explorer.session_id),
         None,
-        &UNCATALOGUED,
+        &Pairings::default(),
     );
     assert!(framed.subagent);
     assert_eq!(framed.named.as_deref(), Some("Explorer · haiku"));
@@ -376,8 +418,15 @@ fn a_subagent_is_stopped_alone_where_brokered_or_where_its_provider_can() {
     let grandchild = entry("Reader", child.session_id, 0, ActivityStatus::Active);
     let mut state = read(tree(top, vec![child.clone(), grandchild.clone()]));
     let stops = |state: &TreeState, session: SessionId| {
-        let offered = in_tree(state, session, None, &UNCATALOGUED).stoppable;
-        let swiped = sheet(state, REMOTE, top, &Pairings::default())
+        let offered = in_tree(
+            state,
+            REMOTE,
+            &reference(REMOTE, session),
+            None,
+            &Pairings::default(),
+        )
+        .stoppable;
+        let swiped = sheet(state, REMOTE, &reference(REMOTE, top), &Pairings::default())
             .rows
             .iter()
             .find(|row| row.session.as_deref() == Some(&*format!("{REMOTE}/{session}")))
@@ -427,7 +476,13 @@ fn a_subagent_is_stopped_alone_where_brokered_or_where_its_provider_can() {
     let settled = entry("Writer", top, 1, ActivityStatus::Completed);
     let state = read(self::tree(top, vec![settled.clone()]));
     assert!(
-        sheet(&state, REMOTE, top, &Pairings::default()).rows[1]
+        sheet(
+            &state,
+            REMOTE,
+            &reference(REMOTE, top),
+            &Pairings::default()
+        )
+        .rows[1]
             .stop
             .is_none()
     );
@@ -475,15 +530,36 @@ fn the_button_stands_where_the_session_shows_subagents_though_its_tree_is_not_re
     };
     for state in [&TreeState::default(), &failed] {
         assert_eq!(
-            in_tree(state, open, Some(&spawner), &UNCATALOGUED).button,
+            in_tree(
+                state,
+                REMOTE,
+                &reference(REMOTE, open),
+                Some(&spawner),
+                &Pairings::default()
+            )
+            .button,
             uncounted
         );
         assert_eq!(
-            in_tree(state, open, Some(&subagent), &UNCATALOGUED).button,
+            in_tree(
+                state,
+                REMOTE,
+                &reference(REMOTE, open),
+                Some(&subagent),
+                &Pairings::default()
+            )
+            .button,
             uncounted
         );
         assert_eq!(
-            in_tree(state, open, Some(&lone), &UNCATALOGUED).button,
+            in_tree(
+                state,
+                REMOTE,
+                &reference(REMOTE, open),
+                Some(&lone),
+                &Pairings::default()
+            )
+            .button,
             None,
             "no subagents"
         );
@@ -492,9 +568,10 @@ fn the_button_stands_where_the_session_shows_subagents_though_its_tree_is_not_re
     assert_eq!(
         in_tree(
             &read(tree(open, Vec::new())),
-            open,
+            REMOTE,
+            &reference(REMOTE, open),
             Some(&spawner),
-            &UNCATALOGUED
+            &Pairings::default()
         )
         .button,
         uncounted
@@ -819,11 +896,13 @@ const ATTIC: &str = "attic-key";
 fn pairings() -> Pairings {
     Pairings(vec![
         Paired {
+            paths: None,
             fingerprint: REMOTE.to_owned(),
             name: "desk".to_owned(),
             providers: UNCATALOGUED.clone(),
         },
         Paired {
+            paths: None,
             fingerprint: LAB.to_owned(),
             name: "lab".to_owned(),
             providers: UNCATALOGUED.clone(),
@@ -840,10 +919,17 @@ fn headed(reading: Reading, snapshot: &SessionSnapshot) -> (String, String) {
         reading,
         known: HashMap::from([(open, Known::of(snapshot))]),
     };
-    let button = in_tree(&state, open, Some(snapshot), &UNCATALOGUED).button;
+    let button = in_tree(
+        &state,
+        REMOTE,
+        &reference(REMOTE, open),
+        Some(snapshot),
+        &Pairings::default(),
+    )
+    .button;
     (
         button.expect("the button stands").title,
-        sheet(&state, REMOTE, open, &pairings()).title,
+        sheet(&state, REMOTE, &reference(REMOTE, open), &pairings()).title,
     )
 }
 
@@ -924,6 +1010,7 @@ async fn a_tree_whose_top_level_session_is_deleted_is_gone_for_every_session_of_
 /// Provider called "Gemini CLI" that can do what `capabilities` says.
 fn heading_on_gemini(capabilities: shaman_protocol::ProviderCapabilities) -> Pairings {
     Pairings(vec![Paired {
+        paths: None,
         fingerprint: REMOTE.to_owned(),
         name: "desk".to_owned(),
         providers: Providers::acp("gemini", "Gemini CLI", capabilities),
@@ -941,7 +1028,7 @@ fn an_acp_providers_entry_is_named_and_led_as_its_servers_catalog_says() {
     let named = sheet(
         &state,
         REMOTE,
-        top,
+        &reference(REMOTE, top),
         &heading_on_gemini(shaman_protocol::ProviderCapabilities::default()),
     );
     assert_eq!(
@@ -954,14 +1041,24 @@ fn an_acp_providers_entry_is_named_and_led_as_its_servers_catalog_says() {
     );
 
     // Before its catalog is in hand, it goes by its identifier, text alone.
-    let bare = sheet(&state, REMOTE, top, &Pairings::default());
+    let bare = sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, top),
+        &Pairings::default(),
+    );
     assert_eq!(bare.rows[0].line.as_deref(), Some("gemini · gemini-3-pro"));
     assert_eq!(bare.rows[0].provider_glyph, None);
 
     // A Native Provider is led by its own, catalogued or not.
     let mut native = tree_of(&state);
     native.top_level.provider = Some(ProviderId::new("claude"));
-    let native = sheet(&read(native), REMOTE, top, &Pairings::default());
+    let native = sheet(
+        &read(native),
+        REMOTE,
+        &reference(REMOTE, top),
+        &Pairings::default(),
+    );
     assert_eq!(
         native.rows[0].line.as_deref(),
         Some("Claude · gemini-3-pro")
@@ -988,8 +1085,17 @@ fn a_subagent_is_stopped_alone_where_its_servers_catalog_says_its_provider_can()
     tree.top_level.provider = Some(ProviderId::new("gemini"));
     let state = read(tree);
     let stops = |pairings: &Pairings| {
-        let offered = in_tree(&state, child.session_id, None, pairings.providers(REMOTE)).stoppable;
-        let swiped = sheet(&state, REMOTE, top, pairings).rows[1].stop.is_some();
+        let offered = in_tree(
+            &state,
+            REMOTE,
+            &reference(REMOTE, child.session_id),
+            None,
+            pairings,
+        )
+        .stoppable;
+        let swiped = sheet(&state, REMOTE, &reference(REMOTE, top), pairings).rows[1]
+            .stop
+            .is_some();
         assert_eq!(offered, swiped, "its bar and its swipe agree");
         offered
     };
@@ -1005,4 +1111,242 @@ fn a_subagent_is_stopped_alone_where_its_servers_catalog_says_its_provider_can()
         !stops(&Pairings::default()),
         "a Provider no catalog says can is not taken to"
     );
+}
+
+/// Where an entry says its Session works, as one line.
+fn placed(row: &TreeRow) -> Option<String> {
+    row.place.as_ref().map(Place::words)
+}
+
+/// The phone's Pairings with the desk heading the tree and the lab, each
+/// having said how it spells its paths: the desk as Unix does, the lab as
+/// Windows does.
+fn pairings_with_paths() -> Pairings {
+    let spelled = |style| WorkspacePaths {
+        home: None,
+        style,
+        sidekick_workspace: None,
+    };
+    let Pairings(mut paired) = pairings();
+    paired[0].paths = Some(spelled(shaman_protocol::PathStyle::Unix));
+    paired[1].paths = Some(spelled(shaman_protocol::PathStyle::Windows));
+    Pairings(paired)
+}
+
+/// A remote brokered Subagent `name` of the tree, spawned by `parent` on
+/// the desk, living on the Server the desk calls `origin` whose key is
+/// `key`, and working in `workspace` there.
+fn remote_entry(
+    name: &str,
+    parent: SessionId,
+    (origin, key): (&str, &str),
+    workspace: &str,
+) -> SubagentTreeEntry {
+    SubagentTreeEntry {
+        origin: Some(origin.to_owned()),
+        origin_fingerprint: Some(key.to_owned()),
+        workspace_path: std::path::PathBuf::from(workspace),
+        brokered: true,
+        ..entry(name, parent, 0, ActivityStatus::Active)
+    }
+}
+
+#[test]
+fn an_entry_names_where_it_works_only_where_that_differs_from_its_spawners() {
+    let top = SessionId::new();
+    let mut tree = tree(top, Vec::new());
+    tree.top_level.workspace_path = std::path::PathBuf::from("/work/shaman");
+    // Where its spawner works, it says nothing of where.
+    let mut beside = entry("Reader", top, 0, ActivityStatus::Completed);
+    beside.workspace_path = std::path::PathBuf::from("/work/shaman");
+    // In another Workspace of the desk's, its Workspace alone.
+    let mut elsewhere = entry("Writer", top, 1, ActivityStatus::Completed);
+    elsewhere.workspace_path = std::path::PathBuf::from("/work/docs");
+    elsewhere.workspace_icon = Some("md-bug".to_owned());
+    // On the lab, which the desk calls "build": the phone's own name for it,
+    // and its Workspace in the lab's own spelling.
+    let on_lab = remote_entry("Parser", top, ("build", LAB), r"C:\src\parser");
+    // Beneath it on the lab, where it works: nothing.
+    let mut below_on_lab = entry("Lexer", on_lab.session_id, 0, ActivityStatus::Active);
+    below_on_lab.origin = Some("build".to_owned());
+    below_on_lab.origin_fingerprint = Some(LAB.to_owned());
+    below_on_lab.parent_origin = Some("build".to_owned());
+    below_on_lab.workspace_path = std::path::PathBuf::from(r"C:\src\parser");
+    // Beneath it on the lab, moved to another Workspace there: the lab is
+    // still named, as it is not the Server heading the tree.
+    let mut moved_on_lab = below_on_lab.clone();
+    moved_on_lab.session_id = SessionId::new();
+    moved_on_lab.name = "Linter".to_owned();
+    moved_on_lab.spawn_order = 1;
+    moved_on_lab.workspace_path = std::path::PathBuf::from(r"C:\src\lint");
+    tree.subagents = vec![
+        beside.clone(),
+        elsewhere.clone(),
+        on_lab.clone(),
+        below_on_lab.clone(),
+        moved_on_lab.clone(),
+    ];
+    let state = read(tree);
+    let sheet = sheet(
+        &state,
+        REMOTE,
+        &reference(REMOTE, top),
+        &pairings_with_paths(),
+    );
+    let row = |name: &str| {
+        sheet
+            .rows
+            .iter()
+            .find(|row| {
+                row.line
+                    .as_deref()
+                    .is_some_and(|line| line.starts_with(name))
+            })
+            .unwrap_or_else(|| panic!("{name}'s entry"))
+            .clone()
+    };
+
+    // The top-level Session names its own Workspace, as the tree spans more
+    // than one place.
+    assert_eq!(placed(&sheet.rows[0]).as_deref(), Some("shaman"));
+    assert_eq!(placed(&row("Reader")), None);
+    let writer = row("Writer");
+    assert_eq!(placed(&writer).as_deref(), Some("docs"));
+    let place = writer.place.expect("where it works");
+    assert_eq!(place.remote_glyph, None);
+    assert_eq!(
+        place.workspace_glyph,
+        shaman_icons::glyph("md-bug").map(String::from)
+    );
+    let parser = row("Parser");
+    assert_eq!(placed(&parser).as_deref(), Some("lab · parser"));
+    assert_eq!(
+        parser.place.expect("where it works").remote_glyph,
+        Some(shaman_icons::MONITOR.to_string())
+    );
+    assert_eq!(placed(&row("Lexer")), None);
+    assert_eq!(placed(&row("Linter")).as_deref(), Some("lab · lint"));
+
+    // A tree all in one place names no place at all.
+    let lone = read(self::tree(
+        top,
+        vec![entry("Reader", top, 0, ActivityStatus::Active)],
+    ));
+    let lone = super::sheet(
+        &lone,
+        REMOTE,
+        &reference(REMOTE, top),
+        &pairings_with_paths(),
+    );
+    assert!(lone.rows.iter().all(|row| row.place.is_none()));
+}
+
+#[test]
+fn an_entry_on_a_server_the_phone_holds_no_pairing_with_names_it_as_the_heading_server_does() {
+    let top = SessionId::new();
+    // The attic, which the phone holds no Pairing with, so has not heard how
+    // it spells its paths: its Workspace is named on either separator.
+    let in_attic = remote_entry("Lights", top, ("attic", ATTIC), r"D:\home\lights\");
+    // One from a Server too old to give the key of the Server it names.
+    let mut keyless = remote_entry("Parser", top, ("build", LAB), "/srv/parser");
+    keyless.origin_fingerprint = None;
+    keyless.spawn_order = 1;
+    let state = read(tree(top, vec![in_attic.clone(), keyless.clone()]));
+    let sheet = sheet(&state, REMOTE, &reference(REMOTE, top), &pairings());
+    let lights = &sheet.rows[2];
+    assert_eq!(lights.title, "Lights's task");
+    assert_eq!(placed(lights).as_deref(), Some("attic · lights"));
+    assert_eq!(lights.session, None, "it opens nothing here");
+    assert_eq!(
+        lights.note.as_deref(),
+        Some("This phone is not paired with attic")
+    );
+    assert_eq!(lights.stop, None, "nor is it stopped from here");
+    let parser = &sheet.rows[1];
+    assert_eq!(placed(parser).as_deref(), Some("build · parser"));
+    assert_eq!(parser.session, None);
+    assert_eq!(
+        parser.note.as_deref(),
+        Some("Update desk to open this here")
+    );
+    assert_eq!(parser.stop, None);
+}
+
+#[test]
+fn a_remote_subagent_on_a_server_the_phone_is_paired_with_opens_and_stops_there() {
+    let top = SessionId::new();
+    let on_lab = remote_entry("Parser", top, ("build", LAB), "/srv/parser");
+    let state = read(tree(top, vec![on_lab.clone()]));
+    let opens_on_lab = reference(LAB, on_lab.session_id);
+    let sheet = sheet(&state, REMOTE, &opens_on_lab, &pairings());
+    let parser = &sheet.rows[1];
+    assert_eq!(parser.session.as_deref(), Some(opens_on_lab.as_str()));
+    assert_eq!(parser.note, None);
+    assert_eq!(
+        parser.stop.as_deref(),
+        Some("Stop"),
+        "a brokered one stops alone"
+    );
+    assert!(
+        parser.open,
+        "open on the lab, it is highlighted in the desk's tree"
+    );
+    assert!(!sheet.rows[0].open);
+    assert_eq!(parser.id, format!("{}@build", on_lab.session_id));
+
+    // Its own screen, open on the lab from inside the desk's tree, is the
+    // Subagent's, which can be stopped alone, and names where it works.
+    let framed = in_tree(&state, REMOTE, &opens_on_lab, None, &pairings());
+    assert!(framed.subagent);
+    assert!(framed.stoppable);
+    assert_eq!(framed.named.as_deref(), Some("Parser"));
+    assert_eq!(framed.place.as_deref(), Some("lab · parser"));
+    assert_eq!(
+        framed.names,
+        [(opens_on_lab.clone(), "Parser".to_owned())],
+        "its bar names it by the reference it opens by"
+    );
+
+    // Its Server not answering the desk, it is drawn dimmed, opens nothing
+    // and offers nothing to stop, and keeps where it last worked.
+    let mut silent = on_lab;
+    silent.unanswered = true;
+    let state = read(tree(top, vec![silent]));
+    let sheet = super::sheet(&state, REMOTE, &reference(REMOTE, top), &pairings());
+    let parser = &sheet.rows[1];
+    assert!(parser.dimmed);
+    assert_eq!(parser.line.as_deref(), Some("Parser · not answering"));
+    assert_eq!(parser.session, None);
+    assert_eq!(parser.stop, None);
+    assert_eq!(parser.trailing, None);
+    assert_eq!(placed(parser).as_deref(), Some("lab · parser"));
+}
+
+#[test]
+fn a_subagent_a_peer_spawned_opened_apart_from_its_tree_says_whose_it_is() {
+    let top = SessionId::new();
+    let mut tree = tree(top, Vec::new());
+    tree.top_level.remote_parent = Some(shaman_protocol::RemoteParent {
+        peer_fingerprint: "desk-key".to_owned(),
+        peer_name: "desk".to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        subagent_name: Some("Parser".to_owned()),
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
+    });
+    let state = read(tree);
+    let framed = in_tree(
+        &state,
+        LAB,
+        &reference(LAB, top),
+        None,
+        &Pairings::default(),
+    );
+    assert!(framed.subagent);
+    assert!(framed.stoppable, "a peer-owned Subagent is a brokered one");
+    assert_eq!(framed.named.as_deref(), Some("Parser · opus"));
+    assert_eq!(framed.place.as_deref(), Some("from desk"));
 }

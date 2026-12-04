@@ -21,7 +21,7 @@ use crate::{
     conversation::{ConversationItem, ItemKind},
     intervention::{self, Intervention, InterventionId, Standing},
     listing::Listed,
-    tree::{InTree, TreeButton},
+    tree::{InTree, Pairings, Reached, TreeButton},
 };
 
 /// What frames an open Session's screen, whole on each change.
@@ -56,6 +56,10 @@ pub struct SessionFrame {
     /// refuse it. What the screen holds of one it no longer lists, such as
     /// answers half given, is let go.
     pub waiting: Vec<String>,
+    /// Whether its screen steps back to the Session it was pushed over: it
+    /// was opened from inside a tree headed on another Server, and this
+    /// phone's Pairing with its own Server has ended. A notice says so.
+    pub steps_back: bool,
 }
 
 /// The bar above the composer: what the Session's work is doing, since when,
@@ -101,7 +105,8 @@ pub enum ReviewOpens {
     /// presents itself.
     Session { session: String },
     /// The tree the Session belongs to, as its sheet, where several
-    /// Subagents' Interventions wait and each entry says what it waits on.
+    /// Subagents' Interventions wait and each entry says what it waits on,
+    /// or the one waits on a Server this phone holds no Pairing with.
     Tree,
 }
 
@@ -308,15 +313,24 @@ pub(crate) fn delivery(listed: &Listed, snapshot: Option<&SessionSnapshot>) -> P
     }
 }
 
-/// What frames a Session on the Remote `remote` names: its Title and place
-/// as the listing and its snapshot last said them, or that it is gone; what
-/// its work is doing; and what this screen sent of its own. `cut` says why
-/// nothing sent from it goes anywhere for now, where something does: its
+/// Where an open Session lives, as the phone reaches what it names: the
+/// Remote it is on, by its key, and the phone's own Pairings, which a
+/// Subagent of it on another Server is reached through.
+#[derive(Clone, Copy)]
+pub(crate) struct Reaching<'a> {
+    pub remote: &'a str,
+    pub pairings: &'a Pairings,
+}
+
+/// What frames a Session on the Remote `reaching` names: its Title and
+/// place as the listing and its snapshot last said them, or that it is gone;
+/// what its work is doing; and what this screen sent of its own. `cut` says
+/// why nothing sent from it goes anywhere for now, where something does: its
 /// Origin did not answer the last time it was asked, or it and the phone no
 /// longer work together; and `tree` what the tree the Session belongs to
 /// says of it.
 pub(crate) fn frame_of(
-    remote: &str,
+    reaching: Reaching<'_>,
     listed: Option<&Listed>,
     snapshot: Option<&SessionSnapshot>,
     gone: Option<String>,
@@ -337,6 +351,7 @@ pub(crate) fn frame_of(
             intervention: None,
             tree: None,
             waiting: Vec::new(),
+            steps_back: false,
         };
     };
     if let (Some(provisional), None, None) = (&local.provisional, snapshot, &gone) {
@@ -363,10 +378,16 @@ pub(crate) fn frame_of(
     // is taken for one, so no composer stands a moment and goes.
     let subagent = tree.subagent
         || snapshot.map_or(listed.title.is_none(), |snapshot| {
-            snapshot.session.parent.is_some()
+            snapshot.session.is_subagent()
         });
+    // Where it works follows its name, where that differs from where the
+    // Session that spawned it works; and one a Peer spawned, opened apart
+    // from the Peer's tree, says whose it is.
     let place = match (&tree.named, subagent) {
-        (Some(named), true) => named.clone(),
+        (Some(named), true) => std::iter::once(named.clone())
+            .chain(tree.place.clone())
+            .collect::<Vec<_>>()
+            .join(" · "),
         _ => listed
             .origin
             .iter()
@@ -387,6 +408,7 @@ pub(crate) fn frame_of(
             intervention: None,
             tree: None,
             waiting: Vec::new(),
+            steps_back: false,
         };
     }
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
@@ -417,7 +439,7 @@ pub(crate) fn frame_of(
     // once the Session's own has been answered or swiped away.
     let beneath = || {
         snapshot
-            .and_then(|snapshot| subagents_waiting(snapshot, tree, remote, unreachable))
+            .and_then(|snapshot| subagents_waiting(snapshot, tree, reaching, unreachable))
             .map(|(words, opens)| waiting(opens, &words, stops_work))
     };
     let (bar, intervention) = match standing {
@@ -436,6 +458,16 @@ pub(crate) fn frame_of(
             None,
         ),
     };
+    // Delegations queued behind a Subagent's work are said on its bar.
+    let bar = bar.map(
+        |bar| match snapshot.map_or(0, |snapshot| snapshot.queued_delegations) {
+            0 => bar,
+            queued => Bar {
+                words: format!("{} · {queued} queued", bar.words),
+                ..bar
+            },
+        },
+    );
     SessionFrame {
         title,
         place,
@@ -451,6 +483,7 @@ pub(crate) fn frame_of(
                 .map(InterventionId::reference)
                 .collect()
         }),
+        steps_back: false,
     }
 }
 
@@ -499,6 +532,7 @@ fn provisional_frame(
         intervention: None,
         waiting: Vec::new(),
         tree: None,
+        steps_back: false,
     }
 }
 
@@ -557,24 +591,32 @@ fn waiting(opens: Option<ReviewOpens>, words: &str, stops_work: bool) -> Bar {
 }
 
 /// What the bar says while Interventions wait in the Subagents beneath
-/// `snapshot`'s Session, on the Remote `remote` names, and where its Review
+/// `snapshot`'s Session, on the Remote `reaching` names, and where its Review
 /// leads: the one Subagent waiting by its name, pushed, or several by how
 /// many, in the tree. Nothing is reviewed on an Unreachable Origin, as no
 /// answer would go anywhere.
 fn subagents_waiting(
     snapshot: &SessionSnapshot,
     tree: &InTree,
-    remote: &str,
+    Reaching { remote, pairings }: Reaching<'_>,
     unreachable: bool,
 ) -> Option<(String, Option<ReviewOpens>)> {
-    let waiting = intervention::beneath(snapshot);
+    let waiting = intervention::owing(snapshot);
     let (words, opens) = match waiting.as_slice() {
         [] => return None,
-        [(session_id, owed)] => {
-            let named = tree
-                .names
-                .iter()
-                .find(|(named, _)| named == session_id)
+        [one] => {
+            let session_id = &one.session_id;
+            // One on another Server opens there where the phone holds a
+            // Pairing with it, matched by its key; on one it holds none
+            // with, it opens nothing, and the tree says where it waits.
+            let opens =
+                match pairings.reach(remote, one.origin, one.origin_fingerprint, one.session_id) {
+                    Reached::Opens { reference, .. } => Some(reference),
+                    Reached::Closed { .. } => None,
+                };
+            let named = opens
+                .as_ref()
+                .and_then(|opens| tree.names.iter().find(|(named, _)| named == opens))
                 .map(|(_, name)| name.as_str())
                 .or_else(|| {
                     snapshot
@@ -593,10 +635,10 @@ fn subagents_waiting(
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "A subagent".to_owned());
             (
-                format!("{named} needs {}", owed.needs()),
-                ReviewOpens::Session {
-                    session: crate::tree::reference(remote, *session_id),
-                },
+                format!("{named} needs {}", one.owed.needs()),
+                opens.map_or(ReviewOpens::Tree, |session| ReviewOpens::Session {
+                    session,
+                }),
             )
         }
         several => (

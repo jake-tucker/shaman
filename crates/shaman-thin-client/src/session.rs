@@ -52,7 +52,7 @@ use crate::{
     behind::Behind,
     conversation::{self, ConversationItem},
     drafts::{self, Drafts},
-    frame::{self, Cut, GONE_REMOTE, Local, Outgoing, SessionFrame, frame_of},
+    frame::{self, Cut, GONE_REMOTE, Local, Outgoing, Reaching, SessionFrame, frame_of},
     intervention::{self, DecisionKind, GivenAnswer, InterventionId},
     listing::{Listed, Listings},
     tree::{self, InTree, Known, Lease, Pairings, SubagentTree, TreeState, Trees},
@@ -97,9 +97,10 @@ pub struct OpenSession {
     /// The Remotes this phone holds a Pairing with, which the tree's entries
     /// on other Servers are opened through.
     pairings: watch::Receiver<Pairings>,
-    /// The Remote it is on, by its key, and its identity there, where its
-    /// reference names them.
-    named: Option<(String, SessionId)>,
+    /// The Remote heading the tree it shows, by its key, where it is read:
+    /// its own, or, opened from inside a tree headed on another Server, that
+    /// Server's.
+    heading: Option<String>,
 }
 
 /// What an open Session's acts need: where to find the Session's Remote as
@@ -186,20 +187,16 @@ impl OpenSession {
     /// it, and again on every change, until the subscription is cancelled,
     /// as the sheet goes.
     pub fn watch_tree(&self, listener: Arc<dyn TreeListener>) -> Arc<Subscription> {
-        let Some((remote, open)) = self.named.clone() else {
+        let Some(heading) = self.heading.clone() else {
             // A Session never read belongs to no tree this phone can read.
             let none = TreeState {
                 reading: tree::Reading::Gone,
                 known: HashMap::new(),
             };
-            listener.changed(tree::sheet(
-                &none,
-                "",
-                SessionId::new(),
-                &Pairings::default(),
-            ));
+            listener.changed(tree::sheet(&none, "", "", &Pairings::default()));
             return Subscription::of(self.runtime.spawn(async {}));
         };
+        let open = self.acting.reference.clone();
         let (mut tree, mut pairings) = (self.tree.clone(), self.pairings.clone());
         // Told again as the tree moves, and as the phone's Pairings do, which
         // say which of the tree's entries on other Servers it opens.
@@ -207,7 +204,7 @@ impl OpenSession {
             loop {
                 let state = tree.borrow_and_update().clone();
                 let paired = pairings.borrow_and_update().clone();
-                listener.changed(tree::sheet(&state, &remote, open, &paired));
+                listener.changed(tree::sheet(&state, &heading, &open, &paired));
                 tokio::select! {
                     changed = tree.changed() => if changed.is_err() { break },
                     changed = pairings.changed() => if changed.is_err() { break },
@@ -516,7 +513,8 @@ impl Target {
             Self::Detail(activity) => Filled::Detail(work::activity_detail(
                 snapshot.ok(),
                 activity,
-                pairings.providers(remote),
+                remote,
+                pairings,
             )),
         }
     }
@@ -683,7 +681,30 @@ pub(crate) fn open(
     pacing: Pacing,
     asked: Asked,
 ) -> Arc<OpenSession> {
-    opened(runtime, listings, reference, pacing, asked, None)
+    opened(runtime, listings, reference, pacing, asked, None, None)
+}
+
+/// Opens the Session `reference` names as [`open`] does, pushed from inside
+/// the tree the Session `within` references belongs to: where it lives on
+/// another Server, it holds that tree, and shows it as its own, rather than
+/// the part of it its own Server holds.
+pub(crate) fn open_within(
+    runtime: &Handle,
+    listings: &Listings,
+    reference: &str,
+    within: &str,
+    pacing: Pacing,
+    asked: Asked,
+) -> Arc<OpenSession> {
+    opened(
+        runtime,
+        listings,
+        reference,
+        pacing,
+        asked,
+        None,
+        Some(within),
+    )
 }
 
 /// Begins the Session `provisional` says, on the Remote `reference` names
@@ -705,6 +726,7 @@ pub(crate) fn begin(
         pacing,
         asked,
         Some(provisional),
+        None,
     );
     let acting = session.acting.clone();
     let under_way = acting.acts.begin();
@@ -722,25 +744,41 @@ fn opened(
     pacing: Pacing,
     asked: Asked,
     provisional: Option<Provisional>,
+    within: Option<&str>,
 ) -> Arc<OpenSession> {
     let opening = listings.opening(reference);
     let beginning = provisional.is_some();
     let listed = opening.as_ref().map(|opening| opening.listed.clone());
-    let remote = reference
-        .split_once('/')
-        .map_or(reference, |(remote, _)| remote)
-        .to_owned();
+    let remote = remote_of(reference).to_owned();
+    // Pushed from inside a tree headed on another Server, it shows that
+    // tree; opened anywhere else, the part of it its own Server holds.
+    let within = within
+        .filter(|within| remote_of(within) != remote)
+        .and_then(|within| Some((remote_of(within).to_owned(), listings.opening(within)?)));
+    let heading = within
+        .as_ref()
+        .map_or_else(|| remote.clone(), |(heading, _)| heading.clone());
     // The tree it belongs to is held from the moment it opens: one already
     // read frames it at once. A Session being begun belongs to none until
     // its Server holds it.
-    let lease = opening.as_ref().filter(|_| !beginning).map(|opening| {
-        asked.trees.hold(
-            &remote,
-            opening.session_id,
-            &opening.commands,
-            opening.behind.clone(),
-        )
-    });
+    let lease = opening
+        .as_ref()
+        .filter(|_| !beginning)
+        .map(|opening| match &within {
+            Some((heading, from)) => asked.trees.hold_within(
+                heading,
+                from.session_id,
+                &from.commands,
+                from.behind.clone(),
+                opening.session_id,
+            ),
+            None => asked.trees.hold(
+                &remote,
+                opening.session_id,
+                &opening.commands,
+                opening.behind.clone(),
+            ),
+        });
     let (tree_seeing, tree_seen) = match &lease {
         Some(lease) => (None, lease.seen()),
         None => {
@@ -748,15 +786,18 @@ fn opened(
             (Some(seeing), seen)
         }
     };
-    let named = opening
-        .as_ref()
-        .map(|opening| (remote.clone(), opening.session_id));
-    let in_tree = named
-        .as_ref()
-        .zip(listed.as_ref())
-        .map_or_else(InTree::default, |((_, open), listed)| {
-            tree::in_tree(&tree_seen.borrow(), *open, None, &listed.providers)
-        });
+    let pairings = listings.pairings();
+    let in_tree = if opening.is_some() {
+        tree::in_tree(
+            &tree_seen.borrow(),
+            &heading,
+            reference,
+            None,
+            &pairings.borrow(),
+        )
+    } else {
+        InTree::default()
+    };
     let held = Local {
         provisional,
         // What the composer holds that may have been sent says so, in this
@@ -768,7 +809,10 @@ fn opened(
         ..Local::default()
     };
     let (frame, frame_seen) = watch::channel(frame_of(
-        &remote,
+        Reaching {
+            remote: &remote,
+            pairings: &pairings.borrow(),
+        },
         listed.as_ref(),
         None,
         None,
@@ -790,6 +834,7 @@ fn opened(
     } else {
         Attachments::unread()
     });
+    let opened_at = opening.is_some();
     let reader = opening.map(|opening| {
         let reader = Reader {
             tree: lease,
@@ -797,6 +842,9 @@ fn opened(
             beginning: tree_seeing.filter(|_| beginning),
             trees: asked.trees.clone(),
             remote,
+            heading: heading.clone(),
+            steps_back: within.is_some().then(|| asked.notices.clone()),
+            stepped_back: false,
             attached: attached.clone(),
             gone: None,
             drafts: asked.drafts.clone(),
@@ -839,9 +887,16 @@ fn opened(
         },
         attached,
         tree: tree_seen,
-        pairings: listings.pairings(),
-        named,
+        pairings,
+        heading: opened_at.then_some(heading),
     })
+}
+
+/// The key of the Remote `reference` names a Session on.
+fn remote_of(reference: &str) -> &str {
+    reference
+        .split_once('/')
+        .map_or(reference, |(remote, _)| remote)
 }
 
 /// What the core hands each open Session for its acts, and the trees it
@@ -855,6 +910,8 @@ pub(crate) struct Asked {
     pub trees: Trees,
     /// What the Landing says of a beginning left before it was known.
     pub landing_note: Arc<watch::Sender<Option<String>>>,
+    /// What the window the Session opens in says of its own accord.
+    pub notices: crate::notices::WindowNotices,
 }
 
 /// Said where the Session's Server no longer holds it.
@@ -1506,6 +1563,15 @@ struct Reader {
     trees: Trees,
     /// The Remote it is on, by its key.
     remote: String,
+    /// The Remote heading the tree it shows, by its key: its own, or the
+    /// one heading the tree it was opened from inside.
+    heading: String,
+    /// Where it was opened from inside a tree headed on another Server, the
+    /// window that says why it stepped back to that tree, should its own
+    /// Server's Pairing end while it is open.
+    steps_back: Option<crate::notices::WindowNotices>,
+    /// Whether its screen has been told to step back.
+    stepped_back: bool,
     /// What screens pushed from it have attached, which it fills.
     attached: Arc<Attachments>,
     /// Why the Session is gone, once it is.
@@ -2033,6 +2099,7 @@ impl Reader {
     /// Sessions on other Servers the rows attached open.
     fn take_pairings(&self) {
         self.tell_tree();
+        self.show_frame();
         self.fill_attached();
     }
 
@@ -2081,24 +2148,32 @@ impl Reader {
     }
 
     fn show_frame(&self) {
+        let pairings = self.pairings.borrow().clone();
         let in_tree = tree::in_tree(
             &self.tree_seen.borrow(),
-            self.session_id,
+            &self.heading,
+            &self.reference,
             self.snapshot.as_ref(),
-            &self.listed.providers,
+            &pairings,
         );
         let delivery = frame::delivery(&self.listed, self.snapshot.as_ref());
         self.delivering
             .send_if_modified(|current| std::mem::replace(current, delivery) != delivery);
-        let frame = frame_of(
-            &self.remote,
-            Some(&self.listed),
-            self.snapshot.as_ref(),
-            self.gone.clone(),
-            &self.local(),
-            self.cut(),
-            &in_tree,
-        );
+        let frame = SessionFrame {
+            steps_back: self.stepped_back,
+            ..frame_of(
+                Reaching {
+                    remote: &self.remote,
+                    pairings: &pairings,
+                },
+                Some(&self.listed),
+                self.snapshot.as_ref(),
+                self.gone.clone(),
+                &self.local(),
+                self.cut(),
+                &in_tree,
+            )
+        };
         // What was half given a Questionnaire that waits no more goes, however
         // it stopped waiting, in this window or elsewhere.
         if self.snapshot.is_some() {
@@ -2130,6 +2205,18 @@ impl Reader {
         mut attaching: watch::Receiver<u64>,
     ) {
         self.reading.store(false, Ordering::Release);
+        // Opened from inside another Server's tree, its screen steps back to
+        // the Session it was pushed over once its own Server's Pairing ends,
+        // and the window says why.
+        if why == GONE_REMOTE
+            && let Some(notices) = self.steps_back.take()
+        {
+            notices.say(format!(
+                "This phone is no longer paired with {}, where that subagent works",
+                self.listed.remote
+            ));
+            self.stepped_back = true;
+        }
         self.gone = Some(why);
         // A Session gone holds its tree no more.
         self.tree = None;
@@ -2179,7 +2266,10 @@ mod tests {
     ) -> (JoinHandle<()>, watch::Receiver<SessionFrame>) {
         let opening = listings.opening(reference).expect("its Remote is held");
         let (frame, seen) = watch::channel(frame_of(
-            "desk-key",
+            Reaching {
+                remote: "desk-key",
+                pairings: &Pairings::default(),
+            },
             Some(&opening.listed),
             None,
             None,
@@ -2195,6 +2285,9 @@ mod tests {
             beginning: None,
             trees: Trees::new(runtime.handle().clone(), listings.notices()),
             remote: reference.split_once('/').unwrap().0.to_owned(),
+            heading: reference.split_once('/').unwrap().0.to_owned(),
+            steps_back: None,
+            stepped_back: false,
             attached,
             gone: None,
             drafts: Drafts::default(),
@@ -2665,6 +2758,7 @@ mod tests {
                     dialling: Duration::from_millis(50),
                 },
                 trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
                 landing_note: Arc::new(watch::Sender::new(None)),
             },
         );
@@ -2834,6 +2928,7 @@ mod tests {
                     dialling: Duration::from_millis(50),
                 },
                 trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
                 landing_note: Arc::new(watch::Sender::new(None)),
             },
         );
@@ -2934,6 +3029,7 @@ mod tests {
                     dialling: Duration::from_millis(50),
                 },
                 trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
                 landing_note: Arc::new(watch::Sender::new(None)),
             },
         );
@@ -2993,6 +3089,7 @@ mod tests {
                     dialling: Duration::from_millis(50),
                 },
                 trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
                 landing_note: Arc::new(watch::Sender::new(None)),
             },
         );
@@ -3082,6 +3179,7 @@ mod tests {
                     dialling: Duration::from_millis(50),
                 },
                 trees: Trees::new(runtime.handle().clone(), listings.notices()),
+                notices: listings.notices().window(),
                 landing_note: Arc::new(watch::Sender::new(None)),
             },
         );

@@ -21,7 +21,13 @@
 //! another Server as the Server heading it does, and its entries are keyed by
 //! those names; the key of that other Server, which the tree carries beside
 //! its name, says which of this phone's own Pairings opens it, where the
-//! phone holds one.
+//! phone holds one (ADR-0095). A Subagent opened there from inside the tree
+//! holds the tree it was opened from, so its sheet stays the whole tree and
+//! not the part its own Server holds.
+//!
+//! An entry names where it works wherever that differs from where its
+//! spawner works: its Workspace, and the Server it lives on wherever that is
+//! not the one heading the tree, however few Remotes the phone holds.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +38,7 @@ use std::{
 use shaman_client::{SessionCommands, SubagentTreeEvent};
 use shaman_protocol::{
     Activity, ActivityStatus, ProviderId, SessionId, SessionSnapshot, SessionTimestamp,
-    SubagentTreeEntry, SubagentTreeSnapshot, Waiting,
+    SubagentTreeEntry, SubagentTreeSnapshot, Waiting, WorkspacePaths,
 };
 use tokio::{runtime::Handle, sync::watch, task::JoinHandle};
 
@@ -87,6 +93,10 @@ pub struct TreeRow {
     /// there is nothing current to say of its work.
     pub marker: Option<Tone>,
     pub title: String,
+    /// Where it works, between its title and its line, where that differs
+    /// from where the Session that spawned it works; on the top-level
+    /// Session's entry, where any Subagent of the tree works elsewhere.
+    pub place: Option<Place>,
     /// Beneath the title: its name and Model, and its outcome where the
     /// Marker alone would not tell it.
     pub line: Option<String>,
@@ -115,6 +125,33 @@ pub struct TreeRow {
     pub stop: Option<String>,
 }
 
+/// Where an entry of a tree works: the Server it lives on, where that is not
+/// the one heading the tree, and its Workspace, each led by its own glyph.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Place {
+    /// The Server it lives on, by the name the phone knows it by, or by the
+    /// heading Server's where the phone holds no Pairing with it.
+    pub remote: Option<String>,
+    /// The glyph the Server is led by, resolved, where `remote` names one.
+    pub remote_glyph: Option<String>,
+    /// Its Workspace's name, where its Server has said where it works.
+    pub workspace: Option<String>,
+    /// The glyph its Workspace is led by, resolved: its Icon, or a folder.
+    pub workspace_glyph: Option<String>,
+}
+
+impl Place {
+    /// The place on one line, its parts apart by a middle dot.
+    pub(crate) fn words(&self) -> String {
+        self.remote
+            .iter()
+            .chain(&self.workspace)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
 /// What an open Session's frame takes from the tree it belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InTree {
@@ -129,9 +166,13 @@ pub(crate) struct InTree {
     pub title: Option<String>,
     /// Whether the open Session, a Subagent's, can be stopped alone.
     pub stoppable: bool,
-    /// The name of each of this Server's Subagents in the tree, by its
-    /// Session, which its bar names one by where its Intervention waits.
-    pub names: Vec<(SessionId, String)>,
+    /// Where the open Subagent works, where that differs from where the
+    /// Session that spawned it works, on one line.
+    pub place: Option<String>,
+    /// The name of each Subagent in the tree this phone opens, by the
+    /// reference it opens by, which a bar names one by where its
+    /// Intervention waits.
+    pub names: Vec<(String, String)>,
 }
 
 /// What reading a tree has found.
@@ -235,6 +276,8 @@ pub(crate) struct Paired {
     pub fingerprint: String,
     /// The name this phone knows it by.
     pub name: String,
+    /// How it spells and names its paths, once its Server has said.
+    pub paths: Option<WorkspacePaths>,
     /// What its Model Catalog says of each Provider it hosts, or nothing
     /// before one is in hand.
     pub providers: Providers,
@@ -267,6 +310,13 @@ impl Pairings {
         self.0
             .iter()
             .find(|paired| paired.fingerprint == fingerprint)
+    }
+
+    /// How the Remote whose key is `fingerprint` spells and names its paths,
+    /// where the phone holds it and has heard.
+    pub fn paths(&self, fingerprint: &str) -> Option<&WorkspacePaths> {
+        self.by_key(fingerprint)
+            .and_then(|paired| paired.paths.as_ref())
     }
 
     /// What the Model Catalog of the Remote whose key is `fingerprint` says
@@ -352,7 +402,12 @@ struct Tree {
 }
 
 struct Holder {
+    /// The Session open, whose own reading `known` is.
     session_id: SessionId,
+    /// The Session of the tree's own Server the tree is held by: the open
+    /// one, or, where that was opened from inside a tree headed on another
+    /// Server, the one it was opened from.
+    anchor: SessionId,
     known: Known,
     seen: watch::Sender<TreeState>,
 }
@@ -431,6 +486,28 @@ impl Trees {
         )
     }
 
+    /// Holds for the Session `open`, of another Server, the tree headed on
+    /// the Remote `remote` that the Session `anchor` there belongs to, read
+    /// over `commands` as [`Self::hold`] reads one: the tree `open` was
+    /// opened from inside, which it goes on showing.
+    pub fn hold_within(
+        &self,
+        remote: &str,
+        anchor: SessionId,
+        commands: &SessionCommands,
+        behind: watch::Receiver<Option<Behind>>,
+        open: SessionId,
+    ) -> Lease {
+        self.hold_for(
+            remote,
+            anchor,
+            open,
+            commands,
+            watch::Sender::new(TreeState::default()),
+            behind,
+        )
+    }
+
     /// [`Self::hold`], the tree seen through `seen`, which whoever watches
     /// it already holds.
     pub fn hold_through(
@@ -441,6 +518,20 @@ impl Trees {
         seen: watch::Sender<TreeState>,
         behind: watch::Receiver<Option<Behind>>,
     ) -> Lease {
+        self.hold_for(remote, session_id, session_id, commands, seen, behind)
+    }
+
+    /// Holds the tree `anchor` belongs to for the Session `open`.
+    fn hold_for(
+        &self,
+        remote: &str,
+        anchor: SessionId,
+        open: SessionId,
+        commands: &SessionCommands,
+        seen: watch::Sender<TreeState>,
+        behind: watch::Receiver<Option<Behind>>,
+    ) -> Lease {
+        let session_id = anchor;
         let mut held = self.held();
         held.next += 1;
         let lease = held.next;
@@ -476,7 +567,8 @@ impl Trees {
         tree.holders.insert(
             lease,
             Holder {
-                session_id,
+                session_id: open,
+                anchor,
                 known: Known::default(),
                 seen,
             },
@@ -664,7 +756,7 @@ fn absorb_failed(held: &mut Held, into: u64) {
         let joining = held.trees[&failed]
             .holders
             .iter()
-            .filter(|(_, holder)| read.holds(holder.session_id))
+            .filter(|(_, holder)| read.holds(holder.anchor))
             .map(|(lease, _)| *lease)
             .collect::<Vec<_>>();
         if joining.is_empty() {
@@ -765,15 +857,18 @@ fn has_subagents(snapshot: &SessionSnapshot) -> bool {
             .any(|activity| matches!(activity, Activity::Subagent { .. }))
 }
 
-/// What the frame of the Session `open` takes from the tree as `state` says
-/// it, and from what the Session itself read, `snapshot`: so the button
-/// stands wherever the Session shows it has Subagents, though the tree is not
-/// yet read or cannot be, and the sheet it opens says which.
+/// What the frame of the Session `open` references takes from the tree
+/// headed on the Remote `heading` as `state` says it, and from what the
+/// Session itself read, `snapshot`: so the button stands wherever the Session
+/// shows it has Subagents, though the tree is not yet read or cannot be, and
+/// the sheet it opens says which. The open Session may live on another
+/// Server than the one heading the tree, where it was opened from inside it.
 pub(crate) fn in_tree(
     state: &TreeState,
-    open: SessionId,
+    heading: &str,
+    open: &str,
     snapshot: Option<&SessionSnapshot>,
-    providers: &Providers,
+    pairings: &Pairings,
 ) -> InTree {
     let shown = snapshot.is_some_and(has_subagents);
     let uncounted = || TreeButton {
@@ -787,7 +882,6 @@ pub(crate) fn in_tree(
             ..InTree::default()
         };
     };
-    let entry = own(tree, open);
     let below = depth_first(tree);
     let (count, working) = (below.len(), working_count(&below));
     let button = (count > 0).then(|| {
@@ -806,24 +900,87 @@ pub(crate) fn in_tree(
             title: SUBAGENTS.to_owned(),
         }
     });
-    InTree {
+    let names = tree
+        .subagents
+        .iter()
+        .filter_map(|entry| Some((opens(pairings, heading, entry)?, entry.name.clone())))
+        .collect();
+    let in_tree = InTree {
         button: button.or_else(|| shown.then(uncounted)),
-        subagent: entry.is_some(),
-        title: entry.map(|entry| entry.title.clone()),
-        named: entry.map(|entry| {
-            std::iter::once(entry.name.clone())
-                .chain(entry.model.as_ref().map(ToString::to_string))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        }),
-        stoppable: entry.is_some() && stoppable(state, tree, open, providers),
-        names: tree
-            .subagents
-            .iter()
-            .filter(|entry| entry.origin.is_none())
-            .map(|entry| (entry.session_id, entry.name.clone()))
-            .collect(),
+        names,
+        ..InTree::default()
+    };
+    if let Some(entry) = entry_of(tree, heading, open, pairings) {
+        return InTree {
+            subagent: true,
+            title: Some(entry.title.clone()),
+            named: Some(named(&entry.name, entry.model.as_ref())),
+            stoppable: stoppable(state, tree, heading, entry, pairings),
+            place: differs_from_parent(tree, entry)
+                .then(|| entry_place(heading, entry, pairings))
+                .flatten()
+                .map(|place| place.words()),
+            ..in_tree
+        };
     }
+    // A Subagent a Peer spawned here, opened apart from its Peer's tree,
+    // heads the part of it this Server holds, and names whose it is.
+    match &tree.top_level.remote_parent {
+        Some(remote_parent) if reference(heading, tree.top_level.session_id) == open => InTree {
+            subagent: true,
+            named: remote_parent
+                .subagent_name
+                .as_deref()
+                .map(|name| named(name, tree.top_level.model.as_ref())),
+            // A peer-owned Subagent is always a brokered one.
+            stoppable: true,
+            place: Some(format!("from {}", remote_parent.peer_name)),
+            ..in_tree
+        },
+        _ => in_tree,
+    }
+}
+
+/// A Subagent's name and Model, as its header and entry name them.
+fn named(name: &str, model: Option<&shaman_protocol::ModelId>) -> String {
+    std::iter::once(name.to_owned())
+        .chain(model.map(ToString::to_string))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// How the tree headed on the Remote `heading` reaches `entry` from this
+/// phone, through `pairings`.
+fn reached(pairings: &Pairings, heading: &str, entry: &SubagentTreeEntry) -> Reached {
+    pairings.reach(
+        heading,
+        entry.origin.as_deref(),
+        entry.origin_fingerprint.as_deref(),
+        entry.session_id,
+    )
+}
+
+/// The reference `entry` of the tree headed on `heading` opens by, where
+/// this phone reaches it.
+fn opens(pairings: &Pairings, heading: &str, entry: &SubagentTreeEntry) -> Option<String> {
+    match reached(pairings, heading, entry) {
+        Reached::Opens { reference, .. } => Some(reference),
+        Reached::Closed { .. } => None,
+    }
+}
+
+/// The entry of `tree`, headed on `heading`, that opens the Session `open`
+/// references: one of the heading Server's own, or one on another Server
+/// this phone opens it on.
+fn entry_of<'a>(
+    tree: &'a SubagentTreeSnapshot,
+    heading: &str,
+    open: &str,
+    pairings: &Pairings,
+) -> Option<&'a SubagentTreeEntry> {
+    tree.subagents
+        .iter()
+        .find(|entry| opens(pairings, heading, entry).as_deref() == Some(open))
 }
 
 /// The entry of this Server's own Subagent `session_id` in `tree`.
@@ -833,40 +990,140 @@ fn own(tree: &SubagentTreeSnapshot, session_id: SessionId) -> Option<&SubagentTr
         .find(|entry| entry.origin.is_none() && entry.session_id == session_id)
 }
 
-/// Whether the Subagent `subagent` can be stopped alone: one Shaman spawned
-/// through the Broker always can, and a native one where the Provider its
-/// Agent runs on can stop one of its Subagents alone, as `providers`, what
-/// the catalog of the Server heading the tree says, has it.
+/// Whether `entry` lives on another Server, or works in another Workspace,
+/// than the Session that spawned it, as the tree's Server names both: the
+/// top-level Session's where the tree holds no entry for its spawner.
+fn differs_from_parent(tree: &SubagentTreeSnapshot, entry: &SubagentTreeEntry) -> bool {
+    let parent = tree
+        .subagents
+        .iter()
+        .find(|parent| {
+            parent.origin == entry.parent_origin && parent.session_id == entry.parent_session_id
+        })
+        .map_or((None, tree.top_level.workspace_path.as_path()), |parent| {
+            (parent.origin.as_deref(), parent.workspace_path.as_path())
+        });
+    parent != (entry.origin.as_deref(), entry.workspace_path.as_path())
+}
+
+/// Where `entry` of the tree headed on `heading` works: the Server it lives
+/// on, wherever that is not the heading one, by this phone's own name for it
+/// where it holds one, and its Workspace, named in the spelling of the Server
+/// it lives on where the phone has heard it.
+fn entry_place(heading: &str, entry: &SubagentTreeEntry, pairings: &Pairings) -> Option<Place> {
+    let (on, paths) = match &entry.origin {
+        None => (None, pairings.paths(heading)),
+        Some(_) => {
+            let on = match reached(pairings, heading, entry) {
+                Reached::Opens { on, .. } => on,
+                Reached::Closed { on, .. } => Some(on),
+            };
+            let paths = entry
+                .origin_fingerprint
+                .as_deref()
+                .and_then(|fingerprint| pairings.paths(fingerprint));
+            (on, paths)
+        }
+    };
+    located(
+        on.as_deref(),
+        &entry.workspace_path,
+        entry.workspace_icon.as_deref(),
+        paths,
+    )
+}
+
+/// Where a Session works, as its entry says it: the Remote `on`, where it
+/// lives on another Server than the one heading the tree, then its Workspace
+/// at `path`, named as `paths` names it where the phone has heard how the
+/// Server it lives on spells its paths, each led by its glyph. A Session
+/// whose Server has not said where it works says only which Server.
+pub(crate) fn located(
+    on: Option<&str>,
+    path: &std::path::Path,
+    icon: Option<&str>,
+    paths: Option<&WorkspacePaths>,
+) -> Option<Place> {
+    let workspace = (!path.as_os_str().is_empty())
+        .then(|| paths.map_or_else(|| any_workspace_name(path), |paths| paths.name(path)));
+    (on.is_some() || workspace.is_some()).then(|| Place {
+        remote: on.map(str::to_owned),
+        remote_glyph: on.map(|_| shaman_icons::MONITOR.to_string()),
+        workspace_glyph: workspace.as_ref().map(|_| {
+            icon.and_then(shaman_icons::glyph)
+                .unwrap_or(shaman_icons::FOLDER)
+                .to_string()
+        }),
+        workspace,
+    })
+}
+
+/// The name of the Workspace at `path` where the phone has not heard how the
+/// Server it is on spells paths: the last part of it, on either separator,
+/// since that Server's paths may be another platform's.
+fn any_workspace_name(path: &std::path::Path) -> String {
+    let spelled = path.to_string_lossy();
+    let trimmed = spelled.trim_end_matches(['/', '\\']);
+    match trimmed.rsplit(['/', '\\']).next() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => spelled.into_owned(),
+    }
+}
+
+/// Whether the Subagent `entry` of the tree headed on `heading` can be
+/// stopped alone: one Shaman spawned through the Broker always can — a
+/// remote brokered Subagent among them — and a native one where the
+/// Provider its Agent runs on can stop one of its Subagents alone, as the
+/// catalog of the Server it lives on says.
 ///
-/// Neither fact is on the wire: which Subagents are brokered is read from the
-/// rows of the tree's Sessions open on this phone, and the Provider from the
-/// nearest open Session above or at the Subagent, else the top-level
-/// Session's. So in a tree whose Providers are mixed the phone may guess: a
-/// brokered Subagent on a Provider that cannot stop one alone, whose spawner
-/// is not open here, offers no Stop; and one whose Provider the phone takes
-/// for its spawner's may offer a Stop its Server refuses, which the banner
-/// says in the Server's words while the entry stays as it stands.
+/// Neither fact need be on the wire: which Subagents are brokered is also
+/// read from the rows of the tree's Sessions open on this phone, and the
+/// Provider, where the tree does not say, from the nearest open Session
+/// above or at the Subagent, else the top-level Session's. So in a tree whose
+/// Providers are mixed the phone may guess: a brokered Subagent on a
+/// Provider that cannot stop one alone, whose spawner is not open here,
+/// offers no Stop; and one whose Provider the phone takes for its spawner's
+/// may offer a Stop its Server refuses, which the banner says in the
+/// Server's words while the entry stays as it stands.
 fn stoppable(
     state: &TreeState,
     tree: &SubagentTreeSnapshot,
-    subagent: SessionId,
-    providers: &Providers,
+    heading: &str,
+    entry: &SubagentTreeEntry,
+    pairings: &Pairings,
 ) -> bool {
-    if state
-        .known
-        .values()
-        .any(|known| known.brokered.contains(&subagent))
+    if entry.brokered
+        || state
+            .known
+            .values()
+            .any(|known| known.brokered.contains(&entry.session_id))
     {
         return true;
     }
-    provider_of(state, tree, subagent)
-        .is_some_and(|provider| providers.capabilities(&provider).supports_subagent_stop)
+    let (provider, providers) = match &entry.origin {
+        None => (
+            provider_of(state, tree, entry.session_id),
+            pairings.providers(heading),
+        ),
+        Some(_) => (
+            state
+                .known
+                .get(&entry.session_id)
+                .and_then(|known| known.provider.clone())
+                .or_else(|| entry.provider.clone()),
+            entry
+                .origin_fingerprint
+                .as_deref()
+                .map_or(&UNCATALOGUED, |fingerprint| pairings.providers(fingerprint)),
+        ),
+    };
+    provider.is_some_and(|provider| providers.capabilities(&provider).supports_subagent_stop)
 }
 
 /// The Provider the Agent of the Session `session_id` runs on, as far as the
-/// phone knows: what the Session read of its own, where it is open, or else
-/// its spawner's, as a native Subagent runs on its spawner's Provider, up to
-/// the top-level Session's.
+/// phone knows: what the Session read of its own, where it is open, or what
+/// the tree says of it, or else its spawner's, as a native Subagent runs on
+/// its spawner's Provider, up to the top-level Session's.
 fn provider_of(
     state: &TreeState,
     tree: &SubagentTreeSnapshot,
@@ -886,7 +1143,11 @@ fn provider_of(
         if at == tree.top_level.session_id {
             return tree.top_level.provider.clone();
         }
-        at = own(tree, at)?.parent_session_id;
+        let entry = own(tree, at)?;
+        if let Some(provider) = &entry.provider {
+            return Some(provider.clone());
+        }
+        at = entry.parent_session_id;
     }
     None
 }
@@ -987,12 +1248,13 @@ fn depth_first(tree: &SubagentTreeSnapshot) -> Vec<(u32, &SubagentTreeEntry)> {
 /// of its Model and time, which it has nothing current to say of.
 const NOT_ANSWERING: &str = "not answering";
 
-/// The tree's sheet, for the Session `open` on the Remote whose key is
-/// `remote`, its entries on other Servers opened through `pairings`.
+/// The tree's sheet, headed on the Remote whose key is `heading`, for the
+/// Session `open` references, its entries on other Servers opened through
+/// `pairings`.
 pub(crate) fn sheet(
     state: &TreeState,
-    remote: &str,
-    open: SessionId,
+    heading: &str,
+    open: &str,
     pairings: &Pairings,
 ) -> SubagentTree {
     let empty = |loading: Option<&str>, failed: Option<String>| SubagentTree {
@@ -1011,22 +1273,38 @@ pub(crate) fn sheet(
         Reading::Read(tree) => tree,
     };
     let top = &tree.top_level;
-    let top_reference = reference(remote, top.session_id);
+    let top_reference = reference(heading, top.session_id);
     let selection = selection_line(
-        pairings.providers(remote),
+        pairings.providers(heading),
         top.provider.as_ref(),
         top.model.as_ref(),
         top.status,
     );
+    // The top-level Session names where it works where any Subagent of the
+    // tree works elsewhere.
+    let spans = tree
+        .subagents
+        .iter()
+        .any(|entry| entry.origin.is_some() || entry.workspace_path != top.workspace_path);
     let mut rows = vec![TreeRow {
         id: top_reference.clone(),
+        open: top_reference == open,
         session: Some(top_reference),
         depth: 0,
         marker: top.status.map(Tone::from),
         title: top.title.clone(),
+        place: spans
+            .then(|| {
+                located(
+                    None,
+                    &top.workspace_path,
+                    top.workspace_icon.as_deref(),
+                    pairings.paths(heading),
+                )
+            })
+            .flatten(),
         line: selection.line,
         provider_glyph: selection.glyph,
-        open: top.session_id == open,
         ..slot(Slot {
             waits_on: top
                 .waits()
@@ -1042,7 +1320,7 @@ pub(crate) fn sheet(
     rows.extend(
         below
             .into_iter()
-            .map(|(depth, entry)| subagent_row(state, tree, remote, open, pairings, depth, entry)),
+            .map(|(depth, entry)| subagent_row(state, tree, heading, open, pairings, depth, entry)),
     );
     SubagentTree {
         title: SUBAGENTS.to_owned(),
@@ -1067,36 +1345,37 @@ fn entry_id(remote: &str, origin: Option<&str>, session_id: SessionId) -> String
     }
 }
 
-/// A Subagent's entry of `tree`, read on the Remote `remote`.
+/// A Subagent's entry of `tree`, headed on the Remote `heading`, for the
+/// Session `open` references.
 fn subagent_row(
     state: &TreeState,
     tree: &SubagentTreeSnapshot,
-    remote: &str,
-    open: SessionId,
+    heading: &str,
+    open: &str,
     pairings: &Pairings,
     depth: u32,
     entry: &SubagentTreeEntry,
 ) -> TreeRow {
-    let id = entry_id(remote, entry.origin.as_deref(), entry.session_id);
+    let id = entry_id(heading, entry.origin.as_deref(), entry.session_id);
     // The Session it opens, and why it opens nothing where it does not.
-    let (session, note) = match pairings.reach(
-        remote,
-        entry.origin.as_deref(),
-        entry.origin_fingerprint.as_deref(),
-        entry.session_id,
-    ) {
+    let (session, note) = match reached(pairings, heading, entry) {
         Reached::Opens { reference, .. } => (Some(reference), None),
         Reached::Closed { why, .. } => (None, Some(why)),
     };
-    let open = entry.origin.is_none() && entry.session_id == open;
+    let open = session.as_deref() == Some(open);
+    let place = differs_from_parent(tree, entry)
+        .then(|| entry_place(heading, entry, pairings))
+        .flatten();
     if entry.unanswered {
-        // Nothing of its work is current: it names itself and no more.
+        // Nothing of its work is current: it names itself, and where it last
+        // worked, and opens nothing until its Server answers again.
         return TreeRow {
             id,
-            session,
+            session: None,
             depth,
             marker: None,
             title: entry.title.clone(),
+            place,
             line: Some(format!("{} · {NOT_ANSWERING}", entry.name)),
             provider_glyph: None,
             note,
@@ -1114,6 +1393,7 @@ fn subagent_row(
         depth,
         marker: Some(entry.status.into()),
         title: entry.title.clone(),
+        place,
         line: Some(
             std::iter::once(entry.name.clone())
                 .chain(entry.model.as_ref().map(ToString::to_string))
@@ -1123,20 +1403,13 @@ fn subagent_row(
         ),
         note,
         open,
-        stop: (working
-            && entry.origin.is_none()
-            && session.is_some()
-            && stoppable(state, tree, entry.session_id, pairings.providers(remote)))
-        .then(|| STOP.to_owned()),
+        stop: (working && session.is_some() && stoppable(state, tree, heading, entry, pairings))
+            .then(|| STOP.to_owned()),
         session,
         ..slot(Slot {
-            waits_on: entry.waits().map(|said| {
-                if entry.origin.is_none() {
-                    waits_on(state, entry.session_id, said)
-                } else {
-                    said.words().to_owned()
-                }
-            }),
+            waits_on: entry
+                .waits()
+                .map(|said| waits_on(state, entry.session_id, said)),
             working,
             worked_ms: entry.worked_ms,
             working_since: entry.working_since,
@@ -1239,6 +1512,7 @@ fn slot(slot: Slot) -> TreeRow {
         depth: 0,
         marker: None,
         title: String::new(),
+        place: None,
         line: None,
         provider_glyph: None,
         note: None,

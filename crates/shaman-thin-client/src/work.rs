@@ -29,6 +29,7 @@ use crate::{
         Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
     },
     providers::Providers,
+    tree::{Pairings, Reached},
 };
 
 /// A Turn's work, on the screen its card pushes.
@@ -157,6 +158,107 @@ fn waiting_beneath(row: WorkRow, activity: &Activity, snapshot: &SessionSnapshot
     }
 }
 
+/// Where the Subagent a delegation's row spawned lives, as this phone
+/// reaches it from the Session on the Remote `remote` whose Transcript holds
+/// the row.
+struct Spawned {
+    /// The Session the row opens, where the phone reaches it.
+    opens: Option<String>,
+    /// The Server it lives on, where that is another than `remote`: by the
+    /// phone's own name for it, or as `remote` names it where the phone
+    /// holds no Pairing with it.
+    on: Option<String>,
+    /// Why the row opens nothing, where it does not.
+    why: Option<String>,
+    /// Where it was spawned, where that differs from where the delegating
+    /// Session works.
+    place: Option<crate::tree::Place>,
+}
+
+/// Where the Subagent `activity` spawned lives, where it is a delegation's
+/// row, in a Transcript held on `remote`: matched to the phone's own
+/// Pairings by its Server's key, and its Workspace named in that Server's
+/// spelling where the phone has heard it.
+fn spawned(activity: &Activity, remote: &str, pairings: &Pairings) -> Option<Spawned> {
+    let Activity::Subagent {
+        session_id,
+        origin,
+        origin_fingerprint,
+        workspace_path,
+        ..
+    } = activity
+    else {
+        return None;
+    };
+    let (opens, on, why) = match pairings.reach(
+        remote,
+        origin.as_deref(),
+        origin_fingerprint.as_deref(),
+        *session_id,
+    ) {
+        Reached::Opens { reference, on } => (Some(reference), on, None),
+        Reached::Closed { on, why } => (None, Some(on), Some(why)),
+    };
+    let paths = match origin {
+        None => pairings.paths(remote),
+        Some(_) => origin_fingerprint
+            .as_deref()
+            .and_then(|fingerprint| pairings.paths(fingerprint)),
+    };
+    let place = (origin.is_some() || workspace_path.is_some())
+        .then(|| {
+            crate::tree::located(
+                on.as_deref().filter(|_| origin.is_some()),
+                workspace_path.as_deref().unwrap_or(Path::new("")),
+                None,
+                paths,
+            )
+        })
+        .flatten();
+    Some(Spawned {
+        opens,
+        on: on.filter(|_| origin.is_some()),
+        why,
+        place,
+    })
+}
+
+/// `row`, of `activity` in a Transcript held on `remote`, naming where the
+/// Subagent it spawned was spawned, where that differs from where the
+/// delegating Session works, ahead of what it was asked, and opening it on
+/// the Server it lives on, as `pairings` reaches it; where the phone cannot
+/// open it, saying why, naming that Server at its right, and pushing what
+/// is known of it.
+fn spawned_where(row: WorkRow, activity: &Activity, remote: &str, pairings: &Pairings) -> WorkRow {
+    let Some(spawned) = spawned(activity, remote, pairings) else {
+        return row;
+    };
+    match spawned.opens {
+        Some(session) => WorkRow {
+            line: Some(
+                spawned
+                    .place
+                    .map(|place| place.words())
+                    .into_iter()
+                    .chain(row.line.clone())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
+            .filter(|line| !line.is_empty()),
+            tap: Tap::Session { session },
+            ..row
+        },
+        None => WorkRow {
+            line: spawned.why,
+            trailing: spawned.on,
+            tap: Tap::Detail {
+                activity: activity.id().to_string(),
+            },
+            ..row
+        },
+    }
+}
+
 /// The work of the Turn `turn` names, or of the latest that has a card where
 /// it names none, as `snapshot` of a Session on the Remote `remote` names holds
 /// it, or why that is not read, each Provider it names as `pairings` knows
@@ -165,7 +267,7 @@ pub(crate) fn turn_work(
     snapshot: Result<&SessionSnapshot, &str>,
     turn: Option<&str>,
     remote: &str,
-    pairings: &crate::tree::Pairings,
+    pairings: &Pairings,
 ) -> TurnWork {
     let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
@@ -196,11 +298,16 @@ pub(crate) fn turn_work(
                 id: format!("activity:{}", activity.id()),
                 kind: WorkKind::Row {
                     row: waiting_beneath(
-                        row(
+                        spawned_where(
+                            row(
+                                activity,
+                                read.directory(),
+                                remote,
+                                pairings.providers(remote),
+                            ),
                             activity,
-                            read.directory(),
                             remote,
-                            pairings.providers(remote),
+                            pairings,
                         ),
                         activity,
                         snapshot,
@@ -233,12 +340,15 @@ pub(crate) fn turn_work(
     }
 }
 
-/// The detail of the Activity `activity` names, as `snapshot` holds it, or
-/// none read yet, its Providers named as `providers` names them.
+/// The detail of the Activity `activity` names, as `snapshot` of a Session
+/// on the Remote `remote` holds it, or none read yet, its Providers named as
+/// that Remote's catalog names them, and a Subagent it spawned on another
+/// Server named as `pairings` reaches it.
 pub(crate) fn activity_detail(
     snapshot: Option<&SessionSnapshot>,
     activity: &str,
-    providers: &Providers,
+    remote: &str,
+    pairings: &Pairings,
 ) -> ActivityDetail {
     let Some(snapshot) = snapshot else {
         return said(String::new(), LOADING);
@@ -246,12 +356,40 @@ pub(crate) fn activity_detail(
     referenced::<ActivityId>(activity)
         .and_then(|id| snapshot.activities.iter().find(|held| held.id() == id))
         .map_or_else(gone_detail, |activity| {
-            detail(
+            let detail = detail(
                 activity,
                 snapshot.session.execution_directory.path.as_path(),
-                providers,
-            )
+                pairings.providers(remote),
+            );
+            spawned_detail(detail, activity, remote, pairings)
         })
+}
+
+/// `detail`, of a delegation's row `activity` in a Transcript held on
+/// `remote`, led by the Subagent's name and, where it was spawned on another
+/// Server or in another Workspace, which.
+fn spawned_detail(
+    detail: ActivityDetail,
+    activity: &Activity,
+    remote: &str,
+    pairings: &Pairings,
+) -> ActivityDetail {
+    let (Activity::Subagent { name, .. }, Some(spawned)) =
+        (activity, spawned(activity, remote, pairings))
+    else {
+        return detail;
+    };
+    let place = spawned.place;
+    let facts = std::iter::once(fact("Name", &one_line(name)))
+        .chain(spawned.on.map(|on| fact("On", &on)))
+        .chain(
+            place
+                .and_then(|place| place.workspace)
+                .map(|workspace| fact("Workspace", &workspace)),
+        )
+        .chain(detail.facts)
+        .collect();
+    ActivityDetail { facts, ..detail }
 }
 
 /// A Turn's work where its Session will never be read.
@@ -816,7 +954,7 @@ pub(crate) fn detail(
             ActivityDetail {
                 title: one_line(name),
                 facts,
-                sections: vec![prose(Some("Asked"), description)],
+                sections: vec![prose(Some("Description"), description)],
             }
         }
         Activity::WatchOutcome {

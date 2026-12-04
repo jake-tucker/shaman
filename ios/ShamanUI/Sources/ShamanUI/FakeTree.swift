@@ -362,7 +362,7 @@
       let topNeeds = needs(Self.top).map { "Needs \($0)" }
       let top = TreeRow(
         id: Self.top, session: Self.top, depth: 0, marker: topStopped ? .stopped : .running, title: Self.title,
-        line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
+        place: nil, line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
         providerGlyph: FakeProvider.claude, note: nil,
         dimmed: false,
         trailing: topNeeds ?? (topStopped ? "3m 10s" : nil), needsYou: topNeeds != nil,
@@ -379,7 +379,7 @@
         let needs = needs(member.session).map { "Needs \($0)" }
         return TreeRow(
           id: member.session, session: member.session, depth: member.depth, marker: marker, title: member.title,
-          line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
+          place: nil, line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
           providerGlyph: nil, note: nil,
           dimmed: false,
           trailing: needs ?? (working ? nil : member.monitoring ? "monitoring" : worked), needsYou: needs != nil,
@@ -421,7 +421,7 @@
       // A Subagent's Session takes no Prompt, so it has no composer at all.
       return SessionFrame(
         title: member.title, place: "\(name(member)) · \(member.model)", gone: nil, bar: bar, composer: nil, queued: [],
-        intervention: nil, tree: button, waiting: [])
+        intervention: nil, tree: button, waiting: [], stepsBack: false)
     }
 
     /// The conversation of the Session `session` of the tree.

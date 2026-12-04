@@ -687,6 +687,7 @@ impl ThinClient {
             },
             trees: self.inner.trees.clone(),
             landing_note: window.landing_note.clone(),
+            notices: window.notices.clone(),
         }
     }
 

@@ -306,25 +306,51 @@ pub(crate) fn row_words(waiting: Waiting) -> Option<String> {
     (!waiting.is_empty()).then(|| waiting.words().to_owned())
 }
 
-/// The Subagents beneath `snapshot`'s Session, at any depth, in which an
-/// Intervention waits on the reader, each by the Session that owns it with
-/// what it owes, in the order its Server lists them.
-pub(crate) fn beneath(snapshot: &SessionSnapshot) -> Vec<(SessionId, Waiting)> {
-    let mut waiting = Vec::<(SessionId, Waiting)>::new();
+/// A Subagent beneath an open Session in which an Intervention waits on the
+/// reader: its Session, the Server it lives on as the open Session's Server
+/// names it and by that Server's key — none for one of its own — and what it
+/// owes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Owing<'a> {
+    pub session_id: SessionId,
+    pub origin: Option<&'a str>,
+    pub origin_fingerprint: Option<&'a str>,
+    pub owed: Waiting,
+}
+
+/// The Subagents beneath `snapshot`'s Session, at any depth and on any
+/// Server, in which an Intervention waits on the reader, each by the Session
+/// that owns it with what it owes, in the order its Server lists them.
+pub(crate) fn owing(snapshot: &SessionSnapshot) -> Vec<Owing<'_>> {
+    let mut waiting = Vec::<Owing<'_>>::new();
     for entry in &snapshot.subagent_interventions {
         let owed = entry.waiting();
         if owed.is_empty() {
             continue;
         }
+        let origin = entry.origin.as_deref();
         match waiting
             .iter_mut()
-            .find(|(owner, _)| *owner == entry.session_id)
+            .find(|held| held.session_id == entry.session_id && held.origin == origin)
         {
-            Some((_, held)) => *held = held.and(owed),
-            None => waiting.push((entry.session_id, owed)),
+            Some(held) => held.owed = held.owed.and(owed),
+            None => waiting.push(Owing {
+                session_id: entry.session_id,
+                origin,
+                origin_fingerprint: entry.origin_fingerprint.as_deref(),
+                owed,
+            }),
         }
     }
     waiting
+}
+
+/// [`owing`], each by its Session alone.
+pub(crate) fn beneath(snapshot: &SessionSnapshot) -> Vec<(SessionId, Waiting)> {
+    owing(snapshot)
+        .into_iter()
+        .map(|owing| (owing.session_id, owing.owed))
+        .collect()
 }
 
 /// What waits on the reader in `snapshot`'s Subagent `child` or beneath it.

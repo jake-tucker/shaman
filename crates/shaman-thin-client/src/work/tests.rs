@@ -97,7 +97,12 @@ impl Built {
     }
 
     fn detail(&self, activity: ActivityId) -> ActivityDetail {
-        activity_detail(Some(&self.snapshot), &activity.to_string(), &UNCATALOGUED)
+        activity_detail(
+            Some(&self.snapshot),
+            &activity.to_string(),
+            REMOTE,
+            &crate::tree::Pairings::default(),
+        )
     }
 }
 
@@ -347,7 +352,8 @@ fn a_turn_not_read_yet_or_no_longer_held_says_so_and_so_does_an_activity() {
         sections(&activity_detail(
             None,
             &ActivityId::new().to_string(),
-            &UNCATALOGUED
+            REMOTE,
+            &crate::tree::Pairings::default()
         )),
         [(None, "Loading", BodyStyle::Prose)]
     );
@@ -355,7 +361,8 @@ fn a_turn_not_read_yet_or_no_longer_held_says_so_and_so_does_an_activity() {
         sections(&activity_detail(
             Some(&built.snapshot),
             &ActivityId::new().to_string(),
-            &UNCATALOGUED
+            REMOTE,
+            &crate::tree::Pairings::default()
         )),
         [(None, "This is no longer in the session", BodyStyle::Prose)]
     );
@@ -970,7 +977,7 @@ fn a_subagent_is_its_name_over_what_it_was_asked_with_its_outcome_and_duration()
     assert_eq!(
         sections(&detail),
         [(
-            Some("Asked"),
+            Some("Description"),
             "Find where the\ninvite is drawn",
             BodyStyle::Prose
         )]
@@ -1453,5 +1460,131 @@ fn a_route_a_reroute_and_model_calls_name_a_provider_as_its_servers_catalog_does
     assert_eq!(
         title(&rerouted, &UNCATALOGUED),
         "gemini rerouted from gemini-3-pro to gemini-3-flash"
+    );
+}
+
+/// The key of a Server the desk is paired with and calls "build", which
+/// this phone holds a Pairing with too, and calls "lab".
+const LAB: &str = "lab-key";
+
+/// The phone's Pairings: the desk, and the lab, which it calls "lab".
+fn desk_and_lab() -> crate::tree::Pairings {
+    crate::tree::Pairings(
+        [(REMOTE, "desk"), (LAB, "lab")]
+            .into_iter()
+            .map(|(fingerprint, name)| crate::tree::Paired {
+                fingerprint: fingerprint.to_owned(),
+                name: name.to_owned(),
+                paths: None,
+                providers: UNCATALOGUED.clone(),
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn a_subagent_spawned_elsewhere_names_where_and_opens_where_it_lives_or_says_why_it_cannot() {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Active, None);
+    let delegated =
+        |name: &str, origin: Option<(&str, &str)>, workspace: Option<&str>| Activity::Subagent {
+            id: ActivityId::new(),
+            turn_id: turn,
+            status: ActivityStatus::Completed,
+            name: name.to_owned(),
+            description: format!("{name}'s task"),
+            model: None,
+            session_id: SessionId::new(),
+            brokered: true,
+            duration_ms: Some(3_000),
+            delegated_at: None,
+            origin: origin.map(|(name, _)| name.to_owned()),
+            origin_fingerprint: origin.map(|(_, key)| key.to_owned()),
+            workspace_path: workspace.map(PathBuf::from),
+        };
+    let beside = delegated("Reader", None, None);
+    let elsewhere = delegated("Writer", None, Some("/work/docs"));
+    let on_lab = delegated("Parser", Some(("build", LAB)), Some("/srv/parser"));
+    let unpaired = delegated(
+        "Lights",
+        Some(("attic", "attic-key")),
+        Some(r"D:\home\lights"),
+    );
+    let session = |activity: &Activity| match activity {
+        Activity::Subagent { session_id, .. } => *session_id,
+        _ => unreachable!("a Subagent's row"),
+    };
+    let on_lab_id = session(&on_lab);
+    let unpaired_activity = unpaired.id();
+    for activity in [beside.clone(), elsewhere.clone(), on_lab, unpaired] {
+        built.activity(activity);
+    }
+    let work = turn_work(
+        Ok(&built.snapshot),
+        Some(&turn.to_string()),
+        REMOTE,
+        &desk_and_lab(),
+    );
+    let said = |index| {
+        let row = row_of(&work, index);
+        (row.line.clone(), row.trailing.clone(), row.tap.clone())
+    };
+    assert_eq!(
+        said(0),
+        (
+            Some("Reader's task".to_owned()),
+            Some("3s".to_owned()),
+            Tap::Session {
+                session: format!("{REMOTE}/{}", session(&beside))
+            }
+        ),
+        "spawned where its delegator works, it says nothing of where"
+    );
+    assert_eq!(
+        said(1).0.as_deref(),
+        Some("docs · Writer's task"),
+        "spawned in another Workspace, which"
+    );
+    assert_eq!(
+        said(2),
+        (
+            Some("lab · parser · Parser's task".to_owned()),
+            Some("3s".to_owned()),
+            Tap::Session {
+                session: format!("{LAB}/{on_lab_id}")
+            }
+        ),
+        "on another Server, named and opened through the phone's own Pairing with it"
+    );
+    assert_eq!(
+        said(3),
+        (
+            Some("This phone is not paired with attic".to_owned()),
+            Some("attic".to_owned()),
+            Tap::Detail {
+                activity: unpaired_activity.to_string()
+            }
+        ),
+        "on a Server the phone is not paired with, it says so and pushes what is known of it"
+    );
+
+    let detail = activity_detail(
+        Some(&built.snapshot),
+        &unpaired_activity.to_string(),
+        REMOTE,
+        &desk_and_lab(),
+    );
+    assert_eq!(detail.title, "Lights");
+    assert_eq!(
+        facts(&detail)[..3],
+        [
+            ("Name", "Lights", BodyStyle::Prose),
+            ("On", "attic", BodyStyle::Prose),
+            ("Workspace", "lights", BodyStyle::Prose),
+        ]
+    );
+    assert_eq!(
+        sections(&detail),
+        [(Some("Description"), "Lights's task", BodyStyle::Prose)]
     );
 }

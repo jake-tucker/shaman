@@ -362,6 +362,25 @@ impl ThinClientWindow {
         )
     }
 
+    /// Opens the Session `session` names for a screen pushed from inside the
+    /// tree of the Session `within` references, as an entry of its tree or a
+    /// row of its Turn's work leads to it, framed at once by what the listing
+    /// knows of it. This window's Outlook stays where it stands, on the
+    /// Server heading that tree, wherever the Session lives; and one living
+    /// on another Server shows that tree as its own, steps back to the
+    /// Session it was pushed over should this phone's Pairing with that
+    /// Server end, and says so. Closing it cancels nothing on the Server.
+    pub fn open_session_within(&self, session: String, within: String) -> Arc<OpenSession> {
+        session::open_within(
+            self.device.runtime().handle(),
+            &self.device.inner.listing,
+            &session,
+            &within,
+            self.device.pacing(),
+            self.device.asked(&self.window),
+        )
+    }
+
     /// Brings up the next of the settled shelf's rows in this window, while
     /// it lives.
     pub fn show_more_settled(&self) {

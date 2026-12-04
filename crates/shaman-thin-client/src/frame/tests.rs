@@ -52,7 +52,10 @@ fn prompt(text: &str, delivery: PromptDelivery, order: u64) -> Prompt {
 
 fn framed(snapshot: &SessionSnapshot, local: &Local, unreachable: bool) -> SessionFrame {
     frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed(None)),
         Some(snapshot),
         None,
@@ -116,7 +119,10 @@ fn listed_on_gemini() -> Listed {
 
 fn framed_on_gemini(snapshot: &SessionSnapshot) -> SessionFrame {
     frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed_on_gemini()),
         Some(snapshot),
         None,
@@ -240,7 +246,10 @@ fn an_idle_session_has_no_bar_and_a_composer_that_offers_no_queue() {
 #[test]
 fn on_an_unreachable_origin_the_composer_says_nothing_sent_goes_anywhere_until_it_answers() {
     let one = frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed(None)),
         Some(&snapshot()),
         None,
@@ -255,7 +264,10 @@ fn on_an_unreachable_origin_the_composer_says_nothing_sent_goes_anywhere_until_i
         Some("The server is unreachable. Nothing sent goes anywhere until it answers.")
     );
     let named = frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed(Some("desk"))),
         Some(&snapshot()),
         None,
@@ -282,7 +294,10 @@ fn a_subagents_session_and_one_gone_have_no_composer() {
     assert!(frame.bar.is_some(), "its bar stands alone");
 
     let gone = frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed(None)),
         Some(&working()),
         Some("This session no longer exists".to_owned()),
@@ -582,12 +597,15 @@ fn a_subagents_session_is_named_by_the_subagent_and_offers_stop_only_where_it_st
         named: Some("Explorer · haiku".to_owned()),
         title: Some("Find what held the lock".to_owned()),
         stoppable,
+        place: None,
         names: Vec::new(),
     };
     let frame = |snapshot: Option<&SessionSnapshot>, stoppable: bool| {
         frame_of(
-            "desk-key",
-            // No listing carries a Subagent's Session.
+            Reaching {
+                remote: "desk-key",
+                pairings: &Pairings::default(),
+            }, // No listing carries a Subagent's Session.
             Some(&Listed {
                 title: None,
                 ..listed(None)
@@ -638,7 +656,10 @@ fn a_session_no_listing_carries_takes_no_prompt_until_it_is_read_as_a_top_level_
     };
     let frame = |snapshot: Option<&SessionSnapshot>| {
         frame_of(
-            "desk-key",
+            Reaching {
+                remote: "desk-key",
+                pairings: &Pairings::default(),
+            },
             Some(&unlisted),
             snapshot,
             None,
@@ -657,7 +678,10 @@ fn a_session_no_listing_carries_takes_no_prompt_until_it_is_read_as_a_top_level_
             .composer
             .is_some()
             && frame_of(
-                "desk-key",
+                Reaching {
+                    remote: "desk-key",
+                    pairings: &Pairings::default()
+                },
                 Some(&listed(None)),
                 None,
                 None,
@@ -845,15 +869,18 @@ fn one_waiting_deeper_down_is_named_as_its_tree_names_it_and_pushed_itself() {
     let grepper = SessionId::new();
     let in_tree = InTree {
         names: vec![
-            (explorer, "Explorer".to_owned()),
-            (grepper, "Grepper".to_owned()),
+            (format!("desk-key/{explorer}"), "Explorer".to_owned()),
+            (format!("desk-key/{grepper}"), "Grepper".to_owned()),
         ],
         ..InTree::default()
     };
     let snapshot = with_beneath(snapshot, &[(grepper, explorer, 0, 1)]);
     let frame = |in_tree: &InTree| {
         frame_of(
-            "desk-key",
+            Reaching {
+                remote: "desk-key",
+                pairings: &Pairings::default(),
+            },
             Some(&listed(None)),
             Some(&snapshot),
             None,
@@ -1004,7 +1031,10 @@ fn provisionally_framed(local: &Local, unreachable: bool) -> SessionFrame {
     let mut listed = listed(None);
     listed.title = None;
     frame_of(
-        "desk-key",
+        Reaching {
+            remote: "desk-key",
+            pairings: &Pairings::default(),
+        },
         Some(&listed),
         None,
         None,
@@ -1159,4 +1189,97 @@ fn a_lost_stop_gives_back_a_steer_its_turn_ended_under_only_where_this_screen_se
         vec![ours.text.clone(), plain.text.clone()]
     );
     assert!(local.owed.is_empty(), "every one settled is let go of");
+}
+
+/// The phone's Pairings: the desk this Session is on, and the lab, which
+/// the desk calls "build" and the phone "lab".
+fn desk_and_lab() -> Pairings {
+    Pairings(
+        [("desk-key", "desk"), ("lab-key", "lab")]
+            .into_iter()
+            .map(|(fingerprint, name)| crate::tree::Paired {
+                fingerprint: fingerprint.to_owned(),
+                name: name.to_owned(),
+                paths: None,
+                providers: crate::providers::UNCATALOGUED.clone(),
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn one_waiting_on_another_server_is_pushed_there_where_the_phone_is_paired_with_it_and_its_tree_opened_where_not()
+ {
+    let (snapshot, parser) = delegating("Parser");
+    let waiting_on = |origin: &str, key: &str| {
+        let mut snapshot = with_beneath(snapshot.clone(), &[(parser, parser, 1, 0)]);
+        let owing = &mut snapshot.subagent_interventions[0];
+        owing.origin = Some(origin.to_owned());
+        owing.origin_fingerprint = Some(key.to_owned());
+        owing.via_origin = Some(origin.to_owned());
+        frame_of(
+            Reaching {
+                remote: "desk-key",
+                pairings: &desk_and_lab(),
+            },
+            Some(&listed(None)),
+            Some(&snapshot),
+            None,
+            &Local::default(),
+            None,
+            &InTree::default(),
+        )
+        .bar
+        .expect("a bar")
+    };
+    let on_lab = waiting_on("build", "lab-key");
+    assert_eq!(on_lab.words, "Parser needs approval");
+    assert_eq!(
+        on_lab.review,
+        review(ReviewOpens::Session {
+            session: format!("lab-key/{parser}")
+        }),
+        "pushed on the lab, matched by its key"
+    );
+    let in_attic = waiting_on("attic", "attic-key");
+    assert_eq!(in_attic.words, "Parser needs approval");
+    assert_eq!(
+        in_attic.review,
+        review(ReviewOpens::Tree),
+        "the phone opens nothing in the attic, so the tree says where it waits"
+    );
+}
+
+#[test]
+fn a_subagents_header_names_where_it_works_and_its_bar_what_waits_queued_behind_its_work() {
+    let mut subagent = working();
+    subagent.session.parent = Some(SessionId::new());
+    let in_tree = InTree {
+        subagent: true,
+        named: Some("Parser · haiku".to_owned()),
+        place: Some("lab · parser".to_owned()),
+        stoppable: true,
+        ..InTree::default()
+    };
+    let frame = |snapshot: &SessionSnapshot| {
+        frame_of(
+            Reaching {
+                remote: "lab-key",
+                pairings: &desk_and_lab(),
+            },
+            Some(&listed(None)),
+            Some(snapshot),
+            None,
+            &Local::default(),
+            None,
+            &in_tree,
+        )
+    };
+    let framed = frame(&subagent);
+    assert_eq!(framed.place, "Parser · haiku · lab · parser");
+    assert_eq!(framed.bar.expect("a bar").words, "Working");
+
+    subagent.queued_delegations = 2;
+    let framed = frame(&subagent);
+    assert_eq!(framed.bar.expect("a bar").words, "Working · 2 queued");
 }

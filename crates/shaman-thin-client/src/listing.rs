@@ -486,6 +486,9 @@ pub(crate) struct Answered {
     pub fingerprint: String,
     /// How it spells and names its paths.
     pub paths: WorkspacePaths,
+    /// Whether it has said how it spells its paths yet, before which
+    /// `paths` are a guess.
+    pub paths_heard: bool,
     /// Its Sessions, or none before it has first answered.
     pub sessions: Option<Vec<SessionListItem>>,
     /// Where the Workspace listing it last gave stands among its listings.
@@ -532,6 +535,7 @@ impl Answered {
         }
         self.workspace_revision = Some(listing.revision);
         self.paths = listing.workspace_paths;
+        self.paths_heard = true;
         self.workspaces = Some(listing.workspaces);
     }
 
@@ -2238,6 +2242,7 @@ impl Shared {
                 name,
                 fingerprint: stored.remote.fingerprint.clone(),
                 paths: WorkspacePaths::default(),
+                paths_heard: false,
                 sessions: None,
                 workspace_revision: None,
                 workspaces: None,
@@ -2324,6 +2329,7 @@ impl Shared {
                     .map(|remote| Paired {
                         fingerprint: remote.fingerprint.clone(),
                         name: remote.name.clone(),
+                        paths: remote.paths_heard.then(|| remote.paths.clone()),
                         providers: remote.providers.clone(),
                     })
                     .collect(),
@@ -2551,6 +2557,7 @@ async fn follow_catalog(
                 };
                 shared.change(&name, generation, |answered| {
                     answered.paths = paths;
+                    answered.paths_heard = true;
                 });
             }
         }
