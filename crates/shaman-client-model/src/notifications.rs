@@ -34,10 +34,12 @@ use shaman_protocol::{
 };
 
 use crate::{
+    entrance::ReaderAct,
     events::ManagedEvent,
     listing::{
         ListedSession, SessionListRequest, SessionListScope, SessionListSurface, SessionListing,
     },
+    pairings::{Pairings, Reach},
     remotes::RemoteRenames,
 };
 
@@ -59,13 +61,16 @@ pub enum InterventionKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NotificationKind {
     /// The Session's tree went from owing no Intervention to owing one:
-    /// its own (`target == session`) or a Subagent's at any depth
-    /// (`target != session`, naming the Subagent's own Session to open).
+    /// its own or a Subagent's at any depth, on whichever Server.
     NeedsReader {
         intervention: InterventionKind,
-        /// The Session that owes the Intervention: the top-level Session
-        /// itself, or a Subagent's own Session.
+        /// The Session choosing it opens: the one that owes the
+        /// Intervention — the top-level Session itself, or a Subagent's own
+        /// Session where this Client reaches it — or the top-level Session
+        /// for a Subagent on a Server this Client holds no Pairing with.
         target: SessionReference,
+        /// Whether a Subagent owes it rather than the top-level Session.
+        by_subagent: bool,
     },
     /// The top-level Session's latest Turn settled failed.
     Failed,
@@ -111,13 +116,31 @@ impl NotificationCall {
         }
     }
 
-    /// Whether this call speaks for a Subagent's Intervention rather than the
-    /// top-level Session itself.
+    /// Whether choosing this call opens a Subagent's own Session rather than
+    /// the top-level Session.
     pub fn is_subagent(&self) -> bool {
-        matches!(
-            &self.kind,
-            NotificationKind::NeedsReader { target, .. } if target != &self.session
-        )
+        self.target() != &self.session
+    }
+
+    /// The Outlook choosing this call looks from: the top-level Session's
+    /// Origin, whose tree holds the Session it opens, wherever that lives.
+    pub const fn outlook(&self) -> &Outlook {
+        &self.session.origin
+    }
+
+    /// What choosing this call asks of the model, once the Outlook faces
+    /// [`Self::outlook`]: opening the Session it targets, a Subagent's
+    /// inside the top-level Session's tree.
+    pub fn open_act(&self, moment: Instant) -> ReaderAct {
+        if self.is_subagent() {
+            ReaderAct::OpenInTree {
+                session: self.target().clone(),
+                tree: self.session.clone(),
+                moment,
+            }
+        } else {
+            ReaderAct::OpenSession(self.session.clone(), moment)
+        }
     }
 
     /// Fixed body words for this call (E15).
@@ -125,8 +148,9 @@ impl NotificationCall {
         match &self.kind {
             NotificationKind::NeedsReader {
                 intervention,
-                target,
-            } => match (target != &self.session, intervention) {
+                by_subagent,
+                ..
+            } => match (by_subagent, intervention) {
                 (false, InterventionKind::Approval) => "Needs approval",
                 (false, InterventionKind::Questionnaire) => "Has a question",
                 (true, InterventionKind::Approval) => "A subagent needs approval",
@@ -235,6 +259,12 @@ pub struct Notifications {
     /// notification polling until they heal or are removed, preventing
     /// reconnect loops while keeping the Pairing standing on the Server.
     incompatible_origins: HashSet<Outlook>,
+    /// The Client's own Pairings, which a remote Subagent's Intervention is
+    /// targeted through.
+    pairings: Pairings,
+    /// The Remotes that do not answer now: what their Subagents owe stands
+    /// withdrawn until they do.
+    unreachable: HashSet<Outlook>,
 }
 
 impl Notifications {
@@ -260,7 +290,104 @@ impl Notifications {
             awaiting_dispatch: HashMap::new(),
             own_unfocused_views: HashMap::new(),
             incompatible_origins: HashSet::new(),
+            pairings: Pairings::default(),
+            unreachable: HashSet::new(),
         }
+    }
+
+    /// Takes the Client's own Pairings, which a remote Subagent's
+    /// Intervention is targeted through from now on.
+    pub(crate) fn know_pairings(&mut self, pairings: Pairings) {
+        self.pairings = pairings;
+    }
+
+    /// The Remote `origin` stopped answering: every Notification standing
+    /// for an Intervention a Subagent there owes is withdrawn, and what such
+    /// Subagents owe counts for nothing until it answers again.
+    pub(crate) fn note_unreachable(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
+        if !self.unreachable.insert(origin.clone()) {
+            return Vec::new();
+        }
+        let mut to_withdraw: Vec<SessionReference> = self
+            .standing
+            .iter()
+            .filter(|(reference, entry)| {
+                reference.origin != *origin
+                    && matches!(
+                        &entry.call.kind,
+                        NotificationKind::NeedsReader { target, by_subagent: true, .. }
+                            if target.origin == *origin
+                    )
+            })
+            .map(|(reference, _)| reference.clone())
+            .collect();
+        to_withdraw.sort_by(cmp_session_ref);
+        let mut out = Vec::new();
+        for reference in to_withdraw {
+            if self.standing.remove(&reference).is_some() {
+                out.push(NotificationChange::Withdraw(reference));
+            }
+        }
+        self.recount_owed();
+        out
+    }
+
+    /// The Remote `origin` answers again: what its Subagents still owe is
+    /// raised again, as owing anew.
+    pub(crate) fn note_reachable(
+        &mut self,
+        origin: &Outlook,
+        open_route: Option<&SessionReference>,
+        setting: NotificationEvents,
+        now: Instant,
+    ) -> Vec<NotificationChange> {
+        if !self.unreachable.remove(origin) {
+            return Vec::new();
+        }
+        let mut tracked: Vec<SessionReference> = self.tracked.keys().cloned().collect();
+        tracked.sort_by(cmp_session_ref);
+        let mut out = Vec::new();
+        for reference in tracked {
+            if let Some(summary) = self.listing.readable(&reference).cloned() {
+                self.evaluate_live_summary(
+                    &reference, &summary, false, open_route, setting, now, &mut out,
+                );
+            }
+        }
+        out
+    }
+
+    /// Counts again whether each tracked Session owes the reader, as the
+    /// Remotes answering now say.
+    fn recount_owed(&mut self) {
+        let owed: Vec<(SessionReference, bool)> = self
+            .tracked
+            .keys()
+            .filter_map(|reference| {
+                let summary = self.listing.readable(reference)?;
+                Some((reference.clone(), self.owed(reference, summary).is_some()))
+            })
+            .collect();
+        for (reference, owes) in owed {
+            if let Some(tracked) = self.tracked.get_mut(&reference) {
+                tracked.owed_intervention = owes;
+            }
+        }
+    }
+
+    /// The first Intervention the tree `reference` heads owes the reader, as
+    /// `summary` says, and the Session choosing it opens.
+    fn owed(
+        &self,
+        reference: &SessionReference,
+        summary: &SessionSummary,
+    ) -> Option<(InterventionKind, SessionReference, bool)> {
+        first_owed_intervention(
+            reference,
+            &summary.standing_inputs,
+            &self.pairings,
+            &self.unreachable,
+        )
     }
 
     /// Whether the Client currently has the reader's attention (e.g. window
@@ -779,6 +906,7 @@ impl Notifications {
     /// for a removed or failed Remote, withdrawing each standing Notification.
     pub(crate) fn purge_origin(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
         self.incompatible_origins.remove(origin);
+        self.unreachable.remove(origin);
         self.listing.remove_origin_catalog(origin);
         self.origin_sync.remove(origin);
         self.awaiting_dispatch.remove(origin);
@@ -800,6 +928,20 @@ impl Notifications {
                 out.push(NotificationChange::Withdraw(reference));
             }
         }
+        // A call standing for a Subagent on `origin` can no longer open it:
+        // it opens the top-level Session that speaks for it instead.
+        let mut retargeted: Vec<NotificationCall> = Vec::new();
+        for entry in self.standing.values_mut() {
+            let session = entry.call.session.clone();
+            if let NotificationKind::NeedsReader { target, .. } = &mut entry.call.kind
+                && target.origin == *origin
+            {
+                *target = session;
+                retargeted.push(entry.call.clone());
+            }
+        }
+        retargeted.sort_by(|left, right| cmp_session_ref(&left.session, &right.session));
+        out.extend(retargeted.into_iter().map(NotificationChange::raise));
         out
     }
 
@@ -829,6 +971,7 @@ impl Notifications {
         self.listing.rename_origins(renames);
         renames.rekey_origin_map(&mut self.origin_sync);
         renames.rekey_origin_set(&mut self.incompatible_origins);
+        renames.rekey_origin_set(&mut self.unreachable);
         renames.rekey_reference_map(&mut self.tracked);
         renames.rekey_reference_map(&mut self.held);
         renames.rekey_reference_map(&mut self.own_unfocused_views);
@@ -953,8 +1096,9 @@ impl Notifications {
         match sync {
             OriginSync::AwaitingInitial => {
                 for (reference, summary) in summaries {
+                    let owes = self.owed(&reference, &summary).is_some();
                     self.tracked
-                        .insert(reference, TrackedSession::from_summary(&summary));
+                        .insert(reference, TrackedSession::from_summary(&summary, owes));
                 }
                 self.origin_sync.insert(origin.clone(), OriginSync::Live);
             }
@@ -1016,16 +1160,12 @@ impl Notifications {
         self.held.remove(reference);
         let prev = self.tracked.get(reference).cloned();
         let prev_owed = prev.as_ref().is_some_and(|p| p.owed_intervention);
-        let intervention = first_owed_intervention(
-            &reference.origin,
-            reference.session_id,
-            &summary.standing_inputs,
-        );
+        let intervention = self.owed(reference, summary);
         let owes_now = intervention.is_some();
         let viewed_at = summary.standing_inputs.viewed_at;
 
         let mut raised = false;
-        if !prev_owed && let Some((kind, target)) = intervention {
+        if !prev_owed && let Some((kind, target, by_subagent)) = intervention {
             let call = NotificationCall {
                 session: reference.clone(),
                 title: summary.title.clone(),
@@ -1033,6 +1173,7 @@ impl Notifications {
                 kind: NotificationKind::NeedsReader {
                     intervention: kind,
                     target,
+                    by_subagent,
                 },
             };
             if call.kind.allowed_by(setting)
@@ -1079,8 +1220,10 @@ impl Notifications {
             }
         }
 
-        self.tracked
-            .insert(reference.clone(), TrackedSession::from_summary(summary));
+        self.tracked.insert(
+            reference.clone(),
+            TrackedSession::from_summary(summary, owes_now),
+        );
     }
 
     #[allow(
@@ -1106,11 +1249,7 @@ impl Notifications {
         let prev_viewed_at = prev.as_ref().and_then(|p| p.viewed_at);
         let prev_working = prev.as_ref().is_some_and(|p| p.working);
 
-        let intervention = first_owed_intervention(
-            &reference.origin,
-            reference.session_id,
-            &summary.standing_inputs,
-        );
+        let intervention = self.owed(reference, summary);
         let owes_now = intervention.is_some();
         let latest_turn = summary.standing_inputs.latest_turn;
         let viewed_at = summary.standing_inputs.viewed_at;
@@ -1174,7 +1313,7 @@ impl Notifications {
         }
 
         // 3. Evaluate `NeedsReader` transitions (called immediately).
-        if !prev_owed && let Some((kind, target)) = intervention {
+        if !prev_owed && let Some((kind, target, by_subagent)) = intervention {
             self.held.remove(reference);
             let call = NotificationCall {
                 session: reference.clone(),
@@ -1183,6 +1322,7 @@ impl Notifications {
                 kind: NotificationKind::NeedsReader {
                     intervention: kind,
                     target,
+                    by_subagent,
                 },
             };
             if call.kind.allowed_by(setting)
@@ -1254,16 +1394,18 @@ impl Notifications {
         }
 
         // 5. Record updated baseline.
-        self.tracked
-            .insert(reference.clone(), TrackedSession::from_summary(summary));
+        self.tracked.insert(
+            reference.clone(),
+            TrackedSession::from_summary(summary, owes_now),
+        );
     }
 }
 
 impl TrackedSession {
-    fn from_summary(summary: &SessionSummary) -> Self {
+    /// The baseline `summary` gives, the tree it heads owing the reader as
+    /// `owed_intervention` says.
+    fn from_summary(summary: &SessionSummary, owed_intervention: bool) -> Self {
         let inputs = &summary.standing_inputs;
-        let owed_intervention =
-            inputs.pending_approval_count() > 0 || inputs.pending_questionnaire_count() > 0;
         Self {
             title: summary.title.clone(),
             workspace: summary.session.workspace.clone(),
@@ -1276,36 +1418,46 @@ impl TrackedSession {
     }
 }
 
+/// The first Intervention the tree headed by `heading` owes the reader, as
+/// `inputs` say: its own, then each Subagent's. Answers the Session choosing
+/// it opens — a Subagent's own where `pairings` reach it, and otherwise the
+/// heading Session — and whether a Subagent owes it. What a Subagent on a
+/// Remote in `unreachable` owes counts for nothing while that Remote does
+/// not answer.
 fn first_owed_intervention(
-    origin: &Outlook,
-    session_id: SessionId,
+    heading: &SessionReference,
     inputs: &SessionStandingInputs,
-) -> Option<(InterventionKind, SessionReference)> {
+    pairings: &Pairings,
+    unreachable: &HashSet<Outlook>,
+) -> Option<(InterventionKind, SessionReference, bool)> {
     if !inputs.pending_approvals.is_empty() {
-        return Some((
-            InterventionKind::Approval,
-            SessionReference::new(origin.clone(), session_id),
-        ));
+        return Some((InterventionKind::Approval, heading.clone(), false));
     }
     if !inputs.pending_questionnaires.is_empty() {
-        return Some((
-            InterventionKind::Questionnaire,
-            SessionReference::new(origin.clone(), session_id),
-        ));
+        return Some((InterventionKind::Questionnaire, heading.clone(), false));
     }
     for subagent in &inputs.subagent_interventions {
-        if !subagent.pending_approvals.is_empty() {
-            return Some((
-                InterventionKind::Approval,
-                SessionReference::new(origin.clone(), subagent.session_id),
-            ));
-        }
-        if !subagent.pending_questionnaires.is_empty() {
-            return Some((
-                InterventionKind::Questionnaire,
-                SessionReference::new(origin.clone(), subagent.session_id),
-            ));
-        }
+        let kind = if !subagent.pending_approvals.is_empty() {
+            InterventionKind::Approval
+        } else if !subagent.pending_questionnaires.is_empty() {
+            InterventionKind::Questionnaire
+        } else {
+            continue;
+        };
+        let target = match pairings.reach(
+            &heading.origin,
+            subagent.origin.as_deref(),
+            subagent.origin_fingerprint.as_deref(),
+        ) {
+            Reach::Paired(lives_on) => {
+                if lives_on != heading.origin && unreachable.contains(&lives_on) {
+                    continue;
+                }
+                SessionReference::new(lives_on, subagent.session_id)
+            }
+            Reach::NotPaired { .. } => heading.clone(),
+        };
+        return Some((kind, target, true));
     }
     None
 }

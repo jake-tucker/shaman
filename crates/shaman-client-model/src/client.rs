@@ -801,12 +801,20 @@ impl ClientModel {
         self.remotes.pairings()
     }
 
+    /// Hands the Client's own Pairings, as they stand, to everything that
+    /// reaches a Session another Server names through them.
+    pub(crate) fn share_pairings(&mut self) {
+        let pairings = self.remotes.pairings();
+        self.subagent_tree.know_pairings(pairings.clone());
+        self.notifications.know_pairings(pairings);
+    }
+
     /// Takes the fingerprint of the Client's own Server's key, as that Server
     /// gives it, so a Session another Server names on this machine is
     /// reached here.
     pub fn know_own_fingerprint(&mut self, fingerprint: impl Into<String>) {
         self.remotes.know_own_fingerprint(fingerprint.into());
-        self.subagent_tree.know_pairings(self.remotes.pairings());
+        self.share_pairings();
     }
 
     /// Takes the Client's own Server's listing of its Remotes: settles and
@@ -822,7 +830,7 @@ impl ClientModel {
     ) -> crate::entrance::Applied {
         let step_back = self.step_back_target();
         let mut changed = self.remotes.hear(remotes);
-        self.subagent_tree.know_pairings(self.remotes.pairings());
+        self.share_pairings();
         let mut applied = crate::entrance::Applied::default();
         // The open Session lives on a Remote whose Pairing ended while the
         // Outlook faces another Server, as a remote Subagent opened from its
@@ -953,7 +961,7 @@ impl ClientModel {
         match back.filter(|back| back.to.origin != *origin) {
             Some(back) => {
                 let released = self.open_session(back.to.clone(), now);
-                self.note_subagent_tree_opened(&back.to, now);
+                self.note_subagent_tree_opened(&back.to, None, now);
                 if applied.released.is_none() {
                     applied.released = released;
                 }

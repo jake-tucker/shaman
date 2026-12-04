@@ -202,6 +202,7 @@ fn needs_reader_calls_once_on_zero_to_one_and_not_for_a_second_while_owed() {
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: local_ref(id),
+                by_subagent: false,
             },
         })]
     );
@@ -288,6 +289,7 @@ fn needs_reader_calls_once_on_zero_to_one_and_not_for_a_second_while_owed() {
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Questionnaire,
                 target: local_ref(id),
+                by_subagent: false,
             },
         })]
     );
@@ -344,6 +346,7 @@ fn subagent_intervention_at_any_depth_speaks_for_top_level_and_targets_subagent(
         kind: NotificationKind::NeedsReader {
             intervention: InterventionKind::Questionnaire,
             target: local_ref(grandchild),
+            by_subagent: true,
         },
     };
     assert_eq!(changes, vec![NotificationChange::raise(expected.clone())]);
@@ -1111,6 +1114,7 @@ fn deletion_withdraws_and_newer_call_replaces_older_one_per_session() {
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: local_ref(id),
+                by_subagent: false,
             },
         })]
     );
@@ -1262,6 +1266,7 @@ fn at_start_nothing_is_called_and_after_reattach_only_newly_needing_reader_raise
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Questionnaire,
                 target: local_ref(newly_needs),
+                by_subagent: false,
             },
         }))
     );
@@ -1273,6 +1278,7 @@ fn at_start_nothing_is_called_and_after_reattach_only_newly_needing_reader_raise
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: local_ref(brand_new),
+                by_subagent: false,
             },
         }))
     );
@@ -1373,6 +1379,7 @@ fn after_remote_answers_again_only_session_newly_needing_reader_raises() {
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: remote_ref("studio", s_needs),
+                by_subagent: false,
             },
         })]
     );
@@ -1440,6 +1447,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: local_ref(local_b),
+                by_subagent: false,
             },
         })
     );
@@ -1515,6 +1523,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Questionnaire,
                 target: remote_ref("laptop", laptop_id),
+                by_subagent: false,
             },
         })]
     );
@@ -1539,6 +1548,7 @@ fn model_holds_local_whole_listing_regardless_of_sidebar_and_opt_in_holds_all_pa
                 kind: NotificationKind::NeedsReader {
                     intervention: InterventionKind::Questionnaire,
                     target: remote_ref("desk", laptop_id),
+                    by_subagent: false,
                 },
             }),
         ]
@@ -2485,7 +2495,201 @@ fn renaming_a_remote_before_its_initial_listing_lands_requeues_listing_under_new
             kind: NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: remote_ref("study", remote_id),
+                by_subagent: false,
             },
         })]
     );
+}
+
+/// The standing inputs of a Session whose remote Subagent `subagent`, on
+/// the Remote its Server calls `origin` by the key `fingerprint`, waits on
+/// an Approval.
+fn remote_subagent_approval(
+    subagent: SessionId,
+    origin: &str,
+    fingerprint: &str,
+) -> SessionStandingInputs {
+    SessionStandingInputs {
+        subagent_interventions: vec![SubagentInterventions {
+            session_id: subagent,
+            via_session_id: subagent,
+            revision: SessionRevision(1),
+            pending_questionnaires: Vec::new(),
+            submitting_questionnaires: Vec::new(),
+            pending_approvals: vec![ApprovalId::new()],
+            submitting_approvals: Vec::new(),
+            origin: Some(origin.to_owned()),
+            origin_fingerprint: Some(fingerprint.to_owned()),
+            via_origin: Some(origin.to_owned()),
+        }],
+        ..SessionStandingInputs::default()
+    }
+}
+
+fn owes(
+    model: &mut ClientModel,
+    parent: SessionId,
+    inputs: SessionStandingInputs,
+    now: Instant,
+) -> Vec<NotificationChange> {
+    lifecycle(
+        model,
+        ManagedEvent::SessionStandingInputsChanged(SessionStandingInputsChanged {
+            session_id: parent,
+            inputs,
+        }),
+        now,
+    )
+}
+
+#[test]
+fn a_remote_subagents_intervention_targets_it_where_this_client_reaches_it() {
+    let now = start();
+    let (parent, subagent) = (SessionId::new(), SessionId::new());
+    let mut model = connected_model(vec![summary(parent, "Parent work", "repo")], now);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote(
+            "atelier",
+            "studio-fp",
+            RemoteStatus::Available,
+        )]),
+        now,
+    );
+
+    let changes = owes(
+        &mut model,
+        parent,
+        remote_subagent_approval(subagent, "studio", "studio-fp"),
+        now,
+    );
+
+    let call = NotificationCall {
+        session: local_ref(parent),
+        title: "Parent work".to_owned(),
+        workspace: workspace("repo"),
+        kind: NotificationKind::NeedsReader {
+            intervention: InterventionKind::Approval,
+            target: remote_ref("atelier", subagent),
+            by_subagent: true,
+        },
+    };
+    assert_eq!(changes, vec![NotificationChange::raise(call.clone())]);
+    assert_eq!(call.body(), "A subagent needs approval");
+    assert_eq!(call.outlook(), &Outlook::Local);
+
+    // Choosing it opens the remote Subagent inside its parent's tree, the
+    // Outlook staying on the parent's Origin.
+    let applied = act(&mut model, call.open_act(now));
+    assert_eq!(model.outlook(), &Outlook::Local);
+    assert_eq!(model.open().route(), Some(&remote_ref("atelier", subagent)));
+    assert_eq!(model.subagent_tree_request(), Some(local_ref(parent)));
+    assert_eq!(
+        applied.notifications,
+        vec![NotificationChange::Withdraw(local_ref(parent))]
+    );
+}
+
+#[test]
+fn an_unpaired_remote_subagents_intervention_opens_its_parent() {
+    let now = start();
+    let (parent, subagent) = (SessionId::new(), SessionId::new());
+    let mut model = connected_model(vec![summary(parent, "Parent work", "repo")], now);
+
+    let changes = owes(
+        &mut model,
+        parent,
+        remote_subagent_approval(subagent, "vault", "vault-fp"),
+        now,
+    );
+
+    let call = NotificationCall {
+        session: local_ref(parent),
+        title: "Parent work".to_owned(),
+        workspace: workspace("repo"),
+        kind: NotificationKind::NeedsReader {
+            intervention: InterventionKind::Approval,
+            target: local_ref(parent),
+            by_subagent: true,
+        },
+    };
+    assert_eq!(changes, vec![NotificationChange::raise(call.clone())]);
+    // It opens the parent, a top-level Session, while saying a Subagent
+    // asks.
+    assert!(!call.is_subagent());
+    assert_eq!(call.body(), "A subagent needs approval");
+    assert!(matches!(
+        call.open_act(now),
+        ReaderAct::OpenSession(ref opened, _) if *opened == local_ref(parent)
+    ));
+}
+
+#[test]
+fn a_remote_subagents_intervention_is_withdrawn_while_its_remote_is_unreachable() {
+    let now = start();
+    let (parent, subagent) = (SessionId::new(), SessionId::new());
+    let mut model = connected_model(vec![summary(parent, "Parent work", "repo")], now);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("studio", "studio-fp", RemoteStatus::Available)]),
+        now,
+    );
+    let inputs = remote_subagent_approval(subagent, "studio", "studio-fp");
+    assert_eq!(owes(&mut model, parent, inputs.clone(), now).len(), 1);
+
+    let studio = Outlook::Remote("studio".to_owned());
+    let changes = catalog(
+        &mut model,
+        studio.clone(),
+        ManagedEvent::Recovering(recovering(1)),
+        now,
+    );
+    assert_eq!(
+        changes,
+        vec![NotificationChange::Withdraw(local_ref(parent))]
+    );
+    assert!(
+        owes(&mut model, parent, inputs.clone(), now).is_empty(),
+        "nothing is raised for it while its Remote does not answer"
+    );
+
+    // Once studio answers again, what is still owed is raised again.
+    let changes = catalog(&mut model, studio, ManagedEvent::RemoteRecovered, now);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(matches!(
+        &changes[0],
+        NotificationChange::Raise(call) if call.target() == &remote_ref("studio", subagent)
+    ));
+}
+
+#[test]
+fn a_call_for_a_subagent_on_a_removed_remote_opens_its_parent_instead() {
+    let now = start();
+    let (parent, subagent) = (SessionId::new(), SessionId::new());
+    let mut model = connected_model(vec![summary(parent, "Parent work", "repo")], now);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("studio", "studio-fp", RemoteStatus::Available)]),
+        now,
+    );
+    owes(
+        &mut model,
+        parent,
+        remote_subagent_approval(subagent, "studio", "studio-fp"),
+        now,
+    );
+
+    let changes = lifecycle(&mut model, ManagedEvent::Remotes(Vec::new()), now);
+
+    let retargeted = NotificationCall {
+        session: local_ref(parent),
+        title: "Parent work".to_owned(),
+        workspace: workspace("repo"),
+        kind: NotificationKind::NeedsReader {
+            intervention: InterventionKind::Approval,
+            target: local_ref(parent),
+            by_subagent: true,
+        },
+    };
+    assert_eq!(changes, vec![NotificationChange::raise(retargeted)]);
 }

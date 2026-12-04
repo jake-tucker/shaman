@@ -683,6 +683,10 @@ pub struct SubagentTreeFollow {
     /// The quiet-period deadline for a tree not yet in hand, keyed by the
     /// Session it is asked through.
     waiting: Option<(SessionReference, Instant)>,
+    /// The open Session whose tree, not yet in hand, is to be asked through
+    /// the top-level Session named beside it rather than through itself: a
+    /// remote Subagent opened from its Intervention's Notification.
+    asked_through: Option<(SessionReference, SessionReference)>,
     /// Subagents seen as `brokered: true` in any opened Session's Transcript.
     known_brokered: HashSet<SessionReference>,
     /// Providers seen on opened Sessions, for deciding whether a native
@@ -721,7 +725,11 @@ impl SubagentTreeFollow {
     fn wanted(&self, open: &SessionReference) -> SessionReference {
         match &self.through {
             Some(through) if self.covers(open) => through.clone(),
-            _ => open.clone(),
+            _ => self
+                .asked_through
+                .as_ref()
+                .filter(|(opened, _)| opened == open)
+                .map_or_else(|| open.clone(), |(_, through)| through.clone()),
         }
     }
 
@@ -755,6 +763,21 @@ impl SubagentTreeFollow {
     /// its tree so the subscription is asked afresh, and starting its quiet
     /// loading window if no tree is in hand yet.
     pub fn note_opened(&mut self, opened: &SessionReference, now: Instant) {
+        self.note_opened_through(opened, None, now);
+    }
+
+    /// Notes that the reader opened `opened` as [`Self::note_opened`] does,
+    /// asking its tree through the top-level Session `tree` where given and
+    /// no tree in hand holds it.
+    pub fn note_opened_through(
+        &mut self,
+        opened: &SessionReference,
+        tree: Option<&SessionReference>,
+        now: Instant,
+    ) {
+        self.asked_through = tree
+            .filter(|tree| *tree != opened)
+            .map(|tree| (opened.clone(), tree.clone()));
         if self.ended_for(opened).is_some() {
             self.ended = None;
         }
@@ -928,6 +951,10 @@ impl SubagentTreeFollow {
         if let Some((waiting, _)) = &mut self.waiting {
             renames.apply_reference(waiting);
         }
+        if let Some((opened, tree)) = &mut self.asked_through {
+            renames.apply_reference(opened);
+            renames.apply_reference(tree);
+        }
         renames.rekey_reference_set(&mut self.known_brokered);
         renames.rekey_reference_map(&mut self.known_providers);
     }
@@ -1045,6 +1072,13 @@ impl SubagentTreeFollow {
             .is_some_and(|(r, _)| r.origin == *origin)
         {
             self.waiting = None;
+        }
+        if self
+            .asked_through
+            .as_ref()
+            .is_some_and(|(opened, tree)| opened.origin == *origin || tree.origin == *origin)
+        {
+            self.asked_through = None;
         }
         self.known_brokered.retain(|r| r.origin != *origin);
         self.known_providers.retain(|r, _| r.origin != *origin);

@@ -157,6 +157,7 @@ fn all_six_notification_bodies_and_second_line_words() {
             NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: local_ref.clone(),
+                by_subagent: false,
             },
             "Needs approval\nshaman",
         ),
@@ -164,6 +165,7 @@ fn all_six_notification_bodies_and_second_line_words() {
             NotificationKind::NeedsReader {
                 intervention: InterventionKind::Questionnaire,
                 target: local_ref.clone(),
+                by_subagent: false,
             },
             "Has a question\nshaman",
         ),
@@ -171,6 +173,7 @@ fn all_six_notification_bodies_and_second_line_words() {
             NotificationKind::NeedsReader {
                 intervention: InterventionKind::Approval,
                 target: subagent_ref.clone(),
+                by_subagent: true,
             },
             "A subagent needs approval\nshaman",
         ),
@@ -178,6 +181,7 @@ fn all_six_notification_bodies_and_second_line_words() {
             NotificationKind::NeedsReader {
                 intervention: InterventionKind::Questionnaire,
                 target: subagent_ref.clone(),
+                by_subagent: true,
             },
             "A subagent has a question\nshaman",
         ),

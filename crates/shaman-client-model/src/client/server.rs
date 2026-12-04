@@ -176,6 +176,18 @@ impl ClientModel {
         // that Remote and nothing else.
         let was_unreachable = self.connection.is_unreachable(origin);
         self.take_origin_reachability(origin, event);
+        // What a remote Subagent owes stands withdrawn while its Remote does
+        // not answer, and is raised again once it does.
+        match (was_unreachable, self.connection.is_unreachable(origin)) {
+            (false, true) => notifications.extend(self.notifications.note_unreachable(origin)),
+            (true, false) => notifications.extend(self.notifications.note_reachable(
+                origin,
+                open_route.as_ref(),
+                setting,
+                now,
+            )),
+            _ => {}
+        }
         let recovered = (was_unreachable && !self.connection.is_unreachable(origin))
             || matches!(
                 event,
@@ -639,7 +651,7 @@ impl ClientModel {
         };
         let step_back = self.step_back_target();
         self.remotes.record_status(name, status);
-        self.subagent_tree.know_pairings(self.remotes.pairings());
+        self.share_pairings();
         let mut applied = Applied::default();
         if self.outlook == *origin {
             self.leave_remote_to_local(origin, name, reason, message.to_owned(), &mut applied);

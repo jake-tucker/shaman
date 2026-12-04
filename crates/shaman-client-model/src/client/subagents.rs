@@ -74,11 +74,17 @@ impl ClientModel {
         changed
     }
 
-    /// Notes that the open Session moved to `opened`, refreshing any ended
-    /// tree subscription and closing the Subagent Picker.
-    pub(crate) fn note_subagent_tree_opened(&mut self, opened: &SessionReference, now: Instant) {
+    /// Notes that the open Session moved to `opened`, its tree to be asked
+    /// through `tree` where given, refreshing any ended tree subscription and
+    /// closing the Subagent Picker.
+    pub(crate) fn note_subagent_tree_opened(
+        &mut self,
+        opened: &SessionReference,
+        tree: Option<&SessionReference>,
+        now: Instant,
+    ) {
         self.subagent_picker.close();
-        self.subagent_tree.note_opened(opened, now);
+        self.subagent_tree.note_opened_through(opened, tree, now);
     }
 
     /// Records brokered Subagents and Providers observed in the open Session's

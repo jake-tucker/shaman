@@ -324,6 +324,16 @@ pub enum ReaderAct {
     /// Open `target` as the main view's Session at the moment given, before
     /// anything of it loads.
     OpenSession(SessionReference, Instant),
+    /// Open the Subagent `session` as the main view's Session at `moment`,
+    /// inside the tree the top-level Session `tree` heads, whichever Server
+    /// it lives on: its tree is asked through `tree`, as choosing its
+    /// Intervention's Notification asks, so the Outlook stays on `tree`'s
+    /// Origin.
+    OpenInTree {
+        session: SessionReference,
+        tree: SessionReference,
+        moment: Instant,
+    },
     /// Turn the Client toward another Server.
     TurnOutlook(Outlook),
     /// The Landing's Worktree intent was left behind by where the reader now
@@ -741,6 +751,27 @@ impl Applied {
 }
 
 impl ClientModel {
+    /// Opens `target` as the reader asked, its tree asked through `tree`
+    /// where given.
+    fn open_from_reader(
+        &mut self,
+        target: SessionReference,
+        tree: Option<SessionReference>,
+        moment: Instant,
+    ) -> Applied {
+        self.keys.focus_surface(FocusedSurface::Main);
+        self.aside_focus.clear();
+        let previous = self.open().route().cloned();
+        let notifications = self
+            .notifications_mut()
+            .on_open_session(&target, previous.as_ref());
+        self.note_subagent_tree_opened(&target, tree.as_ref(), moment);
+        Applied {
+            notifications,
+            ..Applied::releasing(self.open_session(target, moment))
+        }
+    }
+
     /// Takes one event and says what it came to.
     pub fn apply(&mut self, event: ClientEvent) -> Result<Applied, UpdateRefused> {
         // A Client turns its Sidebar after the model has taken the event that
@@ -1256,19 +1287,12 @@ impl ClientModel {
                     ..Applied::default()
                 }
             }
-            ReaderAct::OpenSession(target, moment) => {
-                self.keys.focus_surface(FocusedSurface::Main);
-                self.aside_focus.clear();
-                let previous = self.open().route().cloned();
-                let notifications = self
-                    .notifications_mut()
-                    .on_open_session(&target, previous.as_ref());
-                self.note_subagent_tree_opened(&target, moment);
-                Applied {
-                    notifications,
-                    ..Applied::releasing(self.open_session(target, moment))
-                }
-            }
+            ReaderAct::OpenSession(target, moment) => self.open_from_reader(target, None, moment),
+            ReaderAct::OpenInTree {
+                session,
+                tree,
+                moment,
+            } => self.open_from_reader(session, Some(tree), moment),
             ReaderAct::TurnOutlook(outlook) => {
                 self.subagent_picker.close();
                 let applied = self.turn_outlook(outlook);
