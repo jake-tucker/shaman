@@ -195,10 +195,10 @@ Run it on each platform, from a checkout of the commit being released, after `ve
    `EMBEDDED_PUBLIC_KEYS`, so it trusts exactly the keys every release build of that commit trusts.
 2. **Put it where an install would be.** Copy it into an empty directory outside any temporary directory, such as
    `~/shaman-dry-run`, so the update it applies replaces only that copy; a client running from a temporary directory
-   does not update itself. To check the desktop archive instead of the bare one, give the copy a desktop install's layout: on
-   macOS, put it at `<dir>/Shaman.app/Contents/Helpers/shaman` with any file at
+   does not update itself. To check the desktop archive instead of the bare one, give the copy a desktop install's
+   layout: on macOS, put it at `<dir>/Shaman.app/Contents/Helpers/shaman` with any file at
    `<dir>/Shaman.app/Contents/MacOS/shaman-desktop`; on Windows and Linux, put any file named `shaman-desktop.exe` or
-   `shaman-desktop` beside it.
+   `shaman-desktop` beside it. A desktop layout is checked as far as staging, and no further: see step 6.
 3. **Download the draft** into its own empty directory:
    `gh release download vX.Y.Z --dir <assets>`.
 4. **Serve it.** The client asks two routes of its base URL, `<base>` below, and never follows a redirect:
@@ -282,9 +282,14 @@ Run it on each platform, from a checkout of the commit being released, after `ve
    <copy> update --check            # finds vX.Y.Z, verifies the manifest, prints its notes
    <copy> server start              # its updater stages the release in the background a second after it starts
    <copy> update --check --json     # "staged": true once it is downloaded, verified and smoke-checked
-   <copy> update --yes              # applies it; <copy> --version then names vX.Y.Z
+   <copy> update --yes              # bare layout only: applies it; <copy> --version then names vX.Y.Z
    <copy> server stop
    ```
+
+   **With a desktop layout, stop once `update --check --json` says `"staged": true`**: run `<copy> server stop` and
+   skip `update --yes`. Staging is all the desktop archive's checks, its Developer ID and Team ID on macOS among them.
+   Applying would swap the release's app in for a layout whose `shaman-desktop` is a stand-in, which tells nothing an
+   install does not, and leaves a real app in the scratch directory.
 
    On Windows, set the two variables with `$env:SHAMAN_TEST_UPDATE_CONFIG = "<config>.json"` and
    `$env:SHAMAN_CHANNEL = "dry-run"`. A check or a stage that fails says why; `<state_dir>/update.log` says how an
