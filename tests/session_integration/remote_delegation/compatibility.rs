@@ -260,3 +260,151 @@ async fn a_newer_remote_still_speaking_drives_its_subagent_on_every_route_and_pa
     turn.succeed();
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_newer_remotes_unknown_change_and_activity_reach_a_client_here_through_its_proxy_and_its_following_carries_on()
+ {
+    use eventsource_stream::Eventsource;
+    use futures_util::StreamExt;
+    use shaman::protocol::{
+        ActivityId, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, SessionChange, SessionUpdate,
+    };
+
+    let mut paired =
+        PairedServers::start("remote-delegation-remote-newer-reading", timings()).await;
+    paired.serving = paired.serving.restart_speaking(NEWER_SPEAKING).await;
+    probed_until(&paired, RemoteStatus::Available).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, provider) = working_remote(&mut paired, &mut delegating).await;
+
+    // A Client here follows the Subagent's Session through this Server's
+    // proxy to the remote, as it follows any Session there.
+    let opened = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}/events"),
+            None,
+        )
+        .await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let mut events = opened.bytes_stream().eventsource();
+    let mut next_event = async || {
+        timeout(PROGRESS_DEADLINE, events.next())
+            .await
+            .expect("the stream says something")
+            .expect("the stream stays open")
+            .expect("the event reads")
+    };
+    assert_eq!(next_event().await.event, SESSION_SNAPSHOT_EVENT);
+
+    // The remote, newer than this Server, tells a change of a kind this
+    // build was built without, and an Activity of one.
+    let turn_id = read_session(&paired.serving, session_id)
+        .await
+        .turns
+        .last()
+        .expect("the Subagent's Turn")
+        .id;
+    let placeholder = ActivityId::new();
+    paired
+        .serving
+        .server()
+        .session_event_sink()
+        .publish(
+            session_id,
+            vec![
+                SessionChange::Unknown,
+                SessionChange::ActivityAdded {
+                    activity: Activity::Unknown {
+                        id: placeholder,
+                        turn_id: Some(turn_id),
+                        kind: "deploy_preview".to_owned(),
+                    },
+                },
+            ],
+        )
+        .await
+        .expect("tell a change and an Activity of kinds no build knows");
+
+    // Both reach the Client through this Server, read as what this build
+    // does not know.
+    let update: SessionUpdate = loop {
+        let event = next_event().await;
+        if event.event != SESSION_UPDATED_EVENT {
+            continue;
+        }
+        let update: SessionUpdate =
+            serde_json::from_str(&event.data).expect("a newer remote's update reads");
+        if update.changes.contains(&SessionChange::Unknown) {
+            break update;
+        }
+    };
+    assert_eq!(
+        update.changes[..2],
+        [
+            SessionChange::Unknown,
+            SessionChange::ActivityAdded {
+                activity: Activity::Unknown {
+                    id: placeholder,
+                    turn_id: Some(turn_id),
+                    kind: "deploy_preview".to_owned(),
+                },
+            },
+        ]
+    );
+    // A stream still open through the proxy would hold this Server's stop.
+    drop(events);
+    let read = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::GET,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    let read: SessionSnapshot = read.json().await.expect("a newer remote's Session reads");
+    assert!(
+        read.activities.iter().any(|activity| matches!(
+            activity,
+            Activity::Unknown { id, kind, .. } if *id == placeholder && kind == "deploy_preview"
+        )),
+        "the Activity holds its place, of the kind it was sent as"
+    );
+
+    // Following the Subagent there carries on: its stretch settled, the
+    // parent here is told, and its row settles.
+    write_agent_message(&provider, "Mapped.").await;
+    complete(&provider).await;
+    let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
+    assert!(report.contains("Mapped."), "{report}");
+    read_until(
+        &paired.peer,
+        delegating.caller,
+        "the settled stretch's row settles completed",
+        |snapshot| {
+            latest_row_status(snapshot, session_id).map(|(status, _)| status)
+                == Some(ActivityStatus::Completed)
+        },
+    )
+    .await;
+
+    // The remote standing in for a newer one is this build, which holds the
+    // placeholder it was handed but never stores it, and says so as it
+    // stops; a newer remote stores the kind it knows.
+    paired.peer.shutdown().await;
+    let stopped = paired.serving.stopped().await;
+    let refused = format!(
+        "{:#}",
+        stopped.expect_err("the placeholder is never stored")
+    );
+    assert!(
+        refused.contains(&format!(
+            "Activity {placeholder} is of a kind this build does not know, and is never stored"
+        )),
+        "{refused}"
+    );
+}

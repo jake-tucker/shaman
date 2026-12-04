@@ -338,6 +338,12 @@ impl HostedServer {
     pub async fn shutdown(self) {
         self.server.shutdown().await.expect("shut down the Server");
     }
+
+    /// Stops it, answering how its stop went rather than requiring it went
+    /// cleanly.
+    pub async fn stopped(self) -> anyhow::Result<()> {
+        self.server.shutdown().await
+    }
 }
 
 /// A Serving Server and one Peer paired with it, which knows it as
