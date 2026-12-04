@@ -52,7 +52,7 @@ use crate::protocol::{
     PrepareCheckoutResult, Prompt, PromptAdmission, PromptId, ProviderId, Questionnaire,
     QuestionnaireId, QuestionnaireOutcome, QuestionnaireSubmission, SessionId, SessionSnapshot,
     SessionSummary, SettingsSnapshot, SkillCatalogRequest, SkillCatalogStatus, SkillPromptDelivery,
-    TurnStatus, Workspace,
+    TurnStatus,
 };
 use crate::provider::{AcpInstalls, ProviderOrchestrator, ProviderRegistry, SessionInterruption};
 use crate::questionnaire::AnswerMismatch;
@@ -100,14 +100,11 @@ pub(crate) use subagent_worktrees::{
 pub(crate) use workspaces::DescriptionRefusal;
 
 /// What a Sidekick is told, and a Client's reader would be, of an act it sent
-/// to a Session of the Sidekick Workspace.
-const SIDEKICK_WORKSPACE_REFUSAL: &str = "The Session is one of the Sidekick Workspace's, and no \
-     Sidekick acts on a Session there, its own included, though it may read one.";
-
-/// What a Sidekick is told, and a Client's reader would be, of a Session it
-/// asked to begin in the Sidekick Workspace.
-const SIDEKICK_WORKSPACE_BEGINNING: &str = "The directory is the Sidekick Workspace's, and no \
-     Sidekick begins a Session there, since its Agent would be a Sidekick too.";
+/// to a Session of the Sidekick Workspace that it may not perform: one on a
+/// Session not standing beneath its own.
+const SIDEKICK_WORKSPACE_REFUSAL: &str = "The session belongs to the sidekick workspace, where a \
+     sidekick acts only on the subagents beneath its own session, though it may read any session \
+     there.";
 
 /// What every refusal says of a Session this Server does not hold.
 const SESSION_NOT_FOUND: &str = "The Session does not exist on this Shaman server.";
@@ -117,9 +114,8 @@ const STORAGE_FAILED: &str = "Shaman's own storage failed, so nothing was done; 
 
 /// Why a Prompt was refused, whether it was to begin a Session or to be
 /// admitted to one. Beginning a Session is refused with
-/// [`Self::AgentSelection`], [`Self::RepositoryMetadata`],
-/// [`Self::RepositoryLabels`] or [`Self::SidekickWorkspaceBeginning`] and
-/// never with [`Self::SessionNotFound`], [`Self::SubagentSession`] or
+/// [`Self::AgentSelection`], [`Self::RepositoryMetadata`]
+/// or [`Self::RepositoryLabels`] and never with [`Self::SessionNotFound`], [`Self::SubagentSession`] or
 /// [`Self::SidekickWorkspace`]; admitting a Prompt the other way round.
 #[derive(Debug)]
 pub(crate) enum PromptRefusal {
@@ -143,8 +139,6 @@ pub(crate) enum PromptRefusal {
     /// The Approval Posture a Session was asked to begin under names a kind or
     /// value this Server does not know.
     UnknownApprovalPosture,
-    /// A Sidekick asked to begin a Session under an Approval Posture.
-    SidekickApprovalPosture,
     /// The Approval Posture a Session was asked to begin under belongs to a
     /// different Provider than the Session's.
     ApprovalPostureProviderConflict,
@@ -164,8 +158,6 @@ pub(crate) enum PromptRefusal {
     RepositoryLabels(String),
     /// A Sidekick sent the Prompt to a Session of the Sidekick Workspace.
     SidekickWorkspace,
-    /// A Sidekick asked to begin a Session in the Sidekick Workspace.
-    SidekickWorkspaceBeginning,
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -189,8 +181,6 @@ impl std::fmt::Display for PromptRefusal {
             Self::Skill(error) => write!(formatter, "{error}"),
             Self::AgentSelection(refusal) => write!(formatter, "{refusal}"),
             Self::UnknownApprovalPosture => formatter.write_str(crate::protocol::TOO_OLD_FOR_THIS),
-            Self::SidekickApprovalPosture => formatter
-                .write_str("A sidekick cannot choose an approval posture for a new session"),
             Self::ApprovalPostureProviderConflict => {
                 formatter.write_str("Approval posture belongs to another provider")
             }
@@ -205,7 +195,6 @@ impl std::fmt::Display for PromptRefusal {
                  Session can work there; begin in one of its Worktrees, or ask for a new one.",
             ),
             Self::SidekickWorkspace => formatter.write_str(SIDEKICK_WORKSPACE_REFUSAL),
-            Self::SidekickWorkspaceBeginning => formatter.write_str(SIDEKICK_WORKSPACE_BEGINNING),
             Self::Storage => formatter.write_str(STORAGE_FAILED),
         }
     }
@@ -310,16 +299,12 @@ pub(crate) enum PreparationRefusal {
     /// No Worktree can be prepared from the source asked for, for the reason
     /// given.
     Invalid(String),
-    /// A Sidekick asked for a Worktree to begin a Session in the Sidekick
-    /// Workspace, which no Sidekick begins one in.
-    SidekickWorkspace,
 }
 
 impl std::fmt::Display for PreparationRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Invalid(reason) => reason,
-            Self::SidekickWorkspace => SIDEKICK_WORKSPACE_BEGINNING,
         })
     }
 }
@@ -558,14 +543,12 @@ impl SessionOperations {
     /// lease through to the first Turn. A Session newly made has its first
     /// Turn scheduled, and only then its Title derived.
     ///
-    /// `author` names who begins it on the user's behalf, where the user does
-    /// not: its first Prompt names them as its author. Nor does it move the
-    /// Landing's Agent Selection, which is the user's own to choose. A
-    /// Sidekick is refused a beginning in the Sidekick Workspace.
+    /// Only the user begins a Session: no Peer's Sidekick is let name itself
+    /// the author of a beginning (ADR 0094), so every Session begun here is
+    /// the user's and confirms the Landing's Agent Selection.
     pub(crate) async fn begin_session(
         &self,
         mut request: CreateSessionRequest,
-        author: Option<Author>,
     ) -> Result<StoreOutcome<SessionSnapshot>, PromptRefusal> {
         if request
             .approval_posture
@@ -573,9 +556,6 @@ impl SessionOperations {
             .is_some_and(|posture| !posture.is_known())
         {
             return Err(PromptRefusal::UnknownApprovalPosture);
-        }
-        if request.approval_posture.is_some() && author.is_some() {
-            return Err(PromptRefusal::SidekickApprovalPosture);
         }
         self.check_prompt_attachments(&request.prompt).await?;
 
@@ -657,9 +637,6 @@ impl SessionOperations {
             .source_control
             .resolve(&request.execution_directory.path, None)
             .await;
-        if self.refuses_beginning_in(&location.workspace, author.as_ref()) {
-            return Err(PromptRefusal::SidekickWorkspaceBeginning);
-        }
         if location.execution_directory.is_none() {
             return Err(PromptRefusal::RepositoryMetadata);
         }
@@ -748,14 +725,9 @@ impl SessionOperations {
                 .as_ref()
                 .map(|selection| &selection.provider),
         );
-        let admission = self.sessions.create_in(
-            request,
-            location,
-            described,
-            intended,
-            author.clone(),
-            title_pending,
-        );
+        let admission =
+            self.sessions
+                .create_in(request, location, described, intended, None, title_pending);
         let mut snapshot = match admission {
             Ok(StoreOutcome::Created(snapshot)) => snapshot,
             Ok(StoreOutcome::Existing(snapshot)) => return Ok(StoreOutcome::Existing(snapshot)),
@@ -799,9 +771,7 @@ impl SessionOperations {
             }
         }
 
-        if author.is_none()
-            && let Some(selection) = snapshot.session.agent_selection.clone()
-        {
+        if let Some(selection) = snapshot.session.agent_selection.clone() {
             self.landing_agent_selection.confirm(selection);
         }
         if let Some(guard) = mutation.take() {
@@ -865,28 +835,14 @@ impl SessionOperations {
     /// Prompt, waited on as part of making the Worktree and ahead of the
     /// locks preparation takes, so no other preparation waits with it; where
     /// that Errand names nothing, the Prompt's own words name the Worktree.
-    ///
-    /// `author` names who asks on the user's behalf, where the user does not:
-    /// a Sidekick is refused a Worktree for a Session in the Sidekick
-    /// Workspace, as it is refused beginning one there.
     pub(crate) async fn prepare_worktree(
         &self,
         request: PrepareCheckoutRequest,
-        author: Option<&Author>,
     ) -> Result<PrepareCheckoutResult, PreparationRefusal> {
         if request.prompt.text.trim().is_empty() {
             return Err(PreparationRefusal::Invalid(
                 "Prompt must contain non-whitespace text".to_owned(),
             ));
-        }
-        if author.is_some() {
-            let source = self
-                .source_control
-                .resolve(&request.source.path, None)
-                .await;
-            if self.refuses_beginning_in(&source.workspace, author) {
-                return Err(PreparationRefusal::SidekickWorkspace);
-            }
         }
         // A dropped preparation leaves no answer and no final record; the guard logs that so a
         // preparation that stalls silently can be traced to its caller going away early.
@@ -1728,20 +1684,6 @@ impl SessionOperations {
                 .session(session_id)
                 .is_some_and(|session| self.sidekick_workspace.holds(&session.workspace)),
             // An author of a kind this Server does not know is held to a Sidekick's bounds.
-            Some(Author::Unknown) => true,
-        }
-    }
-
-    /// Whether beginning a Session in `workspace` is refused for its author:
-    /// a Sidekick's beginning in the Sidekick Workspace — this Server's
-    /// Sidekick's or a Peer's — whose Agent would be a Sidekick it had set to
-    /// work. The user's own beginning never is.
-    fn refuses_beginning_in(&self, workspace: &Workspace, author: Option<&Author>) -> bool {
-        match author {
-            None => false,
-            Some(Author::Sidekick { .. } | Author::PeerSidekick { .. }) => {
-                self.sidekick_workspace.holds(workspace)
-            }
             Some(Author::Unknown) => true,
         }
     }

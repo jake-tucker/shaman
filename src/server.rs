@@ -3759,10 +3759,9 @@ fn preparation_error(error: impl Into<String>) -> Response {
 
 async fn prepare_checkout(State(state): State<AppState>, request: Request) -> Response {
     use crate::protocol::PrepareCheckoutRequest;
-    let author = match act_author(&state, request.headers()) {
-        Ok(author) => author,
-        Err(response) => return response,
-    };
+    if let Err(response) = users_act(&state, request.headers()) {
+        return response;
+    }
     let request = match decode_session_command::<PrepareCheckoutRequest>(
         &state,
         request,
@@ -3773,11 +3772,7 @@ async fn prepare_checkout(State(state): State<AppState>, request: Request) -> Re
         Ok(request) => request,
         Err(response) => return response,
     };
-    match state
-        .operations
-        .prepare_worktree(request, author.as_ref())
-        .await
-    {
+    match state.operations.prepare_worktree(request).await {
         Ok(result) => Json(result).into_response(),
         Err(refusal) => preparation_error(refusal.to_string()),
     }
@@ -3931,10 +3926,9 @@ async fn remove_checkout(State(state): State<AppState>, request: Request) -> Res
 }
 
 async fn create_session(State(state): State<AppState>, request: Request) -> Response {
-    let author = match act_author(&state, request.headers()) {
-        Ok(author) => author,
-        Err(response) => return response,
-    };
+    if let Err(response) = users_act(&state, request.headers()) {
+        return response;
+    }
     let request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
             .await
@@ -3942,7 +3936,7 @@ async fn create_session(State(state): State<AppState>, request: Request) -> Resp
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.operations.begin_session(request, author).await {
+    match state.operations.begin_session(request).await {
         Ok(StoreOutcome::Created(snapshot)) => {
             (StatusCode::CREATED, Json(snapshot)).into_response()
         }
@@ -4234,8 +4228,7 @@ fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
             );
         }
         PromptRefusal::UnknownApprovalPosture => return too_old_for_this(),
-        PromptRefusal::SidekickApprovalPosture
-        | PromptRefusal::ApprovalPostureProviderConflict
+        PromptRefusal::ApprovalPostureProviderConflict
         | PromptRefusal::ApprovalPostureProviderUnavailable => {
             (StatusCode::CONFLICT, SessionErrorCode::InvalidCommand)
         }
@@ -4248,7 +4241,7 @@ fn prompt_refusal_response(refusal: PromptRefusal) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR,
             SessionErrorCode::InvalidCommand,
         ),
-        PromptRefusal::SidekickWorkspace | PromptRefusal::SidekickWorkspaceBeginning => (
+        PromptRefusal::SidekickWorkspace => (
             StatusCode::CONFLICT,
             SessionErrorCode::SidekickWorkspaceSession,
         ),
@@ -4788,6 +4781,18 @@ fn act_author(
         .serving
         .forwarded_author(headers)
         .map_err(|ForgedAuthor| client_author_refusal())
+}
+
+/// Refuses `headers` unless they authenticate an act the user performs
+/// alone, naming no one else as its author: no Peer's Sidekick is vouched
+/// for performing it (see `serving::takes_an_author`), so one naming any is
+/// refused as forged.
+#[allow(clippy::result_large_err)]
+fn users_act(state: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
+    match act_author(state, headers)? {
+        None => Ok(()),
+        Some(_) => Err(client_author_refusal()),
+    }
 }
 
 /// What a Client naming someone else as performing its act is refused with.

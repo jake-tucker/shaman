@@ -34,8 +34,9 @@ const ACTING_TOOLS: [&str; 4] = [
 
 /// What every act a Sidekick sends to a Session of the Sidekick Workspace is
 /// refused with.
-pub(super) const SIDEKICK_WORKSPACE_REFUSAL: &str = "The Session is one of the Sidekick Workspace's, and no \
-    Sidekick acts on a Session there, its own included, though it may read one.";
+pub(super) const SIDEKICK_WORKSPACE_REFUSAL: &str = "The session belongs to the sidekick \
+    workspace, where a sidekick acts only on the subagents beneath its own session, though it may \
+    read any session there.";
 
 /// The answer a Tool gave the Sidekick, read from the structured content the
 /// call carries, having checked it is no refusal.
