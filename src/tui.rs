@@ -62,6 +62,7 @@ mod text_layout;
 mod theme_picker;
 mod transcript;
 mod unreachable_reason;
+pub mod update_prototype;
 mod usage;
 mod workspace_picker;
 mod worktree_picker;

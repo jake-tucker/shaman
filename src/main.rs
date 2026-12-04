@@ -100,6 +100,13 @@ enum CliCommand {
     /// its endpoint and token in its environment.
     #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
     BrokerStdio,
+    /// THROWAWAY PROTOTYPE (#956): interactive 3-variant TUI update surfacing & apply flow.
+    #[command(name = "prototype-update", hide = true)]
+    PrototypeUpdate {
+        /// Starting variant (A, B, or C).
+        #[arg(long, short = 'v')]
+        variant: Option<char>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -138,6 +145,10 @@ async fn main() -> Result<ExitCode> {
     let finished: Result<()> = match Cli::parse().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
+        Some(CliCommand::PrototypeUpdate { variant }) => {
+            tui::update_prototype::run(variant)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Some(CliCommand::Relay { command }) => {
             return Ok(ExitCode::from(
                 cli::relay(default_client_config()?, command).await,
