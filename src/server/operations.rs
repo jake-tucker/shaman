@@ -1329,7 +1329,7 @@ impl SessionOperations {
         }
         let interrupted = self.providers.interrupt_session(session_id).await;
         // What works on Remotes beneath it stops with it, there (ADR-0095).
-        let stopped_remotes = self.interrupt_remote_beneath(session_id).await;
+        let stopped_remotes = self.interrupt_remote_beneath(session_id);
         let interrupted = match interrupted {
             Err(InterruptSessionError::NothingToInterrupt) if stopped_remotes => {
                 Ok(SessionInterruption::StoppedWork)

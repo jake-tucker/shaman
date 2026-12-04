@@ -488,6 +488,7 @@ impl RemoteReach {
                     Ok(SessionErrorCode::PairingServerBehind) => silent(Silence::Behind),
                     Ok(SessionErrorCode::PairingPeerBehind) => silent(Silence::Ahead),
                     Ok(SessionErrorCode::PairingAuthenticationFailed) => silent(Silence::Revoked),
+                    Ok(SessionErrorCode::SessionNotFound) => silent(Silence::NotHeld),
                     _ => silent(Silence::Unreachable),
                 },
             ),
@@ -754,6 +755,17 @@ impl SilentRemote {
         matches!(self.silence, Silence::Repaired)
     }
 
+    /// Whether it refused this Server's key: its user ended the Pairing on
+    /// their side.
+    pub(crate) fn is_revoked(&self) -> bool {
+        matches!(self.silence, Silence::Revoked)
+    }
+
+    /// Whether it answered that it holds nothing by what was asked.
+    pub(crate) fn holds_no_such_session(&self) -> bool {
+        matches!(self.silence, Silence::NotHeld)
+    }
+
     /// Whether it is older than what was asked of it: too old to be spoken
     /// with at all, or answering that it knows no such thing.
     pub(crate) fn is_too_old(&self) -> bool {
@@ -769,7 +781,8 @@ impl SilentRemote {
             | Silence::Revoked
             | Silence::Behind
             | Silence::Ahead
-            | Silence::TooOld => false,
+            | Silence::TooOld
+            | Silence::NotHeld => false,
             Silence::BrokeOff
             | Silence::TimedOut(_)
             | Silence::PastBudget(_)
@@ -805,6 +818,8 @@ enum Silence {
     PastBudget(usize),
     /// Its name was paired anew, to another key, while it was asked.
     Repaired,
+    /// It answered that it holds no Session by the one asked for.
+    NotHeld,
     /// It answered, but not with what was asked, for the reason given.
     Failed(String),
 }
@@ -852,6 +867,10 @@ impl fmt::Display for SilentRemote {
                 "The Remote `{name}` answered with more than the {} this server reads of one \
                  answer from a Remote, so nothing it said was read.",
                 spelled_bytes(*budget)
+            ),
+            Silence::NotHeld => write!(
+                formatter,
+                "The Remote `{name}` holds no such session any longer."
             ),
             Silence::Repaired => write!(
                 formatter,

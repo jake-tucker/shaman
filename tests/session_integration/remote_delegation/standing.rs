@@ -233,7 +233,7 @@ async fn a_settled_remote_subagent_in_a_watched_tree_is_followed_and_reads_as_no
     steered_reports(&mut delegating.caller_provider).await;
     // Settled, with nothing more owed, it is followed only while a Client
     // watches its tree.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    until_unfollowed(&paired).await;
 
     let descriptor = paired.peer.descriptor();
     let (_tree, _watching) = open_tree(&descriptor, delegating.caller).await;

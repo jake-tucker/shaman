@@ -21,8 +21,20 @@
 //! parent's Standing until its Remote answers again; its work is still read
 //! as it last stood, so the parent stays Working.
 //!
+//! A Subagent whose work this Server has stopped answering for — an
+//! interrupt from above stopped it, or this Server restarted under a stretch
+//! of it (ADR 0029) — is let go of: its open rows settle here at once, and
+//! whatever its Remote says of that work afterwards reports nothing and
+//! sets no one Working, until another Delegation takes it up again. That it
+//! was let go of is recorded with its link, so a restart keeps it so.
+//!
+//! A Subagent whose Pairing ends, or whose Remote holds it no longer, ends
+//! here: its open rows settle as failed, its delegating Agent is told why,
+//! and it leaves its parent's tree.
+//!
 //! Nothing here reaches the Remote: the Server's operations ask it, follow
-//! it, and record each link, and tell the store what they hear.
+//! it, and record each link as the store reads it, and tell the store what
+//! they hear.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,15 +46,15 @@ use crate::protocol::{
     ActId, Activity, ActivityId, ActivityStatus, BrokerSettings, BrokeredStillRunning,
     BrokeredSubagentEvent, BrokeredSubagentReading as RemoteReading, BrokeredSubagentSnapshotEvent,
     BrokeredSubagentStatus, InheritedApprovalPosture, LeftRunning as RemoteLeftRunning, ProviderId,
-    QuestionnaireId, SessionChange, SessionId, SessionTimestamp, SubagentInterventions,
+    SessionChange, SessionId, SessionTimestamp, SubagentInterventions,
     SubagentReportOutcome as RemoteOutcome, SubagentStretch as RemoteStretch, SubagentTreeChange,
-    SubagentTreeEntry, TurnId, WorkEnding as RemoteEnding,
+    SubagentTreeEntry, TurnId, WorkEnding as RemoteWorkEnding,
 };
 use crate::provider::{
     LeftRunning, SubagentQuestionnaire, SubagentReport, SubagentReportOutcome, SubagentStretch,
     SubagentWorkEnded, WorkEnding,
 };
-use crate::storage::RemoteSubagentRow;
+use crate::storage::{RemoteSubagentRow, StorageSink};
 
 use super::{
     SessionStore, SessionStoreState,
@@ -73,6 +85,12 @@ struct RemoteMeta {
     /// The Approval Posture its Remote was last told it inherits.
     #[serde(default)]
     posture_told: Option<InheritedApprovalPosture>,
+    /// How its work stood as this Server let go of it, where it did: an
+    /// interrupt from above stopped it, or a restart failed it. Whatever its
+    /// Remote says of that work afterwards reports nothing and sets no one
+    /// Working, until a Delegation takes it up again.
+    #[serde(default)]
+    let_go: Option<BrokeredSubagentStatus>,
 }
 
 /// A row standing open in a delegating Transcript for a stretch of a remote
@@ -84,6 +102,13 @@ struct OpenRow {
     holder: SessionId,
     activity_id: ActivityId,
     opened_at: SessionTimestamp,
+}
+
+impl OpenRow {
+    /// How long the stretch it stands for has worked, as this Server saw it.
+    fn worked_ms(self) -> u64 {
+        SessionTimestamp::now().0.saturating_sub(self.opened_at.0)
+    }
 }
 
 /// A Delegation queued behind a remote brokered Subagent's work, which its
@@ -115,10 +140,9 @@ struct RemoteLink {
     /// Whether its Remote does not answer now.
     unanswered: bool,
     queued: HashMap<ActId, QueuedRemote>,
-    /// The stretches an interrupt from above stopped, which report nothing.
-    stopped_from_above: HashSet<TurnId>,
-    /// The Questionnaires waiting in its tree a Sidekick was told of.
-    told_questionnaires: HashSet<QuestionnaireId>,
+    /// The Questionnaires asked in its tree a Sidekick was told of, by their
+    /// Activities.
+    told_questionnaires: HashSet<ActivityId>,
 }
 
 impl RemoteLink {
@@ -138,25 +162,46 @@ impl RemoteLink {
         }
     }
 
-    /// Whether its work runs on there: its own latest stretch, or anything
-    /// a stretch left going that owes more.
+    fn target(&self) -> RemoteTarget {
+        RemoteTarget {
+            session_id: self.session_id,
+            parent: self.parent,
+            remote_name: self.remote_name.clone(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+
+    /// Whether its work runs on there for this Server: its own latest
+    /// stretch, unless this Server let go of it.
     fn is_working(&self) -> bool {
-        self.meta.reading.status == BrokeredSubagentStatus::Working
+        self.meta.let_go.is_none() && self.meta.reading.status == BrokeredSubagentStatus::Working
     }
 
     /// Whether anything more is owed of it: a stretch working, work it left
     /// going, a Delegation queued behind it here, or a row standing open.
     fn owes_more(&self) -> bool {
-        self.is_working()
-            || self.meta.reading.owes_more
-            || !self.queued.is_empty()
-            || !self.meta.open_rows.is_empty()
+        self.meta.let_go.is_none()
+            && (self.is_working()
+                || self.meta.reading.owes_more
+                || !self.queued.is_empty()
+                || !self.meta.open_rows.is_empty())
+    }
+
+    /// Takes it up again for a Delegation from `holder`'s Agent.
+    fn taken_up_by(&mut self, holder: SessionId) {
+        self.meta.last_delegator = Some(holder);
+        self.meta.let_go = None;
     }
 
     /// Its entry in its parent's tree, as the Server heading that tree names
-    /// it.
+    /// it: as it stood when it was let go of while its Remote still says it
+    /// works.
     fn entry(&self, spawn_order: u32) -> SubagentTreeEntry {
         let reading = &self.meta.reading;
+        let let_go = self
+            .meta
+            .let_go
+            .filter(|_| reading.status == BrokeredSubagentStatus::Working);
         SubagentTreeEntry {
             session_id: self.session_id,
             origin: Some(self.remote_name.clone()),
@@ -168,10 +213,10 @@ impl RemoteLink {
             name: self.meta.name.clone(),
             title: reading.title.clone(),
             model: reading.model.clone(),
-            status: activity_status(reading.status),
+            status: activity_status(let_go.unwrap_or(reading.status)),
             worked_ms: reading.worked_ms,
-            working_since: reading.working_since,
-            monitoring_since: reading.monitoring_since,
+            working_since: reading.working_since.filter(|_| let_go.is_none()),
+            monitoring_since: reading.monitoring_since.filter(|_| let_go.is_none()),
             needs_intervention: reading.needs_intervention,
             waiting: reading.waiting,
             workspace_path: reading.workspace_path.clone(),
@@ -210,9 +255,12 @@ impl RemoteLink {
             .collect()
     }
 
-    /// How many brokered Subagents work in the tree it heads there, itself
-    /// among them where it works.
+    /// How many brokered Subagents work in the tree it heads there for this
+    /// Server, itself among them where it works.
     fn working_count(&self) -> u32 {
+        if self.meta.let_go.is_some() {
+            return 0;
+        }
         let own = u32::from(self.is_working());
         let beneath = self
             .descendants
@@ -289,8 +337,8 @@ pub(crate) struct RemoteSpawned {
     pub(crate) spawner_posture: Option<InheritedApprovalPosture>,
 }
 
-/// A remote brokered Subagent as an Agent reaching it through the Broker
-/// finds it: its Remote, by name and Pairing.
+/// A remote brokered Subagent as this Server reaches it: its Session, the
+/// Session here that spawned it, and its Remote by name and Pairing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RemoteTarget {
     pub(crate) session_id: SessionId,
@@ -333,43 +381,78 @@ impl RemoteSubagentReading {
     }
 }
 
-/// A remote brokered Subagent an interrupt from above stops: its Remote, by
-/// name, to be asked to stop it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RemoteStop {
-    pub(crate) session_id: SessionId,
-    pub(crate) remote_name: String,
-    pub(crate) fingerprint: String,
-}
-
 /// The remote brokered Subagents a deletion here took with it, each owed a
 /// deletion on its Remote.
 pub(crate) type RemoteDeletions = Vec<RemoteSubagentRow>;
 
-/// What a report of the Pairing ending tells the Agent delegating.
-const PAIRING_ENDED: &str = "the pairing with the remote it worked on ended, so Shaman can no \
-                             longer reach it";
+/// How soon what changed of a link is to be recorded: at once, for what a
+/// restart must find — its rows, what is owed its Remote, that it was let go
+/// of — or with the next write, for what it was last heard saying.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Persist {
+    Now,
+    Later,
+}
+
+/// Why a remote brokered Subagent ended here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RemoteEnding {
+    /// The Pairing with its Remote ended, on either side.
+    PairingEnded,
+    /// Its Remote holds it no longer.
+    Gone,
+}
+
+impl RemoteEnding {
+    /// What the delegating Agent is told it failed with.
+    fn words(self) -> &'static str {
+        match self {
+            Self::PairingEnded => {
+                "the pairing with the remote it worked on ended, so Shaman can no longer reach it"
+            }
+            Self::Gone => "the remote it worked on no longer holds it",
+        }
+    }
+}
+
+/// What taking up the remote brokered Subagents recorded before this Server
+/// started found.
+#[derive(Debug, Default)]
+pub(crate) struct TakenUp {
+    /// Those owed a deletion on their Remotes: asked for before, or whose
+    /// parent here is gone.
+    pub(crate) orphans: Vec<RemoteSubagentRow>,
+    /// Those whose records changed as they were taken up.
+    pub(crate) rerecorded: Vec<SessionId>,
+    /// Those whose stretches this restart failed, each asked once to stop
+    /// there.
+    pub(crate) to_stop: Vec<RemoteTarget>,
+    /// Those wanted followed: owing more, or standing in a watched tree.
+    pub(crate) to_follow: Vec<SessionId>,
+}
 
 impl SessionStore {
     /// Takes up the remote brokered Subagents recorded before this Server
-    /// started: each still standing, linked to its parent again, and each
-    /// owed a deletion on its Remote handed back. A stretch whose row stood
-    /// open when Shaman stopped was told of by no one since, so its row
-    /// settles as failed once its Transcript is read (ADR 0029), and its
-    /// Remote is owed a stop; the rows recorded anew so are handed back too.
-    pub(crate) fn take_up_remote_subagents(
-        &self,
-        rows: Vec<RemoteSubagentRow>,
-    ) -> (Vec<RemoteSubagentRow>, Vec<RemoteSubagentRow>) {
+    /// started, linking each to its parent again. One whose parent is gone
+    /// is owed a deletion on its Remote. One whose stretch stood open when
+    /// Shaman stopped was told of by no one since, so its row settles as
+    /// failed once its Transcript is read (ADR 0029), this Server lets go of
+    /// its work, and its Remote is asked once to stop it; a stop owed from
+    /// before the restart is owed no longer. Each tree a Client already
+    /// watches is told of what it holds.
+    pub(crate) fn take_up_remote_subagents(&self, rows: Vec<RemoteSubagentRow>) -> TakenUp {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let mut orphans = Vec::new();
-        let mut rerecorded = Vec::new();
-        for row in rows {
+        let mut taken = TakenUp::default();
+        for mut row in rows {
+            if !row.pending_delete && !state.names_a_session_here(row.parent_session_id) {
+                row.pending_delete = true;
+                taken.rerecorded.push(row.session_id);
+            }
             if row.pending_delete {
-                orphans.push(row);
+                taken.orphans.push(row);
                 continue;
             }
             let Ok(mut meta) = serde_json::from_str::<RemoteMeta>(&row.cached_meta_json) else {
@@ -379,36 +462,47 @@ impl SessionStore {
                 );
                 continue;
             };
-            let mut pending_stop = row.pending_stop;
-            if !meta.open_rows.is_empty() || meta.reading.status == BrokeredSubagentStatus::Working
-            {
-                meta.open_rows.clear();
-                stood_still(&mut meta.reading, BrokeredSubagentStatus::Failed);
-                pending_stop = true;
-            }
-            let link = RemoteLink {
+            let mut link = RemoteLink {
                 session_id: row.session_id,
                 parent: row.parent_session_id,
                 remote_name: row.remote_name.clone(),
                 fingerprint: row.fingerprint.clone(),
                 spawn_order: row.spawn_order,
                 created_at: row.created_at,
-                meta,
+                meta: meta.clone(),
                 last_seq: row.last_seq,
-                pending_stop,
+                pending_stop: false,
                 descendants: Vec::new(),
                 interventions: Vec::new(),
                 unanswered: false,
                 queued: HashMap::new(),
-                stopped_from_above: HashSet::new(),
                 told_questionnaires: HashSet::new(),
             };
-            if link.row() != row {
-                rerecorded.push(link.row());
+            if meta.let_go.is_none()
+                && (!meta.open_rows.is_empty()
+                    || meta.reading.status == BrokeredSubagentStatus::Working)
+            {
+                meta.open_rows.clear();
+                meta.let_go = Some(BrokeredSubagentStatus::Failed);
+                link.meta = meta;
+                taken.to_stop.push(link.target());
             }
+            if link.row() != row {
+                taken.rerecorded.push(link.session_id);
+            }
+            if link.owes_more() {
+                taken.to_follow.push(link.session_id);
+            }
+            let parent = link.parent;
             state.remote_subagents.links.insert(link.session_id, link);
+            if let Some(head) = state.top_level_of(parent)
+                && state.subagent_trees.is_watched(head)
+            {
+                taken.to_follow.push(row.session_id);
+            }
+            state.remote_moved(&self.storage, parent);
         }
-        (orphans, rerecorded)
+        taken
     }
 
     /// Asks to hear of each remote brokered Subagent wanted followed again,
@@ -430,6 +524,18 @@ impl SessionStore {
             .remote_subagents
             .changes
             .subscribe()
+    }
+
+    /// The remote brokered Subagent `subagent` as its link records it now;
+    /// `None` where none is held.
+    pub(crate) fn remote_link_row(&self, subagent: SessionId) -> Option<RemoteSubagentRow> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_subagents
+            .links
+            .get(&subagent)
+            .map(RemoteLink::row)
     }
 
     /// What a spawn on a Remote by the Agent of `caller` is asked with, or
@@ -503,12 +609,11 @@ impl SessionStore {
     /// of `caller`: linked beneath `caller`, and its first stretch standing
     /// as a row naming its Remote in the Turn that Agent works in — or a
     /// Continuation begun to hold it — leading into its Session there.
-    /// Answers its link as recorded.
     pub(crate) fn stand_remote_subagent(
         &self,
         caller: SessionId,
         spawned: RemoteSpawned,
-    ) -> anyhow::Result<RemoteSubagentRow> {
+    ) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -547,6 +652,7 @@ impl SessionStore {
                 open_rows: Vec::new(),
                 last_delegator: Some(caller),
                 posture_told: spawned.spawner_posture,
+                let_go: None,
             },
             last_seq: 0,
             pending_stop: false,
@@ -554,7 +660,6 @@ impl SessionStore {
             interventions: Vec::new(),
             unanswered: false,
             queued: HashMap::new(),
-            stopped_from_above: HashSet::new(),
             told_questionnaires: HashSet::new(),
         };
         let activity_id = state.stand_remote_row(
@@ -571,10 +676,9 @@ impl SessionStore {
             activity_id,
             opened_at: now,
         });
-        let row = link.row();
         state.remote_subagents.links.insert(link.session_id, link);
         state.remote_moved(&self.storage, caller);
-        Ok(row)
+        Ok(())
     }
 
     /// The remote brokered Subagent `subagent`, where the Agent of `caller`
@@ -600,16 +704,21 @@ impl SessionStore {
         {
             return Some(Err(BrokeredReadError::NotBrokeredBeneathCaller));
         }
-        Some(Ok(RemoteTarget {
-            session_id: link.session_id,
-            parent: link.parent,
-            remote_name: link.remote_name.clone(),
-            fingerprint: link.fingerprint.clone(),
-        }))
+        Some(Ok(link.target()))
     }
 
-    /// Every remote brokered Subagent held, as an Agent reaching it would
-    /// find it.
+    /// The remote brokered Subagent `subagent`, where one is held.
+    pub(crate) fn remote_target(&self, subagent: SessionId) -> Option<RemoteTarget> {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_subagents
+            .links
+            .get(&subagent)
+            .map(RemoteLink::target)
+    }
+
+    /// Every remote brokered Subagent held.
     pub(crate) fn remote_targets(&self) -> Vec<RemoteTarget> {
         self.state
             .lock()
@@ -617,12 +726,7 @@ impl SessionStore {
             .remote_subagents
             .links
             .values()
-            .map(|link| RemoteTarget {
-                session_id: link.session_id,
-                parent: link.parent,
-                remote_name: link.remote_name.clone(),
-                fingerprint: link.fingerprint.clone(),
-            })
+            .map(RemoteLink::target)
             .collect()
     }
 
@@ -649,20 +753,23 @@ impl SessionStore {
 
     /// Takes up how the Remote of `subagent` says it stands now, read
     /// rather than streamed.
-    pub(crate) fn take_up_remote_reading(&self, subagent: SessionId, reading: RemoteReading) {
+    pub(crate) fn take_up_remote_reading(
+        &self,
+        subagent: SessionId,
+        reading: RemoteReading,
+    ) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
-            return;
-        };
+        let link = state.remote_subagents.links.get_mut(&subagent)?;
         if link.meta.reading == reading {
-            return;
+            return None;
         }
         link.meta.reading = reading;
         let parent = link.parent;
         state.remote_moved(&self.storage, parent);
+        Some(Persist::Later)
     }
 
     /// Whether `session_id`, on the Remote paired as `remote_name`, is a
@@ -693,22 +800,26 @@ impl SessionStore {
     }
 
     /// Takes up that the Remote paired by `fingerprint` is paired as `name`
-    /// now.
-    pub(crate) fn remote_renamed(&self, fingerprint: &str, name: &str) {
+    /// now, answering each remote brokered Subagent renamed so.
+    pub(crate) fn remote_renamed(&self, fingerprint: &str, name: &str) -> Vec<SessionId> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let mut parents = Vec::new();
+        let mut renamed = Vec::new();
         for link in state.remote_subagents.links.values_mut() {
             if link.fingerprint == fingerprint && link.remote_name != name {
                 link.remote_name = name.to_owned();
-                parents.push(link.parent);
+                renamed.push((link.session_id, link.parent));
             }
         }
-        for parent in parents {
-            state.remote_moved(&self.storage, parent);
+        for (_, parent) in &renamed {
+            state.remote_moved(&self.storage, *parent);
         }
+        renamed
+            .into_iter()
+            .map(|(session_id, _)| session_id)
+            .collect()
     }
 
     /// The name the Agent of `session_id` delegates by, where it has one:
@@ -769,19 +880,23 @@ impl SessionStore {
     }
 
     /// The posture the remote brokered Subagent `subagent` inherits now from
-    /// its spawner here, where its Remote was last told another, and that
-    /// posture: owed its Remote.
-    pub(crate) fn remote_posture_owed(
+    /// its spawner here, and the one its Remote was last told.
+    pub(crate) fn remote_posture(
         &self,
         subagent: SessionId,
-    ) -> Option<Option<InheritedApprovalPosture>> {
+    ) -> Option<(
+        Option<InheritedApprovalPosture>,
+        Option<InheritedApprovalPosture>,
+    )> {
         let state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get(&subagent)?;
-        let current = state.spawner_posture(link.parent);
-        (current != link.meta.posture_told).then_some(current)
+        Some((
+            state.spawner_posture(link.parent),
+            link.meta.posture_told.clone(),
+        ))
     }
 
     /// Takes up that the Remote of `subagent` was told it inherits `posture`.
@@ -789,14 +904,17 @@ impl SessionStore {
         &self,
         subagent: SessionId,
         posture: Option<InheritedApprovalPosture>,
-    ) -> Option<RemoteSubagentRow> {
+    ) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get_mut(&subagent)?;
+        if link.meta.posture_told == posture {
+            return None;
+        }
         link.meta.posture_told = posture;
-        Some(link.row())
+        Some(Persist::Later)
     }
 
     /// Takes up what the Remote of `subagent` opened its `brokered-events`
@@ -805,12 +923,12 @@ impl SessionStore {
     /// in turn. A stretch whose row still stands open here with nothing more
     /// working there settled while its Remote was not heard, telling no one
     /// — a restart of the Remote fails it so (ADR 0029) — and is settled and
-    /// reported as the Remote now reads it. Answers the link as recorded.
+    /// reported as the Remote now reads it. `None` where it is held no more.
     pub(crate) fn take_up_remote_snapshot(
         &self,
         subagent: SessionId,
         snapshot: BrokeredSubagentSnapshotEvent,
-    ) -> Option<RemoteSubagentRow> {
+    ) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
@@ -819,46 +937,49 @@ impl SessionStore {
             let link = state.remote_subagents.links.get_mut(&subagent)?;
             link.meta.reading = snapshot.reading;
             link.descendants = snapshot.tree.subagents;
+            link.interventions = snapshot.interventions;
             link.unanswered = false;
             link.parent
         };
-        state.take_up_interventions(subagent, snapshot.interventions);
+        let mut persist = Persist::Later;
         for event in snapshot.buffered_events {
-            state.take_up_remote_event(&self.storage, subagent, event.seq, event.event);
+            if state.take_up_remote_event(&self.storage, subagent, event.seq, event.event, true)
+                == Some(Persist::Now)
+            {
+                persist = Persist::Now;
+            }
         }
         if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
             link.last_seq = link.last_seq.max(snapshot.seq);
         }
-        state.settle_rows_unheard(&self.storage, subagent);
+        if state.settle_rows_unheard(&self.storage, subagent) {
+            persist = Persist::Now;
+        }
         state.remote_moved(&self.storage, parent);
         state
             .remote_subagents
             .links
-            .get(&subagent)
-            .map(RemoteLink::row)
+            .contains_key(&subagent)
+            .then_some(persist)
     }
 
     /// Takes up one event of the `brokered-events` stream of `subagent`,
     /// numbered `seq`: passed over where an event so numbered was taken up
-    /// already. Answers the link as recorded, where it still stands.
+    /// already. `None` where it is held no more.
     pub(crate) fn take_up_remote_event(
         &self,
         subagent: SessionId,
         seq: u64,
         event: BrokeredSubagentEvent,
-    ) -> Option<RemoteSubagentRow> {
+    ) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let parent = state.remote_subagents.links.get(&subagent)?.parent;
-        state.take_up_remote_event(&self.storage, subagent, seq, event);
+        let persist = state.take_up_remote_event(&self.storage, subagent, seq, event, false);
         state.remote_moved(&self.storage, parent);
-        state
-            .remote_subagents
-            .links
-            .get(&subagent)
-            .map(RemoteLink::row)
+        persist
     }
 
     /// Takes up that the Remote of `subagent` does not answer now: nothing
@@ -890,21 +1011,21 @@ impl SessionStore {
         subagent: SessionId,
         turn_id: TurnId,
         description: String,
-    ) -> anyhow::Result<Option<RemoteSubagentRow>> {
+    ) -> anyhow::Result<()> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let row = state.open_remote_row(&self.storage, caller, subagent, turn_id, description)?;
-        let parent = state
+        state.open_remote_row(&self.storage, caller, subagent, turn_id, description)?;
+        if let Some(parent) = state
             .remote_subagents
             .links
             .get(&subagent)
-            .map(|link| link.parent);
-        if let Some(parent) = parent {
+            .map(|link| link.parent)
+        {
             state.remote_moved(&self.storage, parent);
         }
-        Ok(row)
+        Ok(())
     }
 
     /// Holds that a Delegation from the Agent of `caller` waits queued
@@ -921,17 +1042,19 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
-            link.queued.insert(
-                act,
-                QueuedRemote {
-                    holder: caller,
-                    description,
-                },
-            );
-            link.meta.last_delegator = Some(caller);
-        }
-        state.remote_subagents.changed();
+        let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
+            return;
+        };
+        link.queued.insert(
+            act,
+            QueuedRemote {
+                holder: caller,
+                description,
+            },
+        );
+        link.taken_up_by(caller);
+        let parent = link.parent;
+        state.remote_moved(&self.storage, parent);
     }
 
     /// Takes up that the Agent of `caller` delegated to `subagent` again,
@@ -941,16 +1064,21 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
-            link.meta.last_delegator = Some(caller);
-        }
+        let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
+            return;
+        };
+        link.taken_up_by(caller);
+        let parent = link.parent;
+        state.remote_moved(&self.storage, parent);
     }
 
-    /// The remote brokered Subagents an interrupt of `session_id` stops: each
-    /// spawned by it or by a Session beneath it whose work runs on there.
-    /// The stretches each has open report nothing from here on, an
-    /// interrupt from above having stopped them.
-    pub(crate) fn interrupt_remote_beneath(&self, session_id: SessionId) -> Vec<RemoteStop> {
+    /// Lets go of every remote brokered Subagent an interrupt of
+    /// `session_id` stops — each spawned by it or by a Session beneath it
+    /// whose work owes more — at once: its open rows settle as interrupted,
+    /// what was queued behind it here is dropped, and nothing more it does
+    /// reports or sets anyone Working. Answers each, for its Remote to be
+    /// asked to stop it.
+    pub(crate) fn interrupt_remote_beneath(&self, session_id: SessionId) -> Vec<RemoteTarget> {
         let mut state = self
             .state
             .lock()
@@ -959,65 +1087,73 @@ impl SessionStore {
             .subtree(session_id)
             .into_iter()
             .collect::<HashSet<_>>();
-        let mut stops = Vec::new();
-        for link in state.remote_subagents.links.values_mut() {
-            if !subtree.contains(&link.parent) || !link.owes_more() {
+        let stopped = state
+            .remote_subagents
+            .links
+            .values()
+            .filter(|link| subtree.contains(&link.parent) && link.owes_more())
+            .map(RemoteLink::target)
+            .collect::<Vec<_>>();
+        for target in &stopped {
+            let Some(link) = state.remote_subagents.links.get_mut(&target.session_id) else {
                 continue;
-            }
-            link.stopped_from_above
-                .extend(link.meta.open_rows.iter().map(|row| row.turn_id));
+            };
+            let rows = std::mem::take(&mut link.meta.open_rows);
             link.queued.clear();
-            stops.push(RemoteStop {
-                session_id: link.session_id,
-                remote_name: link.remote_name.clone(),
-                fingerprint: link.fingerprint.clone(),
-            });
+            link.meta.let_go = Some(BrokeredSubagentStatus::Stopped);
+            for row in rows {
+                state.settle_remote_row(
+                    &self.storage,
+                    row,
+                    ActivityStatus::Interrupted,
+                    Some(row.worked_ms()),
+                );
+            }
+            state.remote_moved(&self.storage, target.parent);
         }
-        stops
+        stopped
     }
 
-    /// Takes up that the Remote of `subagent` could not be asked to stop it
-    /// for an interrupt from above: its open rows settle as interrupted here
-    /// at once, its work reads as stopped, and the stop is owed its Remote
-    /// once it answers. Answers the link as recorded.
-    pub(crate) fn remote_stop_owed(&self, subagent: SessionId) -> Option<RemoteSubagentRow> {
+    /// Takes up that the Remote of `subagent` could not be asked to stop it:
+    /// the stop is owed it once it answers, unless this Server restarts or
+    /// its Pairing ends first.
+    pub(crate) fn remote_stop_owed(&self, subagent: SessionId) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let parent = state.remote_subagents.links.get(&subagent)?.parent;
-        let rows = std::mem::take(
-            &mut state
-                .remote_subagents
-                .links
-                .get_mut(&subagent)?
-                .meta
-                .open_rows,
-        );
-        for row in rows {
-            state.settle_remote_row(&self.storage, row, ActivityStatus::Interrupted, true);
-        }
         let link = state.remote_subagents.links.get_mut(&subagent)?;
-        stood_still(&mut link.meta.reading, BrokeredSubagentStatus::Stopped);
         link.pending_stop = true;
-        let row = link.row();
-        state.remote_moved(&self.storage, parent);
-        Some(row)
+        Some(Persist::Now)
     }
 
     /// Takes up that the stop owed the Remote of `subagent` reached it.
-    pub(crate) fn remote_stop_delivered(&self, subagent: SessionId) -> Option<RemoteSubagentRow> {
+    pub(crate) fn remote_stop_delivered(&self, subagent: SessionId) -> Option<Persist> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get_mut(&subagent)?;
+        if !link.pending_stop {
+            return None;
+        }
         link.pending_stop = false;
-        Some(link.row())
+        Some(Persist::Now)
+    }
+
+    /// Whether the Remote of `subagent` is owed a stop.
+    pub(crate) fn remote_stop_is_owed(&self, subagent: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_subagents
+            .links
+            .get(&subagent)
+            .is_some_and(|link| link.pending_stop)
     }
 
     /// The remote brokered Subagents whose Remotes are owed a stop.
-    pub(crate) fn remote_stops_owed(&self) -> Vec<RemoteStop> {
+    pub(crate) fn remote_stops_owed(&self) -> Vec<RemoteTarget> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
@@ -1025,61 +1161,22 @@ impl SessionStore {
             .links
             .values()
             .filter(|link| link.pending_stop)
-            .map(|link| RemoteStop {
-                session_id: link.session_id,
-                remote_name: link.remote_name.clone(),
-                fingerprint: link.fingerprint.clone(),
-            })
+            .map(RemoteLink::target)
             .collect()
     }
 
-    /// Takes up that the Pairing each remote brokered Subagent of `ended`
-    /// lives under ended: the stretches its rows hold open settle as failed
-    /// with no duration, each reported to its delegating Agent as ended with
-    /// the Pairing, and nothing more of it is held, its entry leaving its
-    /// parent's tree. Answers what was let go of.
-    pub(crate) fn remote_pairings_ended(&self, ended: &[SessionId]) -> Vec<SessionId> {
-        let mut state = self
-            .state
+    /// Ends each of `ended` for `ending`: see
+    /// [`SessionStoreState::end_remote_links`]. Answers what was let go of.
+    pub(crate) fn end_remote_subagents(
+        &self,
+        ended: &[SessionId],
+        ending: RemoteEnding,
+    ) -> Vec<SessionId> {
+        self.state
             .lock()
-            .expect("Session store lock is not poisoned");
-        let mut gone = Vec::new();
-        for subagent in ended {
-            let Some(link) = state.remote_subagents.links.remove(subagent) else {
-                continue;
-            };
-            for row in &link.meta.open_rows {
-                state.settle_remote_row(&self.storage, *row, ActivityStatus::Failed, false);
-                if link.stopped_from_above.contains(&row.turn_id) {
-                    continue;
-                }
-                let report = SubagentReport::new(
-                    link.session_id,
-                    link.meta.name.clone(),
-                    SubagentReportOutcome::Failed,
-                    None,
-                    None,
-                    Some(PAIRING_ENDED),
-                )
-                .on_remote(link.remote_name.clone());
-                state.hold_report(row.holder, report);
-            }
-            state.remote_moved(&self.storage, link.parent);
-            gone.push(link.session_id);
-        }
-        state.remote_subagents.changed();
-        gone
+            .expect("Session store lock is not poisoned")
+            .end_remote_links(&self.storage, ended, ending)
     }
-}
-
-/// `reading`, its work no longer running there, as `status` says it ended.
-fn stood_still(reading: &mut RemoteReading, status: BrokeredSubagentStatus) {
-    reading.status = status;
-    reading.working_since = None;
-    reading.monitoring_since = None;
-    reading.owes_more = false;
-    reading.still_running = BrokeredStillRunning::default();
-    reading.queued_delegations = 0;
 }
 
 impl SessionStoreState {
@@ -1159,7 +1256,7 @@ impl SessionStoreState {
     /// Remote and where it works there.
     fn stand_remote_row(
         &mut self,
-        storage: &crate::storage::StorageSink,
+        storage: &StorageSink,
         holder: SessionId,
         link: &RemoteLink,
         name: String,
@@ -1195,17 +1292,17 @@ impl SessionStoreState {
     /// `description`.
     fn open_remote_row(
         &mut self,
-        storage: &crate::storage::StorageSink,
+        storage: &StorageSink,
         holder: SessionId,
         subagent: SessionId,
         turn_id: TurnId,
         description: String,
-    ) -> anyhow::Result<Option<RemoteSubagentRow>> {
+    ) -> anyhow::Result<()> {
         let Some(link) = self.remote_subagents.links.get(&subagent).cloned() else {
-            return Ok(None);
+            return Ok(());
         };
         if link.meta.open_rows.iter().any(|row| row.turn_id == turn_id) {
-            return Ok(Some(link.row()));
+            return Ok(());
         }
         let workspace_path = Some(link.meta.reading.workspace_path.clone());
         let activity_id = self.stand_remote_row(
@@ -1218,7 +1315,7 @@ impl SessionStoreState {
         )?;
         let now = SessionTimestamp::now();
         let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
-            return Ok(None);
+            return Ok(());
         };
         link.meta.open_rows.push(OpenRow {
             turn_id,
@@ -1226,36 +1323,36 @@ impl SessionStoreState {
             activity_id,
             opened_at: now,
         });
-        link.meta.last_delegator = Some(holder);
+        link.taken_up_by(holder);
         // A stretch beginning there sets it working, as its Remote will say.
         if link.meta.reading.status != BrokeredSubagentStatus::Working {
             link.meta.reading.status = BrokeredSubagentStatus::Working;
             link.meta.reading.working_since = Some(now);
             link.meta.reading.owes_more = true;
         }
-        Ok(Some(link.row()))
+        Ok(())
     }
 
-    /// Settles `row` as `status` says, with the time since it stood where
-    /// `timed`.
+    /// Settles `row` as `status` with `duration_ms`, where it still stands
+    /// open in a Transcript held here.
     fn settle_remote_row(
         &mut self,
-        storage: &crate::storage::StorageSink,
+        storage: &StorageSink,
         row: OpenRow,
         status: ActivityStatus,
-        timed: bool,
+        duration_ms: Option<u64>,
     ) {
-        let duration_ms = timed.then(|| SessionTimestamp::now().0.saturating_sub(row.opened_at.0));
-        let still_open = self.sessions.get(&row.holder).is_some_and(|record| {
-            record.snapshot.activities.iter().any(|activity| {
-                matches!(
-                    activity,
-                    Activity::Subagent { id, status: ActivityStatus::Active, .. }
-                        if *id == row.activity_id
-                )
-            })
-        });
-        if !still_open || self.is_deferred(row.holder) {
+        let still_open = !self.is_deferred(row.holder)
+            && self.sessions.get(&row.holder).is_some_and(|record| {
+                record.snapshot.activities.iter().any(|activity| {
+                    matches!(
+                        activity,
+                        Activity::Subagent { id, status: ActivityStatus::Active, .. }
+                            if *id == row.activity_id
+                    )
+                })
+            });
+        if !still_open {
             return;
         }
         if let Err(error) = self.commit(
@@ -1274,52 +1371,105 @@ impl SessionStoreState {
         }
     }
 
-    /// Takes up one event of `subagent`'s stream, numbered `seq`.
+    /// Ends each of `ended` for `ending`: the stretches its rows hold open
+    /// settle as failed with no duration, each reported to its delegating
+    /// Agent as ended so — unless this Server let go of that work already —
+    /// and nothing more of it is held, its entry leaving its parent's tree.
+    /// Answers what was let go of.
+    fn end_remote_links(
+        &mut self,
+        storage: &StorageSink,
+        ended: &[SessionId],
+        ending: RemoteEnding,
+    ) -> Vec<SessionId> {
+        let mut gone = Vec::new();
+        for subagent in ended {
+            let Some(link) = self.remote_subagents.links.remove(subagent) else {
+                continue;
+            };
+            for row in &link.meta.open_rows {
+                self.settle_remote_row(storage, *row, ActivityStatus::Failed, None);
+            }
+            if link.meta.let_go.is_none() {
+                let mut told = HashSet::new();
+                let holders = link.meta.open_rows.iter().map(|row| row.holder).chain(
+                    (link.meta.open_rows.is_empty() && link.owes_more())
+                        .then(|| link.meta.last_delegator.unwrap_or(link.parent)),
+                );
+                for holder in holders {
+                    if !told.insert(holder) {
+                        continue;
+                    }
+                    let report = SubagentReport::new(
+                        link.session_id,
+                        link.meta.name.clone(),
+                        SubagentReportOutcome::Failed,
+                        None,
+                        None,
+                        Some(ending.words()),
+                    )
+                    .on_remote(link.remote_name.clone());
+                    self.hold_report(holder, report);
+                }
+            }
+            self.remote_moved(storage, link.parent);
+            gone.push(link.session_id);
+        }
+        self.remote_subagents.changed();
+        gone
+    }
+
+    /// Takes up one event of `subagent`'s stream, numbered `seq` — told
+    /// again in the snapshot a stream opened with where `replayed` — saying
+    /// how soon what it changed is to be recorded. `None` where it is held
+    /// no more.
     fn take_up_remote_event(
         &mut self,
-        storage: &crate::storage::StorageSink,
+        storage: &StorageSink,
         subagent: SessionId,
         seq: u64,
         event: BrokeredSubagentEvent,
-    ) {
+        replayed: bool,
+    ) -> Option<Persist> {
         {
-            let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
-                return;
-            };
+            let link = self.remote_subagents.links.get_mut(&subagent)?;
             if seq <= link.last_seq {
-                return;
+                return None;
             }
             link.last_seq = seq;
         }
         match event {
             BrokeredSubagentEvent::ReadingChanged { reading } => {
-                if let Some(link) = self.remote_subagents.links.get_mut(&subagent) {
-                    link.meta.reading = reading;
-                }
+                self.remote_subagents.links.get_mut(&subagent)?.meta.reading = reading;
+                Some(Persist::Later)
             }
             BrokeredSubagentEvent::TreeChanged { update } => {
+                // Its Remote deleted it, which this Server did not ask: it
+                // ends here as gone.
                 if update.change == SubagentTreeChange::TreeDeleted {
-                    if let Some(link) = self.remote_subagents.links.remove(&subagent) {
-                        for row in &link.meta.open_rows {
-                            self.settle_remote_row(storage, *row, ActivityStatus::Failed, false);
-                        }
-                        self.remote_moved(storage, link.parent);
-                    }
-                    return;
+                    self.end_remote_links(storage, &[subagent], RemoteEnding::Gone);
+                    return None;
                 }
-                if let Some(link) = self.remote_subagents.links.get_mut(&subagent) {
-                    apply_tree_change(link, update.change);
-                }
+                apply_tree_change(
+                    self.remote_subagents.links.get_mut(&subagent)?,
+                    update.change,
+                );
+                Some(Persist::Later)
             }
             BrokeredSubagentEvent::InterventionsChanged { interventions } => {
-                self.take_up_interventions(subagent, interventions);
+                self.remote_subagents
+                    .links
+                    .get_mut(&subagent)?
+                    .interventions = interventions;
+                Some(Persist::Later)
             }
             BrokeredSubagentEvent::DelegationStarted { act_id, turn_id } => {
                 let queued = self
                     .remote_subagents
                     .links
-                    .get_mut(&subagent)
-                    .and_then(|link| link.queued.remove(&act_id));
+                    .get_mut(&subagent)?
+                    .queued
+                    .remove(&act_id);
                 if let Some(queued) = queued
                     && let Err(error) = self.open_remote_row(
                         storage,
@@ -1335,6 +1485,7 @@ impl SessionStoreState {
                          {error}"
                     );
                 }
+                Some(Persist::Now)
             }
             BrokeredSubagentEvent::SubagentReport {
                 turn_id,
@@ -1344,48 +1495,122 @@ impl SessionStoreState {
                 error,
                 left_running,
                 dropped_queued_delegations,
-            } => self.take_up_remote_report(
-                storage,
-                subagent,
-                RemoteReport {
-                    turn_id,
-                    outcome,
-                    stretch,
-                    excerpt,
-                    error,
-                    left_running,
-                    dropped_queued_delegations,
-                },
-            ),
-            BrokeredSubagentEvent::SubagentWorkEnded { ending, .. } => {
-                let Some(link) = self.remote_subagents.links.get(&subagent) else {
-                    return;
-                };
-                let Some(ending) = work_ending(ending) else {
-                    return;
-                };
-                let recipient = link.meta.last_delegator.unwrap_or(link.parent);
-                let report = SubagentWorkEnded {
+            } => {
+                self.take_up_remote_report(
+                    storage,
                     subagent,
-                    name: link.meta.name.clone(),
-                    ending,
-                    origin: Some(link.remote_name.clone()),
-                };
-                self.hold_report(recipient, report);
+                    RemoteReport {
+                        turn_id,
+                        outcome,
+                        stretch,
+                        excerpt,
+                        error,
+                        left_running,
+                        dropped_queued_delegations,
+                    },
+                );
+                Some(Persist::Now)
             }
-            // What is asked in its tree is told as what waits there changes,
-            // each Questionnaire once, which passes over one answered before
-            // it was heard of.
-            BrokeredSubagentEvent::QuestionnaireOwed { .. } | BrokeredSubagentEvent::Unknown => {}
+            BrokeredSubagentEvent::SubagentWorkEnded { ending, .. } => {
+                let link = self.remote_subagents.links.get(&subagent)?;
+                if let Some(ending) = work_ending(ending)
+                    && link.meta.let_go.is_none()
+                {
+                    let recipient = link.meta.last_delegator.unwrap_or(link.parent);
+                    let report = SubagentWorkEnded {
+                        subagent,
+                        name: link.meta.name.clone(),
+                        ending,
+                        origin: Some(link.remote_name.clone()),
+                    };
+                    self.hold_report(recipient, report);
+                }
+                Some(Persist::Later)
+            }
+            BrokeredSubagentEvent::QuestionnaireOwed {
+                activity_id,
+                questionnaire_id,
+                asking_session_id,
+                ..
+            } => {
+                self.take_up_questionnaire(
+                    subagent,
+                    activity_id,
+                    questionnaire_id,
+                    asking_session_id,
+                    replayed,
+                );
+                Some(Persist::Later)
+            }
+            BrokeredSubagentEvent::Unknown => Some(Persist::Later),
         }
     }
 
+    /// Takes up a Questionnaire asked in `subagent`'s tree there, by the
+    /// Activity `activity_id` it stands as in `asking`'s Transcript: the
+    /// Sidekick heading the tree it stands in is told of it, once — and not
+    /// at all where it was told again as a stream opened, and nothing waits
+    /// of it any longer, having been answered before it was heard of.
+    fn take_up_questionnaire(
+        &mut self,
+        subagent: SessionId,
+        activity_id: ActivityId,
+        questionnaire_id: Option<crate::protocol::QuestionnaireId>,
+        asking: SessionId,
+        replayed: bool,
+    ) {
+        let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
+            return;
+        };
+        if link.meta.let_go.is_some() || !link.told_questionnaires.insert(activity_id) {
+            return;
+        }
+        // A Remote that does not name the Questionnaire gives no answer
+        // anything to name.
+        let Some(questionnaire_id) = questionnaire_id else {
+            return;
+        };
+        if replayed
+            && !link.interventions.iter().any(|entry| {
+                entry.session_id == asking
+                    && entry.pending_questionnaires.contains(&questionnaire_id)
+            })
+        {
+            return;
+        }
+        let (parent, remote_name) = (link.parent, link.remote_name.clone());
+        let Some((sidekick, child)) = self.sidekick_heading(parent, subagent) else {
+            return;
+        };
+        let name = if child == subagent {
+            self.remote_subagents
+                .links
+                .get(&subagent)
+                .map(|link| link.meta.name.clone())
+                .unwrap_or_default()
+        } else {
+            super::subagents::delegator(&self.sessions, child)
+                .name
+                .unwrap_or_default()
+        };
+        self.hold_report(
+            sidekick,
+            SubagentQuestionnaire {
+                subagent: child,
+                name,
+                asking,
+                questionnaire_id,
+                origin: Some(remote_name),
+            },
+        );
+    }
+
     /// Takes up a report of a stretch of `subagent`'s work settling: its row
-    /// settles, and its delegating Agent is told — unless an interrupt from
-    /// above stopped it, which tells no one.
+    /// settles, and its delegating Agent is told — unless this Server let go
+    /// of that work, which tells no one.
     fn take_up_remote_report(
         &mut self,
-        storage: &crate::storage::StorageSink,
+        storage: &StorageSink,
         subagent: SessionId,
         report: RemoteReport,
     ) {
@@ -1410,23 +1635,23 @@ impl SessionStoreState {
                 .position(|row| row.turn_id == report.turn_id)
                 .map(|index| link.meta.open_rows.remove(index)),
         };
-        let from_above = link.stopped_from_above.remove(&report.turn_id);
+        let let_go = link.meta.let_go.is_some();
         let recipient = row
             .map(|row| row.holder)
             .or(link.meta.last_delegator)
             .unwrap_or(link.parent);
         let name = link.meta.name.clone();
         let remote_name = link.remote_name.clone();
-        let duration_ms = row.map(|row| SessionTimestamp::now().0.saturating_sub(row.opened_at.0));
+        let duration_ms = row.map(OpenRow::worked_ms);
         if let Some(row) = row {
             let status = match outcome {
                 SubagentReportOutcome::Completed => ActivityStatus::Completed,
                 SubagentReportOutcome::Failed => ActivityStatus::Failed,
                 SubagentReportOutcome::Stopped => ActivityStatus::Interrupted,
             };
-            self.settle_remote_row(storage, row, status, true);
+            self.settle_remote_row(storage, row, status, duration_ms);
         }
-        if from_above {
+        if let_go {
             return;
         }
         let left_running = LeftRunning {
@@ -1462,19 +1687,17 @@ impl SessionStoreState {
     /// nothing works there, as its Remote now reads its latest stretch, and
     /// tells the delegating Agent: a stretch that settled while its Remote
     /// was not heard, which told no one of it — failed, with no duration,
-    /// where its Remote stopped under it (ADR 0029).
-    fn settle_rows_unheard(&mut self, storage: &crate::storage::StorageSink, subagent: SessionId) {
+    /// where its Remote stopped under it (ADR 0029). Answers whether any did.
+    fn settle_rows_unheard(&mut self, storage: &StorageSink, subagent: SessionId) -> bool {
         let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
-            return;
+            return false;
         };
         if link.is_working() || link.meta.open_rows.is_empty() {
-            return;
+            return false;
         }
         let rows = std::mem::take(&mut link.meta.open_rows);
         let reading = link.meta.reading.clone();
         let (name, remote_name) = (link.meta.name.clone(), link.remote_name.clone());
-        let from_above = link.stopped_from_above.clone();
-        link.stopped_from_above.clear();
         let (outcome, status) = match reading.status {
             BrokeredSubagentStatus::Completed => {
                 (SubagentReportOutcome::Completed, ActivityStatus::Completed)
@@ -1484,110 +1707,22 @@ impl SessionStoreState {
             }
             _ => (SubagentReportOutcome::Failed, ActivityStatus::Failed),
         };
-        let settled_alike = outcome == SubagentReportOutcome::Completed;
+        let completed = outcome == SubagentReportOutcome::Completed;
         for row in rows {
-            let duration_ms = reading.duration_ms.filter(|_| settled_alike);
-            self.commit_remote_status(storage, row, status, duration_ms);
-            if from_above.contains(&row.turn_id) {
-                continue;
-            }
+            let duration_ms = reading.duration_ms.filter(|_| completed);
+            self.settle_remote_row(storage, row, status, duration_ms);
             let report = SubagentReport::new(
                 subagent,
                 name.clone(),
                 outcome,
                 duration_ms,
-                reading.message.as_deref().filter(|_| settled_alike),
+                reading.message.as_deref().filter(|_| completed),
                 reading.error.as_deref(),
             )
             .on_remote(remote_name.clone());
             self.hold_report(row.holder, report);
         }
-    }
-
-    /// Settles `row` as `status` with `duration_ms`, where it still stands
-    /// open.
-    fn commit_remote_status(
-        &mut self,
-        storage: &crate::storage::StorageSink,
-        row: OpenRow,
-        status: ActivityStatus,
-        duration_ms: Option<u64>,
-    ) {
-        if self.is_deferred(row.holder) {
-            return;
-        }
-        if let Err(error) = self.commit(
-            storage,
-            row.holder,
-            vec![SessionChange::SubagentStatusChanged {
-                activity_id: row.activity_id,
-                status,
-                duration_ms,
-            }],
-        ) {
-            tracing::warn!(
-                session_id = %row.holder,
-                "a remote brokered subagent's row could not be settled: {error}"
-            );
-        }
-    }
-
-    /// Takes up what waits on the user in `subagent`'s tree now, telling the
-    /// Sidekick heading its parent's tree of each Questionnaire newly waiting
-    /// there, once.
-    fn take_up_interventions(
-        &mut self,
-        subagent: SessionId,
-        interventions: Vec<SubagentInterventions>,
-    ) {
-        let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
-            return;
-        };
-        link.interventions = interventions;
-        let parent = link.parent;
-        let asked = link
-            .interventions
-            .iter()
-            .flat_map(|entry| {
-                entry
-                    .pending_questionnaires
-                    .iter()
-                    .map(move |questionnaire| (entry.session_id, *questionnaire))
-            })
-            .filter(|(_, questionnaire)| !link.told_questionnaires.contains(questionnaire))
-            .collect::<Vec<_>>();
-        if asked.is_empty() {
-            return;
-        }
-        let remote_name = link.remote_name.clone();
-        link.told_questionnaires
-            .extend(asked.iter().map(|(_, questionnaire)| *questionnaire));
-        let Some((sidekick, child)) = self.sidekick_heading(parent, subagent) else {
-            return;
-        };
-        let name = if child == subagent {
-            self.remote_subagents
-                .links
-                .get(&subagent)
-                .map(|link| link.meta.name.clone())
-                .unwrap_or_default()
-        } else {
-            super::subagents::delegator(&self.sessions, child)
-                .name
-                .unwrap_or_default()
-        };
-        for (asking, questionnaire_id) in asked {
-            self.hold_report(
-                sidekick,
-                SubagentQuestionnaire {
-                    subagent: child,
-                    name: name.clone(),
-                    asking,
-                    questionnaire_id,
-                    origin: Some(remote_name.clone()),
-                },
-            );
-        }
+        true
     }
 
     /// The Sidekick heading the tree `parent` stands in, and its brokered
@@ -1618,7 +1753,7 @@ impl SessionStoreState {
     /// remote brokered Subagents beneath them — Working, Monitoring, what
     /// waits, and their tree — and says something moved to whoever waits on
     /// them.
-    fn remote_moved(&mut self, storage: &crate::storage::StorageSink, parent: SessionId) {
+    fn remote_moved(&mut self, storage: &StorageSink, parent: SessionId) {
         if self.sessions.contains_key(&parent) && !self.is_deferred(parent) {
             self.reconcile_liveness(storage, parent);
             self.reconcile_interventions(storage, parent);
@@ -1629,7 +1764,8 @@ impl SessionStoreState {
 
     /// The working intervals of the remote brokered Subagents spawned by any
     /// of `subtree`, and the earliest moment any of them, or any Session
-    /// beneath them there, began Monitoring.
+    /// beneath them there, began Monitoring — passing over each this Server
+    /// let go of.
     pub(super) fn remote_liveness(
         &self,
         subtree: &[SessionId],
@@ -1646,7 +1782,7 @@ impl SessionStoreState {
             .remote_subagents
             .links
             .values()
-            .filter(|link| subtree.contains(&link.parent))
+            .filter(|link| subtree.contains(&link.parent) && link.meta.let_go.is_none())
         {
             let reading = &link.meta.reading;
             if link.is_working() {
@@ -1672,9 +1808,10 @@ impl SessionStoreState {
     }
 
     /// What waits on the user in the trees the remote brokered Subagents
-    /// beneath `current` head on their Remotes — each Remote answering now —
-    /// as `current` reads it: each by the Session asking, and the Subagent
-    /// directly beneath `current` it stands in or beneath.
+    /// beneath `current` head on their Remotes — each Remote answering now,
+    /// and each Subagent still this Server's to answer for — as `current`
+    /// reads it: each by the Session asking, and the Subagent directly
+    /// beneath `current` it stands in or beneath.
     pub(super) fn remote_interventions(
         &self,
         current: SessionId,
@@ -1682,7 +1819,7 @@ impl SessionStoreState {
     ) -> Vec<SubagentInterventions> {
         let mut reading = Vec::new();
         for link in self.remote_subagents.links.values() {
-            if link.unanswered || !subtree.contains(&link.parent) {
+            if link.unanswered || link.meta.let_go.is_some() || !subtree.contains(&link.parent) {
                 continue;
             }
             let (via, via_origin) = if link.parent == current {
@@ -1819,19 +1956,19 @@ fn report_outcome(outcome: RemoteOutcome) -> Option<SubagentReportOutcome> {
 
 /// How the last of a remote Subagent's work ended, as a Report says it;
 /// `None` for a kind this build does not know.
-fn work_ending(ending: RemoteEnding) -> Option<WorkEnding> {
+fn work_ending(ending: RemoteWorkEnding) -> Option<WorkEnding> {
     Some(match ending {
-        RemoteEnding::WatchesWokeNoOne => WorkEnding::WatchesWokeNoOne,
-        RemoteEnding::WatchesSettledWithinAnotherTurn => {
+        RemoteWorkEnding::WatchesWokeNoOne => WorkEnding::WatchesWokeNoOne,
+        RemoteWorkEnding::WatchesSettledWithinAnotherTurn => {
             WorkEnding::WatchesSettledWithinAnotherTurn
         }
-        RemoteEnding::SubagentsWakeNoOne => WorkEnding::SubagentsWakeNoOne,
-        RemoteEnding::SubagentsReportedWithinAnotherTurn => {
+        RemoteWorkEnding::SubagentsWakeNoOne => WorkEnding::SubagentsWakeNoOne,
+        RemoteWorkEnding::SubagentsReportedWithinAnotherTurn => {
             WorkEnding::SubagentsReportedWithinAnotherTurn
         }
-        RemoteEnding::MoveWakesNoOne => WorkEnding::MoveWakesNoOne,
-        RemoteEnding::MoveTakenWithinAnotherTurn => WorkEnding::MoveTakenWithinAnotherTurn,
-        RemoteEnding::Unknown => return None,
+        RemoteWorkEnding::MoveWakesNoOne => WorkEnding::MoveWakesNoOne,
+        RemoteWorkEnding::MoveTakenWithinAnotherTurn => WorkEnding::MoveTakenWithinAnotherTurn,
+        RemoteWorkEnding::Unknown => return None,
     })
 }
 
@@ -1942,5 +2079,150 @@ fn apply_tree_change(link: &mut RemoteLink, change: SubagentTreeChange) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{CreateSessionRequest, ExecutionDirectory, InitialPrompt, PromptId};
+    use crate::sessions::StoreOutcome;
+    use crate::storage::{StorageRepository, StorageWriter};
+
+    /// What is recorded of a remote brokered Subagent of `parent` whose
+    /// Remote last said it stands as `status`, `open` rows standing for its
+    /// stretches.
+    fn recorded(
+        parent: SessionId,
+        status: BrokeredSubagentStatus,
+        owes_more: bool,
+        open: usize,
+    ) -> RemoteSubagentRow {
+        let meta = RemoteMeta {
+            name: "Researcher".to_owned(),
+            provider: None,
+            reading: RemoteReading {
+                status,
+                duration_ms: None,
+                message: None,
+                error: None,
+                still_running: BrokeredStillRunning::default(),
+                owes_more,
+                model: None,
+                title: "Map the seams".to_owned(),
+                worked_ms: None,
+                working_since: None,
+                monitoring_since: None,
+                needs_intervention: false,
+                waiting: Default::default(),
+                queued_delegations: 0,
+                workspace_path: PathBuf::from("studio"),
+                workspace_icon: None,
+            },
+            open_rows: (0..open)
+                .map(|_| OpenRow {
+                    turn_id: TurnId::new(),
+                    holder: parent,
+                    activity_id: ActivityId::new(),
+                    opened_at: SessionTimestamp(1),
+                })
+                .collect(),
+            last_delegator: Some(parent),
+            posture_told: None,
+            let_go: None,
+        };
+        RemoteSubagentRow {
+            session_id: SessionId::new(),
+            parent_session_id: parent,
+            remote_name: "studio".to_owned(),
+            fingerprint: "SHA256:studio".to_owned(),
+            spawn_order: 0,
+            cached_meta_json: serde_json::to_string(&meta).unwrap(),
+            last_seq: 7,
+            pending_delete: false,
+            pending_stop: true,
+            created_at: SessionTimestamp(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn taking_up_recorded_remote_subagents_reaps_the_parentless_and_lets_go_of_failed_work() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(data_dir.path()).await.unwrap();
+        let (_writer, storage) = StorageWriter::spawn(repository);
+        let store = SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
+        let StoreOutcome::Created(parent) = store
+            .create(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Plan the work".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .unwrap()
+        else {
+            panic!("a fresh Prompt creates a Session");
+        };
+        let parent = parent.session.id;
+        let parentless = recorded(
+            SessionId::new(),
+            BrokeredSubagentStatus::Completed,
+            false,
+            0,
+        );
+        let working = recorded(parent, BrokeredSubagentStatus::Working, true, 1);
+        let watching = recorded(parent, BrokeredSubagentStatus::Completed, true, 0);
+        let settled = recorded(parent, BrokeredSubagentStatus::Completed, false, 0);
+
+        let taken = store.take_up_remote_subagents(vec![
+            parentless.clone(),
+            working.clone(),
+            watching.clone(),
+            settled.clone(),
+        ]);
+
+        assert_eq!(
+            taken
+                .orphans
+                .iter()
+                .map(|row| (row.session_id, row.pending_delete))
+                .collect::<Vec<_>>(),
+            [(parentless.session_id, true)],
+            "a Subagent whose parent is gone is owed a deletion"
+        );
+        assert_eq!(
+            taken
+                .to_stop
+                .iter()
+                .map(|target| target.session_id)
+                .collect::<Vec<_>>(),
+            [working.session_id],
+            "the Remote of work the restart failed is asked to stop it"
+        );
+        assert_eq!(
+            taken.to_follow,
+            [watching.session_id],
+            "a settled Subagent that owes more is followed; one let go of is not"
+        );
+        assert!(
+            store.remote_stops_owed().is_empty(),
+            "no stop is owed past a restart"
+        );
+        let reading = store.remote_subagent_reading(working.session_id).unwrap();
+        assert!(
+            !reading.owes_more,
+            "work the restart failed owes nothing more"
+        );
+        assert!(taken.rerecorded.contains(&working.session_id));
+        assert!(taken.rerecorded.contains(&parentless.session_id));
     }
 }

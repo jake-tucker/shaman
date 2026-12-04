@@ -434,6 +434,10 @@ pub struct ServerTimings {
     /// how long apart (ADR-0095).
     pub remote_subagent_attempts: u32,
     pub remote_subagent_attempt_interval: Duration,
+    /// The most a followed remote brokered Subagent's Remote that does not
+    /// answer is waited on before it is tried again, the wait doubling from
+    /// `remote_retry_interval` up to it (ADR-0095).
+    pub remote_subagent_retry_max: Duration,
     /// Where the Server reads the time an Attachment's grace and the sweep
     /// interval are measured by, and the moment a Sidekick's listing of
     /// Sessions reads auto-settle against.
@@ -521,6 +525,7 @@ impl Default for ServerTimings {
             orphaned_subagent_retry: Duration::from_secs(30),
             remote_subagent_attempts: 3,
             remote_subagent_attempt_interval: Duration::from_millis(500),
+            remote_subagent_retry_max: Duration::from_secs(60),
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
         }
@@ -2253,7 +2258,11 @@ async fn start(
                 attempts: timings.remote_subagent_attempts,
                 attempt_interval: timings.remote_subagent_attempt_interval,
                 retry: timings.remote_retry_interval,
+                retry_max: timings.remote_subagent_retry_max,
                 silence_limit: timings.remote_silence_limit,
+                // What was last heard of each is recorded no later than a
+                // retry interval after.
+                write_delay: timings.remote_retry_interval,
             },
         ),
     );

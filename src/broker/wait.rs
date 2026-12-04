@@ -216,13 +216,13 @@ fn settled_among(
                 error,
             };
             match sessions.remote_subagent(caller, *subagent) {
-                None => return Err(unreachable(BrokeredReadError::PairingEnded)),
+                None => return Err(unreachable(BrokeredReadError::RemoteEnded)),
                 Some(Err(error)) => return Err(unreachable(error)),
                 Some(Ok(_)) => {}
             }
             let reading = sessions
                 .remote_subagent_reading(*subagent)
-                .ok_or_else(|| unreachable(BrokeredReadError::PairingEnded))?;
+                .ok_or_else(|| unreachable(BrokeredReadError::RemoteEnded))?;
             if !reading.owes_more {
                 settled.push(Waited::Remote(reading));
             }

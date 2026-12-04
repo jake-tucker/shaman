@@ -97,7 +97,7 @@ async fn a_delegation_to_a_remote_subagent_no_longer_followed_carries_the_postur
     complete(&provider).await;
     steered_reports(&mut delegating.caller_provider).await;
     // Settled, with no one watching its tree, it is followed no longer.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    until_unfollowed(&paired).await;
 
     let accept = claude_posture(ClaudePermissionMode::AcceptEdits);
     pin(&paired.peer, delegating.caller, accept.clone()).await;

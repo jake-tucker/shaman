@@ -46,6 +46,7 @@ fn timings() -> ServerTimings {
         sse_keepalive_interval: std::time::Duration::from_millis(50),
         orphaned_subagent_retry: std::time::Duration::from_millis(50),
         remote_retry_interval: std::time::Duration::from_millis(50),
+        remote_subagent_retry_max: std::time::Duration::from_millis(200),
         remote_silence_limit: std::time::Duration::from_millis(500),
         remote_reach_timeout: std::time::Duration::from_secs(2),
         broker_wait_second: std::time::Duration::from_millis(20),
@@ -306,6 +307,17 @@ async fn steered_reports(caller: &mut ControlledProviderSession) -> Vec<Report> 
 fn the_subagent_report(reports: &[Report]) -> String {
     assert_eq!(reports.len(), 1, "one Report: {reports:?}");
     as_subagent(&reports[0]).to_string()
+}
+
+/// Waits until the Peer of `paired` follows nothing on the Serving Server:
+/// a followed stream carries its keep-alive every few dozen milliseconds, so
+/// a route that has carried nothing back for several of those follows none.
+async fn until_unfollowed(paired: &PairedServers) {
+    paired
+        .serving
+        .route()
+        .wait_until_answers_stop(std::time::Duration::from_millis(400))
+        .await;
 }
 
 /// The Subagent's own Provider started on `provider`'s double, its first

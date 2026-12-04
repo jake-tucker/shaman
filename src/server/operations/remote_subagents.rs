@@ -13,54 +13,81 @@
 //! that asked, and its Subagent — which the Remote may have made all the
 //! same — is owed a deletion there, asked again each retry interval until
 //! the Remote answers it or its Pairing ends. So is the Subagent of a Session
-//! deleted here while its Remote does not answer, and a stop of one an
-//! interrupt here could not reach.
+//! deleted here while its Remote does not answer. A stop an interrupt here
+//! could not carry to a Remote is owed it likewise, until this Server
+//! restarts or the Pairing ends.
 //!
 //! A followed Subagent's stream is opened past the last event taken up from
-//! it, so nothing it kept is heard twice or missed, and opened again after
-//! the retry interval whenever it ends or its Remote does not answer.
-//! Meanwhile the Subagent reads as not answering. Each time the stream opens,
-//! and each time the Session that spawned it changes, the Approval Posture
-//! the Subagent inherits is told its Remote where it was told another.
-//! Whenever this Server's Pairings change, every Subagent on a Remote no
-//! longer paired by the key it was spawned under is let go of.
+//! it, so nothing it kept is heard twice or missed, and opened again
+//! whenever it ends or its Remote does not answer — at once after a stream
+//! that was heard, and otherwise after a wait that doubles up to a cap.
+//! Meanwhile the Subagent reads as not answering. A Remote that refuses this
+//! Server's key, or holds the Subagent no longer, is tried no more: the
+//! Subagent ends here, as one whose Pairing ended here does. Each time the
+//! stream opens, and each time the posture the Subagent inherits changes
+//! here, that posture is told its Remote where it was told another.
+//!
+//! What is held of each Subagent is recorded by one writer, which records
+//! each as the store holds it when it writes, so no write lands out of turn:
+//! at once for what a restart must find, and otherwise a little later,
+//! however many events came meanwhile.
+//!
+//! Nothing here asks a Remote of a Subagent recorded before this Server
+//! started until every one is taken up again; until then, the Broker's Tools
+//! that reach one wait.
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use axum::http::Method;
-use futures_util::StreamExt;
-use tokio::sync::{mpsc, watch};
+use futures_util::{StreamExt, future::join_all};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
-use super::{OriginRefusal, Refusal, RemoteActRefusal, SessionOperations};
+use super::{
+    OriginRefusal, Refusal, RemoteActRefusal, RemoteReach, SessionOperations,
+    origins::SESSIONS_PATH,
+};
 use crate::protocol::{
-    ActId, BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BrokeredDelegationDelivery,
-    BrokeredDelegationOutcome, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent,
+    ActId, BROKERED_DELEGATIONS_PATH, BROKERED_EVENTS_PATH, BROKERED_READING_PATH,
+    BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BROKERED_SUBAGENTS_PATH,
+    BrokeredDelegationDelivery, BrokeredDelegationOutcome, BrokeredEventsQuery,
+    BrokeredSubagentReading, BrokeredSubagentSnapshotEvent, REMOTE_PARENT_POSTURE_PATH,
     SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SequencedBrokeredEvent,
-    SessionErrorCode, SessionId, SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse,
-    UpdateRemoteParentPostureRequest,
+    SessionErrorCode, SessionId, SessionTimestamp, SpawnBrokeredSubagentRequest,
+    SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
 };
 use crate::sessions::{
-    BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, RemoteDeletions, RemoteSpawned,
-    RemoteSubagentReading, RemoteTarget,
+    BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, Persist, RemoteDeletions,
+    RemoteEnding, RemoteSpawned, RemoteSubagentReading, RemoteTarget,
 };
 use crate::storage::{RemoteSubagentRow, StorageRepository};
 
 /// How this Server drives the brokered Subagents it spawns on Remotes: how
 /// many times a spawn or a Delegation whose answer was lost is asked, and
 /// how long apart; how long a followed Subagent's Remote that does not
-/// answer, or a deletion or stop owed one, waits before it is tried again;
-/// and how long a followed stream may say nothing before it is held as not
-/// answering.
+/// answer is first waited on before it is tried again, and the most that
+/// wait doubles to; how often a deletion or stop owed one is asked again;
+/// how long a followed stream may say nothing before it is held as not
+/// answering; and how long what was heard of a Subagent may wait to be
+/// recorded.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RemoteSubagentTimings {
     pub(crate) attempts: u32,
     pub(crate) attempt_interval: Duration,
     pub(crate) retry: Duration,
+    pub(crate) retry_max: Duration,
     pub(crate) silence_limit: Duration,
+    pub(crate) write_delay: Duration,
 }
 
 /// The brokered Subagents this Server drives on Remotes: which are followed
@@ -69,39 +96,71 @@ pub(crate) struct RemoteSubagentTimings {
 pub(crate) struct RemoteSubagents {
     repository: StorageRepository,
     timings: RemoteSubagentTimings,
-    followed: Arc<Mutex<HashSet<SessionId>>>,
+    /// The task following each Subagent followed now.
+    followers: Arc<Mutex<HashMap<SessionId, JoinHandle<()>>>>,
     /// The Subagents owed a deletion on their Remotes, by their Sessions.
     orphans: Arc<Mutex<HashMap<SessionId, RemoteSubagentRow>>>,
-    /// Held across each write, so what is recorded of a Subagent lands in
-    /// the order it was learned.
-    writes: Arc<tokio::sync::Mutex<()>>,
+    /// Where each change to what is held of a Subagent is told the writer.
+    writes: mpsc::UnboundedSender<Written>,
+    /// What the writer reads them from, until it begins.
+    unwritten: Arc<Mutex<Option<mpsc::UnboundedReceiver<Written>>>>,
+    /// Whether the Subagents recorded before this Server started have been
+    /// taken up.
+    taken_up: watch::Sender<bool>,
+    /// Whether the deletions and stops owed are being asked now.
+    asking_owed: Arc<AtomicBool>,
+    /// Whether this Server is stopping, which ends every follower and
+    /// begins none.
+    stopping: watch::Sender<bool>,
 }
 
 impl RemoteSubagents {
     pub(crate) fn new(repository: StorageRepository, timings: RemoteSubagentTimings) -> Self {
+        let (writes, unwritten) = mpsc::unbounded_channel();
         Self {
             repository,
             timings,
-            followed: Arc::default(),
+            followers: Arc::default(),
             orphans: Arc::default(),
-            writes: Arc::default(),
+            writes,
+            unwritten: Arc::new(Mutex::new(Some(unwritten))),
+            taken_up: watch::channel(false).0,
+            asking_owed: Arc::default(),
+            stopping: watch::channel(false).0,
         }
     }
 
-    async fn record(&self, row: RemoteSubagentRow) {
-        let _write = self.writes.lock().await;
-        if let Err(error) = self.repository.record_remote_subagent(row).await {
-            tracing::warn!("a remote brokered subagent could not be recorded: {error}");
-        }
+    /// Tells the writer that what is held of `subagent` changed, to be
+    /// recorded as `persist` says.
+    fn write(&self, subagent: SessionId, persist: Persist) {
+        let _ = self.writes.send((subagent, persist));
     }
 
-    async fn forget(&self, session_id: SessionId) {
-        let _write = self.writes.lock().await;
-        if let Err(error) = self.repository.forget_remote_subagent(session_id).await {
-            tracing::warn!("a remote brokered subagent could not be forgotten: {error}");
+    fn orphans(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, RemoteSubagentRow>> {
+        self.orphans
+            .lock()
+            .expect("remote orphans lock is not poisoned")
+    }
+
+    fn followers(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, JoinHandle<()>>> {
+        self.followers
+            .lock()
+            .expect("followed remote subagents lock is not poisoned")
+    }
+
+    /// Stops following each of `subagents`.
+    fn stop_following(&self, subagents: &[SessionId]) {
+        let mut followers = self.followers();
+        for subagent in subagents {
+            if let Some(follower) = followers.remove(subagent) {
+                follower.abort();
+            }
         }
     }
 }
+
+/// A Subagent whose record changed, and how soon it is to be written.
+type Written = (SessionId, Persist);
 
 /// What spawning a brokered Subagent on a Remote came to, refused.
 #[derive(Debug)]
@@ -156,19 +215,32 @@ pub(crate) enum RemoteStopOutcome {
 impl SessionOperations {
     /// Takes up the brokered Subagents this Server's Sessions spawned on
     /// Remotes before it started, and drives them from here until
-    /// `shutdown`: following each wanted followed, asking each Remote owed a
-    /// deletion or a stop again each retry interval, and letting go of each
-    /// whose Pairing ends.
+    /// `shutdown`: recording what is held of each, following each wanted
+    /// followed, asking each Remote owed a deletion or a stop again each
+    /// retry interval, and letting go of each whose Pairing ends. Each
+    /// follower stops as `shutdown` does.
     pub(crate) fn drive_remote_subagents(&self, mut shutdown: watch::Receiver<bool>) {
         let (notices, mut wanted) = mpsc::unbounded_channel();
         self.sessions.announce_remote_follows_to(notices);
+        let unwritten = self
+            .remote_subagents
+            .unwritten
+            .lock()
+            .expect("remote subagent writer lock is not poisoned")
+            .take();
+        if let Some(unwritten) = unwritten {
+            tokio::spawn(
+                self.clone()
+                    .write_remote_subagents(unwritten, shutdown.clone()),
+            );
+        }
         let operations = self.clone();
         tokio::spawn(async move {
             operations.take_up_recorded_remote_subagents().await;
             let mut pairings = operations.remotes.pairing_changes();
             let mut retry = tokio::time::interval(operations.remote_subagents.timings.retry);
             retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            operations.reconcile_remote_pairings().await;
+            operations.reconcile_remote_pairings();
             loop {
                 tokio::select! {
                     biased;
@@ -178,35 +250,145 @@ impl SessionOperations {
                         if changed.is_err() {
                             break;
                         }
-                        operations.reconcile_remote_pairings().await;
+                        operations.reconcile_remote_pairings();
                     }
-                    _ = retry.tick() => operations.ask_owed_remotes().await,
+                    _ = retry.tick() => operations.ask_owed_remotes(),
                 }
             }
+            operations.remote_subagents.stopping.send_replace(true);
+            let followed = operations
+                .remote_subagents
+                .followers()
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
+            operations.remote_subagents.stop_following(&followed);
         });
     }
 
-    /// Takes up the brokered Subagents recorded before this Server started:
-    /// each still standing linked to its parent again, and each owed a
-    /// deletion on its Remote held to ask again.
+    /// Records each Subagent told changed as the store — or, for one owed a
+    /// deletion, the orphans held here — holds it when it is written, and
+    /// forgets one held by neither: at once where told so, and otherwise
+    /// once the write delay has passed since the first change unwritten.
+    /// Writes every one still unwritten as `shutdown` comes.
+    async fn write_remote_subagents(
+        self,
+        mut told: mpsc::UnboundedReceiver<Written>,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let mut unwritten = HashSet::new();
+        let mut due: Option<tokio::time::Instant> = None;
+        loop {
+            let deadline = async {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    while let Ok((subagent, _)) = told.try_recv() {
+                        unwritten.insert(subagent);
+                    }
+                    self.write_unwritten(&mut unwritten).await;
+                    return;
+                }
+                next = told.recv() => {
+                    let Some((subagent, persist)) = next else {
+                        self.write_unwritten(&mut unwritten).await;
+                        return;
+                    };
+                    unwritten.insert(subagent);
+                    if persist == Persist::Now {
+                        self.write_unwritten(&mut unwritten).await;
+                        due = None;
+                    } else if due.is_none() {
+                        due = Some(
+                            tokio::time::Instant::now()
+                                + self.remote_subagents.timings.write_delay,
+                        );
+                    }
+                }
+                () = deadline => {
+                    self.write_unwritten(&mut unwritten).await;
+                    due = None;
+                }
+            }
+        }
+    }
+
+    /// Writes each of `unwritten` as it is held now.
+    async fn write_unwritten(&self, unwritten: &mut HashSet<SessionId>) {
+        let repository = &self.remote_subagents.repository;
+        for subagent in unwritten.drain() {
+            let held = self
+                .sessions
+                .remote_link_row(subagent)
+                .or_else(|| self.remote_subagents.orphans().get(&subagent).cloned());
+            let written = match held {
+                Some(row) => repository.record_remote_subagent(row).await,
+                None => repository.forget_remote_subagent(subagent).await,
+            };
+            if let Err(error) = written {
+                tracing::warn!(
+                    session_id = %subagent,
+                    "a remote brokered subagent could not be recorded: {error}"
+                );
+            }
+        }
+    }
+
+    /// Takes up the brokered Subagents recorded before this Server started,
+    /// as [`crate::sessions::SessionStore::take_up_remote_subagents`] does,
+    /// following each wanted followed and asking the Remote of each whose
+    /// stretch the restart failed, once, to stop it; then lets the Broker's
+    /// Tools reach them.
     async fn take_up_recorded_remote_subagents(&self) {
         let driven = &self.remote_subagents;
         match driven.repository.remote_subagents().await {
             Ok(rows) => {
-                let (orphans, rerecorded) = self.sessions.take_up_remote_subagents(rows);
-                for row in rerecorded {
-                    driven.record(row).await;
-                }
+                let taken = self.sessions.take_up_remote_subagents(rows);
                 driven
-                    .orphans
-                    .lock()
-                    .expect("remote orphans lock is not poisoned")
-                    .extend(orphans.into_iter().map(|row| (row.session_id, row)));
+                    .orphans()
+                    .extend(taken.orphans.into_iter().map(|row| (row.session_id, row)));
+                for subagent in taken.rerecorded {
+                    driven.write(subagent, Persist::Now);
+                }
+                for subagent in taken.to_follow {
+                    self.follow_remote_subagent(subagent);
+                }
+                for target in taken.to_stop {
+                    let operations = self.clone();
+                    tokio::spawn(async move {
+                        let _ = operations.interrupt_on_remote(&target).await;
+                    });
+                }
             }
             Err(error) => {
                 tracing::warn!("the remote brokered subagents recorded could not be read: {error}");
             }
         }
+        driven.taken_up.send_replace(true);
+    }
+
+    /// Waits until the brokered Subagents recorded before this Server
+    /// started are taken up again, so none reads as unknown meanwhile.
+    pub(crate) async fn remote_subagents_taken_up(&self) {
+        let mut taken_up = self.remote_subagents.taken_up.subscribe();
+        let _ = taken_up.wait_for(|taken_up| *taken_up).await;
+    }
+
+    /// The remote brokered Subagent `subagent`, where the Agent of `caller`
+    /// may reach it, once those recorded before this Server started are
+    /// taken up; `None` where it names none.
+    pub(crate) async fn remote_subagent(
+        &self,
+        caller: SessionId,
+        subagent: SessionId,
+    ) -> Option<Result<RemoteTarget, BrokeredReadError>> {
+        self.remote_subagents_taken_up().await;
+        self.sessions.remote_subagent(caller, subagent)
     }
 
     /// Spawns a brokered Subagent for the Agent of `caller` on the Remote
@@ -233,6 +415,18 @@ impl SessionOperations {
                 BrokeredSpawnError::Storage(error) => RemoteSpawnRefusal::Storage(error),
             })?;
         let session_id = SessionId::new();
+        let orphan = RemoteSubagentRow {
+            session_id,
+            parent_session_id: caller,
+            remote_name: origin.to_owned(),
+            fingerprint: paired.remote.fingerprint.clone(),
+            spawn_order: 0,
+            cached_meta_json: "{}".to_owned(),
+            last_seq: 0,
+            pending_delete: true,
+            pending_stop: false,
+            created_at: SessionTimestamp::now(),
+        };
         let provider = ask.selection.provider.clone();
         let request = SpawnBrokeredSubagentRequest {
             session_id,
@@ -256,98 +450,86 @@ impl SessionOperations {
         } else {
             self.remotes.clone()
         };
-        let mut attempt = 0;
-        let response = loop {
-            attempt += 1;
-            match reach
-                .ask_as_peer(
-                    origin,
-                    Method::POST,
-                    crate::protocol::BROKERED_SUBAGENTS_PATH,
-                    Some(&request),
-                )
-                .await
-                .and_then(|exchanged| exchanged.read::<SpawnBrokeredSubagentResponse>())
-            {
-                Ok(response) => break response,
-                Err(RemoteActRefusal::Refused { remote, reason, .. }) => {
-                    return Err(RemoteSpawnRefusal::Refused(said(&remote, reason)));
-                }
-                Err(RemoteActRefusal::Origin(refusal))
-                    if attempt < self.remote_subagents.timings.attempts.max(1) =>
-                {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        "a spawn on the remote {origin} went unanswered, and is asked again: \
-                         {refusal:?}"
-                    );
-                    tokio::time::sleep(self.remote_subagents.timings.attempt_interval).await;
-                }
-                Err(RemoteActRefusal::Origin(refusal)) => {
-                    // The Remote may have made it before its answer was lost,
-                    // so it is owed a deletion there.
-                    let orphan = RemoteSubagentRow {
-                        session_id,
-                        parent_session_id: caller,
-                        remote_name: origin.to_owned(),
-                        fingerprint: paired.remote.fingerprint.clone(),
-                        spawn_order: 0,
-                        cached_meta_json: "{}".to_owned(),
-                        last_seq: 0,
-                        pending_delete: true,
-                        pending_stop: false,
-                        created_at: crate::protocol::SessionTimestamp::now(),
-                    };
-                    self.owe_remote_deletion(orphan).await;
-                    return Err(RemoteSpawnRefusal::Origin(refusal));
-                }
-            }
-        };
-        let row = self
-            .sessions
-            .stand_remote_subagent(
-                caller,
-                RemoteSpawned {
-                    session_id,
-                    turn_id: response.turn_id,
-                    remote_name: origin.to_owned(),
-                    fingerprint: paired.remote.fingerprint.clone(),
-                    name: ask.name,
-                    description: ask.description,
-                    provider,
-                    workspace_path: response.workspace_path.clone(),
-                    workspace_icon: response.workspace_icon.clone(),
-                    spawner_posture: terms.spawner_posture,
-                },
+        let response = match self
+            .ask_again_while_unanswered::<SpawnBrokeredSubagentResponse>(
+                &reach,
+                origin,
+                Method::POST,
+                BROKERED_SUBAGENTS_PATH,
+                &request,
             )
-            .map_err(|error| RemoteSpawnRefusal::Storage(error.to_string()));
-        let row = match row {
-            Ok(row) => row,
-            Err(refusal) => {
-                // A Subagent no row stands for works where no one here could
-                // reach it, so it goes.
-                let orphan = RemoteSubagentRow {
-                    session_id,
-                    parent_session_id: caller,
-                    remote_name: origin.to_owned(),
-                    fingerprint: paired.remote.fingerprint.clone(),
-                    spawn_order: 0,
-                    cached_meta_json: "{}".to_owned(),
-                    last_seq: 0,
-                    pending_delete: true,
-                    pending_stop: false,
-                    created_at: crate::protocol::SessionTimestamp::now(),
-                };
-                self.owe_remote_deletion(orphan).await;
-                return Err(refusal);
+            .await
+        {
+            Ok(response) => response,
+            Err(RemoteActRefusal::Refused { remote, reason, .. }) => {
+                return Err(RemoteSpawnRefusal::Refused(said(&remote, reason)));
+            }
+            Err(RemoteActRefusal::Origin(refusal)) => {
+                // The Remote may have made it before its answer was lost,
+                // so it is owed a deletion there.
+                self.owe_remote_deletion(orphan);
+                return Err(RemoteSpawnRefusal::Origin(refusal));
             }
         };
-        self.remote_subagents.record(row).await;
+        if let Err(error) = self.sessions.stand_remote_subagent(
+            caller,
+            RemoteSpawned {
+                session_id,
+                turn_id: response.turn_id,
+                remote_name: origin.to_owned(),
+                fingerprint: paired.remote.fingerprint.clone(),
+                name: ask.name,
+                description: ask.description,
+                provider,
+                workspace_path: response.workspace_path.clone(),
+                workspace_icon: response.workspace_icon.clone(),
+                spawner_posture: terms.spawner_posture,
+            },
+        ) {
+            // A Subagent no row stands for works where no one here could
+            // reach it, so it goes.
+            self.owe_remote_deletion(orphan);
+            return Err(RemoteSpawnRefusal::Storage(error.to_string()));
+        }
+        self.remote_subagents.write(session_id, Persist::Now);
         self.follow_remote_subagent(session_id);
         Ok(RemoteSpawnAnswer {
             session_id,
             response,
         })
+    }
+
+    /// What the Remote `name` answers `method` of `path` with `body`,
+    /// decoded as `T`, asked again — after the attempt interval, up to the
+    /// attempts allowed — while it does not answer, since what is asked
+    /// names itself and is done there once however often it is asked.
+    async fn ask_again_while_unanswered<T: DeserializeOwned>(
+        &self,
+        reach: &RemoteReach,
+        name: &str,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, RemoteActRefusal> {
+        let timings = self.remote_subagents.timings;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match reach
+                .ask_as_peer(name, method.clone(), path, Some(body))
+                .await
+                .and_then(|exchanged| exchanged.read::<T>())
+            {
+                Err(RemoteActRefusal::Origin(refusal)) if attempt < timings.attempts.max(1) => {
+                    tracing::debug!(
+                        "{method} {path} on the remote {name} went unanswered, and is asked \
+                         again: {refusal:?}"
+                    );
+                    tokio::time::sleep(timings.attempt_interval).await;
+                }
+                answered => return answered,
+            }
+        }
     }
 
     /// How the remote brokered Subagent `subagent` stands, for the Agent of
@@ -359,7 +541,7 @@ impl SessionOperations {
         caller: SessionId,
         subagent: SessionId,
     ) -> Option<Result<RemoteSubagentReading, BrokeredReadError>> {
-        let target = match self.sessions.remote_subagent(caller, subagent)? {
+        let target = match self.remote_subagent(caller, subagent).await? {
             Ok(target) => target,
             Err(error) => return Some(Err(error)),
         };
@@ -369,20 +551,20 @@ impl SessionOperations {
             .sessions
             .remote_subagent_reading(subagent)
             .is_some_and(|reading| reading.unanswered);
-        let path =
-            crate::protocol::BROKERED_READING_PATH.replace("{session_id}", &subagent.to_string());
+        let path = BROKERED_READING_PATH.replace("{session_id}", &subagent.to_string());
         if !unanswered
             && let Ok(read) = self
                 .remotes
                 .get::<BrokeredSubagentReading>(&target.remote_name, &path)
                 .await
+            && let Some(persist) = self.sessions.take_up_remote_reading(subagent, read)
         {
-            self.sessions.take_up_remote_reading(subagent, read);
+            self.remote_subagents.write(subagent, persist);
         }
         self.sessions.remote_subagent_reading(subagent).map(Ok)
     }
 
-    /// Sends the remote brokered Subagent `subagent` more work for the Agent
+    /// Sends the remote brokered Subagent `target` more work for the Agent
     /// of `caller`, as `delivery` says it is to reach it: the Delegation
     /// named here first, so one whose answer was lost is asked again as
     /// itself and delivered once. What the Remote answers stands a row for a
@@ -411,51 +593,35 @@ impl SessionOperations {
             delivery,
             spawner_posture: spawner_posture.clone(),
         };
-        let path = crate::protocol::BROKERED_DELEGATIONS_PATH
-            .replace("{session_id}", &subagent.to_string());
-        let mut attempt = 0;
-        let answer = loop {
-            attempt += 1;
-            match self
-                .remotes
-                .ask_as_peer(&target.remote_name, Method::POST, &path, Some(&request))
-                .await
-                .and_then(|exchanged| exchanged.read::<SendBrokeredDelegationResponse>())
-            {
-                Ok(answer) => break answer,
-                Err(RemoteActRefusal::Refused { remote, reason, .. }) => {
-                    return Err(RemoteSendRefusal::Refused(said(&remote, reason)));
+        let path = BROKERED_DELEGATIONS_PATH.replace("{session_id}", &subagent.to_string());
+        let answer = self
+            .ask_again_while_unanswered::<SendBrokeredDelegationResponse>(
+                &self.remotes,
+                &target.remote_name,
+                Method::POST,
+                &path,
+                &request,
+            )
+            .await
+            .map_err(|refusal| match refusal {
+                RemoteActRefusal::Refused { remote, reason, .. } => {
+                    RemoteSendRefusal::Refused(said(&remote, reason))
                 }
-                Err(RemoteActRefusal::Origin(refusal))
-                    if attempt < self.remote_subagents.timings.attempts.max(1) =>
-                {
-                    tracing::debug!(
-                        session_id = %subagent,
-                        "a delegation to a remote subagent went unanswered, and is asked again: \
-                         {refusal:?}"
-                    );
-                    tokio::time::sleep(self.remote_subagents.timings.attempt_interval).await;
-                }
-                Err(RemoteActRefusal::Origin(refusal)) => {
-                    return Err(RemoteSendRefusal::Origin(refusal));
-                }
-            }
-        };
-        if let Some(row) = self.sessions.remote_posture_told(subagent, spawner_posture) {
-            self.remote_subagents.record(row).await;
+                RemoteActRefusal::Origin(refusal) => RemoteSendRefusal::Origin(refusal),
+            })?;
+        if let Some(persist) = self.sessions.remote_posture_told(subagent, spawner_posture) {
+            self.remote_subagents.write(subagent, persist);
         }
         match (answer.delivered, answer.turn_id) {
             (BrokeredDelegationOutcome::Resumed, Some(turn_id)) => {
-                match self
-                    .sessions
-                    .open_remote_resume(caller, subagent, turn_id, description)
+                if let Err(error) =
+                    self.sessions
+                        .open_remote_resume(caller, subagent, turn_id, description)
                 {
-                    Ok(Some(row)) => self.remote_subagents.record(row).await,
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(
+                    tracing::warn!(
                         session_id = %subagent,
                         "a remote subagent's resumed stretch stands no row here: {error}"
-                    ),
+                    );
                 }
             }
             (BrokeredDelegationOutcome::Queued, _) => {
@@ -464,6 +630,7 @@ impl SessionOperations {
             }
             _ => self.sessions.remote_delegated(caller, subagent),
         }
+        self.remote_subagents.write(subagent, Persist::Now);
         self.follow_remote_subagent(subagent);
         Ok(answer.delivered)
     }
@@ -485,68 +652,60 @@ impl SessionOperations {
     }
 
     /// Stops every remote brokered Subagent beneath `session_id`, which an
-    /// interrupt of it stops: each Remote is asked at once, and one that
-    /// cannot be asked has the Subagent's open rows settle as interrupted
-    /// here and is owed the stop until it answers. Answers whether any was.
-    pub(crate) async fn interrupt_remote_beneath(&self, session_id: SessionId) -> bool {
-        let stops = self.sessions.interrupt_remote_beneath(session_id);
-        let any = !stops.is_empty();
-        for stop in stops {
-            let target = RemoteTarget {
-                session_id: stop.session_id,
-                parent: session_id,
-                remote_name: stop.remote_name,
-                fingerprint: stop.fingerprint,
-            };
-            // A Remote that answered stops it, and reports the stretch it
-            // stopped, which tells no one; one that did not is owed the stop.
-            if let Err(RemoteActRefusal::Origin(refusal)) = self.interrupt_on_remote(&target).await
-            {
-                tracing::debug!(
-                    session_id = %target.session_id,
-                    "a remote subagent an interrupt stopped is owed the stop: {refusal:?}"
-                );
-                if let Some(row) = self.sessions.remote_stop_owed(target.session_id) {
-                    self.remote_subagents.record(row).await;
-                }
-                self.follow_remote_subagent(target.session_id);
-            }
+    /// interrupt of it stops: each is let go of here at once, its open rows
+    /// settling as interrupted, and its Remote is asked to stop it beside
+    /// this, each at once; one that cannot be asked is owed the stop until
+    /// it answers. Answers whether any was.
+    pub(crate) fn interrupt_remote_beneath(&self, session_id: SessionId) -> bool {
+        let stopped = self.sessions.interrupt_remote_beneath(session_id);
+        if stopped.is_empty() {
+            return false;
         }
-        any
+        for target in &stopped {
+            self.remote_subagents.write(target.session_id, Persist::Now);
+        }
+        let operations = self.clone();
+        tokio::spawn(async move {
+            join_all(stopped.iter().map(|target| operations.stop_or_owe(target))).await;
+        });
+        true
+    }
+
+    /// Asks the Remote of `target` to stop it; one that cannot be asked is
+    /// owed the stop, and followed so it is told once it answers.
+    async fn stop_or_owe(&self, target: &RemoteTarget) {
+        if let Err(RemoteActRefusal::Origin(refusal)) = self.interrupt_on_remote(target).await {
+            tracing::debug!(
+                session_id = %target.session_id,
+                "a remote subagent an interrupt stopped is owed the stop: {refusal:?}"
+            );
+            if let Some(persist) = self.sessions.remote_stop_owed(target.session_id) {
+                self.remote_subagents.write(target.session_id, persist);
+            }
+            self.follow_remote_subagent(target.session_id);
+        }
     }
 
     /// Deletes on its Remote each brokered Subagent a deletion here took
-    /// with it; one whose Remote does not answer is owed the deletion until
-    /// it does.
+    /// with it, following it no more; one whose Remote does not answer is
+    /// owed the deletion until it does.
     pub(crate) async fn delete_remote_subagents(&self, deletions: RemoteDeletions) {
-        for row in deletions {
-            if !self.delete_on_remote(&row).await {
-                self.owe_remote_deletion(row).await;
-            } else {
-                self.remote_subagents.forget(row.session_id).await;
-            }
+        let deleted = deletions
+            .iter()
+            .map(|row| row.session_id)
+            .collect::<Vec<_>>();
+        self.remote_subagents.stop_following(&deleted);
+        for row in &deletions {
+            self.owe_remote_deletion(row.clone());
         }
+        join_all(deletions.iter().map(|row| self.delete_owed(row))).await;
     }
 
-    /// Asks the Remote of `target` to stop it.
-    async fn interrupt_on_remote(&self, target: &RemoteTarget) -> Result<(), RemoteActRefusal> {
-        let path = format!("/v1/sessions/{}/interrupt", target.session_id);
-        self.remotes
-            .ask_as_peer(
-                &target.remote_name,
-                Method::POST,
-                &path,
-                None::<&serde_json::Value>,
-            )
-            .await
-            .map(|_| ())
-    }
-
-    /// Asks the Remote of `row` to delete its Subagent, answering whether it
-    /// holds it no longer.
-    async fn delete_on_remote(&self, row: &RemoteSubagentRow) -> bool {
-        let path = format!("/v1/sessions/{}", row.session_id);
-        match self
+    /// Asks the Remote of `row` to delete its Subagent, letting go of the
+    /// deletion owed once it holds it no longer.
+    async fn delete_owed(&self, row: &RemoteSubagentRow) {
+        let path = format!("{SESSIONS_PATH}/{}", row.session_id);
+        let deleted = match self
             .remotes
             .ask_as_peer(
                 &row.remote_name,
@@ -558,81 +717,106 @@ impl SessionOperations {
         {
             Ok(_) => true,
             Err(refusal) => refusal.is_session_not_found(),
+        };
+        if deleted {
+            self.remote_subagents.orphans().remove(&row.session_id);
+            self.remote_subagents.write(row.session_id, Persist::Now);
         }
+    }
+
+    /// Asks the Remote of `target` to stop it.
+    async fn interrupt_on_remote(&self, target: &RemoteTarget) -> Result<(), RemoteActRefusal> {
+        let path = format!("{SESSIONS_PATH}/{}/interrupt", target.session_id);
+        self.remotes
+            .ask_as_peer(
+                &target.remote_name,
+                Method::POST,
+                &path,
+                None::<&serde_json::Value>,
+            )
+            .await
+            .map(|_| ())
     }
 
     /// Records `row` as owed a deletion on its Remote, and holds it to ask
     /// again.
-    async fn owe_remote_deletion(&self, mut row: RemoteSubagentRow) {
+    fn owe_remote_deletion(&self, mut row: RemoteSubagentRow) {
         row.pending_delete = true;
-        self.remote_subagents
-            .orphans
-            .lock()
-            .expect("remote orphans lock is not poisoned")
-            .insert(row.session_id, row.clone());
-        self.remote_subagents.record(row).await;
+        let session_id = row.session_id;
+        self.remote_subagents.orphans().insert(session_id, row);
+        self.remote_subagents.write(session_id, Persist::Now);
     }
 
-    /// Asks again each Remote owed a deletion or a stop.
-    async fn ask_owed_remotes(&self) {
-        let orphans = self
+    /// Asks again, beside whatever else goes on, each Remote owed a deletion
+    /// or a stop, every one at once — unless the last asking still goes on.
+    fn ask_owed_remotes(&self) {
+        if self
             .remote_subagents
-            .orphans
-            .lock()
-            .expect("remote orphans lock is not poisoned")
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        for row in orphans {
-            if self.delete_on_remote(&row).await {
-                self.remote_subagents
-                    .orphans
-                    .lock()
-                    .expect("remote orphans lock is not poisoned")
-                    .remove(&row.session_id);
-                self.remote_subagents.forget(row.session_id).await;
-            }
+            .asking_owed
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
         }
-        for stop in self.sessions.remote_stops_owed() {
-            let target = RemoteTarget {
-                session_id: stop.session_id,
-                parent: stop.session_id,
-                remote_name: stop.remote_name,
-                fingerprint: stop.fingerprint,
-            };
-            let stopped = match self.interrupt_on_remote(&target).await {
-                Ok(()) => true,
-                Err(refusal) => !matches!(refusal, RemoteActRefusal::Origin(_)),
-            };
-            if stopped && let Some(row) = self.sessions.remote_stop_delivered(target.session_id) {
-                self.remote_subagents.record(row).await;
-            }
+        let operations = self.clone();
+        tokio::spawn(async move {
+            let orphans = operations
+                .remote_subagents
+                .orphans()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            let stops = operations.sessions.remote_stops_owed();
+            tokio::join!(
+                join_all(orphans.iter().map(|row| operations.delete_owed(row))),
+                join_all(
+                    stops
+                        .iter()
+                        .map(|target| operations.deliver_owed_stop(target))
+                ),
+            );
+            operations
+                .remote_subagents
+                .asking_owed
+                .store(false, Ordering::Release);
+        });
+    }
+
+    /// Carries the stop owed the Remote of `target` there, letting go of it
+    /// once the Remote has answered it, whatever it answered.
+    async fn deliver_owed_stop(&self, target: &RemoteTarget) {
+        if !self.sessions.remote_stop_is_owed(target.session_id) {
+            return;
+        }
+        let answered = !matches!(
+            self.interrupt_on_remote(target).await,
+            Err(RemoteActRefusal::Origin(_))
+        );
+        if answered && let Some(persist) = self.sessions.remote_stop_delivered(target.session_id) {
+            self.remote_subagents.write(target.session_id, persist);
         }
     }
 
     /// Lets go of every remote brokered Subagent, and every deletion owed
     /// one, whose Remote is paired no longer by the key it was spawned under:
-    /// its open rows settle as failed, reported so to the Agents owed them.
-    /// One whose Remote was renamed is driven under its new name.
-    async fn reconcile_remote_pairings(&self) {
+    /// each ends as its Pairing did. One whose Remote was renamed is driven
+    /// under its new name.
+    fn reconcile_remote_pairings(&self) {
         let paired = self.remotes.paired_by_fingerprint();
         let mut ended = Vec::new();
         for target in self.sessions.remote_targets() {
             match paired.get(&target.fingerprint) {
                 Some(name) if *name == target.remote_name => {}
-                Some(name) => self.sessions.remote_renamed(&target.fingerprint, name),
+                Some(name) => {
+                    for renamed in self.sessions.remote_renamed(&target.fingerprint, name) {
+                        self.remote_subagents.write(renamed, Persist::Later);
+                    }
+                }
                 None => ended.push(target.session_id),
             }
         }
-        for session_id in self.sessions.remote_pairings_ended(&ended) {
-            self.remote_subagents.forget(session_id).await;
-        }
-        let gone = {
-            let mut orphans = self
-                .remote_subagents
-                .orphans
-                .lock()
-                .expect("remote orphans lock is not poisoned");
+        self.end_remote_subagents(&ended, RemoteEnding::PairingEnded);
+        let forgotten = {
+            let mut orphans = self.remote_subagents.orphans();
             let gone = orphans
                 .values()
                 .filter(|row| !paired.contains_key(&row.fingerprint))
@@ -648,59 +832,90 @@ impl SessionOperations {
             }
             gone
         };
-        for session_id in gone {
-            self.remote_subagents.forget(session_id).await;
+        for session_id in forgotten {
+            self.remote_subagents.write(session_id, Persist::Now);
+        }
+    }
+
+    /// Ends each of `ended` here for `ending`, following none of them more.
+    fn end_remote_subagents(&self, ended: &[SessionId], ending: RemoteEnding) {
+        if ended.is_empty() {
+            return;
+        }
+        self.remote_subagents.stop_following(ended);
+        for session_id in self.sessions.end_remote_subagents(ended, ending) {
+            self.remote_subagents.write(session_id, Persist::Now);
         }
     }
 
     /// Follows the remote brokered Subagent `subagent` on its Remote's
     /// stream, unless it is followed already.
     pub(crate) fn follow_remote_subagent(&self, subagent: SessionId) {
+        let mut followers = self.remote_subagents.followers();
+        if *self.remote_subagents.stopping.borrow() {
+            return;
+        }
+        if followers
+            .get(&subagent)
+            .is_some_and(|follower| !follower.is_finished())
         {
-            let mut followed = self
-                .remote_subagents
-                .followed
-                .lock()
-                .expect("followed remote subagents lock is not poisoned");
-            if !followed.insert(subagent) {
-                return;
-            }
+            return;
         }
         let operations = self.clone();
-        tokio::spawn(async move { operations.keep_following(subagent).await });
+        let mut stopping = self.remote_subagents.stopping.subscribe();
+        // Held until the task is listed, so it lists itself gone only after.
+        followers.insert(
+            subagent,
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = operations.keep_following(subagent) => {}
+                    _ = stopping.wait_for(|stopping| *stopping) => {}
+                }
+            }),
+        );
     }
 
-    /// Follows `subagent` for as long as it is wanted followed and held.
+    /// Follows `subagent` for as long as it is wanted followed and held,
+    /// opening its stream again once it ends: at once after one that was
+    /// heard, and otherwise after a wait doubling from the retry interval up
+    /// to its cap. A Remote refusing this Server's key, or holding the
+    /// Subagent no longer, ends it here.
     async fn keep_following(&self, subagent: SessionId) {
+        let timings = self.remote_subagents.timings;
+        let mut wait = timings.retry;
         loop {
-            let wanted = self.sessions.remote_follow_wanted(subagent);
-            if wanted != Some(true) {
-                let mut followed = self
-                    .remote_subagents
-                    .followed
-                    .lock()
-                    .expect("followed remote subagents lock is not poisoned");
+            if self.sessions.remote_follow_wanted(subagent) != Some(true) {
+                let mut followers = self.remote_subagents.followers();
                 // Asked again under the lock a follow is begun under, so
                 // nothing wanting it followed meanwhile is lost.
                 if self.sessions.remote_follow_wanted(subagent) != Some(true) {
-                    followed.remove(&subagent);
+                    followers.remove(&subagent);
                     return;
                 }
                 continue;
             }
-            let Some(target) = self
-                .sessions
-                .remote_targets()
-                .into_iter()
-                .find(|target| target.session_id == subagent)
-            else {
+            let Some(target) = self.sessions.remote_target(subagent) else {
                 continue;
             };
             match self.follow_once(&target).await {
+                Followed::Heard => wait = timings.retry,
                 Followed::Ended => {}
                 Followed::Unanswered => {
                     self.sessions.remote_unanswered(subagent);
-                    tokio::time::sleep(self.remote_subagents.timings.retry).await;
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2).min(timings.retry_max);
+                }
+                Followed::Gone(ending) => {
+                    self.remote_subagents.followers().remove(&subagent);
+                    if let Some(gone) = self.sessions.remote_target(subagent) {
+                        for session_id in self
+                            .sessions
+                            .end_remote_subagents(&[gone.session_id], ending)
+                        {
+                            self.remote_subagents.write(session_id, Persist::Now);
+                        }
+                    }
+                    return;
                 }
             }
         }
@@ -710,8 +925,12 @@ impl SessionOperations {
     /// ends, its Remote stops answering, or it is wanted followed no longer.
     async fn follow_once(&self, target: &RemoteTarget) -> Followed {
         let subagent = target.session_id;
-        let after = self.sessions.remote_last_seq(subagent).unwrap_or_default();
-        let path = format!("/v1/sessions/{subagent}/brokered-events?after_seq={after}");
+        let path = brokered_events_path(
+            subagent,
+            BrokeredEventsQuery {
+                after_seq: self.sessions.remote_last_seq(subagent),
+            },
+        );
         let mut events = match self
             .remotes
             .events(
@@ -722,6 +941,12 @@ impl SessionOperations {
             .await
         {
             Ok(events) => events,
+            Err(OriginRefusal::Silent(silent)) if silent.is_revoked() => {
+                return Followed::Gone(RemoteEnding::PairingEnded);
+            }
+            Err(OriginRefusal::Silent(silent)) if silent.holds_no_such_session() => {
+                return Followed::Gone(RemoteEnding::Gone);
+            }
             Err(_) => return Followed::Unanswered,
         };
         let mut parent = self
@@ -729,22 +954,26 @@ impl SessionOperations {
             .subscribe(target.parent)
             .map(|feed| feed.updates);
         let mut changes = self.sessions.remote_subagent_changes();
+        let mut posture = self.sessions.remote_posture(subagent).map(|(now, _)| now);
+        let mut heard = false;
         loop {
             tokio::select! {
                 event = events.next() => {
                     let Some(Ok(event)) = event else {
-                        return Followed::Unanswered;
+                        return if heard { Followed::Heard } else { Followed::Unanswered };
                     };
-                    let row = match event.event.as_str() {
+                    let persist = match event.event.as_str() {
                         BROKERED_SUBAGENT_SNAPSHOT_EVENT => {
                             let Ok(snapshot) =
                                 serde_json::from_str::<BrokeredSubagentSnapshotEvent>(&event.data)
                             else {
                                 return Followed::Unanswered;
                             };
-                            let row = self.sessions.take_up_remote_snapshot(subagent, snapshot);
+                            heard = true;
+                            let persist =
+                                self.sessions.take_up_remote_snapshot(subagent, snapshot);
                             self.tell_owed(target).await;
-                            row
+                            persist
                         }
                         BROKERED_SUBAGENT_EVENT => {
                             let Ok(event) =
@@ -757,20 +986,28 @@ impl SessionOperations {
                         }
                         _ => continue,
                     };
-                    match row {
-                        Some(row) => self.remote_subagents.record(row).await,
+                    match persist {
+                        Some(persist) => self.remote_subagents.write(subagent, persist),
                         // Its Remote deleted it, or its link was let go of.
-                        None => {
-                            self.remote_subagents.forget(subagent).await;
+                        None if self.sessions.remote_target(subagent).is_none() => {
+                            self.remote_subagents.write(subagent, Persist::Now);
                             return Followed::Ended;
                         }
+                        None => {}
                     }
                 }
                 changed = next_change(&mut parent) => {
-                    if changed {
-                        self.tell_posture(target).await;
-                    } else {
+                    if !changed {
                         parent = None;
+                        continue;
+                    }
+                    // The posture it inherits is told its Remote as it
+                    // changes, and once again on the next reconnect where
+                    // telling it failed.
+                    let now = self.sessions.remote_posture(subagent).map(|(now, _)| now);
+                    if now != posture {
+                        posture = now;
+                        self.tell_posture(target).await;
                     }
                 }
                 changed = changes.changed() => {
@@ -788,31 +1025,21 @@ impl SessionOperations {
     /// Tells `target`'s Remote, now it answers, what it is owed: a stop, and
     /// the posture it inherits where it was told another.
     async fn tell_owed(&self, target: &RemoteTarget) {
-        if self
-            .sessions
-            .remote_stops_owed()
-            .iter()
-            .any(|stop| stop.session_id == target.session_id)
-        {
-            let stopped = match self.interrupt_on_remote(target).await {
-                Ok(()) => true,
-                Err(refusal) => !matches!(refusal, RemoteActRefusal::Origin(_)),
-            };
-            if stopped && let Some(row) = self.sessions.remote_stop_delivered(target.session_id) {
-                self.remote_subagents.record(row).await;
-            }
-        }
+        self.deliver_owed_stop(target).await;
         self.tell_posture(target).await;
     }
 
     /// Tells `target`'s Remote the Approval Posture it inherits now, where
     /// it was last told another (ADR-0036).
     async fn tell_posture(&self, target: &RemoteTarget) {
-        let Some(posture) = self.sessions.remote_posture_owed(target.session_id) else {
+        let Some((posture, told)) = self.sessions.remote_posture(target.session_id) else {
             return;
         };
-        let path = crate::protocol::REMOTE_PARENT_POSTURE_PATH
-            .replace("{session_id}", &target.session_id.to_string());
+        if posture == told {
+            return;
+        }
+        let path =
+            REMOTE_PARENT_POSTURE_PATH.replace("{session_id}", &target.session_id.to_string());
         let told = self
             .remotes
             .ask_as_peer(
@@ -825,21 +1052,35 @@ impl SessionOperations {
             )
             .await;
         if told.is_ok()
-            && let Some(row) = self
+            && let Some(persist) = self
                 .sessions
                 .remote_posture_told(target.session_id, posture)
         {
-            self.remote_subagents.record(row).await;
+            self.remote_subagents.write(target.session_id, persist);
         }
     }
 }
 
 /// How following a Subagent's stream once ended.
 enum Followed {
-    /// It ended, nothing more of it wanted followed, or nothing of it held.
+    /// It ended having been heard: its Remote answers.
+    Heard,
+    /// Nothing more of it is wanted followed, or nothing of it is held.
     Ended,
     /// Its Remote stopped answering, or never did.
     Unanswered,
+    /// Its Remote will never answer for it again.
+    Gone(RemoteEnding),
+}
+
+/// Where `subagent`'s `brokered-events` stream is opened, asking what
+/// `query` asks.
+fn brokered_events_path(subagent: SessionId, query: BrokeredEventsQuery) -> String {
+    let path = BROKERED_EVENTS_PATH.replace("{session_id}", &subagent.to_string());
+    match query.after_seq {
+        Some(after_seq) => format!("{path}?after_seq={after_seq}"),
+        None => path,
+    }
 }
 
 /// Waits for the next change of a Session followed, answering whether one

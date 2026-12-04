@@ -200,9 +200,9 @@ pub(crate) enum BrokeredReadError {
     /// Subagent, the caller itself or a Session above or beside it, or one in
     /// another tree altogether.
     NotBrokeredBeneathCaller,
-    /// It lived on a Remote whose Pairing has ended, so it is held here no
-    /// longer (ADR-0095).
-    PairingEnded,
+    /// It lived on a Remote whose Pairing has ended, or that holds it no
+    /// longer, so it is held here no longer (ADR-0095).
+    RemoteEnded,
 }
 
 impl SessionStore {

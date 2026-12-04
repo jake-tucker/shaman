@@ -960,8 +960,9 @@ impl BrokerTools {
             BrokerTool::SendToSubagent => {
                 let send = SendArguments::read(&call.arguments)?;
                 if let Some(target) = self
-                    .sessions
+                    .operations
                     .remote_subagent(call.caller.session_id(), send.id)
+                    .await
                 {
                     return self.send_to_remote_subagent(&call, send, target).await;
                 }
@@ -988,8 +989,9 @@ impl BrokerTools {
                 let subagent =
                     named_subagent(BrokerTool::StopSubagent, &call.arguments, &STOP_TAKES)?;
                 if let Some(target) = self
-                    .sessions
+                    .operations
                     .remote_subagent(call.caller.session_id(), subagent)
+                    .await
                 {
                     let target = target.map_err(|error| {
                         unreachable_refusal(BrokerTool::StopSubagent, error, subagent)
@@ -1013,7 +1015,7 @@ impl BrokerTools {
                     .await
                     .map_err(ToolRefusal)?;
                 // What it delegated to Remotes stops with it, there (ADR-0095).
-                let stopped_remotes = self.operations.interrupt_remote_beneath(subagent).await;
+                let stopped_remotes = self.operations.interrupt_remote_beneath(subagent);
                 Ok(stop_answer(
                     subagent,
                     match stop {
@@ -1121,6 +1123,9 @@ impl BrokerTools {
         let tool = BrokerTool::WaitSubagents;
         let arguments = WaitArguments::read(&call.arguments)?;
         let caller = call.caller.session_id();
+        // Subagents on Remotes recorded before this Server started are
+        // waited on once they are taken up again.
+        self.operations.remote_subagents_taken_up().await;
         let waited_on = match arguments.ids {
             Some(ids) => ids,
             None => {
@@ -1241,7 +1246,7 @@ fn remote_send_refusal(target: &RemoteTarget, refusal: RemoteSendRefusal) -> Too
             ToolRefusal::new(origins::unknown_remote(&name))
         }
         RemoteSendRefusal::Origin(OriginRefusal::Silent(silent)) => ToolRefusal::new(format!(
-            "{silent} It may or may not have reached the Subagent: once the remote `{}` answers \
+            "{silent} It may or may not have reached the subagent: once the remote `{}` answers \
              again, call read_subagent with its id, {}, to find out before sending it again.",
             target.remote_name, target.session_id
         )),
@@ -1457,9 +1462,10 @@ fn unreachable_refusal(
         BrokeredReadError::NoSuchSession => format!(
             "Shaman holds no Session `{subagent}`; pass the session_id spawn_subagent answered with."
         ),
-        BrokeredReadError::PairingEnded => format!(
-            "`{subagent}` worked on a remote whose pairing with this Shaman server has ended, so \
-             Shaman can no longer reach it; {reaches_only} it can reach."
+        BrokeredReadError::RemoteEnded => format!(
+            "`{subagent}` worked on a remote that holds it no longer, or whose pairing with this \
+             Shaman server has ended, so Shaman can no longer reach it; {reaches_only} it can \
+             reach."
         ),
         BrokeredReadError::NotBrokeredBeneathCaller => format!(
             "`{subagent}` is not a Subagent spawned with spawn_subagent by you or by a Subagent \

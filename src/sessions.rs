@@ -70,7 +70,7 @@ pub(crate) use remote_reports::{Pairing, RemoteContribution, RemoteOwing, Remote
 mod remote_sessions;
 mod remote_subagents;
 pub(crate) use remote_subagents::{
-    RemoteDeletions, RemoteSpawned, RemoteSubagentReading, RemoteTarget,
+    Persist, RemoteDeletions, RemoteEnding, RemoteSpawned, RemoteSubagentReading, RemoteTarget,
 };
 mod reports;
 pub(crate) use reports::ReportContinuation;
