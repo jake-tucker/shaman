@@ -14,6 +14,9 @@ struct KeptScene: Codable, Equatable, Sendable {
   enum Screen: Codable, Equatable, Sendable {
     /// A Session's screen, by the reference the core gave.
     case session(String)
+    /// The screen of a Session pushed from inside the tree of the Session `within` references, which it is opened
+    /// inside again.
+    case subagent(String, within: String)
     /// The new-session screen, before its first Prompt.
     case landing
   }

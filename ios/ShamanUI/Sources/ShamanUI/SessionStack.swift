@@ -48,6 +48,7 @@ final class SessionStack {
     let path = kept.map { screen -> Pushed in
       switch screen {
       case .session(let session): .session(SessionRoute(session: session))
+      case .subagent(let session, let within): .session(SessionRoute(session: session, within: within))
       case .landing: .landing(LandingRoute())
       }
     }
@@ -60,7 +61,7 @@ final class SessionStack {
   var kept: [KeptScene.Screen] {
     path.compactMap { pushed in
       switch pushed {
-      case .session(let route): .session(route.session)
+      case .session(let route): route.within.map { .subagent(route.session, within: $0) } ?? .session(route.session)
       case .landing(let route): landings[route]?.begun.map { .session($0.session) } ?? .landing
       case .work, .detail: nil
       }
@@ -255,7 +256,7 @@ final class SessionStack {
         aside.startAfresh(opened)
       }
     } else {
-      path.append(.session(SessionRoute(session: session)))
+      path.append(.session(route.pushing(session)))
     }
   }
 
@@ -304,7 +305,21 @@ final class SessionStack {
 /// A Session's screen, open or pushed over what is: each its own, so the same Session pushed twice is two screens.
 struct SessionRoute: Hashable {
   let session: String
+  /// The Session whose tree it was pushed from inside, as an entry of that tree, a row of its Turn's work or its bar's
+  /// "Review" leads to it: the first of that tree pushed, which lives on the Server heading it. None for a Session
+  /// opened from the listing.
+  var within: String?
   let push = UUID()
+
+  init(session: String, within: String? = nil) {
+    self.session = session
+    self.within = within
+  }
+
+  /// The route of the Session `session` pushed from inside this one's tree.
+  func pushing(_ session: String) -> SessionRoute {
+    SessionRoute(session: session, within: within ?? self.session)
+  }
 }
 
 /// The new-session screen, open or at rest: each its own.

@@ -634,6 +634,14 @@
       change { _ in }
     }
 
+    /// Has its screen step back to the Session it was pushed over, as the core's does where it was opened from inside
+    /// another Server's tree and that Server's Pairing ended.
+    func stepBack() {
+      changeState { state in
+        state.frame.stepsBack = true
+      }
+    }
+
     func close() {
       // A beginning refused or unanswered left is discarded, its Prompt the Landing's draft again.
       let discarded = state.withLock { state -> (String, Outcome)? in

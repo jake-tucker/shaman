@@ -1844,6 +1844,87 @@ private final class CountedSession: OpenedSession {
   }
 }
 
+@Suite @MainActor struct RemoteSubagentTests {
+  private let parent = SessionRoute(session: "workstation-key/12")
+
+  @Test func aSessionPushedFromInsideATreeIsOpenedInsideTheTreeOfTheFirstSessionOfItPushed() {
+    let stack = SessionStack(core: FakeWindow(.several))
+    stack.path = [.session(parent)]
+    stack.show("homelab-key/12.7", over: parent)
+    guard case .session(let parser) = stack.path.last else {
+      Issue.record("a Session pushed")
+      return
+    }
+    #expect(parser.session == "homelab-key/12.7")
+    #expect(parser.within == parent.session)
+    // One pushed over that, on the home lab too, is of the same tree, which the workstation heads.
+    stack.show("homelab-key/12.8", over: parser)
+    guard case .session(let beneath) = stack.path.last else {
+      Issue.record("a Session pushed")
+      return
+    }
+    #expect(beneath.within == parent.session)
+    // The bar's "Review" pushes inside the tree too.
+    stack.path = [.session(parent)]
+    #expect(!stack.review(.session(session: "homelab-key/12.7"), over: parent))
+    #expect(stack.path.last?.route?.within == parent.session)
+  }
+
+  @Test func aSessionOpenedFromTheListingIsInsideNoTree() {
+    let stack = SessionStack(core: FakeWindow(.several))
+    stack.open("workstation-key/12")
+    #expect(stack.path.first?.route?.within == nil)
+  }
+
+  @Test func theSceneKeepsWhichTreeASessionWasPushedFromInsideAndOpensItThereAgain() {
+    let core = FakeWindow(.several)
+    let stack = SessionStack(core: core)
+    stack.path = [.session(parent)]
+    stack.show("homelab-key/12.7", over: parent)
+    #expect(
+      stack.kept == [.session("workstation-key/12"), .subagent("homelab-key/12.7", within: "workstation-key/12")])
+    let kept = KeptScene(pushed: stack.kept)
+    #expect(KeptScene(stored: kept.stored) == kept)
+    let restored = SessionStack(core: core, restoring: kept.pushed)
+    #expect(restored.path.last?.route?.session == "homelab-key/12.7")
+    #expect(restored.path.last?.route?.within == "workstation-key/12")
+  }
+
+  @Test func theOutlookStaysOnTheTreesServerAsASessionOnAnotherOpensInsideIt() {
+    let core = FakeWindow(.several)
+    _ = core.openSession("workstation-key/12")
+    #expect(core.currentRemote() == "workstation")
+    _ = core.openSession("homelab-key/2", within: "workstation-key/12")
+    #expect(core.currentRemote() == "workstation", "opened inside the workstation's tree")
+    _ = core.openSession("homelab-key/2")
+    #expect(core.currentRemote() == "homelab", "opened apart from any tree")
+  }
+
+  @Test func aSessionOnAnotherServerStepsBackAsItsServersPairingEndsAndTheWindowSaysWhy() async throws {
+    let core = FakeWindow(.several)
+    let stack = SessionStack(core: core)
+    stack.path = [.session(parent)]
+    stack.show("homelab-key/2", over: parent)
+    guard let pushed = stack.path.last?.route else {
+      Issue.record("a Session pushed")
+      return
+    }
+    let model = stack.model(for: pushed)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    var notices = core.notices().makeAsyncIterator()
+    #expect(await notices.next() == .some(nil))
+    var servers = core.device.servers().makeAsyncIterator()
+    let homelab = try #require(await servers.next()?.remotes.first { $0.name == "homelab" })
+    try await core.device.removeRemote(homelab.remote)
+    for _ in 0..<300 where !model.popped {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(model.popped, "back to the Session it was pushed over")
+    #expect(await notices.next()??.words == "This phone is no longer paired with homelab, where that subagent works")
+  }
+}
+
 @Suite @MainActor struct ReviewTests {
   @Test func aBarsReviewPushesTheOneSubagentWaitingOpensTheTreeOrPresentsTheSessionsOwn() {
     let core = FakeWindow(.subagentsWait)

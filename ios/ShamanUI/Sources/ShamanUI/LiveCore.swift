@@ -135,6 +135,10 @@ final class LiveWindow: WindowCore {
     LiveOpenedSession(window.openSession(session: session))
   }
 
+  public func openSession(_ session: String, within: String) -> any OpenedSession {
+    LiveOpenedSession(window.openSessionWithin(session: session, within: within))
+  }
+
   public func landing() -> AsyncStream<Landing> {
     listened { send in window.watchLanding(listener: Forwarder(send)) }
   }

@@ -123,6 +123,13 @@ public protocol WindowCore: AnyObject, Sendable {
   /// and turns this window's Outlook toward its Origin and Workspace. Closing it cancels nothing on the Server.
   func openSession(_ session: String) -> any OpenedSession
 
+  /// Opens the Session a tree's entry, a Turn's row or a bar's "Review" names for a screen pushed from inside the tree
+  /// of the Session `within` names, framed at once by what the listing knows of it. This window's Outlook stays where
+  /// it stands, on the Server heading that tree, wherever the Session lives; one on another Server shows that tree as
+  /// its own, and steps back to the Session it was pushed over should this phone's Pairing with its Server end, which a
+  /// notice says. Closing it cancels nothing on the Server.
+  func openSession(_ session: String, within: String) -> any OpenedSession
+
   /// What the Landing shows, where the Outlook stands, now and on every change: the screen a Session is begun from.
   func landing() -> AsyncStream<Landing>
 

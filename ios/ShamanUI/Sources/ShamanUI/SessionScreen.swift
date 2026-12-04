@@ -1,5 +1,6 @@
 import ShamanCore
 import SwiftUI
+
 ///  A Session open, read live as a conversation: the Title over where it stands, the user's Messages as bubbles at the
 /// right, the Agent's as Markdown across the width, and each Turn's work behind one card. It appears at once with what
 /// the listing knows, a quiet loading mark standing where the conversation will be. At its foot the bar says what the
@@ -1042,7 +1043,8 @@ final class SessionModel {
   }
 
   convenience init(core: any WindowCore, route: SessionRoute, failureStands: Duration = .seconds(6)) {
-    self.init(core: core, route: route, opened: core.openSession(route.session), failureStands: failureStands)
+    let opened = route.within.map { core.openSession(route.session, within: $0) } ?? core.openSession(route.session)
+    self.init(core: core, route: route, opened: opened, failureStands: failureStands)
   }
 
   /// The model of the Session `opened`, pushed as `route`: one the core opened, or one it began from the Landing.
@@ -1270,6 +1272,11 @@ final class SessionModel {
       forgetSettled(frame)
       if frame.gone != nil {
         whenGone?()
+      }
+      // Opened from inside another Server's tree, whose Pairing has ended: back to the Session it was pushed over,
+      // which a notice of the window's says.
+      if frame.stepsBack {
+        popped = true
       }
     }
   }

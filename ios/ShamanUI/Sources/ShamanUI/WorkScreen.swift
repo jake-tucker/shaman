@@ -60,7 +60,7 @@ struct TurnWorkScreen: View {
           case .detail(let activity):
             WorkRowLink(row: row, pushed: .detail(session.route, activity: activity), push: push)
           case .session(let opened):
-            SessionRowLink(row: row, session: opened, push: pushSession ?? push)
+            SessionRowLink(row: row, route: session.route.pushing(opened), push: pushSession ?? push)
           case .nothing:
             WorkRowView(row: row)
               .accessibilityIdentifier("work.row")
@@ -89,10 +89,10 @@ private struct SessionRowLink: View {
   let push: ((Pushed) -> Void)?
   @State private var route: SessionRoute
 
-  init(row: WorkRow, session: String, push: ((Pushed) -> Void)?) {
+  init(row: WorkRow, route: SessionRoute, push: ((Pushed) -> Void)?) {
     self.row = row
     self.push = push
-    _route = State(initialValue: SessionRoute(session: session))
+    _route = State(initialValue: route)
   }
 
   var body: some View {

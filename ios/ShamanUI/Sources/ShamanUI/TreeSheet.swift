@@ -142,9 +142,10 @@ struct TreeScreen: View {
   }
 }
 
-/// One entry of the tree: its Marker and Title; its name and Model beneath; why it opens nothing, where it opens
-/// nothing; and at the right how long it has worked, counting while it works, or what it says in the time's place;
-/// indented as deep as it stands, and dimmed where nothing of its work is current.
+/// One entry of the tree: its Marker and Title; where it works, where that differs from where the Session that spawned
+/// it works, the Server named wherever it is not the one heading the tree; its name and Model beneath; why it opens
+/// nothing, where it opens nothing; and at the right how long it has worked, counting while it works, or what it says in
+/// the time's place; indented as deep as it stands, and dimmed where nothing of its work is current.
 private struct TreeRowView: View {
   let row: TreeRow
 
@@ -157,6 +158,9 @@ private struct TreeRowView: View {
           .font(.subheadline.weight(row.open ? .semibold : .regular))
           .foregroundStyle(row.open ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
           .lineLimit(2)
+        if let place = row.place {
+          PlaceLine(place: place)
+        }
         if let line = row.line {
           HStack(spacing: 4) {
             if let glyph = row.providerGlyph {
@@ -197,6 +201,37 @@ private struct TreeRowView: View {
     .opacity(row.dimmed ? 0.55 : 1)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
+  }
+}
+
+/// Where an entry of the tree works: the Server it lives on, where that is not the one heading the tree, and its
+/// Workspace, each led by its own glyph.
+struct PlaceLine: View {
+  let place: Place
+
+  var body: some View {
+    HStack(spacing: 4) {
+      if let remote = place.remote {
+        if let glyph = place.remoteGlyph {
+          Glyph(glyph: glyph, style: .caption)
+        }
+        Text(verbatim: remote)
+        if place.workspace != nil {
+          Text(verbatim: "·")
+        }
+      }
+      if let workspace = place.workspace {
+        if let glyph = place.workspaceGlyph {
+          Glyph(glyph: glyph, style: .caption)
+        }
+        Text(verbatim: workspace)
+      }
+    }
+    .font(.caption)
+    .foregroundStyle(.secondary)
+    .lineLimit(1)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("tree.place")
   }
 }
 

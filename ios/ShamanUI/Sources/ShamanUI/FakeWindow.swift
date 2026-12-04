@@ -35,6 +35,9 @@
 
     /// Every Session this window has opened, the latest last, for a test to see each closed as its screen goes.
     let opened = Mutex<[FakeOpenedSession]>([])
+    /// The Sessions opened from inside a tree headed on another Server, which step back as their own Server's Pairing
+    /// ends.
+    private let steppingBack = Mutex<[FakeOpenedSession]>([])
 
     /// A window of the fake beginning as `scenario` says, over a fake phone of its own, as a test or a preview asks
     /// for one, the phone's relay confirming a login after `loginConfirmsAfter` and its drafts kept in the file
@@ -307,10 +310,26 @@
       return opened
     }
 
+    public func openSession(_ session: String, within: String) -> any OpenedSession {
+      // Pushed from inside a tree, the Outlook stays where it stands.
+      let (opened, _) = fake.open(session)
+      self.opened.withLock { $0.append(opened) }
+      // One on another Server than the tree's steps back as that Server's Pairing ends.
+      if session.split(separator: "/").first != within.split(separator: "/").first {
+        steppingBack.withLock { $0.append(opened) }
+      }
+      return opened
+    }
+
     /// Ends every Session this window has open on the Remote `name` names, which is held no more.
     func endSessions(on name: String) {
+      let steppingBack = steppingBack.withLock { $0 }
       for session in opened.withLock({ $0 }) where session.reference.hasPrefix("\(name)-key/") {
         session.end("This phone is no longer paired with the server this session is on")
+        if steppingBack.contains(where: { $0 === session }) {
+          session.stepBack()
+          say("This phone is no longer paired with \(name), where that subagent works")
+        }
       }
     }
 
