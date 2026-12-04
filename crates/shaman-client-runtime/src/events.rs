@@ -276,6 +276,8 @@ pub enum RuntimeEvent {
         snapshot: Option<Box<SessionSnapshot>>,
         error: Option<String>,
     },
+    /// What one of the model's asks of this machine's updater came to.
+    Update(shaman_client_model::update::UpdateAnswer),
     UsageMetricsRead {
         request_id: uuid::Uuid,
         result: Result<Box<UsageMetricsReport>, MetricsReadRefusal>,

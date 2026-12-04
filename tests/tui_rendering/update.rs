@@ -26,10 +26,11 @@ use shaman::{
         },
     },
     tui::{
-        Application, ApplicationEvent, ApplicationTransition, CommandId, SemanticCommandId,
-        UPDATED, UpdateAnswer, UpdateAsk, UpdatedHandoff,
+        Application, ApplicationEvent, ApplicationTransition, CommandId, RunEnd, SemanticCommandId,
+        UpdateAnswer, UpdateAsk,
     },
 };
+use shaman_client_model::update::{ApplyOrigin, JournalReading};
 use uuid::Uuid;
 
 const TARGET: &str = "0.6.0";
@@ -416,11 +417,24 @@ fn update_snoozes_and_checks_by_its_keys() {
     push(&mut application, snapshot(ready()));
     open_update(&mut application);
     key(&mut application, KeyCode::Char('s'));
+    // One ask of the updater awaits its answer before another is made.
     key(&mut application, KeyCode::Char('c'));
     assert_eq!(
         application.take_update_asks(),
-        vec![UpdateAsk::Snooze(TARGET.to_owned()), UpdateAsk::Check]
+        vec![UpdateAsk::Snooze(TARGET.to_owned())]
     );
+    answer(
+        &mut application,
+        UpdateAnswer::Standing {
+            ask: UpdateAsk::Snooze(TARGET.to_owned()),
+            snapshot: Box::new(UpdateSnapshot {
+                snoozed_version: Some(TARGET.to_owned()),
+                ..snapshot(ready())
+            }),
+        },
+    );
+    key(&mut application, KeyCode::Char('c'));
+    assert_eq!(application.take_update_asks(), vec![UpdateAsk::Check]);
 }
 
 #[test]
@@ -534,11 +548,8 @@ fn an_apply_steps_through_the_helpers_journal_over_the_whole_frame() {
         vec![UpdateAsk::Apply, UpdateAsk::ReadJournal]
     );
     answer(&mut application, UpdateAnswer::Applying);
-    answer(
-        &mut application,
-        UpdateAnswer::Journal(Some(Box::new(journal(ApplyPhase::Replacing)))),
-    );
-    assert_eq!(application.take_update_asks(), vec![UpdateAsk::ReadJournal]);
+    answer(&mut application, journal_read(ApplyPhase::Replacing, true));
+    assert_eq!(application.take_update_asks(), vec![UpdateAsk::PollJournal]);
     let shown = screen(&application, 120, 30);
     for said in [
         " Updating Shaman to v0.6.0 ",
@@ -570,6 +581,21 @@ fn an_apply_steps_through_the_helpers_journal_over_the_whole_frame() {
     );
 }
 
+fn journal_read(phase: ApplyPhase, helper_running: bool) -> UpdateAnswer {
+    UpdateAnswer::Journal(Box::new(JournalReading {
+        journal: Some(journal(phase)),
+        helper_running,
+    }))
+}
+
+/// How the TUI hands over, where it left for the new build.
+fn handed_over(application: &Application) -> Option<ApplyOrigin> {
+    match application.update_handoff()? {
+        RunEnd::Updated { handoff, .. } => Some(handoff.origin),
+        RunEnd::Left => None,
+    }
+}
+
 fn answers_as(application: &mut Application, build: &str) -> anyhow::Result<ApplicationTransition> {
     let mut health = ready_health(Uuid::new_v4(), 7);
     health.identity.build_identity = build.to_owned();
@@ -599,13 +625,20 @@ fn the_tui_that_asked_hands_over_to_the_new_build() {
         !screen(&application, 120, 30).contains("Reconnecting"),
         "the apply's own overlay stands instead"
     );
-    let left =
-        answers_as(&mut application, "shaman@v2").expect_err("the TUI hands over to the new build");
     assert_eq!(
-        left.downcast_ref::<UpdatedHandoff>(),
-        Some(&UpdatedHandoff { initiated: true })
+        answers_as(&mut application, "shaman@v2").expect("the new build answers"),
+        ApplicationTransition::Exit,
+        "the TUI leaves to hand over to the new build"
     );
-    assert_eq!(left.to_string(), UPDATED);
+    assert_eq!(handed_over(&application), Some(ApplyOrigin::Asked));
+    let Some(RunEnd::Updated { installed, .. }) = application.update_handoff() else {
+        panic!("the TUI hands over");
+    };
+    assert_eq!(
+        installed,
+        Some(PathBuf::from("shaman")),
+        "to the installed shaman the updater named"
+    );
 }
 
 #[test]
@@ -614,12 +647,154 @@ fn a_peer_tui_leaves_cleanly_once_the_server_is_another_build() {
     push(&mut application, snapshot(applying()));
     assert!(screen(&application, 120, 30).contains("Updating Shaman to v0.6.0"));
     server_goes(&mut application);
-    let left = answers_as(&mut application, "shaman@v2").expect_err("the peer leaves");
     assert_eq!(
-        left.downcast_ref::<UpdatedHandoff>(),
-        Some(&UpdatedHandoff { initiated: false })
+        answers_as(&mut application, "shaman@v2").expect("the new build answers"),
+        ApplicationTransition::Exit
     );
+    assert_eq!(handed_over(&application), Some(ApplyOrigin::Heard));
+}
+
+#[test]
+fn a_peer_that_missed_the_apply_finds_it_in_the_journal_and_leaves_cleanly() {
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    server_goes(&mut application);
+    assert_eq!(application.take_update_asks(), vec![UpdateAsk::ReadJournal]);
+    answer(&mut application, journal_read(ApplyPhase::Stopping, true));
+    assert!(screen(&application, 120, 30).contains("Updating Shaman to v0.6.0"));
+    assert_eq!(
+        answers_as(&mut application, "shaman@v2").expect("the new build answers"),
+        ApplicationTransition::Exit
+    );
+    assert_eq!(handed_over(&application), Some(ApplyOrigin::Heard));
+}
+
+#[test]
+fn another_build_answering_with_no_apply_watched_hands_over_to_nothing() {
+    let (mut application, _workspace) = connected();
+    server_goes(&mut application);
+    application.take_update_asks();
+    answer(&mut application, UpdateAnswer::Journal(Box::default()));
+    assert_ne!(
+        answers_as(&mut application, "shaman@v2").expect("another build answers"),
+        ApplicationTransition::Exit
+    );
+    assert_eq!(handed_over(&application), None);
+    let left = application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::AnotherRelease(
+            shaman::managed_client::AnotherRelease::Updated,
+        )))
+        .expect_err("with no apply watched, the TUI names the side to update");
     assert_eq!(left.to_string(), "Shaman was updated. Run `shaman` again.");
+    assert_eq!(handed_over(&application), None);
+}
+
+#[test]
+fn a_helper_that_died_lets_the_reconnect_overlay_stand() {
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    confirm_apply(&mut application);
+    answer(&mut application, UpdateAnswer::Applying);
+    answer(&mut application, journal_read(ApplyPhase::Replacing, true));
+    server_goes(&mut application);
+    application
+        .handle_event(ApplicationEvent::ReconnectGraceElapsed(
+            shaman::protocol::Outlook::Local,
+        ))
+        .expect("the grace elapses");
+    assert!(screen(&application, 120, 30).contains("Updating Shaman to v0.6.0"));
+    answer(&mut application, journal_read(ApplyPhase::Replacing, false));
+    let shown = screen(&application, 120, 30);
+    assert!(!shown.contains("Updating Shaman to v0.6.0"), "{shown}");
+    assert!(shown.contains("Reconnecting"), "{shown}");
+}
+
+#[test]
+fn a_refused_apply_says_why_in_update() {
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    confirm_apply(&mut application);
+    application.take_update_asks();
+    answer(
+        &mut application,
+        UpdateAnswer::Refused {
+            ask: UpdateAsk::Apply,
+            message: "An update to v0.6.0 is already being applied".to_owned(),
+        },
+    );
+    let shown = screen(&application, 140, 32);
+    assert!(!shown.contains("Updating Shaman to v0.6.0"), "{shown}");
+    assert!(
+        shown.contains(" Software update "),
+        "/update stands again: {shown}"
+    );
+    assert!(
+        shown.contains("An update to v0.6.0 is already being"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn keys_for_what_update_does_not_offer_do_nothing() {
+    for state in [
+        UpdateState::Downloading {
+            release: release(),
+            bytes_downloaded: 1,
+            total_bytes: 2,
+        },
+        UpdateState::Checking,
+    ] {
+        let (mut application, _workspace) = connected();
+        push(&mut application, snapshot(state.clone()));
+        open_update(&mut application);
+        key(&mut application, KeyCode::Char('c'));
+        key(&mut application, KeyCode::Char('s'));
+        assert!(application.take_update_asks().is_empty(), "{state:?}");
+        if matches!(state, UpdateState::Downloading { .. }) {
+            assert!(
+                !screen(&application, 140, 32).contains("Checking GitHub Releases…"),
+                "no check said under way mid-download"
+            );
+        }
+    }
+    let (mut application, _workspace) = connected();
+    push(
+        &mut application,
+        UpdateSnapshot {
+            eligibility: UpdateEligibility::DevBuild,
+            ..snapshot(UpdateState::Idle {
+                last_checked_at: None,
+            })
+        },
+    );
+    open_update(&mut application);
+    key(&mut application, KeyCode::Char('c'));
+    assert!(application.take_update_asks().is_empty());
+}
+
+#[test]
+fn a_check_says_it_is_under_way_until_answered() {
+    let (mut application, _workspace) = connected();
+    push(
+        &mut application,
+        snapshot(UpdateState::UpToDate {
+            checked_at: SessionTimestamp(0),
+        }),
+    );
+    open_update(&mut application);
+    key(&mut application, KeyCode::Char('c'));
+    assert_eq!(application.take_update_asks(), vec![UpdateAsk::Check]);
+    assert!(screen(&application, 140, 32).contains("Checking GitHub Releases…"));
+    answer(
+        &mut application,
+        UpdateAnswer::Refused {
+            ask: UpdateAsk::Check,
+            message: "GitHub Releases did not answer".to_owned(),
+        },
+    );
+    let shown = screen(&application, 140, 32);
+    assert!(!shown.contains("Checking GitHub Releases…"), "{shown}");
+    assert!(shown.contains("GitHub Releases did not answer"), "{shown}");
 }
 
 #[test]
@@ -632,21 +807,24 @@ fn a_rollback_clears_the_overlay_and_is_told_once_given() {
     server_goes(&mut application);
     answers_as(&mut application, "shaman@test").expect("the old build answers again");
     assert!(!screen(&application, 120, 30).contains("Updating Shaman"));
-    assert_eq!(application.take_update_asks(), vec![UpdateAsk::Read]);
+    assert!(application.take_update_asks().contains(&UpdateAsk::Read));
 
     let notice = Uuid::from_u128(9);
     answer(
         &mut application,
-        UpdateAnswer::Standing(Box::new(UpdateSnapshot {
-            rollback_notice: Some(RollbackNotice {
-                id: notice,
-                attempted_version: TARGET.to_owned(),
-                restored_version: "0.5.3".to_owned(),
-                reason: "v0.6.0 never became ready".to_owned(),
-                log_path: PathBuf::from("update.log"),
+        UpdateAnswer::Standing {
+            ask: UpdateAsk::Read,
+            snapshot: Box::new(UpdateSnapshot {
+                rollback_notice: Some(RollbackNotice {
+                    id: notice,
+                    attempted_version: TARGET.to_owned(),
+                    restored_version: "0.5.3".to_owned(),
+                    reason: "v0.6.0 never became ready".to_owned(),
+                    log_path: PathBuf::from("state").join("update.log"),
+                }),
+                ..snapshot(failed(false))
             }),
-            ..snapshot(failed(false))
-        })),
+        },
     );
     // Claimed once a frame that could show it is drawn.
     screen(&application, 120, 30);
@@ -663,7 +841,10 @@ fn a_rollback_clears_the_overlay_and_is_told_once_given() {
     );
     let shown = screen(&application, 120, 30);
     assert!(
-        shown.contains("× Update to v0.6.0 failed and was rolled back to v0.5.3 · see the log"),
+        shown.contains(&format!(
+            "× Update to v0.6.0 failed and was rolled back to v0.5.3 · see {}",
+            PathBuf::from("state").join("update.log").display()
+        )),
         "{shown}"
     );
 }

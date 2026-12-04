@@ -19,6 +19,8 @@ shaman-client-model = { path = "../shaman-client-model" }
 shaman-managed-client = { path = "../shaman-managed-client" }
 shaman-protocol = { path = "../shaman-protocol" }
 anyhow = "1.0.99"
+# Reads the journal an update's apply helper keeps, which a Client watching the apply follows.
+serde_json = { version = "1.0.143", features = ["preserve_order"] }
 tokio = { version = "1.47.1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1.18.1", features = ["v4"] }

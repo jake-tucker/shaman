@@ -19,13 +19,14 @@ pub(super) struct CompletionDetails<'a> {
 }
 
 impl<'a> CompletionDetails<'a> {
-    /// The pane detailing `row`, `width` columns wide. Only a slash command
+    /// The pane detailing `row`, `width` columns wide, a slash command's
+    /// row saying `command_description` of it. Only a slash command
     /// or a Skill that can be chosen is detailed: the keys never stand on
     /// any other row.
     pub(super) fn of(
         row: CompletionRow<'a>,
         width: u16,
-        update: Option<&'a str>,
+        command_description: &'a str,
         theme: &Theme,
     ) -> Option<Self> {
         let heading = theme.text.primary.add_modifier(Modifier::BOLD);
@@ -54,16 +55,9 @@ impl<'a> CompletionDetails<'a> {
                         theme.text.subdued,
                     );
                 }
-                // `/update` says what the updater stands at, where it has
-                // anything to say.
-                match update {
-                    Some(update)
-                        if command.id == super::commands::SemanticCommandId::UpdateOpen =>
-                    {
-                        update
-                    }
-                    _ => command.description,
-                }
+                // A command says what it does as things stand, in the
+                // model's words, which its caller read.
+                command_description
             }
             CompletionRow::Skill(skill) => {
                 pane.line(&format!("${}", skill.name), width, heading);

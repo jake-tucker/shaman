@@ -537,8 +537,6 @@ pub enum SemanticCommandId {
     UpdateActionNext,
     /// Runs the action `/update` has focused.
     UpdateActionRun,
-    UpdateNotesScrollUp,
-    UpdateNotesScrollDown,
     UpdateNotesPageUp,
     UpdateNotesPageDown,
     /// Hides the passive indicator of the release the updater stands at,
@@ -1031,8 +1029,6 @@ impl SemanticCommandId {
             Self::UpdateActionPrevious => "update.action.previous",
             Self::UpdateActionNext => "update.action.next",
             Self::UpdateActionRun => "update.action.run",
-            Self::UpdateNotesScrollUp => "update.notes.scroll-up",
-            Self::UpdateNotesScrollDown => "update.notes.scroll-down",
             Self::UpdateNotesPageUp => "update.notes.page-up",
             Self::UpdateNotesPageDown => "update.notes.page-down",
             Self::UpdateSnooze => "update.snooze",

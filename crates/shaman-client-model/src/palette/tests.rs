@@ -362,3 +362,47 @@ fn toggle_titles_and_unreachable_remote_availability_reflect_live_state() {
         ws.reason()
     );
 }
+
+#[test]
+fn update_describes_itself_in_the_palette_as_the_updater_stands() {
+    use shaman_protocol::update::{
+        InstallKind, ReleaseSummary, ReleaseTrack, UpdateEligibility, UpdateSnapshot, UpdateState,
+    };
+    let mut model = desktop_model();
+    let ctx = AvailabilityContext {
+        client: shaman_protocol::ClientKind::Tui,
+        ..desktop_ctx()
+    };
+    let described = |model: &ClientModel| {
+        model
+            .palette_rows("update", &ctx, panes_open())
+            .into_iter()
+            .find_map(|row| match row {
+                PaletteRow::Command(command) if command.id == SemanticCommandId::UpdateOpen => {
+                    Some(command.description.into_owned())
+                }
+                _ => None,
+            })
+            .expect("the palette offers /update")
+    };
+    assert_eq!(described(&model), "Review and install Shaman updates");
+    model.update_mut().hear(UpdateSnapshot {
+        current_version: "0.5.3".to_owned(),
+        track: ReleaseTrack::Stable,
+        install_kind: InstallKind::Bare,
+        install_path: std::path::PathBuf::from("shaman"),
+        eligibility: UpdateEligibility::Eligible,
+        snoozed_version: None,
+        state: UpdateState::Available {
+            release: ReleaseSummary {
+                version: "0.6.0".to_owned(),
+                tag: "v0.6.0".to_owned(),
+                published_at: None,
+                release_url: "https://example.invalid".to_owned(),
+            },
+            manual_only: None,
+        },
+        rollback_notice: None,
+    });
+    assert_eq!(described(&model), "Download & install Shaman v0.6.0");
+}

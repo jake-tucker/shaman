@@ -235,14 +235,20 @@ impl ApplicationNotice {
     }
 
     /// Reports that an update failed and was rolled back, in the rollback
-    /// `notice`, whose Notice the Server gave this Client; `text` says which
-    /// versions, in the shared model's words. The update's log says why, so
-    /// the Notice points there.
-    pub(super) fn receive_update_rolled_back(&mut self, notice: Uuid, text: &str) {
+    /// `notice`, whose Notice the Server gave this Client: which versions, in
+    /// the shared model's words, and the update's log, which says why.
+    pub(super) fn receive_update_rolled_back(
+        &mut self,
+        notice: &crate::protocol::update::RollbackNotice,
+    ) {
         self.raise(
-            NoticeIdentity::UpdateRolledBack(notice),
+            NoticeIdentity::UpdateRolledBack(notice.id),
             SettingsDiagnosticSeverity::Error,
-            format!("{text} · {LOG_POINTER}"),
+            format!(
+                "{} · see {}",
+                shaman_client_model::update::rollback_notice_text(notice),
+                notice.log_path.display()
+            ),
         );
     }
 
@@ -806,6 +812,8 @@ impl Notice {
                     | NoticeIdentity::NewerRemote(_)
                     | NoticeIdentity::InstallFailed(_)
                     | NoticeIdentity::Identity { .. }
+                    // It names the update's own log, not the Client's.
+                    | NoticeIdentity::UpdateRolledBack(_)
             )
         });
         let relay = !self.relays_needing_login().is_empty();

@@ -1,7 +1,9 @@
 //! The runtime: what it reads, what it carries out and what it keeps for
 //! one Client.
 
-use std::{future::pending, ops::ControlFlow, pin::Pin, time::Duration, time::Instant};
+use std::{
+    future::pending, ops::ControlFlow, path::PathBuf, pin::Pin, time::Duration, time::Instant,
+};
 
 use anyhow::{Result, anyhow};
 use shaman_client_model::{
@@ -64,8 +66,24 @@ impl Default for RuntimeTimings {
 /// timers that wake it. It holds the managed Client and what the Client
 /// supplies, and not the Client's model: [`Self::next`] hands the Client
 /// each event, and [`Self::carry_out`] takes the Client's reply.
+/// Where an apply helper keeps its journal and lock, and how often a watched
+/// apply's journal is read.
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateFiles {
+    pub(crate) dir: PathBuf,
+    pub(crate) journal_poll: Duration,
+}
+
 pub struct Runtime<C: Client> {
     managed: ManagedClient,
+    /// Where this machine's updater keeps an apply helper's journal and lock,
+    /// and how often a watched apply's journal is read; none where the Client
+    /// does not say, and no journal is read.
+    updates: Option<UpdateFiles>,
+    /// Which Client run this is, as it claims a rollback's Notice of the
+    /// Server: one for the whole run, so a claim asked again is known for the
+    /// same one.
+    notice_claimant: uuid::Uuid,
     client: C,
     timings: RuntimeTimings,
     whereabouts: Whereabouts,
@@ -212,6 +230,8 @@ impl<C: Client> Runtime<C> {
         let (answers, answered) = unbounded_channel();
         Self {
             managed,
+            updates: None,
+            notice_claimant: uuid::Uuid::new_v4(),
             client,
             timings,
             whereabouts,
@@ -235,6 +255,16 @@ impl<C: Client> Runtime<C> {
             replied: false,
             known_remotes: KnownRemotes::default(),
         }
+    }
+
+    /// The runtime, reading an apply helper's journal beneath `updates_dir`
+    /// every `journal_poll` while an apply is watched.
+    pub fn watching_updates(mut self, updates_dir: PathBuf, journal_poll: Duration) -> Self {
+        self.updates = Some(UpdateFiles {
+            dir: updates_dir,
+            journal_poll,
+        });
+        self
     }
 
     /// The managed Client the runtime reads its Servers through, for a test
@@ -1427,6 +1457,14 @@ impl<C: Client> Runtime<C> {
                 session,
                 activity_id,
                 revision,
+                self.arrivals.clone(),
+            ),
+            RuntimeRequest::Update(ask) => crate::spawn::spawn_update_ask(
+                self.managed.administration(),
+                self.commands_for(Outlook::Local),
+                ask,
+                self.notice_claimant,
+                self.updates.clone(),
                 self.arrivals.clone(),
             ),
             RuntimeRequest::ReadUsageMetrics {

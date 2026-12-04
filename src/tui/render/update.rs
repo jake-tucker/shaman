@@ -7,10 +7,11 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Paragraph},
 };
 use shaman_client_model::update::{
-    ApplyStep, LocalWork, ReleaseNotesReading, release_note_items, scope_sentence, working_sentence,
+    ApplyStep, LocalWork, ReleaseNotesReading, download_percent, release_note_items,
+    scope_sentence, track_words, working_sentence,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -25,14 +26,18 @@ use super::super::{
     slots::{SlotText, truncate_middle_to_width, truncate_to_width},
     spinner,
     state::TuiState,
-    update::{IndicatorTone, actions, indicator_words},
+    update::{DEV_BUILD, IndicatorTone, NON_LASTING, actions, indicator_words},
 };
-use super::{centered_rect, clear_over, record_overlay_selection_parts, titled_overlay_block};
+use super::{
+    SplitBox, centered_rect, clear_over, record_overlay_selection_parts, titled_overlay_block,
+};
 
-/// The width `/update` splits at, past its border and margin, and the width
-/// it stands at once it does.
+/// The width `/update` splits at, past its border and margin, narrower than
+/// a [`SplitBox`]'s own, its release notes reading well at less; once split,
+/// it stands at a split box's width.
 const SPLIT_MIN_WIDTH: u16 = 92;
-const SPLIT_WIDTH: u16 = 116;
+/// How much of the split body the release notes keep, in twentieths.
+const NOTES_TWENTIETHS: u16 = 12;
 /// The width it stands at, stacked, on a narrower terminal.
 const STACKED_WIDTH: u16 = 76;
 const HEIGHT: u16 = 24;
@@ -67,22 +72,29 @@ pub(in crate::tui) fn render_inspector(
     theme: &Theme,
 ) {
     state.update.targets.forget();
-    let room = main.width.saturating_sub(4);
-    let split = room >= SPLIT_MIN_WIDTH;
-    let width = room.min(if split { SPLIT_WIDTH } else { STACKED_WIDTH });
-    let area = centered_rect(main, width, main.height.saturating_sub(2).min(HEIGHT));
+    let split = main.width.saturating_sub(4) >= SPLIT_MIN_WIDTH;
+    let area = if split {
+        SplitBox::area(main, HEIGHT)
+    } else {
+        centered_rect(
+            main,
+            main.width.saturating_sub(4).min(STACKED_WIDTH),
+            main.height.saturating_sub(2).min(HEIGHT),
+        )
+    };
     clear_over(frame, state, area);
-    let block = titled_overlay_block(" Software update ", theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(titled_overlay_block(" Software update ", theme), area);
+    let [body, foot] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(SplitBox::inner(area));
 
-    let (notes_area, rail_area) = if split {
-        let [notes, rail] =
-            Layout::horizontal([Constraint::Percentage(58), Constraint::Percentage(42)])
-                .spacing(1)
-                .areas(body);
-        (notes, rail)
+    let (notes_area, rail_content) = if split {
+        // The rail stands in the split box's pane, behind its accented rule:
+        // its actions hold the keys.
+        let split = SplitBox::new(area, body, NOTES_TWENTIETHS);
+        let rail = split.pane_content();
+        let lines = rail_body(state, rail, theme);
+        split.draw_pane(frame, lines, true, theme);
+        (split.list, rail)
     } else {
         let rail_lines = u16::try_from(rail_lines(state, body.width, theme).len()).unwrap_or(0);
         let [rail, notes] = Layout::vertical([
@@ -90,25 +102,11 @@ pub(in crate::tui) fn render_inspector(
             Constraint::Min(1),
         ])
         .areas(body);
+        let lines = rail_body(state, rail, theme);
+        frame.render_widget(Paragraph::new(lines), rail);
         (notes, rail)
     };
     render_notes(frame, state, notes_area, theme);
-    let rail_content = if split {
-        let ruled = Block::default()
-            .borders(Borders::LEFT)
-            .border_style(theme.accent.primary);
-        let ruled_inner = ruled.inner(rail_area);
-        frame.render_widget(ruled, rail_area);
-        Rect::new(
-            ruled_inner.x.saturating_add(1),
-            ruled_inner.y,
-            ruled_inner.width.saturating_sub(1),
-            ruled_inner.height,
-        )
-    } else {
-        rail_area
-    };
-    render_rail(frame, state, rail_content, theme);
     let keys = if state.update.confirming() {
         "Enter update & restart · Esc cancel"
     } else {
@@ -259,9 +257,10 @@ fn notes_lines(state: &TuiState, width: usize, theme: &Theme) -> Vec<Line<'stati
     lines
 }
 
-/// The right of `/update`: the versions, the install, how the update stands,
-/// and the actions.
-fn render_rail(frame: &mut Frame<'_>, state: &TuiState, area: Rect, theme: &Theme) {
+/// The right of `/update`, to be drawn across `area`: the versions, the
+/// install, how the update stands, and the actions, each recorded where it is
+/// drawn for a press to run.
+fn rail_body(state: &TuiState, area: Rect, theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = rail_lines(state, area.width, theme);
     let width = usize::from(area.width);
     let offered = actions(state.model.update());
@@ -291,11 +290,11 @@ fn render_rail(frame: &mut Frame<'_>, state: &TuiState, area: Rect, theme: &Them
             ));
         }
     }
-    if let Some(said) = state.update.said() {
+    if let Some(said) = state.update.said(state.model.update()) {
         lines.push(Line::default());
-        lines.extend(wrap(said, width, theme.text.subdued));
+        lines.extend(wrap(&said, width, theme.text.subdued));
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    lines
 }
 
 fn rail_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -320,7 +319,7 @@ fn rail_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>>
         InstallKind::Bare => "Bare shaman",
     };
     lines.push(Line::styled(
-        truncate_to_width(&format!("{kind} · stable track"), width),
+        truncate_to_width(&format!("{kind} · {}", track_words(snapshot.track)), width),
         theme.text.subdued,
     ));
     lines.push(Line::styled(
@@ -365,19 +364,9 @@ fn status_lines(
 ) -> Vec<Line<'static>> {
     let spinner = spinner::frame(state.spinner_frame);
     match &snapshot.eligibility {
-        UpdateEligibility::DevBuild => {
-            return wrap(
-                "This build is not an official release, so it never checks for updates.",
-                width,
-                theme.text.subdued,
-            );
-        }
+        UpdateEligibility::DevBuild => return wrap(DEV_BUILD, width, theme.text.subdued),
         UpdateEligibility::NonLastingPath => {
-            return wrap(
-                "Shaman runs from a temporary location, so it never checks for updates. Install it to update it.",
-                width,
-                theme.text.subdued,
-            );
+            return wrap(NON_LASTING, width, theme.text.subdued);
         }
         _ => {}
     }
@@ -409,13 +398,9 @@ fn status_lines(
             bytes_downloaded,
             total_bytes,
         } => {
-            let percent = bytes_downloaded
-                .saturating_mul(100)
-                .checked_div(*total_bytes)
-                .unwrap_or(0)
-                .min(100);
+            let percent = download_percent(*bytes_downloaded, *total_bytes);
             let bar = width.saturating_sub(6).clamp(8, 26);
-            let filled = bar * usize::try_from(percent).unwrap_or(0) / 100;
+            let filled = bar * usize::from(percent) / 100;
             vec![
                 Line::styled(
                     truncate_to_width(
@@ -562,10 +547,8 @@ fn render_confirmation(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
             .feedback
             .error
             .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-    } else if state.update.accept_focused() {
-        theme.selection.focused
     } else {
-        theme.text.primary
+        theme.selection.focused
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -599,7 +582,7 @@ fn render_confirmation(frame: &mut Frame<'_>, state: &TuiState, main: Rect, them
 /// the helper's journal has reached, done, under way or to come, and what
 /// becomes of a version that fails to start.
 pub(in crate::tui) fn render_applying(frame: &mut Frame<'_>, state: &TuiState, theme: &Theme) {
-    let Some(apply) = state.model.update().apply() else {
+    let Some(apply) = state.model.update().applying_overlay() else {
         return;
     };
     let whole = frame.area();
@@ -616,7 +599,7 @@ pub(in crate::tui) fn render_applying(frame: &mut Frame<'_>, state: &TuiState, t
             ApplyStep::Snapshotting => "Snapshotting the session database…".to_owned(),
             ApplyStep::Replacing => "Replacing installed binaries…".to_owned(),
             ApplyStep::Starting => format!("Starting v{target} and verifying /health…"),
-            ApplyStep::Handoff if apply.initiated && cfg!(unix) => {
+            ApplyStep::Handoff if apply.initiated() && cfg!(unix) => {
                 format!("Restarting this terminal on v{target}…")
             }
             ApplyStep::Handoff => format!("Handing over to v{target}…"),

@@ -1280,13 +1280,21 @@ impl ClientModel {
         &mut self.update
     }
 
-    /// The Server answered this Client's claim to the Notice of the rollback
-    /// `notice`: where it was given it, the Notice is raised, and its words
-    /// answered for a Client keeping Notices of its own.
-    pub fn rollback_notice_claimed(&mut self, notice: uuid::Uuid, claimed: bool) -> Option<String> {
-        let text = self.update.rollback_claimed(notice, claimed)?;
-        self.notices.receive_update_rolled_back(notice, &text);
-        Some(text)
+    /// Takes what one of this Client's asks of the updater came to, raising
+    /// a rollback's Notice where the Server gave this Client it, and answers
+    /// what the Client has to show of it.
+    pub fn hear_update_answer(
+        &mut self,
+        answer: crate::update::UpdateAnswer,
+    ) -> crate::update::UpdateHeard {
+        let heard = self.update.hear_answer(answer);
+        if let crate::update::UpdateHeard::RolledBack(notice) = &heard {
+            self.notices.receive_update_rolled_back(
+                notice.id,
+                &crate::update::rollback_notice_text(notice),
+            );
+        }
+        heard
     }
 
     /// The model's notification decision state and whole-Server catalog.

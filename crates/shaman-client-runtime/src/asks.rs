@@ -295,6 +295,10 @@ pub enum RuntimeRequest {
     Attach(SessionReference),
     /// Report a root Session Viewed while beginning its attach.
     ViewAndAttach(SessionReference),
+    /// Carry out what the model asks of this machine's Server's updater, or
+    /// of its apply helper's journal, answering with
+    /// [`crate::RuntimeEvent::Update`].
+    Update(shaman_client_model::update::UpdateAsk),
     /// List Sessions as `request` asks, superseding the listing in flight for
     /// its surface and Origin.
     ListSessions(SessionListRequest),

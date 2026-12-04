@@ -10,14 +10,19 @@
 //! Server for it, and the answers, pass through here as [`UpdateAsk`] and
 //! [`UpdateAnswer`], which the run loop carries out.
 
-use std::fmt;
-
-use shaman_client_model::update::{LocalWork, UpdateHandoff, UpdateIndicator, UpdateStanding};
-use uuid::Uuid;
-
-use crate::protocol::update::{
-    ApplyJournal, ReleaseNotesResponse, UpdateEligibility, UpdateSnapshot, UpdateState,
+use std::{
+    cell::Cell,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
 };
+
+use shaman_client_model::update::{
+    Pending, UpdateHeard, UpdateIndicator, UpdateStanding, download_percent, track_words,
+};
+pub use shaman_client_model::update::{UpdateAnswer, UpdateAsk, UpdateHandoff};
+
+use crate::protocol::update::{UpdateEligibility, UpdateState};
 
 use super::{
     commands::SemanticCommandId,
@@ -29,119 +34,97 @@ use super::{
 /// it does not start the new build in its place.
 pub const UPDATED: &str = "Shaman was updated. Run `shaman` again.";
 
-/// What the TUI asks of this machine's Server's updater, or of the files its
-/// apply helper keeps, for the run loop to carry out and answer with an
-/// [`UpdateAnswer`].
+/// What a build that never checks says of itself.
+pub(super) const DEV_BUILD: &str =
+    "This build is not an official release, so it never checks for updates.";
+
+/// What a build run from somewhere that does not last says of itself.
+pub(super) const NON_LASTING: &str = "Shaman runs from a temporary location, so it never checks for updates. Install it to update it.";
+
+/// What is said of an updater not yet heard from.
+pub(super) const NOT_CHECKED: &str = "not checked yet";
+
+/// How the TUI's run ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum UpdateAsk {
-    /// `GET /v1/update`.
-    Read,
-    /// `POST /v1/update/check`.
-    Check,
-    /// `POST /v1/update/stage`.
-    Stage,
-    /// `POST /v1/update/snooze`, for the release named.
-    Snooze(String),
-    /// `GET /v1/update/release-notes`, for the release named.
-    ReleaseNotes(String),
-    /// `POST /v1/update/apply`.
-    Apply,
-    /// `POST /v1/update/rollback-notice/claim`, for the rollback named.
-    ClaimRollback(Uuid),
-    /// The Sessions with a working Turn on this machine's Server.
-    ReadLocalWork,
-    /// The apply helper's journal, read after a pause.
-    ReadJournal,
+pub enum RunEnd {
+    /// Its reader left, or its Server stopped.
+    Left,
+    /// Shaman was updated under it: the TUI hands over to the new build,
+    /// which is `installed` where the updater said where it is.
+    Updated {
+        handoff: UpdateHandoff,
+        installed: Option<PathBuf>,
+    },
 }
 
-/// What an [`UpdateAsk`] came to.
-#[derive(Clone, Debug)]
-pub enum UpdateAnswer {
-    /// How the updater stands, as the ask answered it.
-    Standing(Box<UpdateSnapshot>),
-    /// Why `ask` was refused or failed.
-    Refused {
-        ask: UpdateAsk,
-        message: String,
-    },
-    ReleaseNotes {
-        target: String,
-        notes: Result<ReleaseNotesResponse, String>,
-    },
-    /// The apply asked for is under way.
-    Applying,
-    RollbackClaimed {
-        notice: Uuid,
-        claimed: bool,
-    },
-    /// The Titles of the Sessions working on this machine, none where they
-    /// could not be read.
-    LocalWork(Option<Vec<String>>),
-    /// The apply helper's journal, none where there is none to read.
-    Journal(Option<Box<ApplyJournal>>),
-}
-
-/// The TUI left because Shaman was updated under it: the error its run ends
-/// with, so whatever started it can start the new build in its place, where
-/// `initiated` says this TUI asked for the update, or else say [`UPDATED`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UpdatedHandoff {
-    pub initiated: bool,
-}
-
-impl fmt::Display for UpdatedHandoff {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(UPDATED)
+/// Leaves for the build Shaman was updated to, the terminal already given
+/// back: the TUI that asked for the update starts the installed `shaman` in
+/// its place where it can — on Unix, replacing this process through `exec`,
+/// in the same directory with the same arguments — and every other, or one
+/// whose start fails, writes [`UPDATED`] to `out`. `exec` returns only where
+/// it failed.
+pub fn hand_over(
+    handoff: UpdateHandoff,
+    installed: Option<&Path>,
+    exec: impl FnOnce(&mut Command) -> std::io::Error,
+    out: &mut dyn Write,
+) {
+    if cfg!(unix)
+        && handoff.initiated()
+        && let Some(installed) = installed
+    {
+        let mut command = Command::new(installed);
+        command.args(std::env::args_os().skip(1));
+        let failed = exec(&mut command);
+        let _ = writeln!(out, "Could not start {}: {failed}", installed.display());
     }
+    let _ = writeln!(out, "{UPDATED}");
 }
 
-impl std::error::Error for UpdatedHandoff {}
-
-impl From<UpdateHandoff> for UpdatedHandoff {
-    fn from(handoff: UpdateHandoff) -> Self {
-        Self {
-            initiated: handoff.initiated,
-        }
-    }
+/// Which of `/update`'s surfaces stands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum View {
+    #[default]
+    Closed,
+    Inspecting,
+    /// The confirmation, stacked over the inspector.
+    Confirming,
 }
 
-/// `/update` as the TUI holds it: whether it is open, where its keys stand,
-/// and the confirmation over it.
+/// What the last action the reader took in `/update` came to, said beneath
+/// its actions until another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Said {
+    CopiedCommand,
+    CopiedReleaseUrl,
+    Snoozed(String),
+}
+
+/// `/update` as the TUI holds it: which of its surfaces stands, and where
+/// its keys stand.
 #[derive(Clone, Debug, Default)]
 pub(super) struct UpdateSurface {
-    open: bool,
+    view: View,
     /// The action focused, by its place among those offered.
     action: usize,
     /// How many rows of release notes are scrolled past.
     notes_scroll: usize,
     /// How many rows of release notes the last frame showed, which a page is.
-    pub(super) notes_page: std::cell::Cell<usize>,
+    pub(super) notes_page: Cell<usize>,
     /// How many rows the release notes came to as the last frame drew them.
-    pub(super) notes_rows: std::cell::Cell<usize>,
-    /// The confirmation, with whether its accepting button holds the keys.
-    confirm: Option<bool>,
-    /// What the last action the reader took here came to, said beneath the
-    /// actions until another.
-    said: Option<String>,
+    pub(super) notes_rows: Cell<usize>,
+    said: Option<Said>,
     /// Where the last frame drew each action, and the confirmation's buttons.
     pub(super) targets: PointerTargets<SemanticCommandId>,
-    asks: Vec<UpdateAsk>,
-    /// Whether a read of the apply helper's journal is under way, so one
-    /// apply is followed by one read at a time.
-    polling: bool,
 }
 
 impl UpdateSurface {
     pub(super) fn is_open(&self) -> bool {
-        self.open
+        self.view != View::Closed
     }
 
     pub(super) fn confirming(&self) -> bool {
-        self.open && self.confirm.is_some()
-    }
-
-    pub(super) fn accept_focused(&self) -> bool {
-        self.confirm == Some(true)
+        self.view == View::Confirming
     }
 
     pub(super) fn focused_action(&self, offered: usize) -> usize {
@@ -163,21 +146,26 @@ impl UpdateSurface {
             .min(last);
     }
 
-    pub(super) fn said(&self) -> Option<&str> {
-        self.said.as_deref()
-    }
-
-    fn ask(&mut self, ask: UpdateAsk) {
-        if !self.asks.contains(&ask) {
-            self.asks.push(ask);
+    /// What `/update` says beneath its actions of what the reader last did,
+    /// or of what it awaits.
+    pub(super) fn said(&self, standing: &UpdateStanding) -> Option<String> {
+        if let Some(pending) = standing.pending() {
+            return Some(
+                match pending {
+                    Pending::Checking => "Checking GitHub Releases…",
+                    Pending::Staging => "Downloading…",
+                    Pending::Snoozing => "Snoozing…",
+                }
+                .to_owned(),
+            );
         }
-    }
-
-    /// Reads the apply helper's journal, unless a read is under way.
-    fn poll_journal(&mut self) {
-        if !std::mem::replace(&mut self.polling, true) {
-            self.ask(UpdateAsk::ReadJournal);
-        }
+        Some(match self.said.as_ref()? {
+            Said::CopiedCommand => "Copied the upgrade command.".to_owned(),
+            Said::CopiedReleaseUrl => "Copied the release URL.".to_owned(),
+            Said::Snoozed(version) => {
+                format!("Snoozed v{version} until a newer release; /update keeps it.")
+            }
+        })
     }
 }
 
@@ -313,7 +301,7 @@ pub(super) fn indicator_words(
 /// its value column.
 pub(super) fn settings_status(standing: &UpdateStanding) -> String {
     let Some(snapshot) = standing.snapshot() else {
-        return "not checked yet".to_owned();
+        return NOT_CHECKED.to_owned();
     };
     match &snapshot.eligibility {
         UpdateEligibility::DevBuild => return "development build".to_owned(),
@@ -334,10 +322,7 @@ pub(super) fn settings_status(standing: &UpdateStanding) -> String {
             ..
         } => format!(
             "downloading {}%",
-            (bytes_downloaded.saturating_mul(100))
-                .checked_div(*total_bytes)
-                .unwrap_or(0)
-                .min(100)
+            download_percent(*bytes_downloaded, *total_bytes)
         ),
         UpdateState::Verifying { .. } => "verifying…".to_owned(),
         UpdateState::Applying { target_version } => format!("updating to v{target_version}…"),
@@ -355,12 +340,8 @@ pub(super) fn settings_summary(standing: &UpdateStanding) -> &'static str {
         .snapshot()
         .map(|snapshot| (&snapshot.eligibility, &snapshot.state))
     {
-        Some((UpdateEligibility::DevBuild, _)) => {
-            "This build is not an official release, so it never checks for updates."
-        }
-        Some((UpdateEligibility::NonLastingPath, _)) => {
-            "Shaman runs from a temporary location, so it never checks for updates. Install it to update it."
-        }
+        Some((UpdateEligibility::DevBuild, _)) => DEV_BUILD,
+        Some((UpdateEligibility::NonLastingPath, _)) => NON_LASTING,
         Some((_, UpdateState::Ready { .. })) => {
             "The update is verified and staged. Press Enter to review its release notes and install it."
         }
@@ -372,28 +353,19 @@ pub(super) fn settings_summary(standing: &UpdateStanding) -> &'static str {
 }
 
 impl TuiState {
-    /// Asks for the release notes `/update` shows, where they are wanted.
-    fn want_update_notes(&mut self) {
-        if !self.update.is_open() {
-            return;
-        }
-        if let Some(target) = self.model.update_mut().wanted_release_notes() {
-            self.update.ask(UpdateAsk::ReleaseNotes(target));
-        }
-    }
-
-    /// Takes what the Server pushed or answered of how the updater stands:
-    /// the notes `/update` wants for a release newly in view, and a rollback
-    /// to claim once a frame could show its Notice.
+    /// Takes how the updater stands, as pushed or answered: the Settings
+    /// panel's row follows it, and `/update` asks for the notes of a release
+    /// newly in view.
     pub(super) fn after_update_standing(&mut self) {
         let standing = self.model.update();
         let details = standing.snapshot().map_or_else(
             || settings_summary(standing).to_owned(),
             |snapshot| {
                 format!(
-                    "Shaman v{} · {} · stable track. {}",
+                    "Shaman v{} · {} · {}. {}",
                     snapshot.current_version,
                     snapshot.install_path.display(),
+                    track_words(snapshot.track),
                     settings_summary(standing)
                 )
             },
@@ -403,28 +375,25 @@ impl TuiState {
             details,
         };
         self.settings_panel.hear_software_update(row);
-        self.want_update_notes();
-        if self.model.update().apply().is_some() {
-            self.update.poll_journal();
+        if self.update.is_open() {
+            self.model.update_mut().want_release_notes();
         }
     }
 
     /// Opens `/update` over whatever is on screen.
     fn open_update(&mut self) {
-        self.update.open = true;
+        self.update.view = View::Inspecting;
         self.update.action = 0;
         self.update.notes_scroll = 0;
-        self.update.confirm = None;
         self.update.said = None;
         if self.model.update().snapshot().is_none() {
-            self.update.ask(UpdateAsk::Read);
+            self.model.update_mut().server_answered();
         }
-        self.want_update_notes();
+        self.model.update_mut().want_release_notes();
     }
 
     pub(super) fn close_update(&mut self) {
-        self.update.open = false;
-        self.update.confirm = None;
+        self.update.view = View::Closed;
     }
 }
 
@@ -433,33 +402,34 @@ impl Application {
     /// once. A rollback's Notice is claimed only once the last frame drawn
     /// could show a Notice, so a Client that cannot leaves it to one that can.
     pub fn take_update_asks(&mut self) -> Vec<UpdateAsk> {
-        let mut asks = std::mem::take(&mut self.state.update.asks);
-        if self.state.notice_presentable.get() {
-            asks.extend(
-                self.state
-                    .model
-                    .update_mut()
-                    .take_rollback_claims()
-                    .into_iter()
-                    .map(UpdateAsk::ClaimRollback),
-            );
-        }
-        asks
+        let presentable = self.state.notice_presentable.get();
+        self.state.model.update_mut().take_asks(presentable)
     }
 
-    /// The Client's own Server answered: how its updater stands is read
-    /// afresh.
-    pub(super) fn update_server_answered(&mut self) {
-        self.state.update.ask(UpdateAsk::Read);
+    /// Where Shaman was updated under this TUI, which then leaves: how it
+    /// hands over, and the installed `shaman` to hand over to, where the
+    /// updater said where it is.
+    pub fn update_handoff(&self) -> Option<RunEnd> {
+        let handoff = self.state.update_handoff?;
+        let installed = self.state.model.update().snapshot().map(|snapshot| {
+            crate::updater::installed_shaman(
+                snapshot.install_kind,
+                &snapshot.install_path,
+                crate::updater::Platform::this(),
+            )
+        });
+        Some(RunEnd::Updated { handoff, installed })
     }
 
-    /// Carries out the update command `command`, where it is one.
+    /// Carries out the update command `command`, where it is one. An action
+    /// runs only where `/update` would offer it as the updater stands.
     pub(super) fn invoke_update_command(
         &mut self,
         command: SemanticCommandId,
     ) -> Option<ApplicationTransition> {
         let state = &mut self.state;
         let offered = actions(state.model.update());
+        let offers = |command| offered.iter().any(|action| action.command == command);
         Some(match command {
             SemanticCommandId::UpdateOpen => {
                 state.close_composer_mode();
@@ -471,9 +441,9 @@ impl Application {
                 ApplicationTransition::Continue
             }
             SemanticCommandId::UpdateCheck => {
-                state.update.said = Some("Checking GitHub Releases…".to_owned());
-                state.model.update_mut().note_refusal(None);
-                state.update.ask(UpdateAsk::Check);
+                if state.model.update_mut().ask_check() {
+                    state.update.said = None;
+                }
                 ApplicationTransition::Continue
             }
             SemanticCommandId::UpdateActionPrevious => {
@@ -492,14 +462,6 @@ impl Application {
                 let command = action.command;
                 return self.invoke_update_command(command);
             }
-            SemanticCommandId::UpdateNotesScrollUp => {
-                state.update.scroll_notes(-1);
-                ApplicationTransition::Continue
-            }
-            SemanticCommandId::UpdateNotesScrollDown => {
-                state.update.scroll_notes(1);
-                ApplicationTransition::Continue
-            }
             SemanticCommandId::UpdateNotesPageUp => {
                 let page = state.update.notes_page.get().max(1);
                 state
@@ -514,55 +476,45 @@ impl Application {
                     .scroll_notes(isize::try_from(page).unwrap_or(isize::MAX));
                 ApplicationTransition::Continue
             }
-            SemanticCommandId::UpdateSnooze => {
-                if let Some(release) = state.model.update().release()
-                    && !state.model.update().is_snoozed()
+            SemanticCommandId::UpdateSnooze if offers(command) => {
+                let version = state
+                    .model
+                    .update()
+                    .release()
+                    .map(|release| release.version.clone());
+                if state.model.update_mut().ask_snooze()
+                    && let Some(version) = version
                 {
-                    let version = release.version.clone();
-                    state.update.said = Some(format!(
-                        "Snoozed v{version} until a newer release; /update keeps it."
-                    ));
-                    state.update.ask(UpdateAsk::Snooze(version));
+                    state.update.said = Some(Said::Snoozed(version));
                 }
                 ApplicationTransition::Continue
             }
-            SemanticCommandId::UpdateStage => {
-                state.update.said = None;
-                state.update.ask(UpdateAsk::Stage);
+            SemanticCommandId::UpdateStage if offers(command) => {
+                if state.model.update_mut().ask_stage() {
+                    state.update.said = None;
+                }
                 ApplicationTransition::Continue
             }
-            SemanticCommandId::UpdateApplyConfirm => {
-                if matches!(
-                    state
-                        .model
-                        .update()
-                        .snapshot()
-                        .map(|snapshot| &snapshot.state),
-                    Some(UpdateState::Ready { .. })
-                ) {
-                    state.update.confirm = Some(true);
+            SemanticCommandId::UpdateApplyConfirm if offers(command) => {
+                if state.model.update().can_apply() {
+                    state.update.view = View::Confirming;
                     state.model.update_mut().read_local_work();
-                    state.update.ask(UpdateAsk::ReadLocalWork);
                 }
                 ApplicationTransition::Continue
             }
             SemanticCommandId::UpdateApplyCancel => {
-                state.update.confirm = None;
+                if state.update.confirming() {
+                    state.update.view = View::Inspecting;
+                }
                 ApplicationTransition::Continue
             }
             SemanticCommandId::UpdateApply => {
-                if !state.update.confirming() {
-                    return Some(ApplicationTransition::Continue);
-                }
-                state.close_update();
-                state.model.update_mut().apply_asked();
-                if state.model.update().apply().is_some() {
-                    state.update.ask(UpdateAsk::Apply);
-                    state.update.poll_journal();
+                if state.update.confirming() && state.model.update_mut().ask_apply() {
+                    state.close_update();
                 }
                 ApplicationTransition::Continue
             }
-            SemanticCommandId::UpdateCopyCommand => {
+            SemanticCommandId::UpdateCopyCommand if offers(command) => {
                 let Some(command) = state
                     .model
                     .update()
@@ -571,10 +523,10 @@ impl Application {
                 else {
                     return Some(ApplicationTransition::Continue);
                 };
-                state.update.said = Some("Copied the upgrade command.".to_owned());
+                state.update.said = Some(Said::CopiedCommand);
                 ApplicationTransition::CopyToClipboard(command.into())
             }
-            SemanticCommandId::UpdateCopyReleaseUrl => {
+            SemanticCommandId::UpdateCopyReleaseUrl if offers(command) => {
                 let Some(url) = state
                     .model
                     .update()
@@ -583,60 +535,90 @@ impl Application {
                 else {
                     return Some(ApplicationTransition::Continue);
                 };
-                state.update.said = Some("Copied the release URL.".to_owned());
+                state.update.said = Some(Said::CopiedReleaseUrl);
                 ApplicationTransition::CopyToClipboard(url.into())
             }
+            // An action `/update` does not offer as the updater stands, which
+            // its key or a stale press asked for, does nothing.
+            SemanticCommandId::UpdateSnooze
+            | SemanticCommandId::UpdateStage
+            | SemanticCommandId::UpdateApplyConfirm
+            | SemanticCommandId::UpdateCopyCommand
+            | SemanticCommandId::UpdateCopyReleaseUrl => ApplicationTransition::Continue,
             _ => return None,
         })
     }
 
-    /// Takes what an [`UpdateAsk`] came to.
+    /// Takes what an [`UpdateAsk`] came to: a rollback's Notice raised where
+    /// the Server gave this TUI it, and an apply refused said in `/update`,
+    /// opened again over the overlay it took down.
     pub(super) fn hear_update_answer(&mut self, answer: UpdateAnswer) {
         let state = &mut self.state;
-        match answer {
-            UpdateAnswer::Standing(snapshot) => {
-                state.model.update_mut().hear(*snapshot);
-                if state.update.said.as_deref() == Some("Checking GitHub Releases…") {
-                    state.update.said = None;
-                }
-                state.after_update_standing();
+        match state.model.hear_update_answer(answer) {
+            UpdateHeard::Nothing => {}
+            UpdateHeard::RolledBack(notice) => {
+                state.application_notice.receive_update_rolled_back(&notice);
             }
-            UpdateAnswer::Refused { ask, message } => match ask {
-                UpdateAsk::Apply => state.model.update_mut().apply_answered(Some(message)),
-                UpdateAsk::Check | UpdateAsk::Stage | UpdateAsk::Snooze(_) => {
-                    state.update.said = None;
-                    state.model.update_mut().note_refusal(Some(message));
-                }
-                // A reading that failed leaves what was held, which a
-                // reconnect reads afresh.
-                _ => {}
-            },
-            UpdateAnswer::ReleaseNotes { target, notes } => {
-                state.model.update_mut().hear_release_notes(&target, notes);
-            }
-            UpdateAnswer::Applying => {
-                state.model.update_mut().apply_answered(None);
-                state.update.poll_journal();
-            }
-            UpdateAnswer::RollbackClaimed { notice, claimed } => {
-                if let Some(text) = state.model.rollback_notice_claimed(notice, claimed) {
-                    state
-                        .application_notice
-                        .receive_update_rolled_back(notice, &text);
-                }
-            }
-            UpdateAnswer::LocalWork(working) => {
-                if state.model.update().local_work() == &LocalWork::Reading {
-                    state.model.update_mut().hear_local_work(working);
-                }
-            }
-            UpdateAnswer::Journal(journal) => {
-                state.update.polling = false;
-                if state.model.update().apply().is_some() {
-                    state.model.update_mut().hear_journal(journal.as_deref());
-                    state.update.poll_journal();
-                }
+            UpdateHeard::ApplyRefused(_) => {
+                state.update.view = View::Inspecting;
+                state.update.said = None;
             }
         }
+        state.after_update_standing();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use shaman_client_model::update::{ApplyOrigin, UpdateHandoff};
+
+    use super::{UPDATED, hand_over};
+
+    fn handed_over(origin: ApplyOrigin, installed: Option<&Path>) -> (bool, String) {
+        let mut out = Vec::new();
+        let mut started = false;
+        hand_over(
+            UpdateHandoff { origin },
+            installed,
+            |command| {
+                started = true;
+                assert_eq!(command.get_program(), Path::new("installed-shaman"));
+                std::io::Error::from(std::io::ErrorKind::NotFound)
+            },
+            &mut out,
+        );
+        (started, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn the_tui_that_asked_starts_the_installed_shaman_and_says_so_where_that_fails() {
+        let (started, said) = handed_over(ApplyOrigin::Asked, Some(Path::new("installed-shaman")));
+        assert_eq!(
+            started,
+            cfg!(unix),
+            "only Unix starts the new build in place"
+        );
+        assert!(said.ends_with(&format!("{UPDATED}\n")), "{said}");
+        if cfg!(unix) {
+            assert!(
+                said.starts_with("Could not start installed-shaman"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_tui_leaves_saying_to_run_shaman_again() {
+        assert_eq!(
+            handed_over(ApplyOrigin::Heard, Some(Path::new("installed-shaman"))),
+            (false, format!("{UPDATED}\n"))
+        );
+        assert_eq!(
+            handed_over(ApplyOrigin::Asked, None),
+            (false, format!("{UPDATED}\n")),
+            "with nowhere named to start, the asking TUI leaves too"
+        );
     }
 }

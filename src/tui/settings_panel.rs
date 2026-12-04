@@ -163,8 +163,6 @@ impl SettingsTab {
     }
 }
 
-/// Where the panel is and what it last heard, which is all the state an edit
-/// needs: the values themselves live in the snapshot.
 /// What the row heading General is called.
 const SOFTWARE_UPDATE: &str = "Software update";
 
@@ -181,12 +179,14 @@ pub(super) struct SoftwareUpdateRow {
 impl Default for SoftwareUpdateRow {
     fn default() -> Self {
         Self {
-            status: "not checked yet".to_owned(),
+            status: super::update::NOT_CHECKED.to_owned(),
             details: String::new(),
         }
     }
 }
 
+/// Where the panel is and what it last heard, which is all the state an edit
+/// needs: the values themselves live in the snapshot.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SettingsPanel {
     open: bool,
@@ -1979,8 +1979,9 @@ impl SettingsPanel {
         // reader is reading.
         match self.selected(inventory)? {
             Selected::Row(entry) => match entry.opens() {
-                // `updates.mode` is cycled by Enter as by Space, standing
-                // beneath the row that leads into `/update`.
+                // Enter never edits a value, save `updates.mode`'s, which is
+                // cycled by Enter as by Space beneath the row leading into
+                // `/update`, as its prototype has it.
                 RowOpens::Nothing => match entry {
                     PanelEntry::Setting(descriptor) if descriptor.key == keys::UPDATES_MODE => {
                         Some(RowOpened::Cycle)

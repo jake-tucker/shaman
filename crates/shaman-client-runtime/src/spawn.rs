@@ -1549,3 +1549,149 @@ pub(crate) fn remote_failure_from_session_error(
 
 #[cfg(test)]
 mod tests;
+
+/// Carries out what the model asks of this machine's Server's updater, or of
+/// its apply helper's journal beneath `updates`, answering on `arrivals`. A
+/// rollback's Notice is claimed as the Client run `claimant`, again while it
+/// is not heard, so a Server that could not answer at first is asked once it
+/// can.
+pub(crate) fn spawn_update_ask(
+    commands: Administration,
+    local: SessionCommands,
+    ask: shaman_client_model::update::UpdateAsk,
+    claimant: uuid::Uuid,
+    updates: Option<crate::runtime::UpdateFiles>,
+    arrivals: UnboundedSender<Arrival>,
+) {
+    use shaman_client_model::update::{UpdateAnswer, UpdateAsk, working_titles};
+    tokio::spawn(async move {
+        let standing = |answer: Result<shaman_protocol::update::UpdateSnapshot>, ask: UpdateAsk| {
+            match answer {
+                Ok(snapshot) => UpdateAnswer::Standing {
+                    ask,
+                    snapshot: Box::new(snapshot),
+                },
+                Err(error) => UpdateAnswer::Refused {
+                    ask,
+                    message: error.to_string(),
+                },
+            }
+        };
+        let answer = match ask.clone() {
+            UpdateAsk::Read => standing(commands.update().await, ask),
+            UpdateAsk::Check => standing(commands.check_for_update().await, ask),
+            UpdateAsk::Stage => standing(commands.stage_update().await, ask),
+            UpdateAsk::Snooze(version) => standing(commands.snooze_update(version).await, ask),
+            UpdateAsk::ReleaseNotes(target) => UpdateAnswer::ReleaseNotes {
+                target,
+                notes: commands
+                    .update_release_notes()
+                    .await
+                    .map_err(|error| error.to_string()),
+            },
+            UpdateAsk::Apply => match commands
+                .apply_update(shaman_protocol::update::ApplyUpdateRequest {
+                    caller_spawn: false,
+                    gui_env: graphical_environment(),
+                })
+                .await
+            {
+                Ok(_) => UpdateAnswer::Applying,
+                Err(error) => UpdateAnswer::Refused {
+                    ask,
+                    message: error.to_string(),
+                },
+            },
+            UpdateAsk::ClaimRollback(notice) => {
+                let mut backoff = RecoveryBackoff::new(
+                    std::time::Duration::from_millis(250),
+                    std::time::Duration::from_secs(5),
+                );
+                loop {
+                    match commands.claim_rollback_notice(notice, claimant).await {
+                        Ok(claimed) => break UpdateAnswer::RollbackClaimed { notice, claimed },
+                        Err(error) => {
+                            tracing::debug!("could not claim a rollback's notice: {error:#}");
+                            tokio::time::sleep(backoff.next()).await;
+                        }
+                    }
+                }
+            }
+            UpdateAsk::ReadLocalWork => {
+                UpdateAnswer::LocalWork(local.list_sessions(None).await.ok().map(working_titles))
+            }
+            UpdateAsk::ReadJournal | UpdateAsk::PollJournal => {
+                let Some(updates) = updates else {
+                    return;
+                };
+                if ask == UpdateAsk::PollJournal {
+                    tokio::time::sleep(updates.journal_poll).await;
+                }
+                let dir = updates.dir;
+                let reading = tokio::task::spawn_blocking(move || read_journal(&dir))
+                    .await
+                    .unwrap_or_default();
+                UpdateAnswer::Journal(Box::new(reading))
+            }
+        };
+        let _ = arrivals.send(Arrival::Answer(RuntimeEvent::Update(answer)));
+    });
+}
+
+/// The apply helper's journal beneath `updates`, and whether a helper runs.
+fn read_journal(updates: &std::path::Path) -> shaman_client_model::update::JournalReading {
+    shaman_client_model::update::JournalReading {
+        journal: std::fs::read(updates.join(shaman_protocol::update::APPLY_JOURNAL_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+        helper_running: shaman_managed_client::update_leftovers::helper_running(updates),
+    }
+}
+
+/// What the apply helper relaunches the desktop app into on Linux, where it
+/// was open: this Client's graphical session, where it has one.
+fn graphical_environment() -> std::collections::HashMap<String, String> {
+    if !cfg!(target_os = "linux") {
+        return std::collections::HashMap::new();
+    }
+    [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+    .collect()
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::read_journal;
+
+    #[test]
+    fn a_journal_is_read_whole_or_not_at_all_beside_whether_a_helper_runs() {
+        let updates = tempfile::tempdir().unwrap();
+        assert_eq!(read_journal(updates.path()), Default::default());
+        let journal = updates
+            .path()
+            .join(shaman_protocol::update::APPLY_JOURNAL_FILE);
+        std::fs::write(&journal, br#"{"from_version": "0.5"#).unwrap();
+        assert_eq!(
+            read_journal(updates.path()).journal,
+            None,
+            "a journal half written reads as none"
+        );
+        std::fs::write(
+            &journal,
+            br#"{"from_version":"0.5.3","target_version":"0.6.0","phase":"replacing","install_kind":"bare","started_at":0}"#,
+        )
+        .unwrap();
+        let reading = read_journal(updates.path());
+        assert_eq!(
+            reading.journal.map(|journal| journal.phase),
+            Some(shaman_protocol::update::ApplyPhase::Replacing)
+        );
+        assert!(!reading.helper_running, "a journal holds no lock");
+    }
+}

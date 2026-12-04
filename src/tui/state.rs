@@ -684,6 +684,9 @@ pub struct TuiState {
     /// `/update`, the confirmation over it, and what they ask of this
     /// machine's Server's updater.
     pub(super) update: super::update::UpdateSurface,
+    /// Where Shaman was updated under this Client, which then leaves to hand
+    /// over to the new build.
+    pub(super) update_handoff: Option<shaman_client_model::update::UpdateHandoff>,
     /// The Usage Metrics view, drawn over the whole frame while it is open.
     pub(super) metrics_view: MetricsView,
     /// Onboarding, open over whatever is on screen while the reader takes it.
@@ -819,6 +822,7 @@ impl TuiState {
             relay_overlay: RelayOverlay::default(),
             context_overlay: ContextOverlay::default(),
             update: super::update::UpdateSurface::default(),
+            update_handoff: None,
             metrics_view: MetricsView::default(),
             onboarding: Onboarding::default(),
             local_onboarded: None,
@@ -2297,7 +2301,8 @@ impl TuiState {
     pub(super) fn reconnect_overlay_visible(&self) -> bool {
         // An apply stops this machine's Server on purpose, and its own
         // overlay says what is happening instead.
-        self.model.connection().local_loss_presented() && self.model.update().apply().is_none()
+        self.model.connection().local_loss_presented()
+            && self.model.update().applying_overlay().is_none()
     }
 
     /// Applies an event of the catalog the Outlook is turned toward, or of
@@ -9614,18 +9619,14 @@ impl Application {
         match event {
             ManagedEvent::Fatal(error) => Err(anyhow!(error)),
             // The `shaman` on disk is the Server's new build: Shaman was
-            // updated under this Client, which hands over to it.
+            // updated under this Client, which hands over to it where it
+            // watched the apply, and otherwise names the side to update.
             ManagedEvent::AnotherRelease(
                 shaman_client_model::another_release::AnotherRelease::Updated,
-            ) => Err(super::update::UpdatedHandoff {
-                initiated: self
-                    .state
-                    .model
-                    .update()
-                    .apply()
-                    .is_some_and(|apply| apply.initiated),
+            ) if self.state.model.update().updated_under().is_some() => {
+                self.state.update_handoff = self.state.model.update().updated_under();
+                Ok(ApplicationTransition::Exit)
             }
-            .into()),
             ManagedEvent::AnotherRelease(release) => Err(anyhow!(release.in_a_terminal())),
             event @ ManagedEvent::ServerShutdown(_) => {
                 self.state.apply(event);
@@ -9637,16 +9638,12 @@ impl Application {
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
-                let connected = matches!(&event, ManagedEvent::Connected(_));
                 let applied = self.state.apply(event);
                 // Answering as another build, the Server was updated under
-                // this Client, which hands over to the new one; answering at
-                // all, how its updater stands is read afresh.
-                if let Some(handoff) = applied.update_handoff.clone() {
-                    return Err(super::update::UpdatedHandoff::from(handoff).into());
-                }
-                if connected {
-                    self.update_server_answered();
+                // this Client, which leaves to hand over to the new one.
+                if let Some(handoff) = applied.update_handoff {
+                    self.state.update_handoff = Some(handoff);
+                    return Ok(ApplicationTransition::Exit);
                 }
                 // What a Server answering asks again of what its loss cut
                 // off goes beside whatever this event's own transition is,
@@ -10452,8 +10449,6 @@ impl Application {
             | SemanticCommandId::UpdateActionPrevious
             | SemanticCommandId::UpdateActionNext
             | SemanticCommandId::UpdateActionRun
-            | SemanticCommandId::UpdateNotesScrollUp
-            | SemanticCommandId::UpdateNotesScrollDown
             | SemanticCommandId::UpdateNotesPageUp
             | SemanticCommandId::UpdateNotesPageDown
             | SemanticCommandId::UpdateSnooze
@@ -13318,7 +13313,7 @@ impl Application {
     pub fn command_for_terminal_input(&self, event: InputEvent) -> Option<CommandId> {
         // While an apply is watched its overlay covers the whole frame, and
         // only leaving reaches past it.
-        if self.state.model.update().apply().is_some() {
+        if self.state.model.update().applying_overlay().is_some() {
             return super::keymap::command_for_applying_overlay_event(event);
         }
         self.refresh_text_selection();

@@ -15,7 +15,7 @@ use crate::{
     events::ManagedEvent,
     fixtures::{lose_own_server, model, own_lifecycle},
     notice::NoticeKind,
-    update::UpdateHandoff,
+    update::{ApplyOrigin, UpdateAnswer, UpdateAsk, UpdateHandoff, UpdateHeard},
 };
 
 fn answers_as(model: &mut crate::client::ClientModel, build: &str) -> super::Applied {
@@ -63,7 +63,9 @@ fn an_apply_heard_hands_over_to_the_new_build_without_a_restart_notice() {
     let applied = answers_as(&mut model, "v2");
     assert_eq!(
         applied.update_handoff,
-        Some(UpdateHandoff { initiated: false })
+        Some(UpdateHandoff {
+            origin: ApplyOrigin::Heard
+        })
     );
     assert!(
         model.notices().showing().is_none(),
@@ -98,16 +100,19 @@ fn a_rolled_back_apply_raises_its_notice_once_given_and_never_the_restart() {
             Some(notice),
         ),
     );
-    assert_eq!(
-        model.update_mut().take_rollback_claims(),
-        vec![uuid::Uuid::from_u128(7)]
-    );
-    assert_eq!(
+    assert!(
         model
-            .rollback_notice_claimed(uuid::Uuid::from_u128(7), true)
-            .as_deref(),
-        Some("Update to v0.6.0 failed and was rolled back to v0.5.3")
+            .update_mut()
+            .take_asks(true)
+            .contains(&UpdateAsk::ClaimRollback(uuid::Uuid::from_u128(7)))
     );
+    assert!(matches!(
+        model.hear_update_answer(UpdateAnswer::RollbackClaimed {
+            notice: uuid::Uuid::from_u128(7),
+            claimed: true,
+        }),
+        UpdateHeard::RolledBack(_)
+    ));
     let showing = model.notices().showing().expect("the rollback is told");
     assert_eq!(showing.kind, NoticeKind::UpdateRolledBack);
 }

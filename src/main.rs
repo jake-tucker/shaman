@@ -368,52 +368,38 @@ async fn main() -> Result<ExitCode> {
             shaman::managed_client::update_leftovers::sweep_beside_current_executable(
                 config.data_dir(),
             );
-            let _log_guard = logging::init(config.runtime(), logging::Role::Client)
+            let log_guard = logging::init(config.runtime(), logging::Role::Client)
                 .context("initialize client logging")?;
-            // Read before anything is replaced: once an update swaps the
-            // install, this process's own path may name what was set aside.
-            let installed = std::env::current_exe().ok();
             let updates_dir = config.data_dir().join("updates");
             let client = ManagedClient::connect(config)
                 .await
                 .context("prepare the managed Shaman server connection")?;
-            let finished = tui::run(client, Some(updates_dir)).await;
-            let handoff = finished
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<tui::UpdatedHandoff>())
-                .copied();
-            match handoff {
-                Some(handoff) => {
-                    hand_over_to_the_update(handoff, installed.as_deref());
+            match tui::run(client, Some(updates_dir)).await? {
+                tui::RunEnd::Left => Ok(()),
+                tui::RunEnd::Updated { handoff, installed } => {
+                    tracing::info!(?installed, "handing over to the updated shaman");
+                    // `exec` runs no destructors: the Log is flushed first.
+                    drop(log_guard);
+                    tui::hand_over(handoff, installed.as_deref(), exec, &mut std::io::stdout());
                     Ok(())
                 }
-                None => finished,
             }
         }
     };
     finished.map(|()| ExitCode::SUCCESS)
 }
 
-/// Leaves for the build Shaman was updated to, the terminal already given
-/// back: the TUI that asked for the update starts the installed `shaman` in
-/// its place where it can — on Unix, replacing this process in the same
-/// directory with the same arguments — and every other, or one whose start
-/// fails, says to run `shaman` again.
-fn hand_over_to_the_update(handoff: tui::UpdatedHandoff, installed: Option<&std::path::Path>) {
-    #[cfg(unix)]
-    if handoff.initiated
-        && let Some(installed) = installed
-    {
-        use std::os::unix::process::CommandExt as _;
-        let failed = std::process::Command::new(installed)
-            .args(std::env::args_os().skip(1))
-            .exec();
-        tracing::warn!(%failed, "could not start the updated shaman in this terminal");
-    }
-    #[cfg(not(unix))]
-    let _ = (handoff, installed);
-    println!("{}", tui::UPDATED);
+/// Replaces this process with what `command` runs, returning only where that
+/// failed.
+#[cfg(unix)]
+fn exec(command: &mut std::process::Command) -> std::io::Error {
+    std::os::unix::process::CommandExt::exec(command)
+}
+
+/// Nothing replaces a process off Unix, so the TUI leaves instead.
+#[cfg(not(unix))]
+fn exec(_command: &mut std::process::Command) -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::Unsupported)
 }
 
 fn default_client_config() -> Result<ManagedClientConfig> {

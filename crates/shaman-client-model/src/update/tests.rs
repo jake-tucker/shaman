@@ -234,6 +234,37 @@ fn update_describes_itself_as_the_updater_stands() {
     assert_eq!(heard(UpdateState::Checking).command_description(), None);
 }
 
+fn claims(standing: &mut UpdateStanding) -> Vec<Uuid> {
+    standing
+        .take_asks(true)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            UpdateAsk::ClaimRollback(notice) => Some(notice),
+            _ => None,
+        })
+        .collect()
+}
+
+fn claimed(standing: &mut UpdateStanding, notice: u128, claimed: bool) -> UpdateHeard {
+    standing.hear_answer(UpdateAnswer::RollbackClaimed {
+        notice: Uuid::from_u128(notice),
+        claimed,
+    })
+}
+
+fn journal_read(phase: Option<ApplyPhase>, helper_running: bool) -> UpdateAnswer {
+    UpdateAnswer::Journal(Box::new(JournalReading {
+        journal: phase.map(journal),
+        helper_running,
+    }))
+}
+
+fn applying() -> UpdateState {
+    UpdateState::Applying {
+        target_version: "0.6.0".to_owned(),
+    }
+}
+
 #[test]
 fn a_rollback_is_claimed_once_and_raised_only_where_given() {
     let mut standing = UpdateStanding::default();
@@ -243,29 +274,31 @@ fn a_rollback_is_claimed_once_and_raised_only_where_given() {
     };
     standing.hear(pushed.clone());
     standing.hear(pushed.clone());
-    assert_eq!(standing.take_rollback_claims(), vec![Uuid::from_u128(1)]);
-    assert!(standing.take_rollback_claims().is_empty());
+    assert!(
+        standing.take_asks(false).is_empty(),
+        "nothing is claimed where no Notice could be shown"
+    );
+    assert_eq!(claims(&mut standing), vec![Uuid::from_u128(1)]);
+    assert!(claims(&mut standing).is_empty());
     standing.hear(pushed);
     assert!(
-        standing.take_rollback_claims().is_empty(),
+        claims(&mut standing).is_empty(),
         "the same rollback pushed again is claimed no more"
     );
     assert_eq!(
-        standing
-            .rollback_claimed(Uuid::from_u128(1), true)
-            .as_deref(),
-        Some("Update to v0.6.0 failed and was rolled back to v0.5.3")
+        claimed(&mut standing, 1, true),
+        UpdateHeard::RolledBack(rollback(1))
     );
-    assert_eq!(standing.rollback_claimed(Uuid::from_u128(1), true), None);
+    assert_eq!(claimed(&mut standing, 1, true), UpdateHeard::Nothing);
 
     standing.hear(UpdateSnapshot {
         rollback_notice: Some(rollback(2)),
         ..snapshot(ready("0.6.0"))
     });
-    assert_eq!(standing.take_rollback_claims(), vec![Uuid::from_u128(2)]);
+    assert_eq!(claims(&mut standing), vec![Uuid::from_u128(2)]);
     assert_eq!(
-        standing.rollback_claimed(Uuid::from_u128(2), false),
-        None,
+        claimed(&mut standing, 2, false),
+        UpdateHeard::Nothing,
         "a Notice given to another Client is raised by none here"
     );
 }
@@ -274,14 +307,18 @@ fn a_rollback_is_claimed_once_and_raised_only_where_given() {
 fn routine_availability_raises_nothing_to_claim() {
     let mut standing = heard(ready("0.6.0"));
     standing.hear(snapshot(manual("0.6.1")));
-    assert!(standing.take_rollback_claims().is_empty());
+    assert!(claims(&mut standing).is_empty());
 }
 
 #[test]
 fn release_notes_are_read_once_for_the_release_in_view() {
     let mut standing = heard(ready("0.6.0"));
-    assert_eq!(standing.wanted_release_notes().as_deref(), Some("0.6.0"));
-    assert_eq!(standing.wanted_release_notes(), None);
+    standing.want_release_notes();
+    standing.want_release_notes();
+    assert_eq!(
+        standing.take_asks(false),
+        vec![UpdateAsk::ReleaseNotes("0.6.0".to_owned())]
+    );
     assert_eq!(
         standing.release_notes(),
         Some(&ReleaseNotesReading::Reading)
@@ -292,12 +329,18 @@ fn release_notes_are_read_once_for_the_release_in_view() {
         compare_url: "https://github.com/jake-tucker/shaman/compare/v0.5.3...v0.6.0".to_owned(),
         truncated: false,
     };
-    standing.hear_release_notes("0.5.9", Ok(notes.clone()));
+    standing.hear_answer(UpdateAnswer::ReleaseNotes {
+        target: "0.5.9".to_owned(),
+        notes: Ok(notes.clone()),
+    });
     assert_eq!(
         standing.release_notes(),
         Some(&ReleaseNotesReading::Reading)
     );
-    standing.hear_release_notes("0.6.0", Ok(notes.clone()));
+    standing.hear_answer(UpdateAnswer::ReleaseNotes {
+        target: "0.6.0".to_owned(),
+        notes: Ok(notes.clone()),
+    });
     assert_eq!(
         standing.release_notes(),
         Some(&ReleaseNotesReading::Read(notes))
@@ -305,42 +348,109 @@ fn release_notes_are_read_once_for_the_release_in_view() {
     // A newer release wants its own.
     standing.hear(snapshot(ready("0.6.1")));
     assert_eq!(standing.release_notes(), None);
-    assert_eq!(standing.wanted_release_notes().as_deref(), Some("0.6.1"));
+    standing.want_release_notes();
+    assert_eq!(
+        standing.take_asks(false),
+        vec![UpdateAsk::ReleaseNotes("0.6.1".to_owned())]
+    );
 }
 
 #[test]
-fn an_apply_asked_for_steps_through_the_helpers_journal() {
+fn an_apply_asked_for_reads_the_journal_at_once_and_then_polls_it() {
     let mut standing = heard(ready("0.6.0"));
-    standing.apply_asked();
+    assert!(standing.ask_apply());
     let apply = standing.apply().unwrap();
-    assert!(apply.initiated);
+    assert!(apply.initiated());
     assert_eq!(apply.step, ApplyStep::Stopping);
+    assert_eq!(
+        standing.take_asks(false),
+        vec![UpdateAsk::Apply, UpdateAsk::ReadJournal],
+        "the journal is read once before any pause"
+    );
     // A snapshot older than the asking ends nothing.
     standing.hear(snapshot(ready("0.6.0")));
     assert!(standing.apply().is_some());
-    standing.apply_answered(None);
-    standing.hear(snapshot(UpdateState::Applying {
-        target_version: "0.6.0".to_owned(),
-    }));
-    standing.hear_journal(Some(&journal(ApplyPhase::Snapshotting)));
+    standing.hear_answer(UpdateAnswer::Applying);
+    standing.hear(snapshot(applying()));
+    standing.hear_answer(journal_read(Some(ApplyPhase::Snapshotting), true));
     assert_eq!(standing.apply().unwrap().step, ApplyStep::Snapshotting);
-    standing.hear_journal(Some(&journal(ApplyPhase::Starting)));
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::PollJournal]);
+    standing.hear_answer(journal_read(Some(ApplyPhase::Starting), true));
     assert_eq!(standing.apply().unwrap().step, ApplyStep::Starting);
     // A phase never steps back, and one unknown leaves the step alone.
-    standing.hear_journal(Some(&journal(ApplyPhase::Stopping)));
-    standing.hear_journal(Some(&journal(ApplyPhase::Unknown)));
+    standing.hear_answer(journal_read(Some(ApplyPhase::Stopping), true));
+    standing.hear_answer(journal_read(Some(ApplyPhase::Unknown), true));
     assert_eq!(standing.apply().unwrap().step, ApplyStep::Starting);
-    standing.hear_journal(Some(&journal(ApplyPhase::RollingBack)));
+    standing.hear_answer(journal_read(Some(ApplyPhase::RollingBack), true));
     assert!(standing.apply().unwrap().rolling_back);
-    standing.hear_journal(None);
-    assert!(standing.apply().is_some());
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::PollJournal]);
+}
+
+#[test]
+fn a_helper_seen_running_and_then_gone_lets_the_clients_own_recovery_stand() {
+    let mut standing = heard(ready("0.6.0"));
+    standing.ask_apply();
+    standing.take_asks(false);
+    // Before the helper has taken its lock, none running says nothing.
+    standing.hear_answer(journal_read(None, false));
+    assert!(standing.applying_overlay().is_some());
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::PollJournal]);
+    standing.hear_answer(journal_read(Some(ApplyPhase::Replacing), true));
+    standing.take_asks(false);
+    // A helper that died leaves its journal behind, holding nothing.
+    standing.hear_answer(journal_read(Some(ApplyPhase::Replacing), false));
+    assert_eq!(standing.applying_overlay(), None);
+    assert!(
+        standing.apply().is_some(),
+        "a new build answering still hands over"
+    );
+    assert!(
+        standing.take_asks(false).is_empty(),
+        "a helper gone is polled no more"
+    );
+}
+
+#[test]
+fn a_client_that_missed_the_apply_finds_it_in_the_journal_as_its_server_goes() {
+    let mut standing = heard(ready("0.6.0"));
+    standing.hear_connected("v1", false);
+    standing.take_asks(false);
+    standing.server_lost();
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::ReadJournal]);
+    standing.hear_answer(journal_read(Some(ApplyPhase::Stopping), true));
+    let apply = standing
+        .apply()
+        .expect("the apply is watched from the journal");
+    assert_eq!(apply.origin, ApplyOrigin::Heard);
+    assert_eq!(
+        standing.hear_connected("v2", true),
+        Some(UpdateHandoff {
+            origin: ApplyOrigin::Heard
+        })
+    );
+
+    let mut idle = heard(ready("0.6.0"));
+    idle.server_lost();
+    idle.take_asks(false);
+    idle.hear_answer(journal_read(None, false));
+    assert!(
+        idle.apply().is_none(),
+        "a Server that merely went is no apply"
+    );
+    assert!(idle.take_asks(false).is_empty());
 }
 
 #[test]
 fn a_refused_apply_ends_its_watch_with_why() {
     let mut standing = heard(ready("0.6.0"));
-    standing.apply_asked();
-    standing.apply_answered(Some("An update is already being applied".to_owned()));
+    standing.ask_apply();
+    assert_eq!(
+        standing.hear_answer(UpdateAnswer::Refused {
+            ask: UpdateAsk::Apply,
+            message: "An update is already being applied".to_owned(),
+        }),
+        UpdateHeard::ApplyRefused("An update is already being applied".to_owned())
+    );
     assert!(standing.apply().is_none());
     assert_eq!(
         standing.refusal(),
@@ -349,25 +459,73 @@ fn a_refused_apply_ends_its_watch_with_why() {
 }
 
 #[test]
+fn only_what_the_updater_allows_is_asked_and_awaited_as_pending() {
+    let mut dev = UpdateStanding::default();
+    dev.hear(UpdateSnapshot {
+        eligibility: UpdateEligibility::DevBuild,
+        ..snapshot(UpdateState::Idle {
+            last_checked_at: None,
+        })
+    });
+    assert!(!dev.ask_check(), "a development build never checks");
+    assert!(dev.take_asks(false).is_empty());
+
+    let mut downloading = heard(UpdateState::Downloading {
+        release: release("0.6.0"),
+        bytes_downloaded: 1,
+        total_bytes: 2,
+    });
+    assert!(!downloading.ask_check());
+    assert!(!downloading.ask_stage());
+    assert!(!downloading.ask_apply());
+
+    let mut available = heard(UpdateState::Available {
+        release: release("0.6.0"),
+        manual_only: None,
+    });
+    assert!(available.ask_check());
+    assert_eq!(available.pending(), Some(Pending::Checking));
+    assert!(!available.ask_check(), "one check at a time");
+    available.hear_answer(UpdateAnswer::Standing {
+        ask: UpdateAsk::Check,
+        snapshot: Box::new(snapshot(UpdateState::Available {
+            release: release("0.6.0"),
+            manual_only: None,
+        })),
+    });
+    assert_eq!(available.pending(), None);
+    assert!(available.ask_stage());
+    available.hear_answer(UpdateAnswer::Refused {
+        ask: UpdateAsk::Stage,
+        message: "no room".to_owned(),
+    });
+    assert_eq!(available.pending(), None);
+    assert_eq!(available.refusal(), Some("no room"));
+    assert!(!heard(manual("0.6.0")).can_stage());
+}
+
+#[test]
 fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch() {
     let mut initiating = heard(ready("0.6.0"));
     assert_eq!(initiating.hear_connected("v1", false), None);
-    initiating.apply_asked();
-    initiating.apply_answered(None);
+    initiating.ask_apply();
+    initiating.hear_answer(UpdateAnswer::Applying);
     assert_eq!(
         initiating.hear_connected("v2", true),
-        Some(UpdateHandoff { initiated: true })
+        Some(UpdateHandoff {
+            origin: ApplyOrigin::Asked
+        })
     );
 
     let mut peer = UpdateStanding::default();
     peer.hear_connected("v1", false);
-    peer.hear(snapshot(UpdateState::Applying {
-        target_version: "0.6.0".to_owned(),
-    }));
-    assert!(!peer.apply().unwrap().initiated);
+    peer.hear(snapshot(applying()));
+    assert!(!peer.apply().unwrap().initiated());
     assert_eq!(
         peer.hear_connected("v2", true),
-        Some(UpdateHandoff { initiated: false })
+        Some(UpdateHandoff {
+            origin: ApplyOrigin::Heard
+        })
     );
 
     let mut unwatched = UpdateStanding::default();
@@ -377,12 +535,11 @@ fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch
         None,
         "another build with no apply watched is none of this Client's update"
     );
+    assert_eq!(unwatched.updated_under(), None);
 
     let mut rolled_back = UpdateStanding::default();
     rolled_back.hear_connected("v1", false);
-    rolled_back.hear(snapshot(UpdateState::Applying {
-        target_version: "0.6.0".to_owned(),
-    }));
+    rolled_back.hear(snapshot(applying()));
     // The same instance answering again, its stream cut, ends nothing.
     assert_eq!(rolled_back.hear_connected("v1", false), None);
     assert!(rolled_back.apply().is_some());
@@ -393,9 +550,7 @@ fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch
 #[test]
 fn a_watched_apply_the_server_says_is_over_is_let_go_of() {
     let mut standing = UpdateStanding::default();
-    standing.hear(snapshot(UpdateState::Applying {
-        target_version: "0.6.0".to_owned(),
-    }));
+    standing.hear(snapshot(applying()));
     assert!(standing.apply().is_some());
     standing.hear(snapshot(UpdateState::Failed {
         phase: UpdateFailurePhase::Apply,
@@ -435,7 +590,8 @@ fn the_confirmation_speaks_of_this_machine_alone() {
 fn local_work_is_read_afresh_after_a_reconnect() {
     let mut standing = UpdateStanding::default();
     standing.read_local_work();
-    standing.hear_local_work(Some(vec!["Refactor".to_owned()]));
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::ReadLocalWork]);
+    standing.hear_answer(UpdateAnswer::LocalWork(Some(vec!["Refactor".to_owned()])));
     assert_eq!(
         standing.local_work(),
         &LocalWork::Read(vec!["Refactor".to_owned()])

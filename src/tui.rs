@@ -102,4 +102,4 @@ pub use state::{
     ScrollDirection, SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest,
     WorkspaceResolutionSurface,
 };
-pub use update::{UPDATED, UpdateAnswer, UpdateAsk, UpdatedHandoff};
+pub use update::{RunEnd, UPDATED, UpdateAnswer, UpdateAsk, UpdateHandoff, hand_over};

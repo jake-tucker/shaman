@@ -5727,6 +5727,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "http",
+ "serde_json",
  "shaman",
  "shaman-build-id",
  "shaman-client",

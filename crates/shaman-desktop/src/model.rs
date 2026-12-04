@@ -521,6 +521,12 @@ impl Window {
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 return self.take_usage_metrics_read(request_id, result.map(|r| *r));
             }
+            // The shared model holds what the updater answered, and raises a
+            // rollback's Notice where this app was given it.
+            RuntimeEvent::Update(answer) => {
+                self.model.hear_update_answer(answer);
+                return Vec::new();
+            }
             RuntimeEvent::InsightsRead { request_id, result } => {
                 self.take_insights_read(request_id, result.map(|r| *r));
                 return Vec::new();

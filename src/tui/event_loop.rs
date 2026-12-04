@@ -92,12 +92,13 @@ type TuiAsk = Ask<TuiClient>;
 type TuiEvent = Event<TuiClient>;
 
 /// Runs the TUI over `client` until its reader leaves, or until Shaman was
-/// updated under it, which it ends with an [`UpdatedHandoff`] for its caller
-/// to act on. `updates_dir` is where this machine's updater keeps an apply
+/// updated under it, which it says for its caller to hand over to the new
+/// build. `updates_dir` is where this machine's updater keeps an apply
 /// helper's journal, which the TUI follows an apply through.
-///
-/// [`UpdatedHandoff`]: crate::tui::UpdatedHandoff
-pub async fn run(client: ManagedClient, updates_dir: Option<PathBuf>) -> Result<()> {
+pub async fn run(
+    client: ManagedClient,
+    updates_dir: Option<PathBuf>,
+) -> Result<super::update::RunEnd> {
     let workspace =
         std::env::current_dir().map_err(|error| anyhow!("read current workspace: {error}"))?;
     let mut session = TerminalSession::enter()?;
@@ -174,18 +175,14 @@ async fn run_loop(
     terminal_facts: TerminalFacts,
     mut input: TerminalEvents,
     updates_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<super::update::RunEnd> {
     let config_root = client.config_dir().map(PathBuf::from);
     let application = Application::new(workspace, terminal_facts);
     let application = match config_root {
         Some(config_root) => application.with_config_root(config_root),
         None => application,
     };
-    let mut run = RunLoop::with_own(
-        application,
-        client,
-        TuiClient::new().with_updates_dir(updates_dir),
-    );
+    let mut run = RunLoop::with_own(application, client, TuiClient::new(), updates_dir);
     let mut clipboard = clipboard_thread::ClipboardThread::new(native_clipboard);
     let mut delivery = ClipboardDelivery::default();
     loop {
@@ -273,7 +270,11 @@ async fn run_loop(
             clipboard.shutdown();
             run.runtime.shutdown();
             delivery.finish(&mut TerminalOutput(terminal.backend_mut()));
-            return leave_run_loop(terminal, &run.application, exit);
+            leave_run_loop(terminal, &run.application, exit)?;
+            return Ok(run
+                .application
+                .update_handoff()
+                .unwrap_or(super::update::RunEnd::Left));
         }
     }
 }
@@ -312,24 +313,35 @@ fn draw_frame<B: Backend + std::io::Write>(
 impl RunLoop {
     #[cfg(test)]
     fn new(application: Application, client: ManagedClient) -> Self {
-        Self::with_own(application, client, TuiClient::new())
+        Self::with_own(application, client, TuiClient::new(), None)
     }
 
     /// The run loop over `client`, carrying out the TUI's own requests with
     /// `own`.
-    fn with_own(application: Application, client: ManagedClient, own: TuiClient) -> Self {
+    fn with_own(
+        application: Application,
+        client: ManagedClient,
+        own: TuiClient,
+        updates_dir: Option<PathBuf>,
+    ) -> Self {
         let whereabouts = whereabouts_of(&application);
+        let runtime = Runtime::new(
+            client,
+            own,
+            whereabouts,
+            RuntimeTimings {
+                reconnect_grace: RECONNECT_GRACE_PERIOD,
+                tick: shimmer::TICK_PERIOD,
+            },
+        );
+        let runtime = match updates_dir {
+            Some(updates_dir) => runtime
+                .watching_updates(updates_dir, shaman_client_model::update::APPLY_JOURNAL_POLL),
+            None => runtime,
+        };
         Self {
             application,
-            runtime: Runtime::new(
-                client,
-                own,
-                whereabouts,
-                RuntimeTimings {
-                    reconnect_grace: RECONNECT_GRACE_PERIOD,
-                    tick: shimmer::TICK_PERIOD,
-                },
-            ),
+            runtime,
             caret_blink: None,
             composer_top_change: None,
             needs_redraw: true,
@@ -910,7 +922,7 @@ impl RunLoop {
             .application
             .take_update_asks()
             .into_iter()
-            .map(|ask| Ask::Own(TuiRequest::Update(ask)))
+            .map(|ask| Ask::Runtime(RuntimeRequest::Update(ask)))
             .collect();
         if !asks.is_empty() {
             let _ = self.carry_out(asks);
@@ -1408,6 +1420,10 @@ impl RunLoop {
                     },
                 )?;
             }
+            RuntimeEvent::Update(answer) => {
+                self.needs_redraw = true;
+                self.apply(ApplicationEvent::Update(answer), asks)?;
+            }
             RuntimeEvent::UsageMetricsRead { request_id, result } => {
                 self.needs_redraw = true;
                 let result = result.map(|report| *report);
@@ -1557,8 +1573,7 @@ impl RunLoop {
             }
             TuiAnswer::Renamed(answer)
             | TuiAnswer::Providers(answer)
-            | TuiAnswer::Identity(answer)
-            | TuiAnswer::Update(answer) => {
+            | TuiAnswer::Identity(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }

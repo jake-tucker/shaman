@@ -550,7 +550,7 @@ pub(super) fn render_with_slots(
         && !state.rename_dialog.is_open()
         && !state.identity_modal.is_open()
         && !state.update.is_open()
-        && state.model.update().apply().is_none()
+        && state.model.update().applying_overlay().is_none()
         && state.composer_focused()
         && matches!(state.model.composer_mode(), ComposerMode::Draft)
         // The frame may have drawn no composer at all — a Subagent's Session
@@ -6006,7 +6006,6 @@ fn render_composer_completion(
     } else {
         area
     };
-    let live = state.model.update().command_description();
     let rows = state
         .composer_completion
         .visible_rows(usize::from(row_capacity))
@@ -6025,7 +6024,7 @@ fn render_composer_completion(
                 shown.selected,
                 usize::from(content_width),
                 true,
-                live.as_deref(),
+                &row_description(state, shown.row),
                 theme,
             )
         })
@@ -6076,11 +6075,15 @@ fn render_split_composer_completion(
     // measured on a box of the dock's width before the dock is stood up.
     let pane_width = split(Rect::new(0, 0, width, 3)).0.pane_content().width;
     let rows = completion.rows();
-    let live = state.model.update().command_description();
+    let descriptions = rows
+        .iter()
+        .map(|(_, row)| row_description(state, *row))
+        .collect::<Vec<_>>();
     let Some(selected) = rows
         .iter()
-        .find_map(|(selected, row)| selected.then_some(*row))
-        .and_then(|row| CompletionDetails::of(row, pane_width, live.as_deref(), theme))
+        .zip(&descriptions)
+        .find_map(|((selected, row), description)| selected.then_some((*row, description)))
+        .and_then(|(row, description)| CompletionDetails::of(row, pane_width, description, theme))
     else {
         return false;
     };
@@ -6088,7 +6091,10 @@ fn render_split_composer_completion(
     // holds it still as the selection moves.
     let details = rows
         .iter()
-        .filter_map(|(_, row)| CompletionDetails::of(*row, pane_width, live.as_deref(), theme))
+        .zip(&descriptions)
+        .filter_map(|((_, row), description)| {
+            CompletionDetails::of(*row, pane_width, description, theme)
+        })
         .collect::<Vec<_>>();
     let pane_rows = details
         .iter()
@@ -6123,7 +6129,7 @@ fn render_split_composer_completion(
                     candidate,
                 );
             }
-            completion_row_line(shown.row, shown.selected, list_width, false, None, theme)
+            completion_row_line(shown.row, shown.selected, list_width, false, "", theme)
         })
         .collect::<Vec<_>>();
     let mut pane = selected.pane;
@@ -6139,7 +6145,7 @@ fn render_split_composer_completion(
                 false,
                 usize::from(message_area.width),
                 false,
-                None,
+                "",
                 theme,
             )),
             message_area,
@@ -6158,15 +6164,12 @@ fn render_split_composer_completion(
     true
 }
 
-/// What `command` says of itself where it is listed: `/update` what the
-/// updater stands at, as `update` says, and every other its catalog words.
-fn live_description<'a>(
-    command: &'a super::commands::SemanticCommandDescriptor,
-    update: Option<&'a str>,
-) -> &'a str {
-    match update {
-        Some(update) if command.id == SemanticCommandId::UpdateOpen => update,
-        _ => command.description,
+/// What a completion row's slash command says of itself as things stand,
+/// in the model's words; nothing for any other row.
+fn row_description(state: &TuiState, row: CompletionRow<'_>) -> Cow<'static, str> {
+    match row {
+        CompletionRow::Command(command) => state.model.command_description(command.id),
+        _ => Cow::Borrowed(""),
     }
 }
 
@@ -6179,7 +6182,7 @@ fn completion_row_line(
     selected: bool,
     width: usize,
     described: bool,
-    update: Option<&str>,
+    command_description: &str,
     theme: &Theme,
 ) -> Line<'static> {
     let describe = |description: &str, scope: Option<&str>| {
@@ -6195,7 +6198,7 @@ fn completion_row_line(
                 .slash
                 .expect("Command completion only contains slash-enabled commands");
             let description = if described {
-                format!(" · {}", live_description(command, update))
+                format!(" · {command_description}")
             } else {
                 String::new()
             };

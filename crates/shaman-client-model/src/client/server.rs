@@ -446,6 +446,11 @@ impl ClientModel {
             // The updater is this machine's Server's, whichever Server the
             // event came by.
             ManagedEvent::UpdateStatus(snapshot) => self.update.hear(snapshot.as_ref().clone()),
+            // An update's helper may be what stopped it, which its journal
+            // says.
+            ManagedEvent::Recovering(_) if lifecycle_origin == &Outlook::Local => {
+                self.update.server_lost();
+            }
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 if let Some(session_id) = self.open.projection().map(|open| open.session_id())
                     && !snapshot.session_ids.contains(&session_id)

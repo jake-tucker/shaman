@@ -10,13 +10,10 @@ use std::{
     time::Duration,
 };
 
-use shaman::{build_identity, managed_client::ManagedClient};
+use shaman::{build_identity, managed_client::ManagedClient, tui::UPDATED};
 use tokio::time::{Instant, sleep};
 
 use super::{APPLY_DEADLINE, CHANNEL, Faults, InstallKind, Rig, v2};
-
-/// What the TUI says as it leaves for the new build.
-const UPDATED: &str = "Shaman was updated. Run `shaman` again.";
 
 /// The installed `shaman`, as a reader opened it in a terminal of its own.
 struct Terminal {
@@ -99,6 +96,10 @@ impl Terminal {
     fn shown_since(&self, from: usize) -> String {
         let shown = self.shown.lock().expect("read the terminal");
         String::from_utf8_lossy(&shown[from.min(shown.len())..]).into_owned()
+    }
+
+    fn shown_len(&self) -> usize {
+        self.shown.lock().expect("read the terminal").len()
     }
 
     fn type_text(&mut self, text: &str) {
@@ -199,19 +200,27 @@ async fn the_tui_that_asked_becomes_the_new_build_and_every_other_leaves_cleanly
     peer.until_shown("told the peer of the update", 0, "ready (/update)")
         .await;
 
+    // Each step waits on what only the keystroke before it could draw: the
+    // completion offering `/update` by its title, not the footer's mention.
+    let typed = asking.shown_len();
     asking.type_text("/update");
-    asking.until_shown("offered /update", 0, "/update").await;
-    asking.type_text("\r");
     asking
-        .until_shown("opened /update", 0, "Update & restart…")
+        .until_shown("offered /update", typed, "Software update")
         .await;
+    let typed = asking.shown_len();
     asking.type_text("\r");
     asking
-        .until_shown("asked to confirm", 0, "Update & restart (Enter)")
+        .until_shown("opened /update", typed, "Update & restart…")
         .await;
+    let typed = asking.shown_len();
     asking.type_text("\r");
     asking
-        .until_shown("watched the apply", 0, "Updating Shaman to v0.2.0")
+        .until_shown("asked to confirm", typed, "Update & restart (Enter)")
+        .await;
+    let typed = asking.shown_len();
+    asking.type_text("\r");
+    asking
+        .until_shown("watched the apply", typed, "Updating Shaman to v0.2.0")
         .await;
 
     let v2_build = build_identity::for_executable(v2()).unwrap();

@@ -12,7 +12,7 @@ use shaman_protocol::ClientKind;
 use crate::{
     client::{AvailabilityContext, ClientModel, CommandAvailability, PaneVisibility},
     commands::{
-        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, listed_commands,
+        CommandGroup, SemanticCommandDescriptor, SemanticCommandId, descriptor, listed_commands,
         tui_slash_commands,
     },
     matching::fuzzy_score,
@@ -39,6 +39,9 @@ pub struct PaletteCommand {
     /// The command's display title as things stand (resolving toggle titles
     /// and desktop-specific titles).
     pub title: &'static str,
+    /// What the command says of itself as things stand: `/update` what the
+    /// updater stands at, and every other its catalog words.
+    pub description: std::borrow::Cow<'static, str>,
     /// Whether the command can act right now, or why it cannot in one sentence.
     pub availability: CommandAvailability,
     /// Whether this row is one of the six TUI-only Slash Commands, shown
@@ -117,6 +120,19 @@ impl CommandPalette {
 }
 
 impl ClientModel {
+    /// What `id` says of itself as things stand: `/update` what this
+    /// machine's updater stands at, where it has a release to name, and every
+    /// command its catalog words, wherever a Client lists it.
+    pub fn command_description(&self, id: SemanticCommandId) -> std::borrow::Cow<'static, str> {
+        match id {
+            SemanticCommandId::UpdateOpen => self.update().command_description().map_or(
+                std::borrow::Cow::Borrowed(descriptor(id).description),
+                std::borrow::Cow::Owned,
+            ),
+            _ => std::borrow::Cow::Borrowed(descriptor(id).description),
+        }
+    }
+
     /// The Command Palette's state.
     pub const fn command_palette(&self) -> &CommandPalette {
         &self.command_palette
@@ -162,6 +178,7 @@ impl ClientModel {
                     rows.push(PaletteRow::Command(PaletteCommand {
                         id: command.id,
                         title: self.command_title(command.id, ctx.client, panes),
+                        description: self.command_description(command.id),
                         availability: self.command_availability(command.id, ctx),
                         tui_only: false,
                     }));
@@ -195,6 +212,7 @@ impl ClientModel {
                 PaletteCommand {
                     id: command.id,
                     title,
+                    description: self.command_description(command.id),
                     availability,
                     tui_only: false,
                 },
@@ -215,6 +233,7 @@ impl ClientModel {
                     PaletteCommand {
                         id: command.id,
                         title,
+                        description: self.command_description(command.id),
                         availability,
                         tui_only: true,
                     },
