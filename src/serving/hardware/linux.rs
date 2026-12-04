@@ -2376,13 +2376,12 @@ mod tests {
 
         use super::*;
         use crate::{
-            identity_admin::{AdminRun, IdentityAdmin},
-            pairing::{fingerprint, relay::RELAYS_FILE},
+            identity_admin::IdentityAdmin,
+            pairing::{StoredRemote, fingerprint, relay::RELAYS_FILE},
             protocol::{
-                IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest,
-                RemoteStatus, ServingSettings, SettingsSnapshot, Way, WorkspacePaths,
+                IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest, Remote,
+                RemoteStatus, ServingSettings, SettingsSnapshot, Way,
             },
-            relays::{RelayController, RelayTimings},
             runtime::IdentityStoreChoice,
             serving::{
                 FakeIdentityStore, IdentityKeeping, IdentityKey, IdentityPolicy, Selection,
@@ -2700,97 +2699,20 @@ mod tests {
             assert_eq!(code.base(), Some(TpmRcBase::Integrity), "{code}");
         }
 
-        /// A Server whose identity key `SHAMAN_IDENTITY_STORE=hardware`
-        /// keeps in the TPM makes it there at its first use, marks it as
-        /// kept there inline, Serves an Invite whose redeeming Server pins
-        /// it over a real TLS 1.3 handshake the TPM signs for, and proves
-        /// itself to a Relay by it, on a runtime with workers to spare, as
-        /// a Server's is.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "requires swtpm on PATH"]
-        async fn swtpm_keeps_a_servers_identity_key_through_tls_and_a_relay_proof() {
-            let swtpm = Swtpm::start();
-            let (serving_data, redeeming_data) =
-                (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let identity = IdentityKey::kept_in(
-                serving_data.path(),
-                IdentityKeeping {
-                    store: Arc::new(FakeIdentityStore::default()),
-                    hardware: Arc::new(swtpm.store()),
-                    selection: Selection::chosen(IdentityStoreChoice::Hardware),
-                    channel: "test".to_owned(),
-                    store_timeout: Duration::from_secs(10),
-                },
-            );
-            let public_key = identity.public_key().await.unwrap();
-            let marker: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(serving_data.path().join("server-identity.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(marker["kept_in"], "linux_tpm");
-            assert_eq!(marker["parent_srk"], "transient_owner_ecc_p256");
-            assert!(
-                !serving_data.path().join("server-identity.pk8").exists(),
-                "no key is kept in the data directory"
-            );
-
-            let serving =
-                ServingController::for_tests(serving_data.path(), identity, "http://127.0.0.1:9");
-            serving
-                .adopt(ServingSettings {
-                    enabled: true,
-                    listener: true,
-                    port: 0,
-                    bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
-                    relays: Vec::new(),
-                })
-                .await
-                .unwrap();
-            let invite = serving
-                .issue_invite(IssueInviteRequest {
-                    ways: vec![Way::Direct(serving.address().unwrap())],
-                })
-                .await
-                .unwrap_or_else(|failure| panic!("{}", failure.message))
-                .invite;
-            let redeeming = ServingController::for_tests(
-                redeeming_data.path(),
-                IdentityKey::new(redeeming_data.path()),
-                "http://127.0.0.1:9",
-            );
-            let remote = redeeming
-                .redeemer()
-                .redeem_invite(RedeemInviteRequest {
-                    invite,
-                    name: Some("workstation".to_owned()),
-                    ways: Vec::new(),
-                    pair_back: false,
-                })
-                .await
-                .unwrap_or_else(|failure| panic!("{}", failure.message));
-            assert_eq!(remote.fingerprint, fingerprint(&public_key));
-
-            let signer = serving.identity_key().signer().await.unwrap();
-            let relay = "wss://relay.example";
-            let nonce = [7; shaman_relay_protocol::NONCE_LEN];
-            let proof = signer
-                .sign(&shaman_relay_protocol::proof_message(
-                    relay,
-                    &nonce,
-                    &public_key,
-                ))
-                .unwrap();
-            assert_eq!(
-                shaman_relay_protocol::verify_proof(relay, &public_key, &nonce, &proof),
-                Ok(())
-            );
-
-            serving.shutdown().await;
-            redeeming.shutdown().await;
+        /// Keeping a Server's identity key as `selection` says, in `swtpm`'s
+        /// TPM where it keeps one in hardware.
+        fn keeping(swtpm: &Swtpm, selection: Selection) -> IdentityKeeping {
+            IdentityKeeping {
+                store: Arc::new(FakeIdentityStore::default()),
+                hardware: Arc::new(swtpm.store()),
+                selection,
+                channel: "test".to_owned(),
+                store_timeout: Duration::from_secs(10),
+            }
         }
 
         /// Serving with its listener on loopback at `port`, as Settings ask
-        /// for it.
+        /// for it: any port the system gives, where it is 0.
         fn serving_on_loopback(port: u16) -> ServingSettings {
             ServingSettings {
                 enabled: true,
@@ -2811,11 +2733,7 @@ mod tests {
         /// directory, and the Remote it now has.
         async fn redeemed_from(
             serving: &ServingController,
-        ) -> (
-            ServingController,
-            tempfile::TempDir,
-            crate::protocol::Remote,
-        ) {
+        ) -> (ServingController, tempfile::TempDir, Remote) {
             let invite = serving
                 .issue_invite(IssueInviteRequest {
                     ways: vec![Way::Direct(serving.address().unwrap())],
@@ -2842,12 +2760,40 @@ mod tests {
             (redeeming, data, remote)
         }
 
+        /// The Server `peer`, over `data`, reaching each of its Remotes at
+        /// `address`, where its Serving Server listens now: itself, where
+        /// that is where it reaches them already, and otherwise started again
+        /// over its records with each Remote's way rewritten, as a Peer finds
+        /// a Serving Server moved to another port.
+        async fn reaching(
+            peer: ServingController,
+            data: &Path,
+            address: std::net::SocketAddr,
+        ) -> ServingController {
+            let path = data.join("remotes.json");
+            let mut remotes: Vec<StoredRemote> =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            if remotes
+                .iter()
+                .all(|stored| stored.remote.ways == [Way::Direct(address)])
+            {
+                return peer;
+            }
+            peer.shutdown().await;
+            for stored in &mut remotes {
+                stored.remote.ways = vec![Way::Direct(address)];
+                stored.answered.clear();
+            }
+            std::fs::write(&path, serde_json::to_vec(&remotes).unwrap()).unwrap();
+            ServingController::for_tests(data, IdentityKey::new(data), "http://127.0.0.1:9")
+        }
+
         /// Asserts that the key `public_key` proves itself to a Relay, as
         /// `identity` signs.
         async fn proves_itself_to_a_relay(identity: &IdentityKey, public_key: &[u8]) {
             let signer = identity.signer().await.unwrap();
             let relay = "wss://relay.example";
-            let nonce = [9; shaman_relay_protocol::NONCE_LEN];
+            let nonce = [7; shaman_relay_protocol::NONCE_LEN];
             let proof = signer
                 .sign(&shaman_relay_protocol::proof_message(
                     relay, &nonce, public_key,
@@ -2857,6 +2803,44 @@ mod tests {
                 shaman_relay_protocol::verify_proof(relay, public_key, &nonce, &proof),
                 Ok(())
             );
+        }
+
+        /// A Server whose identity key `SHAMAN_IDENTITY_STORE=hardware`
+        /// keeps in the TPM makes it there at its first use, marks it as
+        /// kept there inline, Serves an Invite whose redeeming Server pins
+        /// it over a real TLS 1.3 handshake the TPM signs for, and proves
+        /// itself to a Relay by it, on a runtime with workers to spare, as
+        /// a Server's is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires swtpm on PATH"]
+        async fn swtpm_keeps_a_servers_identity_key_through_tls_and_a_relay_proof() {
+            let swtpm = Swtpm::start();
+            let serving_data = tempfile::tempdir().unwrap();
+            let identity = IdentityKey::kept_in(
+                serving_data.path(),
+                keeping(&swtpm, Selection::chosen(IdentityStoreChoice::Hardware)),
+            );
+            let public_key = identity.public_key().await.unwrap();
+            let marker = read(serving_data.path(), "server-identity.json");
+            assert_eq!(marker["kept_in"], "linux_tpm");
+            assert_eq!(marker["parent_srk"], "transient_owner_ecc_p256");
+            assert!(
+                !serving_data.path().join("server-identity.pk8").exists(),
+                "no key is kept in the data directory"
+            );
+
+            let serving = ServingController::for_tests(
+                serving_data.path(),
+                identity.clone(),
+                "http://127.0.0.1:9",
+            );
+            serving.adopt(serving_on_loopback(0)).await.unwrap();
+            let (redeeming, _redeeming_data, remote) = redeemed_from(&serving).await;
+            assert_eq!(remote.fingerprint, fingerprint(&public_key));
+            proves_itself_to_a_relay(&identity, &public_key).await;
+
+            serving.shutdown().await;
+            redeeming.shutdown().await;
         }
 
         /// A release build's Server whose identity key its machine kept in
@@ -2878,16 +2862,9 @@ mod tests {
             let swtpm = Swtpm::start();
             let serving_data = tempfile::tempdir().unwrap();
             let directory = serving_data.path();
-            let keeping = |selection| IdentityKeeping {
-                store: Arc::new(FakeIdentityStore::default()),
-                hardware: Arc::new(swtpm.store()),
-                selection,
-                channel: "test".to_owned(),
-                store_timeout: Duration::from_secs(10),
-            };
             let old_key = IdentityKey::kept_in(
                 directory,
-                keeping(Selection::chosen(IdentityStoreChoice::File)),
+                keeping(&swtpm, Selection::chosen(IdentityStoreChoice::File)),
             )
             .public_key()
             .await
@@ -2913,46 +2890,24 @@ mod tests {
             )
             .unwrap();
 
-            let identity = IdentityKey::kept_in(directory, keeping(Selection::ReleaseBuild));
+            let identity =
+                IdentityKey::kept_in(directory, keeping(&swtpm, Selection::ReleaseBuild));
             let serving =
                 ServingController::for_tests(directory, identity.clone(), "http://127.0.0.1:9");
-            let relays = RelayController::new(
-                directory,
-                WorkspacePaths::default(),
-                serving.clone(),
-                RelayTimings {
-                    answer_timeout: Duration::from_secs(30),
-                    retry_initial: Duration::from_secs(30),
-                    retry_max: Duration::from_secs(30),
-                    heartbeat_interval: Duration::from_secs(30),
-                    heartbeat_timeout: Duration::from_secs(30),
-                },
-                uuid::Uuid::new_v4(),
-            )
-            .unwrap();
-            // A port of its own, so a Peer finds Serving there once it
-            // starts again.
-            let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
+            serving.adopt(serving_on_loopback(0)).await.unwrap();
+            // Serving started again asks for the port it has, so a Peer
+            // finds it there, unless another takes it meanwhile.
             let mut settings = SettingsSnapshot::default();
-            settings.settings.serving = serving_on_loopback(port);
+            settings.settings.serving = serving_on_loopback(serving.address().unwrap().port());
             let settings = tokio::sync::watch::Sender::new(settings);
-            let admin = IdentityAdmin::new(
+            let admin = IdentityAdmin::for_tests(
                 identity.clone(),
                 serving.clone(),
-                relays,
-                AdminRun {
-                    settings: Some(settings.subscribe()),
-                    release_build: true,
-                    forget_budget: Duration::from_millis(100),
-                },
+                Some(settings.subscribe()),
+                true,
             );
-            serving.adopt(serving_on_loopback(port)).await.unwrap();
             assert_eq!(identity.public_key().await.unwrap(), old_key);
-            let (old_peer, _old_peer_data, old_remote) = redeemed_from(&serving).await;
+            let (old_peer, old_peer_data, old_remote) = redeemed_from(&serving).await;
             assert_eq!(old_remote.fingerprint, fingerprint(&old_key));
             assert_eq!(serving.peer_count(), 1);
 
@@ -2990,19 +2945,17 @@ mod tests {
                 "the file is no longer allowed"
             );
             assert_eq!(read(directory, "peers.json"), serde_json::json!([]));
+            let relay_kept = serde_json::json!([
+                {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
+            ]);
             assert_eq!(
                 read(directory, RELAYS_FILE),
-                serde_json::json!([
-                    {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
-                ]),
+                relay_kept,
                 "the Relay's entry stays, Served through, with no Login"
             );
             assert!(serving.is_serving(), "Serving starts again by itself");
-            assert_eq!(
-                serving.address().unwrap().port(),
-                port,
-                "on the port it had"
-            );
+            let old_peer =
+                reaching(old_peer, old_peer_data.path(), serving.address().unwrap()).await;
             assert_eq!(
                 old_peer
                     .redeemer()
@@ -3032,12 +2985,7 @@ mod tests {
             assert!(!directory.join("server-identity.json").exists());
             assert!(!directory.join("server-identity.pk8").exists());
             assert_eq!(read(directory, "peers.json"), serde_json::json!([]));
-            assert_eq!(
-                read(directory, RELAYS_FILE),
-                serde_json::json!([
-                    {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
-                ]),
-            );
+            assert_eq!(read(directory, RELAYS_FILE), relay_kept);
             assert!(!serving.is_serving(), "Serving waits for a key");
 
             let next_key = identity.public_key().await.unwrap();

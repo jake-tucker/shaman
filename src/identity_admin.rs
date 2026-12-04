@@ -147,6 +147,45 @@ impl IdentityAdmin {
         admin
     }
 
+    /// The identity `identity` of the Server Serving as `serving`, as a test
+    /// administers it: with Relays of its own over its data directory that
+    /// retry nothing within a test, the Remotes and Relays given 100ms to
+    /// hear it forget them, Serving started again under `settings` where a
+    /// Server runs, and none where they are none.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        identity: IdentityKey,
+        serving: ServingController,
+        settings: Option<watch::Receiver<SettingsSnapshot>>,
+        release_build: bool,
+    ) -> Self {
+        let slow = Duration::from_secs(30);
+        let relays = RelayController::new(
+            serving.redeemer().data_dir(),
+            protocol::WorkspacePaths::default(),
+            serving.clone(),
+            crate::relays::RelayTimings {
+                answer_timeout: slow,
+                retry_initial: slow,
+                retry_max: slow,
+                heartbeat_interval: slow,
+                heartbeat_timeout: slow,
+            },
+            uuid::Uuid::new_v4(),
+        )
+        .expect("a test's Relays are read from its data directory");
+        Self::new(
+            identity,
+            serving,
+            relays,
+            AdminRun {
+                settings,
+                release_build,
+                forget_budget: Duration::from_millis(100),
+            },
+        )
+    }
+
     /// The identity of the Server of `config`'s channel, administered over
     /// its data directory where no Server runs over it: as that Server would
     /// keep its key, asking no Remote or Relay anything and starting no
@@ -665,8 +704,7 @@ mod tests {
     use super::*;
     use crate::{
         pairing::{StoredRemote, fingerprint, relay::RELAYS_FILE},
-        protocol::{IdentityProblemDisposition, Remote, RemoteStatus, WorkspacePaths},
-        relays::RelayTimings,
+        protocol::{IdentityProblemDisposition, Remote, RemoteStatus},
         serving::{
             FakeHardwareKeyStore, FakeIdentityStore, FakeKind, HardwareCause, HardwareError,
             IdentityKeeping, PermanentLossReason, Selection,
@@ -719,29 +757,11 @@ mod tests {
                 identity.clone(),
                 "http://127.0.0.1:9".to_owned(),
             );
-            let relays = RelayController::new(
-                self.path(),
-                WorkspacePaths::default(),
-                serving.clone(),
-                RelayTimings {
-                    answer_timeout: Duration::from_secs(30),
-                    retry_initial: Duration::from_secs(30),
-                    retry_max: Duration::from_secs(30),
-                    heartbeat_interval: Duration::from_secs(30),
-                    heartbeat_timeout: Duration::from_secs(30),
-                },
-                Uuid::new_v4(),
-            )
-            .unwrap();
-            IdentityAdmin::new(
+            IdentityAdmin::for_tests(
                 identity,
                 serving,
-                relays,
-                AdminRun {
-                    settings: running.then(|| self.settings.subscribe()),
-                    release_build,
-                    forget_budget: Duration::from_millis(100),
-                },
+                running.then(|| self.settings.subscribe()),
+                release_build,
             )
         }
 
