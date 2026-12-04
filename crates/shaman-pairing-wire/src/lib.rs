@@ -76,7 +76,7 @@ mod tests {
     fn the_floor_stands_where_the_removal_of_subsessions_raised_it() {
         use shaman_protocol::{PROTOCOL_FLOOR, PROTOCOL_VERSION};
 
-        assert_eq!(PROTOCOL_FLOOR, 135);
+        assert_eq!(PROTOCOL_FLOOR, 136);
         const { assert!(PROTOCOL_VERSION >= PROTOCOL_FLOOR) };
         let committed: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(SCHEMA_FILE).expect("the schema is committed"),

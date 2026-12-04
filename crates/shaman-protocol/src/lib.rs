@@ -92,7 +92,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 135;
+pub const PROTOCOL_VERSION: u32 = 136;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -101,7 +101,7 @@ pub const PROTOCOL_VERSION: u32 = 135;
 /// cannot be made by addition: it last rose with the removal of Subsessions
 /// (ADR-0094). The loopback wire is not held to it: a machine's own Client
 /// and Server match [`PROTOCOL_VERSION`] exactly.
-pub const PROTOCOL_FLOOR: u32 = 135;
+pub const PROTOCOL_FLOOR: u32 = 136;
 
 /// Whether a count is none, which a field holding one leaves unsaid.
 #[allow(clippy::trivially_copy_pass_by_ref)]
