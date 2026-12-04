@@ -107,10 +107,11 @@ pub async fn update(config: ManagedClientConfig, arguments: UpdateArguments) -> 
             Some(attachment) => attachment,
             None => {
                 let report = Report::new(&arguments, false).interrupted();
-                return report.finish(&arguments, &mut std::io::stdout(), &mut err);
+                return report.finish(&mut std::io::stdout(), &mut err);
             }
         }
     };
+    let mut out = std::io::stdout();
     let report = match attachment {
         Ok(Attachment::Attached(client, health)) => {
             let mut updater = attached::Attached::new(config, *client, *health);
@@ -119,6 +120,7 @@ pub async fn update(config: ManagedClientConfig, arguments: UpdateArguments) -> 
                 &arguments,
                 &mut asking,
                 &mut interrupt,
+                &mut out,
                 &mut err,
             )
             .await
@@ -130,24 +132,22 @@ pub async fn update(config: ManagedClientConfig, arguments: UpdateArguments) -> 
                 &arguments,
                 &mut asking,
                 &mut interrupt,
+                &mut out,
                 &mut err,
             )
             .await
         }
-        Ok(Attachment::NotReady(why)) => Report::new(&arguments, true).failing(
-            Outcome::Failed,
-            FAILED,
+        Ok(Attachment::NotReady(why)) => Report::unattached(
+            &arguments,
             format!(
                 "A Shaman server is running on the `{}` channel and is not ready: {why}. Try again \
                  once it is, or stop it with `shaman server stop`.",
                 config.channel()
             ),
         ),
-        Err(error) => {
-            Report::new(&arguments, true).failing(Outcome::Failed, FAILED, format!("{error:#}"))
-        }
+        Err(error) => Report::unattached(&arguments, format!("{error:#}")),
     };
-    report.finish(&arguments, &mut std::io::stdout(), &mut err)
+    report.finish(&mut out, &mut err)
 }
 
 /// What `shaman update` asks of an updater: a running Server's, or with none running its own.
@@ -365,7 +365,9 @@ struct Report {
     error: Option<String>,
     /// What standard error says after the error, of it.
     afterword: Option<String>,
-    /// What standard output says, where it is not JSON.
+    /// Whether standard output carries the one JSON object rather than what a reader is told.
+    json: bool,
+    /// What standard output says, where it is not JSON, and has yet to be written there.
     said: Vec<String>,
 }
 
@@ -388,8 +390,15 @@ impl Report {
             manual: None,
             error: None,
             afterword: None,
+            json: arguments.json,
             said: Vec::new(),
         }
+    }
+
+    /// A run failing for `message` without reaching an updater: a Server running but not ready, or not reached, was
+    /// never attached to, so nothing was asked of its updater.
+    fn unattached(arguments: &UpdateArguments, message: String) -> Self {
+        Self::new(arguments, false).failing(Outcome::Failed, FAILED, message)
     }
 
     fn applying(&self) -> bool {
@@ -421,8 +430,23 @@ impl Report {
         self.failing(Outcome::Failed, INTERRUPTED, "Interrupted.".to_owned())
     }
 
+    /// Tells the reader `line` on standard output, once [`Report::emit`] or [`Report::finish`] writes it.
     fn say(&mut self, line: impl Into<String>) {
         self.said.push(line.into());
+    }
+
+    /// Writes on `out` what the reader was told and has yet to be shown, so it comes before what goes to standard
+    /// error next — a warning, the question asked, progress — as it happened. With `--json` nothing is written until
+    /// the one object [`Report::finish`] prints.
+    fn emit(&mut self, out: &mut dyn Write) {
+        if self.json || self.said.is_empty() {
+            return;
+        }
+        let mut printed = self.said.join("\n");
+        printed.push('\n');
+        let _ = out.write_all(printed.as_bytes());
+        let _ = out.flush();
+        self.said.clear();
     }
 
     /// Where the changes from the installed release to the one found are compared, whatever the notes said.
@@ -480,9 +504,10 @@ impl Report {
         }
     }
 
-    /// Prints what was asked for on `out` — the JSON object, or what a reader is told — and any error on `err`,
-    /// answering the status to exit with.
-    fn finish(self, arguments: &UpdateArguments, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    /// Prints what was asked for on `out` — the JSON object, or what a reader is told and has yet to be shown — and
+    /// any error on `err`, answering the status to exit with.
+    fn finish(mut self, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+        self.emit(out);
         if self.status != SUCCESS
             && let Some(error) = &self.error
         {
@@ -491,17 +516,10 @@ impl Report {
                 say(err, afterword);
             }
         }
-        let printed = if arguments.json {
-            serde_json::to_string(&self.json())
-                .map(|json| format!("{json}\n"))
-                .unwrap_or_default()
-        } else if self.said.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", self.said.join("\n"))
-        };
-        if !printed.is_empty() {
-            let _ = out.write_all(printed.as_bytes());
+        if self.json
+            && let Ok(json) = serde_json::to_string(&self.json())
+        {
+            let _ = out.write_all(format!("{json}\n").as_bytes());
             let _ = out.flush();
         }
         self.status
@@ -751,12 +769,14 @@ async fn confirm(
     }
 }
 
-/// `shaman update` against `updater`, as the module describes.
+/// `shaman update` against `updater`, as the module describes: what the reader is told goes to `out` as it is found,
+/// ahead of what goes to `err` after it, and the rest once [`Report::finish`] is called.
 async fn run(
     updater: &mut impl Updating,
     arguments: &UpdateArguments,
     asking: &mut Asking,
     interrupt: &mut Interrupt,
+    out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> Report {
     let mut report = Report::new(arguments, updater.server_attached());
@@ -843,6 +863,7 @@ async fn run(
         report.say("It is downloaded and verified, ready to install.");
     }
 
+    report.emit(out);
     if !arguments.no_notes {
         match unless_interrupted(interrupt, updater.release_notes()).await {
             None => return report.interrupted(),
@@ -853,13 +874,16 @@ async fn run(
                 }
                 report.notes = Some(notes);
             }
-            Some(Err(message)) => say(
-                err,
-                &format!(
-                    "Warning: the release notes could not be read: {message}. They are at {}",
-                    release.release_url
-                ),
-            ),
+            Some(Err(message)) => {
+                report.emit(out);
+                say(
+                    err,
+                    &format!(
+                        "Warning: the release notes could not be read: {message}. They are at {}",
+                        release.release_url
+                    ),
+                )
+            }
         }
     }
 
@@ -880,6 +904,8 @@ async fn run(
         return report.ends(Outcome::Available, SUCCESS);
     }
 
+    // The summary and the notes are shown before anything is asked or downloaded.
+    report.emit(out);
     match confirm(
         updater, &snapshot, &release, arguments, asking, interrupt, err,
     )

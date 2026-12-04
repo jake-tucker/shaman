@@ -553,6 +553,22 @@ async fn on_a_terminal_it_asks_before_downloading_and_a_no_downloads_nothing() {
         asked.contains("The desktop app will close and open again."),
         "{asked:?}"
     );
+    // What was found and its notes come first, then what restarts, and the question last.
+    let at = |text: &str| {
+        asked
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is not shown: {asked:?}"))
+    };
+    assert!(
+        at(&format!("Shaman v{V2} is available")) < at("- an update"),
+        "{asked:?}"
+    );
+    assert!(at("- an update") < at("Full release notes"), "{asked:?}");
+    assert!(
+        at("Full release notes") < at("The desktop app will close"),
+        "{asked:?}"
+    );
+    assert!(at("The desktop app will close") < at("[y/N]"), "{asked:?}");
     terminal.send(b"n\r");
     let (status, shown) = terminal.exited().await;
     assert_eq!(status, 3, "{shown:?}");

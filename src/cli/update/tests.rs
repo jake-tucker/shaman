@@ -172,9 +172,17 @@ impl Ran {
 async fn run_with(updater: &mut Posed, arguments: UpdateArguments, mut asking: Asking) -> Ran {
     let mut interrupt = Interrupt { signal: None };
     let mut err = Vec::new();
-    let report = run(updater, &arguments, &mut asking, &mut interrupt, &mut err).await;
     let mut out = Vec::new();
-    let status = report.finish(&arguments, &mut out, &mut err);
+    let report = run(
+        updater,
+        &arguments,
+        &mut asking,
+        &mut interrupt,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    let status = report.finish(&mut out, &mut err);
     Ran {
         status,
         out: String::from_utf8(out).unwrap(),
@@ -622,4 +630,77 @@ async fn the_log_is_named_after_the_rollback_it_explains() {
     let error = ran.err.find("Error: The update to v0.2.0").unwrap();
     let log = ran.err.find("See the log: update.log").unwrap();
     assert!(error < log, "{}", ran.err);
+}
+
+/// Standard output and standard error written into one stream, as a terminal shows them.
+#[derive(Clone, Default)]
+struct Terminal(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Terminal {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_was_found_and_its_notes_are_shown_before_it_asks() {
+    let mut updater = Posed::found(available()).attached();
+    let terminal = Terminal::default();
+    let (mut out, mut err) = (terminal.clone(), terminal.clone());
+    let arguments = apply();
+    let report = run(
+        &mut updater,
+        &arguments,
+        &mut Asking::Answer("n\n"),
+        &mut Interrupt { signal: None },
+        &mut out,
+        &mut err,
+    )
+    .await;
+    assert_eq!(report.finish(&mut out, &mut err), NOT_UPDATED);
+    let shown = String::from_utf8(terminal.0.lock().unwrap().clone()).unwrap();
+    let at = |text: &str| {
+        shown
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is not shown: {shown}"))
+    };
+    assert!(
+        at("Shaman v0.2.0 is available") < at("Full release notes"),
+        "{shown}"
+    );
+    assert!(at("Full release notes") < at("[y/N]"), "{shown}");
+    assert!(at("[y/N]") < at("Not updated."), "{shown}");
+}
+
+#[tokio::test]
+async fn with_json_nothing_but_the_one_object_is_written_on_standard_output() {
+    let mut updater = Posed::found(available()).attached();
+    let arguments = UpdateArguments {
+        json: true,
+        ..apply()
+    };
+    let ran = run_with(&mut updater, arguments, Asking::Answer("n\n")).await;
+    assert_eq!(ran.status, NOT_UPDATED, "{}", ran.err);
+    assert_eq!(ran.out.lines().count(), 1, "{}", ran.out);
+    assert_eq!(ran.json()["outcome"], "declined");
+}
+
+#[test]
+fn a_server_never_attached_to_is_reported_unattached() {
+    let mut out = Vec::new();
+    let arguments = UpdateArguments {
+        json: true,
+        ..apply()
+    };
+    let status =
+        Report::unattached(&arguments, "not ready".to_owned()).finish(&mut out, &mut Vec::new());
+    assert_eq!(status, FAILED);
+    let reported: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(reported["server_attached"], false);
+    assert_eq!(reported["error"], "not ready");
 }
