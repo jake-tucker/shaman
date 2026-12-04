@@ -369,3 +369,47 @@ async fn a_sidekick_names_a_worktree_of_a_repository_through_its_directory() {
 
     hosted.server.shutdown().await.expect("shut down server");
 }
+
+/// No Session Moves anywhere within the Sidekick Workspace, as no Subagent is
+/// spawned there: a Sidekick Moving a Subagent of its own — which it may Move
+/// anywhere else — is refused a directory within it, however it is reached.
+#[tokio::test]
+async fn no_subagent_moves_where_it_could_not_be_spawned() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let fixtures = tempfile::tempdir().expect("create the fixtures' root");
+    let mut hosted = host_providers(state_dir.path(), "broker-sidekick-move-guard", None).await;
+    let descriptor = hosted.server.descriptor().clone();
+    let (_sidekick_id, mut sidekick, _sidekick_provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    let notes = another_directory(&fixtures, "notes");
+    let within = sidekick_directory(&descriptor).await.join("drafts");
+    std::fs::create_dir_all(&within).expect("make a directory within the Sidekick Workspace");
+
+    let answer = sidekick
+        .call_tool("spawn_subagent", in_directory(&notes))
+        .await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let child: SessionId =
+        serde_json::from_value(answer["structuredContent"]["session_id"].clone())
+            .expect("a session_id");
+    next_start(&mut hosted.codex).await;
+
+    let refused = sidekick
+        .refusal(
+            "move_session",
+            json!({ "session_id": child, "directory": within }),
+        )
+        .await;
+    assert!(refused.contains("Sidekick Workspace"), "{refused}");
+    assert_eq!(
+        read_session(&descriptor, child)
+            .await
+            .session
+            .execution_directory
+            .path,
+        notes,
+        "and it stays where it works"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}

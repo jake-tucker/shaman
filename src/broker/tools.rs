@@ -237,14 +237,33 @@ impl BrokerTool {
     /// An ordinary Agent's `move_session` stays bounded by where it works
     /// (ADR 0059), Remotes or no.
     pub(super) const fn takes_origin_from(self, profile: BrokerProfile) -> bool {
-        if !self.takes_origin() {
-            return false;
-        }
         match self {
             Self::ListProviders | Self::SpawnSubagent | Self::ListWorkspaces => {
                 profile.reaches_remotes()
             }
-            _ => profile.is_sidekick(),
+            Self::ListSessions
+            | Self::ReadSession
+            | Self::SendPrompt
+            | Self::InterruptSession
+            | Self::SettleSession
+            | Self::UnsettleSession
+            | Self::AnswerQuestionnaire
+            | Self::MoveSession
+            | Self::SetWorkspaceDescription
+            | Self::CloneWorkspace => profile.is_sidekick(),
+            Self::ReadSubagent
+            | Self::SendToSubagent
+            | Self::WaitSubagents
+            | Self::StopSubagent
+            | Self::ListRemotes
+            | Self::ListSettings
+            | Self::DescribeSetting
+            | Self::SetSetting
+            | Self::StoreMemory
+            | Self::SearchMemory
+            | Self::RecallMemory
+            | Self::UpdateMemory
+            | Self::ForgetMemory => false,
         }
     }
 
@@ -253,8 +272,31 @@ impl BrokerTool {
     pub(super) fn is_offered_to(self, profile: BrokerProfile) -> bool {
         match self {
             Self::ListRemotes => profile.reaches_remotes(),
-            tool if tool.is_sidekicks() => profile.is_sidekick(),
-            _ => true,
+            Self::ListProviders
+            | Self::SpawnSubagent
+            | Self::ReadSubagent
+            | Self::SendToSubagent
+            | Self::WaitSubagents
+            | Self::StopSubagent
+            | Self::ListWorkspaces
+            | Self::MoveSession => true,
+            Self::ListSessions
+            | Self::ReadSession
+            | Self::SendPrompt
+            | Self::InterruptSession
+            | Self::SettleSession
+            | Self::UnsettleSession
+            | Self::AnswerQuestionnaire
+            | Self::SetWorkspaceDescription
+            | Self::CloneWorkspace
+            | Self::ListSettings
+            | Self::DescribeSetting
+            | Self::SetSetting
+            | Self::StoreMemory
+            | Self::SearchMemory
+            | Self::RecallMemory
+            | Self::UpdateMemory
+            | Self::ForgetMemory => profile.is_sidekick(),
         }
     }
 
@@ -888,14 +930,7 @@ impl BrokerTools {
     /// What `caller` is offered now: what it is to the Broker, read against
     /// `broker.crossWorkspaceSubagents` as it stands at this moment.
     pub(super) fn profile(&self, caller: BrokerCaller) -> BrokerProfile {
-        BrokerProfile::new(
-            caller.role(),
-            self.settings
-                .borrow()
-                .settings
-                .broker
-                .cross_workspace_subagents,
-        )
+        BrokerProfile::reading(caller.role(), &self.settings.borrow())
     }
 
     /// Keeps `wait_subagents`' clock by `timings` rather than real seconds.
@@ -1658,7 +1693,7 @@ impl SpawnArguments {
                      machine, and the Subagents you spawn work on this one alone; call it again \
                      without `origin`. Nothing was spawned."
                 }
-                _ => {
+                BrokerRole::Agent | BrokerRole::Sidekick => {
                     "spawn_subagent takes no `origin` from you: the Subagents you spawn work on \
                      this machine, as the user's broker.crossWorkspaceSubagents Setting keeps \
                      them; call it again without `origin`. Nothing was spawned."
@@ -2552,22 +2587,14 @@ mod tests {
         );
     }
 
-    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is on.
-    const REACHING: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, true);
-    /// An ordinary Agent while it is off.
-    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
-    /// A Subagent a Peer spawned here, while the Setting here is on.
-    const PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, true);
-    /// A Subagent a Peer spawned here, while the Setting here is off.
-    const CONFINED_PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, false);
     /// Every profile a caller may be offered.
     const PROFILES: [BrokerProfile; 6] = [
         BrokerProfile::SIDEKICK,
         BrokerProfile::new(BrokerRole::Sidekick, false),
-        REACHING,
-        CONFINED,
-        PEERS,
-        CONFINED_PEERS,
+        BrokerProfile::REACHING,
+        BrokerProfile::CONFINED,
+        BrokerProfile::PEERS,
+        BrokerProfile::CONFINED_PEERS,
     ];
 
     /// The four profiles of ADR 0042 as amended: a Sidekick is offered every
@@ -2604,7 +2631,7 @@ mod tests {
             "no Setting narrows a Sidekick"
         );
         assert_eq!(
-            names(REACHING),
+            names(BrokerProfile::REACHING),
             [
                 "list_providers",
                 "spawn_subagent",
@@ -2617,7 +2644,11 @@ mod tests {
                 "move_session",
             ]
         );
-        for confined in [CONFINED, PEERS, CONFINED_PEERS] {
+        for confined in [
+            BrokerProfile::CONFINED,
+            BrokerProfile::PEERS,
+            BrokerProfile::CONFINED_PEERS,
+        ] {
             assert_eq!(names(confined), agents, "{confined:?}");
         }
         assert!(
@@ -2637,10 +2668,10 @@ mod tests {
             reach(BrokerProfile::new(BrokerRole::Sidekick, false)),
             (true, true)
         );
-        assert_eq!(reach(REACHING), (true, true));
-        assert_eq!(reach(CONFINED), (false, false));
-        assert_eq!(reach(PEERS), (true, false));
-        assert_eq!(reach(CONFINED_PEERS), (false, false));
+        assert_eq!(reach(BrokerProfile::REACHING), (true, true));
+        assert_eq!(reach(BrokerProfile::CONFINED), (false, false));
+        assert_eq!(reach(BrokerProfile::PEERS), (true, false));
+        assert_eq!(reach(BrokerProfile::CONFINED_PEERS), (false, false));
         for tool in [BrokerTool::ListProviders, BrokerTool::ListWorkspaces] {
             for profile in PROFILES {
                 assert_eq!(
@@ -2653,7 +2684,12 @@ mod tests {
                 );
             }
         }
-        for profile in [REACHING, CONFINED, PEERS, CONFINED_PEERS] {
+        for profile in [
+            BrokerProfile::REACHING,
+            BrokerProfile::CONFINED,
+            BrokerProfile::PEERS,
+            BrokerProfile::CONFINED_PEERS,
+        ] {
             for tool in [
                 BrokerTool::ListSessions,
                 BrokerTool::ReadSession,
@@ -2815,7 +2851,7 @@ mod tests {
     #[test]
     fn list_workspaces_is_described_to_each_caller_as_what_it_answers_that_caller() {
         let tool = BrokerTool::ListWorkspaces;
-        let agents = tool.description(CONFINED);
+        let agents = tool.description(BrokerProfile::CONFINED);
         for unknown in [
             "Remote",
             "origin",
@@ -2850,7 +2886,7 @@ mod tests {
             "{agents}"
         );
         assert_eq!(
-            tool.input_schema(CONFINED),
+            tool.input_schema(BrokerProfile::CONFINED),
             options(json!({
                 "type": "object",
                 "properties": {},
@@ -2927,7 +2963,7 @@ mod tests {
 
     #[test]
     fn stop_subagents_schema_requires_what_its_description_says_it_takes() {
-        let schema = BrokerTool::StopSubagent.input_schema(CONFINED);
+        let schema = BrokerTool::StopSubagent.input_schema(BrokerProfile::CONFINED);
         for argument in STOP_TAKES {
             assert!(
                 schema["properties"]
@@ -3119,7 +3155,7 @@ mod tests {
     fn spawn_arguments_are_read_as_their_schema_gives_them() {
         let arguments = |value| options(value);
         let read = SpawnArguments::read(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &arguments(json!({
                 "provider": "codex",
                 "model": "runs",
@@ -3134,7 +3170,7 @@ mod tests {
         assert_eq!(read.worktree, None, "and a Worktree too");
 
         let read = SpawnArguments::read(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &arguments(json!({
                 "provider": "codex",
                 "model": "runs",
@@ -3193,7 +3229,7 @@ mod tests {
                 "retry with `feature-impl-936`",
             ),
         ] {
-            let refusal = SpawnArguments::read(CONFINED, &arguments(value))
+            let refusal = SpawnArguments::read(BrokerProfile::CONFINED, &arguments(value))
                 .expect_err("the arguments are refused")
                 .to_string();
             assert!(refusal.contains(says), "{says:?} is said in {refusal:?}");
@@ -3375,9 +3411,11 @@ mod tests {
             }
         }
         assert!(
-            BrokerTool::SpawnSubagent.description(CONFINED).contains(
-                "Shaman makes it now on a new branch from the commit your HEAD stands at"
-            )
+            BrokerTool::SpawnSubagent
+                .description(BrokerProfile::CONFINED)
+                .contains(
+                    "Shaman makes it now on a new branch from the commit your HEAD stands at"
+                )
         );
     }
 
@@ -3408,8 +3446,11 @@ mod tests {
             "D:/atlas",
             r"\\share\atlas",
         ] {
-            let read = SpawnArguments::read(REACHING, &with(json!({ "directory": written })))
-                .expect("an absolute path is taken");
+            let read = SpawnArguments::read(
+                BrokerProfile::REACHING,
+                &with(json!({ "directory": written })),
+            )
+            .expect("an absolute path is taken");
             assert_eq!(read.directory.as_deref(), Some(written));
             assert_eq!(read.origin, None);
         }
@@ -3430,13 +3471,13 @@ mod tests {
                 "`everywhere` names no one server",
             ),
         ] {
-            let refused = SpawnArguments::read(REACHING, &with(more))
+            let refused = SpawnArguments::read(BrokerProfile::REACHING, &with(more))
                 .expect_err("refused")
                 .to_string();
             assert!(refused.contains(says), "{says:?} is said in {refused:?}");
         }
         let read = SpawnArguments::read(
-            REACHING,
+            BrokerProfile::REACHING,
             &with(json!({ "origin": " workstation ", "directory": "/srv/work" })),
         )
         .expect("a Remote is named with a directory there");
@@ -3448,24 +3489,28 @@ mod tests {
                 .to_string()
         };
         assert!(
-            refused(CONFINED, json!({ "directory": "/srv/work" }))
+            refused(BrokerProfile::CONFINED, json!({ "directory": "/srv/work" }))
                 .contains("broker.crossWorkspaceSubagents"),
             "a caller the Setting keeps home is told why"
         );
         assert!(
-            refused(CONFINED, json!({ "origin": "workstation" }))
+            refused(BrokerProfile::CONFINED, json!({ "origin": "workstation" }))
                 .contains("takes no `origin` from you"),
         );
         assert!(
             refused(
-                PEERS,
+                BrokerProfile::PEERS,
                 json!({ "origin": "workstation", "directory": "/srv" })
             )
             .contains("spawned from another machine"),
             "a Peer's Subagent reaches no Remote, whatever the Setting holds"
         );
         assert!(
-            SpawnArguments::read(PEERS, &with(json!({ "directory": "/srv/work" }))).is_ok(),
+            SpawnArguments::read(
+                BrokerProfile::PEERS,
+                &with(json!({ "directory": "/srv/work" }))
+            )
+            .is_ok(),
             "though it reaches this server's directories while the Setting is on"
         );
     }
@@ -3646,7 +3691,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let schema = tool.input_schema(CONFINED);
+            let schema = tool.input_schema(BrokerProfile::CONFINED);
             for argument in takes {
                 assert!(
                     schema["properties"]
@@ -3680,7 +3725,7 @@ mod tests {
             );
         }
         assert_eq!(
-            BrokerTool::SendToSubagent.input_schema(CONFINED)["required"],
+            BrokerTool::SendToSubagent.input_schema(BrokerProfile::CONFINED)["required"],
             json!(SendArguments::REQUIRED),
             "a send must name the Subagent and the message; its summary may be left out"
         );
@@ -3692,7 +3737,7 @@ mod tests {
         );
         assert_eq!(
             BrokerTool::WaitSubagents
-                .input_schema(CONFINED)
+                .input_schema(BrokerProfile::CONFINED)
                 .get("required"),
             None,
             "a wait may name nothing it takes"

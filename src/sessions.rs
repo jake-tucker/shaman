@@ -65,7 +65,7 @@ mod reports;
 pub(crate) use reports::ReportContinuation;
 mod restoration;
 #[cfg(test)]
-mod restoration_tests;
+pub(crate) mod restoration_tests;
 mod saves;
 mod scheduled_compaction;
 pub(crate) use prompt_cache::millis;

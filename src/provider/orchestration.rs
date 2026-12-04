@@ -5589,7 +5589,11 @@ impl ProviderConnector<'_> {
         let broker_grant = broker
             .grant(
                 &snapshot.session,
-                sessions.stands_beneath_a_peer(session_id),
+                if sessions.stands_beneath_a_peer(session_id) {
+                    crate::broker::TreeHead::Peer
+                } else {
+                    crate::broker::TreeHead::ThisServer
+                },
                 grant_terms(runtime.as_ref()),
             )
             .await;

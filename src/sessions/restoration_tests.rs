@@ -998,7 +998,7 @@ pub(super) fn record_work(count: usize) {
     WORK.set(WORK.get() + count);
 }
 
-pub(super) fn persisted(workspace: &Path, parent: Option<SessionId>) -> PersistedSession {
+pub(crate) fn persisted(workspace: &Path, parent: Option<SessionId>) -> PersistedSession {
     let session = Session {
         pending_move: None,
         checkout: None,
@@ -1906,4 +1906,51 @@ async fn a_complete_running_total_settles_an_earlier_partial_report_in_its_lifet
         assert_contributions_add_up(&store).await;
         writer.shutdown().await.unwrap();
     }
+}
+
+/// A Subagent a Peer spawned here heads a tree of its own here, and it and
+/// every Session spawned beneath it stand in that Peer's tree, which decides
+/// what their Agents are offered (ADR 0095); a tree one of this Server's own
+/// Sessions heads is no Peer's, however deep, and a Session not held stands
+/// in none.
+#[tokio::test]
+async fn a_peers_subagent_and_everything_beneath_it_stand_in_the_peers_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = StorageRepository::open(directory.path()).await.unwrap();
+    let mut peers = persisted(directory.path(), None);
+    peers.snapshot.session.remote_parent = Some(crate::protocol::RemoteParent {
+        peer_fingerprint: "their-key".to_owned(),
+        peer_name: "laptop".to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
+    });
+    peers.summary.session.remote_parent = peers.snapshot.session.remote_parent.clone();
+    let child = persisted(directory.path(), Some(peers.snapshot.session.id));
+    let grandchild = persisted(directory.path(), Some(child.snapshot.session.id));
+    let own = persisted(directory.path(), None);
+    let owns = persisted(directory.path(), Some(own.snapshot.session.id));
+    let ids = [&peers, &child, &grandchild, &own, &owns].map(|record| record.snapshot.session.id);
+    let (writer, sink) = StorageWriter::spawn(repository);
+    let store = SessionStore::new(
+        RestoredSessions {
+            readable: vec![peers, child, grandchild, own, owns],
+            ..Default::default()
+        },
+        sink,
+        Vec::new(),
+        Default::default(),
+    );
+
+    let [peers, child, grandchild, own, owns] = ids;
+    for beneath in [peers, child, grandchild] {
+        assert!(store.stands_beneath_a_peer(beneath), "{beneath}");
+    }
+    for here in [own, owns, SessionId::new()] {
+        assert!(!store.stands_beneath_a_peer(here), "{here}");
+    }
+    writer.shutdown().await.unwrap();
 }

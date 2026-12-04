@@ -860,16 +860,54 @@ impl SessionOperations {
     /// The directory at `written`, a path already read against the Session's
     /// Execution Directory and this Server's home, beside the one reading of it
     /// everything about the Move goes by, which this Server does not yet
-    /// remember. Refused where no directory it can read stands there, and where
-    /// that directory had come to lead elsewhere by the time it was read.
+    /// remember. Refused as [`Self::directory_to_work_in`] refuses one.
     async fn read_directory(
         &self,
         written: PathBuf,
     ) -> Result<(PathBuf, ResolvedWorkspace), MoveRefusal> {
-        let directory = readable_directory(written).await?;
+        self.directory_to_work_in(written)
+            .await
+            .map_err(|unworkable| match unworkable {
+                Unworkable::Unreadable(reason) => MoveRefusal::Destination(reason),
+                Unworkable::Sheltered(_) => MoveRefusal::SidekickDestination,
+            })
+    }
+
+    /// The directory at `written` — a path already read against wherever it
+    /// was written from — that an Agent is to be sent to work in, read
+    /// canonically, beside the one reading of it everything about that goes
+    /// by, which this Server does not yet remember. Refused where no
+    /// directory this Server can read stands there, where that directory had
+    /// come to lead elsewhere by the time it was read, and where it is or lies
+    /// anywhere within the Sidekick Workspace, however it is reached (ADR
+    /// 0042): a Move takes no Session, and a spawn sends no Subagent, where
+    /// any Agent at work might be taken for a Sidekick. What reads the
+    /// filesystem is read off the Server's own threads.
+    pub(super) async fn directory_to_work_in(
+        &self,
+        written: PathBuf,
+    ) -> Result<(PathBuf, ResolvedWorkspace), Unworkable> {
+        let sidekick_workspace = self.sidekick_workspace.clone();
+        let (directory, sheltered) = tokio::task::spawn_blocking(move || {
+            let directory = crate::source_control::readable_directory(&written)?;
+            let sheltered = sidekick_workspace.shelters(&directory);
+            Ok::<_, String>((directory, sheltered))
+        })
+        .await
+        .map_err(|_| {
+            Unworkable::Unreadable("Shaman could not finish reading the directory".to_owned())
+        })?
+        .map_err(Unworkable::Unreadable)?;
+        if sheltered {
+            return Err(Unworkable::Sheltered(directory));
+        }
         let reading = self.source_control.read_unremembered(&directory).await;
         match &reading.execution_directory {
-            Some(found) if found.path != directory => Err(led_elsewhere(&directory, &found.path)),
+            Some(found) if found.path != directory => Err(Unworkable::Unreadable(format!(
+                "{} now leads to {}",
+                directory.display(),
+                found.path.display()
+            ))),
             _ => Ok((directory, reading)),
         }
     }
@@ -987,6 +1025,17 @@ pub(crate) fn retire_landed_move_intents(
             );
         }
     }
+}
+
+/// Why no Agent is sent to work in a directory (see
+/// [`SessionOperations::directory_to_work_in`]).
+#[derive(Debug)]
+pub(super) enum Unworkable {
+    /// No directory this Server can read stands there, or it came to lead
+    /// elsewhere, as the reason says.
+    Unreadable(String),
+    /// It is, or lies within, the Sidekick Workspace.
+    Sheltered(PathBuf),
 }
 
 /// `destination` where a directory this Server can read stands now, read off

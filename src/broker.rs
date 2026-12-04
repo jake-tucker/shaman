@@ -45,7 +45,7 @@ use tokio::sync::watch;
 
 pub(crate) use access::{
     BrokerAccess, BrokerCaller, BrokerGrant, BrokerProfile, BrokerRole, GrantTerms,
-    McpInstructions, NativeSubagents, OwnSession,
+    McpInstructions, NativeSubagents, OwnSession, TreeHead,
 };
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 use instructions::{note_for, refresh_for};

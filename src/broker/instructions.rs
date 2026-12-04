@@ -392,8 +392,6 @@ fn indexed_title(title: &str) -> String {
 mod tests {
     use super::*;
 
-    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is off: told of no reach.
-    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
     use crate::memories::IndexedMemory;
 
     fn claude_named(tool: &str) -> String {
@@ -403,14 +401,14 @@ mod tests {
     #[test]
     fn the_note_names_every_tool_the_broker_serves_as_the_harness_names_it() {
         let note = note_for(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
             NativeSubagents::Reported,
             claude_named,
         );
-        for tool in BrokerTool::offered_to(CONFINED) {
+        for tool in BrokerTool::offered_to(BrokerProfile::CONFINED) {
             assert!(
                 note.contains(&claude_named(tool.name())),
                 "the note names {}: {note}",
@@ -440,7 +438,7 @@ mod tests {
             (OwnSession::Stays, NativeSubagents::Unreported),
         ] {
             let note = note_for(
-                CONFINED,
+                BrokerProfile::CONFINED,
                 &MemoryIndex::default(),
                 &[],
                 own_session,
@@ -468,7 +466,7 @@ mod tests {
                 claude_named,
             )
         };
-        let reaching = told(BrokerProfile::new(BrokerRole::Agent, true));
+        let reaching = told(BrokerProfile::REACHING);
         assert!(
             reaching.contains(
                 "Give mcp__shaman__spawn_subagent a `directory` for a Subagent to work in another \
@@ -484,7 +482,7 @@ mod tests {
         );
         let words = reaching.split_whitespace().count();
         assert!(words <= 225, "the note runs to {words} words: {reaching}");
-        let peers = told(BrokerProfile::new(BrokerRole::PeersSubagent, true));
+        let peers = told(BrokerProfile::PEERS);
         assert!(
             peers.contains(
                 "Give mcp__shaman__spawn_subagent a `directory` for a Subagent to work in another \
@@ -492,20 +490,14 @@ mod tests {
             ),
             "{peers}"
         );
-        for confined in [
-            CONFINED,
-            BrokerProfile::new(BrokerRole::PeersSubagent, false),
-        ] {
+        for confined in [BrokerProfile::CONFINED, BrokerProfile::CONFINED_PEERS] {
             let note = told(confined);
             assert!(
                 !note.contains("`directory`") && !note.contains("`origin`"),
                 "{note}"
             );
         }
-        for remote_free in [
-            CONFINED,
-            BrokerProfile::new(BrokerRole::PeersSubagent, true),
-        ] {
+        for remote_free in [BrokerProfile::CONFINED, BrokerProfile::PEERS] {
             let note = told(remote_free);
             assert!(
                 !note.contains("list_remotes") && !note.contains("Remote"),
@@ -519,7 +511,7 @@ mod tests {
     /// to use its own tools.
     #[test]
     fn a_provider_without_native_subagents_steers_toward_broker_spawn_subagent() {
-        for role in [CONFINED, BrokerProfile::SIDEKICK] {
+        for role in [BrokerProfile::CONFINED, BrokerProfile::SIDEKICK] {
             let note = note_for(
                 role,
                 &MemoryIndex::default(),
@@ -550,7 +542,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_in_one_sentence_what_move_session_reaches() {
         let note = note_for(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -604,7 +596,7 @@ mod tests {
     /// what it is for, so it thinks to use it; a Sidekick is told the same before what is its own.
     #[test]
     fn every_agent_is_told_in_one_sentence_what_list_workspaces_is_for() {
-        for role in [CONFINED, BrokerProfile::SIDEKICK] {
+        for role in [BrokerProfile::CONFINED, BrokerProfile::SIDEKICK] {
             let note = note_for(
                 role,
                 &MemoryIndex::default(),
@@ -673,7 +665,7 @@ mod tests {
         );
 
         let agent = note_for(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &MemoryIndex::default(),
             &roots,
             OwnSession::Moves,
@@ -689,7 +681,7 @@ mod tests {
     #[test]
     fn an_agent_is_told_nothing_of_the_sidekicks_tools() {
         let note = note_for(
-            CONFINED,
+            BrokerProfile::CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -859,7 +851,7 @@ mod tests {
         assert!(!note.contains("Memories Sidekicks kept"), "{note}");
         assert!(
             !note_for(
-                CONFINED,
+                BrokerProfile::CONFINED,
                 &kept(3, 0),
                 &[],
                 OwnSession::Moves,

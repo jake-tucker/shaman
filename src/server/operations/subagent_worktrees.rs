@@ -20,11 +20,11 @@
 //! spawn. A Worktree made for a spawn that then fails is kept, and a spawn
 //! naming it again reuses it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::SessionOperations;
+use super::{SessionOperations, session_moves::Unworkable};
 use crate::{
     protocol::{
         CheckoutRevision, PreparationId, ResolvedWorkspace, SessionId, SourceControlCapability,
@@ -68,6 +68,9 @@ pub(crate) enum SubagentDirectoryRefusal {
     /// It begins with `~`, and this Server knows no home of its user's to
     /// read it against, or it names another user's.
     Home { written: String },
+    /// It is not an absolute path as this Server writes paths: written as
+    /// another platform writes them, say, or relative.
+    NotAbsoluteHere { written: String },
     /// Nothing this Server can read as a directory stands there, as `reason`
     /// says.
     Unreadable { written: String, reason: String },
@@ -132,6 +135,29 @@ pub(crate) enum SubagentWorktreeRefusal {
     },
 }
 
+/// The path `written` names on this Server: beneath `home` where it begins
+/// with `~`, and as written where it is absolute as this Server writes
+/// paths. Refused where it begins with `~` and no home of this Server's user
+/// reads it, and where it is not absolute here — another platform's path is
+/// one this Server cannot read, however absolute it is there.
+fn path_written(written: &str, home: Option<&Path>) -> Result<PathBuf, SubagentDirectoryRefusal> {
+    if written.starts_with('~') {
+        return crate::paths::expand_home(written, home)
+            .filter(|expanded| expanded.is_absolute())
+            .ok_or_else(|| SubagentDirectoryRefusal::Home {
+                written: written.to_owned(),
+            });
+    }
+    let path = PathBuf::from(written);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(SubagentDirectoryRefusal::NotAbsoluteHere {
+            written: written.to_owned(),
+        })
+    }
+}
+
 impl SessionOperations {
     /// The directory `written` names for a brokered Subagent to work in: an
     /// absolute path, or one beginning with `~` read against this Server's
@@ -145,33 +171,19 @@ impl SessionOperations {
         &self,
         written: &str,
     ) -> Result<SubagentDirectory, SubagentDirectoryRefusal> {
-        let expanded = crate::paths::expand_home(written, self.home.as_deref())
-            .filter(|expanded| expanded.is_absolute())
-            .ok_or_else(|| SubagentDirectoryRefusal::Home {
-                written: written.to_owned(),
+        let path = path_written(written, self.home.as_deref())?;
+        let (directory, reading) = self
+            .directory_to_work_in(path)
+            .await
+            .map_err(|unworkable| match unworkable {
+                Unworkable::Unreadable(reason) => SubagentDirectoryRefusal::Unreadable {
+                    written: written.to_owned(),
+                    reason,
+                },
+                Unworkable::Sheltered(directory) => {
+                    SubagentDirectoryRefusal::SidekickWorkspace { directory }
+                }
             })?;
-        let unreadable = |reason: String| SubagentDirectoryRefusal::Unreadable {
-            written: written.to_owned(),
-            reason,
-        };
-        let directory = tokio::task::spawn_blocking(move || {
-            crate::source_control::readable_directory(&expanded)
-        })
-        .await
-        .map_err(|_| unreadable("Shaman could not finish reading it".to_owned()))?
-        .map_err(unreadable)?;
-        if self.sidekick_workspace.shelters(&directory) {
-            return Err(SubagentDirectoryRefusal::SidekickWorkspace { directory });
-        }
-        let reading = self.source_control.read_unremembered(&directory).await;
-        if let Some(found) = &reading.execution_directory
-            && found.path != directory
-        {
-            return Err(unreadable(format!(
-                "it came to lead to {} as it was read",
-                found.path.display()
-            )));
-        }
         let resolved = self.source_control.resolve_read(reading).await;
         if self.sidekick_workspace.holds(&resolved.workspace) {
             return Err(SubagentDirectoryRefusal::SidekickWorkspace { directory });
@@ -329,5 +341,52 @@ impl SessionOperations {
             _serial: serial,
             _mutation: mutation,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path for another platform is no path this Server can read, however
+    /// absolute it is there: it is refused as not absolute here, never as a
+    /// home this Server cannot find.
+    #[test]
+    fn a_path_absolute_only_on_another_platform_is_refused_as_not_absolute_here() {
+        let (here, foreign) = if cfg!(windows) {
+            (r"C:\Users\ada\atlas", "/srv/atlas")
+        } else {
+            ("/srv/atlas", r"C:\Users\ada\atlas")
+        };
+        let home = PathBuf::from(if cfg!(windows) {
+            r"C:\Users\ada"
+        } else {
+            "/home/ada"
+        });
+        assert_eq!(path_written(here, Some(&home)), Ok(PathBuf::from(here)));
+        assert_eq!(
+            path_written(foreign, Some(&home)),
+            Err(SubagentDirectoryRefusal::NotAbsoluteHere {
+                written: foreign.to_owned()
+            })
+        );
+        assert_eq!(
+            path_written("~/atlas", Some(&home)),
+            Ok(home.join("atlas")),
+            "a home of this Server's reads one beginning with ~"
+        );
+        assert_eq!(
+            path_written("~/atlas", None),
+            Err(SubagentDirectoryRefusal::Home {
+                written: "~/atlas".to_owned()
+            })
+        );
+        assert_eq!(
+            path_written("~ada/atlas", Some(&home)),
+            Err(SubagentDirectoryRefusal::Home {
+                written: "~ada/atlas".to_owned()
+            }),
+            "and never another user's"
+        );
     }
 }

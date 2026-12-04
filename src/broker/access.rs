@@ -106,21 +106,22 @@ pub(crate) enum BrokerRole {
     PeersSubagent,
 }
 
+/// Who heads the tree a Session stands in: one of this Server's own
+/// Sessions, or a Subagent a Peer spawned here (ADR 0095).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TreeHead {
+    ThisServer,
+    Peer,
+}
+
 impl BrokerRole {
     /// What `session`'s Agent is to the Broker on the Server whose Sidekick
-    /// Workspace is `sidekick`, where `beneath_a_peer` says whether the tree
-    /// it stands in is headed by a Subagent a Peer spawned here.
-    pub(crate) fn of(
-        session: &Session,
-        sidekick: &SidekickWorkspace,
-        beneath_a_peer: bool,
-    ) -> Self {
-        if beneath_a_peer {
-            Self::PeersSubagent
-        } else if sidekick.is_sidekicks(session) {
-            Self::Sidekick
-        } else {
-            Self::Agent
+    /// Workspace is `sidekick`, in a tree `head` heads.
+    pub(crate) fn of(session: &Session, sidekick: &SidekickWorkspace, head: TreeHead) -> Self {
+        match head {
+            TreeHead::Peer => Self::PeersSubagent,
+            TreeHead::ThisServer if sidekick.is_sidekicks(session) => Self::Sidekick,
+            TreeHead::ThisServer => Self::Agent,
         }
     }
 }
@@ -146,6 +147,12 @@ pub(crate) struct BrokerProfile {
 impl BrokerProfile {
     /// A Sidekick's, which no Setting narrows.
     pub(crate) const SIDEKICK: Self = Self::new(BrokerRole::Sidekick, true);
+
+    /// What an Agent that is `role` to the Broker is offered as `settings`
+    /// stand.
+    pub(crate) fn reading(role: BrokerRole, settings: &SettingsSnapshot) -> Self {
+        Self::new(role, settings.settings.broker.cross_workspace_subagents)
+    }
 
     /// What an Agent that is `role` to the Broker is offered while
     /// `broker.crossWorkspaceSubagents` holds `cross_workspace_subagents`.
@@ -183,6 +190,19 @@ impl BrokerProfile {
             BrokerRole::Agent | BrokerRole::PeersSubagent => self.cross_workspace_subagents,
         }
     }
+}
+
+/// The profiles a test reads a caller as, besides [`BrokerProfile::SIDEKICK`].
+#[cfg(test)]
+impl BrokerProfile {
+    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is on.
+    pub(crate) const REACHING: Self = Self::new(BrokerRole::Agent, true);
+    /// An ordinary Agent while it is off.
+    pub(crate) const CONFINED: Self = Self::new(BrokerRole::Agent, false);
+    /// A Subagent a Peer spawned here, while the Setting here is on.
+    pub(crate) const PEERS: Self = Self::new(BrokerRole::PeersSubagent, true);
+    /// A Subagent a Peer spawned here, while the Setting here is off.
+    pub(crate) const CONFINED_PEERS: Self = Self::new(BrokerRole::PeersSubagent, false);
 }
 
 /// What a Provider start is handed so its Agent can reach the Broker: the
@@ -458,9 +478,8 @@ impl BrokerAccess {
 
     /// Mints a token naming `session` for one Provider connection, live
     /// until the returned grant is dropped, and fixes what its Agent is to the
-    /// Broker from where `session` stands as it is started — `beneath_a_peer`
-    /// saying whether the tree it stands in is headed by a Subagent a Peer
-    /// spawned here — and its note from what that Agent is offered as
+    /// Broker from where `session` stands as it is started — in a tree `head`
+    /// heads — and its note from what that Agent is offered as
     /// `broker.crossWorkspaceSubagents` stands now — and, for a
     /// Sidekick, what it begins knowing of Memories, from what the Server
     /// keeps now. `terms` fix what the Agent is told `move_session` reaches
@@ -470,22 +489,15 @@ impl BrokerAccess {
     pub(crate) async fn grant(
         &self,
         session: &Session,
-        beneath_a_peer: bool,
+        head: TreeHead,
         terms: GrantTerms,
     ) -> Option<BrokerGrant> {
         if !self.is_enabled() {
             return None;
         }
         let session_id = session.id;
-        let role = BrokerRole::of(session, &self.sidekick, beneath_a_peer);
-        let profile = BrokerProfile::new(
-            role,
-            self.settings
-                .borrow()
-                .settings
-                .broker
-                .cross_workspace_subagents,
-        );
+        let role = BrokerRole::of(session, &self.sidekick, head);
+        let profile = BrokerProfile::reading(role, &self.settings.borrow());
         let (memories, roots) = match role {
             BrokerRole::Sidekick => {
                 let roots = self.settings.borrow().settings.workspace.roots.clone();
@@ -702,7 +714,7 @@ mod tests {
         let session = ordinary();
         let session_id = session.id;
         let grant = access
-            .grant(&session, false, TERMS)
+            .grant(&session, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         let headers = presenting(&grant.handoff().token().bearer());
@@ -738,11 +750,11 @@ mod tests {
         let session = ordinary();
         let session_id = session.id;
         let first = access
-            .grant(&session, false, TERMS)
+            .grant(&session, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         let second = access
-            .grant(&session, false, TERMS)
+            .grant(&session, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         assert_ne!(first.handoff().token(), second.handoff().token());
@@ -766,13 +778,13 @@ mod tests {
     async fn only_a_grant_on_terms_asking_for_it_has_initialize_tell_the_note() {
         let access = access(true).await;
         let native = access
-            .grant(&ordinary(), false, TERMS)
+            .grant(&ordinary(), TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         let acp = access
             .grant(
                 &ordinary(),
-                false,
+                TreeHead::ThisServer,
                 GrantTerms {
                     own_session: OwnSession::Stays,
                     native_subagents: NativeSubagents::Unreported,
@@ -803,7 +815,12 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_granted_while_the_broker_is_off() {
         let access = access(false).await;
-        assert!(access.grant(&ordinary(), false, TERMS).await.is_none());
+        assert!(
+            access
+                .grant(&ordinary(), TreeHead::ThisServer, TERMS)
+                .await
+                .is_none()
+        );
         let sidekick = Session::for_tests(Workspace::directory(
             access
                 .sidekick
@@ -811,12 +828,18 @@ mod tests {
                 .expect("make the Sidekick Workspace"),
         ));
         assert!(
-            access.grant(&sidekick, false, TERMS).await.is_none(),
+            access
+                .grant(&sidekick, TreeHead::ThisServer, TERMS)
+                .await
+                .is_none(),
             "a Sidekick's Session is handed nothing either"
         );
         access.settings.send_replace(settings(true));
         assert!(
-            access.grant(&ordinary(), false, TERMS).await.is_some(),
+            access
+                .grant(&ordinary(), TreeHead::ThisServer, TERMS)
+                .await
+                .is_some(),
             "turning the Broker back on reaches the very next grant"
         );
     }
@@ -825,7 +848,7 @@ mod tests {
     async fn an_unknown_or_malformed_credential_names_no_one() {
         let access = access(true).await;
         let grant = access
-            .grant(&ordinary(), false, TERMS)
+            .grant(&ordinary(), TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         for refused in [
@@ -847,7 +870,7 @@ mod tests {
     async fn a_handoff_never_prints_its_token() {
         let access = access(true).await;
         let grant = access
-            .grant(&ordinary(), false, TERMS)
+            .grant(&ordinary(), TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         let printed = format!("{grant:?}");
@@ -898,7 +921,7 @@ mod tests {
             Session::for_tests(Workspace::directory(root.clone())),
         ] {
             let grant = access
-                .grant(&session, true, TERMS)
+                .grant(&session, TreeHead::Peer, TERMS)
                 .await
                 .expect("the Broker is on");
             assert_eq!(
@@ -908,6 +931,107 @@ mod tests {
                 Some(BrokerRole::PeersSubagent)
             );
         }
+    }
+
+    /// A Subagent a Peer spawned here, and one spawned beneath it here, are
+    /// read off the Session store as standing in that Peer's tree, granted
+    /// as a Peer's Subagent, and offered through the very readings the
+    /// Broker lists and dispatches by: never `list_remotes` nor an `origin`,
+    /// and a `directory` on `spawn_subagent` exactly while this Server's own
+    /// `broker.crossWorkspaceSubagents` is on, read as each request is.
+    #[tokio::test]
+    async fn a_peers_subagents_and_those_beneath_them_reach_no_remote_and_directories_as_set_here()
+    {
+        use crate::broker::tools::BrokerTool;
+        use crate::storage::{RestoredSessions, StorageRepository, StorageWriter};
+
+        let access = access(true).await;
+        let workspace = tempfile::tempdir().expect("create a Workspace");
+        let mut peers = crate::sessions::restoration_tests::persisted(workspace.path(), None);
+        let remote_parent = crate::protocol::RemoteParent {
+            peer_fingerprint: "their-key".to_owned(),
+            peer_name: "laptop".to_owned(),
+            parent_session_id: crate::protocol::SessionId::new(),
+            root_session_id: crate::protocol::SessionId::new(),
+            delegator_name: None,
+            ancestor_depth: 1,
+            origin_max_depth: 4,
+            origin_max_concurrent: 10,
+        };
+        peers.snapshot.session.remote_parent = Some(remote_parent.clone());
+        peers.summary.session.remote_parent = Some(remote_parent);
+        let beneath = crate::sessions::restoration_tests::persisted(
+            workspace.path(),
+            Some(peers.snapshot.session.id),
+        );
+        let sessions = [
+            peers.snapshot.session.clone(),
+            beneath.snapshot.session.clone(),
+        ];
+        let (writer, sink) = StorageWriter::spawn(
+            StorageRepository::open(access._data.path())
+                .await
+                .expect("open the data root's database"),
+        );
+        let store = SessionStore::new(
+            RestoredSessions {
+                readable: vec![peers, beneath],
+                ..Default::default()
+            },
+            sink,
+            Vec::new(),
+            Default::default(),
+        );
+
+        for session in &sessions {
+            access.settings.send_modify(|snapshot| {
+                snapshot.settings.broker.cross_workspace_subagents = true;
+            });
+            let head = if store.stands_beneath_a_peer(session.id) {
+                TreeHead::Peer
+            } else {
+                TreeHead::ThisServer
+            };
+            let grant = access
+                .grant(session, head, TERMS)
+                .await
+                .expect("the Broker is on");
+            let caller = access
+                .presented_caller(&presenting(&grant.handoff().token().bearer()))
+                .expect("a live token");
+            assert_eq!(caller.role(), BrokerRole::PeersSubagent);
+            let note = grant.handoff().instruction_note(str::to_owned);
+            assert!(
+                !note.contains("list_remotes") && note.contains("`directory`"),
+                "{note}"
+            );
+            for setting in [true, false] {
+                access.settings.send_modify(|snapshot| {
+                    snapshot.settings.broker.cross_workspace_subagents = setting;
+                });
+                let profile = BrokerProfile::reading(caller.role(), &access.settings.borrow());
+                assert!(!BrokerTool::ListRemotes.is_offered_to(profile));
+                let properties =
+                    |tool: BrokerTool| tool.input_schema(profile)["properties"].clone();
+                for tool in [
+                    BrokerTool::ListProviders,
+                    BrokerTool::ListWorkspaces,
+                    BrokerTool::SpawnSubagent,
+                    BrokerTool::MoveSession,
+                ] {
+                    assert!(properties(tool).get("origin").is_none(), "{}", tool.name());
+                }
+                assert_eq!(
+                    properties(BrokerTool::SpawnSubagent)
+                        .get("directory")
+                        .is_some(),
+                    setting,
+                    "a `directory` follows this Server's own Setting"
+                );
+            }
+        }
+        drop(store);
+        writer.shutdown().await.expect("stop the writer");
     }
 
     /// How far each profile reaches, as ADR 0042 as amended tables it.
@@ -929,7 +1053,7 @@ mod tests {
     /// mints resolves.
     async fn granted_role(access: &Access, session: &Session) -> Option<BrokerRole> {
         let grant = access
-            .grant(session, false, TERMS)
+            .grant(session, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         access
@@ -951,7 +1075,7 @@ mod tests {
         let memories = |grant: &BrokerGrant| grant.handoff().memories.clone();
 
         let before = access
-            .grant(&sidekick, false, TERMS)
+            .grant(&sidekick, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(memories(&before), MemoryIndex::default());
@@ -970,7 +1094,7 @@ mod tests {
             "a grant already minted is not told of a Memory stored since"
         );
         let after = access
-            .grant(&sidekick, false, TERMS)
+            .grant(&sidekick, TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(
@@ -984,7 +1108,7 @@ mod tests {
             }
         );
         let ordinary = access
-            .grant(&ordinary(), false, TERMS)
+            .grant(&ordinary(), TreeHead::ThisServer, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(memories(&ordinary), MemoryIndex::default());

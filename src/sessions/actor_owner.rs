@@ -79,31 +79,22 @@ impl SessionStore {
     /// depth, read up its own line of parents alone: no other tree is walked,
     /// and a Session the store does not hold stands beneath nothing.
     pub(crate) fn stands_beneath(&self, ancestor: SessionId, session_id: SessionId) -> bool {
-        let state = self
-            .state
+        self.state
             .lock()
-            .expect("Session store lock is not poisoned");
-        let mut seen = vec![session_id];
-        let mut current = session_id;
-        while let Some(parent) = state
-            .sessions
-            .get(&current)
-            .and_then(|record| record.snapshot.session.parent)
-        {
-            if parent == ancestor {
-                return true;
-            }
-            if seen.contains(&parent) {
-                return false;
-            }
-            seen.push(parent);
-            current = parent;
-        }
-        false
+            .expect("Session store lock is not poisoned")
+            .stands_beneath(ancestor, session_id)
     }
 }
 
 impl SessionStoreState {
+    /// Whether `session_id` stands beneath `ancestor`, at any depth, read up
+    /// its own line of parents as [`SessionStore::stands_beneath`] reads it.
+    pub(super) fn stands_beneath(&self, ancestor: SessionId, session_id: SessionId) -> bool {
+        self.ancestors(session_id)
+            .skip(1)
+            .any(|(above, _)| above == ancestor)
+    }
+
     /// The Session whose Provider actor holds `session_id`'s conversation: the
     /// nearest ancestor-or-self that owns a Provider actor. A top-level
     /// Session answers itself, and so does a Subagent's Session with an actor

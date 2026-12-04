@@ -756,7 +756,7 @@ mod tests {
     fn move_session_is_every_agents_and_records_as_a_tool_call() {
         let tool = BrokerTool::MoveSession;
         assert_eq!(BrokerTool::named("move_session"), Some(tool));
-        assert!(tool.is_offered_to(BrokerProfile::new(BrokerRole::Agent, false)));
+        assert!(tool.is_offered_to(BrokerProfile::CONFINED));
         assert!(tool.is_offered_to(BrokerProfile::SIDEKICK));
         assert!(!tool.is_read_only());
         assert!(tool.takes_origin(), "from a Sidekick");

@@ -418,14 +418,6 @@ impl SessionStoreState {
         }
     }
 
-    /// Whether `session_id` stands beneath `ancestor`, at any depth, read up
-    /// its own line of parents.
-    fn stands_beneath(&self, ancestor: SessionId, session_id: SessionId) -> bool {
-        self.ancestors(session_id)
-            .skip(1)
-            .any(|(above, _)| above == ancestor)
-    }
-
     /// Tells the Sidekick heading `session_id`'s tree of each Questionnaire
     /// `changes` newly ask there, where `session_id` is, or stands beneath, a
     /// brokered Subagent that Sidekick delegated to: once each, as it is

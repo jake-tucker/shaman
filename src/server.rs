@@ -3759,8 +3759,8 @@ fn preparation_error(error: impl Into<String>) -> Response {
 
 async fn prepare_checkout(State(state): State<AppState>, request: Request) -> Response {
     use crate::protocol::PrepareCheckoutRequest;
-    if let Err(response) = users_act(&state, request.headers()) {
-        return response;
+    if let Some(refused) = users_act_refused(&state, request.headers()) {
+        return refused;
     }
     let request = match decode_session_command::<PrepareCheckoutRequest>(
         &state,
@@ -3926,8 +3926,8 @@ async fn remove_checkout(State(state): State<AppState>, request: Request) -> Res
 }
 
 async fn create_session(State(state): State<AppState>, request: Request) -> Response {
-    if let Err(response) = users_act(&state, request.headers()) {
-        return response;
+    if let Some(refused) = users_act_refused(&state, request.headers()) {
+        return refused;
     }
     let request =
         match decode_posture_command::<CreateSessionRequest>(&state, request, "Session creation")
@@ -4783,15 +4783,15 @@ fn act_author(
         .map_err(|ForgedAuthor| client_author_refusal())
 }
 
-/// Refuses `headers` unless they authenticate an act the user performs
+/// What `headers` are refused with, unless they authenticate an act the user performs
 /// alone, naming no one else as its author: no Peer's Sidekick is vouched
 /// for performing it (see `serving::takes_an_author`), so one naming any is
 /// refused as forged.
-#[allow(clippy::result_large_err)]
-fn users_act(state: &AppState, headers: &HeaderMap) -> std::result::Result<(), Response> {
-    match act_author(state, headers)? {
-        None => Ok(()),
-        Some(_) => Err(client_author_refusal()),
+fn users_act_refused(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    match act_author(state, headers) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(client_author_refusal()),
+        Err(response) => Some(response),
     }
 }
 

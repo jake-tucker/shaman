@@ -347,6 +347,11 @@ fn directory_refusal(refusal: SubagentDirectoryRefusal) -> ToolRefusal {
              server runs as, and cannot read `{written}` so; give its absolute path. Nothing was \
              spawned."
         ),
+        SubagentDirectoryRefusal::NotAbsoluteHere { written } => format!(
+            "`{written}` is not an absolute path on this server, which reads only its own; give \
+             the whole path as this machine writes it, such as a workspace's \"path\" as \
+             list_workspaces gives it. Nothing was spawned."
+        ),
         SubagentDirectoryRefusal::Unreadable { written, reason } => format!(
             "No directory Shaman can read stands at `{written}`: {}. Nothing was spawned.",
             reason.trim_end_matches('.')

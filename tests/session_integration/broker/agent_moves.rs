@@ -1699,12 +1699,12 @@ async fn a_bare_root_of_the_callers_repository_makes_a_new_worktree_and_takes_no
 
 /// A Sidekick's own Session is refused, whoever asks. A Sidekick's brokered
 /// Subagent is no Sidekick and is offered the ordinary form: the boundary it
-/// gives is beneath the Sidekick Workspace's directory, which takes no Session
-/// itself, so such a Subagent Moves into a directory beneath it, and no further.
-/// It then stands in a Workspace of its own and is bounded by that. Its Sidekick
-/// reaches further than it does, by the Sidekick's own form of the Tool.
+/// gives is beneath the Sidekick Workspace's directory, where no Session Moves
+/// and no Subagent is spawned, so such a Subagent Moves nowhere by itself. Its
+/// Sidekick reaches further than it does, by the Sidekick's own form of the
+/// Tool, and takes it out.
 #[tokio::test]
-async fn a_sidekick_never_moves_and_its_subagent_moves_only_beneath_its_workspace() {
+async fn a_sidekick_never_moves_and_its_subagent_moves_only_out_of_the_sidekick_workspace() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut hosted = host_providers(state_dir.path(), "agent-move-sidekick", None).await;
     let descriptor = hosted.server.descriptor().clone();
@@ -1765,14 +1765,16 @@ async fn a_sidekick_never_moves_and_its_subagent_moves_only_beneath_its_workspac
         .await,
         INTO_THE_SIDEKICK_WORKSPACE,
     );
-    let answer = acted(
-        &mut child_client,
-        "move_session",
-        json!({ "directory": "notes" }),
-    )
-    .await;
-    assert_eq!(answer["outcome"], json!("pending"), "{answer}");
-    assert_eq!(answer["directory"], json!(notes));
+    assert_eq!(
+        refused(
+            &mut child_client,
+            "move_session",
+            json!({ "directory": "notes" })
+        )
+        .await,
+        INTO_THE_SIDEKICK_WORKSPACE,
+        "nor anywhere within it, where no Subagent could be spawned either"
+    );
     let answer = acted(
         &mut client,
         "move_session",
@@ -1798,14 +1800,14 @@ async fn a_sidekick_never_moves_and_its_subagent_moves_only_beneath_its_workspac
         beyond_the_caller(sidekick),
         "and to any other Agent a Sidekick's Session is one more beyond it"
     );
-    assert!(
+    assert_eq!(
         refused(
             &mut other_client,
             "move_session",
             json!({ "directory": directory })
         )
-        .await
-        .ends_with(THE_SESSION_STAYS),
+        .await,
+        INTO_THE_SIDEKICK_WORKSPACE,
         "and no one reaches the Sidekick Workspace"
     );
     hosted.server.shutdown().await.expect("shut down server");

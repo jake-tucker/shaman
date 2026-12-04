@@ -612,13 +612,18 @@ impl BrokerTools {
         // Workspace is this server's store's to say of its own, and each
         // Remote's own paths' of its — read beside its listing, and said of
         // none where they cannot be.
-        let mut sidekicks = Vec::with_capacity(gathered.answered.len());
-        for (origin, _) in &gathered.answered {
-            sidekicks.push(match origin {
-                Outlook::Local => None,
-                Outlook::Remote(name) => self.operations.remote_workspace_paths(name).await,
-            });
-        }
+        // A Remote whose paths could not be read has its Sidekick Workspace
+        // listed unmarked, which spawns nothing there: the Remote refuses a
+        // Subagent sent to work in it for itself.
+        let sidekicks = futures_util::future::join_all(gathered.answered.iter().map(
+            |(origin, _)| async move {
+                match origin {
+                    Outlook::Local => None,
+                    Outlook::Remote(name) => self.operations.remote_workspace_paths(name).await,
+                }
+            },
+        ))
+        .await;
         let mut workspaces = Vec::new();
         for ((origin, listing), sidekick_paths) in gathered.answered.into_iter().zip(sidekicks) {
             let paths = listing.workspace_paths;
@@ -787,7 +792,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::broker::BrokerRole;
     use crate::protocol::{
         MAX_WORKSPACE_DESCRIPTION_CHARS, Repository, RepositoryId, RepositoryLocation,
         SourceControlAvailability, SourceControlCapabilities,
@@ -997,7 +1001,7 @@ mod tests {
         takes.sort_unstable();
         assert_eq!(properties, takes);
         assert_eq!(schema["required"], json!(DescribeArguments::REQUIRED));
-        for reaching in [REACHING, BrokerProfile::SIDEKICK] {
+        for reaching in [BrokerProfile::REACHING, BrokerProfile::SIDEKICK] {
             assert_eq!(
                 list_workspaces_schema(reaching)["properties"]
                     .as_object()
@@ -1006,7 +1010,7 @@ mod tests {
                 "a caller reaching Remotes takes only the Origins to list"
             );
         }
-        for confined in [CONFINED, PEERS] {
+        for confined in [BrokerProfile::CONFINED, BrokerProfile::PEERS] {
             assert_eq!(
                 list_workspaces_schema(confined),
                 json!({ "type": "object", "properties": {}, "additionalProperties": false }),
@@ -1014,13 +1018,6 @@ mod tests {
             );
         }
     }
-
-    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is on.
-    const REACHING: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, true);
-    /// An ordinary Agent while it is off.
-    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
-    /// A Subagent a Peer spawned here, whatever the Setting holds.
-    const PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, true);
 
     fn listed(profile: BrokerProfile, arguments: Value) -> Result<Origins, ToolRefusal> {
         let Value::Object(arguments) = arguments else {
@@ -1039,10 +1036,10 @@ mod tests {
     #[test]
     fn a_listing_reaches_where_its_origin_says_only_for_a_caller_reaching_remotes() {
         let here = Ok(Origins::One(Outlook::Local));
-        for confined in [CONFINED, PEERS] {
+        for confined in [BrokerProfile::CONFINED, BrokerProfile::PEERS] {
             refused_any_origin(confined, &here);
         }
-        for reaching in [BrokerProfile::SIDEKICK, REACHING] {
+        for reaching in [BrokerProfile::SIDEKICK, BrokerProfile::REACHING] {
             reaches_its_origin(reaching, &here);
         }
     }
