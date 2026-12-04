@@ -719,6 +719,42 @@ mod band_and_bar {
     }
 
     #[test]
+    fn a_subagents_interventions_are_hidden_while_its_remote_does_not_answer() {
+        let tree = tree();
+        let (mut rt, mut replies) = opened_on_p(&tree);
+        press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
+        let mut snapshot = r_snapshot(&tree);
+        let turn = snapshot.turns[0].id;
+        fixtures::pending_approval(
+            &mut snapshot,
+            turn,
+            shaman_protocol::ApprovalSubject::Command {
+                command: "cargo test".to_owned(),
+                cwd: None,
+                actions: Vec::new(),
+            },
+            None,
+            None,
+        );
+        hand_attached(&mut rt, tree.r_ref(), snapshot);
+        rt.update(|window, _| {
+            window.present_intervention_if_unblocked();
+        });
+        settle(&mut rt);
+        let _ = asked(&mut replies);
+        assert!(find(&rt, crate::approval::APPROVAL_PANEL_KEY).is_some());
+
+        rt.update(|window, _| fixtures::mark_unreachable(window, studio()));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(studio()));
+        settle(&mut rt);
+        assert!(
+            find(&rt, crate::approval::APPROVAL_PANEL_KEY).is_none(),
+            "its Approval waits unseen while studio does not answer"
+        );
+        assert!(find(&rt, SUBAGENT_BAR_KEY).is_some());
+    }
+
+    #[test]
     fn a_peer_owned_subagent_opened_directly_says_whose_it_is_and_offers_no_way_back() {
         let tree = tree();
         let Opened { mut rt, .. } = Opening::new().open();
