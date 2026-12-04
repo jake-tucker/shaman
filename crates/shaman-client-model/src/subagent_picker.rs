@@ -170,6 +170,8 @@ impl SubagentPicker {
 /// One row offered by the Subagent Picker, preserving the spawn tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubagentPickerRow {
+    /// The Session choosing the row opens, or, where it [`Self::opens`]
+    /// nothing, the identity the row is known by.
     pub session: SessionReference,
     /// Continuation guides for each ancestor level beneath the open Session.
     pub continues: Vec<bool>,
@@ -193,6 +195,22 @@ impl SubagentPickerRow {
         }
         guides.push_str(if self.last { "└ " } else { "├ " });
         guides
+    }
+
+    /// Whether choosing this row opens its Session: everywhere but on a
+    /// Server this Client holds no Pairing with.
+    pub const fn opens(&self) -> bool {
+        self.not_paired().is_none()
+    }
+
+    /// What the row says of a Subagent on a Server this Client holds no
+    /// Pairing with.
+    pub const fn not_paired(&self) -> Option<&str> {
+        let SubagentPickerRowKind::Subagent { not_paired, .. } = &self.kind;
+        match not_paired {
+            Some(words) => Some(words.as_str()),
+            None => None,
+        }
     }
 
     /// Whether this row may be stopped directly from the picker right now.
@@ -231,6 +249,10 @@ pub enum SubagentPickerRowKind {
         /// its immediate parent's: its Workspace, preceded by its Remote
         /// where that is not the open tree's heading Origin.
         location: Option<EntryLocation>,
+        /// Where it lives on a Server this Client holds no Pairing with,
+        /// what the row says of it, subdued: it opens nothing and offers no
+        /// Stop.
+        not_paired: Option<String>,
         stoppable: bool,
         stop_disabled: bool,
     },

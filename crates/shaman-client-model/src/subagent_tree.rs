@@ -120,7 +120,12 @@ pub struct TrailCrumb {
 /// in for the Subagent Picker.
 #[derive(Clone, Debug)]
 pub struct WorkingTreeItem<'a> {
+    /// The Session it opens, or, where this Client cannot reach it, the
+    /// identity it is known by: its id on the Remote the tree's Server
+    /// names, which nothing opens.
     pub reference: SessionReference,
+    /// Where it lives, as this Client reaches it.
+    pub reach: Reach,
     pub node: &'a SubagentTreeEntry,
     /// For each level above this entry's own, beneath the open Session: whether
     /// a later sibling still follows at that level.
@@ -560,10 +565,11 @@ impl SubagentTreeReading {
     }
 
     /// The working Subagents beneath `open`, laid out in the tree they spawned
-    /// in for the Subagent Picker.
+    /// in for the Subagent Picker, on whichever Server they live, one this
+    /// Client holds no Pairing with included.
     ///
-    /// Settled Subagents are omitted; if a settled Subagent has working
-    /// descendants, those working descendants are lifted so no working Subagent
+    /// Settled Subagents, and those whose Remote does not answer, are
+    /// omitted; their working descendants are lifted so no working Subagent
     /// is hidden.
     pub fn working_subtree_beneath<'a>(
         &'a self,
@@ -627,11 +633,14 @@ impl SubagentTreeReading {
             };
             let last = siblings.len() == 0;
             let continues = continues.clone();
-            let Some(reference) = self.reference_to(node.origin.as_deref(), node.session_id) else {
-                continue;
-            };
+            let reach = self.entry_reach(node);
+            let lives_on = reach
+                .origin()
+                .cloned()
+                .unwrap_or_else(|| Outlook::Remote(node.origin.clone().unwrap_or_default()));
             ordered.push(WorkingTreeItem {
-                reference,
+                reference: SessionReference::new(lives_on, node.session_id),
+                reach,
                 node,
                 continues: continues.clone(),
                 last,
@@ -1631,5 +1640,41 @@ mod tests {
             },
         );
         assert!(!alone.top_level_spans_locations());
+    }
+
+    #[test]
+    fn a_working_subtree_ends_on_its_last_row_whether_or_not_it_can_be_opened() {
+        let (p, r, n) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let active = ActivityStatus::Active;
+        let reading = SubagentTreeReading::new(
+            Outlook::Local,
+            SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: top(p, "Plan"),
+                subagents: vec![
+                    on_studio(subagent(r, p, 0, "A", "Paired", active), None),
+                    remote_entry(
+                        subagent(n, p, 1, "B", "Unpaired", active),
+                        "vault",
+                        "vault-fp",
+                        None,
+                    ),
+                ],
+            },
+        )
+        .with_pairings(pairings(None, &[("studio", "studio-fp")]));
+
+        let items = reading.working_subtree_beneath(&SessionReference::new(Outlook::Local, p));
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (
+                    item.node.session_id,
+                    item.guides(),
+                    item.reach.origin().is_some()
+                ))
+                .collect::<Vec<_>>(),
+            vec![(r, "├ ".to_owned(), true), (n, "└ ".to_owned(), false)]
+        );
     }
 }

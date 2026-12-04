@@ -293,12 +293,14 @@ impl ClientModel {
                     .into_iter()
                     .map(|item| {
                         let unreachable = self.connection.is_unreachable(&item.reference.origin);
-                        let offers_stop = self.subagent_tree.can_stop_entry(
-                            &item.reference,
-                            Some(open),
-                            snapshot,
-                            self.stops_alone(),
-                        );
+                        let not_paired = item.reach.not_paired();
+                        let offers_stop = not_paired.is_none()
+                            && self.subagent_tree.can_stop_entry(
+                                &item.reference,
+                                Some(open),
+                                snapshot,
+                                self.stops_alone(),
+                            );
                         let stoppable = offers_stop && !unreachable;
                         let stop_disabled = offers_stop && unreachable;
                         let entry = item.node;
@@ -325,6 +327,7 @@ impl ClientModel {
                             model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
                             waiting,
                             location: tree.location_beneath_parent(entry),
+                            not_paired,
                             stoppable,
                             stop_disabled,
                         };
@@ -341,39 +344,37 @@ impl ClientModel {
 
         // Fallback before the per-tree subscription arrives: direct working
         // Subagents read off the open Session's snapshot, each on the Server
-        // its row names as this Client reaches it, and none it cannot reach.
+        // its row names as this Client reaches it.
         let Some(snapshot) = snapshot else {
             return Vec::new();
         };
         let held = self.interventions_are_held();
         let pairings = self.remotes.pairings();
-        let working = working_subagents(snapshot)
-            .into_iter()
-            .filter_map(|entry| {
-                let lives_on = pairings
-                    .reach(Named {
-                        heading: &open.origin,
-                        origin: entry.origin,
-                        origin_fingerprint: entry.origin_fingerprint,
-                    })
-                    .origin()?
-                    .clone();
-                Some((SessionReference::new(lives_on, entry.session_id), entry))
-            })
-            .collect::<Vec<_>>();
+        let working = working_subagents(snapshot);
         let total = working.len();
         working
             .into_iter()
             .enumerate()
-            .map(|(index, (reference, entry))| {
+            .map(|(index, entry)| {
+                let reach = pairings.reach(Named {
+                    heading: &open.origin,
+                    origin: entry.origin,
+                    origin_fingerprint: entry.origin_fingerprint,
+                });
+                let lives_on = reach.origin().cloned().unwrap_or_else(|| {
+                    Outlook::Remote(entry.origin.unwrap_or_default().to_owned())
+                });
+                let reference = SessionReference::new(lives_on, entry.session_id);
+                let not_paired = reach.not_paired();
                 let unreachable = self.connection.is_unreachable(&reference.origin);
-                let offers_stop = entry.brokered
-                    || self.subagent_tree.can_stop_entry(
-                        &reference,
-                        Some(open),
-                        Some(snapshot),
-                        self.stops_alone(),
-                    );
+                let offers_stop = not_paired.is_none()
+                    && (entry.brokered
+                        || self.subagent_tree.can_stop_entry(
+                            &reference,
+                            Some(open),
+                            Some(snapshot),
+                            self.stops_alone(),
+                        ));
                 let stoppable = offers_stop && !unreachable;
                 let stop_disabled = offers_stop && unreachable;
                 SubagentPickerRow {
@@ -392,6 +393,7 @@ impl ClientModel {
                             (!held && !unreachable && !waiting.is_empty()).then_some(waiting)
                         },
                         location: None,
+                        not_paired,
                         stoppable,
                         stop_disabled,
                     },
@@ -400,31 +402,34 @@ impl ClientModel {
             .collect()
     }
 
+    /// The rows of the Subagent Picker choosing opens, as the picker's
+    /// selection walks them: a row on a Server this Client holds no Pairing
+    /// with stands among them unchosen.
+    fn subagent_picker_choices(&self) -> Vec<SessionReference> {
+        self.subagent_picker_rows()
+            .into_iter()
+            .filter(SubagentPickerRow::opens)
+            .map(|row| row.session)
+            .collect()
+    }
+
     /// Whether the Subagent Picker has a row to browse: a working Subagent at
     /// any depth beneath the open Session, as [`Self::subagent_picker_rows`]
-    /// lists them.
+    /// lists them, that choosing opens.
     pub fn has_subagents_to_browse(&self) -> bool {
-        !self.subagent_picker_rows().is_empty()
+        !self.subagent_picker_choices().is_empty()
     }
 
     /// Opens the Subagent Picker over the open Session's working Subagents.
     /// Returns `true` if opened, `false` when nothing is working (inert).
     pub fn open_subagent_picker(&mut self) -> bool {
-        let working: Vec<SessionReference> = self
-            .subagent_picker_rows()
-            .into_iter()
-            .map(|row| row.session)
-            .collect();
+        let working = self.subagent_picker_choices();
         self.subagent_picker.open_over(&working)
     }
 
     /// Moves the Subagent Picker's selection by `distance`, wrapping at ends.
     pub fn move_subagent_picker(&mut self, distance: isize) -> bool {
-        let working: Vec<SessionReference> = self
-            .subagent_picker_rows()
-            .into_iter()
-            .map(|row| row.session)
-            .collect();
+        let working = self.subagent_picker_choices();
         self.subagent_picker.move_selection(&working, distance)
     }
 
@@ -439,11 +444,7 @@ impl ClientModel {
         if !self.subagent_picker.is_open() {
             return;
         }
-        let working: Vec<SessionReference> = self
-            .subagent_picker_rows()
-            .into_iter()
-            .map(|row| row.session)
-            .collect();
+        let working = self.subagent_picker_choices();
         self.subagent_picker.reconcile(&working);
     }
 
@@ -566,7 +567,7 @@ mod tests {
         events::{ManagedEvent, SubagentTreeEvent},
         fixtures::{paired as remote, remote_entry},
         pairings::Reach,
-        subagent_picker::{AsideItemKey, SubagentPickerRowKind},
+        subagent_picker::{AsideItemKey, SubagentPickerRow, SubagentPickerRowKind},
         subagent_tree::EntryLocation,
     };
 
@@ -1175,7 +1176,7 @@ mod tests {
 
     fn picker_rows(
         model: &ClientModel,
-    ) -> Vec<(SessionReference, usize, Option<EntryLocation>, bool, bool)> {
+    ) -> Vec<(SessionReference, String, Option<EntryLocation>, bool, bool)> {
         model
             .subagent_picker_rows()
             .into_iter()
@@ -1183,7 +1184,7 @@ mod tests {
                 let SubagentPickerRowKind::Subagent { location, .. } = &row.kind;
                 (
                     row.session.clone(),
-                    row.depth(),
+                    row.guides(),
                     location.clone(),
                     row.stoppable(),
                     row.stop_disabled(),
@@ -1231,22 +1232,54 @@ mod tests {
             })
         };
 
-        // The settled Subagent's working child is lifted; the Subagent whose
-        // Remote does not answer, and the one on a Server this Client holds
-        // no Pairing with, are left out.
+        let on_vault = SessionReference::new(Outlook::Remote("vault".to_owned()), n);
+
+        // The settled Subagent's working child is lifted and the Subagent
+        // whose Remote does not answer is left out; the one on a Server this
+        // Client holds no Pairing with stands last, saying so, with no Stop.
         assert_eq!(
             picker_rows(&model),
             vec![
-                (local(w), 0, place(None, "/other"), true, false),
-                (on_studio(r), 0, place(Some("studio"), "."), true, false),
-                (on_studio(c), 1, None, true, false),
+                (
+                    local(w),
+                    "├ ".to_owned(),
+                    place(None, "/other"),
+                    true,
+                    false
+                ),
+                (
+                    on_studio(r),
+                    "├ ".to_owned(),
+                    place(Some("studio"), "."),
+                    true,
+                    false
+                ),
+                (on_studio(c), "│ └ ".to_owned(), None, true, false),
+                (
+                    on_vault.clone(),
+                    "└ ".to_owned(),
+                    place(Some("vault"), "."),
+                    false,
+                    false
+                ),
             ]
         );
+        let rows = model.subagent_picker_rows();
+        assert_eq!(
+            rows.iter()
+                .map(SubagentPickerRow::not_paired)
+                .collect::<Vec<_>>(),
+            vec![None, None, None, Some("Not paired with vault")]
+        );
+        assert!(!rows[3].opens() && rows[2].opens());
         assert!(model.has_subagents_to_browse());
         assert!(model.open_subagent_picker());
         assert!(model.move_subagent_picker(1));
         assert_eq!(model.subagent_picker().selected(), Some(&on_studio(r)));
         assert!(model.can_stop_entry(&on_studio(r)));
+        // Moving passes over the row it cannot open.
+        assert!(model.move_subagent_picker(2));
+        assert_eq!(model.subagent_picker().selected(), Some(&local(w)));
 
         // While studio does not answer its rows stand with Stop disabled.
         let _ = model.apply(ClientEvent::Catalog {
@@ -1261,7 +1294,13 @@ mod tests {
         let rows = picker_rows(&model);
         assert_eq!(
             rows[1],
-            (on_studio(r), 0, place(Some("studio"), "."), false, true)
+            (
+                on_studio(r),
+                "├ ".to_owned(),
+                place(Some("studio"), "."),
+                false,
+                true
+            )
         );
         assert!(!model.can_stop_entry(&on_studio(r)));
     }
@@ -1303,11 +1342,16 @@ mod tests {
             model
                 .subagent_picker_rows()
                 .into_iter()
-                .map(|row| (row.session.clone(), row.stoppable()))
+                .map(|row| (row.session.clone(), row.stoppable(), row.opens()))
                 .collect::<Vec<_>>(),
             vec![
-                (SessionReference::new(Outlook::Local, here), true),
-                (SessionReference::new(studio(), there), true),
+                (SessionReference::new(Outlook::Local, here), true, true),
+                (SessionReference::new(studio(), there), true, true),
+                (
+                    SessionReference::new(Outlook::Remote("vault".to_owned()), unpaired),
+                    false,
+                    false
+                ),
             ]
         );
         assert_eq!(
@@ -1375,5 +1419,20 @@ mod tests {
             CommandAvailability::Available
         );
         assert_eq!(model.remote_retry_origin(), Some(studio()));
+    }
+
+    #[test]
+    fn a_picker_holding_only_subagents_it_cannot_open_has_nothing_to_browse() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        let (p, n) = (SessionId::new(), SessionId::new());
+        open_tree(
+            &mut model,
+            SessionReference::new(Outlook::Local, p),
+            vec![remote_entry(entry(n, p), "vault", "vault-fp", None)],
+        );
+
+        assert_eq!(model.subagent_picker_rows().len(), 1);
+        assert!(!model.has_subagents_to_browse());
+        assert!(!model.open_subagent_picker());
     }
 }

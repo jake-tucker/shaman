@@ -281,7 +281,14 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
     if !window.model.subagent_picker().is_open() {
         return None;
     }
-    let rows = window.model.subagent_picker_rows();
+    // A row this Client cannot open is not drawn until the picker draws
+    // what it says of it.
+    let rows: Vec<SubagentPickerRow> = window
+        .model
+        .subagent_picker_rows()
+        .into_iter()
+        .filter(SubagentPickerRow::opens)
+        .collect();
     if rows.is_empty() {
         return None;
     }
