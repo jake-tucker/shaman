@@ -13,11 +13,8 @@
 //! workers to spare, hands its worker's other tasks to another while it
 //! waits.
 #![cfg_attr(
-    not(any(test, target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "no platform's hardware but the Secure Enclave is kept in until its backend is"
-    )
+    not(any(test, target_os = "macos", windows)),
+    expect(dead_code, reason = "no Linux TPM is kept in until its backend is")
 )]
 
 use std::{

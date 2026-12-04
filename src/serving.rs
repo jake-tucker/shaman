@@ -97,7 +97,7 @@ mod identity_store;
 // Secure Enclave answers with DER already.
 #[cfg(any(windows, target_os = "linux", test))]
 #[cfg_attr(
-    not(test),
+    not(any(test, windows)),
     expect(
         dead_code,
         reason = "each TPM backend reads its keys and signatures through it"

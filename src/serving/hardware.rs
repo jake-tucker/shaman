@@ -22,6 +22,9 @@ use crate::signer::IdentitySigner;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 mod signer;
+// So is a TPM's, over a stand-in for CNG.
+#[cfg(any(windows, test))]
+mod windows;
 
 #[cfg(test)]
 pub(crate) use signer::{HandleFailure, HardwareSigner, SigningHandle};
@@ -52,7 +55,7 @@ pub(crate) trait HardwareKeyStore: Send + Sync {
 
 /// Whether hardware could make or open a key now.
 #[cfg_attr(
-    not(any(test, target_os = "macos")),
+    not(any(test, target_os = "macos", windows)),
     expect(
         dead_code,
         reason = "no platform's hardware is kept in until its backend is"
@@ -94,7 +97,7 @@ pub(crate) enum HardwareKeyRef {
 
 impl HardwareKeyRef {
     /// Whether the hardware it names is of the platform this Server runs on.
-    #[cfg(any(test, not(target_os = "macos")))]
+    #[cfg(any(test, not(any(target_os = "macos", windows))))]
     pub(crate) fn native_here(&self) -> bool {
         match self {
             Self::MacosSecureEnclave { .. } => cfg!(target_os = "macos"),
@@ -365,12 +368,15 @@ impl fmt::Display for HardwareError {
 impl std::error::Error for HardwareError {}
 
 /// The hardware of the platform this Server runs on: the Secure Enclave on
-/// macOS. No other platform's is kept in yet, so there it counts as
-/// unavailable, a key its marker names there included.
+/// macOS, and the TPM 2.0 on Windows. No other platform's is kept in yet,
+/// so there it counts as unavailable, a key its marker names there
+/// included.
 pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn HardwareKeyStore> {
     #[cfg(target_os = "macos")]
     return macos::platform_secure_enclave(signing);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return windows::platform_windows_tpm(signing);
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = signing;
         Arc::new(NoHardwareKeyStore)
@@ -379,10 +385,10 @@ pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn H
 
 /// Hardware a Server does not use: none is available, and a key its marker
 /// names in another platform's hardware is refused for good.
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 pub(crate) struct NoHardwareKeyStore;
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 impl NoHardwareKeyStore {
     /// Why `key_ref` cannot be reached.
     fn unreachable(key_ref: &HardwareKeyRef) -> HardwareError {
@@ -394,7 +400,7 @@ impl NoHardwareKeyStore {
     }
 }
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 impl HardwareKeyStore for NoHardwareKeyStore {
     fn backend_name(&self) -> &'static str {
         platform_hardware()
