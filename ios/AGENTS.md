@@ -131,7 +131,8 @@ itself; in `subagentsWait` Explorer waits on an Approval and Grepper, `/12.4`, o
 them and its "Review" opens the tree; and in `longSubagentName` Explorer alone waits, on an Approval, under a name
 longer than any bar has room for. In `remoteSubagents` the `several` phone's `/12` tree spans Servers: Parser,
 `homelab-key/12.7`, works on the home lab, which its entry names and opens it on, inside the workstation's tree and with
-the Outlook left on the workstation, its bar saying "Working · 1 queued"; Lights, in an attic the phone is not paired
+the Outlook left on the workstation, its bar saying "Working · 1 queued", and opened apart from that tree says it is
+the workstation's, "from workstation"; Lights, in an attic the phone is not paired
 with, opens nothing and says so, its row among `/12`'s work pushing what is known of it, and waits on an Approval there,
 so `/12`'s bar names it and its "Review" opens the tree; Indexer stands dimmed, not answering; and Mapper's Server is
 too old to give the key of. In `sidekick` the `several` phone also lists a Sidekick's Session, `workstation-key/20`,

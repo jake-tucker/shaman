@@ -467,8 +467,13 @@
         loading: nil, failed: nil, rows: [top] + rows + (spansServers ? Self.closed : []))
     }
 
-    /// What frames the Session `session` of the tree now, the top-level Session's own framed as `top` is.
-    func frame(of session: String, top: SessionFrame) -> SessionFrame {
+    /// The name the home lab knows the workstation by, the Peer whose Subagents it serves.
+    static let peer = "workstation"
+
+    /// What frames the Session `session` of the tree now, the top-level Session's own framed as `top` is. One the
+    /// workstation spawned on another Server, opened there `apart` from the workstation's tree, says whose it is, as
+    /// the core does.
+    func frame(of session: String, top: SessionFrame, apart: Bool = false) -> SessionFrame {
       guard let member = Self.member(session) else {
         var frame = top
         // While the Agent only waits on its Subagents, the bar names which.
@@ -494,10 +499,12 @@
             kind: .monitoring, words: "Monitoring", since: opened.addingTimeInterval(-60),
             watching: "the nightly backup", stop: "Stop", review: nil)
         } else { nil }
+      let peerOwned = apart && !member.session.hasPrefix("\(Self.peer)-key/")
+      let from = peerOwned ? "from \(Self.peer)" : nil
       // A Subagent's Session takes no Prompt, so it has no composer at all.
       return SessionFrame(
         title: member.title,
-        place: ([name(member), member.model] + [member.place.map(Self.words)].compactMap { $0 }).joined(
+        place: ([name(member), member.model] + [member.place.map(Self.words), from].compactMap { $0 }).joined(
           separator: " · "),
         gone: nil, bar: bar, composer: nil, queued: [],
         intervention: nil, tree: button, waiting: [], steppedBack: false)

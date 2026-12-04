@@ -1989,7 +1989,9 @@ private final class CountedSession: OpenedSession {
   }
 
   @Test func aSubagentOnAnotherServerNamesWhereItWorksAndWhatWaitsQueuedBehindItsWork() async throws {
-    let model = SessionModel(core: FakeWindow(.remoteSubagents), session: "homelab-key/12.7")
+    let model = SessionModel(
+      core: FakeWindow(.remoteSubagents),
+      route: SessionRoute(session: "homelab-key/12.7", within: "workstation-key/12"))
     let following = Task { await model.follow() }
     defer { following.cancel() }
     for _ in 0..<300 where model.frame == nil {
@@ -2000,6 +2002,27 @@ private final class CountedSession: OpenedSession {
     #expect(frame.bar?.words == "Working · 1 queued")
     #expect(frame.bar?.stop == "Stop")
     #expect(frame.composer == nil, "a Subagent takes no Prompt")
+  }
+
+  @Test func aSubagentOpenedDirectlyOnItsServerSaysWhoseItIsAndInsideItsParentsTreeDoesNot() async throws {
+    /// The header's place of `route`, once its frame is read.
+    func place(_ route: SessionRoute) async throws -> String {
+      let model = SessionModel(core: FakeWindow(.remoteSubagents), route: route)
+      let following = Task { await model.follow() }
+      defer { following.cancel() }
+      for _ in 0..<300 where model.frame == nil {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      return try #require(model.frame).place
+    }
+    // On the home lab, apart from the workstation's tree, Parser is the workstation's, as the home lab names it.
+    #expect(
+      try await place(SessionRoute(session: "homelab-key/12.7"))
+        == "Parser · haiku · homelab · parser · from workstation")
+    // Pushed from inside the workstation's tree, it is that tree's, and whose it is goes unsaid.
+    #expect(
+      try await place(SessionRoute(session: "homelab-key/12.7", within: "workstation-key/12"))
+        == "Parser · haiku · homelab · parser")
   }
 
   @Test func aDelegationsRowNamesWhereItsSubagentWasSpawnedOrWhyThePhoneCannotOpenIt() async throws {

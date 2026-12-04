@@ -420,7 +420,8 @@
 
     /// The Session `session` names opened for a window's screen, and what the listing says of it, where it lists it,
     /// which the window turns its Outlook toward.
-    func open(_ session: String) -> (FakeOpenedSession, FakeSession?) {
+    /// Opens `session`, `apart` from any tree, as the listing opens it, or pushed from inside the tree it is one of.
+    func open(_ session: String, apart: Bool = true) -> (FakeOpenedSession, FakeSession?) {
       if let text = begun.withLock({ $0[session] }), let found = sessions.withLock({ $0.first { $0.id == session } }) {
         let place = ((held.withLock { $0.count > 1 } ? [found.remote] : []) + [found.workspace])
           .joined(separator: " · ")
@@ -444,7 +445,7 @@
       }
       let frame =
         FakeTree.holds(session) && (found != nil || delegated)
-        ? tree.frame(of: session, top: listed ?? gone) : listed ?? spawned ?? gone
+        ? tree.frame(of: session, top: listed ?? gone, apart: apart) : listed ?? spawned ?? gone
       // A Session on a Remote yet to answer is never read: its loading mark stands.
       let read =
         found.flatMap { unanswered.contains($0.remote) ? nil : $0.reads }
@@ -472,7 +473,7 @@
       let opened = FakeOpenedSession(
         session: session, frame: frame, scenario: read, unreachable: cut,
         steers: steers, acts: acts, tree: FakeTree.holds(session) && read != nil ? tree : nil,
-        sidekick: sidekick && FakeSidekick.holds(session))
+        sidekick: sidekick && FakeSidekick.holds(session), apart: apart)
       return (opened, found)
     }
 

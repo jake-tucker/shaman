@@ -312,7 +312,7 @@
 
     public func openSession(_ session: String, within: String) -> any OpenedSession {
       // Pushed from inside a tree, the Outlook stays where it stands.
-      let (opened, _) = fake.open(session)
+      let (opened, _) = fake.open(session, apart: false)
       self.opened.withLock { $0.append(opened) }
       // One on another Server than the tree's steps back as that Server's Pairing ends.
       if session.split(separator: "/").first != within.split(separator: "/").first {

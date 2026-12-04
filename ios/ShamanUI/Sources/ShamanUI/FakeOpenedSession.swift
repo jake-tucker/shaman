@@ -236,6 +236,8 @@
     private let family: FakeTree?
     /// Whether the tree it belongs to is the Sidekick's `FakeSidekick` makes.
     private let sidekick: Bool
+    /// Whether it was opened apart from the tree it belongs to, rather than pushed from inside it.
+    private let apart: Bool
     private let unreachable: Bool
     /// Whether its Provider takes a steer: where it does not, send queues while a Turn works, and a queued Prompt
     /// offers no "Steer now".
@@ -271,6 +273,7 @@
       scenario = nil
       family = nil
       sidekick = false
+      apart = true
       unreachable = false
       steers = true
       self.acts = acts
@@ -291,6 +294,7 @@
       scenario = nil
       family = nil
       sidekick = false
+      apart = true
       unreachable = false
       steers = true
       self.acts = acts
@@ -301,12 +305,14 @@
 
     init(
       session: String, frame: SessionFrame, scenario: FakeConversation.Scenario?, unreachable: Bool = false,
-      steers: Bool = true, acts: FakeActs, tree: FakeTree? = nil, sidekick: Bool = false, unread: String? = nil
+      steers: Bool = true, acts: FakeActs, tree: FakeTree? = nil, sidekick: Bool = false, unread: String? = nil,
+      apart: Bool = false
     ) {
       self.session = session
       self.scenario = scenario
       family = tree
       self.sidekick = sidekick
+      self.apart = apart
       self.unreachable = unreachable
       self.steers = steers
       self.acts = acts
@@ -329,7 +335,7 @@
             // Once the conversation has landed, it moves with the tree, and so do the Interventions it waits on.
             let landed = state.withLock { $0.items.first?.id != "loading" }
             changeState { state in
-              state.frame = tree.frame(of: session, top: state.frame)
+              state.frame = tree.frame(of: session, top: state.frame, apart: apart)
               state.beneath = tree.waitingBeneath(session)
               if landed {
                 state.pending = tree.interventions(of: session)
