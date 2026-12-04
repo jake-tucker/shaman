@@ -9,6 +9,8 @@
 //! short code reach no Log (ADR-0008) and are never taken as arguments. How each
 //! command exits is [`EXIT_STATUSES`], which `docs/relay/README.md` repeats.
 
+mod update;
+
 use std::io::{IsTerminal as _, Write};
 
 mod identity;
@@ -27,6 +29,10 @@ use crate::{
         SessionError, SessionErrorCode, Way, WayLeftOut,
     },
     relay_said,
+};
+
+pub use update::{
+    NOT_UPDATED, UPDATE_EXIT_STATUSES, UpdateArguments, update, update_exit_status_help,
 };
 
 pub const SUCCESS: u8 = 0;

@@ -50,6 +50,10 @@ enum CliCommand {
         #[command(subcommand)]
         command: ServeCommand,
     },
+    /// Checks for a newer Shaman and installs it, asking first where that restarts a running server or the desktop
+    /// app. With a server running it is updated through that server; with none, none is started.
+    #[command(after_help = cli::update_exit_status_help())]
+    Update(cli::UpdateArguments),
     #[command(name = "__server", hide = true)]
     InternalServer {
         #[arg(long = "state-dir")]
@@ -172,6 +176,11 @@ async fn main() -> Result<ExitCode> {
         Some(CliCommand::Relay { command }) => {
             return Ok(ExitCode::from(
                 cli::relay(default_client_config()?, command).await,
+            ));
+        }
+        Some(CliCommand::Update(arguments)) => {
+            return Ok(ExitCode::from(
+                cli::update(default_client_config()?, arguments).await,
             ));
         }
         Some(CliCommand::Serve { command }) => {
