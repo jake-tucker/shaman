@@ -230,10 +230,17 @@ pub(crate) fn recover(
             Err(error) => tracing::warn!("could not keep the database's copy aside: {error}"),
         }
     }
-    let _ = disk.remove(&backups);
-    if rolling_back && let Some(notice) = &entry.rollback_notice {
-        record_rollback(&UpdateStore::at(data_dir), entry, notice);
+    // Recorded before the journal or the database's copy is let go: a record that cannot be written keeps both for a
+    // later start, which opens no storage meanwhile, so the journal never outlives a database it no longer describes.
+    if rolling_back
+        && let Some(notice) = &entry.rollback_notice
+        && let Err(error) = record_rollback(&UpdateStore::at(data_dir), entry, notice)
+    {
+        let kept = format!("could not record the rollback: {error}");
+        tracing::error!("what an unfinished update left is kept for a later start: {kept}");
+        return Recovery::Kept(kept);
     }
+    let _ = disk.remove(&backups);
     let _ = disk.remove(&journal);
     Recovery::Resolved { restored }
 }
@@ -253,17 +260,18 @@ fn database_to_restore<'a>(
 }
 
 /// Records in `state.json`, for the old Server to tell its Clients once, that the update `entry` journals failed and
-/// was rolled back as `notice` tells. Written while the election is held, so no Server writes it meanwhile; one that
-/// cannot be written is logged, the rollback itself standing.
-fn record_rollback(store: &UpdateStore, entry: &ApplyJournal, notice: &RollbackNotice) {
+/// was rolled back as `notice` tells. Written while the election is held, so no Server writes it meanwhile.
+pub(crate) fn record_rollback(
+    store: &UpdateStore,
+    entry: &ApplyJournal,
+    notice: &RollbackNotice,
+) -> std::io::Result<()> {
     let mut stored = store.load();
     stored.failed_version = entry.target_version.parse().ok();
     stored.failed_reason = Some(notice.reason.clone());
     stored.staged = None;
     stored.pending_rollback_notice = Some(notice.clone());
-    if let Err(error) = store.save(&stored) {
-        tracing::error!("could not record the rollback: {error}");
-    }
+    store.save(&stored)
 }
 
 /// Where a version set aside meanwhile is put, beside what it was set aside from: a name the startup sweep of set-aside
@@ -706,5 +714,46 @@ mod tests {
             ));
             assert_eq!(read(&left.data.join("shaman.db")), "kept", "{phase:?}");
         }
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_be_recorded_keeps_its_journal_and_copy_until_it_is() {
+        let left = left();
+        let notice = notice();
+        std::fs::write(&left.installed, "new").unwrap();
+        std::fs::write(&left.replacement.set_aside, "old").unwrap();
+        std::fs::create_dir_all(left.updates.join("backup/0.1.0")).unwrap();
+        let copy = left.updates.join("backup/0.1.0/shaman.db");
+        std::fs::write(&copy, "before").unwrap();
+        std::fs::write(left.data.join("shaman.db"), "migrated").unwrap();
+        write_journal(&left, ApplyPhase::RollingBack, Some(copy), |entry| {
+            entry.db_existed = Some(true);
+            entry.rollback_notice = Some(notice.clone());
+        });
+        // A folder where `state.json` goes, so it cannot be written.
+        let state = left.updates.join("state.json");
+        std::fs::create_dir_all(&state).unwrap();
+        assert!(matches!(
+            sweep_unfinished(&OsFs, &left.updates, &left.data),
+            Recovery::Kept(_)
+        ));
+        assert!(
+            left.updates.join(APPLY_JOURNAL_FILE).exists(),
+            "the rollback is left to record"
+        );
+        assert!(left.updates.join("backup/0.1.0/shaman.db").exists());
+        assert_eq!(read(&left.installed), "old");
+        assert_eq!(read(&left.data.join("shaman.db")), "before");
+
+        std::fs::remove_dir(&state).unwrap();
+        assert_eq!(
+            sweep_unfinished(&OsFs, &left.updates, &left.data),
+            Recovery::Resolved { restored: false }
+        );
+        let stored = UpdateStore::at(&left.data).load();
+        assert_eq!(stored.pending_rollback_notice, Some(notice));
+        assert!(!left.updates.join(APPLY_JOURNAL_FILE).exists());
+        assert!(!left.updates.join("backup").exists());
+        assert_eq!(read(&left.data.join("shaman.db")), "before");
     }
 }
