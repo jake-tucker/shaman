@@ -379,3 +379,46 @@ async fn a_remote_renamed_here_names_its_subagents_by_the_new_name() {
     assert_eq!(read["status"], json!("working"), "{read}");
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_message_to_a_working_remote_subagent_steers_its_work_there() {
+    let mut paired = PairedServers::start("remote-delegation-steer", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+
+    let (sent, ()) = tokio::join!(
+        answer(
+            &mut delegating.client,
+            "send_to_subagent",
+            json!({ "id": session_id, "message": "Look at the tests too." }),
+        ),
+        async {
+            let steer = timeout(PROGRESS_DEADLINE, provider.next_steer())
+                .await
+                .expect("the message steers the Subagent's work on the Remote");
+            assert!(
+                steer.prompt().ends_with("Look at the tests too."),
+                "{}",
+                steer.prompt()
+            );
+            steer.succeed();
+        },
+    );
+    assert_eq!(sent["delivered"], json!("steered"), "{sent}");
+    assert_eq!(
+        rows_for(
+            &read_session(&paired.peer, delegating.caller).await,
+            session_id
+        )
+        .len(),
+        1,
+        "a steer stands no row of its own"
+    );
+
+    write_agent_message(&provider, "Mapped, tests included.").await;
+    complete(&provider).await;
+    let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
+    assert!(report.contains("Mapped, tests included."), "{report}");
+    assert!(report.contains("on the remote \"studio\""), "{report}");
+    paired.shutdown().await;
+}

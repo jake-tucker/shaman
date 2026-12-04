@@ -10,7 +10,7 @@ use shaman::protocol::{ActId, CreateSessionRequest, ExecutionDirectory, InitialP
 use super::*;
 
 /// A top-level Session of the Serving Server's own, its first Turn begun.
-async fn own_session(server: &mut HostedServer) -> SessionId {
+pub(super) async fn own_session(server: &mut HostedServer) -> SessionId {
     let created = crate::session_integration::support::create_session(
         &server.descriptor(),
         &CreateSessionRequest {

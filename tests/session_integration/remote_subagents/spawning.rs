@@ -306,3 +306,47 @@ async fn retries_of_one_spawn_racing_each_other_spawn_it_once_and_are_answered_a
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn this_servers_own_caps_hold_a_peers_tree_where_they_are_lower_than_the_peers() {
+    use shaman::protocol::SettingMutation;
+
+    let paired = PairedServers::start("remote-spawn-own-caps", timings()).await;
+    paired
+        .serving
+        .mutate_setting(SettingMutation::BrokerMaxConcurrentSubagents { value: Some(1) })
+        .await;
+    paired
+        .serving
+        .mutate_setting(SettingMutation::BrokerMaxDepth { value: Some(2) })
+        .await;
+    let workspace = paired.serving.workspace().to_owned();
+
+    let mut too_deep = spawn_request(
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        &workspace,
+    );
+    too_deep["ancestor_depth"] = json!(2);
+    too_deep["origin_max_depth"] = json!(5);
+    assert_eq!(
+        refused_with(spawn(&paired.peer, &too_deep).await).await,
+        (StatusCode::CONFLICT, SessionErrorCode::SubagentCapReached),
+        "the Subagent would stand deeper than this Server allows, though the Peer allows it"
+    );
+
+    let root = SessionId::new();
+    let mut first = spawn_request(SessionId::new(), SessionId::new(), root, &workspace);
+    first["origin_max_concurrent"] = json!(5);
+    spawned(&paired.peer, &first).await;
+    let mut second = spawn_request(SessionId::new(), SessionId::new(), root, &workspace);
+    second["origin_max_concurrent"] = json!(5);
+    assert_eq!(
+        refused_with(spawn(&paired.peer, &second).await).await,
+        (StatusCode::CONFLICT, SessionErrorCode::SubagentCapReached),
+        "the tree has as many working here as this Server allows, though the Peer allows more"
+    );
+
+    paired.shutdown().await;
+}

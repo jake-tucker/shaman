@@ -200,3 +200,71 @@ async fn an_idle_subagent_resumed_takes_the_posture_its_spawner_holds_now() {
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn neither_this_servers_user_nor_its_settings_move_a_peers_subagents_posture() {
+    use shaman::protocol::SettingMutation;
+
+    let mut paired = PairedServers::start("remote-posture-held", timings()).await;
+    let session_id = SessionId::new();
+    let mut request = spawn_request(
+        session_id,
+        SessionId::new(),
+        SessionId::new(),
+        paired.serving.workspace(),
+    );
+    request["spawner_posture"] = json!({
+        "value": claude(ClaudePermissionMode::AcceptEdits),
+        "pinned": false,
+    });
+    let (_provider, _client) = handed_subagent(&mut paired, &request).await;
+    let held = |snapshot: &SessionSnapshot| {
+        snapshot
+            .session
+            .approval_posture
+            .as_ref()
+            .map(|posture| posture.value.clone())
+    };
+    assert_eq!(
+        held(&read_session(&paired.serving, session_id).await),
+        Some(claude(ClaudePermissionMode::AcceptEdits))
+    );
+
+    let changed = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/approval-posture"),
+            Some(&json!({ "posture": claude(ClaudePermissionMode::DontAsk) })),
+        )
+        .await;
+    assert!(
+        changed.status().is_client_error(),
+        "the user here sets no posture a Peer's spawner hands down: {}",
+        changed.status()
+    );
+
+    // A top-level Session here follows the setting; the Peer's Subagent
+    // does not.
+    let own = super::ids::own_session(&mut paired.serving).await;
+    paired
+        .serving
+        .mutate_setting(SettingMutation::ProviderClaudePermissionMode {
+            value: Some(ClaudePermissionMode::DontAsk),
+        })
+        .await;
+    read_until(
+        &paired.serving,
+        own,
+        "a top-level Session here follows the setting",
+        |snapshot| held(snapshot) == Some(claude(ClaudePermissionMode::DontAsk)),
+    )
+    .await;
+    assert_eq!(
+        held(&read_session(&paired.serving, session_id).await),
+        Some(claude(ClaudePermissionMode::AcceptEdits)),
+        "the Peer's Subagent keeps what its spawner handed down"
+    );
+
+    paired.shutdown().await;
+}

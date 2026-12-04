@@ -78,3 +78,71 @@ async fn a_peer_withdrawing_stops_and_deletes_every_subagent_it_owns() {
 
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_pairing_ending_deletes_the_whole_tree_a_peers_subagent_heads_and_reclaims_its_worktree()
+{
+    use crate::session_integration::repositories::git;
+
+    // No scheduled pass reclaims anything here: the deletion's own does.
+    let mut paired = PairedServers::start(
+        "remote-revoked-tree",
+        timings().without_scheduled_worktree_reclaim(),
+    )
+    .await;
+    let repository = paired.serving.workspace().join("atlas");
+    std::fs::create_dir_all(&repository).expect("create a Repository");
+    git(&repository, &["init", "-b", "main"]);
+    git(
+        &repository,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let owned = SessionId::new();
+    let mut request = spawn_request(owned, SessionId::new(), SessionId::new(), &repository);
+    request["worktree"] = json!("map-seams");
+    let answer = spawned(&paired.peer, &request).await;
+    let worktree = answer
+        .worktree
+        .expect("the spawn names the Worktree it made")
+        .directory;
+    let (provider, mut client) = started_on_broker(&mut paired.serving.provider).await;
+    let child = client.spawn_subagent(local_spawn("reader")).await;
+    let (child_provider, _child_client) = started_on_broker(&mut paired.serving.provider).await;
+    complete(&provider).await;
+    complete(&child_provider).await;
+    assert!(worktree.is_dir(), "the tree works in its Managed Worktree");
+
+    let withdrawn = paired
+        .peer
+        .ask(
+            Method::DELETE,
+            &format!("/v1/pairing/remotes/{REMOTE}"),
+            None,
+        )
+        .await;
+    assert!(withdrawn.status().is_success(), "{:?}", withdrawn.status());
+    for gone in [owned, child] {
+        until_gone(
+            &paired.serving,
+            gone,
+            "the withdrawn Peer's whole tree is deleted",
+        )
+        .await;
+    }
+    timeout(PROGRESS_DEADLINE, async {
+        while worktree.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Managed Worktree the tree worked in is reclaimed");
+
+    paired.shutdown().await;
+}

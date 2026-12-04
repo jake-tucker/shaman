@@ -132,3 +132,47 @@ async fn a_spawn_the_remote_refuses_is_refused_in_its_words_and_stands_no_row() 
     );
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_remote_lists_its_own_sidekick_workspace_to_a_sidekick_here_as_the_sidekicks() {
+    let mut paired = PairedServers::start("remote-delegation-their-sidekick", timings()).await;
+    // A Session works in the Remote's own Sidekick Workspace, so it lists it.
+    let _theirs = sidekick(&mut paired.serving).await;
+    let resolved: shaman::protocol::ResolvedWorkspace = paired
+        .serving
+        .ask(Method::POST, "/v1/workspaces/sidekick", None)
+        .await
+        .json()
+        .await
+        .expect("decode the Sidekick Workspace");
+    let mut ours = sidekick(&mut paired.peer).await;
+
+    let listing = ours
+        .client
+        .call_tool("list_workspaces", json!({ "origin": REMOTE }))
+        .await;
+    assert_ne!(listing["isError"], json!(true), "{listing}");
+    let rows = listing["structuredContent"]["workspaces"]
+        .as_array()
+        .expect("the Remote lists its Workspaces")
+        .clone();
+    let marked = rows
+        .iter()
+        .filter(|row| row["sidekick"] == json!(true))
+        .collect::<Vec<_>>();
+    let [theirs] = marked.as_slice() else {
+        panic!("one Workspace is the Remote's Sidekick Workspace: {rows:?}");
+    };
+    assert_eq!(
+        theirs["workspace_id"],
+        json!(resolved.workspace.id),
+        "{theirs}"
+    );
+    assert!(
+        rows.iter()
+            .filter(|row| row["workspace_id"] != json!(resolved.workspace.id))
+            .all(|row| row.get("sidekick").is_none()),
+        "no other Workspace says it is one: {rows:?}"
+    );
+    paired.shutdown().await;
+}

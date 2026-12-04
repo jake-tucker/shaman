@@ -91,3 +91,64 @@ async fn a_remote_subagent_spawns_beneath_itself_within_the_peers_caps_and_reach
 
     paired.shutdown().await;
 }
+
+/// The input schema `client` is listed for `spawn_subagent`.
+async fn spawn_schema(client: &mut McpClient) -> Value {
+    let tools = client.request("tools/list", json!({})).await;
+    tools["tools"]
+        .as_array()
+        .expect("the Tools are listed")
+        .iter()
+        .find(|tool| tool["name"] == json!("spawn_subagent"))
+        .expect("spawn_subagent is listed")["inputSchema"]
+        .clone()
+}
+
+#[tokio::test]
+async fn a_remote_subagent_reaches_other_directories_here_as_this_servers_setting_says_and_no_remote()
+ {
+    use shaman::protocol::SettingMutation;
+
+    let mut paired = PairedServers::start("remote-nesting-profile", timings()).await;
+    let request = spawn_request(
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        paired.serving.workspace(),
+    );
+    let (_provider, mut client) = handed_subagent(&mut paired, &request).await;
+
+    let schema = spawn_schema(&mut client).await;
+    assert!(
+        schema["properties"].get("directory").is_some(),
+        "this Server lets its Subagents reach other directories: {schema}"
+    );
+    assert!(
+        schema["properties"].get("origin").is_none(),
+        "a remote Subagent is offered no Remote: {schema}"
+    );
+    let mut on_a_remote = local_spawn("reader");
+    on_a_remote["origin"] = json!(REMOTE);
+    let refused = client.call_tool("spawn_subagent", on_a_remote).await;
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+
+    paired
+        .serving
+        .mutate_setting(SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) })
+        .await;
+    let schema = spawn_schema(&mut client).await;
+    assert!(
+        schema["properties"].get("directory").is_none(),
+        "with this Server's setting off it reaches no other directory: {schema}"
+    );
+    let mut elsewhere = local_spawn("reader");
+    elsewhere["directory"] = json!(paired.serving.workspace());
+    let refused = client.call_tool("spawn_subagent", elsewhere).await;
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    assert!(
+        paired.serving.provider.try_next_start().is_none(),
+        "nothing refused is spawned"
+    );
+
+    paired.shutdown().await;
+}
