@@ -322,6 +322,52 @@ pub struct ApplyJournal {
     /// The copy of the Session database taken before anything was replaced.
     #[serde(default)]
     pub db_backup_path: Option<PathBuf>,
+    /// The build identity of the new version's `shaman`, which tells an app
+    /// bundle of the new version from one of the old wherever either stands.
+    #[serde(default)]
+    pub target_identity: Option<String>,
+    /// How far the new version's Server came, which says whether the Session
+    /// database may still be put back.
+    #[serde(default)]
+    pub new_server: NewServer,
+}
+
+impl ApplyJournal {
+    /// Whether what this apply left resolves to the old version: where it
+    /// never started the new one, or was rolling back from a new Server it
+    /// ended unready, which served nothing. Otherwise the new version, which
+    /// may have served, is kept.
+    pub fn keeps_old_version(&self) -> bool {
+        match self.phase {
+            ApplyPhase::Preparing
+            | ApplyPhase::Stopping
+            | ApplyPhase::Snapshotting
+            | ApplyPhase::Replacing => true,
+            ApplyPhase::RollingBack => self.new_server == NewServer::EndedUnready,
+            ApplyPhase::Starting
+            | ApplyPhase::Committing
+            | ApplyPhase::Relaunching
+            | ApplyPhase::Unknown => false,
+        }
+    }
+}
+
+/// How far the new version's Server came in an apply.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NewServer {
+    /// None was launched: the Session database is as the old version left it.
+    #[default]
+    NotStarted,
+    /// One was launched, and may have served: the Session database is never
+    /// put back from its copy.
+    Started,
+    /// One was launched, never seen ready, and ended by the helper holding
+    /// the election, so it served nothing and its database may be put back.
+    EndedUnready,
+    /// A kind this build does not know, read as one that may have served.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One file or bundle an apply replaces, as its journal names it.
@@ -351,6 +397,8 @@ pub enum ApplyPhase {
     Replacing,
     /// The new Server is starting, and is waited on to be ready.
     Starting,
+    /// The update is kept: what was set aside is being let go.
+    Committing,
     /// The new Server is ready, and the desktop app is being closed and
     /// opened again on the new version.
     Relaunching,

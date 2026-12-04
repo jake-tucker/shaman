@@ -1850,7 +1850,8 @@ async fn start(
 
     // What an update's helper that never finished left is resolved now, holding the election and before storage is
     // opened, so a database it was rolling back is put back first (ADR-0100). Where it put back an installed binary,
-    // this process may not be the build installed now, so it ends, for the next launch to run the one that is.
+    // this process may not be the build installed now, so it ends, for the next launch to run the one that is; where
+    // it could not resolve all of it, the database may be half put back, so no storage is opened over it.
     match crate::updater::sweep_unfinished_apply(
         &config.data_dir().join("updates"),
         config.data_dir(),
@@ -1859,7 +1860,9 @@ async fn start(
         Ok(true) => anyhow::bail!(
             "an update that never finished was put back; start Shaman again to run the version installed"
         ),
-        Err(why) => tracing::error!("what an update that never finished left is kept: {why}"),
+        Err(why) => anyhow::bail!(
+            "an update that never finished could not be resolved, so the session database is left unopened: {why}"
+        ),
     }
     let repository = StorageRepository::open(config.data_dir())
         .await

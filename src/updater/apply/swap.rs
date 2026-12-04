@@ -495,7 +495,8 @@ impl SwapPlan {
             (Swap::Replaced, Style::Exchange) => match disk.exchange(&item.backup, &item.target) {
                 Ok(()) => disk.remove(&item.backup),
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                    let failed = sibling(&item.target, "failed", "update");
+                    // Named as a recovery names what it sets aside, so one after a kill here tells it apart.
+                    let failed = PathBuf::from(format!("{}.failed", item.backup.display()));
                     let _ = disk.remove(&failed);
                     disk.rename(&item.target, &failed)?;
                     disk.rename(&item.backup, &item.target)?;
@@ -1006,5 +1007,331 @@ mod tests {
             fixture.read(InstallKind::Desktop, Platform::Windows),
             ["old", "old", "old"]
         );
+    }
+
+    // ── Killed at every step ────────────────────────────────────────────────
+
+    mod killed {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use super::*;
+        use crate::{
+            protocol::{
+                SessionTimestamp,
+                update::{ApplyJournal, ApplyPhase, NewServer},
+            },
+            updater::apply::journal::{self, Recovery},
+        };
+
+        /// The identity the new version's `shaman` has in `fixture`, read before staging moves it.
+        fn target_identity(fixture: &Fixture, kind: InstallKind, platform: Platform) -> String {
+            let item = &fixture.plan.items[0];
+            let shaman = match (kind, platform) {
+                (InstallKind::Desktop, Platform::MacOs) => {
+                    item.source.join("Contents/Helpers/shaman")
+                }
+                _ => item.source.clone(),
+            };
+            crate::build_identity::for_executable(shaman).unwrap()
+        }
+
+        struct Store {
+            _directory: tempfile::TempDir,
+            updates: PathBuf,
+            data: PathBuf,
+        }
+
+        fn store() -> Store {
+            let directory = tempfile::tempdir().unwrap();
+            let data = directory.path().join("data");
+            let updates = data.join("updates");
+            std::fs::create_dir_all(&updates).unwrap();
+            Store {
+                _directory: directory,
+                updates,
+                data,
+            }
+        }
+
+        fn entry(
+            plan: &SwapPlan,
+            phase: ApplyPhase,
+            new_server: NewServer,
+            identity: &str,
+            db_backup_path: Option<PathBuf>,
+        ) -> ApplyJournal {
+            ApplyJournal {
+                from_version: "0.1.0".to_owned(),
+                target_version: "0.2.0".to_owned(),
+                phase,
+                install_kind: plan.kind,
+                started_at: SessionTimestamp(1),
+                replacements: plan.replacements(),
+                db_backup_path,
+                target_identity: Some(identity.to_owned()),
+                new_server,
+            }
+        }
+
+        /// Runs `step` on a disk that dies before its `change`-th change, answering whether it died.
+        fn killed_at(change: usize, step: impl FnOnce(&FaultyFs)) -> bool {
+            let disk = FaultyFs::new().crashing_at(change);
+            catch_unwind(AssertUnwindSafe(|| step(&disk))).is_err()
+        }
+
+        fn recovered(fixture: &Fixture, store: &Store, entry: &ApplyJournal) -> Recovery {
+            let recovery = journal::recover(&OsFs, &store.updates, &store.data, Some(entry));
+            assert!(
+                matches!(recovery, Recovery::Resolved { .. }),
+                "{recovery:?}"
+            );
+            assert_eq!(fixture.leftovers(), Vec::<String>::new());
+            recovery
+        }
+
+        fn every(kind: InstallKind, platform: Platform, text: &str, fixture: &Fixture) {
+            let expected = vec![text.to_owned(); fixture.read(kind, platform).len()];
+            assert_eq!(
+                fixture.read(kind, platform),
+                expected,
+                "{kind:?} on {platform:?}"
+            );
+        }
+
+        #[test]
+        fn a_swap_killed_at_any_step_is_put_back_to_the_old_version() {
+            for (kind, platform) in EVERY_INSTALL {
+                for change in 0.. {
+                    let fixture = fixture(kind, platform);
+                    let identity = target_identity(&fixture, kind, platform);
+                    let store = store();
+                    let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+                    if !killed_at(change, |disk| {
+                        let _ = fixture.plan.swap(disk, &staged);
+                    }) {
+                        assert!(change > 0, "{kind:?} on {platform:?} was never killed");
+                        break;
+                    }
+                    let entry = entry(
+                        &fixture.plan,
+                        ApplyPhase::Replacing,
+                        NewServer::NotStarted,
+                        &identity,
+                        None,
+                    );
+                    recovered(&fixture, &store, &entry);
+                    every(kind, platform, "old", &fixture);
+                }
+            }
+        }
+
+        #[test]
+        fn a_swap_killed_while_putting_itself_back_is_put_back_to_the_old_version() {
+            for (kind, platform) in EVERY_INSTALL {
+                for change in 0.. {
+                    let fixture = fixture(kind, platform);
+                    let identity = target_identity(&fixture, kind, platform);
+                    let store = store();
+                    let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+                    let swapped = fixture.plan.swap(&OsFs, &staged).unwrap();
+                    if !killed_at(change, |disk| {
+                        let _ = fixture.plan.reverse(disk, &swapped);
+                    }) {
+                        assert!(change > 0, "{kind:?} on {platform:?} was never killed");
+                        break;
+                    }
+                    let entry = entry(
+                        &fixture.plan,
+                        ApplyPhase::Replacing,
+                        NewServer::NotStarted,
+                        &identity,
+                        None,
+                    );
+                    recovered(&fixture, &store, &entry);
+                    every(kind, platform, "old", &fixture);
+                }
+            }
+        }
+
+        #[test]
+        fn an_update_killed_at_any_step_of_committing_is_finished_in_lockstep() {
+            for (kind, platform) in EVERY_INSTALL {
+                for change in 0.. {
+                    let fixture = fixture(kind, platform);
+                    let identity = target_identity(&fixture, kind, platform);
+                    let store = store();
+                    let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+                    let swapped = fixture.plan.swap(&OsFs, &staged).unwrap();
+                    if !killed_at(change, |disk| {
+                        let _ = fixture.plan.commit(disk, &swapped);
+                    }) {
+                        assert!(change > 0, "{kind:?} on {platform:?} was never killed");
+                        break;
+                    }
+                    let entry = entry(
+                        &fixture.plan,
+                        ApplyPhase::Committing,
+                        NewServer::Started,
+                        &identity,
+                        None,
+                    );
+                    let recovery = recovered(&fixture, &store, &entry);
+                    assert_eq!(recovery, Recovery::Resolved { restored: false });
+                    every(kind, platform, "new", &fixture);
+                }
+            }
+        }
+
+        #[test]
+        fn a_rollback_killed_at_any_step_is_finished_with_the_database() {
+            for (kind, platform) in EVERY_INSTALL {
+                for change in 0.. {
+                    let fixture = fixture(kind, platform);
+                    let identity = target_identity(&fixture, kind, platform);
+                    let store = store();
+                    let copy = store.updates.join("backup/0.1.0/shaman.db");
+                    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                    std::fs::write(&copy, "before").unwrap();
+                    std::fs::write(store.data.join("shaman.db"), "migrated").unwrap();
+                    let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+                    fixture.plan.swap(&OsFs, &staged).unwrap();
+                    let entry = entry(
+                        &fixture.plan,
+                        ApplyPhase::RollingBack,
+                        NewServer::EndedUnready,
+                        &identity,
+                        Some(copy),
+                    );
+                    if !killed_at(change, |disk| {
+                        let _ = journal::recover(disk, &store.updates, &store.data, Some(&entry));
+                    }) {
+                        assert!(change > 0, "{kind:?} on {platform:?} was never killed");
+                        break;
+                    }
+                    recovered(&fixture, &store, &entry);
+                    every(kind, platform, "old", &fixture);
+                    assert_eq!(
+                        std::fs::read_to_string(store.data.join("shaman.db")).unwrap(),
+                        "before"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_rollback_that_cannot_show_the_new_server_served_nothing_keeps_the_new_version_and_its_database()
+         {
+            for new_server in [NewServer::Started, NewServer::Unknown] {
+                let fixture = fixture(InstallKind::Desktop, Platform::Linux);
+                let identity = target_identity(&fixture, InstallKind::Desktop, Platform::Linux);
+                let store = store();
+                let copy = store.updates.join("backup/0.1.0/shaman.db");
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                std::fs::write(&copy, "before").unwrap();
+                std::fs::write(store.data.join("shaman.db"), "served since").unwrap();
+                let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+                fixture.plan.swap(&OsFs, &staged).unwrap();
+                let entry = entry(
+                    &fixture.plan,
+                    ApplyPhase::RollingBack,
+                    new_server,
+                    &identity,
+                    Some(copy),
+                );
+                recovered(&fixture, &store, &entry);
+                every(InstallKind::Desktop, Platform::Linux, "new", &fixture);
+                assert_eq!(
+                    std::fs::read_to_string(store.data.join("shaman.db")).unwrap(),
+                    "served since",
+                    "never put back once the new version may have served"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(
+                        store.updates.join("kept-before-0.2.0/0.1.0/shaman.db")
+                    )
+                    .unwrap(),
+                    "before",
+                    "the copy is kept, not restored"
+                );
+            }
+        }
+
+        #[test]
+        fn a_database_that_cannot_be_put_back_leaves_the_binaries_and_the_journal_as_they_are() {
+            let fixture = fixture(InstallKind::Bare, Platform::Linux);
+            let identity = target_identity(&fixture, InstallKind::Bare, Platform::Linux);
+            let store = store();
+            let copy = store.updates.join("backup/0.1.0/shaman.db");
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::write(&copy, "before").unwrap();
+            let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+            fixture.plan.swap(&OsFs, &staged).unwrap();
+            let entry = entry(
+                &fixture.plan,
+                ApplyPhase::RollingBack,
+                NewServer::EndedUnready,
+                &identity,
+                Some(copy.clone()),
+            );
+            let disk = FaultyFs::new().failing(
+                Fault::on(Op::CopyFile, || io::Error::from(io::ErrorKind::StorageFull)).always(),
+            );
+            assert!(matches!(
+                journal::recover(&disk, &store.updates, &store.data, Some(&entry)),
+                Recovery::Kept(_)
+            ));
+            every(InstallKind::Bare, Platform::Linux, "new", &fixture);
+            assert!(copy.exists());
+            assert!(fixture.plan.items[0].backup.exists());
+        }
+
+        #[test]
+        fn a_set_aside_windows_still_runs_is_left_for_its_sweep_and_the_update_finished() {
+            let fixture = fixture(InstallKind::Desktop, Platform::Windows);
+            let identity = target_identity(&fixture, InstallKind::Desktop, Platform::Windows);
+            let store = store();
+            let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+            fixture.plan.swap(&OsFs, &staged).unwrap();
+            let entry = entry(
+                &fixture.plan,
+                ApplyPhase::Committing,
+                NewServer::Started,
+                &identity,
+                None,
+            );
+            let disk = FaultyFs::new().failing(
+                Fault::on(Op::Remove, || io::Error::from_raw_os_error(5))
+                    .to(".shaman.old.")
+                    .always(),
+            );
+            assert_eq!(
+                journal::recover(&disk, &store.updates, &store.data, Some(&entry)),
+                Recovery::Resolved { restored: false }
+            );
+            every(InstallKind::Desktop, Platform::Windows, "new", &fixture);
+            assert_eq!(fixture.leftovers(), [".shaman.old.t1"]);
+        }
+
+        #[test]
+        fn a_file_only_linked_aside_is_no_restore() {
+            let fixture = fixture(InstallKind::Bare, Platform::Linux);
+            let identity = target_identity(&fixture, InstallKind::Bare, Platform::Linux);
+            let store = store();
+            fixture.plan.stage(&OsFs, 0).unwrap();
+            let item = &fixture.plan.items[0];
+            std::fs::hard_link(&item.target, &item.backup).unwrap();
+            let entry = entry(
+                &fixture.plan,
+                ApplyPhase::Replacing,
+                NewServer::NotStarted,
+                &identity,
+                None,
+            );
+            assert_eq!(
+                recovered(&fixture, &store, &entry),
+                Recovery::Resolved { restored: false }
+            );
+            every(InstallKind::Bare, Platform::Linux, "old", &fixture);
+        }
     }
 }

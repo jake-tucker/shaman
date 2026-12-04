@@ -58,7 +58,7 @@ use self::{
 use super::{
     ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings, install::installed_shaman,
 };
-use crate::protocol::update::{ApplyJournal, ApplyPhase, InstallKind, RollbackNotice};
+use crate::protocol::update::{ApplyJournal, ApplyPhase, InstallKind, NewServer, RollbackNotice};
 
 /// The log an apply writes, in the Channel's state directory.
 pub const UPDATE_LOG_FILE: &str = "update.log";
@@ -69,6 +69,10 @@ pub(crate) const APPLY_FAILURE_FILE: &str = "apply-failure.json";
 
 /// How long a helper waits for the apply lock that whoever looks whether a helper runs holds for a moment.
 const APPLY_LOCK_PATIENCE: Duration = Duration::from_secs(1);
+
+/// How long an apply with no Server running waits for the Channel's election, which whoever looks whether a Server
+/// holds it holds for a moment.
+const ELECTION_PATIENCE: Duration = Duration::from_secs(1);
 
 /// Why an apply failed without replacing anything, for the Server it was applied over.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -313,6 +317,8 @@ impl<'a> Apply<'a> {
                 started_at: super::now(),
                 replacements: plan.replacements(),
                 db_backup_path: None,
+                target_identity: Some(expected_identity.clone()),
+                new_server: NewServer::NotStarted,
             },
         );
         Ok(Self {
@@ -376,7 +382,7 @@ impl<'a> Apply<'a> {
         };
 
         // 3. Copy the Session database aside.
-        let db_backup = if self.had_running_server() {
+        let db_backup_path = if self.had_running_server() {
             self.journal.enter(ApplyPhase::Snapshotting);
             match database::snapshot(self.disk, &self.handoff.data_dir, &self.backup_dir) {
                 Ok(copy) => copy,
@@ -389,7 +395,7 @@ impl<'a> Apply<'a> {
         } else {
             None
         };
-        self.journal.entry.db_backup_path = db_backup.clone();
+        self.journal.entry.db_backup_path = db_backup_path;
 
         // 4. Swap the install.
         self.journal.enter(ApplyPhase::Replacing);
@@ -413,7 +419,9 @@ impl<'a> Apply<'a> {
             return ApplyOutcome::Committed;
         }
 
-        // 5. Start the new Server and wait on it.
+        // 5. Start the new Server and wait on it. From here it may serve, so its database is never put back unless it
+        // is ended unready.
+        self.journal.entry.new_server = NewServer::Started;
         self.journal.enter(ApplyPhase::Starting);
         let gate = match self.start_server(election).await {
             Ok(mut server) => self
@@ -440,8 +448,7 @@ impl<'a> Apply<'a> {
                     self.handoff.target_version
                 );
                 self.journal.enter(ApplyPhase::RollingBack);
-                self.roll_back(&swapped, server, db_backup.as_deref(), &reason)
-                    .await
+                self.roll_back(server, &reason).await
             }
         }
     }
@@ -637,6 +644,8 @@ impl<'a> Apply<'a> {
     /// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens
     /// it again on the new version where it was running.
     fn commit(&mut self, swapped: &Swapped) {
+        // Journalled first, so a kill while committing finishes the update rather than half undoing it.
+        self.journal.enter(ApplyPhase::Committing);
         let mut left = self.plan.commit(self.disk, swapped);
         self.drop_database_copy();
         if let Some(app) = &self.app
@@ -667,51 +676,68 @@ impl<'a> Apply<'a> {
         self.journal.remove();
     }
 
-    /// Rolls the update back: ends the new Server, takes the election again, puts back the binaries and the database,
-    /// records the failure for the old Server to tell its Clients once, and starts the old Server again. Without the
-    /// election nothing is put back under another Server; and should anything not be put back, nothing set aside is
-    /// let go: the journal and every copy are kept for the next start.
-    async fn roll_back(
-        &mut self,
-        swapped: &Swapped,
-        server: Option<LaunchedServer>,
-        db_backup: Option<&Path>,
-        reason: &str,
-    ) -> ApplyOutcome {
-        if let Some(mut server) = server
-            && let Err(error) = server.kill()
-        {
-            tracing::warn!("could not end the new version's server: {error}");
-        }
-        let Some(election) = self.take_election_back().await else {
+    /// Rolls the update back: ends the new Server, takes the election again, and — where that Server provably served
+    /// nothing — puts back the binaries and the database as a recovery would after a kill (`journal::recover`), records
+    /// the failure for the old Server to tell its Clients once, and starts the old Server again.
+    ///
+    /// A new Server that may have served — one that could not be ended, or where another had to be asked to give the
+    /// election back — keeps its version: putting the database back would lose what it was given. Without the election
+    /// nothing is touched, and the next start keeps the new version likewise.
+    async fn roll_back(&mut self, server: Option<LaunchedServer>, reason: &str) -> ApplyOutcome {
+        let ended = match server {
+            Some(mut server) => server
+                .kill()
+                .inspect_err(|error| {
+                    tracing::warn!("could not end the new version's server: {error}")
+                })
+                .is_ok(),
+            None => true,
+        };
+        let Some((election, asked_another)) = self.take_election_back().await else {
             let message = format!(
-                "{reason}; and the channel was not let go to roll the update back, so the update is left as it \
-                 is, with every copy kept, for the next start"
+                "{reason}; and the channel was not let go to roll the update back, so the new version is kept"
             );
             tracing::error!("{message}");
             return ApplyOutcome::Unresolved(message);
         };
-        let put_back = self
-            .plan
-            .reverse(self.disk, swapped)
-            .and_then(|()| database::restore(self.disk, &self.handoff.data_dir, db_backup));
-        if let Err(failure) = put_back {
-            let message = format!(
-                "{reason}; and rolling back failed: {failure}. Every copy is kept, and the next start puts them back"
-            );
-            tracing::error!("{message}");
-            self.record_rollback(&message);
-            drop(election);
-            // The next Server to start resolves the journal, which a helper still holding the lock would keep it from.
-            self.apply_lock = None;
-            return ApplyOutcome::Unresolved(message);
+        let served_nothing = ended && !asked_another;
+        if served_nothing {
+            self.journal.entry.new_server = NewServer::EndedUnready;
+            self.journal.enter(ApplyPhase::RollingBack);
         }
-        self.record_rollback(reason);
-        self.drop_database_copy();
-        self.journal.remove();
-        self.restart(election).await;
-        tracing::info!("rolled back to Shaman {}", self.handoff.from_version);
-        ApplyOutcome::RolledBack(reason.to_owned())
+        let recovered = journal::recover(
+            self.disk,
+            &self.updates_dir,
+            &self.handoff.data_dir,
+            Some(&self.journal.entry),
+        );
+        match recovered {
+            Recovery::Kept(why) => {
+                let message = format!(
+                    "{reason}; and rolling back failed: {why}. Every copy is kept, and the next start finishes it"
+                );
+                tracing::error!("{message}");
+                self.record_rollback(&message);
+                drop(election);
+                // The next Server to start resolves the journal, which a helper still holding the lock would keep it from.
+                self.apply_lock = None;
+                ApplyOutcome::Unresolved(message)
+            }
+            Recovery::Nothing | Recovery::Resolved { .. } if !served_nothing => {
+                let message = format!(
+                    "{reason}; but the new version may have served, so it is kept rather than rolled back"
+                );
+                tracing::error!("{message}");
+                self.restart(election).await;
+                ApplyOutcome::Unresolved(message)
+            }
+            Recovery::Nothing | Recovery::Resolved { .. } => {
+                self.record_rollback(reason);
+                self.restart(election).await;
+                tracing::info!("rolled back to Shaman {}", self.handoff.from_version);
+                ApplyOutcome::RolledBack(reason.to_owned())
+            }
+        }
     }
 
     /// Records in `state.json`, for the old Server to tell its Clients once, that the update failed for `reason` and
@@ -734,14 +760,15 @@ impl<'a> Apply<'a> {
     }
 
     /// Takes the election back from whatever holds it after the new Server was ended — one a Keeper launched
-    /// meanwhile, say, which is asked to stop — for as long as a stop is given; `None` where none let it go.
-    async fn take_election_back(&self) -> Option<Election> {
+    /// meanwhile, say, which is asked to stop — for as long as a stop is given, answering whether another had to be
+    /// asked; `None` where none let it go.
+    async fn take_election_back(&self) -> Option<(Election, bool)> {
         let lock = crate::runtime::open_election_lock(&self.config.runtime().lock_path()).ok()?;
         let deadline = tokio::time::Instant::now() + self.timings.stop_timeout;
         let mut asked = false;
         loop {
             if lock.try_lock_exclusive().is_ok() {
-                return Some(Election(lock));
+                return Some((Election(lock), asked));
             }
             if !asked
                 && let Ok(ServerStatus::Ready(health) | ServerStatus::Starting(health)) =
@@ -810,24 +837,32 @@ async fn stop_and_hold(
             )
         })?;
     let Some(instance) = handoff.server_instance else {
-        return lock
-            .try_lock_exclusive()
-            .map(|()| Election(lock))
-            .map_err(|_| {
-                refused(
+        // Whoever only looks whether a Server holds the election takes it for a moment to tell, so a moment's hold is
+        // waited out; one held longer is a Server started since.
+        let deadline = tokio::time::Instant::now() + ELECTION_PATIENCE;
+        loop {
+            if lock.try_lock_exclusive().is_ok() {
+                return Ok(Election(lock));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(refused(
                     "a Shaman server started for the channel while the update was being prepared"
                         .to_owned(),
                     false,
-                )
-            });
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     };
     let old_pid = match ask_replacement_stop(config, instance).await {
         Ok(ReplacementStop::Asked(health)) => Some(health.identity.pid),
         Ok(ReplacementStop::NoneRunning) => None,
+        // The request may have reached the Server, which may be stopping now: one is launched again regardless, which
+        // waits on the election and gives up harmlessly where the old one still stands.
         Err(error) => {
             return Err(refused(
                 format!("could not stop the running server: {error:#}"),
-                false,
+                true,
             ));
         }
     };
@@ -1105,5 +1140,102 @@ mod tests {
             std::fs::read_to_string(&at.handoff.install_path).unwrap(),
             "old"
         );
+    }
+
+    #[tokio::test]
+    async fn a_standalone_apply_waits_out_a_moment_the_election_is_held_to_look_at_it() {
+        let at = standalone();
+        let config = channel_config(&at.handoff).unwrap();
+        let held = crate::runtime::open_election_lock(&config.runtime().lock_path()).unwrap();
+        held.try_lock_exclusive().unwrap();
+        let (looked, released) = std::sync::mpsc::channel::<()>();
+        let looker = std::thread::spawn(move || {
+            // Held as a look holds it, and let go once the apply has begun waiting on it.
+            let _ = released.recv();
+            FileExt::unlock(&held).unwrap();
+        });
+        let applying = tokio::spawn({
+            let handoff = at.handoff.clone();
+            async move { apply_on(&OsFs, &handoff, timings()).await }
+        });
+        while !at.updates.join(APPLY_JOURNAL_FILE).exists()
+            || !std::fs::read_to_string(at.updates.join(APPLY_JOURNAL_FILE))
+                .unwrap_or_default()
+                .contains("stopping")
+        {
+            tokio::task::yield_now().await;
+        }
+        looked.send(()).unwrap();
+        looker.join().unwrap();
+        assert_eq!(applying.await.unwrap(), ApplyOutcome::Committed);
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_fails_once_asked_still_brings_a_server_back() {
+        use crate::protocol::{
+            Health, LifecycleState, PROTOCOL_VERSION, RuntimeDescriptor, ServerIdentity,
+        };
+        let mut at = standalone();
+        let instance = Uuid::new_v4();
+        at.handoff.server_instance = Some(instance);
+        let identity = ServerIdentity {
+            instance_id: instance,
+            pid: std::process::id(),
+            protocol_version: PROTOCOL_VERSION,
+            build_identity: "the replaced build".to_owned(),
+        };
+        // A Server that answers as the one being replaced, and fails the stop it was asked for.
+        let health = Health::new(identity.clone(), LifecycleState::Ready);
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(move || {
+                    let health = health.clone();
+                    async move { axum::Json(health) }
+                }),
+            )
+            .route(
+                "/v1/server/stop",
+                axum::routing::post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let config = channel_config(&at.handoff).unwrap();
+        std::fs::write(
+            config.runtime().descriptor_path(),
+            serde_json::to_vec(&RuntimeDescriptor::new(
+                base_url,
+                "token".to_owned(),
+                identity,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let outcome = apply_on(&OsFs, &at.handoff, timings()).await;
+        let ApplyOutcome::NotApplied(message) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("could not stop"), "{message}");
+        assert!(
+            config.server_log_path().exists(),
+            "a Server was launched again, the stop having been asked for"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.staged_shaman).unwrap(),
+            "new"
+        );
+        assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
     }
 }

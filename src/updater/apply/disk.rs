@@ -35,6 +35,8 @@ pub(crate) trait ApplyFs: Send + Sync {
     /// Makes and removes a file in `directory`, failing as writing there would.
     fn probe_write(&self, directory: &Path) -> io::Result<()>;
     fn exists(&self, path: &Path) -> bool;
+    /// Whether `a` and `b` are links to one file: a `.prev` an apply linked aside, before the new file replaced it.
+    fn same_file(&self, a: &Path, b: &Path) -> bool;
     /// Waits `moment`, as a retry does between its attempts.
     fn pause(&self, moment: Duration);
 }
@@ -101,6 +103,23 @@ impl ApplyFs for OsFs {
 
     fn exists(&self, path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok()
+    }
+
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        // Windows renames rather than links, so nothing it sets aside is a link to what is installed.
+        #[cfg(not(unix))]
+        {
+            let _ = (a, b);
+            false
+        }
     }
 
     fn pause(&self, moment: Duration) {
@@ -251,6 +270,10 @@ pub(crate) mod faults {
     #[derive(Clone, Default)]
     pub(crate) struct FaultyFs {
         faults: Arc<Mutex<VecDeque<Fault>>>,
+        /// The change, counted from 0, at which the process is taken to die: it panics before making it, leaving the
+        /// disk as a kill would.
+        crash_at: Arc<Mutex<Option<usize>>>,
+        changes: Arc<Mutex<usize>>,
         space: Arc<Mutex<Option<u64>>>,
         pub(crate) log: Arc<Mutex<Vec<String>>>,
         pub(crate) pauses: Arc<Mutex<Vec<Duration>>>,
@@ -263,6 +286,12 @@ pub(crate) mod faults {
 
         pub(crate) fn failing(self, fault: Fault) -> Self {
             self.faults.lock().unwrap().push_back(fault);
+            self
+        }
+
+        /// Dies before making the `change`-th change, counted from 0.
+        pub(crate) fn crashing_at(self, change: usize) -> Self {
+            *self.crash_at.lock().unwrap() = Some(change);
             self
         }
 
@@ -311,6 +340,14 @@ pub(crate) mod faults {
         }
 
         fn check(&self, op: Op, to: &Path) -> io::Result<()> {
+            if op != Op::ProbeWrite {
+                let mut changes = self.changes.lock().unwrap();
+                let change = *changes;
+                *changes += 1;
+                if *self.crash_at.lock().unwrap() == Some(change) {
+                    panic!("killed before change {change}: {op:?} {}", to.display());
+                }
+            }
             self.log.lock().unwrap().push(format!(
                 "{op:?} {}",
                 to.file_name().unwrap_or_default().to_string_lossy()
@@ -391,6 +428,10 @@ pub(crate) mod faults {
 
         fn exists(&self, path: &Path) -> bool {
             OsFs.exists(path)
+        }
+
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            OsFs.same_file(a, b)
         }
 
         fn pause(&self, moment: Duration) {

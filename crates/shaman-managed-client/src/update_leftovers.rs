@@ -9,22 +9,71 @@ use std::path::Path;
 
 use fs2::FileExt;
 
-use crate::protocol::update::{APPLY_JOURNAL_FILE, APPLY_LOCK_FILE};
+use crate::protocol::update::{APPLY_JOURNAL_FILE, APPLY_LOCK_FILE, ApplyJournal};
 
 /// Sweeps what an update set aside beside this process's own executable — `shaman`'s or `shaman-desktop`'s, each of
 /// which does so as it starts — unless an update is being applied under the Channel's data directory `data_dir`. Only
 /// Windows leaves anything to sweep, so it does nothing elsewhere.
+///
+/// First it puts back any installed file an update set aside and left missing — on Windows an executable is renamed
+/// aside before its replacement is renamed in, and an update killed between the two leaves nothing at the installed
+/// path — so `shaman-desktop`, which no Server starts, can bring `shaman` back. The Server's own start resolves the
+/// rest of what such an update left.
 pub fn sweep_beside_current_executable(data_dir: &Path) {
     #[cfg(windows)]
-    if let Some(directory) = std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
     {
-        sweep_set_aside(directory, data_dir);
+        restore_missing_installed(data_dir);
+        if let Some(directory) = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(Path::parent)
+        {
+            sweep_set_aside(directory, data_dir);
+        }
     }
     #[cfg(not(windows))]
     let _ = data_dir;
+}
+
+/// Puts back each file an update that never finished set aside where nothing stands at its installed path now, where
+/// that update resolves to the version it set aside and no helper is applying one; answers how many it put back.
+pub fn restore_missing_installed(data_dir: &Path) -> usize {
+    let updates = data_dir.join("updates");
+    let Ok(bytes) = std::fs::read(updates.join(APPLY_JOURNAL_FILE)) else {
+        return 0;
+    };
+    let Ok(journal) = serde_json::from_slice::<ApplyJournal>(&bytes) else {
+        return 0;
+    };
+    if !journal.keeps_old_version() {
+        return 0;
+    }
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(updates.join(APPLY_LOCK_FILE))
+    else {
+        return 0;
+    };
+    // Held while putting back, so no helper begins meanwhile; one running now is let finish.
+    if lock.try_lock_exclusive().is_err() {
+        return 0;
+    }
+    let mut restored = 0;
+    for replacement in &journal.replacements {
+        if std::fs::symlink_metadata(&replacement.installed).is_err()
+            && std::fs::symlink_metadata(&replacement.set_aside).is_ok()
+        {
+            match std::fs::rename(&replacement.set_aside, &replacement.installed) {
+                Ok(()) => restored += 1,
+                Err(error) => tracing::warn!(
+                    "could not put back {}: {error}",
+                    replacement.installed.display()
+                ),
+            }
+        }
+    }
+    restored
 }
 
 /// Whether `name` is one an update sets aside beside an install on Windows.
@@ -97,6 +146,58 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, [".shaman.new.ab12", "shaman.exe"]);
+    }
+
+    fn journal(data: &Path, phase: &str, installed: &Path, set_aside: &Path) {
+        std::fs::create_dir_all(data.join("updates")).unwrap();
+        std::fs::write(
+            data.join("updates").join(APPLY_JOURNAL_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "from_version": "0.1.0",
+                "target_version": "0.2.0",
+                "phase": phase,
+                "install_kind": "desktop",
+                "started_at": 1,
+                "replacements": [{
+                    "installed": installed,
+                    "staged": installed.with_file_name(".shaman.exe.new.ab"),
+                    "set_aside": set_aside,
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_executable_left_set_aside_with_nothing_in_its_place_is_put_back() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let installed = install.path().join("shaman.exe");
+        let set_aside = install.path().join(".shaman.old.ab");
+        std::fs::write(&set_aside, b"old").unwrap();
+        journal(data.path(), "replacing", &installed, &set_aside);
+        std::fs::write(data.path().join("updates").join(APPLY_LOCK_FILE), b"").unwrap();
+        assert_eq!(restore_missing_installed(data.path()), 1);
+        assert_eq!(std::fs::read(&installed).unwrap(), b"old");
+        assert!(!set_aside.exists());
+    }
+
+    #[test]
+    fn nothing_is_put_back_while_a_helper_runs_or_once_the_new_version_may_have_served() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let installed = install.path().join("shaman.exe");
+        let set_aside = install.path().join(".shaman.old.ab");
+        std::fs::write(&set_aside, b"old").unwrap();
+        journal(data.path(), "starting", &installed, &set_aside);
+        let lock =
+            std::fs::File::create(data.path().join("updates").join(APPLY_LOCK_FILE)).unwrap();
+        assert_eq!(restore_missing_installed(data.path()), 0);
+        journal(data.path(), "replacing", &installed, &set_aside);
+        lock.lock_exclusive().unwrap();
+        assert_eq!(restore_missing_installed(data.path()), 0);
+        assert!(!installed.exists());
     }
 
     #[test]

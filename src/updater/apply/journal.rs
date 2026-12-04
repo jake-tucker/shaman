@@ -15,13 +15,11 @@ use std::{
 
 use fs2::FileExt;
 
-use super::{
-    database,
-    disk::{ApplyFs, sibling},
-};
+use super::{database, disk::ApplyFs};
 use crate::{
     protocol::update::{
         APPLY_JOURNAL_FILE, APPLY_LOCK_FILE, ApplyJournal, ApplyPhase, JournalReplacement,
+        NewServer,
     },
     runtime::replace_private_file,
     updater::store::HANDOFF_FILE,
@@ -144,16 +142,28 @@ pub(crate) fn sweep_unfinished(
     recover(disk, updates_dir, data_dir, entry.as_ref())
 }
 
-/// Resolves what the apply `entry` journals left, its helper no longer running or giving up:
+/// Which version a recovery leaves installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    Old,
+    New,
+}
+
+/// Resolves what the apply `entry` journals left, its helper no longer running or giving up. Which version stays is
+/// decided once, for every file and bundle alike, so the install is never left part one version and part the other:
 ///
-/// - Every file or bundle the install lacks is put back from where it was set aside, whatever the phase: what was set
-///   aside is never removed while it is the only copy.
-/// - An apply that never came as far as starting the new version, or that was rolling back, is undone: whatever it
-///   set aside is put back, and — rolling back — the Session database is put back from its copy.
-/// - One that had started the new version is kept: what it set aside is let go.
+/// - **The old version**, where the apply never started the new one, or was rolling back from a new Server it ended
+///   unready, holding the election, so that Server served nothing. Only then is the Session database put back from
+///   its copy, and first, so a database that cannot be put back leaves the binaries as they are.
+/// - **The new version** otherwise: once a new Server was started and may have served, its database is never put back
+///   — the copy is kept beside the update's store, as `kept-before-<version>`, and nothing restores it — and an apply
+///   that had come as far as committing is finished.
 ///
-/// Whatever was staged beside the install is removed. Only once all of it is resolved are the journal and the
-/// database's copy let go; otherwise both stay, with every set-aside copy, for a later start.
+/// Which version each path holds is told apart rather than assumed — an app bundle by the build of the `shaman` it
+/// carries, a file by whether it is still the very file linked aside — so a kill between any two steps is resolved
+/// alike. What is let go and cannot be — an executable Windows still runs — is left under a name the startup sweep
+/// of set-aside files knows. Only once all of it is resolved is the journal let go; otherwise it stays, with every
+/// copy, for a later start, and that start opens no storage.
 pub(crate) fn recover(
     disk: &dyn ApplyFs,
     updates_dir: &Path,
@@ -170,60 +180,196 @@ pub(crate) fn recover(
         let _ = std::fs::remove_file(updates_dir.join(APPLY_JOURNAL_FILE));
         return Recovery::Resolved { restored: false };
     };
-    let committed = matches!(entry.phase, ApplyPhase::Starting | ApplyPhase::Relaunching);
-    let mut failures = Vec::new();
-    let mut restored = false;
-    for replacement in &entry.replacements {
-        let lacking = !disk.exists(&replacement.installed);
-        let outcome = if disk.exists(&replacement.set_aside) && (lacking || !committed) {
-            restored = true;
-            put_back(disk, replacement)
-        } else if disk.exists(&replacement.set_aside) {
-            disk.remove(&replacement.set_aside)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = outcome {
-            failures.push(format!(
-                "could not put back {}: {error}",
-                replacement.installed.display()
-            ));
-        }
-        let _ = disk.remove(&replacement.staged);
-    }
-    if entry.phase == ApplyPhase::RollingBack
+    let keep = if entry.keeps_old_version() {
+        Keep::Old
+    } else {
+        Keep::New
+    };
+    if keep == Keep::Old
+        && entry.new_server == NewServer::EndedUnready
         && let Some(copy) = entry.db_backup_path.as_deref()
         && disk.exists(copy)
         && let Err(failure) = database::restore(disk, data_dir, Some(copy))
     {
-        failures.push(failure.0);
+        let kept = format!("{failure}; nothing else is put back until it is");
+        tracing::error!("what an unfinished update left is kept for a later start: {kept}");
+        return Recovery::Kept(kept);
+    }
+    let mut failures = Vec::new();
+    let mut restored = false;
+    for replacement in &entry.replacements {
+        match settle(disk, replacement, keep, entry.target_identity.as_deref()) {
+            Ok(moved) => restored |= moved,
+            Err(error) => failures.push(format!(
+                "could not settle {}: {error}",
+                replacement.installed.display()
+            )),
+        }
     }
     if !failures.is_empty() {
         let kept = failures.join("; ");
         tracing::error!("what an unfinished update left is kept for a later start: {kept}");
         return Recovery::Kept(kept);
     }
+    if keep == Keep::New && disk.exists(&backups) {
+        let kept = updates_dir.join(format!("kept-before-{}", entry.target_version));
+        let _ = disk.remove(&kept);
+        match disk.rename(&backups, &kept) {
+            Ok(()) => tracing::warn!(
+                "the new version may have served, so its database is kept; the copy taken before the update is \
+                 left at {}",
+                kept.display()
+            ),
+            Err(error) => tracing::warn!("could not keep the database's copy aside: {error}"),
+        }
+    }
     let _ = disk.remove(&backups);
     let _ = std::fs::remove_file(updates_dir.join(APPLY_JOURNAL_FILE));
     Recovery::Resolved { restored }
 }
 
-/// Puts what `replacement` set aside back where it was installed, setting aside what stands there meanwhile so it is
-/// back in place should putting it back fail.
-fn put_back(disk: &dyn ApplyFs, replacement: &JournalReplacement) -> std::io::Result<()> {
-    if !disk.exists(&replacement.installed) {
-        return disk.rename(&replacement.set_aside, &replacement.installed);
+/// Where a version set aside meanwhile is put, beside what it was set aside from: a name the startup sweep of set-aside
+/// files knows on Windows.
+fn failed_beside(replacement: &JournalReplacement) -> PathBuf {
+    PathBuf::from(format!("{}.failed", replacement.set_aside.display()))
+}
+
+/// Leaves `replacement` holding the version `keep` at its installed path, and nothing beside it, answering whether
+/// that version had to be put back there.
+fn settle(
+    disk: &dyn ApplyFs,
+    replacement: &JournalReplacement,
+    keep: Keep,
+    target_identity: Option<&str>,
+) -> std::io::Result<bool> {
+    let installed = &replacement.installed;
+    let failed = failed_beside(replacement);
+    let candidates = [
+        installed.clone(),
+        replacement.staged.clone(),
+        replacement.set_aside.clone(),
+        failed.clone(),
+    ];
+    // Which candidate holds the version kept, and which hold the other.
+    let holds: Vec<Option<Keep>> = if is_bundle(disk, &candidates) {
+        let identity = target_identity.ok_or_else(|| {
+            std::io::Error::other("the journal names no build to tell the bundles apart by")
+        })?;
+        candidates
+            .iter()
+            .map(|path| {
+                disk.exists(path).then(|| {
+                    match crate::build_identity::for_executable(
+                        path.join("Contents/Helpers/shaman"),
+                    ) {
+                        Ok(found) if found == identity => Keep::New,
+                        _ => Keep::Old,
+                    }
+                })
+            })
+            .collect()
+    } else {
+        file_versions(disk, replacement, keep)
+    };
+    let kept_at = candidates
+        .iter()
+        .zip(&holds)
+        .position(|(_, holds)| *holds == Some(keep));
+    let moved = match kept_at {
+        Some(0) => false,
+        Some(index) => {
+            let from = &candidates[index];
+            if disk.exists(installed) {
+                let aside = if *from == failed {
+                    PathBuf::from(format!("{}.2", failed.display()))
+                } else {
+                    failed.clone()
+                };
+                let _ = disk.remove(&aside);
+                disk.rename(installed, &aside)?;
+                if let Err(error) = disk.rename(from, installed) {
+                    let _ = disk.rename(&aside, installed);
+                    return Err(error);
+                }
+                let_go(disk, &aside);
+            } else {
+                disk.rename(from, installed)?;
+            }
+            true
+        }
+        // Nothing at the installed path and no copy of the version kept: the other version is put there rather than
+        // leave nothing installed.
+        None if !disk.exists(installed) => {
+            let other = candidates
+                .iter()
+                .zip(&holds)
+                .find(|(_, holds)| holds.is_some())
+                .map(|(path, _)| path.clone())
+                .ok_or_else(|| std::io::Error::other("no copy of either version is left"))?;
+            tracing::error!(
+                "no copy of the version kept is left for {}, so the other is put back there",
+                installed.display()
+            );
+            disk.rename(&other, installed)?;
+            true
+        }
+        // What is installed is the version kept, though nothing beside it could say so.
+        None => false,
+    };
+    for path in &candidates[1..] {
+        if disk.exists(path) {
+            let_go(disk, path);
+        }
     }
-    let failed = sibling(&replacement.installed, "failed", "sweep");
-    let _ = disk.remove(&failed);
-    disk.rename(&replacement.installed, &failed)?;
-    if let Err(error) = disk.rename(&replacement.set_aside, &replacement.installed) {
-        let _ = disk.rename(&failed, &replacement.installed);
-        return Err(error);
+    Ok(moved)
+}
+
+/// Whether the candidates of a replacement are app bundles rather than files.
+fn is_bundle(disk: &dyn ApplyFs, candidates: &[PathBuf]) -> bool {
+    candidates
+        .iter()
+        .any(|path| disk.exists(&path.join("Contents")))
+}
+
+/// Which version each candidate of a file's replacement holds — installed, staged, set aside, failed — by the steps
+/// that put them there: what is staged is the new version and what is set aside the old, either way; what is installed
+/// is the old while it is the very file linked aside, or while nothing was set aside and the old is kept, and the new
+/// otherwise; and what a rollback set aside as failed is the new.
+fn file_versions(
+    disk: &dyn ApplyFs,
+    replacement: &JournalReplacement,
+    keep: Keep,
+) -> Vec<Option<Keep>> {
+    let set_aside = disk.exists(&replacement.set_aside);
+    let installed = disk.exists(&replacement.installed).then(|| {
+        if set_aside {
+            if disk.same_file(&replacement.installed, &replacement.set_aside) {
+                Keep::Old
+            } else {
+                Keep::New
+            }
+        } else {
+            // Nothing set aside: either the swap never set it aside, or it was let go once committed.
+            keep
+        }
+    });
+    vec![
+        installed,
+        disk.exists(&replacement.staged).then_some(Keep::New),
+        set_aside.then_some(Keep::Old),
+        disk.exists(&failed_beside(replacement))
+            .then_some(Keep::New),
+    ]
+}
+
+/// Removes `path`, or, where Windows still runs it, leaves it for the startup sweep of set-aside files.
+fn let_go(disk: &dyn ApplyFs, path: &Path) {
+    if let Err(error) = disk.remove(path) {
+        tracing::info!(
+            "left {} for a later start to remove: {error}",
+            path.display()
+        );
     }
-    // Windows may still hold what failed, for a later start's sweep of what an update set aside.
-    let _ = disk.remove(&failed);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -268,6 +414,13 @@ mod tests {
     }
 
     fn journal(left: &Left, phase: ApplyPhase, db_backup_path: Option<PathBuf>) {
+        let new_server = match phase {
+            ApplyPhase::RollingBack => NewServer::EndedUnready,
+            ApplyPhase::Starting | ApplyPhase::Committing | ApplyPhase::Relaunching => {
+                NewServer::Started
+            }
+            _ => NewServer::NotStarted,
+        };
         let mut journal = Journal::new(
             &left.updates,
             ApplyJournal {
@@ -278,6 +431,8 @@ mod tests {
                 started_at: SessionTimestamp(1),
                 replacements: vec![left.replacement.clone()],
                 db_backup_path,
+                target_identity: None,
+                new_server,
             },
         );
         journal.enter(phase);
