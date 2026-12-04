@@ -59,6 +59,8 @@ mod state_loss;
 mod stop_finality;
 #[path = "server_integration/unreachable_remote.rs"]
 mod unreachable_remote;
+#[path = "server_integration/updates.rs"]
+mod updates;
 #[path = "server_integration/usage_metrics.rs"]
 mod usage_metrics;
 

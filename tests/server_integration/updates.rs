@@ -1,0 +1,1333 @@
+//! A Server's updater against a release server of the tests' own on loopback (ADR-0098, ADR-0099): what it asks of
+//! where releases are published, what it verifies before it reads or stages anything, what it keeps, how it follows
+//! `updates.mode`, and every route its Clients ask it through.
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    extract::{Path as AxumPath, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use eventsource_stream::Eventsource;
+use futures_util::StreamExt;
+use serde_json::json;
+use shaman::{
+    protocol::{
+        RuntimeDescriptor, SettingMutation, UpdateMode,
+        update::{
+            ApplyUpdateResponse, ExternalManager, InstallKind, ManualReason, ReleaseNotesResponse,
+            UPDATE_STATUS_EVENT, UpdateEligibility, UpdateFailurePhase, UpdateSnapshot,
+            UpdateState,
+        },
+    },
+    updater::{
+        ApplyLauncher, InstallTarget, PayloadChecks, ReleaseSource, SmokeCheck, TARGET_TRIPLE,
+        UpdaterAccess, UpdaterTimings,
+    },
+};
+use shaman_release_manifest::{
+    ArchiveKind, Artifact, Artifacts, FileRef, Manifest, RelativeFilename, ReleaseNoteEntry,
+    ReleaseNotes, Sha256, SignatureEnvelope, SigningKey, Version, to_document,
+};
+use tokio::time::{Instant, sleep, timeout};
+
+use super::{ServerConfig, ServerTimings, server};
+use crate::support::{PROGRESS_DEADLINE, loopback_client};
+
+/// The version every test's Server runs as.
+const RUNNING: &str = "0.1.0";
+
+// ── The release server ──────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Served {
+    /// The tag `HEAD /releases/latest` redirects to, if any.
+    latest: Option<String>,
+    /// What `HEAD /releases/latest` answers with instead of a redirect, where set.
+    latest_status: Option<StatusCode>,
+    /// Each asset, by `<tag>/<filename>`.
+    assets: HashMap<String, Vec<u8>>,
+    /// An asset sent half and then never finished, by `<tag>/<filename>`.
+    stalled: Option<String>,
+    /// Every request, as `METHOD /path`.
+    asked: Vec<String>,
+}
+
+struct ReleaseServer {
+    base_url: String,
+    served: Arc<Mutex<Served>>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ReleaseServer {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the release server");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(Mutex::new(Served::default()));
+        let router = Router::new()
+            .route("/releases/latest", any(latest))
+            .route("/releases/download/{tag}/{file}", get(asset))
+            .with_state((served.clone(), base_url.clone()));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .ok();
+        });
+        Self {
+            base_url,
+            served,
+            _stop: stop,
+        }
+    }
+
+    fn source(&self, trusted: &[&SigningKey]) -> ReleaseSource {
+        ReleaseSource::served_at(
+            &self.base_url,
+            trusted.iter().map(|key| key.trusted_key()).collect(),
+        )
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.served.lock().unwrap().asked.clone()
+    }
+
+    fn downloads_of(&self, filename: &str) -> usize {
+        self.asked()
+            .iter()
+            .filter(|asked| asked.starts_with("GET ") && asked.ends_with(&format!("/{filename}")))
+            .count()
+    }
+
+    fn set(&self, change: impl FnOnce(&mut Served)) {
+        change(&mut self.served.lock().unwrap());
+    }
+
+    /// Publishes `release` and makes it the latest.
+    fn publish(&self, release: &Release) {
+        self.set(|served| {
+            served.latest = Some(release.tag.clone());
+            for (name, bytes) in &release.files {
+                served
+                    .assets
+                    .insert(format!("{}/{name}", release.tag), bytes.clone());
+            }
+        });
+    }
+}
+
+type ServedState = (Arc<Mutex<Served>>, String);
+
+async fn latest(State((served, base)): State<ServedState>, method: Method) -> Response {
+    let mut served = served.lock().unwrap();
+    served.asked.push(format!("{method} /releases/latest"));
+    if let Some(status) = served.latest_status {
+        return status.into_response();
+    }
+    match &served.latest {
+        Some(tag) => (
+            StatusCode::FOUND,
+            [(header::LOCATION, format!("{base}/releases/tag/{tag}"))],
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn asset(
+    State((served, _)): State<ServedState>,
+    AxumPath((tag, file)): AxumPath<(String, String)>,
+) -> Response {
+    let mut served = served.lock().unwrap();
+    let key = format!("{tag}/{file}");
+    served
+        .asked
+        .push(format!("GET /releases/download/{tag}/{file}"));
+    let Some(bytes) = served.assets.get(&key).cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if served.stalled.as_deref() == Some(key.as_str()) {
+        let half = bytes[..bytes.len() / 2].to_vec();
+        let body =
+            futures_util::stream::once(
+                async move { Ok::<_, std::io::Error>(bytes::Bytes::from(half)) },
+            )
+            .chain(futures_util::stream::pending());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, bytes.len().into());
+        return (headers, Body::from_stream(body)).into_response();
+    }
+    bytes.into_response()
+}
+
+// ── Releases ────────────────────────────────────────────────────────────────
+
+/// A release as published: its tag, and every asset by filename.
+struct Release {
+    tag: String,
+    archive: String,
+    files: HashMap<String, Vec<u8>>,
+}
+
+/// What a release is made of, before it is signed.
+struct ReleaseShape {
+    version: Version,
+    archive_bytes: Vec<u8>,
+    notes: Vec<Version>,
+    minimum_updater_version: Option<Version>,
+    /// Whether the manifest names an archive for this target.
+    for_this_target: bool,
+}
+
+impl ReleaseShape {
+    fn new(version: &str) -> Self {
+        Self {
+            version: version.parse().unwrap(),
+            archive_bytes: bare_archive(b"a stand-in shaman"),
+            notes: vec![version.parse().unwrap()],
+            minimum_updater_version: None,
+            for_this_target: true,
+        }
+    }
+
+    fn with_notes(mut self, versions: &[&str]) -> Self {
+        self.notes = versions.iter().map(|v| v.parse().unwrap()).collect();
+        self
+    }
+
+    /// Signed by every key in `keys`.
+    fn signed_by(self, keys: &[&SigningKey]) -> Release {
+        let tag = self.version.tag();
+        let archive = format!("shaman-{tag}-{TARGET_TRIPLE}.tar.gz");
+        let notes = to_document(&ReleaseNotes {
+            schema_version: 1,
+            product: "shaman".to_owned(),
+            track: "stable".to_owned(),
+            releases: self
+                .notes
+                .iter()
+                .map(|version| ReleaseNoteEntry {
+                    version: *version,
+                    tag: version.tag(),
+                    published_at: "2026-12-04T15:00:00Z".to_owned(),
+                    markdown: format!("### Features\n- what {version} brought"),
+                })
+                .collect(),
+        });
+        let pin = |filename: &str, bytes: &[u8]| FileRef {
+            filename: RelativeFilename::new(filename).unwrap(),
+            sha256: Sha256::of(bytes),
+            size: bytes.len() as u64,
+        };
+        let mut artifacts = Artifacts::default();
+        let triple = if self.for_this_target {
+            TARGET_TRIPLE.to_owned()
+        } else {
+            "riscv64-unknown-none".to_owned()
+        };
+        artifacts.bare.insert(
+            triple,
+            Artifact {
+                file: pin(&archive, &self.archive_bytes),
+                archive: ArchiveKind::TarGz,
+            },
+        );
+        let manifest = to_document(&Manifest {
+            schema_version: 1,
+            product: "shaman".to_owned(),
+            track: "stable".to_owned(),
+            version: self.version,
+            tag: tag.clone(),
+            published_at: "2026-12-04T15:00:00Z".to_owned(),
+            minimum_updater_version: self.minimum_updater_version,
+            release_url: shaman_release_manifest::release_url(&tag),
+            release_notes: pin("release-notes.json", &notes),
+            artifacts,
+        });
+        let signatures = to_document(&SignatureEnvelope {
+            schema_version: 1,
+            signatures: keys.iter().map(|key| key.sign(&manifest)).collect(),
+        });
+        let mut files = HashMap::new();
+        files.insert("manifest.json".to_owned(), manifest);
+        files.insert("manifest.json.sig".to_owned(), signatures);
+        files.insert("release-notes.json".to_owned(), notes);
+        files.insert(archive.clone(), self.archive_bytes);
+        Release {
+            tag,
+            archive,
+            files,
+        }
+    }
+}
+
+/// A `.tar.gz` holding `shaman` in a folder named for a release, as `build.yml` packages one.
+fn bare_archive(shaman: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let encoder = flate2::write::GzEncoder::new(&mut bytes, flate2::Compression::none());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(shaman.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        let name = format!("shaman-stem/shaman{}", std::env::consts::EXE_SUFFIX);
+        builder.append_data(&mut header, name, shaman).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    bytes
+}
+
+/// A fresh signing key.
+fn signing_key() -> SigningKey {
+    SigningKey::generate().unwrap().0
+}
+
+// ── The Server ──────────────────────────────────────────────────────────────
+
+/// Timings at a test's scale, checking first only after `initial`.
+fn timings(initial: Duration) -> UpdaterTimings {
+    UpdaterTimings {
+        initial_check: initial,
+        poll_interval: Duration::from_secs(60 * 60),
+        backoff_initial: Duration::from_millis(100),
+        backoff_max: Duration::from_millis(400),
+        progress_interval: Duration::from_millis(5),
+        apply_watchdog: Duration::from_secs(60 * 60),
+        request_timeout: Duration::from_secs(10),
+    }
+}
+
+/// What a test's Server is handed: `releases`' source trusted by `trusted`, an eligible bare install in `install`,
+/// and a smoke check that passes, checking first only after an hour unless the test says otherwise.
+fn access(releases: &ReleaseServer, trusted: &[&SigningKey], install: &Path) -> UpdaterAccess {
+    UpdaterAccess::following(releases.source(trusted))
+        .with_running_version(RUNNING.parse().unwrap())
+        .with_install(InstallTarget {
+            kind: InstallKind::Bare,
+            path: install.join(format!("shaman{}", std::env::consts::EXE_SUFFIX)),
+            eligibility: UpdateEligibility::Eligible,
+        })
+        .with_checks(PayloadChecks {
+            code_signature: None,
+            smoke: SmokeCheck::Posed(Ok(())),
+        })
+        .with_timings(timings(Duration::from_secs(60 * 60)))
+}
+
+struct Running {
+    server: shaman::server::RunningServer,
+    descriptor: RuntimeDescriptor,
+    /// The Server's own data directory, its Channel's beneath the tests'.
+    data: PathBuf,
+}
+
+struct Dirs {
+    state: tempfile::TempDir,
+    data: tempfile::TempDir,
+    config: tempfile::TempDir,
+    install: tempfile::TempDir,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        Self {
+            state: tempfile::tempdir().unwrap(),
+            data: tempfile::tempdir().unwrap(),
+            config: tempfile::tempdir().unwrap(),
+            install: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn config(&self, channel: &str) -> ServerConfig {
+        ServerConfig::new(self.state.path(), channel)
+            .expect("configure server")
+            .with_data_dir(self.data.path())
+            .with_config_dir(self.config.path())
+    }
+}
+
+async fn spawn_in(dirs: &Dirs, channel: &str, access: UpdaterAccess) -> Running {
+    let config = dirs.config(channel);
+    let data = config.data_dir().to_owned();
+    let timings = ServerTimings {
+        updates: access,
+        ..ServerTimings::default()
+    };
+    let server = server::spawn_with_timings(config, timings)
+        .await
+        .expect("spawn server");
+    let descriptor = server.descriptor().clone();
+    Running {
+        server,
+        descriptor,
+        data,
+    }
+}
+
+impl Running {
+    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
+        let response = self.request(Method::GET, path, None).await;
+        assert!(
+            response.status().is_success(),
+            "GET {path}: {}",
+            response.status()
+        );
+        response.json().await.expect("decode the answer")
+    }
+
+    async fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: serde_json::Value) -> T {
+        let response = self.request(Method::POST, path, Some(body)).await;
+        assert!(
+            response.status().is_success(),
+            "POST {path}: {}",
+            response.status()
+        );
+        response.json().await.expect("decode the answer")
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> reqwest::Response {
+        let request = loopback_client()
+            .request(method, format!("{}{path}", self.descriptor.base_url))
+            .bearer_auth(&self.descriptor.token);
+        let request = match body {
+            Some(body) => request.json(&body),
+            None => request,
+        };
+        request.send().await.expect("send the request")
+    }
+
+    async fn update(&self) -> UpdateSnapshot {
+        self.get("/v1/update").await
+    }
+
+    async fn check(&self) -> UpdateSnapshot {
+        self.post("/v1/update/check", json!(null)).await
+    }
+
+    async fn set_mode(&self, mode: UpdateMode) {
+        let _: serde_json::Value = self
+            .post(
+                "/v1/settings",
+                serde_json::to_value(SettingMutation::UpdatesMode { value: Some(mode) }).unwrap(),
+            )
+            .await;
+    }
+
+    /// The updater's standing, once `holds` says it has come to it.
+    async fn until(&self, what: &str, holds: impl Fn(&UpdateSnapshot) -> bool) -> UpdateSnapshot {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        loop {
+            let snapshot = self.update().await;
+            if holds(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the updater never came to {what}: {snapshot:#?}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn stop(self) {
+        self.server.shutdown().await.expect("stop the server");
+    }
+}
+
+fn is_ready(snapshot: &UpdateSnapshot) -> bool {
+    matches!(snapshot.state, UpdateState::Ready { .. })
+}
+
+fn is_available(snapshot: &UpdateSnapshot) -> bool {
+    matches!(snapshot.state, UpdateState::Available { .. })
+}
+
+// ── Discovery and verification ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_build_that_follows_no_release_asks_nothing_and_stages_nothing() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    for eligibility in [
+        UpdateEligibility::DevBuild,
+        UpdateEligibility::NonLastingPath,
+    ] {
+        let posed = access(&releases, &[&key], dirs.install.path()).with_install(InstallTarget {
+            kind: InstallKind::Bare,
+            path: dirs.install.path().join("shaman"),
+            eligibility: eligibility.clone(),
+        });
+        let running = spawn_in(
+            &dirs,
+            "updates-follows-none",
+            posed.with_timings(timings(Duration::ZERO)),
+        )
+        .await;
+        let checked = running.check().await;
+        assert_eq!(checked.eligibility, eligibility);
+        assert!(
+            matches!(checked.state, UpdateState::Idle { .. }),
+            "{checked:?}"
+        );
+        let staged = running
+            .request(Method::POST, "/v1/update/stage", None)
+            .await;
+        assert_eq!(staged.status(), StatusCode::CONFLICT);
+        running.stop().await;
+    }
+    let dev = spawn_in(&dirs, "updates-dev-build", UpdaterAccess::dev_build()).await;
+    assert_eq!(dev.check().await.eligibility, UpdateEligibility::DevBuild);
+    let data = dev.data.clone();
+    dev.stop().await;
+    assert_eq!(
+        releases.asked(),
+        Vec::<String>::new(),
+        "nothing was asked of the network"
+    );
+    for channel in ["updates-follows-none", "updates-dev-build"] {
+        assert!(
+            !data.with_file_name(channel).join("updates").exists(),
+            "a build that checks nothing keeps nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_up_to_date_check_downloads_nothing() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new(RUNNING).signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-up-to-date",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let checked = running.check().await;
+    assert!(
+        matches!(checked.state, UpdateState::UpToDate { .. }),
+        "{checked:?}"
+    );
+    assert_eq!(releases.asked(), ["HEAD /releases/latest"]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_newer_release_is_found_verified_and_staged_in_the_background_under_auto() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_timings(timings(Duration::from_millis(10)));
+    let running = spawn_in(&dirs, "updates-auto-stages", posed).await;
+    let ready = running.until("a staged update", is_ready).await;
+    let UpdateState::Ready {
+        release: summary,
+        checks,
+        ..
+    } = &ready.state
+    else {
+        unreachable!()
+    };
+    assert_eq!(summary.version, "0.2.0");
+    assert_eq!(summary.tag, "v0.2.0");
+    assert!(checks.manifest_signature && checks.archive_digest && checks.smoke_check);
+    assert_eq!(checks.code_signature, None);
+    assert_eq!(releases.downloads_of(&release.archive), 1);
+    assert_eq!(
+        releases.downloads_of("release-notes.json"),
+        0,
+        "notes wait until asked for"
+    );
+    let staged = running.data.join("updates/staged/0.2.0");
+    assert!(staged.join("manifest.json").is_file());
+    assert!(staged.join("manifest.json.sig").is_file());
+    assert!(staged.join(&release.archive).is_file());
+    assert!(
+        staged
+            .join("unpacked/shaman-stem")
+            .join(format!("shaman{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    );
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["staged"]["version"], "0.2.0");
+    running.stop().await;
+
+    // A restart finds the staged update ready again, verified anew from what was kept.
+    let posed = access(&releases, &[&key], dirs.install.path());
+    let restarted = spawn_in(&dirs, "updates-auto-stages", posed).await;
+    assert!(is_ready(&restarted.update().await));
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn a_manifest_no_trusted_key_signed_is_refused_before_anything_is_downloaded() {
+    let releases = ReleaseServer::start().await;
+    let (signer, trusted) = (signing_key(), signing_key());
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&signer]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-untrusted",
+        access(&releases, &[&trusted], dirs.install.path()),
+    )
+    .await;
+    let checked = running.check().await;
+    let UpdateState::Failed {
+        phase,
+        user_initiated,
+        retry_at,
+        ..
+    } = &checked.state
+    else {
+        panic!("expected a failure: {checked:?}");
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Verify);
+    assert!(*user_initiated);
+    assert!(retry_at.is_some());
+    assert_eq!(releases.downloads_of(&release.archive), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_release_dual_signed_across_a_rotation_verifies_by_either_trusted_key() {
+    let releases = ReleaseServer::start().await;
+    let (retired, current) = (signing_key(), signing_key());
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&retired, &current]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-rotation",
+        access(&releases, &[&current], dirs.install.path()),
+    )
+    .await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    assert!(is_available(&running.check().await));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_tampered_archive_fails_verification_and_is_never_tried_again_unasked() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    releases.set(|served| {
+        let archive = served
+            .assets
+            .get_mut(&format!("v0.2.0/{}", release.archive))
+            .unwrap();
+        let last = archive.len() - 1;
+        archive[last] ^= 0xff;
+    });
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-tampered",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.check().await;
+    let failed = running
+        .until("a failure", |snapshot| {
+            matches!(snapshot.state, UpdateState::Failed { .. })
+        })
+        .await;
+    let UpdateState::Failed {
+        phase,
+        retry_at,
+        user_initiated,
+        ..
+    } = &failed.state
+    else {
+        unreachable!()
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Verify);
+    assert_eq!(
+        *retry_at, None,
+        "a refused release is never retried of the Server's own accord"
+    );
+    assert!(
+        !user_initiated,
+        "the stage was the Server's own, chained from the check"
+    );
+    assert!(
+        !running.data.join("updates/staged/0.2.0").exists(),
+        "nothing of it is kept"
+    );
+    // Checked again, it is found, and left: it failed as no release should.
+    let checked = running.check().await;
+    assert!(is_available(&checked), "{checked:?}");
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(releases.downloads_of(&release.archive), 1);
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["failed_version"], "0.2.0");
+    // A newer release lets it go.
+    releases.publish(&ReleaseShape::new("0.2.1").signed_by(&[&key]));
+    running.check().await;
+    running.until("the newer release staged", is_ready).await;
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["failed_version"], serde_json::Value::Null);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_smoke_check_that_fails_keeps_nothing_staged() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path()).with_checks(PayloadChecks {
+        code_signature: None,
+        smoke: SmokeCheck::Posed(Err("it would not run".to_owned())),
+    });
+    let running = spawn_in(&dirs, "updates-smoke-fails", posed).await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.check().await;
+    let staged = running
+        .post::<UpdateSnapshot>("/v1/update/stage", json!(null))
+        .await;
+    let UpdateState::Failed {
+        phase,
+        message,
+        user_initiated,
+        ..
+    } = &staged.state
+    else {
+        panic!("expected a failure: {staged:?}");
+    };
+    assert_eq!(*phase, UpdateFailurePhase::SmokeCheck);
+    assert_eq!(message, "it would not run");
+    assert!(*user_initiated);
+    assert!(!running.data.join("updates/staged/0.2.0").exists());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn the_real_smoke_check_runs_the_new_shaman_and_holds_it_to_the_release() {
+    let shaman = Path::new(env!("CARGO_BIN_EXE_shaman"));
+    let ours: Version = env!("CARGO_PKG_VERSION").parse().unwrap();
+    shaman::updater::smoke_check(shaman, ours)
+        .await
+        .expect("the built shaman names its own version");
+    let other = Version::new(ours.major, ours.minor, ours.patch + 1);
+    let refused = shaman::updater::smoke_check(shaman, other).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|message| message.contains(&ours.to_string())),
+        "a binary naming another version than its release is refused: {refused:?}"
+    );
+    let missing = shaman::updater::smoke_check(Path::new("/nonexistent/shaman"), ours).await;
+    assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn an_install_it_cannot_update_is_told_how_to_and_never_downloads() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path()).with_install(InstallTarget {
+        kind: InstallKind::Bare,
+        path: PathBuf::from("/opt/homebrew/Cellar/shaman/0.1.0/bin/shaman"),
+        eligibility: UpdateEligibility::ExternallyManaged {
+            manager: ExternalManager::Homebrew,
+        },
+    });
+    let running = spawn_in(
+        &dirs,
+        "updates-managed",
+        posed.with_timings(timings(Duration::from_millis(10))),
+    )
+    .await;
+    let available = running.until("the release found", is_available).await;
+    let UpdateState::Available {
+        manual_only: Some(guidance),
+        ..
+    } = &available.state
+    else {
+        panic!("expected manual guidance: {available:?}");
+    };
+    assert_eq!(guidance.reason, ManualReason::ExternallyManaged);
+    assert!(guidance.message.contains("Homebrew"));
+    let staged = running
+        .request(Method::POST, "/v1/update/stage", None)
+        .await;
+    assert_eq!(staged.status(), StatusCode::CONFLICT);
+    let notes: ReleaseNotesResponse = running.get("/v1/update/release-notes").await;
+    assert_eq!(
+        notes.entries.len(),
+        1,
+        "its reader still reads what the release brings"
+    );
+    assert_eq!(releases.downloads_of(&release.archive), 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_release_needing_a_newer_updater_or_missing_this_target_is_installed_by_hand() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let mut too_new = ReleaseShape::new("0.2.0");
+    too_new.minimum_updater_version = Some("0.1.5".parse().unwrap());
+    releases.publish(&too_new.signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-manual",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let checked = running.check().await;
+    let UpdateState::Available {
+        manual_only: Some(guidance),
+        ..
+    } = &checked.state
+    else {
+        panic!("expected manual guidance: {checked:?}");
+    };
+    assert_eq!(guidance.reason, ManualReason::UpdaterTooOld);
+    assert!(guidance.suggested_command.is_some());
+
+    let mut elsewhere = ReleaseShape::new("0.2.1");
+    elsewhere.for_this_target = false;
+    releases.publish(&elsewhere.signed_by(&[&key]));
+    let checked = running.check().await;
+    let UpdateState::Available {
+        manual_only: Some(guidance),
+        ..
+    } = &checked.state
+    else {
+        panic!("expected manual guidance: {checked:?}");
+    };
+    assert_eq!(guidance.reason, ManualReason::TargetMissing);
+    running.stop().await;
+}
+
+// ── Release notes ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn release_notes_cover_the_releases_between_and_a_tampered_copy_fails_alone() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.1")
+        .with_notes(&["0.2.1", "0.2.0", "0.1.1", "0.1.0", "0.0.9"])
+        .signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-notes",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    let missing = running
+        .request(Method::GET, "/v1/update/release-notes", None)
+        .await;
+    assert_eq!(
+        missing.status(),
+        StatusCode::CONFLICT,
+        "nothing found has no notes"
+    );
+    running.check().await;
+    let notes: ReleaseNotesResponse = running.get("/v1/update/release-notes").await;
+    let versions: Vec<_> = notes
+        .entries
+        .iter()
+        .map(|entry| entry.version.as_str())
+        .collect();
+    assert_eq!(versions, ["0.2.1", "0.2.0", "0.1.1"]);
+    assert!(!notes.truncated);
+    assert_eq!(
+        notes.compare_url,
+        "https://github.com/jake-tucker/shaman/compare/v0.1.0...v0.2.1"
+    );
+    assert_eq!(
+        notes.release_url,
+        "https://github.com/jake-tucker/shaman/releases/tag/v0.2.1"
+    );
+
+    releases.set(|served| {
+        served.assets.insert(
+            "v0.2.1/release-notes.json".to_owned(),
+            b"{\"tampered\":true}".to_vec(),
+        );
+    });
+    let restarted = {
+        running.stop().await;
+        spawn_in(
+            &dirs,
+            "updates-notes",
+            access(&releases, &[&key], dirs.install.path()),
+        )
+        .await
+    };
+    restarted.set_mode(UpdateMode::CheckOnly).await;
+    restarted.check().await;
+    let tampered = restarted
+        .request(Method::GET, "/v1/update/release-notes", None)
+        .await;
+    assert_eq!(tampered.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        is_available(&restarted.update().await),
+        "notes that fail their digest fail alone"
+    );
+    restarted.stop().await;
+}
+
+// ── Cadence, backoff and `updates.mode` ─────────────────────────────────────
+
+#[tokio::test]
+async fn failed_checks_back_off_quietly_and_a_check_asked_for_starts_over() {
+    let releases = ReleaseServer::start().await;
+    releases.set(|served| served.latest_status = Some(StatusCode::SERVICE_UNAVAILABLE));
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_timings(timings(Duration::from_millis(10)));
+    let running = spawn_in(&dirs, "updates-backoff", posed).await;
+    let failed = running
+        .until("a failed check", |snapshot| {
+            matches!(snapshot.state, UpdateState::Failed { .. })
+        })
+        .await;
+    let UpdateState::Failed {
+        phase,
+        user_initiated,
+        retry_at,
+        ..
+    } = &failed.state
+    else {
+        unreachable!()
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Check);
+    assert!(!user_initiated, "a background failure is kept quiet");
+    assert!(retry_at.is_some());
+    // The backoff doubles, 100 ms then 200 ms then capped at 400 ms: three more checks take at least 700 ms.
+    let started = Instant::now();
+    while releases.asked().len() < 4 {
+        assert!(started.elapsed() < PROGRESS_DEADLINE, "the checks went on");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "checks backed off, came after {:?}",
+        started.elapsed()
+    );
+    let asked = running.check().await;
+    let UpdateState::Failed { user_initiated, .. } = &asked.state else {
+        panic!("expected a failure: {asked:?}");
+    };
+    assert!(*user_initiated, "a check asked for fails out loud");
+    releases.set(|served| {
+        served.latest_status = None;
+        served.latest = Some(format!("v{RUNNING}"));
+    });
+    assert!(matches!(
+        running.check().await.state,
+        UpdateState::UpToDate { .. }
+    ));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn turning_updates_off_and_back_on_is_followed_at_once() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    // Off before the Server starts: pinned in its Config Document.
+    let config = dirs.config("updates-mode");
+    let data = config.data_dir().to_owned();
+    std::fs::write(
+        dirs.config.path().join("shaman.jsonc"),
+        r#"{ "updates": { "mode": "off" } }"#,
+    )
+    .unwrap();
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_timings(timings(Duration::from_millis(10)));
+    let server = server::spawn_with_timings(
+        config,
+        ServerTimings {
+            updates: posed,
+            ..ServerTimings::default()
+        },
+    )
+    .await
+    .expect("spawn server");
+    let running = Running {
+        descriptor: server.descriptor().clone(),
+        server,
+        data,
+    };
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        releases.asked(),
+        Vec::<String>::new(),
+        "off checks nothing in the background"
+    );
+
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.until("the release found", is_available).await;
+    assert_eq!(releases.downloads_of(&release.archive), 0);
+
+    running.set_mode(UpdateMode::Auto).await;
+    running.until("the release staged", is_ready).await;
+
+    running.set_mode(UpdateMode::Off).await;
+    assert!(
+        is_ready(&running.update().await),
+        "an update already staged stands"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn turning_auto_to_check_only_stops_a_download_under_way() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    releases.set(|served| served.stalled = Some(format!("v0.2.0/{}", release.archive)));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-cancel",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.check().await;
+    running
+        .until("the download under way", |snapshot| {
+            matches!(snapshot.state, UpdateState::Downloading { bytes_downloaded, .. } if bytes_downloaded > 0)
+        })
+        .await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.until("the download stopped", is_available).await;
+    running.stop().await;
+}
+
+// ── The routes ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_snooze_is_kept_until_a_newer_release_lets_it_go() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-snooze",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.check().await;
+    let snoozed: UpdateSnapshot = running
+        .post("/v1/update/snooze", json!({ "version": "0.2.0" }))
+        .await;
+    assert_eq!(snoozed.snoozed_version.as_deref(), Some("0.2.0"));
+    let refused = running
+        .request(
+            Method::POST,
+            "/v1/update/snooze",
+            Some(json!({ "version": "nonsense" })),
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    running.stop().await;
+
+    let restarted = spawn_in(
+        &dirs,
+        "updates-snooze",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    assert_eq!(
+        restarted.update().await.snoozed_version.as_deref(),
+        Some("0.2.0")
+    );
+    restarted.set_mode(UpdateMode::CheckOnly).await;
+    releases.publish(&ReleaseShape::new("0.2.1").signed_by(&[&key]));
+    assert_eq!(restarted.check().await.snoozed_version, None);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn applying_hands_the_staged_update_over_once() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let launched: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::default();
+    let recording = launched.clone();
+    let mut posed = access(&releases, &[&key], dirs.install.path()).with_launcher(
+        ApplyLauncher::Posed(Arc::new(move |helper: &Path, handoff: &Path| {
+            recording
+                .lock()
+                .unwrap()
+                .push((helper.to_owned(), handoff.to_owned()));
+            Ok(())
+        })),
+    );
+    posed.timings.apply_watchdog = Duration::from_millis(200);
+    let running = spawn_in(&dirs, "updates-apply", posed).await;
+    let refused = running
+        .request(Method::POST, "/v1/update/apply", Some(json!({})))
+        .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT, "nothing is staged");
+    running.check().await;
+    running.until("a staged update", is_ready).await;
+
+    let mut events = running.open_events().await;
+    let applied: ApplyUpdateResponse = running
+        .post("/v1/update/apply", json!({ "caller_spawn": false }))
+        .await;
+    assert_eq!(applied.target_version, "0.2.0");
+    assert_eq!(applied.handoff_path, None);
+    assert_eq!(applied.helper_exe, None);
+    let applying = next_update_status(&mut events).await;
+    assert_eq!(
+        applying.state,
+        UpdateState::Applying {
+            target_version: "0.2.0".to_owned()
+        }
+    );
+    let again = running
+        .request(Method::POST, "/v1/update/apply", Some(json!({})))
+        .await;
+    assert_eq!(again.status(), StatusCode::CONFLICT, "one apply at a time");
+    let launched_once = launched.lock().unwrap().clone();
+    assert_eq!(launched_once.len(), 1);
+    let handoff: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&launched_once[0].1).unwrap()).unwrap();
+    assert_eq!(handoff["target_version"], "0.2.0");
+    assert_eq!(handoff["from_version"], RUNNING);
+    assert_eq!(handoff["channel"], "updates-apply");
+
+    // The helper never stopped the Server, so the apply is held to have failed and the update stands staged.
+    let failed = running
+        .until("the apply given up", |snapshot| {
+            matches!(
+                snapshot.state,
+                UpdateState::Failed {
+                    phase: UpdateFailurePhase::Apply,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(matches!(
+        failed.state,
+        UpdateState::Failed {
+            user_initiated: true,
+            ..
+        }
+    ));
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_client_spawning_the_helper_itself_is_told_where_it_is() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let posed =
+        access(&releases, &[&key], dirs.install.path()).with_launcher(ApplyLauncher::Posed(
+            Arc::new(|_: &Path, _: &Path| panic!("a Client spawning the helper itself spawns it")),
+        ));
+    let running = spawn_in(&dirs, "updates-caller-spawn", posed).await;
+    running.check().await;
+    running.until("a staged update", is_ready).await;
+    let applied: ApplyUpdateResponse = running
+        .post(
+            "/v1/update/apply",
+            json!({ "caller_spawn": true, "gui_env": { "DISPLAY": ":0" } }),
+        )
+        .await;
+    let handoff = applied
+        .handoff_path
+        .expect("a handoff to spawn the helper with");
+    assert!(applied.helper_exe.is_some());
+    let handoff: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(handoff).unwrap()).unwrap();
+    assert_eq!(handoff["gui_env"]["DISPLAY"], ":0");
+    assert_eq!(handoff["caller_spawn"], true);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_rollback_notice_is_given_to_one_client_run_once() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let notice = uuid::Uuid::new_v4();
+    let updates = dirs.config("updates-rollback").data_dir().join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(
+        updates.join("state.json"),
+        serde_json::to_vec(&json!({
+            "failed_version": "0.2.0",
+            "failed_reason": "the new server never answered",
+            "pending_rollback_notice": {
+                "id": notice,
+                "attempted_version": "0.2.0",
+                "restored_version": RUNNING,
+                "reason": "the new server never answered",
+                "log_path": "/state/update.log"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let running = spawn_in(
+        &dirs,
+        "updates-rollback",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let pending = running.update().await;
+    assert_eq!(
+        pending.rollback_notice.as_ref().map(|notice| notice.id),
+        Some(notice)
+    );
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let claim = |claimant: uuid::Uuid| {
+        let running = &running;
+        async move {
+            let claimed: serde_json::Value = running
+                .post(
+                    "/v1/update/rollback-notice/claim",
+                    json!({ "notice": notice, "claimant": claimant }),
+                )
+                .await;
+            claimed["claimed"].as_bool().unwrap()
+        }
+    };
+    assert!(claim(first).await);
+    assert!(!claim(second).await, "another Client run is not given it");
+    assert!(
+        claim(first).await,
+        "the run given it, claiming again, is told it was"
+    );
+    assert_eq!(running.update().await.rollback_notice, None);
+    running.stop().await;
+    let restarted = spawn_in(
+        &dirs,
+        "updates-rollback",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    assert_eq!(
+        restarted.update().await.rollback_notice,
+        None,
+        "claimed once and for all"
+    );
+    restarted.stop().await;
+}
+
+// ── The event stream ────────────────────────────────────────────────────────
+
+type Events = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<
+                Item = Result<
+                    eventsource_stream::Event,
+                    eventsource_stream::EventStreamError<reqwest::Error>,
+                >,
+            > + Send,
+    >,
+>;
+
+impl Running {
+    async fn open_events(&self) -> Events {
+        let response = self.request(Method::GET, "/v1/events", None).await;
+        assert!(response.status().is_success());
+        Box::pin(response.bytes_stream().eventsource())
+    }
+}
+
+async fn next_update_status(events: &mut Events) -> UpdateSnapshot {
+    loop {
+        let event = timeout(PROGRESS_DEADLINE, events.next())
+            .await
+            .expect("an update_status event arrives")
+            .expect("the stream stays open")
+            .expect("the stream reads");
+        if event.event == UPDATE_STATUS_EVENT {
+            return serde_json::from_str(&event.data).expect("decode update_status");
+        }
+    }
+}
+
+#[tokio::test]
+async fn clients_hear_each_change_and_a_download_is_told_in_steps() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let mut large = ReleaseShape::new("0.2.0");
+    // Megabytes of incompressible-enough bytes, which arrive in many chunks.
+    let filler: Vec<u8> = (0..4 * 1024 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    large.archive_bytes = bare_archive(&filler);
+    let release = large.signed_by(&[&key]);
+    releases.publish(&release);
+    let dirs = Dirs::new();
+    let mut posed = access(&releases, &[&key], dirs.install.path());
+    posed.timings.progress_interval = Duration::from_secs(60 * 60);
+    let running = spawn_in(&dirs, "updates-events", posed).await;
+    let mut events = running.open_events().await;
+    running.check().await;
+    let mut downloading = 0;
+    loop {
+        let snapshot = next_update_status(&mut events).await;
+        match snapshot.state {
+            UpdateState::Downloading { .. } => downloading += 1,
+            UpdateState::Ready { .. } => break,
+            UpdateState::Failed { .. } => panic!("the stage failed: {snapshot:?}"),
+            _ => {}
+        }
+    }
+    assert!(downloading >= 1, "the download was told as it went");
+    assert!(
+        downloading <= 22,
+        "the download was told in twentieths, not chunk by chunk: {downloading} times"
+    );
+    running.stop().await;
+}

@@ -2376,6 +2376,9 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     let own_events = path == "/v1/events";
     // Only a Client's own Server is onboarded; a Remote's is its own affair.
     let onboarding = path == "/v1/onboarded";
+    // An update replaces this machine's Shaman alone: a Remote is never
+    // updated over a Pairing (ADR-0099).
+    let update_management = path == "/v1/update" || path.starts_with("/v1/update/");
     // Only a Client's own Server says where a Client with no directory of
     // its own opens; the Outlook is never turned toward a Remote then.
     let recent_workspace = path == "/v1/workspaces/recent";
@@ -2389,6 +2392,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || provider_management
         || own_events
         || onboarding
+        || update_management
         || recent_workspace
     {
         PeerRouteClass::Administration
@@ -4131,6 +4135,58 @@ mod tests {
         }
         assert!(
             !held.iter().any(|route| route.contains("/v1/providers")),
+            "{held:?}"
+        );
+    }
+
+    /// An update replaces this machine's Shaman alone: every route its API
+    /// serves beneath `/v1/update` is its administration, refused to a Peer
+    /// however it is spelled, and so none is on the Pairing wire (ADR-0099).
+    #[test]
+    fn every_update_route_the_server_serves_is_administration_off_the_pairing_wire() {
+        let held = schema_routes("api");
+        let updates: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| route.path == "/v1/update" || route.path.starts_with("/v1/update/"))
+            .collect();
+        for (method, path) in [
+            ("GET", "/v1/update"),
+            ("POST", "/v1/update/check"),
+            ("POST", "/v1/update/stage"),
+            ("GET", "/v1/update/release-notes"),
+            ("POST", "/v1/update/snooze"),
+            ("POST", "/v1/update/apply"),
+            ("POST", "/v1/update/rollback-notice/claim"),
+        ] {
+            assert!(
+                updates
+                    .iter()
+                    .any(|route| route.method == method && route.path == path),
+                "{method} {path} is served: {updates:?}"
+            );
+            let uri: axum::http::Uri = path.parse().unwrap();
+            assert!(
+                !a_peer_may_ask(&method.parse().unwrap(), &uri),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(updates.len(), 7, "{updates:?}");
+        for route in updates {
+            let (method, path) = asked(route);
+            assert!(
+                peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                "{method} {path}"
+            );
+            assert!(!held.contains(&route.named()), "{route:?}");
+        }
+        for spelled in ["/v1/%75pdate/apply", "/V1/UPDATE", "//v1/update/./check"] {
+            assert!(
+                !a_peer_may_ask(&Method::POST, &spelled.parse().unwrap()),
+                "{spelled}"
+            );
+        }
+        assert!(
+            !held.iter().any(|route| route.contains("/v1/update")),
             "{held:?}"
         );
     }

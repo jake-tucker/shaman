@@ -87,6 +87,7 @@ mod root_directories;
 mod root_discovery;
 mod serve;
 mod signals;
+mod updates;
 
 use operations::{
     AgentSelectionRefusal, AnswerRefusal, CloneRefusal, DescriptionRefusal, InterruptRefusal,
@@ -446,6 +447,10 @@ pub struct ServerTimings {
     /// downloads may take; injectable so a test stands a fixture server in
     /// for it at millisecond scale.
     pub acp_registry: crate::provider::AcpRegistryAccess,
+    /// Where updates come from, if anywhere, what is installed, and how often
+    /// the updater checks; injectable so a test stands a release server in
+    /// for GitHub's, poses its install, and checks at millisecond scale.
+    pub updates: crate::updater::UpdaterAccess,
 }
 
 impl Default for ServerTimings {
@@ -528,6 +533,7 @@ impl Default for ServerTimings {
             remote_subagent_retry_max: Duration::from_secs(60),
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
+            updates: crate::updater::UpdaterAccess::default(),
         }
     }
 }
@@ -1676,6 +1682,8 @@ struct AppState {
     /// The rates its Providers price their Models at today, from which
     /// Insights estimates what caching saved.
     cache_rates: crate::provider::HostedCacheRates,
+    /// The updater, the one live owner of update activity for the Channel.
+    updates: updates::UpdateService,
 }
 
 /// What every way of spawning a Server answers: a launch that, once polled,
@@ -2340,6 +2348,7 @@ async fn start(
     // reading a Subagent reads it from the same Session store, and a
     // Sidekick's act on a Session is the very operation a Client's request
     // performs.
+    let update_shutdown = provider_shutdown_rx.clone();
     let broker_routes = broker::router(
         broker_access,
         BrokerTools::new(
@@ -2358,6 +2367,19 @@ async fn start(
     );
     #[cfg(test)]
     let tested_operations = operations.clone();
+    let updates = updates::UpdateService::new(
+        timings.updates.clone(),
+        updates::UpdateContext {
+            data_dir: config.data_dir().to_owned(),
+            state_dir: config.state_dir().to_owned(),
+            channel: config.channel().to_owned(),
+            release_channel: config.channel() == shaman_managed_client::channel::Channel::RELEASE,
+            instance_id: descriptor.identity.instance_id,
+        },
+        settings.subscribe(),
+        update_shutdown,
+    );
+    updates.spawn();
     let state = AppState {
         preparations,
         orphan_checks,
@@ -2393,6 +2415,7 @@ async fn start(
         )),
         outlines_served: Arc::default(),
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
+        updates,
     };
     let outlines_served = state.outlines_served.clone();
     tokio::spawn(brokered::forget_gone_peers(
@@ -2675,7 +2698,10 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             remotes: state.serving.redeemer().clone(),
             identity: state.identity.standing(),
         },
-        state.onboarded.subscribe(),
+        StandingEvents {
+            onboarded: state.onboarded.subscribe(),
+            updates: state.updates.subscribe(),
+        },
         state.timings.sse_keepalive_interval,
     ))
     .into_response()
@@ -2692,6 +2718,14 @@ struct ServingEvents {
     remotes: crate::pairing::Redeemer,
     /// How this Server's identity key stands.
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
+}
+
+/// What the event stream tells a Client of how the Server itself stands.
+struct StandingEvents {
+    onboarded: watch::Receiver<bool>,
+    /// How its updater stands, told as it changes and never as the stream
+    /// opens: a Client reads it once from `GET /v1/update`.
+    updates: watch::Receiver<crate::protocol::update::UpdateSnapshot>,
 }
 
 struct EventStreamState {
@@ -2718,6 +2752,9 @@ struct EventStreamState {
     /// another.
     told_own_key: Option<String>,
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
+    /// How the updater stands, told as it changes and never as the stream
+    /// opens: a Client reads it once from `GET /v1/update`.
+    updates: watch::Receiver<crate::protocol::update::UpdateSnapshot>,
     keepalive: tokio::time::Interval,
     finished: bool,
 }
@@ -2798,7 +2835,10 @@ fn event_stream(
         remotes,
         mut identity,
     }: ServingEvents,
-    mut onboarded: watch::Receiver<bool>,
+    StandingEvents {
+        mut onboarded,
+        mut updates,
+    }: StandingEvents,
     keepalive_interval: Duration,
 ) -> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
     // Every connecting client receives the effective-settings snapshot before
@@ -2915,6 +2955,10 @@ fn event_stream(
         pushed_remotes,
         told_own_key,
         identity,
+        updates: {
+            updates.mark_unchanged();
+            updates
+        },
         keepalive: tokio::time::interval_at(
             Instant::now() + keepalive_interval,
             keepalive_interval,
@@ -3028,6 +3072,16 @@ fn event_stream(
                         return None;
                     }
                     let event = identity_standing_event(&state.identity.borrow_and_update());
+                    return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.updates.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let event = Event::default()
+                        .event(crate::protocol::update::UPDATE_STATUS_EVENT)
+                        .json_data(&*state.updates.borrow_and_update())
+                        .expect("how the updater stands always serializes");
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 _ = state.keepalive.tick() => return Some((
@@ -3793,6 +3847,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
                 .with_hydration(state),
         )
         .post("/v1/server/stop", stop_server)
+        .merge(updates::routes())
         .merge(relays::routes())
         .merge(identity::routes())
         .merge(providers::routes())
@@ -6582,6 +6637,7 @@ mod tests {
             crate::pairing::RedeemerTimings::default(),
         )
         .expect("a redeemer with no Remotes");
+        let updates = watch::channel(updates::dev_build_snapshot()).0;
         let first = event_stream(
             shutdown.subscribe(),
             settings.subscribe(),
@@ -6595,7 +6651,10 @@ mod tests {
                 remotes: remotes.clone(),
                 identity: identity.subscribe(),
             },
-            onboarded.subscribe(),
+            StandingEvents {
+                onboarded: onboarded.subscribe(),
+                updates: updates.subscribe(),
+            },
             Duration::from_secs(60),
         );
         let second = event_stream(
@@ -6611,7 +6670,10 @@ mod tests {
                 remotes: remotes.clone(),
                 identity: identity.subscribe(),
             },
-            onboarded.subscribe(),
+            StandingEvents {
+                onboarded: onboarded.subscribe(),
+                updates: updates.subscribe(),
+            },
             Duration::from_secs(60),
         );
         pin_mut!(first);
