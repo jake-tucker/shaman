@@ -5636,6 +5636,7 @@ dependencies = [
  "shaman-client-model",
  "shaman-client-runtime",
  "shaman-icons",
+ "shaman-macos-enclave",
  "shaman-managed-client",
  "shaman-pairing",
  "shaman-pairing-wire",
@@ -5772,6 +5773,14 @@ dependencies = [
  "serde_json",
  "shaman-protocol",
  "ttf-parser",
+]
+
+[[package]]
+name = "shaman-macos-enclave"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

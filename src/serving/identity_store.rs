@@ -28,6 +28,8 @@ use crate::runtime::IdentityStoreChoice;
 mod credential_manager_store;
 #[cfg(target_os = "macos")]
 mod login_keychain;
+#[cfg(target_os = "macos")]
+pub(crate) use login_keychain::login_keychain_unlocked;
 #[cfg(target_os = "linux")]
 mod secret_service_store;
 

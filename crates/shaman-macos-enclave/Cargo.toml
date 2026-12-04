@@ -1,0 +1,16 @@
+[package]
+name = "shaman-macos-enclave"
+# Never published.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# This Mac's Secure Enclave, as a Server keeps its identity key in it (ADR-0097): a small Swift library over CryptoKit,
+# which `build.rs` compiles on macOS alone, and a safe Rust face on it. Elsewhere the crate is empty, and builds without
+# Swift.
+
+[build-dependencies]
+serde_json = "1.0.143"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+ring = "0.17.14"

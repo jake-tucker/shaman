@@ -166,6 +166,16 @@ impl IdentityStore for LoginKeychain {
     }
 }
 
+/// Whether the user's login keychain is there and unlocked, as its status
+/// says, asking its user nothing: why not, where it is not. The Secure
+/// Enclave's store probes the keychain its keys' blobs are kept in by it.
+pub(crate) fn login_keychain_unlocked() -> Result<(), StoreUnavailable> {
+    match lock_of(&LoginKeychain::new().keychain()?)? {
+        Lock::Unlocked => Ok(()),
+        Lock::Locked => Err(anyhow!("it is locked").into()),
+    }
+}
+
 /// Whether a keychain is unlocked, as its status says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lock {
