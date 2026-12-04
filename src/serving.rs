@@ -3956,6 +3956,42 @@ mod tests {
         );
     }
 
+    /// Which key a Server proves itself by is for its own machine alone to
+    /// say: every route its API serves beneath `/v1/server/identity` is its
+    /// administration, refused to a Peer, and so none is on the Pairing wire
+    /// (ADR-0096).
+    #[test]
+    fn every_identity_route_the_server_serves_is_administration_off_the_pairing_wire() {
+        let held = schema_routes("api");
+        let identity: Vec<_> = crate::server::served_api_routes()
+            .iter()
+            .filter(|route| route.path.starts_with("/v1/server/identity"))
+            .collect();
+        for (method, path) in [
+            ("GET", "/v1/server/identity"),
+            ("POST", "/v1/server/identity/fallback"),
+            ("DELETE", "/v1/server/identity/fallback"),
+            ("POST", "/v1/server/identity/rotate"),
+            ("POST", "/v1/server/identity/reset"),
+            ("POST", "/v1/server/identity/software-notice-dismiss"),
+        ] {
+            assert!(
+                identity
+                    .iter()
+                    .any(|route| route.method == method && route.path == path),
+                "{method} {path} is served: {identity:?}"
+            );
+        }
+        for route in identity {
+            let (method, path) = asked(route);
+            assert!(
+                peer_route_class(&method, &path) == PeerRouteClass::Administration,
+                "{method} {path}"
+            );
+            assert!(!held.contains(&route.named()), "{route:?}");
+        }
+    }
+
     /// Which Providers a Server hosts is set up on that Server alone: every
     /// route its API serves beneath `/v1/providers` is its administration,
     /// refused to a Peer, and so none is on the Pairing wire (ADR-0091).
