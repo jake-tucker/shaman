@@ -141,6 +141,15 @@ impl RemoteReach {
             .ok_or_else(|| OriginRefusal::UnknownRemote(name.to_owned()))
     }
 
+    /// The name each Remote paired now is paired as, by the key fingerprint
+    /// it is paired with.
+    pub(super) fn paired_by_fingerprint(&self) -> HashMap<String, String> {
+        self.paired()
+            .into_iter()
+            .map(|remote| (remote.fingerprint, remote.name))
+            .collect()
+    }
+
     /// The Remote paired as `name`, with the Pairing it is paired by.
     pub(super) fn pairing(&self, name: &str) -> Result<Paired, OriginRefusal> {
         self.redeemer
@@ -375,6 +384,36 @@ impl RemoteReach {
                 return Err(RemoteActRefusal::Origin(refusal));
             }
         };
+        if exchanged.status.is_success() {
+            return Ok(exchanged);
+        }
+        Err(exchanged.refusal())
+    }
+
+    /// What the Remote `name`'s Session API answers `method` of `path` with,
+    /// `body` sent with it as JSON where there is one: a request this Server
+    /// makes of its own, as the Peer it is there, on no Agent's behalf — as
+    /// it drives the brokered Subagents it spawned there (ADR-0095). A
+    /// Remote that could not be asked, did not answer, or refused is refused
+    /// for it, saying whether what was asked may have reached it.
+    pub(super) async fn ask_as_peer(
+        &self,
+        name: &str,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<Exchanged, RemoteActRefusal> {
+        let request = Request::builder().method(method).uri(path);
+        let request = match body {
+            Some(body) => request
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(body).expect("a request's terms always serialize"),
+                )),
+            None => request.body(Body::empty()),
+        }
+        .expect("a Session API path makes a request");
+        let exchanged = self.exchange(name, request, None).await?;
         if exchanged.status.is_success() {
             return Ok(exchanged);
         }

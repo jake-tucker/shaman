@@ -200,6 +200,9 @@ pub(crate) enum BrokeredReadError {
     /// Subagent, the caller itself or a Session above or beside it, or one in
     /// another tree altogether.
     NotBrokeredBeneathCaller,
+    /// It lived on a Remote whose Pairing has ended, so it is held here no
+    /// longer (ADR-0095).
+    PairingEnded,
 }
 
 impl SessionStore {
@@ -637,17 +640,21 @@ impl SessionStoreState {
         // A tree a Peer heads here is one of the trees its one tree there
         // spans, each counted with the rest, the Subagents heading them
         // among them.
-        let (owners, max_concurrent_subagents) = match self.peer_caps(within) {
+        let (owners, max_concurrent_subagents, remote) = match self.peer_caps(within) {
             Some(caps) => (
                 self.owners_headed_by(&caps.heads),
                 broker.max_concurrent_subagents.min(caps.max_concurrent),
+                0,
             ),
+            // Those working on Remotes beneath the top-level Session count
+            // beside those working here (ADR-0095).
             None => (
                 self.actor_owners_beneath(top_level),
                 broker.max_concurrent_subagents,
+                self.remote_working_beneath(top_level, None),
             ),
         };
-        self.concurrency_cap_among(owners, resuming, max_concurrent_subagents)
+        self.concurrency_cap_among_with(owners, resuming, max_concurrent_subagents, remote)
     }
 
     /// The concurrency cap of `max_concurrent_subagents`, where as many of
@@ -659,6 +666,18 @@ impl SessionStoreState {
         resuming: Option<SessionId>,
         max_concurrent_subagents: u32,
     ) -> Option<BrokeredSpawnCap> {
+        self.concurrency_cap_among_with(owners, resuming, max_concurrent_subagents, 0)
+    }
+
+    /// [`Self::concurrency_cap_among`], counting `elsewhere` more brokered
+    /// Subagents working besides: those on Remotes.
+    pub(super) fn concurrency_cap_among_with(
+        &self,
+        owners: impl IntoIterator<Item = SessionId>,
+        resuming: Option<SessionId>,
+        max_concurrent_subagents: u32,
+        elsewhere: u32,
+    ) -> Option<BrokeredSpawnCap> {
         let working = cap_count(
             owners
                 .into_iter()
@@ -669,7 +688,8 @@ impl SessionStoreState {
                         })
                 })
                 .count(),
-        );
+        )
+        .saturating_add(elsewhere);
         (working >= max_concurrent_subagents).then_some(BrokeredSpawnCap::Concurrency {
             max_concurrent_subagents,
             working,

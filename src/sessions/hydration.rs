@@ -302,6 +302,7 @@ impl SessionStoreState {
         sessions: impl IntoIterator<Item = SessionId>,
     ) {
         let sessions = sessions.into_iter().collect::<Vec<_>>();
+        self.settle_unfollowed_remote_rows(storage, &sessions);
         let mut stopped_subagents = HashSet::new();
         let mut parents = Vec::new();
         for &session_id in &sessions {
@@ -360,6 +361,50 @@ impl SessionStoreState {
         for holder in sessions.into_iter().chain(parents) {
             if visited.insert(holder) {
                 self.settle_stopped_subagent_rows(storage, holder, &stopped_subagents);
+            }
+        }
+    }
+
+    /// Settles every row of a remote brokered Subagent's stretch each of
+    /// `sessions` holds open that no one follows in this process: it stood
+    /// before Shaman last stopped, so nothing told of how it settled, and it
+    /// is held failed with no duration (ADR 0029, ADR-0095).
+    fn settle_unfollowed_remote_rows(&mut self, storage: &StorageSink, sessions: &[SessionId]) {
+        for &holder in sessions {
+            if self.is_deferred(holder) {
+                continue;
+            }
+            let Some(record) = self.sessions.get(&holder) else {
+                continue;
+            };
+            let rows = record
+                .snapshot
+                .activities
+                .iter()
+                .filter_map(|activity| match activity {
+                    Activity::Subagent {
+                        id,
+                        status: ActivityStatus::Active,
+                        origin: Some(_),
+                        ..
+                    } if !self.follows_remote_row(*id) => {
+                        Some(SessionChange::SubagentStatusChanged {
+                            activity_id: *id,
+                            status: ActivityStatus::Failed,
+                            duration_ms: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if rows.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.commit(storage, holder, rows) {
+                tracing::warn!(
+                    session_id = %holder,
+                    "a remote subagent's row left open by a stop could not be settled: {error}"
+                );
             }
         }
     }

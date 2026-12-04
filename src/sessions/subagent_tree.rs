@@ -164,6 +164,8 @@ impl SessionStoreState {
     )> {
         let state = self;
         let tree = state.read_subagent_tree(top_level)?;
+        // A Client watching a tree follows what its Subagents on Remotes do.
+        state.want_remote_follows(top_level);
         // An existing subscription is brought up to this reading before
         // another joins it, so the joiner's snapshot and the revision it opens
         // at agree with what everyone else has heard.
@@ -388,6 +390,12 @@ impl SessionStoreState {
             if !visited.insert(child) {
                 continue;
             }
+            // A Subagent on a Remote comes with the Sessions its Remote holds
+            // beneath it, as that Remote's tree names them.
+            if entry.origin.is_some() {
+                subagents.push(entry);
+                continue;
+            }
             subagents.push(entry);
             stack.push(self.spawned_by(child).into_iter());
         }
@@ -422,11 +430,10 @@ impl SessionStoreState {
             })
             .collect::<HashMap<_, _>>();
         let mut listed = HashSet::new();
-        activities
+        let mut entries = Vec::new();
+        let spawned = activities
             .iter()
             .filter_map(|activity| match activity {
-                // A Subagent spawned on a Remote lives there, and is no
-                // entry of this Server's own.
                 Activity::Subagent {
                     status,
                     name,
@@ -434,7 +441,7 @@ impl SessionStoreState {
                     session_id,
                     duration_ms,
                     brokered,
-                    origin: None,
+                    origin,
                     ..
                 } => Some((
                     *session_id,
@@ -443,10 +450,17 @@ impl SessionStoreState {
                     *status,
                     *duration_ms,
                     *brokered,
+                    origin.is_some(),
                 )),
                 _ => None,
             })
-            .filter(|(session_id, ..)| {
+            .filter(|(session_id, .., remote)| {
+                // A Subagent on a Remote stands while it is still held; one
+                // whose Pairing ended has left the tree.
+                if *remote {
+                    return self.remote_entries(spawner, *session_id, 0).is_some()
+                        && listed.insert(*session_id);
+                }
                 // A Session not held here says nothing of its parent, so its
                 // first row stands for it.
                 self.sessions
@@ -455,8 +469,35 @@ impl SessionStoreState {
                     && listed.insert(*session_id)
             })
             .zip(0..)
+            .filter_map(
+                |(
+                    (session_id, name, description, status, duration_ms, brokered, remote),
+                    spawn_order,
+                )| {
+                    if remote {
+                        entries.push((
+                            spawn_order,
+                            self.remote_entries(spawner, session_id, spawn_order)
+                                .unwrap_or_default(),
+                        ));
+                        return None;
+                    }
+                    Some((
+                        session_id,
+                        name,
+                        description,
+                        status,
+                        duration_ms,
+                        brokered,
+                        spawn_order,
+                    ))
+                },
+            )
+            .collect::<Vec<_>>();
+        let mut local = spawned
+            .into_iter()
             .map(
-                |((session_id, name, description, status, duration_ms, brokered), spawn_order)| {
+                |(session_id, name, description, status, duration_ms, brokered, spawn_order)| {
                     let own = self.sessions.get(&session_id);
                     // Where the Subagent's work stands is its own Session's
                     // to say. Only a Session not held here leaves its first
@@ -522,6 +563,18 @@ impl SessionStoreState {
                     }
                 },
             )
+            .collect::<Vec<_>>();
+        // Each Subagent on a Remote stands where it spawned among the rest,
+        // the Sessions beneath it there following it.
+        let mut spawned = local
+            .drain(..)
+            .map(|entry| (entry.spawn_order, vec![entry]))
+            .chain(entries)
+            .collect::<Vec<_>>();
+        spawned.sort_by_key(|(spawn_order, _)| *spawn_order);
+        spawned
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
             .collect()
     }
 }
@@ -760,9 +813,27 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
     if before
         .subagents
         .iter()
-        .any(|entry| !remaining.contains_key(&entry.session_id))
+        .any(|entry| entry.origin.is_none() && !remaining.contains_key(&entry.session_id))
     {
         return None;
+    }
+    // A Subagent on a Remote leaves the tree with everything beneath it
+    // there, so only the highest of those leaving is said to.
+    let removed = before
+        .subagents
+        .iter()
+        .filter(|entry| entry.origin.is_some() && !remaining.contains_key(&entry.session_id))
+        .map(|entry| entry.session_id)
+        .collect::<HashSet<_>>();
+    for entry in &before.subagents {
+        if removed.contains(&entry.session_id)
+            && !(entry.parent_origin.is_some() && removed.contains(&entry.parent_session_id))
+        {
+            changes.push(SubagentTreeChange::SubagentRemoved {
+                session_id: entry.session_id,
+                origin: entry.origin.clone(),
+            });
+        }
     }
     for entry in &after.subagents {
         let Some(previous) = known.get(&entry.session_id) else {
@@ -771,6 +842,16 @@ fn tree_changes(before: &SubagentTree, after: &SubagentTree) -> Option<Vec<Subag
             });
             continue;
         };
+        // A Subagent on a Remote is carried whole each time anything of it
+        // moves, replacing what was held of it.
+        if entry.origin.is_some() {
+            if *previous != entry {
+                changes.push(SubagentTreeChange::SubagentSpawned {
+                    entry: entry.clone(),
+                });
+            }
+            continue;
+        }
         if previous.parent_session_id != entry.parent_session_id
             || previous.spawn_order != entry.spawn_order
             || previous.brokered != entry.brokered

@@ -59,6 +59,7 @@ mod approvals;
 mod attachments;
 mod broker;
 mod questionnaires;
+mod remote_delegation;
 mod remote_subagents;
 mod repositories;
 

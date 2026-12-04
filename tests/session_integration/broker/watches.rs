@@ -135,6 +135,7 @@ async fn a_watch_a_brokered_subagent_started_is_stopped_through_its_own_provider
             subagent: child_id,
             name: "Researcher".to_owned(),
             ending: WorkEnding::WatchesWokeNoOne,
+            origin: None,
         })]
     );
     woken.succeed();

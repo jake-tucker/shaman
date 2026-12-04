@@ -1,0 +1,103 @@
+//! Spawning a brokered Subagent on a Remote: the Subagent the Remote spawns,
+//! the row standing for it in the delegating Transcript, what the Agent is
+//! answered, and the Report it is given as the Subagent's work settles.
+
+use super::*;
+
+#[tokio::test]
+async fn a_spawn_naming_a_remote_spawns_the_subagent_there_and_stands_a_row_naming_the_remote() {
+    let mut paired = PairedServers::start("remote-delegation-spawn", timings()).await;
+    let remote = the_remote(&paired).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let directory = paired.serving.workspace().to_owned();
+
+    let answer = spawn_remote(&mut delegating, &directory).await;
+    let (_, delivered) = run_spawned(&mut paired.serving.provider).await;
+
+    let session_id: SessionId =
+        serde_json::from_value(answer["session_id"].clone()).expect("a session_id");
+    assert_eq!(answer["origin"], json!(REMOTE), "{answer}");
+    assert!(
+        delivered.ends_with("Map the seams of the storage layer."),
+        "{delivered}"
+    );
+    let parent = read_until(
+        &paired.peer,
+        delegating.caller,
+        "the delegating Transcript holds the remote Subagent's row",
+        |snapshot| !rows_for(snapshot, session_id).is_empty(),
+    )
+    .await;
+    let Activity::Subagent {
+        status,
+        origin,
+        origin_fingerprint,
+        brokered,
+        workspace_path,
+        name,
+        description,
+        ..
+    } = rows_for(&parent, session_id)[0]
+    else {
+        unreachable!()
+    };
+    assert_eq!(*status, ActivityStatus::Active);
+    assert_eq!(origin.as_deref(), Some(REMOTE));
+    assert_eq!(
+        origin_fingerprint.as_deref(),
+        Some(remote.fingerprint.as_str())
+    );
+    assert!(*brokered);
+    assert!(
+        workspace_path.is_some(),
+        "a remote row names where it works"
+    );
+    assert_eq!(name, "Researcher");
+    assert_eq!(description, "Map the seams");
+    assert!(
+        parent.session.working_since.is_some(),
+        "the parent works while its remote Subagent does"
+    );
+    assert!(
+        read_session(&paired.serving, session_id)
+            .await
+            .session
+            .remote_parent
+            .is_some(),
+        "the Subagent lives on the Remote"
+    );
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remote_subagents_settled_stretch_settles_its_row_and_reports_naming_the_remote() {
+    let mut paired = PairedServers::start("remote-delegation-report", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, provider) = working_remote(&mut paired, &mut delegating).await;
+
+    write_agent_message(&provider, "The seams are mapped.").await;
+    complete(&provider).await;
+
+    let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
+    assert!(report.contains("on the remote \"studio\""), "{report}");
+    assert!(report.contains("completed"), "{report}");
+    assert!(report.contains("The seams are mapped."), "{report}");
+    assert!(report.contains(&session_id.to_string()), "{report}");
+    let parent = read_until(
+        &paired.peer,
+        delegating.caller,
+        "the remote Subagent's row settles completed",
+        |snapshot| {
+            latest_row_status(snapshot, session_id)
+                .is_some_and(|(status, _)| status == ActivityStatus::Completed)
+        },
+    )
+    .await;
+    assert!(
+        latest_row_status(&parent, session_id)
+            .and_then(|(_, duration)| duration)
+            .is_some(),
+        "a settled remote row says how long it worked"
+    );
+    paired.shutdown().await;
+}

@@ -181,6 +181,9 @@ pub struct SubagentReport {
     /// dropped where no Report of a stretch of the Agent's own could tell it. A Delegation never begun reached no one, so the Agent that
     /// queued it is told it was dropped, and may send it again.
     pub dropped_queued_delegations: usize,
+    /// The Remote the Subagent lives on, by the name the delegating Agent's
+    /// Server knows it by; `None` for one of that Server's own (ADR-0095).
+    pub origin: Option<String>,
 }
 
 /// Which stretch of the work a Delegation set going a Subagent Report tells
@@ -269,7 +272,15 @@ impl SubagentReport {
             stretch: SubagentStretch::Delegated,
             left_running: LeftRunning::default(),
             dropped_queued_delegations: 0,
+            origin: None,
         }
+    }
+
+    /// This Report, of a Subagent living on the Remote `origin`.
+    #[must_use]
+    pub fn on_remote(mut self, origin: impl Into<String>) -> Self {
+        self.origin = Some(origin.into());
+        self
     }
 
     /// The Report standing alone for `dropped` Delegations the delegating
@@ -335,8 +346,9 @@ impl fmt::Display for SubagentReport {
         };
         write!(
             formatter,
-            "Subagent report from Shaman: the subagent \"{}\" you delegated to through the broker ",
+            "Subagent report from Shaman: the subagent \"{}\" you delegated to through the broker{} ",
             one_line(&self.name),
+            on_the_remote(self.origin.as_deref()),
         )?;
         match self.stretch {
             SubagentStretch::Continuation => write!(
@@ -458,6 +470,9 @@ pub struct SubagentWorkEnded {
     pub name: String,
     /// How the last of it ended.
     pub ending: WorkEnding,
+    /// The Remote the Subagent lives on, by the name the delegating Agent's
+    /// Server knows it by; `None` for one of that Server's own (ADR-0095).
+    pub origin: Option<String>,
 }
 
 /// What of the work an Agent set going ended, and how, leaving nothing more
@@ -533,10 +548,11 @@ impl fmt::Display for SubagentWorkEnded {
         };
         write!(
             formatter,
-            "Subagent report from Shaman: {before} \"{}\" you delegated to through the broker \
+            "Subagent report from Shaman: {before} \"{}\" you delegated to through the broker{} \
              {after}, so nothing more is owed of the work you delegated and no further report of \
              it follows. Its session_id is {}, which read_subagent and send_to_subagent take.",
             one_line(&self.name),
+            on_the_remote(self.origin.as_deref()),
             self.subagent
         )
     }
@@ -569,11 +585,7 @@ pub struct SubagentQuestionnaire {
 impl fmt::Display for SubagentQuestionnaire {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = one_line(&self.name);
-        let remote = self
-            .origin
-            .as_deref()
-            .map(|origin| format!(" on the remote \"{}\"", one_line(origin)))
-            .unwrap_or_default();
+        let remote = on_the_remote(self.origin.as_deref());
         formatter.write_str("Subagent report from Shaman: ")?;
         if self.asking == self.subagent {
             write!(
@@ -603,6 +615,14 @@ impl fmt::Display for SubagentQuestionnaire {
             self.subagent, self.questionnaire_id
         )
     }
+}
+
+/// Where a Report names the Remote a Subagent lives on: ` on the remote
+/// "<name>"`, or nothing for one of the Agent's own Server.
+fn on_the_remote(origin: Option<&str>) -> String {
+    origin
+        .map(|origin| format!(" on the remote \"{}\"", one_line(origin)))
+        .unwrap_or_default()
 }
 
 /// Writes each of `items`, each held to one line and quoted, after a space
@@ -1050,6 +1070,39 @@ mod tests {
     }
 
     #[test]
+    fn a_report_of_a_subagent_on_a_remote_names_the_remote_it_works_on() {
+        let subagent = SessionId::new();
+        let settled = SubagentReport::new(
+            subagent,
+            "Researcher",
+            SubagentReportOutcome::Completed,
+            Some(1_500),
+            Some("Mapped."),
+            None,
+        )
+        .on_remote("studio")
+        .to_string();
+        assert!(
+            settled.starts_with(
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to \
+                 through the broker on the remote \"studio\" completed after 1.5s."
+            ),
+            "{settled}"
+        );
+        let ended = SubagentWorkEnded {
+            subagent,
+            name: "Researcher".to_owned(),
+            ending: WorkEnding::WatchesWokeNoOne,
+            origin: Some("studio".to_owned()),
+        }
+        .to_string();
+        assert!(
+            ended.contains("you delegated to through the broker on the remote \"studio\" left"),
+            "{ended}"
+        );
+    }
+
+    #[test]
     fn work_that_ended_says_how_and_that_nothing_more_is_owed() {
         let subagent = SessionId::new();
         let ended = |ending| {
@@ -1057,6 +1110,7 @@ mod tests {
                 subagent,
                 name: "Researcher".to_owned(),
                 ending,
+                origin: None,
             })
             .to_string()
         };

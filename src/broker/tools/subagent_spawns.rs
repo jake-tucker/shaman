@@ -27,7 +27,8 @@ use crate::{
     protocol::SessionId,
     provider::{BrokeredSpawnRefusal, BrokeredSubagentRequest},
     server::operations::{
-        SubagentDirectoryRefusal, SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome,
+        OriginRefusal, RemoteSpawnAsk, RemoteSpawnRefusal, SubagentDirectoryRefusal,
+        SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome,
     },
     source_control::{BranchClash, NamedCheckoutRefusal},
 };
@@ -190,10 +191,10 @@ impl BrokerTools {
     /// Worktree as the spawn found it.
     pub(super) async fn spawn_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let spawn = SpawnArguments::read(call.profile, &call.arguments)?;
-        if let Some(origin) = &spawn.origin {
-            return self.spawn_remote_subagent(origin, &spawn).await;
-        }
         let caller = call.caller.session_id();
+        if let Some(origin) = spawn.origin.clone() {
+            return self.spawn_remote_subagent(caller, &origin, spawn).await;
+        }
         let selection = requested_selection(
             &self.model_catalog.known().await,
             &spawn.provider,
@@ -264,26 +265,77 @@ impl BrokerTools {
         .expect("a spawn's answer always serializes"))
     }
 
-    /// Answers `spawn_subagent` naming the Remote `origin`: what the spawn
-    /// asks is checked against that Remote's own Providers, as list_providers
-    /// with the same `origin` offers them, and the Remote is asked nothing
-    /// more — spawning on a Remote is carried no further by this server, which
-    /// says so, so nothing is spawned anywhere.
+    /// Answers `spawn_subagent` naming the Remote `origin` (ADR-0095): what
+    /// the spawn asks is checked against that Remote's own Providers, as
+    /// list_providers with the same `origin` offers them, and the Remote
+    /// spawns it there, beneath `caller`, in the directory it names read as
+    /// that Remote reads paths, and in the Worktree it names there.
     async fn spawn_remote_subagent(
         &self,
+        caller: SessionId,
         origin: &str,
-        spawn: &SpawnArguments,
+        spawn: SpawnArguments,
     ) -> Result<Value, ToolRefusal> {
         let catalog = self
             .operations
             .remote_model_catalog(origin)
             .await
             .map_err(|refusal| origins::origin_refusal(refusal, "Nothing was spawned."))?;
-        requested_selection(&catalog, &spawn.provider, &spawn.model, &spawn.options)?;
-        Err(ToolRefusal::new(format!(
-            "This Shaman server cannot yet spawn a subagent on the remote `{origin}`, so nothing \
-             was spawned; spawn it on this server instead, leaving `origin` out."
-        )))
+        let selection =
+            requested_selection(&catalog, &spawn.provider, &spawn.model, &spawn.options)?;
+        let spawned = self
+            .operations
+            .spawn_remote_subagent(
+                caller,
+                origin,
+                RemoteSpawnAsk {
+                    selection,
+                    name: spawn.name,
+                    description: spawn.description,
+                    delegation: spawn.prompt,
+                    directory: spawn.directory.unwrap_or_default(),
+                    worktree: spawn.worktree,
+                },
+            )
+            .await
+            .map_err(|refusal| remote_spawn_refusal(origin, refusal))?;
+        let response = spawned.response;
+        Ok(json!({
+            "session_id": spawned.session_id,
+            "origin": origin,
+            "directory": response.execution_directory.path,
+            "worktree": response.worktree.map(|worktree| json!({
+                "name": worktree.name,
+                "directory": worktree.directory,
+                "branch": worktree.branch,
+                "outcome": worktree.outcome,
+            })),
+        }))
+    }
+}
+
+/// What a delegating Agent is told of a spawn on the Remote `origin` that
+/// was refused.
+fn remote_spawn_refusal(origin: &str, refusal: RemoteSpawnRefusal) -> ToolRefusal {
+    match refusal {
+        RemoteSpawnRefusal::CallerNotFound => ToolRefusal::new(
+            "The Session calling the Broker no longer exists on this Shaman server. Nothing was \
+             spawned.",
+        ),
+        RemoteSpawnRefusal::Capped(cap) => spawn_refusal(BrokeredSpawnRefusal::Capped(cap)),
+        RemoteSpawnRefusal::Refused(reason) => ToolRefusal::new(reason),
+        RemoteSpawnRefusal::Storage(error) => ToolRefusal::new(format!(
+            "Shaman could not record the subagent the remote `{origin}` spawned, so it is being \
+             deleted there: {error}. Spawn it again."
+        )),
+        RemoteSpawnRefusal::Origin(OriginRefusal::UnknownRemote(name)) => {
+            ToolRefusal::new(origins::unknown_remote(&name))
+        }
+        RemoteSpawnRefusal::Origin(OriginRefusal::Silent(silent)) => ToolRefusal::new(format!(
+            "{silent} No subagent was spawned for you: whatever it may have begun there is \
+             deleted once it answers. Spawn it again, or spawn it on this server, leaving \
+             `origin` out."
+        )),
     }
 }
 

@@ -380,6 +380,7 @@ impl SessionStoreState {
                         subagent: session_id,
                         name: self.subagent_name(recipient.0, session_id),
                         ending,
+                        origin: None,
                     })),
                 ),
             };
@@ -685,6 +686,7 @@ mod tests {
                 subagent: child.session_id,
                 name: "Researcher".to_owned(),
                 ending: WorkEnding::MoveWakesNoOne,
+                origin: None,
             })]
         );
         assert!(

@@ -429,6 +429,11 @@ pub struct ServerTimings {
     /// How long after a remote brokered Subagent whose Peer's Pairing ended
     /// could not be deleted the Server tries again (ADR-0095).
     pub orphaned_subagent_retry: Duration,
+    /// How many times a spawn of, or a Delegation to, a brokered Subagent on
+    /// a Remote whose answer was lost is asked, the first among them, and
+    /// how long apart (ADR-0095).
+    pub remote_subagent_attempts: u32,
+    pub remote_subagent_attempt_interval: Duration,
     /// Where the Server reads the time an Attachment's grace and the sweep
     /// interval are measured by, and the moment a Sidekick's listing of
     /// Sessions reads auto-settle against.
@@ -514,6 +519,8 @@ impl Default for ServerTimings {
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
             orphaned_subagent_retry: Duration::from_secs(30),
+            remote_subagent_attempts: 3,
+            remote_subagent_attempt_interval: Duration::from_millis(500),
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
         }
@@ -1965,6 +1972,7 @@ async fn start(
     // What this run's Clones make is recorded beside everything else, so
     // what one left when its Server died is what the next start removes.
     let clone_staging = crate::source_control::CloneStaging::new(Arc::new(repository.clone()));
+    let remote_subagent_records = repository.clone();
     let (storage_writer, storage) = StorageWriter::spawn(repository);
     let preparations = crate::source_control::PreparationStore::new(config.data_dir());
     let declaring = registry.clone();
@@ -2239,6 +2247,15 @@ async fn start(
             timings.remote_report_poll_interval,
         )
         .with_report_wake_grace(timings.remote_report_wake_grace),
+        operations::RemoteSubagents::new(
+            remote_subagent_records,
+            operations::RemoteSubagentTimings {
+                attempts: timings.remote_subagent_attempts,
+                attempt_interval: timings.remote_subagent_attempt_interval,
+                retry: timings.remote_retry_interval,
+                silence_limit: timings.remote_silence_limit,
+            },
+        ),
     );
     let operations = match machine {
         Some(machine) => {
@@ -2268,6 +2285,9 @@ async fn start(
         timings.config_document_check_interval,
         provider_shutdown_rx.clone(),
     );
+    // The brokered Subagents this Server's Sessions spawned on Remotes are
+    // driven from the start, as their Remotes are owed what they are.
+    operations.drive_remote_subagents(provider_shutdown_rx.clone());
     // A Broker Tool spawning a Subagent starts that Subagent's Provider actor
     // through the same orchestrator every other Session's runs on, one
     // reading a Subagent reads it from the same Session store, and a
@@ -5368,6 +5388,11 @@ async fn settle_deletion(state: &AppState, deleted: crate::sessions::DeletedSess
     for owner in deleted.actor_owners {
         state.providers.close_session(owner).await;
     }
+    // What the deletion took on Remotes goes there too (ADR-0095).
+    state
+        .operations
+        .delete_remote_subagents(deleted.remote_subagents)
+        .await;
 }
 
 /// Sets a Session aside as done for now, or brings it back. The intent is the

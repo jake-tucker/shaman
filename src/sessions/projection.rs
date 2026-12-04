@@ -258,11 +258,12 @@ impl SessionStoreState {
 
     /// Carries descendant availability to each ancestor without copying child
     /// Transcript content or making a child a catalog entry.
-    fn reconcile_interventions(&mut self, storage: &StorageSink, session_id: SessionId) {
+    pub(super) fn reconcile_interventions(&mut self, storage: &StorageSink, session_id: SessionId) {
         let ancestry = self.ancestry(session_id);
         for current in &ancestry.sessions {
-            let mut reading = Vec::new();
-            for child in self.subtree(*current).into_iter().skip(1) {
+            let subtree = self.subtree(*current);
+            let mut reading = self.remote_interventions(*current, &subtree);
+            for child in subtree.into_iter().skip(1) {
                 let child_record = &self.sessions[&child];
                 let questionnaire_revision = child_record
                     .summary
@@ -565,7 +566,10 @@ impl SessionStoreState {
     /// the Continuation it begins.
     fn subtree_liveness(&self, session_id: SessionId) -> Liveness {
         let subtree = self.subtree(session_id);
-        let last_working = self.last_working_component(&subtree);
+        // Remote brokered Subagents beneath work and watch on their Remotes,
+        // as those last said.
+        let (remote_working, remote_monitoring) = self.remote_liveness(&subtree);
+        let last_working = self.last_working_component(&subtree, remote_working);
         let working_since = last_working
             .and_then(|(started_at, settled_at)| settled_at.is_none().then_some(started_at));
         let earliest_watch = subtree
@@ -573,6 +577,7 @@ impl SessionStoreState {
             .filter_map(|current| self.sessions.get(current))
             .flat_map(|record| record.watches.values())
             .map(|watch| watch.started_at)
+            .chain(remote_monitoring)
             .min();
         let monitoring_since = match (working_since, earliest_watch) {
             (None, Some(watch_started_at)) => Some(
@@ -595,8 +600,9 @@ impl SessionStoreState {
     fn last_working_component(
         &self,
         subtree: &[SessionId],
+        remote: Vec<(SessionTimestamp, Option<SessionTimestamp>)>,
     ) -> Option<(SessionTimestamp, Option<SessionTimestamp>)> {
-        let mut intervals = Vec::new();
+        let mut intervals = remote;
         for current in subtree {
             let Some(record) = self.sessions.get(current) else {
                 continue;

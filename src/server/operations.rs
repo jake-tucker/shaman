@@ -75,6 +75,7 @@ mod provider_inventory;
 mod provider_removals;
 mod registry_installs;
 mod remote_following;
+mod remote_subagents;
 mod session_moves;
 mod settings;
 mod subagent_worktrees;
@@ -92,6 +93,10 @@ pub(crate) use provider_inventory::ManualDefined;
 pub(crate) use provider_removals::ProviderRemovals;
 pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_following::RemoteFollowing;
+pub(crate) use remote_subagents::{
+    RemoteSendRefusal, RemoteSpawnAsk, RemoteSpawnRefusal, RemoteStopOutcome,
+    RemoteSubagentTimings, RemoteSubagents,
+};
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
 pub(crate) use subagent_worktrees::{
@@ -449,6 +454,9 @@ pub(crate) struct SessionOperations {
     memories: MemoryStore,
     /// The Remotes kept in view for the trees listing their Sessions.
     remote_following: RemoteFollowing,
+    /// The brokered Subagents this Server's Sessions spawned on Remotes,
+    /// driven from here (ADR-0095).
+    remote_subagents: RemoteSubagents,
 }
 
 impl SessionOperations {
@@ -477,6 +485,7 @@ impl SessionOperations {
         registry_standing: RegistryStanding,
         memories: MemoryStore,
         remote_following: RemoteFollowing,
+        remote_subagents: RemoteSubagents,
     ) -> Self {
         let provider_removals = ProviderRemovals::new(registry.clone(), sessions.clone());
         Self {
@@ -506,6 +515,7 @@ impl SessionOperations {
             workspace_listings: workspace_listings::WorkspaceListings::new(),
             memories,
             remote_following,
+            remote_subagents,
         }
     }
 
@@ -1318,6 +1328,14 @@ impl SessionOperations {
             self.sessions.sidekick_stops_watches(sidekick, session_id);
         }
         let interrupted = self.providers.interrupt_session(session_id).await;
+        // What works on Remotes beneath it stops with it, there (ADR-0095).
+        let stopped_remotes = self.interrupt_remote_beneath(session_id).await;
+        let interrupted = match interrupted {
+            Err(InterruptSessionError::NothingToInterrupt) if stopped_remotes => {
+                Ok(SessionInterruption::StoppedWork)
+            }
+            interrupted => interrupted,
+        };
         // Withdrawing a Prompt, or the steers a completed Turn left waiting,
         // stops no Watch, though the second answers as stopping work does.
         if let Some(sidekick) = sidekick

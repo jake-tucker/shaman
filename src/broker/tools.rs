@@ -46,18 +46,20 @@ use crate::{
     clock::ServerClock,
     model_catalog::ModelCatalogService,
     protocol::{
-        AgentSelection, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
-        ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-        ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
-        ProviderUnavailability, SessionId, SettingsSnapshot, TurnStatus,
+        AgentSelection, BrokeredDelegationDelivery, BrokeredDelegationOutcome, ModelAvailability,
+        ModelCatalog, ModelDescriptor, ModelId, ModelOptionChoiceId, ModelOptionDescriptor,
+        ModelOptionId, ModelOptionKind, ModelOptionValue, Outlook, ProviderCatalogStatus,
+        ProviderId, ProviderModelCatalog, ProviderUnavailability, SessionId, SettingsSnapshot,
+        TurnStatus,
     },
     provider::{
         BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop, DeliveryMode, DeliveryOutcome,
-        ProviderOrchestrator, ProviderSubagentId,
+        ProviderOrchestrator, ProviderSubagentId, first_line,
     },
-    server::operations::SessionOperations,
+    server::operations::{OriginRefusal, RemoteSendRefusal, RemoteStopOutcome, SessionOperations},
     sessions::{
-        BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, SessionStore, StillRunning,
+        BrokeredReadError, BrokeredSpawnCap, BrokeredSubagentReading, RemoteSubagentReading,
+        RemoteTarget, SessionStore, StillRunning,
     },
 };
 
@@ -954,9 +956,15 @@ impl BrokerTools {
         match tool {
             BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
-            BrokerTool::ReadSubagent => self.read_subagent(call),
+            BrokerTool::ReadSubagent => self.read_subagent(call).await,
             BrokerTool::SendToSubagent => {
                 let send = SendArguments::read(&call.arguments)?;
+                if let Some(target) = self
+                    .sessions
+                    .remote_subagent(call.caller.session_id(), send.id)
+                {
+                    return self.send_to_remote_subagent(&call, send, target).await;
+                }
                 let delivered = self
                     .providers
                     .send_to_brokered_subagent(
@@ -979,6 +987,26 @@ impl BrokerTools {
             BrokerTool::StopSubagent => {
                 let subagent =
                     named_subagent(BrokerTool::StopSubagent, &call.arguments, &STOP_TAKES)?;
+                if let Some(target) = self
+                    .sessions
+                    .remote_subagent(call.caller.session_id(), subagent)
+                {
+                    let target = target.map_err(|error| {
+                        unreachable_refusal(BrokerTool::StopSubagent, error, subagent)
+                    })?;
+                    let stop = self
+                        .operations
+                        .stop_remote_subagent(&target)
+                        .await
+                        .map_err(origins::remote_act_refusal)?;
+                    return Ok(stop_answer(
+                        subagent,
+                        match stop {
+                            RemoteStopOutcome::Stopped => BrokeredStop::StoppedWork,
+                            RemoteStopOutcome::NothingRunning => BrokeredStop::NothingRunning,
+                        },
+                    ));
+                }
                 let stop = self
                     .providers
                     .stop_brokered_subagent(call.caller.session_id(), subagent)
@@ -1053,8 +1081,18 @@ impl BrokerTools {
     /// Answers `read_subagent`: how the brokered Subagent the call names
     /// stands, read for the calling Agent, which may read only the brokered
     /// Subagents beneath it.
-    fn read_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
+    async fn read_subagent(&self, call: ToolCall) -> Result<Value, ToolRefusal> {
         let subagent = named_subagent(BrokerTool::ReadSubagent, &call.arguments, &["id"])?;
+        if let Some(reading) = self
+            .operations
+            .read_remote_subagent(call.caller.session_id(), subagent)
+            .await
+        {
+            let reading = reading
+                .map_err(|error| unreachable_refusal(BrokerTool::ReadSubagent, error, subagent))?;
+            return Ok(serde_json::to_value(SubagentReadout::from(reading))
+                .expect("a Subagent's reading always serializes"));
+        }
         let reading = self
             .sessions
             .read_brokered_subagent(call.caller.session_id(), subagent)
@@ -1075,10 +1113,14 @@ impl BrokerTools {
         let caller = call.caller.session_id();
         let waited_on = match arguments.ids {
             Some(ids) => ids,
-            None => self
-                .sessions
-                .owing_brokered_children(caller)
-                .map_err(|error| unreachable_refusal(tool, error, caller))?,
+            None => {
+                let mut owing = self
+                    .sessions
+                    .owing_brokered_children(caller)
+                    .map_err(|error| unreachable_refusal(tool, error, caller))?;
+                owing.extend(self.sessions.owing_remote_children(caller));
+                owing
+            }
         };
         if waited_on.is_empty() {
             return Ok(json!({
@@ -1101,18 +1143,98 @@ impl BrokerTools {
         .map_err(|unreachable| {
             unreachable_refusal(tool, unreachable.error, unreachable.subagent)
         })?;
-        let (settled, timed_out) = match outcome {
+        let (settled, timed_out, unreachable) = match outcome {
             WaitOutcome::Settled(readings) => (
-                readings.into_iter().map(SubagentReadout::from).collect(),
+                readings
+                    .into_iter()
+                    .map(|waited| match waited {
+                        wait::Waited::Local(reading) => SubagentReadout::from(reading),
+                        wait::Waited::Remote(reading) => SubagentReadout::from(reading),
+                    })
+                    .collect::<Vec<_>>(),
                 false,
+                Vec::new(),
             ),
-            WaitOutcome::TimedOut => (Vec::new(), true),
+            WaitOutcome::TimedOut { unreachable } => (Vec::new(), true, unreachable),
         };
-        Ok(json!({
+        let mut answer = json!({
             "settled": settled,
             "timed_out": timed_out,
             "timeout_seconds": arguments.timeout_seconds,
-        }))
+        });
+        // The Subagents waited on whose Remotes did not answer as the wait
+        // ran out, which are still read as they last stood (ADR-0095).
+        if !unreachable.is_empty() {
+            answer["unreachable"] = json!(unreachable);
+        }
+        Ok(answer)
+    }
+}
+
+impl BrokerTools {
+    /// Answers `send_to_subagent` naming the remote brokered Subagent
+    /// `target`: its Remote is sent the message, delivered as `send` asks.
+    async fn send_to_remote_subagent(
+        &self,
+        call: &ToolCall,
+        send: SendArguments,
+        target: Result<RemoteTarget, BrokeredReadError>,
+    ) -> Result<Value, ToolRefusal> {
+        let target = target
+            .map_err(|error| unreachable_refusal(BrokerTool::SendToSubagent, error, send.id))?;
+        if send.message.trim().is_empty() {
+            return Err(ToolRefusal::new(EMPTY_MESSAGE));
+        }
+        let description = send
+            .summary
+            .clone()
+            .filter(|summary| !summary.trim().is_empty())
+            .or_else(|| first_line(&send.message))
+            .unwrap_or_default();
+        let delivery = match send.delivery {
+            DeliveryMode::Steer => BrokeredDelegationDelivery::Steer,
+            DeliveryMode::Queue => BrokeredDelegationDelivery::Queue,
+        };
+        let delivered = self
+            .operations
+            .send_to_remote_subagent(
+                call.caller.session_id(),
+                &target,
+                &send.message,
+                description,
+                delivery,
+            )
+            .await
+            .map_err(|refusal| remote_send_refusal(&target, refusal))?;
+        let delivered = match delivered {
+            BrokeredDelegationOutcome::Steered => Delivered::Steered,
+            BrokeredDelegationOutcome::Queued => Delivered::Queued,
+            BrokeredDelegationOutcome::Resumed | BrokeredDelegationOutcome::Unknown => {
+                Delivered::Resumed
+            }
+        };
+        Ok(serde_json::to_value(SendAnswer {
+            session_id: send.id,
+            delivered,
+        })
+        .expect("a send's answer always serializes"))
+    }
+}
+
+/// What a `send_to_subagent` to the remote brokered Subagent `target` that
+/// was refused tells the Agent that sent it.
+fn remote_send_refusal(target: &RemoteTarget, refusal: RemoteSendRefusal) -> ToolRefusal {
+    match refusal {
+        RemoteSendRefusal::Capped(cap) => cap_refusal(cap, "the Subagent was not resumed"),
+        RemoteSendRefusal::Refused(reason) => ToolRefusal(reason),
+        RemoteSendRefusal::Origin(OriginRefusal::UnknownRemote(name)) => {
+            ToolRefusal::new(origins::unknown_remote(&name))
+        }
+        RemoteSendRefusal::Origin(OriginRefusal::Silent(silent)) => ToolRefusal::new(format!(
+            "{silent} It may or may not have reached the Subagent: once the remote `{}` answers \
+             again, call read_subagent with its id, {}, to find out before sending it again.",
+            target.remote_name, target.session_id
+        )),
     }
 }
 
@@ -1325,6 +1447,10 @@ fn unreachable_refusal(
         BrokeredReadError::NoSuchSession => format!(
             "Shaman holds no Session `{subagent}`; pass the session_id spawn_subagent answered with."
         ),
+        BrokeredReadError::PairingEnded => format!(
+            "`{subagent}` worked on a remote whose pairing with this Shaman server has ended, so \
+             Shaman can no longer reach it; {reaches_only} it can reach."
+        ),
         BrokeredReadError::NotBrokeredBeneathCaller => format!(
             "`{subagent}` is not a Subagent spawned with spawn_subagent by you or by a Subagent \
              beneath you; {reaches_only}."
@@ -1383,6 +1509,28 @@ impl From<StillRunning> for StillRunningReadout {
                 .collect(),
             moving: running.moving,
             queued_delegations: running.queued_delegations,
+        }
+    }
+}
+
+impl From<RemoteSubagentReading> for SubagentReadout {
+    fn from(reading: RemoteSubagentReading) -> Self {
+        let still_running = reading.still_running().into();
+        let remote = reading.reading;
+        Self {
+            session_id: reading.session_id,
+            origin: Some(reading.remote_name),
+            status: match remote.status {
+                crate::protocol::BrokeredSubagentStatus::Working => SubagentStatus::Working,
+                crate::protocol::BrokeredSubagentStatus::Completed => SubagentStatus::Completed,
+                crate::protocol::BrokeredSubagentStatus::Stopped => SubagentStatus::Stopped,
+                crate::protocol::BrokeredSubagentStatus::Failed
+                | crate::protocol::BrokeredSubagentStatus::Unknown => SubagentStatus::Failed,
+            },
+            duration_ms: remote.duration_ms,
+            message: remote.message,
+            error: remote.error,
+            still_running,
         }
     }
 }

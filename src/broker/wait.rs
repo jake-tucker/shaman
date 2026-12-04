@@ -29,7 +29,9 @@ use tokio::{
 
 use super::tools::{ProgressReporter, ToolProgress};
 use crate::protocol::{SessionChange, SessionId, SessionUpdate};
-use crate::sessions::{BrokeredReadError, BrokeredSubagentReading, SessionStore};
+use crate::sessions::{
+    BrokeredReadError, BrokeredSubagentReading, RemoteSubagentReading, SessionStore,
+};
 
 /// The timeout a wait keeps when its call names none, in seconds.
 pub(super) const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
@@ -80,9 +82,18 @@ pub(super) fn kept_timeout(timeout_seconds: f64) -> u64 {
 pub(super) enum WaitOutcome {
     /// Every Subagent waited on that has settled, as each now stands: at
     /// least one.
-    Settled(Vec<BrokeredSubagentReading>),
-    /// None settled before the bound passed.
-    TimedOut,
+    Settled(Vec<Waited>),
+    /// None settled before the bound passed: among those waited on, these
+    /// lived on Remotes that did not answer as it passed (ADR-0095).
+    TimedOut { unreachable: Vec<SessionId> },
+}
+
+/// A Subagent a wait answers with, as it stands: one of this Server's own,
+/// or one on a Remote (ADR-0095).
+#[derive(Debug)]
+pub(super) enum Waited {
+    Local(BrokeredSubagentReading),
+    Remote(RemoteSubagentReading),
 }
 
 /// Why a wait could not go on: the Subagent named could not be reached by the
@@ -138,7 +149,15 @@ pub(super) async fn until_one_settles(
         timeout_seconds,
         sent: 0,
     };
-    let settled = settled_among(sessions, caller, waited_on)?;
+    // What the Remotes of Subagents waited on say moves on here, as their
+    // own Sessions' feeds move for those of this Server's own.
+    let mut remote = sessions.remote_subagent_changes();
+    let remote_ids = waited_on
+        .iter()
+        .copied()
+        .filter(|subagent| sessions.remote_subagent(caller, *subagent).is_some())
+        .collect::<Vec<_>>();
+    let settled = settled_among(sessions, caller, waited_on, &remote_ids)?;
     if !settled.is_empty() {
         return Ok(WaitOutcome::Settled(settled));
     }
@@ -150,11 +169,23 @@ pub(super) async fn until_one_settles(
     loop {
         tokio::select! {
             biased;
-            () = tokio::time::sleep_until(deadline) => return Ok(WaitOutcome::TimedOut),
+            () = tokio::time::sleep_until(deadline) => {
+                let unreachable = remote_ids
+                    .iter()
+                    .copied()
+                    .filter(|subagent| {
+                        sessions
+                            .remote_subagent_reading(*subagent)
+                            .is_some_and(|reading| reading.unanswered)
+                    })
+                    .collect();
+                return Ok(WaitOutcome::TimedOut { unreachable });
+            }
             _ = ticks.tick(), if reports.reporter.is_some() => reports.send().await,
             () = next_turn_moving(sessions, &mut feeds) => {}
+            _ = remote.changed(), if !remote_ids.is_empty() => {}
         }
-        let settled = settled_among(sessions, caller, waited_on)?;
+        let settled = settled_among(sessions, caller, waited_on, &remote_ids)?;
         if !settled.is_empty() {
             return Ok(WaitOutcome::Settled(settled));
         }
@@ -166,13 +197,37 @@ pub(super) async fn until_one_settles(
 /// and nothing that stretch or another left going — a Watch, a Subagent, a
 /// wake or a Move — still to bring a Continuation. A Watch that never ends
 /// keeps its Subagent unsettled for as long as it lives.
+/// A Subagent on a Remote, among `remote`, has settled once its Remote says
+/// nothing more is owed of its work there and nothing is queued for it here;
+/// while its Remote does not answer, it is read as it last stood, and so
+/// never settles meanwhile. One held no longer — its Pairing ended — is
+/// refused at once.
 fn settled_among(
     sessions: &SessionStore,
     caller: SessionId,
     waited_on: &[SessionId],
-) -> Result<Vec<BrokeredSubagentReading>, Unreachable> {
+    remote: &[SessionId],
+) -> Result<Vec<Waited>, Unreachable> {
     let mut settled = Vec::new();
     for subagent in waited_on {
+        if remote.contains(subagent) {
+            let unreachable = |error| Unreachable {
+                subagent: *subagent,
+                error,
+            };
+            match sessions.remote_subagent(caller, *subagent) {
+                None => return Err(unreachable(BrokeredReadError::PairingEnded)),
+                Some(Err(error)) => return Err(unreachable(error)),
+                Some(Ok(_)) => {}
+            }
+            let reading = sessions
+                .remote_subagent_reading(*subagent)
+                .ok_or_else(|| unreachable(BrokeredReadError::PairingEnded))?;
+            if !reading.owes_more {
+                settled.push(Waited::Remote(reading));
+            }
+            continue;
+        }
         let reading = sessions
             .read_brokered_subagent(caller, *subagent)
             .map_err(|error| Unreachable {
@@ -180,7 +235,7 @@ fn settled_among(
                 error,
             })?;
         if !reading.owes_more {
-            settled.push(reading);
+            settled.push(Waited::Local(reading));
         }
     }
     Ok(settled)

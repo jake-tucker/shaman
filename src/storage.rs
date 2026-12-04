@@ -33,6 +33,8 @@ mod clone_staging_table;
 mod errand_table;
 pub(crate) use errand_table::ErrandReading;
 mod memory_table;
+mod remote_subagent_table;
+pub(crate) use remote_subagent_table::RemoteSubagentRow;
 mod rows;
 mod unsaved;
 mod writer;
@@ -450,6 +452,7 @@ pub(crate) enum StorageError {
     WriteAttachment(String),
     WriteMemory(String),
     WriteErrand(String),
+    WriteRemoteSubagent(String),
     BlockingTask {
         operation: &'static str,
         message: String,
@@ -512,6 +515,9 @@ impl fmt::Display for StorageError {
             Self::WriteAttachment(message) => write!(formatter, "save an Attachment: {message}"),
             Self::WriteMemory(message) => write!(formatter, "save a Memory: {message}"),
             Self::WriteErrand(message) => write!(formatter, "record an Errand: {message}"),
+            Self::WriteRemoteSubagent(message) => {
+                write!(formatter, "record a remote brokered subagent: {message}")
+            }
             Self::BlockingTask { operation, message } => write!(
                 formatter,
                 "Session repository {operation} task failed: {message}"

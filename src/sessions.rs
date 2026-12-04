@@ -68,6 +68,10 @@ mod queued_delegations;
 mod remote_reports;
 pub(crate) use remote_reports::{Pairing, RemoteContribution, RemoteOwing, RemoteRaise};
 mod remote_sessions;
+mod remote_subagents;
+pub(crate) use remote_subagents::{
+    RemoteDeletions, RemoteSpawned, RemoteSubagentReading, RemoteTarget,
+};
 mod reports;
 pub(crate) use reports::ReportContinuation;
 mod restoration;
@@ -321,6 +325,9 @@ struct SessionStoreState {
     /// Every Peer's request of a remote brokered Subagent here being
     /// answered, or answered and kept for its retries. Held in memory alone.
     peer_acts: peer_owned::PeerActs,
+    /// The brokered Subagents this Server's Sessions spawned on Remotes, and
+    /// what their Remotes last said of each (ADR-0095).
+    remote_subagents: remote_subagents::RemoteSubagents,
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
@@ -516,6 +523,9 @@ pub(crate) struct DeletedSession {
     /// took, the deleted Session first: each actor has nothing left to serve
     /// and is closed.
     pub(crate) actor_owners: Vec<SessionId>,
+    /// The brokered Subagents the deleted Sessions spawned on Remotes, each
+    /// owed a deletion there (ADR-0095).
+    pub(crate) remote_subagents: RemoteDeletions,
 }
 
 /// Dresses one copy of a Workspace in what the `workspaces` table holds for
@@ -668,6 +678,7 @@ impl SessionStore {
             peer_delegators: Default::default(),
             brokered_event_logs: Default::default(),
             peer_acts: Default::default(),
+            remote_subagents: Default::default(),
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be
@@ -1165,6 +1176,7 @@ impl SessionStore {
         state.forget_sidekicks(&doomed);
         state.forget_peer_owned(&doomed);
         state.forget_brokered_events(&doomed);
+        let remote_subagents = state.forget_remote_subagents(&doomed);
         // A Peer's Subagent was never listed, so no listing hears it go.
         if peer.is_none() {
             state.publish_catalog_change(SessionCatalogChange::Deleted { session_id });
@@ -1174,6 +1186,7 @@ impl SessionStore {
             repository,
             abandoned,
             actor_owners,
+            remote_subagents,
         })
     }
 

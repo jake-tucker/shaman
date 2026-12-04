@@ -210,6 +210,7 @@ fn work_ended(child_id: SessionId, ending: WorkEnding) -> Report {
         subagent: child_id,
         name: "Researcher".to_owned(),
         ending,
+        origin: None,
     }
     .into()
 }
