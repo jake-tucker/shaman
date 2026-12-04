@@ -247,7 +247,7 @@ impl IdentityKey {
     pub(crate) fn given(data_dir: &Path, signer: IdentitySigner) -> Result<Self> {
         let key = Self::new(data_dir);
         let material = IdentityMaterial::minted(signer)?;
-        let mut held = key.0.held();
+        let mut held = key.0.write_held();
         held.fingerprint = Some(fingerprint(material.public_key()));
         held.material = Some(material);
         drop(held);
@@ -273,7 +273,7 @@ impl IdentityKey {
     pub(super) fn fingerprint(&self) -> Result<Option<String>> {
         let kept = &self.0;
         let generation = {
-            let held = kept.held_now();
+            let held = kept.read_held();
             if let Some(known) = &held.fingerprint {
                 return Ok(Some(known.clone()));
             }
@@ -289,7 +289,7 @@ impl IdentityKey {
                 None => return Ok(None),
             },
         };
-        let mut held = kept.held();
+        let mut held = kept.write_held();
         if held.generation == generation {
             held.fingerprint = Some(known.clone());
         }
@@ -297,11 +297,11 @@ impl IdentityKey {
     }
 
     pub(super) async fn material(&self) -> Result<IdentityMaterial> {
-        if let Some(material) = self.0.held_now().material.clone() {
+        if let Some(material) = self.0.read_held().material.clone() {
             return Ok(material);
         }
         let _turn = self.0.turn.lock().await;
-        if let Some(material) = self.0.held_now().material.clone() {
+        if let Some(material) = self.0.read_held().material.clone() {
             return Ok(material);
         }
         let kept = Arc::clone(&self.0);
@@ -321,7 +321,7 @@ impl IdentityKey {
     pub(crate) fn inspect(&self) -> Result<IdentityInspection> {
         let kept = &self.0;
         let (generation, held) = {
-            let held = kept.held_now();
+            let held = kept.read_held();
             (held.generation, held.material.is_some())
         };
         let backing = match Marker::read(&kept.marker)? {
@@ -345,7 +345,7 @@ impl IdentityKey {
     /// The generation of what is held of the key.
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
-        self.0.held_now().generation
+        self.0.read_held().generation
     }
 
     /// Replaces the key held with the one `signer` signs with, once it has
@@ -360,12 +360,30 @@ impl IdentityKey {
     pub(crate) fn swap(&self, signer: IdentitySigner) -> Result<u64> {
         let kept = &self.0;
         let _getting = kept.getting();
-        let generation = kept.held_now().generation + 1;
+        // The generation is taken, and what was held let go of, before the
+        // replacement signs, so no generation is ever had twice: a refusal of
+        // the key let go of ends nothing, finding its generation over.
+        let (generation, let_go) = {
+            let mut held = kept.write_held();
+            let generation = held.generation + 1;
+            let let_go = std::mem::replace(
+                &mut *held,
+                Held {
+                    generation,
+                    ..Held::default()
+                },
+            );
+            (generation, let_go)
+        };
+        // Dropped outside the lock, as dropping a hardware-backed key waits
+        // for its handle to close.
+        drop(let_go);
         let material = kept.minted(signer, generation, None)?;
-        let mut held = kept.held();
-        held.generation = generation;
-        held.fingerprint = Some(fingerprint(material.public_key()));
-        held.material = Some(material);
+        let mut held = kept.write_held();
+        if held.generation == generation {
+            held.fingerprint = Some(fingerprint(material.public_key()));
+            held.material = Some(material);
+        }
         Ok(generation)
     }
 
@@ -380,12 +398,20 @@ impl IdentityKey {
     pub(crate) fn clear(&self) -> u64 {
         let kept = &self.0;
         let _getting = kept.getting();
-        let mut held = kept.held();
-        *held = Held {
-            generation: held.generation + 1,
-            ..Held::default()
-        };
-        held.generation
+        let mut held = kept.write_held();
+        let generation = held.generation + 1;
+        let let_go = std::mem::replace(
+            &mut *held,
+            Held {
+                generation,
+                ..Held::default()
+            },
+        );
+        // Dropped outside the lock, as dropping a hardware-backed key waits
+        // for its handle to close.
+        drop(held);
+        drop(let_go);
+        generation
     }
 }
 
@@ -441,23 +467,49 @@ fn hardware_error(error: &anyhow::Error) -> Option<&HardwareError> {
         .find_map(|cause| cause.downcast_ref::<HardwareError>())
 }
 
-/// What a new key made in hardware came to, where nothing failed outright.
-enum MadeInHardware {
-    Made(IdentityMaterial),
-    /// The hardware could not make it, as `cause` says.
-    NotMade(HardwareCause),
+/// Whether software may keep a new key in place of hardware that could not.
+enum Fallback<'a> {
+    /// It may, as the machine's identity policy allows: no hardware is
+    /// there, as `cause` says, or a TPM refuses this user, which a user
+    /// without the rights to fix that may have to live with.
+    Eligible(&'a HardwareCause),
+    /// The login keychain is to be unlocked first, unless the policy allows
+    /// the file, which a headless Mac's user may have to live with.
+    UnlockFirst(&'a HardwareCause),
+    /// It may not: what stands in the way is for its user to put right, or
+    /// passes.
+    Never,
+}
+
+impl<'a> Fallback<'a> {
+    /// Whether software may keep a new key in place of hardware that failed
+    /// to as `failed` says.
+    fn of(failed: &'a HardwareError) -> Self {
+        match failed {
+            HardwareError::Unavailable(cause)
+            | HardwareError::FixableBlock(cause @ HardwareCause::LinuxTpmPermissionDenied) => {
+                Self::Eligible(cause)
+            }
+            HardwareError::FixableBlock(cause @ HardwareCause::MacosKeychainLocked) => {
+                Self::UnlockFirst(cause)
+            }
+            HardwareError::FixableBlock(_)
+            | HardwareError::PermanentRefusal(_)
+            | HardwareError::Transient(_) => Self::Never,
+        }
+    }
 }
 
 impl KeptKey {
     /// What is held of the key now.
-    fn held_now(&self) -> std::sync::RwLockReadGuard<'_, Held> {
+    fn read_held(&self) -> std::sync::RwLockReadGuard<'_, Held> {
         self.held
             .read()
             .expect("Server identity hold is not poisoned")
     }
 
     /// What is held of the key, to change it.
-    fn held(&self) -> std::sync::RwLockWriteGuard<'_, Held> {
+    fn write_held(&self) -> std::sync::RwLockWriteGuard<'_, Held> {
         self.held
             .write()
             .expect("Server identity hold is not poisoned")
@@ -477,23 +529,23 @@ impl KeptKey {
     fn get(self: &Arc<Self>) -> Result<IdentityMaterial> {
         let _getting = self.getting();
         let generation = {
-            let held = self.held_now();
+            let held = self.read_held();
             if let Some(material) = &held.material {
                 return Ok(material.clone());
             }
             held.generation
         };
         let material = match Marker::read(&self.marker)? {
-            Some(marker) => match marker.hardware_ref() {
-                Some(key_ref) => self.open_in_hardware(&marker, key_ref, generation)?,
-                None => self.software(&self.marked_software_key(marker)?)?,
+            Some(marker) => match marker.kept() {
+                Kept::Hardware(key_ref) => self.open_in_hardware(&marker, key_ref, generation)?,
+                Kept::Software(kept) => self.software(&self.marked_software_key(&marker, kept)?)?,
             },
             None => match self.file.read()? {
                 Some(key) => self.software(&self.unmarked(key)?)?,
                 None => self.make(generation)?,
             },
         };
-        let mut held = self.held();
+        let mut held = self.write_held();
         // Hardware refusing an earlier generation's key for good, while
         // this one was got, leaves this one to be held.
         if held.generation == generation {
@@ -507,16 +559,25 @@ impl KeptKey {
     /// hardware having refused it for good, as `reason` says, while it was
     /// in use: the next use gets it afresh, and is told why it cannot.
     fn refused_for_good(&self, generation: u64, reason: PermanentLossReason) {
-        let mut held = self.held();
+        let mut held = self.write_held();
         if held.generation != generation || held.material.is_none() {
             return;
         }
-        *held = Held {
-            generation: generation + 1,
-            fingerprint: held.fingerprint.take(),
-            material: None,
-        };
+        let fingerprint = held.fingerprint.take();
+        let let_go = std::mem::replace(
+            &mut *held,
+            Held {
+                generation: generation + 1,
+                fingerprint,
+                material: None,
+            },
+        );
+        // Dropped outside the lock, as dropping a hardware-backed key waits
+        // for its handle to close.
         drop(held);
+        drop(let_go);
+        // Where the server's clients are to be told the key can no longer be
+        // used, as well as the Log.
         tracing::error!(
             "Server identity key can no longer be used: {}. Open /serve to start again with a \
              new identity.",
@@ -593,30 +654,29 @@ impl KeptKey {
         Ok(material)
     }
 
-    /// The PKCS#8 private key the marker `marker` says software keeps, got
-    /// from there and checked against the fingerprint it records; one the
-    /// key file keeps is moved into the platform credential store where the
-    /// selection says.
-    fn marked_software_key(&self, marker: Marker) -> Result<Zeroizing<Vec<u8>>> {
-        let key = Zeroizing::new(match &marker {
-            Marker::SystemStore { item, .. } => match self.store.get(item) {
+    /// The PKCS#8 private key the marker `marker` says software keeps, as
+    /// `kept`, got from there and checked against the fingerprint it
+    /// records; one the key file keeps is moved into the platform credential
+    /// store where the selection says.
+    fn marked_software_key(
+        &self,
+        marker: &Marker,
+        kept: SoftwareKept,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let key = Zeroizing::new(match kept {
+            SoftwareKept::Store(item) => match self.store.get(&item) {
                 Ok(Stored::Found(key)) => key,
                 Ok(Stored::NoSuchItem) => {
-                    return Err(IdentityKeyUnavailable::item_gone(*item, &self.marker).into());
+                    return Err(IdentityKeyUnavailable::item_gone(item, &self.marker).into());
                 }
                 Err(unavailable) => {
                     return Err(IdentityKeyUnavailable::unanswered(&unavailable).into());
                 }
             },
-            Marker::File { .. } => self
+            SoftwareKept::File => self
                 .file
                 .read()?
                 .ok_or_else(|| IdentityKeyUnavailable::file_gone(&self.file.path, &self.marker))?,
-            Marker::MacosSecureEnclave { .. }
-            | Marker::WindowsTpm { .. }
-            | Marker::LinuxTpm { .. } => {
-                unreachable!("hardware keeps no software key")
-            }
         });
         let place = marker.place();
         if fingerprint_of(&key)? != marker.fingerprint() {
@@ -627,8 +687,8 @@ impl KeptKey {
             )
             .into());
         }
-        match marker {
-            Marker::SystemStore { .. } => {
+        match kept {
+            SoftwareKept::Store(_) => {
                 // The marker may be in place but not on the disk — writing it
                 // can fail having put it there — and a crash taking it would
                 // leave nothing to say the store keeps a key, so the next
@@ -637,12 +697,11 @@ impl KeptKey {
                 // be. A marker saying the file keeps the key needs no such
                 // writing: it is written only once the file is on the disk,
                 // so a crash taking it leaves the file, which keeps the key.
-                self.mark(&marker)?;
+                self.mark(marker)?;
                 tracing::info!("Server identity key is kept in {place}, as its marker records");
                 self.delete_file_left(&key);
             }
-            Marker::File { fingerprint } => self.move_from_file(&key, fingerprint),
-            _ => {}
+            SoftwareKept::File => self.move_from_file(&key, marker.fingerprint().to_owned()),
         }
         Ok(key)
     }
@@ -674,7 +733,7 @@ impl KeptKey {
         if !self.selection.moves_file_into_store() {
             tracing::info!(
                 "Server identity key is kept in an owner-only file in the data directory: {}",
-                self.selection.why()
+                self.selection.why_file_stays()
             );
             return;
         }
@@ -747,7 +806,7 @@ impl KeptKey {
             Ok(Some(left)) if left == key => self.file.delete(),
             Ok(Some(_)) => {
                 tracing::warn!(
-                    "{} keeps a key other than this Server's identity key, and is left as it is",
+                    "{} keeps a key other than this server's identity key, and is left as it is",
                     self.file.path.display()
                 );
                 return;
@@ -822,19 +881,14 @@ impl KeptKey {
                 );
                 self.software(&key)
             }
-            Creation::Only(IdentityStoreChoice::Hardware) => {
-                let cause = match self.hardware.probe() {
-                    HardwareProbe::Available => match self.make_in_hardware(generation)? {
-                        MadeInHardware::Made(material) => return Ok(material),
-                        MadeInHardware::NotMade(cause) => cause,
-                    },
-                    HardwareProbe::FixableBlock(cause) | HardwareProbe::Unavailable(cause) => cause,
-                };
-                Err(
-                    IdentityKeyUnavailable::hardware_alone(self.hardware.backend_name(), &cause)
-                        .into(),
+            Creation::Only(IdentityStoreChoice::Hardware) => match self.try_hardware(generation)? {
+                Ok(material) => Ok(material),
+                Err(failed) => Err(IdentityKeyUnavailable::hardware_alone(
+                    self.hardware.backend_name(),
+                    &failed,
                 )
-            }
+                .into()),
+            },
             Creation::HardwareFirst => self.make_hardware_first(generation),
         }
     }
@@ -842,32 +896,36 @@ impl KeptKey {
     /// A new key made in hardware, or else in the one tier of software the
     /// machine's identity policy allows: never silently in software, and
     /// never in the file where the policy allows the platform credential
-    /// store. Where the login keychain a Secure Enclave key's blob is kept
-    /// in is locked, unlocking it is what its user is told to do, unless the
-    /// policy allows the file.
+    /// store. Software is considered only where no hardware is there, or a
+    /// TPM refuses this user; whatever else stands in the way is for its
+    /// user to put right. Where the login keychain a Secure Enclave key's
+    /// blob is kept in is locked, unlocking it is what its user is told to
+    /// do, unless the policy allows the file.
     fn make_hardware_first(self: &Arc<Self>, generation: u64) -> Result<IdentityMaterial> {
         let backend = self.hardware.backend_name();
-        let cause = match self.hardware.probe() {
-            HardwareProbe::Available => match self.make_in_hardware(generation)? {
-                MadeInHardware::Made(material) => return Ok(material),
-                MadeInHardware::NotMade(cause) => cause,
-            },
-            HardwareProbe::FixableBlock(cause) | HardwareProbe::Unavailable(cause) => cause,
+        let failed = match self.try_hardware(generation)? {
+            Ok(material) => return Ok(material),
+            Err(failed) => failed,
+        };
+        let (cause, unlock_first) = match Fallback::of(&failed) {
+            Fallback::Eligible(cause) => (cause, false),
+            Fallback::UnlockFirst(cause) => (cause, true),
+            Fallback::Never => {
+                return Err(IdentityKeyUnavailable::not_made_in_hardware(backend, &failed).into());
+            }
         };
         let policy = IdentityPolicy::read(&self.data_dir)?;
-        if cause == HardwareCause::MacosKeychainLocked
-            && policy.allow_software != Some(SoftwareFallbackTier::File)
-        {
-            return Err(IdentityKeyUnavailable::unlock_first(backend, &cause).into());
+        if unlock_first && policy.allow_software != Some(SoftwareFallbackTier::File) {
+            return Err(IdentityKeyUnavailable::unlock_first(backend, cause).into());
         }
         match policy.allow_software {
             None => {
-                let strongest = if self.store.get(&ItemId::random()).is_ok() {
+                let strongest = if self.store_answers() {
                     SoftwareFallbackTier::System
                 } else {
                     SoftwareFallbackTier::File
                 };
-                Err(IdentityKeyUnavailable::fallback_eligible(backend, &cause, strongest).into())
+                Err(IdentityKeyUnavailable::fallback_eligible(backend, cause, strongest).into())
             }
             Some(SoftwareFallbackTier::System) => {
                 let key = new_software_key()?;
@@ -875,7 +933,7 @@ impl KeptKey {
                     Ok(item) => item,
                     Err(refused) => {
                         return Err(IdentityKeyUnavailable::store_refused_fallback(
-                            backend, &cause, &refused,
+                            backend, cause, &refused,
                         )
                         .into());
                     }
@@ -902,28 +960,49 @@ impl KeptKey {
         }
     }
 
+    /// Whether the platform credential store answers at all: asked for an
+    /// item nobody keeps, which changes nothing.
+    fn store_answers(&self) -> bool {
+        self.store.get(&ItemId::random()).is_ok()
+    }
+
+    /// A new key made in hardware, as [`Self::make_in_hardware`] makes it,
+    /// where a probe finds the hardware able to: where it is not, or could
+    /// not make it, why.
+    fn try_hardware(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<Result<IdentityMaterial, HardwareError>> {
+        Ok(Err(match self.hardware.probe() {
+            HardwareProbe::Available => return self.make_in_hardware(generation),
+            HardwareProbe::FixableBlock(cause) => HardwareError::FixableBlock(cause),
+            HardwareProbe::Unavailable(cause) => HardwareError::Unavailable(cause),
+            HardwareProbe::Transient(detail) => HardwareError::Transient(anyhow!(detail)),
+        }))
+    }
+
     /// A new key made in hardware, once it has signed and the marker naming
     /// it is on the disk: where the hardware could not make it, why, and
     /// where it made one that cannot be used, nothing is left of it that no
-    /// marker names.
-    fn make_in_hardware(self: &Arc<Self>, generation: u64) -> Result<MadeInHardware> {
+    /// marker names, its handle closed before it is deleted.
+    fn make_in_hardware(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<Result<IdentityMaterial, HardwareError>> {
         let backend = self.hardware.backend_name();
         let (key_ref, signer) = match self.hardware.create(&self.hardware_label) {
             Ok(made) => made,
-            Err(HardwareError::Unavailable(cause) | HardwareError::FixableBlock(cause)) => {
-                return Ok(MadeInHardware::NotMade(cause));
-            }
-            Err(failed) => {
-                return Err(IdentityKeyUnavailable::not_made_in_hardware(backend, &failed).into());
-            }
+            Err(failed) => return Ok(Err(failed)),
         };
         let fingerprint = fingerprint(signer.public_key());
         let delete_unmarked = || match self.hardware.delete(&key_ref) {
             Ok(()) => {}
-            Err(left) => tracing::warn!(
-                "a Server identity key never used is left in the {backend}: {left:#}"
-            ),
+            Err(left) => {
+                tracing::warn!("an identity key never used is left in the {backend}: {left:#}")
+            }
         };
+        // Minting takes the signer, and drops it, closing the key's handle,
+        // before it answers.
         let material = match self.minted(signer, generation, None) {
             Ok(material) => material,
             Err(refused) => {
@@ -937,17 +1016,18 @@ impl KeptKey {
             }
         };
         let marker = Marker::in_hardware(key_ref.clone(), fingerprint);
-        if self.mark_new(&marker, delete_unmarked)? == Marked::InPlace {
-            // Written again, for good, before the key is used; where it
-            // cannot be, the use fails, and the next gets the key the marker
-            // in place names.
-            self.mark(&marker)?;
-        }
+        let mut material = Some(material);
+        self.mark_new_for_good(&marker, || {
+            // Its handle closed first, so the platform deletes it whole.
+            drop(material.take());
+            delete_unmarked();
+        })?;
+        let material = material.expect("a key marked is held still");
         tracing::info!(
             "Server identity key is made and kept in the {backend}, hardware-backed: {}",
             self.selection.why()
         );
-        Ok(MadeInHardware::Made(material))
+        Ok(Ok(material))
     }
 
     /// Keeps the new key `key` in the platform credential store, marked as
@@ -959,13 +1039,9 @@ impl KeptKey {
             Ok(item) => item,
             Err(refused) => return Ok(Err(refused)),
         };
-        let marker = Marker::SystemStore { item, fingerprint };
-        if self.mark_new(&marker, || self.delete_unmarked_item(item))? == Marked::InPlace {
-            // Written again, for good, before the key is used; where it
-            // cannot be, the use fails, and the next gets the key from the
-            // item the marker in place names.
-            self.mark(&marker)?;
-        }
+        self.mark_new_for_good(&Marker::SystemStore { item, fingerprint }, || {
+            self.delete_unmarked_item(item);
+        })?;
         Ok(Ok(item))
     }
 
@@ -1007,12 +1083,23 @@ impl KeptKey {
         }
     }
 
+    /// Marks a key just made as `marker` says, as [`Self::mark_new`] does,
+    /// and writes a marker left in place but perhaps not on the disk again,
+    /// for good, before the key is used; where it cannot be, the use fails,
+    /// and the next gets the key the marker in place names.
+    fn mark_new_for_good(&self, marker: &Marker, delete_unmarked: impl FnOnce()) -> Result<()> {
+        if self.mark_new(marker, delete_unmarked)? == Marked::InPlace {
+            self.mark(marker)?;
+        }
+        Ok(())
+    }
+
     /// Takes the item `item`, which no marker names, out of the platform
     /// credential store, or Logs that it is left.
     fn delete_unmarked_item(&self, item: ItemId) {
         if let Err(left) = self.store.delete(&item) {
             tracing::warn!(
-                "a Server identity key never used is left in {PLATFORM_STORE}, as the item \
+                "an identity key never used is left in {PLATFORM_STORE}, as the item \
                  {item}: {left:#}"
             );
         }
@@ -1049,7 +1136,7 @@ impl KeptKey {
         };
         if let Err(left) = self.store.delete(&item) {
             tracing::warn!(
-                "an item the Server identity key was put in, which no marker names, is left in \
+                "an item the identity key was put in, which no marker names, is left in \
                  {PLATFORM_STORE}, as the item {item}: {left:#}"
             );
         }
@@ -1120,20 +1207,24 @@ impl Marker {
         }
     }
 
-    /// What hardware keeps the key as, where hardware keeps it.
-    fn hardware_ref(&self) -> Option<HardwareKeyRef> {
+    /// Where it says the key is kept: in software, or as what hardware
+    /// keeps it as.
+    fn kept(&self) -> Kept {
         match self {
-            Self::SystemStore { .. } | Self::File { .. } => None,
+            Self::SystemStore { item, .. } => Kept::Software(SoftwareKept::Store(*item)),
+            Self::File { .. } => Kept::Software(SoftwareKept::File),
             Self::MacosSecureEnclave { item, .. } => {
-                Some(HardwareKeyRef::MacosSecureEnclave { item: *item })
+                Kept::Hardware(HardwareKeyRef::MacosSecureEnclave { item: *item })
             }
-            Self::WindowsTpm { item, .. } => Some(HardwareKeyRef::WindowsTpm { item: *item }),
+            Self::WindowsTpm { item, .. } => {
+                Kept::Hardware(HardwareKeyRef::WindowsTpm { item: *item })
+            }
             Self::LinuxTpm {
                 parent_srk,
                 private_blob,
                 public_blob,
                 ..
-            } => Some(HardwareKeyRef::LinuxTpm {
+            } => Kept::Hardware(HardwareKeyRef::LinuxTpm {
                 parent_srk: *parent_srk,
                 private_blob: private_blob.clone(),
                 public_blob: public_blob.clone(),
@@ -1154,42 +1245,39 @@ impl Marker {
     /// Where it says the key is kept, by tier.
     fn backing(&self) -> IdentityBacking {
         let fingerprint = self.fingerprint().to_owned();
-        match self {
-            Self::SystemStore { .. } => IdentityBacking::Software {
+        match self.kept() {
+            Kept::Software(SoftwareKept::Store(_)) => IdentityBacking::Software {
                 tier: SoftwareFallbackTier::System,
                 fingerprint,
             },
-            Self::File { .. } => IdentityBacking::Software {
+            Kept::Software(SoftwareKept::File) => IdentityBacking::Software {
                 tier: SoftwareFallbackTier::File,
                 fingerprint,
             },
-            Self::MacosSecureEnclave { .. } | Self::WindowsTpm { .. } | Self::LinuxTpm { .. } => {
-                IdentityBacking::Hardware {
-                    backend: self
-                        .hardware_ref()
-                        .map_or("hardware", |key_ref| key_ref.backend_name()),
-                    fingerprint,
-                }
-            }
+            Kept::Hardware(key_ref) => IdentityBacking::Hardware {
+                backend: key_ref.backend_name(),
+                fingerprint,
+            },
         }
     }
 
     /// Where it says the key is kept, as the Log and its user are told.
     fn place(&self) -> String {
-        match self {
-            Self::SystemStore { item, .. } => format!("{PLATFORM_STORE}, as the item {item}"),
-            Self::File { .. } => "an owner-only file in the data directory".to_owned(),
-            Self::MacosSecureEnclave { item, .. } | Self::WindowsTpm { item, .. } => {
-                format!("the {}, as the item {item}", self.backing_name())
+        match (self, self.kept()) {
+            (_, Kept::Software(SoftwareKept::Store(item))) => {
+                format!("{PLATFORM_STORE}, as the item {item}")
             }
-            Self::LinuxTpm { .. } => format!("the {}", self.backing_name()),
+            (_, Kept::Software(SoftwareKept::File)) => {
+                "an owner-only file in the data directory".to_owned()
+            }
+            (
+                Self::MacosSecureEnclave { item, .. } | Self::WindowsTpm { item, .. },
+                Kept::Hardware(key_ref),
+            ) => {
+                format!("the {}, as the item {item}", key_ref.backend_name())
+            }
+            (_, Kept::Hardware(key_ref)) => format!("the {}", key_ref.backend_name()),
         }
-    }
-
-    /// The hardware it names, as its user knows it.
-    fn backing_name(&self) -> &'static str {
-        self.hardware_ref()
-            .map_or("hardware", |key_ref| key_ref.backend_name())
     }
 
     /// The marker at `path`, where there is one. One there that cannot be
@@ -1208,6 +1296,21 @@ impl Marker {
             }
         }
     }
+}
+
+/// Where a marker says a key is kept.
+enum Kept {
+    Software(SoftwareKept),
+    /// In hardware, as it keeps it.
+    Hardware(HardwareKeyRef),
+}
+
+/// Where a marker says software keeps a key.
+enum SoftwareKept {
+    /// In the platform credential store, as the item.
+    Store(ItemId),
+    /// In the key file beside the marker.
+    File,
 }
 
 /// How the marker naming a new key stands, once marking it is done.
@@ -1306,7 +1409,7 @@ pub(crate) enum IdentityProblemDisposition {
     RemediationOnly,
 }
 
-/// Why this Server's identity key could not be got from where its marker
+/// Why this server's identity key could not be got from where its marker
 /// says it is kept, or made, worded for its user, who can put it right.
 /// Whatever stood in the way, no key was made in its place, and the next use
 /// of the key tries again.
@@ -1315,7 +1418,7 @@ pub(crate) struct IdentityKeyUnavailable {
     disposition: IdentityProblemDisposition,
     hardware_backend: Option<&'static str>,
     cause: String,
-    remediation: String,
+    remediation: Option<String>,
 }
 
 /// What a user can do about a platform credential store that does not
@@ -1348,18 +1451,35 @@ const ITEM_GONE_HINT: &str = "Restore the item to the login keychain (a password
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const ITEM_GONE_HINT: &str = "Restore the item";
 
+/// How the identity key's user is told it ended every pairing and relay
+/// login, where it is given up for a new one.
+const NEW_IDENTITY: &str = "to give this server a new identity, ending its pairings and relay \
+                            logins";
+
+/// What the user of hardware that failed as `failed` says can do about it.
+fn hardware_remediation(failed: &HardwareError) -> String {
+    match failed {
+        HardwareError::Unavailable(cause) | HardwareError::FixableBlock(cause) => {
+            cause.remediation().to_owned()
+        }
+        HardwareError::PermanentRefusal(_) | HardwareError::Transient(_) => {
+            "Try again shortly.".to_owned()
+        }
+    }
+}
+
 impl IdentityKeyUnavailable {
     fn new(
         disposition: IdentityProblemDisposition,
         hardware_backend: Option<&'static str>,
         cause: String,
-        remediation: impl Into<String>,
+        remediation: Option<String>,
     ) -> Self {
         Self {
             disposition,
             hardware_backend,
             cause,
-            remediation: remediation.into(),
+            remediation,
         }
     }
 
@@ -1369,11 +1489,11 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::RemediationOnly,
             None,
             format!(
-                "this Server's identity key is kept in the platform credential store, \
+                "this server's identity key is kept in the platform credential store, \
                  {PLATFORM_STORE}, which did not answer ({unanswered:#}); no new key was made in \
                  its place."
             ),
-            UNANSWERED_HINT,
+            Some(UNANSWERED_HINT.to_owned()),
         )
     }
 
@@ -1384,15 +1504,14 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::RemediationOnly,
             None,
             format!(
-                "this Server's identity key is kept in the platform credential store, \
+                "this server's identity key is kept in the platform credential store, \
                  {PLATFORM_STORE}, as the item {item}, {ITEM_GONE}; no new key was made in its \
                  place."
             ),
-            format!(
-                "{ITEM_GONE_HINT}, or remove {} to give this Server a new identity, ending its \
-                 Pairings and Relay Logins.",
+            Some(format!(
+                "{ITEM_GONE_HINT}, or remove {} {NEW_IDENTITY}.",
                 marker.display()
-            ),
+            )),
         )
     }
 
@@ -1402,15 +1521,14 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::RemediationOnly,
             None,
             format!(
-                "this Server's identity key is kept in {}, which is gone; no new key was made in \
+                "this server's identity key is kept in {}, which is gone; no new key was made in \
                  its place.",
                 file.display()
             ),
-            format!(
-                "Restore the file, or remove {} to give this Server a new identity, ending its \
-                 Pairings and Relay Logins.",
+            Some(format!(
+                "Restore the file, or remove {} {NEW_IDENTITY}.",
                 marker.display()
-            ),
+            )),
         )
     }
 
@@ -1421,24 +1539,24 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::ConfirmedPermanentLoss,
             None,
             format!(
-                "the key kept in {place} is not this Server's identity key, {fingerprint}, as {} \
+                "the key kept in {place} is not this server's identity key, {fingerprint}, as {} \
                  records it; no new key was made in its place.",
                 marker.display()
             ),
-            String::new(),
+            None,
         )
     }
 
     /// The `backend` the marker at `marker` says keeps the key could not
     /// give it up, as `failed` says.
     fn in_hardware(backend: &'static str, failed: &HardwareError, marker: &Path) -> Self {
-        let kept = format!("this Server's identity key is kept in the {backend}, hardware-backed");
+        let kept = format!("this server's identity key is kept in the {backend}, hardware-backed");
         let not_made = "no new key was made in its place.";
         let (disposition, cause, remediation) = match failed {
             HardwareError::Unavailable(cause) => (
                 IdentityProblemDisposition::RemediationOnly,
                 format!("{kept}, but {}; {not_made}", cause.told()),
-                cause.remediation().to_owned(),
+                hardware_remediation(failed),
             ),
             HardwareError::FixableBlock(cause) => (
                 if *cause == HardwareCause::MacosKeychainLocked {
@@ -1447,13 +1565,13 @@ impl IdentityKeyUnavailable {
                     IdentityProblemDisposition::RemediationOnly
                 },
                 format!("{kept}, but {}; {not_made}", cause.told()),
-                cause.remediation().to_owned(),
+                hardware_remediation(failed),
             ),
             HardwareError::PermanentRefusal(reason) => (
                 IdentityProblemDisposition::ConfirmedPermanentLoss,
                 format!("{kept}, but {}; {not_made}", reason.told()),
                 format!(
-                    "Start again with a new identity, ending this Server's pairings and relay \
+                    "Start again with a new identity, ending this server's pairings and relay \
                      logins, by removing {}.",
                     marker.display()
                 ),
@@ -1461,38 +1579,40 @@ impl IdentityKeyUnavailable {
             HardwareError::Transient(error) => (
                 IdentityProblemDisposition::RemediationOnly,
                 format!("{kept}, which failed ({error:#}); {not_made}"),
-                "Try again shortly.".to_owned(),
+                hardware_remediation(failed),
             ),
         };
-        Self::new(disposition, Some(backend), cause, remediation)
+        Self::new(disposition, Some(backend), cause, Some(remediation))
     }
 
-    /// The `backend` failed to make a new key, as `failed` says, for want of
-    /// neither the hardware nor a fix its user can make.
+    /// The `backend` could not make a new key, as `failed` says, and no
+    /// software is to keep one in its place: what stands in the way is for
+    /// its user to put right, or passes.
     fn not_made_in_hardware(backend: &'static str, failed: &HardwareError) -> Self {
         Self::new(
             IdentityProblemDisposition::RemediationOnly,
             Some(backend),
-            format!("no new Server identity key could be made in the {backend}: {failed}."),
-            "Try again shortly.",
+            format!(
+                "no new identity key could be made for this server in the {backend}: {failed}."
+            ),
+            Some(hardware_remediation(failed)),
         )
     }
 
-    /// No new key could be made in the `backend`, as `cause` says, and
+    /// The `backend` could not make a new key, as `failed` says, and
     /// `SHAMAN_IDENTITY_STORE=hardware` names it alone.
-    fn hardware_alone(backend: &'static str, cause: &HardwareCause) -> Self {
+    fn hardware_alone(backend: &'static str, failed: &HardwareError) -> Self {
         Self::new(
             IdentityProblemDisposition::RemediationOnly,
             Some(backend),
             format!(
-                "no new Server identity key could be made in the {backend}, which \
-                 SHAMAN_IDENTITY_STORE=hardware names alone: {}.",
-                cause.told()
+                "no new identity key could be made for this server in the {backend}, which \
+                 SHAMAN_IDENTITY_STORE=hardware names alone: {failed}."
             ),
-            format!(
+            Some(format!(
                 "{} Otherwise unset SHAMAN_IDENTITY_STORE, or have it name another store.",
-                cause.remediation()
-            ),
+                hardware_remediation(failed)
+            )),
         )
     }
 
@@ -1503,13 +1623,14 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::RemediationOnly,
             None,
             format!(
-                "no new Server identity key could be made in the platform credential store, \
-                 {PLATFORM_STORE}, which SHAMAN_IDENTITY_STORE=system names alone ({refused:#})."
+                "no new identity key could be made for this server in the platform credential \
+                 store, {PLATFORM_STORE}, which SHAMAN_IDENTITY_STORE=system names alone \
+                 ({refused:#})."
             ),
-            format!(
+            Some(format!(
                 "{UNANSWERED_HINT} Otherwise unset SHAMAN_IDENTITY_STORE, or have it name another \
                  store."
-            ),
+            )),
         )
     }
 
@@ -1520,10 +1641,10 @@ impl IdentityKeyUnavailable {
             IdentityProblemDisposition::FixableUnlock,
             Some(backend),
             format!(
-                "no new Server identity key could be made in the {backend}: {}.",
+                "no new identity key could be made for this server in the {backend}: {}.",
                 cause.told()
             ),
-            cause.remediation(),
+            Some(cause.remediation().to_owned()),
         )
     }
 
@@ -1541,15 +1662,15 @@ impl IdentityKeyUnavailable {
             },
             Some(backend),
             format!(
-                "no new Server identity key could be made in the {backend}: {}.",
+                "no new identity key could be made for this server in the {backend}: {}.",
                 cause.told()
             ),
-            format!(
+            Some(format!(
                 "{} Otherwise allow this machine alone to keep it in {}, where it is not \
                  hardware-backed, with `shaman server identity allow-software {strongest}`.",
                 cause.remediation(),
                 software_place(strongest)
-            ),
+            )),
         )
     }
 
@@ -1568,23 +1689,23 @@ impl IdentityKeyUnavailable {
             },
             Some(backend),
             format!(
-                "no new Server identity key could be made in the {backend} ({}), nor in \
+                "no new identity key could be made for this server in the {backend} ({}), nor in \
                  {PLATFORM_STORE}, which this machine's identity policy allows instead \
                  ({refused:#}).",
                 cause.told()
             ),
-            format!(
+            Some(format!(
                 "{UNANSWERED_HINT} Otherwise allow this machine alone to keep it in {}, where it \
                  is not hardware-backed, with `shaman server identity allow-software file`.",
                 software_place(SoftwareFallbackTier::File)
-            ),
+            )),
         )
     }
 
     /// What can be done about it.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Server's Clients are told it")
+        expect(dead_code, reason = "the server's clients are told it")
     )]
     pub(crate) fn disposition(&self) -> IdentityProblemDisposition {
         self.disposition
@@ -1593,7 +1714,7 @@ impl IdentityKeyUnavailable {
     /// The hardware it concerns, where it concerns hardware.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Server's Clients are told it")
+        expect(dead_code, reason = "the server's clients are told it")
     )]
     pub(crate) fn hardware_backend(&self) -> Option<&'static str> {
         self.hardware_backend
@@ -1602,19 +1723,19 @@ impl IdentityKeyUnavailable {
     /// What failed.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Server's Clients are told it")
+        expect(dead_code, reason = "the server's clients are told it")
     )]
     pub(crate) fn cause(&self) -> &str {
         &self.cause
     }
 
-    /// What its user can do about it.
+    /// What its user can do about it, where there is anything.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the Server's Clients are told it")
+        expect(dead_code, reason = "the server's clients are told it")
     )]
-    pub(crate) fn remediation(&self) -> &str {
-        &self.remediation
+    pub(crate) fn remediation(&self) -> Option<&str> {
+        self.remediation.as_deref()
     }
 }
 
@@ -1634,10 +1755,9 @@ fn software_place(tier: SoftwareFallbackTier) -> String {
 
 impl std::fmt::Display for IdentityKeyUnavailable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.remediation.is_empty() {
-            formatter.write_str(&self.cause)
-        } else {
-            write!(formatter, "{} {}", self.cause, self.remediation)
+        match &self.remediation {
+            Some(remediation) => write!(formatter, "{} {remediation}", self.cause),
+            None => formatter.write_str(&self.cause),
         }
     }
 }
@@ -1651,7 +1771,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::serving::{FakeHardwareKeyStore, FakeIdentityStore, FakeKind};
+    use crate::serving::{
+        FakeHardwareKeyStore, FakeIdentityStore, FakeKind, hardware::FakeFailure,
+    };
 
     /// The DER SubjectPublicKeyInfo of the PKCS#8 key `private_key`.
     fn public_key_of(private_key: &[u8]) -> Vec<u8> {
@@ -2116,9 +2238,11 @@ mod tests {
         }
     }
 
-    /// A debug build, and `SHAMAN_IDENTITY_STORE=file`, leave a key file
-    /// where it is, marked as kept there, though the platform credential
-    /// store would take it, and the Log says why.
+    /// A debug build, `SHAMAN_IDENTITY_STORE=file`, and
+    /// `SHAMAN_IDENTITY_STORE=hardware`, which names the store a new key is
+    /// kept in alone, leave a key file where it is, marked as kept there,
+    /// though the platform credential store would take it, and the Log says
+    /// why.
     #[tokio::test]
     async fn a_key_file_is_not_moved_where_the_file_is_selected() {
         for (selection, why) in [
@@ -2126,6 +2250,11 @@ mod tests {
             (
                 Selection::Chosen(IdentityStoreChoice::File),
                 "SHAMAN_IDENTITY_STORE=file keeps it there",
+            ),
+            (
+                Selection::Chosen(IdentityStoreChoice::Hardware),
+                "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
+                 no key already kept",
             ),
         ] {
             let kept = KeyPair::generate().unwrap().serialize_der();
@@ -2457,7 +2586,7 @@ mod tests {
                 .unwrap_err(),
         );
         assert!(
-            told.contains(&item.to_string()) && told.contains("is not this Server's identity key"),
+            told.contains(&item.to_string()) && told.contains("is not this server's identity key"),
             "{told}"
         );
         assert_eq!(store.contents()[&item], other);
@@ -2485,7 +2614,7 @@ mod tests {
         );
         assert!(
             mismatched.contains("an owner-only file")
-                && mismatched.contains("is not this Server's identity key"),
+                && mismatched.contains("is not this server's identity key"),
             "{mismatched}"
         );
         assert_eq!(fs::read(&path).unwrap(), other);
@@ -3061,20 +3190,23 @@ mod tests {
                 assert!(
                     problem
                         .remediation()
+                        .unwrap()
                         .contains(&format!("allow-software {strongest}")),
                     "{}",
-                    problem.remediation()
+                    problem.remediation().unwrap()
                 );
                 if probe == HardwareProbe::FixableBlock(HardwareCause::LinuxTpmPermissionDenied) {
                     assert!(
                         problem
                             .remediation()
+                            .unwrap()
                             .starts_with("Add this user to the tss group")
                             && problem
                                 .remediation()
+                                .unwrap()
                                 .contains("sudo usermod -aG tss \"$USER\""),
                         "{}",
-                        problem.remediation()
+                        problem.remediation().unwrap()
                     );
                     assert!(
                         problem.cause().contains("/dev/tpmrm0"),
@@ -3085,6 +3217,153 @@ mod tests {
                 assert_nothing_made(directory.path(), &store, &hardware);
             }
         }
+    }
+
+    /// Only hardware that is not there at all, or a TPM this user may not
+    /// use, lets software keep a first key in its place, as far as the
+    /// machine's identity policy allows. Whatever else stands in the way —
+    /// a Mac to unlock, a network logon, a prompt Windows would show, a TPM
+    /// locked out or busy, hardware failing for a while or for good — is for
+    /// its user to put right, and no software keeps the key, whatever the
+    /// policy allows; a locked login keychain is to be unlocked. Each stands
+    /// alike whether the probe finds it or making the key does, and each is
+    /// told without capitalising a domain term.
+    #[tokio::test]
+    async fn only_missing_hardware_or_a_refusing_tpm_lets_software_keep_a_first_key() {
+        use IdentityProblemDisposition::{FallbackEligible, FixableUnlock, RemediationOnly};
+        let eligible = FallbackEligible {
+            strongest_software_tier: SoftwareFallbackTier::System,
+        };
+        let cases: [(FakeFailure, IdentityProblemDisposition); 12] = [
+            (
+                || HardwareError::Unavailable(HardwareCause::NoBackend),
+                eligible,
+            ),
+            (
+                || HardwareError::Unavailable(HardwareCause::NoHardware("a VM".to_owned())),
+                eligible,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::LinuxTpmPermissionDenied),
+                eligible,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::MacosKeychainLocked),
+                FixableUnlock,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::MacosKeychainItemMissing),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::MacosEnclaveAuthLocked),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::WindowsNetworkLogon),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::WindowsSilentContext),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::TpmLockout),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::FixableBlock(HardwareCause::TpmBusy),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::Transient(anyhow!("TBS reset")),
+                RemediationOnly,
+            ),
+            (
+                || HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost),
+                RemediationOnly,
+            ),
+        ];
+        for (failure, disposition) in cases {
+            let probed = match failure() {
+                HardwareError::Unavailable(cause) => Some(HardwareProbe::Unavailable(cause)),
+                HardwareError::FixableBlock(cause) => Some(HardwareProbe::FixableBlock(cause)),
+                HardwareError::Transient(error) => {
+                    Some(HardwareProbe::Transient(error.to_string()))
+                }
+                // No probe finds a key refused for good: there is none yet.
+                HardwareError::PermanentRefusal(_) => None,
+            };
+            for at_probe in [true, false] {
+                if at_probe && probed.is_none() {
+                    continue;
+                }
+                for allowed in [None, Some(SoftwareFallbackTier::System)] {
+                    let directory = tempfile::tempdir().unwrap();
+                    allow(directory.path(), allowed);
+                    let (store, hardware) = fresh(FakeKind::WindowsTpm);
+                    match &probed {
+                        Some(probe) if at_probe => hardware.set_probe(probe.clone()),
+                        _ => hardware.fail_create(Some(failure)),
+                    }
+                    let made =
+                        IdentityKey::kept_in(directory.path(), hardware_first(&store, &hardware))
+                            .public_key()
+                            .await;
+                    let case = format!("{:?} at the probe: {at_probe}, {allowed:?}", failure());
+                    if allowed.is_some() && disposition == eligible {
+                        made.unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                        assert_eq!(
+                            marker(directory.path())["kept_in"],
+                            "system_store",
+                            "{case}"
+                        );
+                        continue;
+                    }
+                    let error = made
+                        .err()
+                        .unwrap_or_else(|| panic!("{case}: a key is made"));
+                    assert_eq!(problem(&error).disposition(), disposition, "{case}");
+                    crate::serving::assert_lowercase_domain_terms(&told(&error));
+                    assert_nothing_made(directory.path(), &store, &hardware);
+                }
+            }
+        }
+    }
+
+    /// Hardware whose probe does not answer in time is no reason to keep a
+    /// first key in software, whatever the machine's identity policy
+    /// allows: it may answer the next time, and its user is told to try
+    /// again.
+    #[tokio::test]
+    async fn hardware_whose_probe_does_not_answer_is_to_be_tried_again() {
+        let directory = tempfile::tempdir().unwrap();
+        allow(directory.path(), Some(SoftwareFallbackTier::File));
+        let (store, hardware) = fresh(FakeKind::LinuxTpm);
+        let stalled = hardware.stall_next();
+        let error = IdentityKey::kept_in(
+            directory.path(),
+            IdentityKeeping {
+                store_timeout: Duration::from_millis(20),
+                ..hardware_first(&store, &hardware)
+            },
+        )
+        .public_key()
+        .await
+        .unwrap_err();
+        let problem = problem(&error);
+        assert_eq!(
+            problem.disposition(),
+            IdentityProblemDisposition::RemediationOnly
+        );
+        assert!(
+            problem.cause().contains("did not answer within 20ms"),
+            "{}",
+            problem.cause()
+        );
+        assert_eq!(problem.remediation(), Some("Try again shortly."));
+        assert_nothing_made(directory.path(), &store, &hardware);
+        drop(stalled);
     }
 
     /// Where no hardware can keep a first key, it is kept in the one tier
@@ -3193,9 +3472,12 @@ mod tests {
             );
             assert_eq!(problem.hardware_backend(), Some("Secure Enclave"));
             assert!(
-                problem.remediation().contains("security unlock-keychain"),
+                problem
+                    .remediation()
+                    .unwrap()
+                    .contains("security unlock-keychain"),
                 "{}",
-                problem.remediation()
+                problem.remediation().unwrap()
             );
             assert_nothing_made(directory.path(), &store, &hardware);
         }
@@ -3423,6 +3705,11 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(hardware.key_count(), 0, "the key is deleted");
+        assert_eq!(
+            hardware.deleted_while_open(),
+            0,
+            "the key is deleted once its handle is closed"
+        );
 
         hardware.refuse_signing_after(Some(0));
         fs::create_dir(&data_dir).unwrap();
@@ -3433,11 +3720,14 @@ mod tests {
             IdentityProblemDisposition::RemediationOnly
         );
         assert!(
-            problem.cause().contains("no new Server identity key"),
+            problem
+                .cause()
+                .contains("no new identity key could be made for this server"),
             "{}",
             problem.cause()
         );
         assert_nothing_made(&data_dir, &store, &hardware);
+        assert_eq!(hardware.deleted_while_open(), 0);
 
         hardware.refuse_signing_after(None);
         identity.public_key().await.unwrap();
@@ -3503,9 +3793,10 @@ mod tests {
         assert!(
             problem
                 .remediation()
+                .unwrap()
                 .starts_with("Start again with a new identity"),
             "{}",
-            problem.remediation()
+            problem.remediation().unwrap()
         );
         assert_eq!(marker(directory.path()), marked);
         assert_eq!(hardware.key_count(), 1, "no key is made in its place");
@@ -3610,7 +3901,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&marked).unwrap()).unwrap();
         let (disposition, told) = refused(directory.path(), hardware.clone()).await;
         assert_eq!(disposition, ConfirmedPermanentLoss, "{told}");
-        assert!(told.contains("is not this Server's"), "{told}");
+        assert!(told.contains("is not this server's"), "{told}");
 
         // A marker copied from a machine of another platform.
         let foreign = if cfg!(target_os = "macos") {
@@ -3748,6 +4039,37 @@ mod tests {
             "got afresh from its file"
         );
         assert_eq!(identity.generation(), 2);
+    }
+
+    /// A key replaced while the hardware goes on to refuse the one let go
+    /// of: the refusal ends nothing, finding its generation over, and no
+    /// generation is had twice.
+    #[tokio::test]
+    async fn a_refusal_of_a_key_replaced_ends_nothing_held_since() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, hardware) = fresh(FakeKind::LinuxTpm);
+        // The key signs its certificate, and refuses from then on.
+        hardware.refuse_signing_after(Some(1));
+        let identity = IdentityKey::kept_in(directory.path(), hardware_first(&store, &hardware));
+        identity.public_key().await.unwrap();
+        let let_go = identity.signer().await.unwrap();
+
+        let replacement = KeyPair::generate().unwrap();
+        let signer =
+            IdentitySigner::new(SoftwareSigner::from_pkcs8(&replacement.serialize_der()).unwrap())
+                .unwrap();
+        assert_eq!(identity.swap(signer).unwrap(), 1);
+        let_go.sign(b"refused").unwrap_err();
+        assert_eq!(identity.generation(), 1);
+        assert!(
+            identity.inspect().unwrap().held,
+            "the replacement is held still"
+        );
+        assert_eq!(
+            identity.public_key().await.unwrap(),
+            replacement.subject_public_key_info()
+        );
+        assert_eq!(identity.clear(), 2);
     }
 
     /// How a key stands is read from the data directory alone, asking

@@ -112,7 +112,9 @@ use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
 #[cfg(test)]
-pub(crate) use hardware::{FakeHardwareKeyStore, FakeKind, NoHardwareKeyStore};
+pub(crate) use hardware::{
+    FakeHardwareKeyStore, FakeKind, NoHardwareKeyStore, assert_lowercase_domain_terms,
+};
 pub(crate) use hardware::{HardwareSigning, IDENTITY_SIGN_TIMEOUT, platform_hardware_key_store};
 pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,

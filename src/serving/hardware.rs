@@ -1,4 +1,4 @@
-//! Hardware a Server's identity key can be kept in, where it cannot be
+//! Hardware a server's identity key can be kept in, where it cannot be
 //! read out or copied to another machine (ADR-0096, ADR-0097): the Secure
 //! Enclave on macOS, and a TPM 2.0 on Windows and Linux. A
 //! [`HardwareKeyStore`] makes, opens and deletes such keys, answering each
@@ -61,8 +61,11 @@ pub(crate) enum HardwareProbe {
     /// The hardware is there, but something its user can put right stands in
     /// the way.
     FixableBlock(HardwareCause),
-    /// No hardware this Server can use is there.
+    /// No hardware this server can use is there.
     Unavailable(HardwareCause),
+    /// The hardware did not answer, as said: it may yet, so this is no
+    /// reason to keep a key in software instead.
+    Transient(String),
 }
 
 /// What the marker records of a key kept in hardware, to open it again.
@@ -156,8 +159,6 @@ pub(crate) enum HardwareCause {
     /// The machine has no such hardware, or none the platform offers this
     /// Server, as `detail` says.
     NoHardware(String),
-    /// The hardware did not answer, as `detail` says.
-    NotAnswering(String),
     /// `/dev/tpmrm0` refuses this user (`EACCES`, `EPERM`).
     LinuxTpmPermissionDenied,
     /// The Secure Enclave is there, but the login keychain its key's blob is
@@ -191,9 +192,6 @@ impl HardwareCause {
             Self::NoHardware(detail) => {
                 format!("no {} is available here ({detail})", platform_hardware())
             }
-            Self::NotAnswering(detail) => {
-                format!("the {} did not answer ({detail})", platform_hardware())
-            }
             Self::LinuxTpmPermissionDenied => {
                 "this user may not use the TPM at /dev/tpmrm0".to_owned()
             }
@@ -222,9 +220,9 @@ impl HardwareCause {
     /// What its user can do about it.
     pub(crate) fn remediation(&self) -> &'static str {
         match self {
-            Self::NoBackend => "Keep this Server's identity in software instead.",
+            Self::NoBackend => "Keep this server's identity in software instead.",
             Self::NoHardware(_) => NO_HARDWARE_HINT,
-            Self::NotAnswering(_) | Self::TpmBusy => "Try again shortly.",
+            Self::TpmBusy => "Try again shortly.",
             Self::LinuxTpmPermissionDenied => {
                 "Add this user to the tss group with `sudo usermod -aG tss \"$USER\"`, log in \
                  again, and try again. Where /dev/tpmrm0 is 0600 root:root, a udev rule must also \
@@ -326,20 +324,13 @@ impl PermanentLossReason {
                 "the key is kept in hardware of another platform, as a data directory copied \
                  from another machine names"
             }
-            Self::FingerprintMismatch => "the key the hardware keeps is not this Server's",
+            Self::FingerprintMismatch => "the key the hardware keeps is not this server's",
         }
     }
 }
 
 /// Why hardware did not do as it was asked, by kind, so nothing reads its
 /// words to tell what to do.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no platform's hardware is kept in until its backend is"
-    )
-)]
 #[derive(Debug)]
 pub(crate) enum HardwareError {
     /// No hardware this Server can use is there.
@@ -462,9 +453,7 @@ impl HardwareKeyStore for BoundedHardwareStore {
                 |store| store.probe(),
                 |_, _| {},
             )
-            .unwrap_or_else(|unanswered| {
-                HardwareProbe::FixableBlock(HardwareCause::NotAnswering(format!("{unanswered:#}")))
-            })
+            .unwrap_or_else(|unanswered| HardwareProbe::Transient(format!("{unanswered:#}")))
     }
 
     fn create(&self, label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
@@ -472,7 +461,10 @@ impl HardwareKeyStore for BoundedHardwareStore {
         self.call(
             move |store| store.create(&label),
             |store, made| {
-                if let Ok((key_ref, _)) = made {
+                if let Ok((key_ref, signer)) = made {
+                    // Its handle closed first, so the platform deletes it
+                    // whole.
+                    drop(signer);
                     match store.delete(&key_ref) {
                         Ok(()) => tracing::info!(
                             "a hardware-backed key made after its use was given up on is deleted"
@@ -499,6 +491,22 @@ impl HardwareKeyStore for BoundedHardwareStore {
     }
 }
 
+/// Asserts that `said` capitalises no domain term, as text its user reads
+/// never does.
+#[cfg(test)]
+pub(crate) fn assert_lowercase_domain_terms(said: &str) {
+    for term in [
+        "Server", "Pairing", "Relay", "Login", "Peer", "Remote", "Invite", "Notice",
+    ] {
+        assert!(
+            !said
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == term || word.strip_suffix('s') == Some(term)),
+            "{term} is capitalised in: {said}"
+        );
+    }
+}
+
 /// How a [`FakeHardwareKeyStore`] fails a call: a new error each time it is
 /// asked.
 #[cfg(test)]
@@ -512,7 +520,7 @@ pub(crate) struct FakeHardwareKeyStore {
     /// The kind of key it makes, as its key refs name it.
     makes: FakeKind,
     signing: HardwareSigning,
-    state: Mutex<FakeHardware>,
+    state: Arc<Mutex<FakeHardware>>,
     /// What the next call waits on, where it is to wait.
     stalled: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
@@ -537,10 +545,21 @@ struct FakeHardware {
     /// before it refuses for good.
     refusing_after: Option<usize>,
     keys: HashMap<ItemId, Vec<u8>>,
-    probes: usize,
-    creates: usize,
-    opens: usize,
-    deletes: usize,
+    /// How many handles are open on each key, held by a signer's thread.
+    open_handles: HashMap<ItemId, usize>,
+    /// How many deletes came while a handle was open on the key.
+    deleted_while_open: usize,
+    calls: FakeCalls,
+}
+
+/// How many of each call a [`FakeHardwareKeyStore`] has been asked.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FakeCalls {
+    pub(crate) probes: usize,
+    pub(crate) creates: usize,
+    pub(crate) opens: usize,
+    pub(crate) deletes: usize,
 }
 
 #[cfg(test)]
@@ -553,7 +572,7 @@ impl FakeHardwareKeyStore {
                 sign_timeout: Duration::from_secs(10),
                 busy_backoff: Duration::from_millis(1),
             },
-            state: Mutex::default(),
+            state: Arc::default(),
             stalled: Mutex::default(),
         }
     }
@@ -598,16 +617,23 @@ impl FakeHardwareKeyStore {
         released
     }
 
-    /// How many probes, creates, opens and deletes it has been asked.
-    pub(crate) fn calls(&self) -> [usize; 4] {
-        let state = self.state();
-        [state.probes, state.creates, state.opens, state.deletes]
+    /// How many of each call it has been asked.
+    pub(crate) fn calls(&self) -> FakeCalls {
+        self.state().calls
     }
 
     /// How many probes, creates, opens and deletes it has been asked, all
-    /// told: none, for a Server that never touched its hardware.
+    /// told: none, for a server that never touched its hardware.
     pub(crate) fn touched(&self) -> usize {
-        self.calls().iter().sum()
+        let calls = self.calls();
+        calls.probes + calls.creates + calls.opens + calls.deletes
+    }
+
+    /// How many deletes came while a handle was open on the key, as a
+    /// platform may refuse, or half carry out: none, where each key is
+    /// deleted only once what signed with it is dropped.
+    pub(crate) fn deleted_while_open(&self) -> usize {
+        self.state().deleted_while_open
     }
 
     /// How many keys it keeps.
@@ -643,19 +669,24 @@ impl FakeHardwareKeyStore {
     /// What signs with the PKCS#8 key `key`.
     fn signer(
         &self,
+        item: ItemId,
         key: Vec<u8>,
         refusing_after: Option<usize>,
     ) -> Result<IdentitySigner, HardwareError> {
+        let state = Arc::clone(&self.state);
         let signer = HardwareSigner::spawn(
             move || {
                 let key = crate::signer::SoftwareSigner::from_pkcs8(&key)
                     .map_err(HardwareError::Transient)?;
                 let public_key = crate::signer::Signer::public_key(&key);
+                *state.lock().unwrap().open_handles.entry(item).or_default() += 1;
                 Ok((
                     public_key,
                     FakeHandle {
                         key,
                         refusing_after,
+                        item,
+                        state,
                     },
                 ))
             },
@@ -670,6 +701,17 @@ impl FakeHardwareKeyStore {
 struct FakeHandle {
     key: crate::signer::SoftwareSigner,
     refusing_after: Option<usize>,
+    item: ItemId,
+    state: Arc<Mutex<FakeHardware>>,
+}
+
+#[cfg(test)]
+impl Drop for FakeHandle {
+    fn drop(&mut self) {
+        if let Some(open) = self.state.lock().unwrap().open_handles.get_mut(&self.item) {
+            *open -= 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -705,7 +747,7 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
     fn probe(&self) -> HardwareProbe {
         self.answering();
         let mut state = self.state();
-        state.probes += 1;
+        state.calls.probes += 1;
         state.probe.clone().unwrap_or(HardwareProbe::Available)
     }
 
@@ -713,7 +755,7 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
         self.answering();
         let (key, refusing_after, item) = {
             let mut state = self.state();
-            state.creates += 1;
+            state.calls.creates += 1;
             if let Some(failure) = state.failing_create {
                 return Err(failure());
             }
@@ -723,6 +765,9 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
                 }
                 Some(HardwareProbe::Unavailable(cause)) => {
                     return Err(HardwareError::Unavailable(cause));
+                }
+                Some(HardwareProbe::Transient(detail)) => {
+                    return Err(HardwareError::Transient(anyhow!(detail)));
                 }
                 Some(HardwareProbe::Available) | None => {}
             }
@@ -742,19 +787,20 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
                 public_blob: b"fake public".to_vec(),
             },
         };
-        Ok((key_ref, self.signer(key, refusing_after)?))
+        Ok((key_ref, self.signer(item, key, refusing_after)?))
     }
 
     fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
         self.answering();
-        let (key, refusing_after) = {
+        let (item, key, refusing_after) = {
             let mut state = self.state();
-            state.opens += 1;
+            state.calls.opens += 1;
             if let Some(failure) = state.failing_open {
                 return Err(failure());
             }
-            let kept = Self::item_of(key_ref).and_then(|item| state.keys.get(&item).cloned());
-            let Some(key) = kept else {
+            let kept = Self::item_of(key_ref)
+                .and_then(|item| Some((item, state.keys.get(&item).cloned()?)));
+            let Some((item, key)) = kept else {
                 return Err(match key_ref {
                     HardwareKeyRef::MacosSecureEnclave { .. } => {
                         HardwareError::FixableBlock(HardwareCause::MacosKeychainItemMissing)
@@ -767,19 +813,25 @@ impl HardwareKeyStore for FakeHardwareKeyStore {
                     }
                 });
             };
-            (key, state.refusing_after)
+            (item, key, state.refusing_after)
         };
-        self.signer(key, refusing_after)
+        self.signer(item, key, refusing_after)
     }
 
     fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
         self.answering();
         let mut state = self.state();
-        state.deletes += 1;
+        state.calls.deletes += 1;
         if let Some(failure) = state.failing_delete {
             return Err(failure());
         }
         if let Some(item) = Self::item_of(key_ref) {
+            if state.open_handles.get(&item).is_some_and(|open| *open > 0) {
+                state.deleted_while_open += 1;
+                return Err(HardwareError::Transient(anyhow!(
+                    "a handle is open on the key still"
+                )));
+            }
             state.keys.remove(&item);
         }
         Ok(())
@@ -887,7 +939,13 @@ mod tests {
         signer.sign(b"message").unwrap();
         let opened = store.open(&key_ref).unwrap();
         assert_eq!(opened.public_key(), signer.public_key());
+        assert!(
+            store.delete(&key_ref).is_err(),
+            "the fake refuses to delete a key a handle is open on"
+        );
+        drop((signer, opened));
         store.delete(&key_ref).unwrap();
+        assert_eq!(fake.deleted_while_open(), 1);
         assert!(matches!(
             store.open(&key_ref),
             Err(HardwareError::PermanentRefusal(
@@ -928,7 +986,6 @@ mod tests {
         let causes = [
             HardwareCause::NoBackend,
             HardwareCause::NoHardware("detail".to_owned()),
-            HardwareCause::NotAnswering("detail".to_owned()),
             HardwareCause::LinuxTpmPermissionDenied,
             HardwareCause::MacosKeychainLocked,
             HardwareCause::MacosKeychainItemMissing,
@@ -942,8 +999,8 @@ mod tests {
             let (told, remediation) = (cause.told(), cause.remediation());
             assert!(!told.is_empty() && !remediation.is_empty(), "{cause:?}");
             assert!(remediation.ends_with('.'), "{cause:?}: {remediation}");
-            for term in ["Pairing", "Relay Login", "Server identity"] {
-                assert!(!remediation.contains(term), "{cause:?}: {remediation}");
+            for said in [told.as_str(), remediation] {
+                assert_lowercase_domain_terms(said);
             }
         }
         assert!(
@@ -970,11 +1027,12 @@ mod tests {
                 HardwareError::PermanentRefusal(reason).to_string(),
                 reason.told()
             );
+            assert_lowercase_domain_terms(reason.told());
         }
     }
 
-    /// Hardware that does not answer in time is given up on: a probe finds
-    /// it not answering, and anything else fails transiently. A key it makes
+    /// Hardware that does not answer in time is given up on: a probe, and
+    /// anything else, fails transiently. A key it makes
     /// once its create has been given up on is deleted, as no marker will
     /// name it.
     #[test]
@@ -983,13 +1041,13 @@ mod tests {
         let store = BoundedHardwareStore::new(fake.clone(), Duration::from_millis(20));
 
         let stalled = fake.stall_next();
-        let HardwareProbe::FixableBlock(HardwareCause::NotAnswering(detail)) = store.probe() else {
-            panic!("a probe given up on finds the hardware not answering");
+        let HardwareProbe::Transient(detail) = store.probe() else {
+            panic!("a probe given up on fails transiently");
         };
         assert_eq!(detail, "it did not answer within 20ms");
         drop(stalled);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while fake.calls()[0] == 0 {
+        while fake.calls().probes == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the probe given up on is answered"
@@ -1004,7 +1062,7 @@ mod tests {
         assert_eq!(error.to_string(), "it did not answer within 20ms");
         drop(stalled);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while fake.calls()[3] == 0 {
+        while fake.calls().deletes == 0 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the key made is deleted"
@@ -1012,5 +1070,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(fake.key_count(), 0);
+        assert_eq!(
+            fake.deleted_while_open(),
+            0,
+            "the key is deleted once its handle is closed"
+        );
     }
 }

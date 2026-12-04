@@ -21,7 +21,11 @@
 )]
 
 use std::{
-    sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -98,9 +102,21 @@ struct Request {
 }
 
 /// Signs with one hardware-backed key, on a thread of the key's own.
+///
+/// Dropping it closes the key's handle before the drop returns, so the key
+/// can be deleted then: a platform may refuse to delete a key a handle is
+/// still open on, or leave it half deleted. It waits for that no longer
+/// than a signature may take, in case the hardware has wedged mid-signature.
 pub(crate) struct HardwareSigner {
     public_key: Vec<u8>,
-    requests: SyncSender<Request>,
+    /// Where requests are sent, until the signer is dropped.
+    requests: Option<SyncSender<Request>>,
+    /// Whether the signer is being dropped, so nobody waits for any
+    /// signature still queued.
+    closing: Arc<AtomicBool>,
+    /// Told, by being dropped, once the signing thread has closed the key's
+    /// handle and ended.
+    ended: std::sync::Mutex<mpsc::Receiver<()>>,
     sign_timeout: Duration,
 }
 
@@ -114,9 +130,14 @@ impl HardwareSigner {
     ) -> Result<Self, HardwareError> {
         let (requests, waiting) = mpsc::sync_channel::<Request>(QUEUED_SIGNATURES);
         let (opened, opening) = mpsc::sync_channel(1);
+        let (end, ended) = mpsc::sync_channel::<()>(0);
+        let closing = Arc::new(AtomicBool::new(false));
+        let closed = Arc::clone(&closing);
         thread::Builder::new()
             .name("shaman-hw-signer".to_owned())
             .spawn(move || {
+                // Dropped last, once the handle is closed.
+                let _end = end;
                 let mut handle = match open() {
                     Ok((public_key, handle)) => {
                         let _ = opened.send(Ok(public_key));
@@ -128,8 +149,9 @@ impl HardwareSigner {
                     }
                 };
                 while let Ok(request) = waiting.recv() {
-                    // Nobody waits for a signature given up on.
-                    if Instant::now() >= request.given_up_at {
+                    // Nobody waits for a signature given up on, nor for any
+                    // still queued once the signer is dropped.
+                    if closed.load(Ordering::Acquire) || Instant::now() >= request.given_up_at {
                         continue;
                     }
                     let signed = sign_healing(&mut handle, &request.message, signing.busy_backoff);
@@ -146,7 +168,9 @@ impl HardwareSigner {
         })?;
         Ok(Self {
             public_key,
-            requests,
+            requests: Some(requests),
+            closing,
+            ended: std::sync::Mutex::new(ended),
             sign_timeout: signing.sign_timeout,
         })
     }
@@ -163,7 +187,11 @@ impl HardwareSigner {
             answer,
             given_up_at: Instant::now() + self.sign_timeout,
         };
-        match self.requests.try_send(request) {
+        let requests = self
+            .requests
+            .as_ref()
+            .expect("requests are sent until the drop");
+        match requests.try_send(request) {
             Ok(()) => Ok(answered),
             Err(TrySendError::Full(_)) => Err(HardwareError::Transient(anyhow!(
                 "{QUEUED_SIGNATURES} signatures are waiting on the key already"
@@ -186,6 +214,26 @@ impl HardwareSigner {
             Err(RecvTimeoutError::Disconnected) => Err(HardwareError::Transient(anyhow!(
                 "the key's signing thread ended without answering"
             ))),
+        }
+    }
+}
+
+impl Drop for HardwareSigner {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        drop(self.requests.take());
+        let timeout = self.sign_timeout;
+        let ended = self
+            .ended
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ended = blocking(|| ended.recv_timeout(timeout));
+        if let Err(RecvTimeoutError::Timeout) = ended {
+            tracing::warn!(
+                "a hardware-backed key's signing thread did not close its handle within {:?}, and \
+                 is left to close it once the hardware answers",
+                self.sign_timeout
+            );
         }
     }
 }
@@ -255,8 +303,8 @@ fn sign_healing(
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
     use rcgen::{KeyPair, PublicKeyData};
@@ -300,7 +348,7 @@ mod tests {
 
     impl SigningHandle for ScriptedHandle {
         fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
-            self.seen.signs.fetch_add(1, Ordering::SeqCst);
+            self.seen.signs.fetch_add(1, AtomicOrdering::SeqCst);
             self.seen
                 .threads
                 .lock()
@@ -332,7 +380,7 @@ mod tests {
         }
 
         fn reopen(&mut self) -> Result<(), HardwareError> {
-            self.seen.reopens.fetch_add(1, Ordering::SeqCst);
+            self.seen.reopens.fetch_add(1, AtomicOrdering::SeqCst);
             Ok(())
         }
     }
@@ -442,7 +490,7 @@ mod tests {
     fn a_busy_chip_is_asked_again_a_few_times() {
         let (signer, seen, script) = scripted(vec![Step::Busy, Step::Busy], quick());
         signer.sign(b"message").unwrap();
-        assert_eq!(seen.signs.load(Ordering::SeqCst), 3);
+        assert_eq!(seen.signs.load(AtomicOrdering::SeqCst), 3);
 
         script
             .lock()
@@ -453,7 +501,11 @@ mod tests {
             refused(&error),
             HardwareError::FixableBlock(HardwareCause::TpmBusy)
         ));
-        assert_eq!(seen.signs.load(Ordering::SeqCst), 6, "three more attempts");
+        assert_eq!(
+            seen.signs.load(AtomicOrdering::SeqCst),
+            6,
+            "three more attempts"
+        );
     }
 
     /// A lost handle is opened again once, and the signature asked again;
@@ -463,12 +515,12 @@ mod tests {
     fn a_lost_handle_is_opened_again_once() {
         let (signer, seen, script) = scripted(vec![Step::Lost], quick());
         signer.sign(b"message").unwrap();
-        assert_eq!(seen.reopens.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.reopens.load(AtomicOrdering::SeqCst), 1);
 
         script.lock().unwrap().extend([Step::Lost, Step::Lost]);
         let error = signer.sign(b"message").unwrap_err();
         assert!(matches!(refused(&error), HardwareError::Transient(_)));
-        assert_eq!(seen.reopens.load(Ordering::SeqCst), 2);
+        assert_eq!(seen.reopens.load(AtomicOrdering::SeqCst), 2);
         signer.sign(b"message").unwrap();
     }
 
@@ -482,8 +534,8 @@ mod tests {
             refused(&error),
             HardwareError::PermanentRefusal(PermanentLossReason::LinuxTpmIntegrity)
         ));
-        assert_eq!(seen.signs.load(Ordering::SeqCst), 1);
-        assert_eq!(seen.reopens.load(Ordering::SeqCst), 0);
+        assert_eq!(seen.signs.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(seen.reopens.load(AtomicOrdering::SeqCst), 0);
     }
 
     /// A signature the key does not make within the timeout is given up
@@ -552,7 +604,43 @@ mod tests {
         );
         cloned.sign(b"message").unwrap();
         drop(cloned);
+        dropping
+            .try_recv()
+            .expect("the handle is dropped before the signer's drop returns");
+    }
+
+    /// A signer dropped while its key is still busy with a signature nobody
+    /// waits for any more waits no longer than a signature may take, and
+    /// signs nothing still queued.
+    #[test]
+    fn a_signer_dropped_mid_signature_waits_no_longer_than_a_signature_may_take() {
+        let (word, wait) = mpsc::channel();
+        let (began, beginning) = mpsc::channel();
+        let (signer, seen, _) = scripted(
+            vec![Step::Wait(wait)],
+            HardwareSigning {
+                sign_timeout: Duration::from_millis(50),
+                ..quick()
+            },
+        );
+        *seen.began.lock().unwrap() = Some(began);
+        let (dropped, dropping) = mpsc::channel();
+        *seen.dropped.lock().unwrap() = Some(dropped);
+        let _first = signer.submit(b"first").unwrap();
+        beginning.recv().unwrap();
+        let _queued = signer.submit(b"queued").unwrap();
+
+        let dropped_at = Instant::now();
+        drop(signer);
+        assert!(dropped_at.elapsed() < Duration::from_secs(5));
+        assert!(dropping.try_recv().is_err(), "the key is busy still");
+        word.send(()).unwrap();
         dropping.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            seen.signs.load(AtomicOrdering::SeqCst),
+            1,
+            "nothing queued is signed"
+        );
     }
 
     /// A signature waits for the key in place on a current-thread runtime

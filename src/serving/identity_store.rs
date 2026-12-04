@@ -6,13 +6,12 @@
 #[cfg(test)]
 use std::{
     collections::HashMap,
-    sync::{Condvar, Mutex, MutexGuard, atomic::AtomicBool},
+    sync::{atomic::AtomicBool, mpsc},
 };
 use std::{
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
     thread,
     time::Duration,
@@ -190,9 +189,12 @@ impl BoundedCalls {
 
     /// What `call` answers of `store`, on a thread named `thread`, where it
     /// answers within the timeout and fewer than [`CALLS_AT_ONCE`] calls are
-    /// under way. What a call given up on answers once it does is handed to
-    /// `abandoned`, on that thread, before the call counts as over: how
-    /// something it made that nothing will use is undone.
+    /// under way. A call answered is over before its answer is read. What a
+    /// call given up on answers once it does is handed to `abandoned`, on
+    /// that thread, before the call counts as over: how something it made
+    /// that nothing will use is undone. Whether a call answering as it is
+    /// given up on was answered or given up on is settled one way, under one
+    /// lock, so its answer is never lost to both.
     pub(crate) fn call<S, T>(
         &self,
         store: &Arc<S>,
@@ -215,30 +217,95 @@ impl BoundedCalls {
             ));
         }
         let under_way = CallUnderWay(Arc::clone(&self.under_way));
-        let (answer, answered) = mpsc::sync_channel(1);
+        let answer = Arc::new(Answer::<T>::default());
         let store = Arc::clone(store);
-        let started = thread::Builder::new()
-            .name(thread.to_owned())
-            .spawn(move || {
-                // Over once whatever was answered is sent or undone, so
-                // whoever reads the answer finds it over.
-                let _under_way = under_way;
+        let started = thread::Builder::new().name(thread.to_owned()).spawn({
+            let answer = Arc::clone(&answer);
+            move || {
+                // Ends the call unanswered where `call` panics.
+                let unanswered = Unanswered(Arc::clone(&answer));
                 let answered = call(store.as_ref());
-                if let Err(mpsc::SendError(unwanted)) = answer.send(answered) {
-                    abandoned(store.as_ref(), unwanted);
+                let mut slot = answer.lock();
+                if let Slot::GivenUp = *slot {
+                    drop(slot);
+                    abandoned(store.as_ref(), answered);
+                    drop(under_way);
+                } else {
+                    drop(under_way);
+                    *slot = Slot::Answered(answered);
+                    answer.told.notify_all();
+                    drop(slot);
                 }
-            });
+                drop(unanswered);
+            }
+        });
         if let Err(error) = started {
             return Err(anyhow::Error::from(error).context("could not start a call to it"));
         }
-        match answered.recv_timeout(self.timeout) {
-            Ok(answered) => Ok(answered),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let (mut slot, _) = answer
+            .told
+            .wait_timeout_while(answer.lock(), self.timeout, |slot| {
+                matches!(slot, Slot::Waiting)
+            })
+            .expect("a bounded call's answer is not poisoned");
+        match std::mem::replace(&mut *slot, Slot::GivenUp) {
+            Slot::Answered(answered) => Ok(answered),
+            Slot::Ended => Err(anyhow!("it failed without answering")),
+            Slot::Waiting | Slot::GivenUp => {
                 Err(anyhow!("it did not answer within {:?}", self.timeout))
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("it failed without answering"))
-            }
+        }
+    }
+}
+
+/// Where a bounded call's answer is handed from its thread to its caller.
+struct Answer<T> {
+    slot: Mutex<Slot<T>>,
+    told: Condvar,
+}
+
+impl<T> Default for Answer<T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(Slot::Waiting),
+            told: Condvar::new(),
+        }
+    }
+}
+
+impl<T> Answer<T> {
+    fn lock(&self) -> MutexGuard<'_, Slot<T>> {
+        self.slot
+            .lock()
+            .expect("a bounded call's answer is not poisoned")
+    }
+}
+
+/// How a bounded call's answer stands.
+enum Slot<T> {
+    /// Neither answered nor given up on.
+    Waiting,
+    Answered(T),
+    /// Given up on by its caller, or read: anything answered from now on is
+    /// abandoned.
+    GivenUp,
+    /// Its thread ended without answering.
+    Ended,
+}
+
+/// Ends a bounded call unanswered, where its thread ends before answering.
+struct Unanswered<T>(Arc<Answer<T>>);
+
+impl<T> Drop for Unanswered<T> {
+    fn drop(&mut self) {
+        let mut slot = self
+            .0
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Slot::Waiting = *slot {
+            *slot = Slot::Ended;
+            self.0.told.notify_all();
         }
     }
 }
@@ -416,6 +483,19 @@ impl Selection {
             self,
             Self::Chosen(IdentityStoreChoice::System | IdentityStoreChoice::File)
         )
+    }
+
+    /// Why a key kept in the file stays there, where it does not move it
+    /// into the platform credential store, as the Log says.
+    pub(crate) fn why_file_stays(self) -> String {
+        match self {
+            Self::Chosen(IdentityStoreChoice::Hardware) => {
+                "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
+                 no key already kept"
+                    .to_owned()
+            }
+            _ => self.why(),
+        }
     }
 
     /// Why a key is kept in the store it selects, as the Log says.
@@ -697,6 +777,43 @@ mod tests {
         assert_eq!(error.to_string(), "it did not answer within 200ms");
         assert_eq!(store.get(&item).unwrap(), Stored::Found(b"kept".to_vec()));
         drop(stalled);
+    }
+
+    /// A call answered is over before its answer is read; one answering
+    /// just as it is given up on is either answered or handed to be undone,
+    /// never lost to both, however the two fall out.
+    #[test]
+    fn a_call_answering_as_it_is_given_up_on_is_answered_or_undone() {
+        let calls = BoundedCalls::new(Duration::from_millis(1));
+        let store = Arc::new(());
+        let undone = Arc::new(AtomicUsize::new(0));
+        let tries = 200;
+        let mut answered = 0;
+        for _ in 0..tries {
+            let undoing = Arc::clone(&undone);
+            let called = calls.call(
+                &store,
+                "shaman-test-call",
+                |()| thread::sleep(Duration::from_millis(1)),
+                move |(), ()| {
+                    undoing.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            if called.is_ok() {
+                answered += 1;
+                assert_eq!(
+                    calls.under_way.load(Ordering::SeqCst),
+                    0,
+                    "a call answered is over before its answer is read"
+                );
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while calls.under_way.load(Ordering::SeqCst) > 0 {
+                assert!(std::time::Instant::now() < deadline, "the call ends");
+                thread::sleep(Duration::from_micros(100));
+            }
+        }
+        assert_eq!(answered + undone.load(Ordering::SeqCst), tries);
     }
 
     /// While as many calls as a bounded store makes at once have yet to
