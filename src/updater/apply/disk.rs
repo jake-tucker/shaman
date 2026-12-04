@@ -1,7 +1,8 @@
 //! What an apply does to the install and the Session database, through one narrow seam (ADR-0100): every rename,
 //! link, copy, removal and probe an apply makes of them is asked of an [`ApplyFs`], so a test stands in a disk that
 //! fails as Windows Defender, a second disk, a full disk or macOS's App Management make real ones fail, on every
-//! platform. What an apply writes for itself — its journal and log, a link it repairs on macOS — goes to the disk
+//! platform, and its journal is written through it too, so a journal that cannot be written is met before anything
+//! it journals. What else an apply writes for itself — its log, a link it repairs on macOS — goes to the disk
 //! directly.
 
 use std::{
@@ -39,6 +40,8 @@ pub(crate) trait ApplyFs: Send + Sync {
     fn same_file(&self, a: &Path, b: &Path) -> bool;
     /// Waits `moment`, as a retry does between its attempts.
     fn pause(&self, moment: Duration);
+    /// Replaces the file at `path` whole with `bytes`, readable by this user alone: the apply's journal.
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 }
 
 /// The disk as the OS gives it.
@@ -63,6 +66,10 @@ impl ApplyFs for OsFs {
 
     fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64> {
         std::fs::copy(from, to)
+    }
+
+    fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        crate::runtime::replace_private_file(path, bytes).map_err(io::Error::other)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -227,6 +234,7 @@ pub(crate) mod faults {
         Remove,
         CreateDir,
         ProbeWrite,
+        WriteFile,
     }
 
     /// A fault: the operation it fails, what it fails with, and the path whose name it fails on, where it fails only
@@ -236,6 +244,8 @@ pub(crate) mod faults {
         only_to: Option<String>,
         error: Box<dyn Fn() -> io::Error + Send + Sync>,
         times: usize,
+        /// How many operations it would fail it lets pass first.
+        skip: usize,
     }
 
     impl Fault {
@@ -246,7 +256,14 @@ pub(crate) mod faults {
                 only_to: None,
                 error: Box::new(error),
                 times: 1,
+                skip: 0,
             }
+        }
+
+        /// Lets the first `skip` operations it would fail pass.
+        pub(crate) fn after(mut self, skip: usize) -> Self {
+            self.skip = skip;
+            self
         }
 
         /// Fails only an operation whose destination's name contains `name`.
@@ -365,6 +382,10 @@ pub(crate) mod faults {
                 return Ok(());
             };
             let fault = &mut faults[index];
+            if fault.skip > 0 {
+                fault.skip -= 1;
+                return Ok(());
+            }
             fault.times = fault.times.saturating_sub(1);
             let error = (fault.error)();
             if fault.times == 0 {
@@ -436,6 +457,11 @@ pub(crate) mod faults {
 
         fn pause(&self, moment: Duration) {
             self.pauses.lock().unwrap().push(moment);
+        }
+
+        fn write_private(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            self.check(Op::WriteFile, path)?;
+            OsFs.write_private(path, bytes)
         }
     }
 }

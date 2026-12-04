@@ -15,14 +15,13 @@ use std::{
 
 use fs2::FileExt;
 
-use super::{database, disk::ApplyFs};
+use super::{database, disk::ApplyFs, swap::ApplyFailure};
 use crate::{
     protocol::update::{
         APPLY_JOURNAL_FILE, APPLY_LOCK_FILE, ApplyJournal, ApplyPhase, JournalReplacement,
-        NewServer,
+        NewServer, RollbackNotice,
     },
-    runtime::replace_private_file,
-    updater::store::HANDOFF_FILE,
+    updater::{UpdateStore, store::HANDOFF_FILE},
 };
 
 /// What a backup of the Session database is kept beneath, in a folder per version it was taken of.
@@ -42,20 +41,25 @@ impl Journal {
         }
     }
 
-    /// Moves to `phase`, writing the journal whole; a journal that cannot be written is no reason to stop.
-    pub(crate) fn enter(&mut self, phase: ApplyPhase) {
+    /// Moves to `phase`, writing the journal whole on `disk`. A journal that cannot be written fails: what the phase
+    /// goes on to change would otherwise be left for a later start to resolve by a journal telling of an earlier one,
+    /// so its caller gives up before changing anything more where it can.
+    pub(crate) fn enter(
+        &mut self,
+        disk: &dyn ApplyFs,
+        phase: ApplyPhase,
+    ) -> Result<(), ApplyFailure> {
         self.entry.phase = phase;
         tracing::info!("phase: {phase:?}");
         let bytes = serde_json::to_vec_pretty(&self.entry).expect("a journal serializes");
-        if let Err(error) = replace_private_file(&self.path, &bytes) {
-            tracing::warn!("could not write the apply journal: {error:#}");
-        }
+        disk.write_private(&self.path, &bytes).map_err(|error| {
+            tracing::error!("could not write the apply journal: {error:#}");
+            ApplyFailure(format!("could not write the update's journal: {error}"))
+        })
     }
 
-    pub(crate) fn remove(&self) {
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
+    pub(crate) fn remove(&self, disk: &dyn ApplyFs) {
+        if let Err(error) = disk.remove(&self.path) {
             tracing::warn!("could not remove the apply journal: {error}");
         }
     }
@@ -153,8 +157,9 @@ enum Keep {
 /// decided once, for every file and bundle alike, so the install is never left part one version and part the other:
 ///
 /// - **The old version**, where the apply never started the new one, or was rolling back from a new Server it ended
-///   unready, holding the election, so that Server served nothing. Only then is the Session database put back from
-///   its copy, and first, so a database that cannot be put back leaves the binaries as they are.
+///   unready, holding the election, so that Server served nothing. Only then is the Session database put back — from
+///   its copy, or, where there was none to copy, by removing the one the new version made — and first, so a database
+///   that cannot be put back leaves the binaries as they are.
 /// - **The new version** otherwise: once a new Server was started and may have served, its database is never put back
 ///   — the copy is kept beside the update's store, as `kept-before-<version>`, and nothing restores it — and an apply
 ///   that had come as far as committing is finished.
@@ -162,7 +167,9 @@ enum Keep {
 /// Which version each path holds is told apart rather than assumed — an app bundle by the build of the `shaman` it
 /// carries, a file by whether it is still the very file linked aside — so a kill between any two steps is resolved
 /// alike. What is let go and cannot be — an executable Windows still runs — is left under a name the startup sweep
-/// of set-aside files knows. Only once all of it is resolved is the journal let go; otherwise it stays, with every
+/// of set-aside files knows. A rollback, once all of it is put back, is recorded in `state.json` — the failed version
+/// and the Notice its Clients are told once — and only then is the journal let go, so a kill between the two leaves
+/// the journal for the next start to record it from. Where any of it cannot be resolved, the journal stays, with every
 /// copy, for a later start, and that start opens no storage.
 pub(crate) fn recover(
     disk: &dyn ApplyFs,
@@ -171,13 +178,14 @@ pub(crate) fn recover(
     entry: Option<&ApplyJournal>,
 ) -> Recovery {
     let backups = updates_dir.join(BACKUP_DIR);
+    let journal = updates_dir.join(APPLY_JOURNAL_FILE);
     let Some(entry) = entry else {
         if disk.exists(&backups) && disk.remove(&backups).is_err() {
             return Recovery::Kept(
                 "could not remove a stray copy of the session database".to_owned(),
             );
         }
-        let _ = std::fs::remove_file(updates_dir.join(APPLY_JOURNAL_FILE));
+        let _ = disk.remove(&journal);
         return Recovery::Resolved { restored: false };
     };
     let keep = if entry.keeps_old_version() {
@@ -185,11 +193,10 @@ pub(crate) fn recover(
     } else {
         Keep::New
     };
-    if keep == Keep::Old
-        && entry.new_server == NewServer::EndedUnready
-        && let Some(copy) = entry.db_backup_path.as_deref()
-        && disk.exists(copy)
-        && let Err(failure) = database::restore(disk, data_dir, Some(copy))
+    let rolling_back = keep == Keep::Old && entry.new_server == NewServer::EndedUnready;
+    if rolling_back
+        && let Some(copy) = database_to_restore(disk, entry)
+        && let Err(failure) = database::restore(disk, data_dir, copy)
     {
         let kept = format!("{failure}; nothing else is put back until it is");
         tracing::error!("what an unfinished update left is kept for a later start: {kept}");
@@ -224,8 +231,39 @@ pub(crate) fn recover(
         }
     }
     let _ = disk.remove(&backups);
-    let _ = std::fs::remove_file(updates_dir.join(APPLY_JOURNAL_FILE));
+    if rolling_back && let Some(notice) = &entry.rollback_notice {
+        record_rollback(&UpdateStore::at(data_dir), entry, notice);
+    }
+    let _ = disk.remove(&journal);
     Recovery::Resolved { restored }
+}
+
+/// What the Session database is put back from in a rollback: `Some(Some(copy))` from its copy, `Some(None)` where
+/// there was no database to copy, so the one the new version made is removed, and `None` where it is left as it is —
+/// the apply never looked, or the copy was already put back and let go.
+fn database_to_restore<'a>(
+    disk: &dyn ApplyFs,
+    entry: &'a ApplyJournal,
+) -> Option<Option<&'a Path>> {
+    match (entry.db_backup_path.as_deref(), entry.db_existed) {
+        (Some(copy), _) if disk.exists(copy) => Some(Some(copy)),
+        (None, Some(false)) => Some(None),
+        _ => None,
+    }
+}
+
+/// Records in `state.json`, for the old Server to tell its Clients once, that the update `entry` journals failed and
+/// was rolled back as `notice` tells. Written while the election is held, so no Server writes it meanwhile; one that
+/// cannot be written is logged, the rollback itself standing.
+fn record_rollback(store: &UpdateStore, entry: &ApplyJournal, notice: &RollbackNotice) {
+    let mut stored = store.load();
+    stored.failed_version = entry.target_version.parse().ok();
+    stored.failed_reason = Some(notice.reason.clone());
+    stored.staged = None;
+    stored.pending_rollback_notice = Some(notice.clone());
+    if let Err(error) = store.save(&stored) {
+        tracing::error!("could not record the rollback: {error}");
+    }
 }
 
 /// Where a version set aside meanwhile is put, beside what it was set aside from: a name the startup sweep of set-aside
@@ -414,6 +452,16 @@ mod tests {
     }
 
     fn journal(left: &Left, phase: ApplyPhase, db_backup_path: Option<PathBuf>) {
+        write_journal(left, phase, db_backup_path, |_| {});
+    }
+
+    /// Journals `phase` as [`journal`] does, the entry first changed by `change`.
+    fn write_journal(
+        left: &Left,
+        phase: ApplyPhase,
+        db_backup_path: Option<PathBuf>,
+        change: impl FnOnce(&mut ApplyJournal),
+    ) {
         let new_server = match phase {
             ApplyPhase::RollingBack => NewServer::EndedUnready,
             ApplyPhase::Starting | ApplyPhase::Committing | ApplyPhase::Relaunching => {
@@ -433,9 +481,22 @@ mod tests {
                 db_backup_path,
                 target_identity: None,
                 new_server,
+                db_existed: None,
+                rollback_notice: None,
             },
         );
-        journal.enter(phase);
+        change(&mut journal.entry);
+        journal.enter(&OsFs, phase).unwrap();
+    }
+
+    fn notice() -> RollbackNotice {
+        RollbackNotice {
+            id: uuid::Uuid::new_v4(),
+            attempted_version: "0.2.0".to_owned(),
+            restored_version: "0.1.0".to_owned(),
+            reason: "the new version was not ready".to_owned(),
+            log_path: PathBuf::from("update.log"),
+        }
     }
 
     fn read(path: &Path) -> String {
@@ -568,5 +629,82 @@ mod tests {
         assert_eq!(read(&left.data.join("shaman.db")), "before");
         assert!(!left.data.join("shaman.db-wal").exists());
         assert!(!left.updates.join("backup").exists());
+    }
+
+    #[test]
+    fn a_rollback_is_recorded_before_its_journal_is_let_go_wherever_it_is_killed() {
+        let notice = notice();
+        for change in 0.. {
+            let left = left();
+            std::fs::write(&left.installed, "new").unwrap();
+            std::fs::write(&left.replacement.set_aside, "old").unwrap();
+            write_journal(&left, ApplyPhase::RollingBack, None, |entry| {
+                entry.rollback_notice = Some(notice.clone());
+            });
+            let disk = FaultyFs::new().crashing_at(change);
+            let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sweep_unfinished(&disk, &left.updates, &left.data)
+            }))
+            .is_err();
+            let store = UpdateStore::at(&left.data);
+            if !left.updates.join(APPLY_JOURNAL_FILE).exists() {
+                let stored = store.load();
+                assert_eq!(
+                    stored.pending_rollback_notice.as_ref(),
+                    Some(&notice),
+                    "killed at {change}: the journal is gone and the rollback not recorded"
+                );
+                assert_eq!(stored.failed_version, Some("0.2.0".parse().unwrap()));
+            }
+            // The next start finishes whatever was left, the rollback recorded either way.
+            assert!(matches!(
+                sweep_unfinished(&OsFs, &left.updates, &left.data),
+                Recovery::Resolved { .. } | Recovery::Nothing
+            ));
+            assert_eq!(read(&left.installed), "old", "killed at {change}");
+            assert_eq!(store.load().pending_rollback_notice, Some(notice.clone()));
+            assert!(!left.updates.join(APPLY_JOURNAL_FILE).exists());
+            if !killed {
+                assert!(change > 0, "never killed");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_rollback_where_there_was_no_database_removes_the_one_the_new_version_made() {
+        let left = left();
+        std::fs::write(&left.installed, "old").unwrap();
+        for made in ["shaman.db", "shaman.db-wal", "shaman.db-shm"] {
+            std::fs::write(left.data.join(made), "the new version's").unwrap();
+        }
+        write_journal(&left, ApplyPhase::RollingBack, None, |entry| {
+            entry.db_existed = Some(false);
+        });
+        assert_eq!(
+            sweep_unfinished(&OsFs, &left.updates, &left.data),
+            Recovery::Resolved { restored: false }
+        );
+        for made in ["shaman.db", "shaman.db-wal", "shaman.db-shm"] {
+            assert!(!left.data.join(made).exists(), "{made} is left");
+        }
+    }
+
+    #[test]
+    fn a_database_the_apply_never_looked_at_or_that_a_served_version_kept_is_left_as_it_is() {
+        for (phase, db_existed) in [
+            (ApplyPhase::RollingBack, None),
+            (ApplyPhase::Starting, Some(false)),
+        ] {
+            let left = left();
+            std::fs::write(&left.installed, "old").unwrap();
+            std::fs::write(left.data.join("shaman.db"), "kept").unwrap();
+            write_journal(&left, phase, None, |entry| entry.db_existed = db_existed);
+            assert!(matches!(
+                sweep_unfinished(&OsFs, &left.updates, &left.data),
+                Recovery::Resolved { .. }
+            ));
+            assert_eq!(read(&left.data.join("shaman.db")), "kept", "{phase:?}");
+        }
     }
 }

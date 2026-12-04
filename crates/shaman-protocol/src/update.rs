@@ -347,6 +347,16 @@ pub struct ApplyJournal {
     /// database may still be put back.
     #[serde(default)]
     pub new_server: NewServer,
+    /// Whether the Session database existed when the apply came to copy it:
+    /// `Some(false)` tells a rollback to remove the one the new version made.
+    /// `None` where the apply never looked, starting no Server.
+    #[serde(default)]
+    pub db_existed: Option<bool>,
+    /// The rollback Notice a rollback records once it has put the old
+    /// version back, written before it starts putting it back so a rollback
+    /// a kill cuts short is still told of by the next start.
+    #[serde(default)]
+    pub rollback_notice: Option<RollbackNotice>,
 }
 
 impl ApplyJournal {

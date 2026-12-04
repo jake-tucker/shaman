@@ -1457,6 +1457,8 @@ async fn what_an_apply_that_never_finished_left_is_swept_as_the_server_starts() 
         db_backup_path: Some(updates.join("backup/0.1.0/shaman.db")),
         target_identity: Some(build_identity::for_executable(v2()).unwrap()),
         new_server: shaman::protocol::update::NewServer::Started,
+        db_existed: None,
+        rollback_notice: None,
     };
     std::fs::write(
         updates.join(APPLY_JOURNAL_FILE),

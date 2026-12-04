@@ -1070,6 +1070,8 @@ mod tests {
                 db_backup_path,
                 target_identity: Some(identity.to_owned()),
                 new_server,
+                db_existed: None,
+                rollback_notice: None,
             }
         }
 

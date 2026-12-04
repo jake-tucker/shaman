@@ -1707,6 +1707,8 @@ pub(crate) mod update {
             db_backup_path: None,
             target_identity: None,
             new_server: Default::default(),
+            db_existed: None,
+            rollback_notice: None,
         }
     }
 

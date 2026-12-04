@@ -86,6 +86,8 @@ fn journal(phase: ApplyPhase) -> ApplyJournal {
         db_backup_path: None,
         target_identity: None,
         new_server: NewServer::NotStarted,
+        db_existed: None,
+        rollback_notice: None,
     }
 }
 

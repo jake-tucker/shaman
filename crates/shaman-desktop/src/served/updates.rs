@@ -212,6 +212,8 @@ fn the_window_quits_for_the_build_an_apply_moved_to_once_its_server_answers_as_i
             db_backup_path: None,
             target_identity: None,
             new_server: Default::default(),
+            db_existed: None,
+            rollback_notice: None,
         })
         .unwrap(),
     )

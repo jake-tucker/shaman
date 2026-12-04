@@ -368,6 +368,8 @@ impl<'a> Apply<'a> {
                 db_backup_path: None,
                 target_identity: Some(expected_identity.clone()),
                 new_server: NewServer::NotStarted,
+                db_existed: None,
+                rollback_notice: None,
             },
         );
         Ok(Self {
@@ -403,21 +405,28 @@ impl<'a> Apply<'a> {
             self.desktop_pids
         );
 
-        // 1. Before anything stops. The journal comes first, so whatever is staged is swept should this end here.
-        self.journal.enter(ApplyPhase::Preparing);
+        // 1. Before anything stops. The journal comes first, so whatever is staged is swept should this end here; one
+        // that cannot be written stops the apply before anything is touched, as every phase's does before it changes
+        // anything a later start could otherwise not resolve.
+        if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Preparing) {
+            self.journal.remove(self.disk);
+            return self.not_applied(&failure, false);
+        }
         let staged = match self
             .plan
             .stage(self.disk, room_needed(&self.handoff.payload_root))
         {
             Ok(staged) => staged,
             Err(refused) => {
-                self.journal.remove();
+                self.journal.remove(self.disk);
                 return self.not_applied(&refused.failure, !refused.payload_intact);
             }
         };
 
         // 2. Stop the Server and hold the election.
-        self.journal.enter(ApplyPhase::Stopping);
+        if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Stopping) {
+            return self.abandon(&staged, &failure, Restart::None).await;
+        }
         let election = match stop_and_hold(&self.config, self.handoff, self.timings).await {
             Ok(election) => election,
             Err(StopRefused { failure, asked }) => {
@@ -431,23 +440,34 @@ impl<'a> Apply<'a> {
         };
 
         // 3. Copy the Session database aside.
-        let db_backup_path = if self.had_running_server() {
-            self.journal.enter(ApplyPhase::Snapshotting);
+        if self.had_running_server() {
+            if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Snapshotting) {
+                return self
+                    .abandon(&staged, &failure, Restart::Holding(election))
+                    .await;
+            }
             match database::snapshot(self.disk, &self.handoff.data_dir, &self.backup_dir) {
-                Ok(copy) => copy,
+                Ok(copy) => {
+                    self.journal.entry.db_existed = Some(copy.is_some());
+                    self.journal.entry.db_backup_path = copy;
+                }
                 Err(failure) => {
                     return self
                         .abandon(&staged, &failure, Restart::Holding(election))
                         .await;
                 }
             }
-        } else {
-            None
-        };
-        self.journal.entry.db_backup_path = db_backup_path;
+        }
 
-        // 4. Swap the install.
-        self.journal.enter(ApplyPhase::Replacing);
+        // 4. Swap the install, once the journal names the database's copy and what is set aside.
+        if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Replacing) {
+            let restart = if self.had_running_server() {
+                Restart::Holding(election)
+            } else {
+                Restart::None
+            };
+            return self.abandon(&staged, &failure, restart).await;
+        }
         let swapped = match self.plan.swap(self.disk, &staged) {
             Ok(swapped) => swapped,
             Err(refused) if refused.install_restored => {
@@ -469,9 +489,14 @@ impl<'a> Apply<'a> {
         }
 
         // 5. Start the new Server and wait on it. From here it may serve, so its database is never put back unless it
-        // is ended unready.
+        // is ended unready; a journal that cannot say so puts the old version back rather than start the new one,
+        // which a later start would otherwise undo under a database it had migrated.
         self.journal.entry.new_server = NewServer::Started;
-        self.journal.enter(ApplyPhase::Starting);
+        if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Starting) {
+            self.journal.entry.new_server = NewServer::NotStarted;
+            self.journal.entry.phase = ApplyPhase::Replacing;
+            return self.recover_swap(&failure, election).await;
+        }
         let gate = match self.start_server(election).await {
             Ok(mut server) => self
                 .wait_until_ready(&mut server)
@@ -496,7 +521,7 @@ impl<'a> Apply<'a> {
                     "Shaman {} failed its health check: {reason}",
                     self.handoff.target_version
                 );
-                self.journal.enter(ApplyPhase::RollingBack);
+                let _ = self.journal.enter(self.disk, ApplyPhase::RollingBack);
                 self.roll_back(server, &reason).await
             }
         }
@@ -512,7 +537,7 @@ impl<'a> Apply<'a> {
     ) -> ApplyOutcome {
         let payload_lost = !self.plan.unstage(self.disk, staged);
         self.drop_database_copy();
-        self.journal.remove();
+        self.journal.remove(self.disk);
         let outcome = self.not_applied(failure, payload_lost);
         match restart {
             Restart::None => {}
@@ -693,14 +718,15 @@ impl<'a> Apply<'a> {
     /// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens
     /// it again on the new version where it was running.
     fn commit(&mut self, swapped: &Swapped) {
-        // Journalled first, so a kill while committing finishes the update rather than half undoing it.
-        self.journal.enter(ApplyPhase::Committing);
+        // Journalled first, so a kill while committing finishes the update rather than half undoing it. A journal that
+        // cannot be written still tells a later start to keep the new version, from `Starting`, so committing goes on.
+        let _ = self.journal.enter(self.disk, ApplyPhase::Committing);
         let mut left = self.plan.commit(self.disk, swapped);
         self.drop_database_copy();
         if let Some(app) = &self.app
             && !self.desktop_pids.is_empty()
         {
-            self.journal.enter(ApplyPhase::Relaunching);
+            let _ = self.journal.enter(self.disk, ApplyPhase::Relaunching);
             let waits = DesktopWaits {
                 self_exit: self.timings.desktop_exit_wait,
                 after_asking: self.timings.desktop_close_wait,
@@ -722,7 +748,7 @@ impl<'a> Apply<'a> {
         if !left.is_empty() {
             tracing::info!("left for a later start to remove: {left:?}");
         }
-        self.journal.remove();
+        self.journal.remove(self.disk);
     }
 
     /// Rolls the update back: ends the new Server, takes the election again, and — where that Server provably served
@@ -751,8 +777,13 @@ impl<'a> Apply<'a> {
         };
         let served_nothing = ended && !asked_another;
         if served_nothing {
+            // The Notice is journalled with the phase, before anything is put back, so a kill before the rollback is
+            // recorded leaves the next start to record it. A journal that cannot be written is no reason to keep a
+            // version that failed: a kill meanwhile leaves one telling a later start to keep the new version, which,
+            // having served nothing, migrates whichever database it finds afresh.
             self.journal.entry.new_server = NewServer::EndedUnready;
-            self.journal.enter(ApplyPhase::RollingBack);
+            self.journal.entry.rollback_notice = Some(self.rollback_notice(reason));
+            let _ = self.journal.enter(self.disk, ApplyPhase::RollingBack);
         }
         let recovered = journal::recover(
             self.disk,
@@ -780,8 +811,8 @@ impl<'a> Apply<'a> {
                 self.restart(election).await;
                 ApplyOutcome::Unresolved(message)
             }
+            // `journal::recover` recorded the rollback before it let the journal go.
             Recovery::Nothing | Recovery::Resolved { .. } => {
-                self.record_rollback(reason);
                 self.restart(election).await;
                 tracing::info!("rolled back to Shaman {}", self.handoff.from_version);
                 ApplyOutcome::RolledBack(reason.to_owned())
@@ -789,20 +820,27 @@ impl<'a> Apply<'a> {
         }
     }
 
-    /// Records in `state.json`, for the old Server to tell its Clients once, that the update failed for `reason` and
-    /// was rolled back; written while this helper holds the election, so no Server writes it meanwhile.
-    fn record_rollback(&self, reason: &str) {
-        let mut stored = self.store.load();
-        stored.failed_version = Some(self.handoff.target_version);
-        stored.failed_reason = Some(reason.to_owned());
-        stored.staged = None;
-        stored.pending_rollback_notice = Some(RollbackNotice {
+    /// The rollback Notice telling the old Server's Clients once that the update failed for `reason` and was rolled
+    /// back.
+    fn rollback_notice(&self, reason: &str) -> RollbackNotice {
+        RollbackNotice {
             id: Uuid::new_v4(),
             attempted_version: self.handoff.target_version.to_string(),
             restored_version: self.handoff.from_version.to_string(),
             reason: reason.to_owned(),
             log_path: self.config.state_dir().join(UPDATE_LOG_FILE),
-        });
+        }
+    }
+
+    /// Records in `state.json`, for the old Server to tell its Clients once, that the update failed for `reason` and
+    /// was rolled back as far as it could be; written while this helper holds the election, so no Server writes it
+    /// meanwhile.
+    fn record_rollback(&self, reason: &str) {
+        let mut stored = self.store.load();
+        stored.failed_version = Some(self.handoff.target_version);
+        stored.failed_reason = Some(reason.to_owned());
+        stored.staged = None;
+        stored.pending_rollback_notice = Some(self.rollback_notice(reason));
         if let Err(error) = self.store.save(&stored) {
             tracing::error!("could not record the rollback: {error}");
         }
@@ -1153,6 +1191,67 @@ mod tests {
         let failed = take_apply_failure(&at.updates).expect("why is left for the server");
         assert_eq!(failed.apply_id, at.handoff.apply_id);
         assert!(!failed.payload_lost);
+    }
+
+    #[tokio::test]
+    async fn a_journal_that_cannot_be_written_stops_the_apply_before_what_it_would_journal() {
+        // A standalone apply journals `Preparing`, `Stopping`, `Replacing` and `Committing`: failing any of the first
+        // three gives up with the install untouched and the update still staged to be applied again.
+        for (write, phase) in ["preparing", "stopping", "replacing"]
+            .into_iter()
+            .enumerate()
+        {
+            let at = standalone();
+            let disk = FaultyFs::new().failing(
+                Fault::on(Op::WriteFile, || {
+                    std::io::Error::from(std::io::ErrorKind::StorageFull)
+                })
+                .to(APPLY_JOURNAL_FILE)
+                .after(write),
+            );
+            let outcome = apply_on(&disk, &at.handoff, timings()).await;
+            match &outcome {
+                ApplyOutcome::NotApplied(why) => {
+                    assert!(why.contains("journal"), "{phase}: {why}");
+                }
+                outcome => panic!("{phase}: {outcome:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+                "old",
+                "{phase}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&at.handoff.staged_shaman).unwrap(),
+                "new",
+                "{phase}: the staged update stands to be applied again"
+            );
+            assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists(), "{phase}");
+            assert_eq!(
+                hidden_beside(&at.handoff.install_path),
+                Vec::<String>::new(),
+                "{phase}"
+            );
+        }
+
+        // Once the install is swapped, a journal still saying so lets committing finish.
+        let at = standalone();
+        let disk = FaultyFs::new().failing(
+            Fault::on(Op::WriteFile, || {
+                std::io::Error::from(std::io::ErrorKind::StorageFull)
+            })
+            .to(APPLY_JOURNAL_FILE)
+            .after(3),
+        );
+        assert_eq!(
+            apply_on(&disk, &at.handoff, timings()).await,
+            ApplyOutcome::Committed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "new"
+        );
+        assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
     }
 
     #[tokio::test]
