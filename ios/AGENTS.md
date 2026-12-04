@@ -129,16 +129,20 @@ In `subagentWaits` `/12` waits on an Approval of its own, its sheet presenting i
 another, which marks `/12`'s bar once its own is swiped away and whose "Review" pushes `/12.1`, where its sheet presents
 itself; in `subagentsWait` Explorer waits on an Approval and Grepper, `/12.4`, on a Questionnaire, so `/12`'s bar counts
 them and its "Review" opens the tree; and in `longSubagentName` Explorer alone waits, on an Approval, under a name
-longer than any bar has room for. In `sidekick` the `several` phone also lists a Sidekick's Session,
-`workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone, `/20.2`
-working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed as a
-row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items of
-very uneven height, short bubbles among long Markdown answers with code blocks and tables, Turn cards and Compactions,
-each item's words numbered so that one can be told from another: `workstation-key/30` has settled, its last item the
-line "That's everything", and in `/31` the last answer streams on for minutes. `LongSessionTests` reads them from
-screenshots, dragging by where the conversation stands on the screen. There too `/32`'s answer is written again every
-few seconds, long under the Model's name and then short without it, and `/33` is `/30` ending in eight one-line answers,
-which Textual draws empty first, so it shrinks under its foot as it opens. A card pushes its Turn's work from
+longer than any bar has room for. In `remoteSubagents` the `several` phone's `/12` tree spans Servers: Parser,
+`homelab-key/12.7`, works on the home lab, which its entry names and opens it on, inside the workstation's tree and with
+the Outlook left on the workstation, its bar saying "Working · 1 queued"; Lights, in an attic the phone is not paired
+with, opens nothing and says so, its row among `/12`'s work pushing what is known of it; Indexer stands dimmed, not
+answering; and Mapper's Server is too old to give the key of. In `sidekick` the `several` phone also lists a Sidekick's
+Session, `workstation-key/20`, whose tree, headed "Subagents" as every tree is, stands the Subagents it spawned alone,
+`/20.2` working and `/20.1` settled, which its card's rows open too; the Session it acted on, `laptop-key/22`, is listed
+as a row of its own. In `longSession` the `paired` phone also lists two long Sessions, `FakeLong`'s, of some 600 items
+of very uneven height, short bubbles among long Markdown answers with code blocks and tables, Turn cards and
+Compactions, each item's words numbered so that one can be told from another: `workstation-key/30` has settled, its last
+item the line "That's everything", and in `/31` the last answer streams on for minutes. `LongSessionTests` reads them
+from screenshots, dragging by where the conversation stands on the screen. There too `/32`'s answer is written again
+every few seconds, long under the Model's name and then short without it, and `/33` is `/30` ending in eight one-line
+answers, which Textual draws empty first, so it shrinks under its foot as it opens. A card pushes its Turn's work from
 `FakeWork`, and a row its Activity's whole: in `/7` the work holds a settled Approval, File Changes and the placeholder
 for a kind a newer Server sent, and in `/1` the running command's output grows a line at a time while its screen is up.
 Every act a fake Session is asked is answered as the core would answer it, after a moment: a Prompt holding "fail" is
@@ -176,22 +180,22 @@ the home lab's Workspaces are "Loading workspaces…", in `unreachable` its head
 xcrun simctl launch --terminate-running-process "$UDID" com.jaketucker.shaman --fake composing --compose
 ```
 
-**A cold start.** The app keeps where the window's Outlook stands, its Remote and Workspace, the listing's scope and
-the Sessions pushed over it, or the new-session screen, in Swift's scene storage, which iOS writes a moment after the
-app leaves the front and restores at the next launch. Each window is a scene and keeps its own, and nothing keeps the
-two as a pair. The first listing a launch shows returns there, and its Outlook to where it stood, or, where that Remote
-is gone, to the Remote the phone was most recently turned toward that is still held; a phone holding no Remote forgets
-it, so pairing again lands on the new listing. To see it, open something, send the app to the background (launch another
-app, such as `com.apple.Preferences`), wait a few seconds, `xcrun simctl terminate` it and launch it again without
-`--open` or `--compose`: either replaces the kept stack with its own screen, though the kept scope still narrows the
-listing and the kept Outlook stands until the Session opened turns it. So does `SHAMAN_INVITE`, debug only, with the
-listing, which presents the Invite's confirmation. `--open`, `--compose`, `--aside` and `SHAMAN_INVITE` act in the first
-window alone, the first whose root's first task runs; a window made beside it opens as a new scene would.
-`--forget-scene` opens as a new scene would, and keeps afresh from there: launch with it, send the app to the background
-and end it to leave nothing behind, as `ColdStartTests` does after each test. With nothing open no screen is kept, so a
-cold start is the listing, beside the new-session screen at rest where there is room. The iOS 27.2 simulator keeps a
-scene's storage when the app is swiped away in the app switcher too, so that the launch after a swipe away starts at the
-listing under Everywhere is a check on the phone, not a test.
+**A cold start.** The app keeps where the window's Outlook stands, its Remote and Workspace, the listing's scope and the
+Sessions pushed over it, each pushed from inside a tree opened inside it again, or the new-session screen, in Swift's
+scene storage, which iOS writes a moment after the app leaves the front and restores at the next launch. Each window is
+a scene and keeps its own, and nothing keeps the two as a pair. The first listing a launch shows returns there, and its
+Outlook to where it stood, or, where that Remote is gone, to the Remote the phone was most recently turned toward that
+is still held; a phone holding no Remote forgets it, so pairing again lands on the new listing. To see it, open
+something, send the app to the background (launch another app, such as `com.apple.Preferences`), wait a few seconds,
+`xcrun simctl terminate` it and launch it again without `--open` or `--compose`: either replaces the kept stack with its
+own screen, though the kept scope still narrows the listing and the kept Outlook stands until the Session opened turns
+it. So does `SHAMAN_INVITE`, debug only, with the listing, which presents the Invite's confirmation. `--open`,
+`--compose`, `--aside` and `SHAMAN_INVITE` act in the first window alone, the first whose root's first task runs; a
+window made beside it opens as a new scene would. `--forget-scene` opens as a new scene would, and keeps afresh from
+there: launch with it, send the app to the background and end it to leave nothing behind, as `ColdStartTests` does after
+each test. With nothing open no screen is kept, so a cold start is the listing, beside the new-session screen at rest
+where there is room. The iOS 27.2 simulator keeps a scene's storage when the app is swiped away in the app switcher too,
+so that the launch after a swipe away starts at the listing under Everywhere is a check on the phone, not a test.
 
 An Intervention presented takes no tap for a moment; `--arming-moment <seconds>` makes that moment as long as a UI test
 needs to see a tap refused before one is taken.

@@ -205,6 +205,38 @@ final class SubagentTests: XCTestCase {
   }
 
   @MainActor
+  func testATreeAcrossServersNamesWhereEachWorksAndOpensOneOnAnotherServerInsideIt() {
+    let app = launched("remoteSubagents", opening: delegating)
+    openTree(in: app)
+
+    // On the home lab, which the phone opens it on: where it works, its Server named, and a swipe stops it.
+    let parser = element("tree.row", holding: "Write the parser", in: app)
+    app.scrolled(to: parser, over: app.otherElements["tree.sheet"])
+    XCTAssertTrue(parser.label.contains("homelab"), parser.label)
+    // In an attic the phone is not paired with: named as the workstation names it, saying why it opens nothing.
+    let lights = element("tree.row", holding: "Dim the lights", in: app)
+    app.scrolled(to: lights, over: app.otherElements["tree.sheet"])
+    XCTAssertTrue(lights.label.contains("attic"), lights.label)
+    XCTAssertTrue(lights.label.contains("This phone is not paired with attic"), lights.label)
+    let indexer = element("tree.row", holding: "Index the logs", in: app)
+    app.scrolled(to: indexer, over: app.otherElements["tree.sheet"])
+    XCTAssertTrue(indexer.label.contains("not answering"), indexer.label)
+    attach("A tree across servers")
+
+    // Chosen, it opens on the home lab inside the workstation's tree: named by the Subagent and where it works, its
+    // bar saying what waits queued behind its work.
+    app.scrolled(to: parser, over: app.otherElements["tree.sheet"])
+    parser.tap()
+    titled("Write the parser", in: app)
+    XCTAssertEqual(app.staticTexts["session.place"].label, "Parser · haiku · homelab · parser")
+    XCTAssertTrue(
+      element("session.barWords", holding: "Working · 1 queued", in: app).waitForExistence(timeout: 10),
+      "what waits queued behind its work")
+    XCTAssertTrue(app.buttons["session.stop"].exists, "it is stopped on the home lab")
+    attach("A subagent on another server")
+  }
+
+  @MainActor
   func testAStopRefusedInTheTreeIsSaidOnceInTheSheetAndNotBeneathIt() {
     let app = launched("subagentStopRefused", opening: delegating)
     openTree(in: app)

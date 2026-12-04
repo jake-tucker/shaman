@@ -8,7 +8,10 @@
   /// spawning one of its own that cannot be stopped alone. Every Session of it reads its frame, conversation and work
   /// from here, and a stop from its sheet or a Subagent's bar reaches every screen of it. Where its Subagents wait on
   /// Interventions, as `Waits` says, the Session above marks its bar and rows with them, and each presents itself only
-  /// in its own Session, an answer there reaching every screen of the tree.
+  /// in its own Session, an answer there reaching every screen of the tree. Where it spans Servers, as in
+  /// `remoteSubagents`, Parser works on the home lab, which the phone opens it on, and three more entries stand that
+  /// open nothing: Lights in an attic the phone is not paired with, Indexer on the home lab while the workstation
+  /// hears nothing from it, and Mapper on a Server the workstation is too old to give the key of.
   final class FakeTree: Sendable {
     /// One Session of the tree.
     struct Member: Sendable {
@@ -29,7 +32,50 @@
       let asked: String
       /// The Subagents it spawned, in the order they stand beneath it.
       let spawned: [String]
+      /// Where it works, where that differs from where its spawner works, as the core names it: its Server, where that
+      /// is not the workstation, and its Workspace.
+      var place: Place? = nil
+      /// How many Delegations wait queued behind its work.
+      var queued = 0
     }
+
+    /// The glyph a Server is led by in a place, as the core resolves it.
+    static let serverGlyph = "\u{f0379}"
+    /// The glyph a Workspace with no Icon is led by in a place.
+    static let folderGlyph = "\u{ea83}"
+
+    /// A place on another Server than the workstation, as the core names it.
+    static func place(_ server: String, _ workspace: String) -> Place {
+      Place(remote: server, remoteGlyph: serverGlyph, workspace: workspace, workspaceGlyph: folderGlyph)
+    }
+
+    /// The Subagent the workstation's Session spawned on the home lab, where the phone opens it, in `remoteSubagents`.
+    static let parser = Member(
+      session: "homelab-key/12.7", depth: 1, name: "Parser", title: "Write the parser", model: "haiku",
+      working: 40, settled: nil, monitoring: false, stoppable: true, delegatedBy: "The delegating agent",
+      asked: "Write a parser for the lock's log lines.", spawned: [], place: place("homelab", "parser"), queued: 1)
+
+    /// The entries of a tree spanning Servers that open nothing from this phone, in the order they stand.
+    static let closed: [TreeRow] = [
+      TreeRow(
+        id: "lights@attic", session: nil, depth: 1, marker: .succeeded, title: "Dim the lights",
+        place: place("attic", "lights"), line: "Lights · haiku", providerGlyph: nil,
+        note: "This phone is not paired with attic", dimmed: false, trailing: "18s", needsYou: false, since: nil,
+        open: false, stop: nil),
+      TreeRow(
+        id: "indexer@homelab", session: nil, depth: 1, marker: nil, title: "Index the logs",
+        place: place("homelab", "index"), line: "Indexer · not answering", providerGlyph: nil, note: nil,
+        dimmed: true, trailing: nil, needsYou: false, since: nil, open: false, stop: nil),
+      TreeRow(
+        id: "mapper@build", session: nil, depth: 1, marker: .succeeded, title: "Map the lock's callers",
+        place: place("build", "maps"), line: "Mapper · sonnet", providerGlyph: nil,
+        note: "Update workstation to open this here", dimmed: false, trailing: "52s", needsYou: false, since: nil,
+        open: false, stop: nil),
+    ]
+
+    /// The row the Turn's work of the workstation's Session stands Lights as, on a Server the phone is not paired
+    /// with: what pushes what is known of it.
+    static let lightsActivity = "lights"
 
     /// The top-level Session heading the tree.
     static let top = "workstation-key/12"
@@ -148,11 +194,18 @@
     /// Whether a Subagent's stop is refused, as a Server that cannot stop it refuses it.
     private let refusesStops: Bool
 
-    init(opened: Date = Date(), reading: Reading = .lands, waits: Waits = .none, refusesStops: Bool = false) {
+    /// Whether the tree spans Servers.
+    private let spansServers: Bool
+
+    init(
+      opened: Date = Date(), reading: Reading = .lands, waits: Waits = .none, refusesStops: Bool = false,
+      spansServers: Bool = false
+    ) {
       self.opened = opened
       self.reading = reading
       self.waits = waits
       self.refusesStops = refusesStops
+      self.spansServers = spansServers
     }
 
     /// The name `member` goes by in this tree.
@@ -247,11 +300,21 @@
 
     /// Whether `session` is a Session of the tree.
     static func holds(_ session: String) -> Bool {
-      session == top || members.contains { $0.session == session }
+      session == top || (members + [parser]).contains { $0.session == session }
     }
 
     static func member(_ session: String) -> Member? {
-      members.first { $0.session == session }
+      (members + [parser]).first { $0.session == session }
+    }
+
+    /// The Subagents this tree stands that the phone opens: on the home lab too, where it spans Servers.
+    private var shown: [Member] {
+      spansServers ? Self.members + [Self.parser] : Self.members
+    }
+
+    /// How many entries the tree stands beneath its top-level Session.
+    private var count: Int {
+      shown.count + (spansServers ? Self.closed.count : 0)
     }
 
     /// Each change to the tree, as a stop moves it.
@@ -312,7 +375,7 @@
         }
         stopping = [member] + member.spawned.compactMap(Self.member)
       } else {
-        stopping = Self.members.filter(working)
+        stopping = shown.filter(working)
       }
       let listeners = state.withLock { state in
         for stopped in stopping where stopped.working != nil {
@@ -340,7 +403,7 @@
     }
 
     private var workingCount: Int {
-      Self.members.filter(working).count
+      shown.filter(working).count
     }
 
     /// The button the tree is opened by.
@@ -352,7 +415,7 @@
       let working = workingCount
       return TreeButton(
         working: working > 0 ? "\(working)" : nil,
-        label: working > 0 ? "\(Self.members.count) subagents, \(working) working" : "\(Self.members.count) subagents",
+        label: working > 0 ? "\(count) subagents, \(working) working" : "\(count) subagents",
         title: "Subagents")
     }
 
@@ -362,12 +425,14 @@
       let topNeeds = needs(Self.top).map { "Needs \($0)" }
       let top = TreeRow(
         id: Self.top, session: Self.top, depth: 0, marker: topStopped ? .stopped : .running, title: Self.title,
-        place: nil, line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
+        place: spansServers
+          ? Place(remote: nil, remoteGlyph: nil, workspace: "shaman", workspaceGlyph: Self.folderGlyph) : nil,
+        line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
         providerGlyph: FakeProvider.claude, note: nil,
         dimmed: false,
         trailing: topNeeds ?? (topStopped ? "3m 10s" : nil), needsYou: topNeeds != nil,
         since: topStopped || topNeeds != nil ? nil : opened.addingTimeInterval(-190), open: open == Self.top, stop: nil)
-      let rows = Self.members.map { member in
+      let rows = shown.map { member in
         let stoppedAfter = stopped(member)
         let working = member.working != nil && stoppedAfter == nil
         let (marker, worked): (Tone, String?) =
@@ -379,7 +444,8 @@
         let needs = needs(member.session).map { "Needs \($0)" }
         return TreeRow(
           id: member.session, session: member.session, depth: member.depth, marker: marker, title: member.title,
-          place: nil, line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
+          place: member.place,
+          line: ([name(member), member.model] + [outcome].compactMap { $0 }).joined(separator: " · "),
           providerGlyph: nil, note: nil,
           dimmed: false,
           trailing: needs ?? (working ? nil : member.monitoring ? "monitoring" : worked), needsYou: needs != nil,
@@ -388,8 +454,8 @@
       }
       let working = workingCount
       return SubagentTree(
-        title: "Subagents", count: working > 0 ? "\(Self.members.count) · \(working) working" : "\(Self.members.count)",
-        loading: nil, failed: nil, rows: [top] + rows)
+        title: "Subagents", count: working > 0 ? "\(count) · \(working) working" : "\(count)",
+        loading: nil, failed: nil, rows: [top] + rows + (spansServers ? Self.closed : []))
     }
 
     /// What frames the Session `session` of the tree now, the top-level Session's own framed as `top` is.
@@ -397,7 +463,7 @@
       guard let member = Self.member(session) else {
         var frame = top
         // While the Agent only waits on its Subagents, the bar names which.
-        let waiting = Self.members.filter { $0.depth == 1 && working($0) }
+        let waiting = shown.filter { $0.depth == 1 && working($0) }
         frame.bar =
           waiting.isEmpty
           ? nil
@@ -411,7 +477,8 @@
       let bar: Bar? =
         if working(member), let began = member.working {
           Bar(
-            kind: .working, words: "Working", since: opened.addingTimeInterval(-began), watching: nil,
+            kind: .working, words: member.queued > 0 ? "Working · \(member.queued) queued" : "Working",
+            since: opened.addingTimeInterval(-began), watching: nil,
             stop: member.stoppable ? "Stop" : nil, review: nil)
         } else if member.monitoring {
           Bar(
@@ -420,7 +487,10 @@
         } else { nil }
       // A Subagent's Session takes no Prompt, so it has no composer at all.
       return SessionFrame(
-        title: member.title, place: "\(name(member)) · \(member.model)", gone: nil, bar: bar, composer: nil, queued: [],
+        title: member.title,
+        place: ([name(member), member.model] + [member.place.map(Self.words)].compactMap { $0 }).joined(
+          separator: " · "),
+        gone: nil, bar: bar, composer: nil, queued: [],
         intervention: nil, tree: button, waiting: [], stepsBack: false)
     }
 
@@ -462,7 +532,7 @@
 
     /// The work of the Turn `turn` of the Session `session` of the tree.
     func work(of session: String, turn: String) -> TurnWork {
-      let spawned = (Self.member(session)?.spawned ?? Self.members.filter { $0.depth == 1 }.map(\.session))
+      let spawned = (Self.member(session)?.spawned ?? shown.filter { $0.depth == 1 }.map(\.session))
         .compactMap(Self.member)
       let rows =
         [
@@ -486,12 +556,40 @@
             id: "activity:\(member.session)",
             kind: .row(
               row: WorkRow(
-                glyph: "\u{f167a}", title: name(member), titleStyle: .prose, line: member.title,
+                glyph: "\u{f167a}", title: name(member), titleStyle: .prose,
+                line: ([member.place.map(Self.words)].compactMap { $0 } + [member.title]).joined(separator: " · "),
                 trailing: needs ?? (trailing.isEmpty ? nil : trailing), needsYou: needs != nil, tone: tone,
                 tap: .session(session: member.session))))
         }
       let working = Self.member(session).map(working) ?? true
-      return TurnWork(title: working ? "Working" : "Worked for 41s", items: rows, empty: nil)
+      // Spawned on a Server the phone is not paired with, a row says so, and pushes what is known of it.
+      let lights =
+        spansServers && Self.member(session) == nil
+        ? [
+          WorkItem(
+            id: "activity:\(Self.lightsActivity)",
+            kind: .row(
+              row: WorkRow(
+                glyph: "\u{f167a}", title: "Lights", titleStyle: .prose, line: "This phone is not paired with attic",
+                trailing: "attic", needsYou: false, tone: .succeeded, tap: .detail(activity: Self.lightsActivity))))
+        ] : []
+      return TurnWork(title: working ? "Working" : "Worked for 41s", items: rows + lights, empty: nil)
+    }
+
+    /// What is known of Lights, which the phone cannot open, as its row pushes it.
+    static let lightsDetail = ActivityDetail(
+      title: "Lights",
+      facts: [
+        Fact(label: "Name", value: "Lights", style: .prose), Fact(label: "On", value: "attic", style: .prose),
+        Fact(label: "Workspace", value: "lights", style: .prose),
+        Fact(label: "Status", value: "Completed", style: .prose),
+        Fact(label: "Worked for", value: "18s", style: .prose),
+      ],
+      sections: [DetailSection(heading: "Description", body: "Dim the lights while the lock is held.", style: .prose)])
+
+    /// A place on one line, as the core joins it.
+    private static func words(_ place: Place) -> String {
+      [place.remote, place.workspace].compactMap { $0 }.joined(separator: " · ")
     }
   }
 #endif

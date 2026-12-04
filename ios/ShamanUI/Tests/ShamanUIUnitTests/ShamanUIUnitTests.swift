@@ -1925,6 +1925,87 @@ private final class CountedSession: OpenedSession {
   }
 }
 
+@Suite @MainActor struct TreeAcrossServersTests {
+  /// The sheet of `model`'s tree once it has been read.
+  private func read(_ model: SessionModel) async throws -> SubagentTree {
+    for await tree in model.tree() where !tree.rows.isEmpty {
+      return tree
+    }
+    throw CancellationError()
+  }
+
+  @Test func aTreeSpanningServersNamesWhereEachEntryWorksAndOpensOnlyWhatThePhoneReaches() async throws {
+    let model = SessionModel(core: FakeWindow(.remoteSubagents), session: "workstation-key/12")
+    let tree = try await read(model)
+    let row = { (title: String) in tree.rows.first { $0.title == title } }
+    #expect(row("Find what holds the session lock")?.place?.workspace == "shaman", "the tree spans places")
+    #expect(row("Find what held the lock")?.place == nil, "where its spawner works")
+    let parser = try #require(row("Write the parser"))
+    #expect(parser.place?.remote == "homelab")
+    #expect(parser.place?.workspace == "parser")
+    #expect(parser.session == "homelab-key/12.7", "opened on the home lab")
+    #expect(parser.stop == "Stop", "and stopped there")
+    let lights = try #require(row("Dim the lights"))
+    #expect(lights.session == nil)
+    #expect(lights.note == "This phone is not paired with attic")
+    #expect(lights.place?.remote == "attic")
+    #expect(lights.stop == nil)
+    let indexer = try #require(row("Index the logs"))
+    #expect(indexer.dimmed && indexer.session == nil && indexer.stop == nil)
+    #expect(indexer.line == "Indexer · not answering")
+    #expect(row("Map the lock's callers")?.note == "Update workstation to open this here")
+    #expect(tree.count == "10 · 4 working")
+  }
+
+  @Test func aSubagentOnAnotherServerIsStoppedFromItsSwipe() async throws {
+    let model = SessionModel(core: FakeWindow(.remoteSubagents), session: "workstation-key/12")
+    _ = try await read(model)
+    await model.stopSubagent("homelab-key/12.7")
+    #expect(model.banner == nil)
+    let tree = try await read(model)
+    let parser = try #require(tree.rows.first { $0.title == "Write the parser" })
+    #expect(parser.stop == nil)
+    #expect(parser.marker == .stopped)
+  }
+
+  @Test func aSubagentOnAnotherServerNamesWhereItWorksAndWhatWaitsQueuedBehindItsWork() async throws {
+    let model = SessionModel(core: FakeWindow(.remoteSubagents), session: "homelab-key/12.7")
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    for _ in 0..<300 where model.frame == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let frame = try #require(model.frame)
+    #expect(frame.place == "Parser · haiku · homelab · parser")
+    #expect(frame.bar?.words == "Working · 1 queued")
+    #expect(frame.bar?.stop == "Stop")
+    #expect(frame.composer == nil, "a Subagent takes no Prompt")
+  }
+
+  @Test func aDelegationsRowNamesWhereItsSubagentWasSpawnedOrWhyThePhoneCannotOpenIt() async throws {
+    let model = SessionModel(core: FakeWindow(.remoteSubagents), session: "workstation-key/12")
+    var works = model.work("work").makeAsyncIterator()
+    let work = try #require(await works.next())
+    let rows = work.items.compactMap { item -> WorkRow? in
+      if case .row(let row) = item.kind { row } else { nil }
+    }
+    let parser = try #require(rows.first { $0.title == "Parser" })
+    #expect(parser.line == "homelab · parser · Write the parser")
+    #expect(parser.tap == .session(session: "homelab-key/12.7"))
+    let lights = try #require(rows.first { $0.title == "Lights" })
+    #expect(lights.line == "This phone is not paired with attic")
+    #expect(lights.trailing == "attic")
+    guard case .detail(let activity) = lights.tap else {
+      Issue.record("its detail pushed")
+      return
+    }
+    var details = model.detail(activity).makeAsyncIterator()
+    let detail = try #require(await details.next())
+    #expect(detail.facts.prefix(3).map(\.label) == ["Name", "On", "Workspace"])
+    #expect(detail.sections.first?.heading == "Description")
+  }
+}
+
 @Suite @MainActor struct ReviewTests {
   @Test func aBarsReviewPushesTheOneSubagentWaitingOpensTheTreeOrPresentsTheSessionsOwn() {
     let core = FakeWindow(.subagentsWait)

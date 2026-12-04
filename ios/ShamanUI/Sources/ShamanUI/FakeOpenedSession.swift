@@ -614,7 +614,10 @@
     }
 
     func detail(_ activity: String) -> AsyncStream<ActivityDetail> {
-      FakeWork.detail(of: activity, in: scenario)
+      if family != nil, activity == FakeTree.lightsActivity {
+        return AsyncStream { $0.yield(FakeTree.lightsDetail) }
+      }
+      return FakeWork.detail(of: activity, in: scenario)
     }
 
     /// Ends the Session's reading as the core does where it is gone, saying `why`: what was read stays beneath it,

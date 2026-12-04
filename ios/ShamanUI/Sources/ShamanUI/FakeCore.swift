@@ -86,6 +86,11 @@
       /// answer is written again and again, long and short in turn; and `/33`, `/30` ending in eight one-line
       /// answers.
       case longSession
+      /// The `several` phone whose workstation's `/12` tree spans Servers: Parser, `homelab-key/12.7`, works on the home
+      /// lab, which the phone opens it on and stops it there, one Delegation queued behind its work; Lights in an attic
+      /// the phone is not paired with, Indexer on the home lab while the workstation hears nothing from it, and Mapper
+      /// on a Server the workstation is too old to give the key of open nothing.
+      case remoteSubagents
     }
 
     /// The relay the fake's workstation is reached through in the relay scenarios, and its Invite offers.
@@ -182,7 +187,7 @@
         }
       tree = FakeTree(
         reading: scenario == .unreadTree ? .never : scenario == .unreadableTree ? .fails : .lands, waits: waits,
-        refusesStops: scenario == .subagentStopRefused)
+        refusesStops: scenario == .subagentStopRefused, spansServers: scenario == .remoteSubagents)
       let remotes: [ServerRow] =
         switch scenario {
         case .fresh, .named, .pairAgain: []
@@ -191,7 +196,7 @@
           .relayTurnedOn,
           .relayTurnedOff, .lastRemovedThere, .longSession:
           [Self.workstation(named: "workstation")]
-        case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere:
+        case .several, .reaching, .unreachable, .sidekick, .releases, .removedThere, .remoteSubagents:
           [Self.workstation(named: "workstation"), Self.laptop, Self.homelab]
         case .emptyServer: [Self.scratch]
         }
@@ -213,7 +218,7 @@
         scenario == .releases
         ? Notice(id: 1, words: "workstation runs a newer Shaman; some things may not show") : nil
       if scenario == .several || scenario == .reaching || scenario == .unreachable || scenario == .sidekick
-        || scenario == .releases
+        || scenario == .releases || scenario == .remoteSubagents
       {
         turn("workstation")
       }
