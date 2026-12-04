@@ -4,7 +4,8 @@
 /// What a build is stamped with, as the seal reads it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp<'a> {
-    /// `SHAMAN_RELEASE_TRACK`, which CI's release builds alone are stamped with.
+    /// `SHAMAN_RELEASE_TRACK`, which CI's release builds alone are stamped with; empty, as a workflow passing an unset
+    /// expression sets it, it stamps nothing.
     pub(crate) release_track: Option<&'a str>,
     /// Whether the `updater-test-override` feature is asked for.
     pub(crate) override_asked: bool,
@@ -29,7 +30,9 @@ pub(crate) struct Seal {
 /// redirect what it follows, and a macOS release build with no Developer ID Team, which would skip the code-signature
 /// check of every update it installs.
 pub(crate) fn seal(stamp: Stamp<'_>) -> Result<Seal, String> {
-    let release_build = stamp.release_track.is_some();
+    let release_build = stamp
+        .release_track
+        .is_some_and(|track| !track.trim().is_empty());
     if release_build && stamp.override_asked {
         return Err(
             "a build stamped SHAMAN_RELEASE_TRACK must not compile in the updater's test override; build the dry \
@@ -145,6 +148,25 @@ mod tests {
                 .is_ok(),
                 "{target}"
             );
+        }
+    }
+
+    #[test]
+    fn an_empty_track_stamps_no_release() {
+        for track in ["", "  "] {
+            for target in [MAC, LINUX, WINDOWS] {
+                assert_eq!(
+                    seal(Stamp {
+                        apple_team_id: None,
+                        ..stamp(Some(track), true, target)
+                    }),
+                    Ok(Seal {
+                        release_build: false,
+                        test_override: true,
+                    }),
+                    "{track:?} for {target}"
+                );
+            }
         }
     }
 }
