@@ -287,6 +287,7 @@ pub(super) fn render_with_slots(
             &open,
             state.aside_owns_input(),
             AsidePresentation {
+                tree: state.model.subagent_tree(),
                 theme,
                 spinner_frame: state.spinner_frame,
                 shimmer: &state.shimmer_clock,

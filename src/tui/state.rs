@@ -1119,7 +1119,7 @@ impl TuiState {
     fn catalog_origins(&self) -> HashSet<Outlook> {
         let mut origins = self.model.sidebar().catalog_origins();
         origins.extend(self.session_picker.catalog_origins());
-        origins.extend(self.aside.catalog_origins());
+        origins.extend(self.model.subagent_tree().catalog_origins());
         if matches!(*self.model.outlook(), Outlook::Remote(_)) {
             origins.insert(self.model.outlook().clone());
         }
@@ -1413,7 +1413,6 @@ impl TuiState {
             .model
             .apply(event)
             .expect("only a Session's stream event can be refused, and none is handed here");
-        self.aside.follow_pairings(self.model.pairings());
         if let Some(back) = &applied.stepped_back {
             self.asked_again.push(if back.subagent {
                 ApplicationTransition::AttachSession(back.to.clone())
@@ -2870,8 +2869,10 @@ impl TuiState {
         self.ensure_interaction(reference.clone());
         // The snapshot is the route as much as the projection: a Session
         // reached without an optimistic opening — one just created, or one
-        // picked from an overlay — arrives as both at once.
+        // picked from an overlay — arrives as both at once, and asks again
+        // for a tree whose subscription ended, as opening it would.
         self.aside.note_opened(reference);
+        self.model.subagent_tree_mut().note_landed(reference);
         self.sync_composer_completion();
     }
 
@@ -3323,7 +3324,8 @@ impl TuiState {
     pub(super) fn sidebar_highlight(&self) -> Option<SessionReference> {
         let open = self.model.open().route()?;
         Some(
-            self.aside
+            self.model
+                .subagent_tree()
                 .top_level_of(open)
                 .unwrap_or_else(|| open.clone()),
         )
@@ -5508,19 +5510,20 @@ impl Application {
                     self.state.note_newer_server(&through.origin);
                     return Ok(ApplicationTransition::Continue);
                 }
-                let open = self.state.model.open().route().cloned();
-                let named = self.state.aside.catalog_origins();
-                // The shared model follows the tree as well, for what it
-                // reads of it beside the Aside: the Subagent Picker's rows
-                // and the Session an open Subagent steps back to.
-                self.state.apply_event(ClientEvent::SubagentTree {
-                    through: through.clone(),
-                    event: event.clone(),
-                });
-                self.state.aside.receive_tree(through, event, open.as_ref());
+                // The shared model follows the tree, which the Aside, the
+                // Subagent Picker and stepping back from a Subagent all read.
+                let named = self.state.model.subagent_tree().catalog_origins();
+                self.state
+                    .apply_event(ClientEvent::SubagentTree { through, event });
+                // The tree has landed, replacing any stand-in in place.
+                if let Some(open) = self.state.model.open().route()
+                    && self.state.model.subagent_tree().tree_for(open).is_some()
+                {
+                    self.state.aside.drop_stand_in();
+                }
                 // The tree may name Sessions on Remotes whose catalogs say what
                 // their Providers and Models are called.
-                if self.state.aside.catalog_origins() == named {
+                if self.state.model.subagent_tree().catalog_origins() == named {
                     Ok(ApplicationTransition::Continue)
                 } else {
                     Ok(ApplicationTransition::ReconcileCatalogOrigins {
@@ -9822,7 +9825,12 @@ impl Application {
     pub(super) fn accepts_catalog_event(&self, outlook: &Outlook, event: &ManagedEvent) -> bool {
         let listed_by_sidebar = self.state.model.sidebar().includes_origin(outlook);
         let listed_by_picker = self.state.session_picker.includes_origin(outlook);
-        let named_by_aside = self.state.aside.catalog_origins().contains(outlook);
+        let named_by_aside = self
+            .state
+            .model
+            .subagent_tree()
+            .catalog_origins()
+            .contains(outlook);
         outlook == self.state.model.outlook()
             // That an Origin is newer is said whichever Outlook is turned to.
             || matches!(event, ManagedEvent::ChangeSkipped)
@@ -13562,6 +13570,7 @@ impl Application {
         self.state.aside.focus_entries(
             open,
             AsidePresentation {
+                tree: self.state.model.subagent_tree(),
                 theme: &self.theme,
                 spinner_frame: self.state.spinner_frame,
                 shimmer: &self.state.shimmer_clock,
@@ -13576,9 +13585,7 @@ impl Application {
     }
 
     pub(super) fn subagent_tree_request(&self) -> Option<SessionReference> {
-        self.state
-            .aside
-            .tree_request(self.state.model.open().route())
+        self.state.model.subagent_tree_request()
     }
 
     /// The moment the composer's caret next blinks, and `None` where the
@@ -13594,6 +13601,7 @@ impl Application {
     /// loop arms for it, so a quiet period passing redraws the frame.
     pub(super) fn subagent_tree_loading_deadline(&self) -> Option<Instant> {
         self.state.aside.loading_deadline(
+            self.state.model.subagent_tree(),
             self.state.model.open().route(),
             self.state.presentation_clock.now(),
         )

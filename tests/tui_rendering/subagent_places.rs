@@ -986,3 +986,76 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
          faces another server: {rows:#?}"
     );
 }
+
+#[test]
+fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let mut application = client(here, false, Some(None));
+    let mut snapshot = failed_session_snapshot(top, PromptId::new(), "Open work", here);
+    snapshot.session.status = SessionStatus::Active;
+    snapshot.turns[0].status = TurnStatus::Active;
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("open the top-level session");
+    application
+        .handle_event(ApplicationEvent::SubagentTree {
+            through: SessionReference::new(Outlook::Local, top),
+            event: SubagentTreeEvent::Snapshot(tree(
+                top_level(top, here),
+                vec![on_remote(
+                    working(entry(
+                        ledger,
+                        top,
+                        0,
+                        ("Ledger", "Bind the ledger"),
+                        &remote_workspace("ledger"),
+                    )),
+                    false,
+                )],
+            )),
+        })
+        .expect("take the tree");
+
+    // This client renames the Remote: the same key under a name of its own.
+    application
+        .handle_event(ApplicationEvent::Managed(ManagedEvent::Remotes(vec![
+            Remote {
+                name: "atelier".to_owned(),
+                fingerprint: KEY.to_owned(),
+                ways: Vec::new(),
+                status: RemoteStatus::Available,
+                icon: None,
+            },
+        ])))
+        .expect("hear the remote renamed");
+
+    assert!(
+        aside_rows(&application)
+            .iter()
+            .any(|row| row.contains("atelier · ledger")),
+        "the aside names the remote by its new name: {:#?}",
+        aside_rows(&application)
+    );
+    press_key(&mut application, crossterm::event::KeyCode::Down);
+    let picker = main_rows(&application).join("\n");
+    assert!(
+        picker.contains("Ledger · atelier · ledger: Bind the ledger"),
+        "and so does the picker, reading the same tree: {picker}"
+    );
+    let renamed = SessionReference::new(Outlook::Remote("atelier".to_owned()), ledger);
+    assert_eq!(
+        press_key(&mut application, crossterm::event::KeyCode::Char('x')),
+        ApplicationTransition::InterruptSession {
+            session: renamed.clone()
+        },
+        "the picker stops it under the new name"
+    );
+    press_key(&mut application, crossterm::event::KeyCode::Esc);
+    assert_eq!(
+        click_aside_row(&mut application, "Bind the ledger"),
+        ApplicationTransition::AttachSession(renamed),
+        "and the aside opens the very session the picker names"
+    );
+}

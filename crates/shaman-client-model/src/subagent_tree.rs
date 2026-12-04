@@ -810,6 +810,16 @@ impl SubagentTreeFollow {
         }
     }
 
+    /// Notes that `landed` became the open Session without an opening this
+    /// follow saw begin — a Client attaching before it moves its route — so
+    /// a tree whose subscription ended is asked for again, as opening one of
+    /// its Sessions asks.
+    pub fn note_landed(&mut self, landed: &SessionReference) {
+        if self.ended_for(landed).is_some() {
+            self.ended = None;
+        }
+    }
+
     /// Records brokered Subagents and the Provider observed in `snapshot`,
     /// which lives at `reference`.
     pub fn note_snapshot(&mut self, reference: &SessionReference, snapshot: &SessionSnapshot) {
@@ -1506,6 +1516,48 @@ mod tests {
             }
         );
         assert_eq!(reading.reference_to(Some("vault"), u), None);
+    }
+
+    #[test]
+    fn an_ended_tree_is_asked_for_again_once_a_session_of_it_lands() {
+        let (root, child) = (SessionId::new(), SessionId::new());
+        let r = |id| SessionReference::new(Outlook::Local, id);
+        let mut follow = SubagentTreeFollow::default();
+        follow.receive(
+            r(root),
+            crate::events::SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: top(root, "Delegate"),
+                subagents: vec![subagent(
+                    child,
+                    root,
+                    0,
+                    "Explore",
+                    "Map",
+                    ActivityStatus::Active,
+                )],
+            }),
+            Some(&r(root)),
+        );
+        follow.receive(
+            r(root),
+            crate::events::SubagentTreeEvent::Failed("revoked".to_owned()),
+            Some(&r(root)),
+        );
+        assert_eq!(follow.tree_request(Some(&r(child))), None);
+
+        follow.note_landed(&r(SessionId::new()));
+        assert_eq!(
+            follow.tree_request(Some(&r(child))),
+            None,
+            "another tree's session landing asks nothing of this one"
+        );
+        follow.note_landed(&r(child));
+        assert_eq!(
+            follow.tree_request(Some(&r(child))),
+            Some(r(child)),
+            "a session of the ended tree landing asks for it afresh"
+        );
     }
 
     #[test]

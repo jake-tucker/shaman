@@ -1,14 +1,15 @@
 //! The Aside: the collapsible column on the far side of the main view from the
 //! Sidebar, answering for the open Session through a stack of Sections.
 //!
-//! The Aside owns its column chrome (through the shared [`SideColumn`]), the
-//! tree the per-tree subscription last delivered, and the geometry the last
-//! frame drew its rows at. What each Section says is the Section's own; see
-//! [`section`].
+//! The Aside owns its column chrome (through the shared [`SideColumn`]) and
+//! the geometry the last frame drew its rows at. The tree the per-tree
+//! subscription last delivered is the shared model's
+//! ([`SubagentTreeFollow`]), which the Aside reads in place. What each
+//! Section says is the Section's own; see [`section`].
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Range,
     time::Instant,
 };
@@ -22,14 +23,10 @@ use ratatui::{
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::managed_client::SubagentTreeEvent;
-use crate::protocol::{
-    AsideVisibility, EffectiveSettings, Outlook, SessionReference, SessionTimestamp,
-};
+use crate::protocol::{AsideVisibility, EffectiveSettings, SessionReference, SessionTimestamp};
 use crate::theme::Theme;
-use shaman_client_model::pairings::Pairings;
 pub(super) use shaman_client_model::subagent_tree::{
-    SubagentTreeReading, TREE_LOADING_DELAY, TreeEntry,
+    SubagentTreeFollow, SubagentTreeReading, SubagentTreeStatus, TREE_LOADING_DELAY, TreeEntry,
 };
 
 use super::{
@@ -54,7 +51,6 @@ use section::{
 #[derive(Clone, Debug)]
 pub(super) struct Aside {
     column: SideColumn,
-    tree: TreeFollow,
     /// Where the last frame drew each pointable row, and what choosing it
     /// does. A frame that drew no Aside leaves nothing to press.
     rows: RefCell<Vec<AsideRowHit>>,
@@ -157,7 +153,6 @@ impl Aside {
     pub(super) fn new() -> Self {
         Self {
             column: SideColumn::new(Side::Right),
-            tree: TreeFollow::default(),
             rows: RefCell::new(Vec::new()),
             animating: Cell::new(false),
             waiting: RefCell::new(None),
@@ -358,7 +353,7 @@ impl Aside {
     ) -> Vec<(&'static dyn Section, Result<SectionView, String>)> {
         let context = SectionContext {
             open,
-            subagent_tree: self.tree_view(open, presentation.now),
+            subagent_tree: self.tree_view(presentation.tree, open, presentation.now),
             width,
             theme: presentation.theme,
             spinner_frame: presentation.spinner_frame,
@@ -448,44 +443,9 @@ impl Aside {
             .map_or(AsidePress::Inert, AsidePress::Invoke)
     }
 
-    /// The Session the per-tree subscription should be asked through, or
-    /// `None` when no Session is open. Moving between Sessions of the tree
-    /// already in hand keeps the subscription it came from, so the Section
-    /// stands as it is.
-    ///
-    /// The tree is followed whether or not the Aside is shown, because the
-    /// Sidebar reads the top-level Session it heads from it too (see
-    /// [`Self::top_level_of`]).
-    ///
-    /// A tree whose subscription ended — it could not be read, or it was
-    /// deleted — is not asked for again until a Session of it is next opened
-    /// (see [`Self::note_opened`]), so the runtime lets the ended
-    /// subscription go and starts a fresh one then.
-    pub(super) fn tree_request(&self, open: Option<&SessionReference>) -> Option<SessionReference> {
-        let open = open?;
-        if self.tree.ended_for(open).is_some() {
-            return None;
-        }
-        Some(self.tree.wanted(open))
-    }
-
-    /// The top-level Session heading the Subagent tree `open` belongs to,
-    /// where a tree the per-tree subscription delivered says — including one
-    /// whose subscription has since failed, which still names it. `None`
-    /// while no such tree is in hand.
-    pub(super) fn top_level_of(&self, open: &SessionReference) -> Option<SessionReference> {
-        let reading = self
-            .tree_for(open)
-            .or_else(|| self.tree.ended_for(open).and_then(|end| end.tree.as_ref()))?;
-        Some(reading.top_level_reference())
-    }
-
-    /// Notes that the reader opened `opened`. Opening a Session of a tree
-    /// whose subscription ended is what asks for that tree again.
+    /// Notes that the reader opened `opened`: a stand-in for another Session
+    /// is given up.
     pub(super) fn note_opened(&mut self, opened: &SessionReference) {
-        if self.tree.ended_for(opened).is_some() {
-            self.tree.ended = None;
-        }
         if self.stand_in_of(opened).is_none() {
             self.stand_in = None;
         }
@@ -495,6 +455,7 @@ impl Aside {
     /// moment is still ahead: the one wakeup the run loop owes the Aside.
     pub(super) fn loading_deadline(
         &self,
+        tree: &SubagentTreeFollow,
         open: Option<&SessionReference>,
         now: Instant,
     ) -> Option<Instant> {
@@ -502,9 +463,9 @@ impl Aside {
         if !self.column.is_revealed() {
             return None;
         }
-        let wanted = self.tree_request(open)?;
+        let wanted = tree.tree_request(open)?;
         // A stand-in entry never says Loading: the tree replaces it in place.
-        if self.tree.covers(open?) || self.stand_in_of(open?).is_some() {
+        if tree.tree_for(open?).is_some() || self.stand_in_of(open?).is_some() {
             return None;
         }
         self.waiting
@@ -516,16 +477,18 @@ impl Aside {
 
     /// What the Aside knows of the tree `open` belongs to, as of `now`. A
     /// tree not yet in hand starts its quiet period the first time a frame
-    /// asks.
-    fn tree_view(&self, open: &SessionReference, now: Instant) -> SubagentTreeView<'_> {
-        if let Some(end) = self.tree.ended_for(open) {
-            return end
-                .failure
-                .as_deref()
-                .map_or(SubagentTreeView::Gone, SubagentTreeView::Failed);
-        }
-        if let Some(reading) = self.tree_for(open) {
-            return SubagentTreeView::Ready(reading);
+    /// asks, since the wait is about what the reader has been looking at.
+    fn tree_view<'a>(
+        &'a self,
+        tree: &'a SubagentTreeFollow,
+        open: &SessionReference,
+        now: Instant,
+    ) -> SubagentTreeView<'a> {
+        match tree.status(open, now) {
+            SubagentTreeStatus::Ready(reading) => return SubagentTreeView::Ready(reading),
+            SubagentTreeStatus::Failed(message) => return SubagentTreeView::Failed(message),
+            SubagentTreeStatus::Gone => return SubagentTreeView::Gone,
+            SubagentTreeStatus::Arriving { .. } => {}
         }
         if let Some(stand_in) = self.stand_in_of(open) {
             return SubagentTreeView::StandIn {
@@ -534,7 +497,9 @@ impl Aside {
                 working: stand_in.working,
             };
         }
-        let wanted = self.tree.wanted(open);
+        let Some(wanted) = tree.tree_request(Some(open)) else {
+            return SubagentTreeView::Arriving { loading: false };
+        };
         let mut waiting = self.waiting.borrow_mut();
         let deadline = match waiting.as_ref() {
             Some((waited_for, deadline)) if *waited_for == wanted => *deadline,
@@ -551,105 +516,11 @@ impl Aside {
         }
     }
 
-    /// Takes one event from the subscription asked through `through`,
-    /// answering whether anything the Aside draws may have moved. An event
-    /// from a subscription the Aside no longer wants is dropped.
-    pub(super) fn receive_tree(
-        &mut self,
-        through: SessionReference,
-        event: SubagentTreeEvent,
-        open: Option<&SessionReference>,
-    ) -> bool {
-        if self.tree_request(open).as_ref() != Some(&through) {
-            return false;
-        }
-        match event {
-            SubagentTreeEvent::Snapshot(snapshot) => {
-                self.tree.reading = Some(
-                    SubagentTreeReading::new(through.origin.clone(), snapshot)
-                        .with_pairings(self.tree.pairings.clone()),
-                );
-                self.tree.through = Some(through);
-                // The tree has landed, replacing any stand-in in place.
-                self.stand_in = None;
-                true
-            }
-            // A change passed over moves nothing the Aside draws; that its
-            // Origin is newer is said elsewhere.
-            SubagentTreeEvent::ChangeSkipped => false,
-            SubagentTreeEvent::Changed(change) => {
-                if self.tree.through.as_ref() != Some(&through) {
-                    return false;
-                }
-                let Some(reading) = &mut self.tree.reading else {
-                    return false;
-                };
-                reading.apply(change);
-                true
-            }
-            // The subscription has ended. What it was answering for — the
-            // tree in hand, or the Session it was asked through — says so
-            // until one of its Sessions is next opened.
-            SubagentTreeEvent::Failed(message) => {
-                self.end_tree(through, Some(message));
-                true
-            }
-            // A deleted tree is dropped without complaint: deleting the open
-            // top-level Session has already moved the view away.
-            SubagentTreeEvent::Deleted => {
-                self.end_tree(through, None);
-                true
-            }
-        }
-    }
-
-    fn end_tree(&mut self, through: SessionReference, failure: Option<String>) {
-        let tree = if self.tree.through.as_ref() == Some(&through) {
-            self.tree.through = None;
-            self.tree.reading.take()
-        } else {
-            None
-        };
-        self.tree.ended = Some(TreeEnd {
-            through,
-            tree,
-            failure,
-        });
-    }
-
-    /// Follows the Client's own Pairings, as the model holds them, which
-    /// every tree the Aside holds reaches its entries on other Servers
-    /// through from now on.
-    pub(super) fn follow_pairings(&mut self, pairings: Pairings) {
-        if pairings == self.tree.pairings {
-            return;
-        }
-        if let Some(reading) = &mut self.tree.reading {
-            reading.set_pairings(pairings.clone());
-        }
-        if let Some(reading) = self.tree.ended.as_mut().and_then(|end| end.tree.as_mut()) {
-            reading.set_pairings(pairings.clone());
-        }
-        self.tree.pairings = pairings;
-    }
-
-    /// Re-keys the Aside's followed tree, stand-in, and waiting target in one
-    /// atomic pass when Remotes are renamed.
+    /// Re-keys the Aside's stand-in and waiting target in one atomic pass
+    /// when Remotes are renamed; the tree itself is the model's to re-key.
     pub(super) fn rename_origins(&mut self, renames: &shaman_client_model::remotes::RemoteRenames) {
         if renames.is_empty() {
             return;
-        }
-        if let Some(through) = &mut self.tree.through {
-            renames.apply_reference(through);
-        }
-        if let Some(reading) = &mut self.tree.reading {
-            reading.rename_origins(renames);
-        }
-        if let Some(ended) = &mut self.tree.ended {
-            renames.apply_reference(&mut ended.through);
-            if let Some(reading) = &mut ended.tree {
-                reading.rename_origins(renames);
-            }
         }
         if let Some((waiting, _)) = &mut *self.waiting.borrow_mut() {
             renames.apply_reference(waiting);
@@ -657,31 +528,6 @@ impl Aside {
         if let Some(stand_in) = &mut self.stand_in {
             renames.apply_reference(&mut stand_in.session);
         }
-    }
-
-    /// The Remotes the tree in hand names Sessions on, whose catalogs say
-    /// what those Sessions' Providers and Models are called.
-    pub(super) fn catalog_origins(&self) -> HashSet<Outlook> {
-        let Some(reading) = self.tree.reading.as_ref() else {
-            return HashSet::new();
-        };
-        reading
-            .snapshot()
-            .subagents
-            .iter()
-            .map(|entry| (entry.origin.as_deref(), entry.session_id))
-            .filter(|(origin, _)| origin.is_some())
-            .filter_map(|(origin, session_id)| reading.reference_to(origin, session_id))
-            .map(|reference| reference.origin)
-            .collect()
-    }
-
-    /// The tree the open Session belongs to, where the Aside holds it.
-    pub(super) fn tree_for(&self, open: &SessionReference) -> Option<&SubagentTreeReading> {
-        self.tree
-            .covers(open)
-            .then_some(())
-            .and(self.tree.reading.as_ref())
     }
 
     /// Draws the Aside in the column the frame's layout gave it, stacking
@@ -834,6 +680,9 @@ impl Aside {
 /// Session's Server names its Workspaces.
 #[derive(Clone, Copy)]
 pub(super) struct AsidePresentation<'a> {
+    /// The tree the per-tree subscription delivered, as the shared model
+    /// follows it.
+    pub(super) tree: &'a SubagentTreeFollow,
     pub(super) theme: &'a Theme,
     pub(super) spinner_frame: usize,
     pub(super) shimmer: &'a shimmer::Clock,
@@ -902,60 +751,12 @@ fn header_line(header: &SectionHeader, width: u16, theme: &Theme) -> Line<'stati
     Line::from(spans)
 }
 
-/// The per-tree subscription as the Aside follows it.
-#[derive(Clone, Debug, Default)]
-struct TreeFollow {
-    /// The Session the subscription whose tree is in hand was asked through.
-    through: Option<SessionReference>,
-    reading: Option<SubagentTreeReading>,
-    /// The subscription that ended without a tree to go on showing.
-    ended: Option<TreeEnd>,
-    /// The Client's own Pairings, which a tree reaches its entries on other
-    /// Servers through.
-    pairings: Pairings,
-}
-
-/// A subscription that ended, and what it answered for.
-#[derive(Clone, Debug)]
-struct TreeEnd {
-    through: SessionReference,
-    /// The tree it had delivered, which names the Sessions the end stands for.
-    tree: Option<SubagentTreeReading>,
-    /// Why the tree could not be read, or `None` for a tree deleted.
-    failure: Option<String>,
-}
-
-impl TreeFollow {
-    /// The Session the tree `open` belongs to is asked through: the
-    /// subscription already delivering it, or `open` itself.
-    fn wanted(&self, open: &SessionReference) -> SessionReference {
-        match &self.through {
-            Some(through) if self.covers(open) => through.clone(),
-            _ => open.clone(),
-        }
-    }
-
-    /// The ended subscription `open` belongs to, if one does.
-    fn ended_for(&self, open: &SessionReference) -> Option<&TreeEnd> {
-        self.ended.as_ref().filter(|end| {
-            end.through == *open || end.tree.as_ref().is_some_and(|tree| tree.contains(open))
-        })
-    }
-
-    /// Whether the tree in hand is the one `open` belongs to.
-    fn covers(&self, open: &SessionReference) -> bool {
-        self.reading
-            .as_ref()
-            .is_some_and(|reading| reading.contains(open))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
-        ActivityStatus, SessionId, SubagentTreeChange, SubagentTreeEntry, SubagentTreeSnapshot,
-        SubagentTreeTopLevel,
+        ActivityStatus, Outlook, SessionId, SubagentTreeChange, SubagentTreeEntry,
+        SubagentTreeSnapshot, SubagentTreeTopLevel,
     };
 
     fn entry(session_id: SessionId, parent: SessionId, spawn_order: u32) -> SubagentTreeEntry {
@@ -982,157 +783,6 @@ mod tests {
             workspace_icon: None,
             workspace_path: std::path::PathBuf::new(),
         }
-    }
-
-    #[test]
-    fn the_subscription_is_kept_while_the_reader_moves_within_its_tree() {
-        let mut aside = Aside::new();
-        aside.adopt_settings(&EffectiveSettings::default());
-        let top = SessionId::new();
-        let child = SessionId::new();
-        let reference = |id| SessionReference::new(Outlook::Local, id);
-        assert_eq!(
-            aside.tree_request(None),
-            None,
-            "nothing open, nothing to ask"
-        );
-        assert_eq!(
-            aside.tree_request(Some(&reference(child))),
-            Some(reference(child)),
-            "a tree not yet in hand is asked for through the open session"
-        );
-
-        assert!(aside.receive_tree(
-            reference(child),
-            SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
-                revision: crate::protocol::SubagentTreeRevision::INITIAL,
-                top_level: SubagentTreeTopLevel {
-                    own_working_since: None,
-                    status: None,
-                    worked_ms: None,
-                    session_id: top,
-                    title: "Delegate".to_owned(),
-                    title_pending: false,
-                    working_since: None,
-                    monitoring_since: None,
-                    needs_intervention: false,
-                    waiting: Default::default(),
-                    workspace_path: std::path::PathBuf::new(),
-                    workspace_icon: None,
-                    provider: None,
-                    model: None,
-                    remote_parent: None,
-                },
-                subagents: vec![entry(child, top, 0)],
-            }),
-            Some(&reference(child)),
-        ));
-        assert_eq!(
-            aside.tree_request(Some(&reference(top))),
-            Some(reference(child)),
-            "moving to another session of the tree keeps the subscription it came from"
-        );
-        let elsewhere = SessionId::new();
-        assert_eq!(
-            aside.tree_request(Some(&reference(elsewhere))),
-            Some(reference(elsewhere)),
-            "a session of another tree asks afresh"
-        );
-        assert_eq!(
-            aside.tree_request(Some(&SessionReference::new(
-                Outlook::Remote("studio".to_owned()),
-                top
-            ))),
-            Some(SessionReference::new(
-                Outlook::Remote("studio".to_owned()),
-                top
-            )),
-            "the same id on another server is another tree"
-        );
-
-        aside.toggle(true);
-        aside.toggle(true);
-        assert_eq!(
-            aside.tree_request(Some(&reference(top))),
-            Some(reference(child)),
-            "a hidden aside still follows the tree, which the sidebar reads too"
-        );
-        assert_eq!(
-            aside.top_level_of(&reference(child)),
-            Some(reference(top)),
-            "and names its top-level session"
-        );
-    }
-
-    #[test]
-    fn an_ended_subscription_is_let_go_and_asked_for_again_when_its_tree_is_next_opened() {
-        let mut aside = Aside::new();
-        aside.adopt_settings(&EffectiveSettings::default());
-        let top = SessionId::new();
-        let child = SessionId::new();
-        let reference = |id| SessionReference::new(Outlook::Local, id);
-        let snapshot = SubagentTreeSnapshot {
-            revision: crate::protocol::SubagentTreeRevision::INITIAL,
-            top_level: SubagentTreeTopLevel {
-                own_working_since: None,
-                status: None,
-                worked_ms: None,
-                session_id: top,
-                title: "Delegate".to_owned(),
-                title_pending: false,
-                working_since: None,
-                monitoring_since: None,
-                needs_intervention: false,
-                waiting: Default::default(),
-                workspace_path: std::path::PathBuf::new(),
-                workspace_icon: None,
-                provider: None,
-                model: None,
-                remote_parent: None,
-            },
-            subagents: vec![entry(child, top, 0)],
-        };
-        let open = reference(top);
-        aside.receive_tree(
-            open.clone(),
-            SubagentTreeEvent::Snapshot(snapshot),
-            Some(&open),
-        );
-        aside.receive_tree(
-            open.clone(),
-            SubagentTreeEvent::Failed("revoked".to_owned()),
-            Some(&open),
-        );
-        assert_eq!(
-            aside.tree_request(Some(&open)),
-            None,
-            "the run loop lets the ended subscription go"
-        );
-        assert_eq!(
-            aside.tree_request(Some(&reference(child))),
-            None,
-            "for every session of the tree it was delivering"
-        );
-
-        aside.note_opened(&reference(child));
-        assert_eq!(
-            aside.tree_request(Some(&reference(child))),
-            Some(reference(child)),
-            "opening a session of the tree asks for it afresh"
-        );
-
-        aside.receive_tree(
-            reference(child),
-            SubagentTreeEvent::Deleted,
-            Some(&reference(child)),
-        );
-        assert_eq!(aside.tree_request(Some(&reference(child))), None);
-        aside.note_opened(&reference(SessionId::new()));
-        assert_eq!(
-            aside.tree_request(Some(&reference(child))),
-            None,
-            "opening another tree's session asks nothing of this one"
-        );
     }
 
     #[test]
