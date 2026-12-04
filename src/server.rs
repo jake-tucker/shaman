@@ -2638,6 +2638,9 @@ struct EventStreamState {
     /// The Remotes this stream last pushed, so a change that leaves what a
     /// Client is told as it already has it is not pushed again.
     pushed_remotes: Vec<crate::protocol::Remote>,
+    /// Whether the stream has told the Server's own key, which it tells once,
+    /// as soon as the Server has made it.
+    told_own_key: bool,
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
     keepalive: tokio::time::Interval,
     finished: bool,
@@ -2766,11 +2769,15 @@ fn event_stream(
     let onboarding = onboarded_event(*onboarded.borrow_and_update());
     // The fingerprint of its own key follows, where it has made one: what
     // another Server names it by, so a Client reading that Server's tree
-    // knows a Session there is on its own Server.
+    // knows a Session there is on its own Server. A Server makes its key
+    // when it first Serves, redeems an Invite or logs in at a Relay, each of
+    // which this stream tells of: where it has none yet, the stream tells
+    // its key on the turn after it is made.
     let own_key = remotes
         .own_fingerprint()
         .ok()
         .map(|fingerprint| own_key_event(&fingerprint));
+    let told_own_key = own_key.is_some();
     // The Remotes it is paired with follow, and then each change of them,
     // so a Remote gained, renamed or removed by any Client or command shows
     // in every Client at once. The change watch is read first, so a change
@@ -2832,6 +2839,7 @@ fn event_stream(
         remotes,
         remote_changes,
         pushed_remotes,
+        told_own_key,
         identity,
         keepalive: tokio::time::interval_at(
             Instant::now() + keepalive_interval,
@@ -2842,6 +2850,15 @@ fn event_stream(
     let updates = stream::unfold(state, |mut state| async move {
         if state.finished {
             return None;
+        }
+        if !state.told_own_key
+            && let Ok(fingerprint) = state.remotes.own_fingerprint()
+        {
+            state.told_own_key = true;
+            return Some((
+                Ok::<_, std::convert::Infallible>(own_key_event(&fingerprint)),
+                state,
+            ));
         }
         loop {
             tokio::select! {
@@ -6251,6 +6268,148 @@ mod tests {
             controller.attach_lifecycle_stream().is_none(),
             "a stopping Server attaches no lifecycle stream"
         );
+    }
+
+    /// An identity whose key is made only once [`Self::make`] is called, as a
+    /// Server's is when it first Serves, redeems an Invite or logs in at a
+    /// Relay.
+    struct MadeLater(std::sync::Mutex<Option<crate::pairing::IdentityMaterial>>);
+
+    impl MadeLater {
+        fn make(&self) -> String {
+            let material = crate::pairing::IdentityMaterial::fresh();
+            let fingerprint = shaman_pairing::fingerprint(material.public_key());
+            *self.0.lock().expect("the identity lock is not poisoned") = Some(material);
+            fingerprint
+        }
+    }
+
+    impl crate::pairing::Identity for MadeLater {
+        fn material(
+            &self,
+        ) -> futures_util::future::BoxFuture<
+            '_,
+            std::result::Result<crate::pairing::IdentityMaterial, crate::pairing::PairingFailure>,
+        > {
+            let made = self
+                .0
+                .lock()
+                .expect("the identity lock is not poisoned")
+                .clone()
+                .expect("a test asks for the key only once it is made");
+            Box::pin(async move { Ok(made) })
+        }
+
+        fn fingerprint(&self) -> anyhow::Result<Option<String>> {
+            Ok(self
+                .0
+                .lock()
+                .expect("the identity lock is not poisoned")
+                .as_ref()
+                .map(|material| shaman_pairing::fingerprint(material.public_key())))
+        }
+    }
+
+    /// Whether `event` is the one an SSE stream names `name`.
+    fn names(event: &Event, name: &str) -> bool {
+        format!("{event:?}").contains(&format!("event: {name}\\n"))
+    }
+
+    #[tokio::test]
+    async fn a_server_tells_its_own_key_once_it_has_made_one() {
+        let (shutdown, _) = watch::channel(None);
+        let (settings, _) = watch::channel(SettingsSnapshot::default());
+        let model_catalog = ModelCatalogService::new(
+            crate::provider::ProviderRegistry::new(Vec::new()),
+            settings.subscribe(),
+            CatalogMemory::none(),
+        );
+        let (relays, _) = watch::channel(RelayListing {
+            instance: Uuid::new_v4(),
+            revision: 0,
+            relays: Vec::new(),
+        });
+        let (listener, _) = watch::channel(ListenerState::Off);
+        let (short_code, _) = watch::channel(ShortCodeStanding::default());
+        let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
+        let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
+        let (onboarded, _) = watch::channel(true);
+        let (standing, _) = watch::channel(crate::protocol::IdentityStanding {
+            backing: crate::protocol::IdentityBacking::None,
+            allow_software: None,
+            release_build: false,
+            blast_radius: crate::protocol::IdentityBlastRadius::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+        });
+        let redeeming = tempfile::tempdir().expect("create the redeemer's directory");
+        let identity = Arc::new(MadeLater(std::sync::Mutex::new(None)));
+        let remotes = crate::pairing::Redeemer::new(
+            redeeming.path(),
+            crate::pairing::PairingProtocol::CURRENT,
+            identity.clone(),
+            crate::pairing::RedeemerTimings::default(),
+        )
+        .expect("a redeemer with no Remotes");
+        let stream = event_stream(
+            shutdown.subscribe(),
+            settings.subscribe(),
+            model_catalog,
+            relays.subscribe(),
+            ServingEvents {
+                listener: listener.subscribe(),
+                short_code: short_code.subscribe(),
+                invite: invite.subscribe(),
+                offers: offers.subscribe(),
+                remotes,
+                identity: standing.subscribe(),
+            },
+            onboarded.subscribe(),
+            Duration::from_secs(60),
+        );
+        pin_mut!(stream);
+        let mut next = async || {
+            stream
+                .next()
+                .await
+                .expect("the stream stays open")
+                .expect("lifecycle stream is infallible")
+        };
+
+        // Connected, Settings, Model Catalog, Relays, listener, onboarded:
+        // with no key made, the Remotes follow at once, and then how the
+        // identity key stands.
+        let mut connect = Vec::new();
+        for _ in 0..8 {
+            connect.push(next().await);
+        }
+        assert!(
+            !connect
+                .iter()
+                .any(|event| names(event, crate::protocol::OWN_KEY_EVENT)),
+            "nothing is told of a key not yet made: {connect:?}"
+        );
+        assert!(
+            names(&connect[6], crate::protocol::REMOTES_EVENT),
+            "{connect:?}"
+        );
+        assert!(
+            names(&connect[7], crate::protocol::IDENTITY_STANDING_EVENT),
+            "{connect:?}"
+        );
+
+        // Serving starts, which makes the key: the stream's next turn tells
+        // it, ahead of the listener that woke it, and only once.
+        let fingerprint = identity.make();
+        listener.send_replace(ListenerState::Open {
+            address: "127.0.0.1:9".parse().expect("an address"),
+        });
+        let told = next().await;
+        assert!(names(&told, crate::protocol::OWN_KEY_EVENT), "{told:?}");
+        assert!(format!("{told:?}").contains(&fingerprint), "{told:?}");
+        assert!(names(&next().await, SERVING_LISTENER_EVENT));
+        listener.send_replace(ListenerState::Off);
+        assert!(names(&next().await, SERVING_LISTENER_EVENT));
     }
 
     #[tokio::test]
