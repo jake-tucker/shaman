@@ -55,9 +55,12 @@ mod pairing_ended_tests;
 mod palette;
 mod pickers;
 mod pictures;
+mod place;
 mod platform;
 mod questionnaire;
 mod reconnect;
+#[cfg(test)]
+mod remote_subagents_tests;
 mod restart;
 #[doc(hidden)]
 pub mod run;

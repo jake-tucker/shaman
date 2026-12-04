@@ -69,6 +69,17 @@ pub(crate) fn entry_key(reference: &SessionReference) -> String {
     format!("aside-session-{}", reference.session_id)
 }
 
+/// The key of the line naming where an entry in the Subagents Section works, where it names one.
+pub(crate) fn place_key(reference: &SessionReference) -> String {
+    format!("{}-place", entry_key(reference))
+}
+
+/// The key of the detail line of an entry in the Subagents Section: its Agent's name and Model, or why it cannot be
+/// reached, with how its work stands.
+pub(crate) fn detail_key(reference: &SessionReference) -> String {
+    format!("{}-detail", entry_key(reference))
+}
+
 /// The key of the Stop button on a working entry in the Subagents Section.
 pub(crate) fn stop_key(reference: &SessionReference) -> String {
     format!("aside-stop-{}", reference.session_id)
@@ -905,15 +916,30 @@ fn top_level_row(
         reference,
         kit,
     );
-    let content = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .child(line1)
-        .child(detail);
+    // Where any Subagent of the tree works elsewhere, the top-level entry names where it works itself, between its
+    // Title and its Selection.
+    let place = tree
+        .top_level_spans_locations()
+        .then(|| {
+            crate::place::drawn(
+                window,
+                place_key(reference),
+                &tree.top_level_location(),
+                Some(tree.origin()),
+                kit,
+            )
+        })
+        .flatten();
+    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
+    let mut place_spoken = None;
+    if let Some((line, spoken)) = place {
+        content = content.child(row().w_full().min_w(0.0).pl(20.0).child(line));
+        place_spoken = Some(spoken);
+    }
+    let content = content.child(detail);
 
     let opens = reference.clone();
-    let label = entry_spoken(&top.title, waiting, None);
+    let label = entry_spoken(&top.title, place_spoken.as_deref(), waiting, None);
     let row_el = selectable_row(
         key,
         label,
@@ -929,9 +955,14 @@ fn top_level_row(
     (row_el, working && top.own_working_since.is_some())
 }
 
-/// A Subagent's two-line entry in the Subagents Section, indented by depth,
-/// with Marker, name, confirmed Model, outcome/time/`"Needs intervention"`,
-/// and a sibling Stop button while working and stoppable.
+/// A Subagent's entry in the Subagents Section, indented by depth: its Marker
+/// and Title, then its name and confirmed Model with its outcome, time or
+/// `"Needs intervention"`, and a sibling Stop button while working and
+/// stoppable. Where it lives on another Server or works in another Workspace
+/// than its spawner, a third line between the two names where, subdued. One on
+/// a Server this Client holds no Pairing with says so in its Model's place and
+/// opens nothing; one whose Remote does not answer is dimmed, says so, and
+/// says nothing of its work.
 #[allow(clippy::too_many_arguments)]
 fn subagent_row(
     window: &Window,
@@ -947,9 +978,9 @@ fn subagent_row(
     let c = &kit.c;
     let key = entry_key(reference);
     let depth = entry.depth() + 1;
-    let reachable = tree
-        .reference_to(subagent.origin.as_deref(), subagent.session_id)
-        .is_some();
+    let reach = tree.entry_reach(subagent);
+    let reachable = reach.origin().is_some();
+    let not_paired = reach.not_paired();
     let working = !subagent.unanswered && subagent.status == ActivityStatus::Active;
     let time = (!subagent.unanswered)
         .then(|| {
@@ -998,13 +1029,21 @@ fn subagent_row(
                 .min_w(0.0),
         );
 
-    let mut line2 = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
+    let mut line2 = row()
+        .key(detail_key(reference))
+        .w_full()
+        .min_w(0.0)
+        .pl(20.0)
+        .gap(5.0)
+        .center_y();
     let mut left_meta = Vec::new();
     if !subagent.name.is_empty() {
         left_meta.push(subagent.name.clone());
     }
     if subagent.unanswered {
         left_meta.push(NOT_ANSWERING.to_owned());
+    } else if let Some(not_paired) = &not_paired {
+        left_meta.push(not_paired.clone());
     } else if let Some(model) = &subagent.model {
         left_meta.push(model_named(model).to_owned());
     }
@@ -1025,17 +1064,27 @@ fn subagent_row(
         line2 = line2.child(slot);
     }
 
-    let content = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .child(line1)
-        .child(line2);
+    // One whose Remote does not answer keeps the place it was last known by.
+    let place = tree.location_beneath_parent(subagent).and_then(|location| {
+        crate::place::drawn(window, place_key(reference), &location, reach.origin(), kit)
+    });
+    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
+    let mut place_spoken = None;
+    if let Some((line, spoken)) = place {
+        content = content.child(row().w_full().min_w(0.0).pl(20.0).child(line));
+        place_spoken = Some(spoken);
+    }
+    let content = content.child(line2);
 
     let label = entry_spoken(
         &title_str,
+        place_spoken.as_deref(),
         waiting,
-        subagent.unanswered.then_some(NOT_ANSWERING),
+        if subagent.unanswered {
+            Some(NOT_ANSWERING)
+        } else {
+            not_paired.as_deref()
+        },
     );
     let stop_target =
         offers_stop.then(|| (reference.clone(), subagent.name.clone(), stop_disabled));
@@ -1068,7 +1117,13 @@ fn session_detail_line(
     kit: &Kit,
 ) -> El {
     let c = &kit.c;
-    let mut line = row().w_full().min_w(0.0).pl(20.0).gap(5.0).center_y();
+    let mut line = row()
+        .key(detail_key(reference))
+        .w_full()
+        .min_w(0.0)
+        .pl(20.0)
+        .gap(5.0)
+        .center_y();
     // The Provider is drawn and named as the catalog of the Server the Session lives on says, a paired Remote's ACP
     // Provider by the plug like a local one.
     if let Some(provider) = provider
@@ -1220,17 +1275,25 @@ fn work_time(
     }
 }
 
-fn entry_spoken(title: &str, waiting: Option<Waiting>, silent: Option<&str>) -> String {
-    if let Some(silent) = silent {
-        if title.is_empty() || title == silent {
-            return silent.to_owned();
-        }
-        return format!("{title}, {silent}");
+/// What a screen reader is told of an entry: its Title, where it works where its entry names that, then why it cannot
+/// be reached where it cannot, or else what waits in it.
+fn entry_spoken(
+    title: &str,
+    place: Option<&str>,
+    waiting: Option<Waiting>,
+    silent: Option<&str>,
+) -> String {
+    let mut spoken = Vec::new();
+    if !title.is_empty() && Some(title) != silent {
+        spoken.push(title);
     }
-    match waiting {
-        Some(waiting) => format!("{title}, {}", waiting.words()),
-        None => title.to_owned(),
+    spoken.extend(place);
+    match (silent, waiting) {
+        (Some(silent), _) => spoken.push(silent),
+        (None, Some(waiting)) => spoken.push(waiting.words()),
+        (None, None) => {}
     }
+    spoken.join(", ")
 }
 
 /// Key handler for the Aside as one unified list across its Sections:
