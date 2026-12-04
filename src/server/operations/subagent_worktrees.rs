@@ -1,12 +1,16 @@
-//! The Worktree a delegating Agent names for a brokered Subagent to begin in
-//! (CONTEXT.md: Managed Worktree, Subagent): a Worktree of the Repository the
-//! Agent works in, addressed by a name the Agent gives outright. No Errand
-//! names it and nothing numbers it: a Worktree standing at that name's
-//! location is reused as it stands, whoever made it; a branch surviving
-//! without its location is recovered there from its tip, as a Turn recovers
-//! a Worktree that has gone (worktree spec, decision 19); and only where
-//! neither stands is a new Managed Worktree made, from the commit the
-//! Agent's own Worktree stands at, through the same steps the Landing's
+//! Where a delegating Agent names for a brokered Subagent to begin
+//! (CONTEXT.md: Managed Worktree, Subagent): a directory of this Server's,
+//! read as a Move reads its destination, and refused where it cannot be read,
+//! where it lies within the Sidekick Workspace however it is spelled, and at
+//! a bare Repository's root, where nothing can work but in a Worktree; and a
+//! Worktree of the Repository the Agent works in or that directory lies in,
+//! addressed by a name the Agent gives outright. No Errand names it and
+//! nothing numbers it: a Worktree standing at that name's location is reused
+//! as it stands, whoever made it; a branch surviving without its location is
+//! recovered there from its tip, as a Turn recovers a Worktree that has gone
+//! (worktree spec, decision 19); and only where neither stands is a new
+//! Managed Worktree made, from the commit the Agent's own Worktree — or the
+//! directory named — stands at, through the same steps the Landing's
 //! preparations and a Move's take.
 //!
 //! Finding and making it are serialised behind the preparation serial, so of
@@ -22,16 +26,62 @@ use serde::Serialize;
 
 use super::SessionOperations;
 use crate::{
-    protocol::{CheckoutRevision, PreparationId, SessionId, SourceControlCapability},
+    protocol::{
+        CheckoutRevision, PreparationId, ResolvedWorkspace, SessionId, SourceControlCapability,
+        Workspace,
+    },
     sessions::BrokeredLocation,
     source_control::{NamedCheckout, NamedCheckoutRefusal},
 };
 
+/// A directory a delegating Agent named for a brokered Subagent to work in,
+/// read as this Server reads it: where it resolves, and the Workspace, and
+/// Worktree, it stands in.
+#[derive(Clone, Debug)]
+pub(crate) struct SubagentDirectory {
+    /// The directory, read canonically.
+    directory: PathBuf,
+    resolved: ResolvedWorkspace,
+}
+
+impl SubagentDirectory {
+    /// Where a Subagent working in the directory itself begins: refused at a
+    /// bare Repository's root, where nothing works but in a Worktree.
+    pub(crate) fn location(&self) -> Result<BrokeredLocation, SubagentDirectoryRefusal> {
+        let execution_directory = self.resolved.execution_directory.clone().ok_or_else(|| {
+            SubagentDirectoryRefusal::BareRepository {
+                directory: self.directory.clone(),
+            }
+        })?;
+        Ok(BrokeredLocation {
+            execution_directory,
+            workspace: self.resolved.workspace.clone(),
+            checkout: self.resolved.checkout.clone(),
+        })
+    }
+}
+
+/// Why no directory a delegating Agent named could be had for a brokered
+/// Subagent.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum SubagentDirectoryRefusal {
+    /// It begins with `~`, and this Server knows no home of its user's to
+    /// read it against, or it names another user's.
+    Home { written: String },
+    /// Nothing this Server can read as a directory stands there, as `reason`
+    /// says.
+    Unreadable { written: String, reason: String },
+    /// It is, or lies within, the Sidekick Workspace.
+    SidekickWorkspace { directory: PathBuf },
+    /// It is a bare Repository's root, where nothing works but in a Worktree.
+    BareRepository { directory: PathBuf },
+}
+
 /// The Worktree a brokered Subagent begins in, as its spawn found or made it,
 /// holding the locks it was found under until the Subagent stands there.
 pub(crate) struct SubagentWorktree<'a> {
-    /// Where the Subagent begins: the Worktree's root, in its caller's
-    /// Workspace.
+    /// Where the Subagent begins: the Worktree's root, in the Workspace of
+    /// the Repository it was found in.
     pub(crate) location: BrokeredLocation,
     /// The branch the Worktree stands at, as read once it stood; `None` for
     /// one at no branch.
@@ -58,14 +108,17 @@ pub(crate) enum WorktreeOutcome {
 pub(crate) enum SubagentWorktreeRefusal {
     /// The calling Session is not one this Server holds.
     CallerNotFound,
-    /// The caller is a Sidekick, working in the Sidekick Workspace, which is
-    /// in no Repository.
+    /// The caller, named no directory, is a Sidekick, working in the
+    /// Sidekick Workspace, which is in no Repository.
     Sidekick,
-    /// The caller is a Subagent working in the Sidekick Workspace, as every
-    /// Subagent beneath a Sidekick does.
+    /// The caller, named no directory, is a Subagent working in the Sidekick
+    /// Workspace, as a Subagent a Sidekick spawned there does.
     SidekicksSubagent,
-    /// The caller works in `directory`, which lies in no Repository.
+    /// The caller works in `directory`, which lies in no Repository, and
+    /// named no other.
     OutsideRepository { directory: PathBuf },
+    /// The directory the caller named, `directory`, lies in no Repository.
+    NamedOutsideRepository { directory: PathBuf },
     /// The name addresses nothing that may be created, reused or recovered.
     Named(NamedCheckoutRefusal),
     /// Making the new Worktree failed, as this says.
@@ -80,30 +133,90 @@ pub(crate) enum SubagentWorktreeRefusal {
 }
 
 impl SessionOperations {
+    /// The directory `written` names for a brokered Subagent to work in: an
+    /// absolute path, or one beginning with `~` read against this Server's
+    /// home, read canonically as a Move reads its destination. Refused where
+    /// no directory this Server can read stands there, and where it is or
+    /// lies within the Sidekick Workspace, read canonically, through
+    /// symlinks and in any case — whoever names it — so no Subagent is sent
+    /// to work there and become what only a top-level Session there is (ADR
+    /// 0042).
+    pub(crate) async fn directory_for_subagent(
+        &self,
+        written: &str,
+    ) -> Result<SubagentDirectory, SubagentDirectoryRefusal> {
+        let expanded = crate::paths::expand_home(written, self.home.as_deref())
+            .filter(|expanded| expanded.is_absolute())
+            .ok_or_else(|| SubagentDirectoryRefusal::Home {
+                written: written.to_owned(),
+            })?;
+        let unreadable = |reason: String| SubagentDirectoryRefusal::Unreadable {
+            written: written.to_owned(),
+            reason,
+        };
+        let directory = tokio::task::spawn_blocking(move || {
+            crate::source_control::readable_directory(&expanded)
+        })
+        .await
+        .map_err(|_| unreadable("Shaman could not finish reading it".to_owned()))?
+        .map_err(unreadable)?;
+        if self.sidekick_workspace.shelters(&directory) {
+            return Err(SubagentDirectoryRefusal::SidekickWorkspace { directory });
+        }
+        let reading = self.source_control.read_unremembered(&directory).await;
+        if let Some(found) = &reading.execution_directory
+            && found.path != directory
+        {
+            return Err(unreadable(format!(
+                "it came to lead to {} as it was read",
+                found.path.display()
+            )));
+        }
+        let resolved = self.source_control.resolve_read(reading).await;
+        if self.sidekick_workspace.holds(&resolved.workspace) {
+            return Err(SubagentDirectoryRefusal::SidekickWorkspace { directory });
+        }
+        Ok(SubagentDirectory {
+            directory,
+            resolved,
+        })
+    }
+
     /// Finds, makes or recovers the Worktree `name` addresses in the
-    /// Repository the Agent of `caller` works in, for a brokered Subagent to
-    /// begin at its root, and answers where that is, the branch the Worktree
-    /// stands at, and what was found. `name` is already shaped as every
-    /// Managed Worktree's name is.
+    /// Repository `named` lies in, where the Agent of `caller` named a
+    /// directory, and otherwise in the one that Agent works in, for a
+    /// brokered Subagent to begin at its root, and answers where that is, the
+    /// branch the Worktree stands at, and what was found. `name` is already
+    /// shaped as every Managed Worktree's name is. A new Worktree starts from
+    /// the commit the directory it is found from stands at: the one named,
+    /// or where the caller works.
     pub(crate) async fn worktree_for_subagent(
         &self,
         caller: SessionId,
+        named: Option<&SubagentDirectory>,
         name: &str,
     ) -> Result<SubagentWorktree<'_>, SubagentWorktreeRefusal> {
         let session = self
             .sessions
             .session(caller)
             .ok_or(SubagentWorktreeRefusal::CallerNotFound)?;
-        if self.sidekick_workspace.holds(&session.workspace) {
-            return Err(if self.sidekick_workspace.is_sidekicks(&session) {
-                SubagentWorktreeRefusal::Sidekick
-            } else {
-                SubagentWorktreeRefusal::SidekicksSubagent
-            });
-        }
-        let Some(repository) = session.workspace.repository.as_deref() else {
-            return Err(SubagentWorktreeRefusal::OutsideRepository {
-                directory: session.execution_directory.path,
+        let (source, workspace): (PathBuf, Workspace) = match named {
+            Some(named) => (named.directory.clone(), named.resolved.workspace.clone()),
+            None => {
+                if self.sidekick_workspace.holds(&session.workspace) {
+                    return Err(if self.sidekick_workspace.is_sidekicks(&session) {
+                        SubagentWorktreeRefusal::Sidekick
+                    } else {
+                        SubagentWorktreeRefusal::SidekicksSubagent
+                    });
+                }
+                (session.execution_directory.path, session.workspace)
+            }
+        };
+        let Some(repository) = workspace.repository.as_deref() else {
+            return Err(match named {
+                Some(_) => SubagentWorktreeRefusal::NamedOutsideRepository { directory: source },
+                None => SubagentWorktreeRefusal::OutsideRepository { directory: source },
             });
         };
         if let SourceControlCapability::Unsupported { reason } =
@@ -118,21 +231,20 @@ impl SessionOperations {
             .source_control
             .find_named_worktree(
                 PreparationId::default(),
-                &session.execution_directory.path,
+                &source,
                 name,
                 &self.preparations.intended_destinations(),
             )
             .await
             .map_err(SubagentWorktreeRefusal::Named)?;
-        if session
-            .workspace
+        if workspace
             .repository
             .as_ref()
             .is_none_or(|known| known.id != repository.id)
         {
             return Err(SubagentWorktreeRefusal::NotMade(format!(
-                "{} now leads into another Repository than the one you work in",
-                session.execution_directory.path.display()
+                "{} now leads into another Repository than the one it lay in",
+                source.display()
             )));
         }
         let (root, outcome) = match found {
@@ -189,7 +301,7 @@ impl SessionOperations {
         let resolved = self.source_control.resolve(&root, None).await;
         let not_standing = || {
             SubagentWorktreeRefusal::NotMade(format!(
-                "{} does not stand as a Worktree of the Repository you work in",
+                "{} does not stand as a Worktree of the Repository it was made in",
                 root.display()
             ))
         };
@@ -199,8 +311,7 @@ impl SessionOperations {
         let checkout = resolved
             .checkout
             .filter(|checkout| {
-                execution_directory.path == checkout.root
-                    && resolved.workspace.id == session.workspace.id
+                execution_directory.path == checkout.root && resolved.workspace.id == workspace.id
             })
             .ok_or_else(not_standing)?;
         let branch = match self.source_control.observe(&checkout).await.revision {
@@ -210,8 +321,8 @@ impl SessionOperations {
         Ok(SubagentWorktree {
             location: BrokeredLocation {
                 execution_directory,
-                workspace: session.workspace,
-                checkout,
+                workspace,
+                checkout: Some(checkout),
             },
             branch,
             outcome,

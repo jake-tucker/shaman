@@ -49,15 +49,17 @@
 //! handed the index afresh.
 
 use super::{
-    BrokerRole, NativeSubagents, OwnSession,
+    BrokerProfile, BrokerRole, NativeSubagents, OwnSession,
     tools::{BrokerTool, SIDEKICK_SETTINGS_RULE},
 };
 use serde::Serialize;
 
 use crate::memories::{self, INDEXED_TITLES, MAX_TITLE_CHARS, MemoryId, MemoryIndex};
 
-/// The note for an Agent that is `role` to the Broker, naming each of the Broker's Tools as
-/// `tool_name` spells the Tool the Broker serves under the given name. A Sidekick's names `roots`,
+/// The note for an Agent offered what `profile` offers, naming each of the Broker's Tools as
+/// `tool_name` spells the Tool the Broker serves under the given name. An Agent reaching other
+/// directories or Remotes is told so in a sentence, and sent to each Tool's description for what
+/// it takes. A Sidekick's names `roots`,
 /// the Workspace Roots its Clones are bound to, and ends with the index of `memories`, where it
 /// holds any; no other Agent is told of either. An Agent whose Provider leaves its own Session
 /// where it is, as `own_session` says, is told `move_session` reaches only the Subagents it
@@ -65,19 +67,19 @@ use crate::memories::{self, INDEXED_TITLES, MAX_TITLE_CHARS, MemoryId, MemoryInd
 /// Subagents to Shaman, as `native_subagents` says, is steered to prefer `spawn_subagent` over its
 /// own subagent tools.
 pub(crate) fn note_for(
-    role: BrokerRole,
+    profile: BrokerProfile,
     memories: &MemoryIndex,
     roots: &[String],
     own_session: OwnSession,
     native_subagents: NativeSubagents,
     tool_name: impl Fn(&str) -> String,
 ) -> String {
-    let note = agent_note(native_subagents, &tool_name);
-    match (role, own_session) {
-        (BrokerRole::Agent, OwnSession::Moves) => {
+    let note = agent_note(profile, native_subagents, &tool_name);
+    match (profile.role(), own_session) {
+        (BrokerRole::Agent | BrokerRole::PeersSubagent, OwnSession::Moves) => {
             format!("{note} {}", ordinary_move_note(&tool_name))
         }
-        (BrokerRole::Agent, OwnSession::Stays) => {
+        (BrokerRole::Agent | BrokerRole::PeersSubagent, OwnSession::Stays) => {
             format!("{note} {}", unmoving_move_note(&tool_name))
         }
         (BrokerRole::Sidekick, _) if memories.is_empty() => {
@@ -121,9 +123,51 @@ pub(crate) fn refresh_for(
 }
 
 /// What every Agent handed the Broker is told: the Tools through which it reaches any Provider,
-/// and the one through which it learns where the user's other work lives.
-fn agent_note(native_subagents: NativeSubagents, tool_name: &impl Fn(&str) -> String) -> String {
-    let tools = BrokerTool::offered_to(BrokerRole::Agent)
+/// the one through which it learns where the user's other work lives, and — where `profile`
+/// reaches them — that its Subagents may work in other directories or on Remotes.
+fn agent_note(
+    profile: BrokerProfile,
+    native_subagents: NativeSubagents,
+    tool_name: &impl Fn(&str) -> String,
+) -> String {
+    let note = delegation_note(profile, native_subagents, tool_name);
+    match reach_note(profile, tool_name) {
+        Some(reach) => format!("{note} {reach}"),
+        None => note,
+    }
+}
+
+/// What an Agent offered what `profile` offers is told of where the Subagents it spawns may work
+/// besides where it works itself: another directory of this machine where it reaches those, and
+/// a Remote where it reaches those, each Tool's description saying what it takes. Nothing where
+/// it reaches neither.
+fn reach_note(profile: BrokerProfile, tool_name: &impl Fn(&str) -> String) -> Option<String> {
+    let spawn_subagent = tool_name(BrokerTool::SpawnSubagent.name());
+    let list_remotes = tool_name(BrokerTool::ListRemotes.name());
+    match (profile.reaches_directories(), profile.reaches_remotes()) {
+        (false, false) => None,
+        (true, false) => Some(format!(
+            "Give {spawn_subagent} a `directory` for a Subagent to work in another directory of \
+             this machine; its description says what it takes."
+        )),
+        (_, true) => Some(format!(
+            "Give {spawn_subagent} a `directory` for a Subagent to work in another directory of \
+             this machine, and an `origin` too, a Remote's name as {list_remotes} gives it, for \
+             one to work on another of the user's machines; each Tool's description says what it \
+             takes."
+        )),
+    }
+}
+
+/// What every Agent is told of delegating through the Broker: the Tools through which it reaches
+/// any Provider, and the one through which it learns where the user's other work lives.
+fn delegation_note(
+    profile: BrokerProfile,
+    native_subagents: NativeSubagents,
+    tool_name: &impl Fn(&str) -> String,
+) -> String {
+    let tools = BrokerTool::offered_to(profile)
+        .filter(|tool| !tool.is_sidekicks())
         .map(|tool| tool_name(tool.name()))
         .collect::<Vec<_>>()
         .join(", ");
@@ -184,7 +228,7 @@ fn unmoving_move_note(tool_name: &impl Fn(&str) -> String) -> String {
 /// Remote, the Workspace Roots `roots` its Clones are bound to, what its `move_session` reaches, and
 /// the acts no Tool offers it.
 fn sidekick_note(roots: &[String], tool_name: &impl Fn(&str) -> String) -> String {
-    let tools = BrokerTool::offered_to(BrokerRole::Sidekick)
+    let tools = BrokerTool::offered_to(BrokerProfile::SIDEKICK)
         .filter(|tool| tool.is_sidekicks())
         .map(|tool| tool_name(tool.name()))
         .collect::<Vec<_>>()
@@ -334,6 +378,9 @@ fn indexed_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is off: told of no reach.
+    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
     use crate::memories::IndexedMemory;
 
     fn claude_named(tool: &str) -> String {
@@ -343,14 +390,14 @@ mod tests {
     #[test]
     fn the_note_names_every_tool_the_broker_serves_as_the_harness_names_it() {
         let note = note_for(
-            BrokerRole::Agent,
+            CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
             NativeSubagents::Reported,
             claude_named,
         );
-        for tool in BrokerTool::offered_to(BrokerRole::Agent) {
+        for tool in BrokerTool::offered_to(CONFINED) {
             assert!(
                 note.contains(&claude_named(tool.name())),
                 "the note names {}: {note}",
@@ -380,7 +427,7 @@ mod tests {
             (OwnSession::Stays, NativeSubagents::Unreported),
         ] {
             let note = note_for(
-                BrokerRole::Agent,
+                CONFINED,
                 &MemoryIndex::default(),
                 &[],
                 own_session,
@@ -393,12 +440,73 @@ mod tests {
         }
     }
 
+    /// An Agent is told in a sentence where else the Subagents it spawns may work, as far as its
+    /// profile reaches as it is started — another directory, a Remote — and sent to each Tool's
+    /// description for what it takes; one reaching neither is told nothing of either.
+    #[test]
+    fn an_agent_is_told_where_its_subagents_may_work_as_far_as_it_reaches() {
+        let told = |profile| {
+            note_for(
+                profile,
+                &MemoryIndex::default(),
+                &[],
+                OwnSession::Moves,
+                NativeSubagents::Reported,
+                claude_named,
+            )
+        };
+        let reaching = told(BrokerProfile::new(BrokerRole::Agent, true));
+        assert!(
+            reaching.contains(
+                "Give mcp__shaman__spawn_subagent a `directory` for a Subagent to work in another \
+                 directory of this machine, and an `origin` too, a Remote's name as \
+                 mcp__shaman__list_remotes gives it, for one to work on another of the user's \
+                 machines; each Tool's description says what it takes."
+            ),
+            "{reaching}"
+        );
+        assert!(
+            reaching.contains("mcp__shaman__list_remotes, "),
+            "and is named the Tool that lists Remotes among its own: {reaching}"
+        );
+        let words = reaching.split_whitespace().count();
+        assert!(words <= 225, "the note runs to {words} words: {reaching}");
+        let peers = told(BrokerProfile::new(BrokerRole::PeersSubagent, true));
+        assert!(
+            peers.contains(
+                "Give mcp__shaman__spawn_subagent a `directory` for a Subagent to work in another \
+                 directory of this machine; its description says what it takes."
+            ),
+            "{peers}"
+        );
+        for confined in [
+            CONFINED,
+            BrokerProfile::new(BrokerRole::PeersSubagent, false),
+        ] {
+            let note = told(confined);
+            assert!(
+                !note.contains("`directory`") && !note.contains("`origin`"),
+                "{note}"
+            );
+        }
+        for remote_free in [
+            CONFINED,
+            BrokerProfile::new(BrokerRole::PeersSubagent, true),
+        ] {
+            let note = told(remote_free);
+            assert!(
+                !note.contains("list_remotes") && !note.contains("Remote"),
+                "{note}"
+            );
+        }
+    }
+
     /// A Provider whose native Subagents Shaman cannot observe steers its Agent toward the
     /// Broker's `spawn_subagent` — even on its own Provider and Model — rather than reassuring it
     /// to use its own tools.
     #[test]
     fn a_provider_without_native_subagents_steers_toward_broker_spawn_subagent() {
-        for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
+        for role in [CONFINED, BrokerProfile::SIDEKICK] {
             let note = note_for(
                 role,
                 &MemoryIndex::default(),
@@ -429,7 +537,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_in_one_sentence_what_move_session_reaches() {
         let note = note_for(
-            BrokerRole::Agent,
+            CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -453,7 +561,7 @@ mod tests {
     #[test]
     fn a_sidekick_is_told_in_one_sentence_what_its_move_session_reaches() {
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -483,7 +591,7 @@ mod tests {
     /// what it is for, so it thinks to use it; a Sidekick is told the same before what is its own.
     #[test]
     fn every_agent_is_told_in_one_sentence_what_list_workspaces_is_for() {
-        for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
+        for role in [CONFINED, BrokerProfile::SIDEKICK] {
             let note = note_for(
                 role,
                 &MemoryIndex::default(),
@@ -510,7 +618,7 @@ mod tests {
     fn a_sidekick_is_told_clone_workspace_and_the_roots_that_bound_it() {
         let roots = ["~/src".to_owned(), "/srv/work\"quoted\"\nroot".to_owned()];
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &roots,
             OwnSession::Moves,
@@ -532,7 +640,7 @@ mod tests {
         assert!(!note.contains('\n'), "the note is one line: {note:?}");
 
         let none = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -552,7 +660,7 @@ mod tests {
         );
 
         let agent = note_for(
-            BrokerRole::Agent,
+            CONFINED,
             &MemoryIndex::default(),
             &roots,
             OwnSession::Moves,
@@ -568,7 +676,7 @@ mod tests {
     #[test]
     fn an_agent_is_told_nothing_of_the_sidekicks_tools() {
         let note = note_for(
-            BrokerRole::Agent,
+            CONFINED,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -591,7 +699,7 @@ mod tests {
     #[test]
     fn a_sidekick_is_told_its_own_tools_and_what_it_may_not_do() {
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -599,10 +707,14 @@ mod tests {
             claude_named,
         );
         assert!(
-            note.starts_with(&agent_note(NativeSubagents::Reported, &claude_named)),
+            note.starts_with(&agent_note(
+                BrokerProfile::SIDEKICK,
+                NativeSubagents::Reported,
+                &claude_named
+            )),
             "a Sidekick is told of every Tool any Agent is: {note}"
         );
-        for tool in BrokerTool::offered_to(BrokerRole::Sidekick) {
+        for tool in BrokerTool::offered_to(BrokerProfile::SIDEKICK) {
             assert!(
                 note.contains(&claude_named(tool.name())),
                 "the note names {}: {note}",
@@ -718,7 +830,7 @@ mod tests {
     #[test]
     fn a_sidekick_told_of_no_memories_is_told_nothing_of_them() {
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -729,7 +841,7 @@ mod tests {
         assert!(!note.contains("Memories Sidekicks kept"), "{note}");
         assert!(
             !note_for(
-                BrokerRole::Agent,
+                CONFINED,
                 &kept(3, 0),
                 &[],
                 OwnSession::Moves,
@@ -744,7 +856,7 @@ mod tests {
     #[test]
     fn a_sidekick_is_told_the_titles_most_recently_changed_as_data_and_how_many_more_there_are() {
         let none = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -752,7 +864,7 @@ mod tests {
             claude_named,
         );
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &kept(2, 0),
             &[],
             OwnSession::Moves,
@@ -774,7 +886,7 @@ mod tests {
         );
         assert!(
             note_for(
-                BrokerRole::Sidekick,
+                BrokerProfile::SIDEKICK,
                 &kept(1, 1),
                 &[],
                 OwnSession::Moves,
@@ -785,7 +897,7 @@ mod tests {
         );
         assert!(
             note_for(
-                BrokerRole::Sidekick,
+                BrokerProfile::SIDEKICK,
                 &kept(30, 12),
                 &[],
                 OwnSession::Moves,
@@ -818,7 +930,7 @@ mod tests {
             older: 0,
         };
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &memories,
             &[],
             OwnSession::Moves,
@@ -857,7 +969,7 @@ mod tests {
     #[test]
     fn the_index_is_bounded_and_one_line_whatever_its_titles_hold() {
         let none = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &MemoryIndex::default(),
             &[],
             OwnSession::Moves,
@@ -874,7 +986,7 @@ mod tests {
             older: 0,
         };
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &unruly,
             &[],
             OwnSession::Moves,
@@ -903,7 +1015,7 @@ mod tests {
             older: 1_000_000,
         };
         let note = note_for(
-            BrokerRole::Sidekick,
+            BrokerProfile::SIDEKICK,
             &quoted,
             &[],
             OwnSession::Moves,

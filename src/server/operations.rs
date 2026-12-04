@@ -89,7 +89,9 @@ pub(crate) use registry_installs::RegistryRefusal;
 pub(crate) use remote_following::RemoteFollowing;
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
-pub(crate) use subagent_worktrees::{SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome};
+pub(crate) use subagent_worktrees::{
+    SubagentDirectoryRefusal, SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome,
+};
 pub(crate) use workspaces::DescriptionRefusal;
 
 /// What a Sidekick is told, and a Client's reader would be, of an act it sent

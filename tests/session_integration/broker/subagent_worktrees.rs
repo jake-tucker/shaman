@@ -20,15 +20,15 @@ const NAME: &str = "impl-936";
 
 /// A Claude Session whose first Turn is working in `directory`, within a
 /// Repository the test made, and the MCP client its Agent is.
-struct Spawning {
-    hosted: HostedProviders,
-    descriptor: RuntimeDescriptor,
-    caller: SessionId,
+pub(super) struct Spawning {
+    pub(super) hosted: HostedProviders,
+    pub(super) descriptor: RuntimeDescriptor,
+    pub(super) caller: SessionId,
     handoff: BrokerHandoff,
-    client: McpClient,
+    pub(super) client: McpClient,
     _caller_provider: ControlledProviderSession,
     /// The Repository's main Worktree.
-    main: PathBuf,
+    pub(super) main: PathBuf,
     /// Where these fixtures stand.
     _root: tempfile::TempDir,
 }
@@ -36,7 +36,7 @@ struct Spawning {
 impl Spawning {
     /// The Session, working in the main Worktree of a Repository with a
     /// commit, beneath its root where `beneath` names a directory.
-    async fn begin(state_dir: &Path, channel: &str, beneath: Option<&str>) -> Self {
+    pub(super) async fn begin(state_dir: &Path, channel: &str, beneath: Option<&str>) -> Self {
         Self::begin_with(state_dir, channel, beneath, None).await
     }
 
@@ -109,7 +109,7 @@ impl Spawning {
 
     /// The Subagent's own Provider, asked to start where it begins, and the
     /// first Turn it is asked to run, taken up.
-    async fn child_starts_in(&mut self, directory: &Path) -> ControlledProviderSession {
+    pub(super) async fn child_starts_in(&mut self, directory: &Path) -> ControlledProviderSession {
         let start = next_start(&mut self.hosted.codex).await;
         assert_eq!(
             start.execution_directory(),
@@ -145,7 +145,7 @@ impl Spawning {
         }
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         self.hosted
             .server
             .shutdown()
@@ -155,7 +155,7 @@ impl Spawning {
 }
 
 /// `spawn_subagent`'s arguments for a Codex Researcher in the Worktree `name`.
-fn in_worktree(name: &str) -> Value {
+pub(super) fn in_worktree(name: &str) -> Value {
     let mut arguments = researcher("codex", "gpt-5.5", json!({}));
     arguments["worktree"] = json!(name);
     arguments
@@ -625,8 +625,13 @@ async fn a_spawn_naming_no_worktree_answers_none() {
     let answer = result["structuredContent"].as_object().expect("an object");
     assert_eq!(
         answer.keys().collect::<Vec<_>>(),
-        ["session_id"],
-        "a spawn naming no Worktree answers its Session alone"
+        ["session_id", "directory"],
+        "a spawn naming no Worktree answers its Session and where it works alone"
+    );
+    assert_eq!(
+        answer["directory"],
+        json!(spawning.main),
+        "which is where its caller works"
     );
     let start = next_start(&mut spawning.hosted.codex).await;
     assert_eq!(

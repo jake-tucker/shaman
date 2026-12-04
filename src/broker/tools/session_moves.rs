@@ -88,7 +88,7 @@ pub(super) fn input_schema(role: BrokerRole) -> Value {
             directory's Repository, which Shaman makes as you call.",
     });
     match role {
-        BrokerRole::Agent => json!({
+        BrokerRole::Agent | BrokerRole::PeersSubagent => json!({
             "type": "object",
             "properties": {
                 "session_id": {
@@ -414,7 +414,7 @@ impl MoveArguments {
     /// on its own Server, can say what it names.
     fn read(role: BrokerRole, arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
         let takes: &[&str] = match role {
-            BrokerRole::Agent => &Self::TAKES,
+            BrokerRole::Agent | BrokerRole::PeersSubagent => &Self::TAKES,
             BrokerRole::Sidekick => &Self::SIDEKICK_TAKES,
         };
         takes_only(BrokerTool::MoveSession, arguments, takes)?;
@@ -483,6 +483,7 @@ impl MoveArguments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::BrokerProfile;
 
     fn arguments(value: Value) -> Map<String, Value> {
         let Value::Object(arguments) = value else {
@@ -755,8 +756,8 @@ mod tests {
     fn move_session_is_every_agents_and_records_as_a_tool_call() {
         let tool = BrokerTool::MoveSession;
         assert_eq!(BrokerTool::named("move_session"), Some(tool));
-        assert!(tool.is_offered_to(BrokerRole::Agent));
-        assert!(tool.is_offered_to(BrokerRole::Sidekick));
+        assert!(tool.is_offered_to(BrokerProfile::new(BrokerRole::Agent, false)));
+        assert!(tool.is_offered_to(BrokerProfile::SIDEKICK));
         assert!(!tool.is_read_only());
         assert!(tool.takes_origin(), "from a Sidekick");
         assert!(!tool.is_recorded_by_its_row());

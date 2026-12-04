@@ -328,19 +328,23 @@ pub(crate) fn opening_subagent_row(
     description: String,
     session_id: SessionId,
 ) -> Activity {
-    opening_row(turn_id, name, description, session_id, false)
+    opening_row(turn_id, name, description, session_id, false, None)
 }
 
 /// The row a stretch of a brokered Subagent's work opens as: a native one's
 /// in every way but the route it names, which is what lets a client offer its
 /// stop whatever the delegating Agent's Provider allows (ADR 0035).
+///
+/// `workspace_path` names the Workspace the Subagent works in where that is
+/// not where its delegating Agent works as the row stands.
 pub(super) fn opening_brokered_subagent_row(
     turn_id: TurnId,
     name: String,
     description: String,
     session_id: SessionId,
+    workspace_path: Option<std::path::PathBuf>,
 ) -> Activity {
-    opening_row(turn_id, name, description, session_id, true)
+    opening_row(turn_id, name, description, session_id, true, workspace_path)
 }
 
 fn opening_row(
@@ -349,6 +353,7 @@ fn opening_row(
     description: String,
     session_id: SessionId,
     brokered: bool,
+    workspace_path: Option<std::path::PathBuf>,
 ) -> Activity {
     Activity::Subagent {
         id: ActivityId::new(),
@@ -363,7 +368,7 @@ fn opening_row(
         delegated_at: None,
         origin: None,
         origin_fingerprint: None,
-        workspace_path: None,
+        workspace_path,
     }
 }
 
@@ -517,7 +522,7 @@ impl SessionStoreState {
             Some(location) => (
                 location.execution_directory,
                 location.workspace,
-                Some(location.checkout),
+                location.checkout,
             ),
             None => (
                 parent_session.execution_directory.clone(),

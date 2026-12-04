@@ -43,10 +43,10 @@ use super::SessionOperations;
 use crate::{
     pairing::{PairingFailure, Redeemer},
     protocol::{
-        ACT_HEADER, ActId, Author, Outlook, ReadRequest, Remote, RemoteStatus, SessionError,
-        SessionErrorCode, SessionId, SessionListItem, SessionListing, SessionReadingAnswer,
-        SessionReadingQuery, SnapshotWithSummary, Workspace, WorkspaceId, WorkspaceListing,
-        WorkspaceUnavailability,
+        ACT_HEADER, ActId, Author, Health, ModelCatalog, Outlook, ReadRequest, Remote,
+        RemoteStatus, SessionError, SessionErrorCode, SessionId, SessionListItem, SessionListing,
+        SessionReadingAnswer, SessionReadingQuery, SnapshotWithSummary, Workspace, WorkspaceId,
+        WorkspaceListing, WorkspacePaths, WorkspaceUnavailability,
     },
     session_projection::agent_reading::{self, KnownRemote, ReadAt},
     sessions::Pairing,
@@ -57,6 +57,13 @@ pub(super) const SESSIONS_PATH: &str = "/v1/sessions";
 
 /// Where a Server's Session API lists the Workspaces it knows.
 pub(super) const WORKSPACES_PATH: &str = "/v1/workspaces";
+
+/// Where a Server's Session API lists the Providers and Models it hosts.
+const MODELS_PATH: &str = "/v1/models";
+
+/// Where a Server answers how it stands, the paths it spells its Workspaces
+/// in among it.
+const HEALTH_PATH: &str = "/health";
 
 /// A Remote as it was paired when it was asked after, and the generation of
 /// the Pairing it was paired by (see [`Pairing`]).
@@ -1058,6 +1065,29 @@ impl SessionOperations {
     ) -> Result<Gathered<Vec<SessionListItem>>, OriginRefusal> {
         self.gather(origins, async { self.sessions.list(None) }, SESSIONS_PATH)
             .await
+    }
+
+    /// The Providers and Models the Remote `name` hosts, as its own Landing
+    /// offers them: what a Subagent spawned there may run on. Refused as a
+    /// listing of that Remote is.
+    pub(crate) async fn remote_model_catalog(
+        &self,
+        name: &str,
+    ) -> Result<ModelCatalog, OriginRefusal> {
+        let remote = self.remotes.named(name)?;
+        let read = self.remotes.get(name, MODELS_PATH).await;
+        self.remotes.still_paired(&remote)?;
+        read.map_err(|failure| failure.of_listing(name))
+    }
+
+    /// The paths the Remote `name` spells its own Workspaces in for its own
+    /// Clients, its Sidekick Workspace's among them, which the listing it
+    /// gives an Agent leaves out; `None` where it could not be read.
+    pub(crate) async fn remote_workspace_paths(&self, name: &str) -> Option<WorkspacePaths> {
+        let remote = self.remotes.named(name).ok()?;
+        let read = self.remotes.get::<Health>(name, HEALTH_PATH).await;
+        self.remotes.still_paired(&remote).ok()?;
+        read.ok().map(|health| health.workspace_paths.clone())
     }
 
     /// The Workspaces known at `origins`, as each Origin lists them.

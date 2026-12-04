@@ -33,12 +33,12 @@ use crate::{
 
 pub(super) const LIST_REMOTES_DESCRIPTION: &str = "\
 List the Remotes this Shaman server is paired with — the user's other \
-machines running Shaman, whose Sessions and Workspaces you reach through this \
-server — and whether each answers now. Each is asked at once, as this call is \
+machines running Shaman, which you reach through this server — and whether \
+each answers now. Each is asked at once, as this call is \
 made, so the answer is never what a Remote last said. Takes no arguments. \
 Answers with JSON of the shape {\"remotes\": [remote, ...]}, in the order \
-they were paired: each has \"name\", the name to pass as \"origin\" to \
-list_sessions, read_session and list_workspaces, and \"answers\", true when \
+they were paired: each has \"name\", the name to pass as \"origin\" to the \
+Tools that take one, and \"answers\", true when \
 it answered; one that did not also has \"reason\", saying why in words you \
 can pass on. Nothing can be read from a Remote that does not answer until it \
 does. An empty list means this server is paired with no Remote.";
@@ -50,6 +50,18 @@ pub(super) fn origin_property() -> Value {
         "type": "string",
         "description": "The name of the Remote the Session lives on, as its row gives it as \
             `origin`; leave it out for a Session on this server.",
+    })
+}
+
+/// The JSON Schema of `origin` for a Tool reaching the one Remote it names,
+/// `what` saying what of the Remote it reaches.
+pub(super) fn remote_property(what: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!(
+            "The name of the Remote, as list_remotes gives it, {what}; leave it out for this \
+             server."
+        ),
     })
 }
 

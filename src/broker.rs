@@ -44,8 +44,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 pub(crate) use access::{
-    BrokerAccess, BrokerCaller, BrokerGrant, BrokerRole, GrantTerms, McpInstructions,
-    NativeSubagents, OwnSession,
+    BrokerAccess, BrokerCaller, BrokerGrant, BrokerProfile, BrokerRole, GrantTerms,
+    McpInstructions, NativeSubagents, OwnSession,
 };
 pub use access::{BrokerEndpoint, BrokerHandoff, BrokerToken};
 use instructions::{note_for, refresh_for};

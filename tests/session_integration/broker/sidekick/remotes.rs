@@ -1803,10 +1803,29 @@ async fn reading_at_an_origin_that_is_unknown_or_does_not_answer_is_refused_in_w
     );
     assert!(
         sidekick
-            .refusal("list_providers", json!({ "origin": REMOTE }))
+            .refusal("list_settings", json!({ "origin": REMOTE }))
             .await
-            .contains("list_providers takes no arguments"),
-        "nothing but a Session or a Workspace is reached on a Remote"
+            .contains("origin"),
+        "a Remote's Settings are its own"
+    );
+    let theirs = answered(&mut sidekick, "list_providers", json!({ "origin": REMOTE })).await;
+    assert_eq!(
+        theirs["origin"],
+        json!(REMOTE),
+        "a Remote's Providers are listed as it hosts them, naming it: {theirs}"
+    );
+    assert!(
+        theirs["providers"]
+            .as_array()
+            .is_some_and(|providers| !providers.is_empty()),
+        "{theirs}"
+    );
+    assert!(
+        sidekick
+            .refusal("list_providers", json!({ "origin": "everywhere" }))
+            .await
+            .contains("`everywhere` names no one server"),
+        "a Subagent runs on one server, so its Providers are listed one server at a time"
     );
 
     pair.remote.route.set_online(false).await;
@@ -1961,11 +1980,34 @@ async fn a_remotes_workspaces_are_listed_as_it_lists_them_each_carrying_its_name
     pair.shutdown().await;
 }
 
+/// The properties `tool`'s schema shows `client`, as `tools/list` lists it.
+async fn schema_properties(client: &mut McpClient, tool: &str) -> Vec<String> {
+    let listed = client.request("tools/list", json!({})).await;
+    listed["tools"]
+        .as_array()
+        .expect("tools/list lists Tools")
+        .iter()
+        .find(|listed| listed["name"] == json!(tool))
+        .unwrap_or_else(|| panic!("{tool} is listed: {listed}"))["inputSchema"]["properties"]
+        .as_object()
+        .expect("a schema names its properties")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// A Sidekick is offered `list_remotes`, and an `origin` and a `directory`
+/// on `spawn_subagent`, whatever `broker.crossWorkspaceSubagents` holds; any
+/// other Agent is offered them while it is on, as it is unless the user
+/// turns it off, and neither listed nor answered them once it is off — read
+/// at each request, so a Provider already running sees the change at its
+/// very next one, and sees it undone as soon.
 #[tokio::test]
-async fn only_a_sidekick_is_offered_list_remotes() {
+async fn remotes_are_offered_to_an_agent_as_the_setting_stands_at_each_request() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let config_dir = tempfile::tempdir().expect("create isolated config directory");
     let workspace = tempfile::tempdir().expect("create a Workspace");
+    let elsewhere = tempfile::tempdir().expect("create another Workspace");
     let (server, mut claude) = host_claude(
         state_dir.path(),
         config_dir.path(),
@@ -1984,16 +2026,43 @@ async fn only_a_sidekick_is_offered_list_remotes() {
     .await;
     let mut ordinary = McpClient::handed(&handoff);
     ordinary.initialize().await;
+    let reaches = |mut listed: Vec<String>| {
+        listed.sort_unstable();
+        ["directory", "origin"].map(|argument| listed.binary_search(&argument.to_owned()).is_ok())
+    };
 
+    for client in [&mut sidekick, &mut ordinary] {
+        assert!(
+            listed_tools(client)
+                .await
+                .contains(&"list_remotes".to_owned())
+        );
+        assert_eq!(
+            reaches(schema_properties(client, "spawn_subagent").await),
+            [true, true]
+        );
+    }
+
+    crate::session_integration::broker::mutate_setting(
+        &descriptor,
+        SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
+    )
+    .await;
     assert!(
         listed_tools(&mut sidekick)
             .await
-            .contains(&"list_remotes".to_owned())
+            .contains(&"list_remotes".to_owned()),
+        "no Setting narrows a Sidekick"
     );
-    assert!(
-        !listed_tools(&mut ordinary)
-            .await
-            .contains(&"list_remotes".to_owned())
+    assert_eq!(
+        reaches(schema_properties(&mut sidekick, "spawn_subagent").await),
+        [true, true]
+    );
+    assert_eq!(listed_tools(&mut ordinary).await, CONFINED_TOOLS);
+    assert_eq!(
+        reaches(schema_properties(&mut ordinary, "spawn_subagent").await),
+        [false, false],
+        "the very next listing shows the Agent neither"
     );
     let refused = unoffered(&mut ordinary, "list_remotes", json!({})).await;
     assert_eq!(
@@ -2001,6 +2070,31 @@ async fn only_a_sidekick_is_offered_list_remotes() {
         json!("The Broker offers no Tool named `list_remotes`"),
         "{refused}"
     );
+    let directory = elsewhere.path().to_string_lossy().into_owned();
+    let said = crate::session_integration::broker::sidekick_acts::refused(
+        &mut ordinary,
+        "spawn_subagent",
+        json!({
+            "provider": "claude",
+            "model": "opus",
+            "name": "Scout",
+            "description": "Look next door",
+            "prompt": "Map it.",
+            "directory": directory,
+        }),
+    )
+    .await;
+    assert!(
+        said.contains("broker.crossWorkspaceSubagents") && said.contains("Nothing was spawned"),
+        "a call naming a directory is refused saying why: {said}"
+    );
+
+    crate::session_integration::broker::mutate_setting(
+        &descriptor,
+        SettingMutation::BrokerCrossWorkspaceSubagents { value: None },
+    )
+    .await;
+    assert_eq!(listed_tools(&mut ordinary).await, ORDINARY_TOOLS);
 
     server.shutdown().await.expect("shut down server");
 }

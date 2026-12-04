@@ -125,6 +125,20 @@ impl SidekickWorkspace {
                 .is_some_and(|place| path.starts_with(place))
     }
 
+    /// Whether `directory`, a directory read canonically, is the Sidekick
+    /// Workspace or lies anywhere within it: [`Self::is_kept_at`] it or at any
+    /// directory above it — so a name in another case, on a filesystem that
+    /// does not tell case apart, is told as surely as the name it keeps — or
+    /// [`Self::encloses`] it. Reads the filesystem, as both do. Whatever a
+    /// caller names for an Agent to work in is held to this, so no Agent is
+    /// sent into the Sidekick Workspace by any spelling of it (ADR 0042).
+    pub(crate) fn shelters(&self, directory: &Path) -> bool {
+        self.encloses(directory)
+            || directory
+                .ancestors()
+                .any(|ancestor| self.is_kept_at(ancestor))
+    }
+
     /// Where the Sidekick Workspace would appear, where its entry beneath
     /// the data root is a symlink — the user's relocation of it — leading to
     /// nothing there yet: the place it leads to, its parent read
@@ -358,6 +372,42 @@ mod tests {
             !sidekick.is_sidekicks(&session(&root.join("notes"), None)),
             "a directory within it is a Workspace of its own"
         );
+    }
+
+    /// Nothing within the Sidekick Workspace is taken for anywhere else:
+    /// its own directory, any directory within it, and either named in
+    /// another case or reached through a symlink, are all sheltered by it;
+    /// the data root above it and a directory beside it are not.
+    #[test]
+    fn the_sidekick_workspace_shelters_everything_within_it_however_it_is_reached() {
+        let data = tempfile::tempdir().expect("create a data root");
+        let sidekick = SidekickWorkspace::beside(data.path()).expect("read the data root");
+        let root = sidekick.ensure().expect("make it");
+        let deep = root.join("notes").join("deep");
+        std::fs::create_dir_all(&deep).expect("make a directory within it");
+        let data = crate::paths::canonical(data.path()).expect("read the data root");
+        let beside = data.join("elsewhere");
+        std::fs::create_dir(&beside).expect("make a directory beside it");
+
+        assert!(sidekick.shelters(&root));
+        assert!(sidekick.shelters(&root.join("notes")));
+        assert!(sidekick.shelters(&deep));
+        assert!(
+            sidekick.shelters(&data.join("SIDEKICK").join("notes")),
+            "named in another case, as a filesystem that does not tell case apart reads it"
+        );
+        assert!(!sidekick.shelters(&data));
+        assert!(!sidekick.shelters(&beside));
+        #[cfg(unix)]
+        {
+            let link = beside.join("into-the-sidekick");
+            std::os::unix::fs::symlink(&deep, &link).expect("link into it");
+            let read = crate::paths::canonical(&link).expect("read through the link");
+            assert!(
+                sidekick.shelters(&read),
+                "reached through a symlink, it reads as the directory it leads to"
+            );
+        }
     }
 
     #[cfg(unix)]

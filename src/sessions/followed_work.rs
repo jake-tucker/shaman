@@ -1440,6 +1440,7 @@ mod tests {
                     "Researcher".to_owned(),
                     "Survey the seams".to_owned(),
                     subagent,
+                    None,
                 ));
             self.working.insert(subagent);
             subagent
@@ -1871,6 +1872,7 @@ mod tests {
             "Researcher".to_owned(),
             "Survey the seams".to_owned(),
             SessionId::new(),
+            None,
         ));
         assert_eq!(turn_began(&mut tree, session, holding_id, None), []);
         assert_eq!(

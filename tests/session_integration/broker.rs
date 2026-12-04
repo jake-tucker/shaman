@@ -50,6 +50,7 @@ mod agent_moves;
 mod attribution;
 mod continuations;
 mod cost;
+mod cross_workspace;
 mod deletion;
 mod interventions;
 mod late_output;
@@ -594,6 +595,7 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
             "wait_subagents",
             "stop_subagent",
             "list_workspaces",
+            "list_remotes",
             "move_session"
         ],
         "the Broker offers every Tool any Agent is offered, in its own order"
@@ -641,11 +643,16 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
         json!(["id"]),
         "a stop names the Subagent it stops"
     );
-    assert_eq!(
-        tools[6]["inputSchema"],
-        json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        "a listing of Workspaces takes nothing from an Agent, which is told of no Remote"
-    );
+    for remote_reaching in [0, 1, 6] {
+        assert!(
+            tools[remote_reaching]["inputSchema"]["properties"]
+                .get("origin")
+                .is_some(),
+            "while broker.crossWorkspaceSubagents is on, as it is unless the user turns it off, \
+             an Agent reaches Remotes: {}",
+            tools[remote_reaching]
+        );
+    }
 
     let listing = client.list_providers().await;
     assert_eq!(
@@ -681,7 +688,7 @@ async fn a_session_lists_every_hosted_provider_through_the_broker_with_the_token
     assert!(
         refused["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("takes no arguments")),
+            .is_some_and(|text| text.contains("takes no argument `provider`")),
         "in words the Agent reads: {refused}"
     );
 
@@ -760,6 +767,7 @@ async fn a_harness_speaking_the_2026_07_28_revision_is_answered_a_tool_list_it_c
             "wait_subagents",
             "stop_subagent",
             "list_workspaces",
+            "list_remotes",
             "move_session"
         ],
     );

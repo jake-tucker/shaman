@@ -16,9 +16,9 @@ use shaman::protocol::RepositoryId;
 use super::*;
 use crate::session_integration::broker::{
     sidekick::{
-        ORDINARY_TOOLS, SIDEKICK_TOOLS, listed_tools, sidekick_directory, start_sidekick,
+        CONFINED_TOOLS, SIDEKICK_TOOLS, listed_tools, sidekick_directory, start_sidekick,
         unoffered,
-        workspaces::{connected_client, description, quiet_session, row},
+        workspaces::{connected_client, description, quiet_session, row, sidekick_row},
     },
     sidekick_acts::{acted, refused},
 };
@@ -67,6 +67,13 @@ async fn an_agent_reads_its_own_servers_workspaces_and_is_refused_any_other_serv
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut hosted = host_providers(state_dir.path(), CHANNEL, None).await;
     let descriptor = hosted.server.descriptor().clone();
+    // An Agent is told of no Remote only while the user keeps its Subagents in
+    // its own Workspace.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
+    )
+    .await;
     let (sidekick_id, mut sidekick, _sidekick_provider) =
         start_sidekick(&descriptor, &mut hosted.claude).await;
     let sidekick_workspace = read_session(&descriptor, sidekick_id)
@@ -131,7 +138,7 @@ async fn an_agent_reads_its_own_servers_workspaces_and_is_refused_any_other_serv
             "the Workspace the user described, with its Description and Icon",
         ),
         (
-            row(&sidekick_workspace, Value::Null, json!("md-robot")),
+            sidekick_row(&sidekick_workspace, Value::Null, json!("md-robot")),
             "the Sidekick Workspace, as any other row",
         ),
     ] {
@@ -157,7 +164,7 @@ async fn an_agent_reads_its_own_servers_workspaces_and_is_refused_any_other_serv
 
     for tool in SIDEKICK_TOOLS
         .into_iter()
-        .filter(|tool| !ORDINARY_TOOLS.contains(tool))
+        .filter(|tool| !CONFINED_TOOLS.contains(tool))
     {
         let refused = unoffered(&mut agent, tool, json!({})).await;
         assert_eq!(
@@ -190,6 +197,13 @@ async fn a_subagent_of_any_agent_brokered_or_native_reads_this_servers_workspace
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut hosted = host_providers(state_dir.path(), "subagent-workspace-listing", None).await;
     let descriptor = hosted.server.descriptor().clone();
+    // An Agent is told of no Remote only while the user keeps its Subagents in
+    // its own Workspace.
+    mutate_setting(
+        &descriptor,
+        SettingMutation::BrokerCrossWorkspaceSubagents { value: Some(false) },
+    )
+    .await;
     let workspace = hosted.workspace.path().to_owned();
 
     let (_agent, handoff, _agent_provider) = start_session(
@@ -217,7 +231,7 @@ async fn a_subagent_of_any_agent_brokered_or_native_reads_this_servers_workspace
             .expect("a brokered Subagent is handed the Broker too"),
     );
     brokered.initialize().await;
-    assert_eq!(listed_tools(&mut brokered).await, ORDINARY_TOOLS);
+    assert_eq!(listed_tools(&mut brokered).await, CONFINED_TOOLS);
     assert_lists_this_servers_workspaces_alone(&mut brokered, "a brokered Subagent").await;
 
     let directory = sidekick_directory(&descriptor).await;

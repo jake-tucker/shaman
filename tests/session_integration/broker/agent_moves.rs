@@ -330,7 +330,7 @@ fn beyond_the_caller(session: SessionId) -> String {
 
 /// Asks `session_id`'s Move to `path` as a Client's `/move` does, bounded by
 /// nothing of an Agent's, answering what came of it.
-async fn the_user_asks_to_move(
+pub(super) async fn the_user_asks_to_move(
     descriptor: &RuntimeDescriptor,
     session_id: SessionId,
     path: &Path,
@@ -358,7 +358,11 @@ async fn the_user_asks_to_move(
 
 /// Moves `session_id` to `path` as a Client's `/move` does, where nothing holds
 /// it back.
-async fn the_user_moves(descriptor: &RuntimeDescriptor, session_id: SessionId, path: &Path) {
+pub(super) async fn the_user_moves(
+    descriptor: &RuntimeDescriptor,
+    session_id: SessionId,
+    path: &Path,
+) {
     let moved = the_user_asks_to_move(descriptor, session_id, path).await;
     assert!(matches!(moved, MoveOutcome::Moved { .. }), "{moved:?}");
 }

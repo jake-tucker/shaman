@@ -7,6 +7,9 @@
 //! only the Tools its caller is offered, and a call of a Tool its caller is not
 //! offered is answered as a call of a Tool the Broker does not have, so a
 //! Sidekick's Tools are neither shown to nor run for anyone else (ADR 0042).
+//! What a caller is offered is read at each request, as
+//! `broker.crossWorkspaceSubagents` stands then, so the list says it is stale
+//! at once and a change reaches the very next call (ADR 0095).
 //! So may what `initialize` and `server/discover` give as the server's
 //! instructions: a few sentences on the Broker for a caller whose harness
 //! appends the Agent's whole note to its instructions, as every Native
@@ -51,7 +54,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{
-    BROKER_PATH, BrokerAccess, BrokerCaller, BrokerRole,
+    BROKER_PATH, BrokerAccess, BrokerCaller, BrokerProfile,
     tools::{BrokerTool, BrokerTools, ProgressReporter, ToolCall, ToolProgress},
 };
 use crate::provider::{ProviderSubagentId, wait_for_shutdown};
@@ -63,6 +66,8 @@ Shaman's Broker offers Tools for working across every Provider Shaman hosts, \
 beside the Tools your own Provider gives you. Call list_providers to learn \
 which Providers, Models and Model Options may be chosen, and spawn_subagent to \
 delegate a piece of work to a Subagent on any of them. \
+Each Tool's description says where it reaches: which Workspaces and machines \
+a Subagent may work in, and how a message reaches one at work. \
 Call read_subagent with the session_id spawn_subagent answered with to learn \
 how that Subagent is doing and read what it last wrote, send_to_subagent to \
 send it more work, and stop_subagent to stop one whose work you no longer need. \
@@ -70,10 +75,10 @@ When a subagent settles, Shaman reports it to you as a new message that wakes yo
 if your turn has ended, and reports again each further stretch of that work its \
 watches or its own subagents wake it into, until nothing of it still runs, so \
 once you have nothing left to do but wait on one, end your turn. Call \
-wait_subagents only when you must have a subagent's result before your turn ends. Call list_workspaces to learn where the user's other \
-work lives: the Workspaces they work in on this machine, each with what it is \
-for. Call move_session to change where a Session works; its description says \
-which Sessions and directories you reach.";
+wait_subagents only when you must have a subagent's result before your turn ends. \
+Call list_workspaces to learn where the user's other work lives: the Workspaces \
+they work in, each with what it is for. Call move_session to change where a \
+Session works; its description says which Sessions and directories you reach.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;
 
@@ -153,15 +158,19 @@ impl BrokerServer {
     }
 }
 
-/// `tool` as an Agent that is `role` to the Broker is shown it.
-fn described(tool: BrokerTool, role: BrokerRole) -> Tool {
-    Tool::new(tool.name(), tool.description(role), tool.input_schema(role))
-        .with_title(tool.title())
-        .with_annotations(
-            ToolAnnotations::with_title(tool.title())
-                .read_only(tool.is_read_only())
-                .open_world(false),
-        )
+/// `tool` as a caller offered what `profile` offers is shown it.
+fn described(tool: BrokerTool, profile: BrokerProfile) -> Tool {
+    Tool::new(
+        tool.name(),
+        tool.description(profile),
+        tool.input_schema(profile),
+    )
+    .with_title(tool.title())
+    .with_annotations(
+        ToolAnnotations::with_title(tool.title())
+            .read_only(tool.is_read_only())
+            .open_world(false),
+    )
 }
 
 /// The Session whose token the request carried, as the gate in [`serve`]
@@ -257,9 +266,10 @@ impl ServerHandler for BrokerServer {
         let Some(caller) = caller(&context) else {
             return Err(unidentified_caller());
         };
+        let profile = self.tools.profile(caller);
         Ok(ListToolsResult::with_all_items(
-            BrokerTool::offered_to(caller.role())
-                .map(|tool| described(tool, caller.role()))
+            BrokerTool::offered_to(profile)
+                .map(|tool| described(tool, profile))
                 .collect(),
         )
         .with_ttl_ms(0)
@@ -271,7 +281,7 @@ impl ServerHandler for BrokerServer {
     /// caller is offered the Tool, and what it may give it, is asked where it
     /// is listed and where it is called.
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        BrokerTool::named(name).map(|tool| described(tool, BrokerRole::Sidekick))
+        BrokerTool::named(name).map(|tool| described(tool, BrokerProfile::SIDEKICK))
     }
 
     async fn call_tool(
@@ -285,11 +295,13 @@ impl ServerHandler for BrokerServer {
         let caller = self
             .tools
             .attribute(caller, calling_agent(&context.meta).as_ref());
-        // A Tool the caller is not offered is no Tool of the Broker's as far
-        // as that caller can tell, so the refusal says no more than it would
-        // of a name the Broker never had.
+        // What the caller is offered is read as the Settings stand now, so a
+        // change reaches the very next call. A Tool the caller is not offered
+        // is no Tool of the Broker's as far as that caller can tell, so the
+        // refusal says no more than it would of a name the Broker never had.
+        let profile = self.tools.profile(caller);
         let Some(tool) =
-            BrokerTool::named(&request.name).filter(|tool| tool.is_offered_to(caller.role()))
+            BrokerTool::named(&request.name).filter(|tool| tool.is_offered_to(profile))
         else {
             return Err(ErrorData::invalid_params(
                 format!("The Broker offers no Tool named `{}`", request.name),
@@ -298,6 +310,7 @@ impl ServerHandler for BrokerServer {
         };
         let call = ToolCall {
             caller,
+            profile,
             arguments: request.arguments.unwrap_or_default(),
             progress: progress_reporter(&context),
         };

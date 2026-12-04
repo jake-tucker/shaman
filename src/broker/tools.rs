@@ -4,15 +4,18 @@
 //! `tools/call` into [`BrokerTools::call`].
 //!
 //! Which caller is offered a Tool is part of the Tool's own description
-//! ([`BrokerTool::is_sidekicks`]): every Agent is offered the Tools through
-//! which it reaches any Provider, a listing of its own Server's Workspaces,
-//! and a Move bounded by where it works, and a Sidekick those besides the Tools
-//! that work across Shaman itself (ADR 0042, ADR 0051, ADR 0059). The transport
-//! lists and dispatches by [`BrokerTool::offered_to`], and the note an Agent is
-//! told names what it reads, so a Sidekick's Tool is declared here and nowhere
-//! else. A Tool every Agent is offered is described to each caller as it
-//! answers that caller ([`BrokerTool::description`]): only a Sidekick is told
-//! of Remotes.
+//! ([`BrokerTool::is_offered_to`]), read against the caller's
+//! [`BrokerProfile`]: every Agent is offered the Tools through which it
+//! reaches any Provider, a listing of Workspaces, and a Move bounded by where
+//! it works; a Sidekick those besides the Tools that work across Shaman itself
+//! (ADR 0042, ADR 0051, ADR 0059); and a caller reaching Remotes `list_remotes`
+//! (ADR 0095). The transport lists and dispatches by
+//! [`BrokerTool::offered_to`], and the note an Agent is told names what it
+//! reads, so a Sidekick's Tool is declared here and nowhere else. A Tool every
+//! Agent is offered is described to each caller as it answers that caller
+//! ([`BrokerTool::description`]): only a caller reaching Remotes is told of
+//! them, and only one reaching other directories is offered one for a
+//! Subagent to work in.
 
 mod memories;
 mod origins;
@@ -25,6 +28,7 @@ mod subagent_spawns;
 mod workspaces;
 
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
+use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};
 
 use std::borrow::Cow;
 
@@ -34,7 +38,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use super::{
-    BrokerCaller, BrokerRole,
+    BrokerCaller, BrokerProfile, BrokerRole,
     wait::{self, WaitOutcome, WaitTimings},
 };
 use crate::{
@@ -43,7 +47,7 @@ use crate::{
     protocol::{
         AgentSelection, ModelAvailability, ModelCatalog, ModelDescriptor, ModelId,
         ModelOptionChoiceId, ModelOptionDescriptor, ModelOptionId, ModelOptionKind,
-        ModelOptionValue, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
+        ModelOptionValue, Outlook, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
         ProviderUnavailability, SessionId, SettingsSnapshot, TurnStatus,
     },
     provider::{
@@ -68,8 +72,11 @@ pub(super) enum BrokerTool {
     WaitSubagents,
     StopSubagent,
     /// Every Agent's: the Workspaces on its own Server, as compact rows — and
-    /// for a Sidekick, those on a Remote, or Everywhere.
+    /// for a caller reaching Remotes, those on a Remote, or Everywhere.
     ListWorkspaces,
+    /// A caller reaching Remotes': the Remotes its own Server is paired with,
+    /// and whether each answers.
+    ListRemotes,
     /// Every Agent's: its own Session, or a brokered Subagent's beneath it,
     /// Moved no further than where it works — and for a Sidekick, any other
     /// Session, on its own Server or a Remote, anywhere there.
@@ -95,9 +102,6 @@ pub(super) enum BrokerTool {
     /// A Sidekick's: a Repository URL Cloned directly within a Workspace
     /// Root, as a new Workspace.
     CloneWorkspace,
-    /// A Sidekick's: the Remotes its own Server is paired with, and whether
-    /// each answers.
-    ListRemotes,
     /// A Sidekick's: its own Server's Settings, by key and the value in
     /// force.
     ListSettings,
@@ -130,6 +134,7 @@ impl BrokerTool {
         Self::WaitSubagents,
         Self::StopSubagent,
         Self::ListWorkspaces,
+        Self::ListRemotes,
         Self::MoveSession,
         Self::ListSessions,
         Self::ReadSession,
@@ -140,7 +145,6 @@ impl BrokerTool {
         Self::AnswerQuestionnaire,
         Self::SetWorkspaceDescription,
         Self::CloneWorkspace,
-        Self::ListRemotes,
         Self::ListSettings,
         Self::DescribeSetting,
         Self::SetSetting,
@@ -168,7 +172,6 @@ impl BrokerTool {
             | Self::AnswerQuestionnaire
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace
-            | Self::ListRemotes
             | Self::ListSettings
             | Self::DescribeSetting
             | Self::SetSetting
@@ -184,22 +187,23 @@ impl BrokerTool {
             | Self::WaitSubagents
             | Self::StopSubagent
             | Self::ListWorkspaces
+            | Self::ListRemotes
             | Self::MoveSession => false,
         }
     }
 
-    /// Whether the Tool takes an `origin` from a Sidekick: reaches a Remote's
-    /// Sessions or Workspaces as well as this Server's. Only what a Sidekick
-    /// reads of or does to a Session or a Workspace crosses to a Remote — a
-    /// Remote shares its work, not its administration (ADR 0044) — so a Tool
-    /// takes one only by saying so here, and the one place an `origin` is
-    /// read refuses it to every other. Any other Agent is told of no Remote,
-    /// so `list_workspaces` and `move_session`, the two such Tools it is
-    /// offered, are described to it without one, and refuse one from it by
-    /// what each lists itself as taking from that Agent.
+    /// Whether the Tool takes an `origin` from some caller: reaches a Remote's
+    /// Sessions, Workspaces or Providers as well as this Server's. Only what a
+    /// caller reads of or does to a Session or a Workspace, and the work it
+    /// delegates there, crosses to a Remote — a Remote shares its work, not
+    /// its administration (ADR 0044) — so a Tool takes one only by saying so
+    /// here, and the one place an `origin` is read refuses it to every other.
+    /// Which caller a Tool takes it from is [`Self::takes_origin_from`].
     pub(super) const fn takes_origin(self) -> bool {
         match self {
-            Self::ListSessions
+            Self::ListProviders
+            | Self::SpawnSubagent
+            | Self::ListSessions
             | Self::ReadSession
             | Self::SendPrompt
             | Self::InterruptSession
@@ -210,9 +214,7 @@ impl BrokerTool {
             | Self::MoveSession
             | Self::SetWorkspaceDescription
             | Self::CloneWorkspace => true,
-            Self::ListProviders
-            | Self::SpawnSubagent
-            | Self::ReadSubagent
+            Self::ReadSubagent
             | Self::SendToSubagent
             | Self::WaitSubagents
             | Self::StopSubagent
@@ -228,18 +230,40 @@ impl BrokerTool {
         }
     }
 
-    /// Whether an Agent that is `role` to the Broker is offered the Tool: may
-    /// see it listed, and may call it.
-    pub(super) fn is_offered_to(self, role: BrokerRole) -> bool {
-        !self.is_sidekicks() || role == BrokerRole::Sidekick
+    /// Whether a caller offered what `profile` offers gives the Tool an
+    /// `origin`: a Sidekick, to every Tool that takes one; a caller reaching
+    /// Remotes otherwise, to those through which it learns of a Remote's
+    /// Providers and Workspaces and delegates work there; and no one else.
+    /// An ordinary Agent's `move_session` stays bounded by where it works
+    /// (ADR 0059), Remotes or no.
+    pub(super) const fn takes_origin_from(self, profile: BrokerProfile) -> bool {
+        if !self.takes_origin() {
+            return false;
+        }
+        match self {
+            Self::ListProviders | Self::SpawnSubagent | Self::ListWorkspaces => {
+                profile.reaches_remotes()
+            }
+            _ => profile.is_sidekick(),
+        }
     }
 
-    /// The Tools an Agent that is `role` to the Broker is offered, in the
+    /// Whether a caller offered what `profile` offers is offered the Tool:
+    /// may see it listed, and may call it.
+    pub(super) fn is_offered_to(self, profile: BrokerProfile) -> bool {
+        match self {
+            Self::ListRemotes => profile.reaches_remotes(),
+            tool if tool.is_sidekicks() => profile.is_sidekick(),
+            _ => true,
+        }
+    }
+
+    /// The Tools a caller offered what `profile` offers is offered, in the
     /// order they are listed.
-    pub(super) fn offered_to(role: BrokerRole) -> impl Iterator<Item = Self> {
+    pub(super) fn offered_to(profile: BrokerProfile) -> impl Iterator<Item = Self> {
         Self::ALL
             .into_iter()
-            .filter(move |tool| tool.is_offered_to(role))
+            .filter(move |tool| tool.is_offered_to(profile))
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -344,20 +368,24 @@ impl BrokerTool {
         }
     }
 
-    /// What an Agent that is `role` to the Broker reads about the Tool: when
-    /// to use it, what it takes, and the shape of what it answers — which is
-    /// stable, so an Agent may rely on it.
-    pub(super) fn description(self, role: BrokerRole) -> &'static str {
-        match self {
+    /// What a caller offered what `profile` offers reads about the Tool:
+    /// when to use it, what it takes, and the shape of what it answers —
+    /// which is stable, so an Agent may rely on it.
+    pub(super) fn description(self, profile: BrokerProfile) -> Cow<'static, str> {
+        let remotes = profile.reaches_remotes();
+        Cow::Borrowed(match self {
+            Self::ListProviders if remotes => LIST_PROVIDERS_ANYWHERE_DESCRIPTION,
             Self::ListProviders => LIST_PROVIDERS_DESCRIPTION,
-            Self::SpawnSubagent => SPAWN_SUBAGENT_DESCRIPTION,
+            Self::SpawnSubagent => return Cow::Owned(spawn_subagent_description(profile)),
+            Self::ReadSubagent if remotes => READ_ANY_SUBAGENT_DESCRIPTION,
             Self::ReadSubagent => READ_SUBAGENT_DESCRIPTION,
             Self::SendToSubagent => SEND_TO_SUBAGENT_DESCRIPTION,
+            Self::WaitSubagents if remotes => WAIT_ANY_SUBAGENTS_DESCRIPTION,
             Self::WaitSubagents => WAIT_SUBAGENTS_DESCRIPTION,
             Self::StopSubagent => STOP_SUBAGENT_DESCRIPTION,
-            Self::MoveSession => match role {
+            Self::MoveSession => match profile.role() {
                 BrokerRole::Sidekick => session_moves::SIDEKICK_DESCRIPTION,
-                BrokerRole::Agent => session_moves::DESCRIPTION,
+                BrokerRole::Agent | BrokerRole::PeersSubagent => session_moves::DESCRIPTION,
             },
             Self::ListSessions => session_listing::DESCRIPTION,
             Self::ReadSession => session_reading::DESCRIPTION,
@@ -366,10 +394,11 @@ impl BrokerTool {
             Self::SettleSession => session_acts::SETTLE_SESSION_DESCRIPTION,
             Self::UnsettleSession => session_acts::UNSETTLE_SESSION_DESCRIPTION,
             Self::AnswerQuestionnaire => session_acts::ANSWER_QUESTIONNAIRE_DESCRIPTION,
-            Self::ListWorkspaces => match role {
-                BrokerRole::Sidekick => workspaces::LIST_WORKSPACES_DESCRIPTION,
-                BrokerRole::Agent => workspaces::LIST_THIS_SERVERS_WORKSPACES_DESCRIPTION,
-            },
+            Self::ListWorkspaces if profile.is_sidekick() => {
+                workspaces::LIST_WORKSPACES_DESCRIPTION
+            }
+            Self::ListWorkspaces if remotes => workspaces::LIST_ANY_WORKSPACES_DESCRIPTION,
+            Self::ListWorkspaces => workspaces::LIST_THIS_SERVERS_WORKSPACES_DESCRIPTION,
             Self::SetWorkspaceDescription => workspaces::SET_WORKSPACE_DESCRIPTION_DESCRIPTION,
             Self::CloneWorkspace => workspaces::CLONE_WORKSPACE_DESCRIPTION,
             Self::ListRemotes => origins::LIST_REMOTES_DESCRIPTION,
@@ -381,64 +410,28 @@ impl BrokerTool {
             Self::RecallMemory => memories::RECALL_MEMORY_DESCRIPTION,
             Self::UpdateMemory => memories::UPDATE_MEMORY_DESCRIPTION,
             Self::ForgetMemory => memories::FORGET_MEMORY_DESCRIPTION,
-        }
+        })
     }
 
-    /// The JSON Schema of the Tool's arguments, as an Agent that is `role` to
-    /// the Broker may give them.
-    pub(super) fn input_schema(self, role: BrokerRole) -> Map<String, Value> {
+    /// The JSON Schema of the Tool's arguments, as a caller offered what
+    /// `profile` offers may give them.
+    pub(super) fn input_schema(self, profile: BrokerProfile) -> Map<String, Value> {
         let schema = match self {
+            Self::ListProviders if self.takes_origin_from(profile) => json!({
+                "type": "object",
+                "properties": {
+                    "origin": origins::remote_property(
+                        "whose Providers to list, which a Subagent spawned there runs on",
+                    ),
+                },
+                "additionalProperties": false,
+            }),
             Self::ListProviders | Self::ListRemotes => json!({
                 "type": "object",
                 "properties": {},
                 "additionalProperties": false,
             }),
-            Self::SpawnSubagent => json!({
-                "type": "object",
-                "properties": {
-                    "provider": {
-                        "type": "string",
-                        "description": "The id of the Provider to run the Subagent on, as \
-                            list_providers gives it.",
-                    },
-                    "model": {
-                        "type": "string",
-                        "description": "The id of one of that Provider's Models, as \
-                            list_providers gives it.",
-                    },
-                    "options": {
-                        "type": "object",
-                        "description": "Model Option id to value: a choice id for a select \
-                            option, true or false for a toggle. Options left out take the \
-                            Model's defaults.",
-                        "additionalProperties": { "type": ["string", "boolean"] },
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "A short name for the Subagent, such as the kind of \
-                            work it does.",
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "A few words on what the Subagent is asked to do.",
-                    },
-                    "prompt": {
-                        "type": "string",
-                        "description": "Everything the Subagent needs to do the work; it sees \
-                            none of your conversation.",
-                    },
-                    "worktree": {
-                        "type": "string",
-                        "description": "Optionally, the name of a Worktree of your Repository \
-                            for the Subagent to work in, at its root: lowercase words joined \
-                            by hyphens, at most five words and 32 characters. Shaman makes \
-                            it, or reuses or recovers the one of that name. Left out, the \
-                            Subagent works where you do.",
-                    },
-                },
-                "required": ["provider", "model", "name", "description", "prompt"],
-                "additionalProperties": false,
-            }),
+            Self::SpawnSubagent => spawn_subagent_schema(profile),
             Self::ReadSubagent | Self::StopSubagent => json!({
                 "type": "object",
                 "properties": {
@@ -502,7 +495,7 @@ impl BrokerTool {
                 },
                 "additionalProperties": false,
             }),
-            Self::MoveSession => session_moves::input_schema(role),
+            Self::MoveSession => session_moves::input_schema(profile.role()),
             Self::ListSessions => session_listing::input_schema(),
             Self::ReadSession => session_reading::input_schema(),
             Self::SendPrompt => session_acts::send_prompt_schema(),
@@ -510,7 +503,7 @@ impl BrokerTool {
                 session_acts::session_schema()
             }
             Self::AnswerQuestionnaire => session_acts::answer_questionnaire_schema(),
-            Self::ListWorkspaces => workspaces::list_workspaces_schema(role),
+            Self::ListWorkspaces => workspaces::list_workspaces_schema(profile),
             Self::SetWorkspaceDescription => workspaces::set_workspace_description_schema(),
             Self::CloneWorkspace => workspaces::clone_workspace_schema(),
             Self::ListSettings => settings::list_settings_schema(),
@@ -600,86 +593,98 @@ impl BrokerTool {
     }
 }
 
-const LIST_PROVIDERS_DESCRIPTION: &str = "\
-List the Providers Shaman hosts, with the Models and Model Options each offers, \
-so you can choose where to delegate work. Takes no arguments. Answers with \
-JSON of the shape {\"providers\": [provider, ...]}, one entry per hosted \
-Provider in Shaman's order. Each provider has \"id\"; \"name\"; \"enabled\" \
-(false when the user has turned the Provider off in Shaman); \"available\" (true \
-when it can be used now, false when it cannot, null when it is turned off and \
-so was never checked); \"reason\" and \"detail\" when \"available\" is false, \
-where reason is one of \"not_installed\", \"not_signed_in\", \
-\"incompatible_version\", \"catalog_failed\" or \"checking\" and detail says \
-what to tell the user; \"fix\" beside them for not_installed, not_signed_in and \
-incompatible_version, saying what the user does to fix it, such as a command \
-to run, for you to pass on; and \"models\", empty unless the Provider is \
-available. \
-Each model has \"id\", \"name\", \"description\", \"default\" (true for the \
-Model the Provider uses unless told otherwise) and \"options\". Each Model \
-Option has \"id\", \"name\" and \"type\": a \"select\" option has \"choices\" \
-(each with \"id\" and \"name\") and the \"default\" choice id; a \"toggle\" \
-option has a boolean \"default\". Only Models and choices that can be selected \
-are listed. Availability is as Shaman last found it; calling again does not \
-re-check a Provider.";
+/// `list_providers`' description as one caller reads it: what the call
+/// takes and the shape of its answer are the caller's own, and what each
+/// Provider is answered as is written once here.
+macro_rules! list_providers_description {
+    (takes: $takes:literal, answers: $answers:literal $(,)?) => {
+        concat!(
+            "List the Providers Shaman hosts, with the Models and Model Options each \
+             offers, so you can choose where to delegate work. ",
+            $takes,
+            " Answers with JSON of the shape ",
+            $answers,
+            ", one entry per hosted Provider in Shaman's order.",
+            " Each provider has \"id\"; \"name\"; \"enabled\" \
+             (false when the user has turned the Provider off in Shaman); \"available\" (true \
+             when it can be used now, false when it cannot, null when it is turned off and \
+             so was never checked); \"reason\" and \"detail\" when \"available\" is false, \
+             where reason is one of \"not_installed\", \"not_signed_in\", \
+             \"incompatible_version\", \"catalog_failed\" or \"checking\" and detail says \
+             what to tell the user; \"fix\" beside them for not_installed, not_signed_in and \
+             incompatible_version, saying what the user does to fix it, such as a command \
+             to run, for you to pass on; and \"models\", empty unless the Provider is \
+             available. \
+             Each model has \"id\", \"name\", \"description\", \"default\" (true for the \
+             Model the Provider uses unless told otherwise) and \"options\". Each Model \
+             Option has \"id\", \"name\" and \"type\": a \"select\" option has \"choices\" \
+             (each with \"id\" and \"name\") and the \"default\" choice id; a \"toggle\" \
+             option has a boolean \"default\". Only Models and choices that can be selected \
+             are listed. Availability is as Shaman last found it; calling again does not \
+             re-check a Provider.",
+        )
+    };
+}
 
-const SPAWN_SUBAGENT_DESCRIPTION: &str = "\
-Spawn a Subagent on any Provider Shaman hosts, your own or another, to do a \
-piece of work for you; it answers at once while the Subagent works on its own. \
-Call list_providers first to learn which Providers, Models and Model Options \
-may be chosen. Takes \"provider\" and \"model\", ids as list_providers gives \
-them; \"options\", an object from Model Option id to a choice id for a \
-\"select\" option or true or false for a \"toggle\" option, where any option \
-left out takes the Model's default; \"name\", a short name for the Subagent, \
-such as the kind of work it does; \"description\", a few words on what it is \
-asked to do, which titles its Session; and \"prompt\", everything it needs to \
-do the work, since it sees none of your conversation. Optionally \
-\"worktree\", the name of a Worktree of your Repository for the Subagent to \
-work in, at its root. Given, Shaman makes it now on a new branch from the \
-commit your HEAD stands at, without your uncommitted changes, unless a \
-Worktree of that name stands already, which the Subagent then shares as it \
-stands, uncommitted changes and all, or its branch survives without one, which \
-Shaman checks out there again. A name is lowercase words joined by hyphens, at \
-most five words and 32 characters; another is refused, naming the shape it \
-would take. Left out, the Subagent works in the same directory and checkout as \
-you. Answers with JSON of the shape {\"session_id\": \"...\"}, the id of the \
-Subagent's own Session, and, given \"worktree\", \"worktree\": {\"name\": \
-\"...\", \"directory\": \"...\", \"branch\": \"...\", \"outcome\": \"...\"}: \
-\"outcome\" is \"created\", \"reused\" or \"recovered\", and \"branch\" is \
-null where the Worktree stands at no branch. If you meant a fresh Worktree and \
-\"outcome\" is not \"created\", the name was taken, so choose another. The \
-Subagent stands as a row in your Transcript while it works and once it \
-settles. A Provider that is turned off or cannot be used now, a Model it does \
-not offer, or an option value the Model does not take is refused, saying what \
-was wrong. So is a spawn that would pass the user's limits on how deep \
-Subagents spawned this way nest or how many work at once beneath the top-level \
-Session; it is never queued. A \"worktree\" is refused where you work outside \
-a Repository, and where its branch is checked out elsewhere, saying where.";
+const LIST_PROVIDERS_DESCRIPTION: &str = list_providers_description!(
+    takes: "Takes no arguments.",
+    answers: "{\"providers\": [provider, ...]}",
+);
 
-const READ_SUBAGENT_DESCRIPTION: &str = "\
-Read how a subagent spawned with spawn_subagent is doing — one you spawned, or \
-one a subagent beneath you spawned: whether it still works, how long it has \
-worked, and what it last wrote. Takes \"id\", the session_id spawn_subagent \
-answered with. Answers with JSON of the shape {\"session_id\": \"...\", \
-\"status\": \"...\", \"duration_ms\": ..., \"message\": ...}, describing \
-the subagent's latest stretch of work: \"status\" is \"working\" while it \
-works, and once it settles \"completed\", \"failed\" or \"stopped\"; \
-\"duration_ms\" is how long that stretch has worked so far, or worked in all \
-once settled, and null where Shaman never learned when it ended; and \
-\"message\" is the latest message the subagent wrote in that stretch, in full \
-— its final answer once settled — or null when it has written none. A \
-\"failed\" stretch also carries \"error\": what it failed with, as its \
-transcript says, where anything says why. \"still_running\", of the shape \
-{\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
-\"name\": \"...\"}, ...], \"moving\": ..., \"queued_delegations\": ...}, says \
-what of the work you delegated still runs whatever \"status\" says: each watch \
-it left running, such as a background command, in its provider's own words; \
-each subagent it delegated to that still works; as \"moving\", whether it asked \
-to move its session, which wakes it there once the move applies; and, as \
-\"queued_delegations\", how many delegations you queued for it with \
-send_to_subagent wait to begin. While any of that runs, more of the work may \
-follow, and a report reaches you of each further stretch it wakes the \
-subagent into or a queued delegation begins. An id naming no subagent spawned with \
-spawn_subagent by you or by a subagent beneath you is refused.";
+/// `list_providers` as a caller reaching Remotes reads it: this server's
+/// Providers, or a Remote's.
+const LIST_PROVIDERS_ANYWHERE_DESCRIPTION: &str = list_providers_description!(
+    takes: "Takes one optional argument, \"origin\": the name of a Remote, as list_remotes \
+        gives it, to list the Providers that Remote hosts instead, which a Subagent \
+        spawn_subagent spawns there with the same \"origin\" runs on; \"everywhere\" is \
+        refused, since a Subagent runs on one server. A Remote this server is not paired \
+        with, or one that does not answer, is refused saying so.",
+    answers: "{\"providers\": [provider, ...], \"origin\": \"...\"}, \"origin\" naming the \
+        Remote listed and left out for this server",
+);
+
+/// `read_subagent`'s description, `$more` saying what a caller reaching
+/// Remotes is answered besides.
+macro_rules! read_subagent_description {
+    ($($more:literal)?) => {
+        concat!(
+            "Read how a subagent spawned with spawn_subagent is doing — one you spawned, or \
+             one a subagent beneath you spawned: whether it still works, how long it has \
+             worked, and what it last wrote. Takes \"id\", the session_id spawn_subagent \
+             answered with. Answers with JSON of the shape {\"session_id\": \"...\", \
+             \"status\": \"...\", \"duration_ms\": ..., \"message\": ...}, describing \
+             the subagent's latest stretch of work: \"status\" is \"working\" while it \
+             works, and once it settles \"completed\", \"failed\" or \"stopped\"; \
+             \"duration_ms\" is how long that stretch has worked so far, or worked in all \
+             once settled, and null where Shaman never learned when it ended; and \
+             \"message\" is the latest message the subagent wrote in that stretch, in full \
+             — its final answer once settled — or null when it has written none. A \
+             \"failed\" stretch also carries \"error\": what it failed with, as its \
+             transcript says, where anything says why. \"still_running\", of the shape \
+             {\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
+             \"name\": \"...\"}, ...], \"moving\": ..., \"queued_delegations\": ...}, says \
+             what of the work you delegated still runs whatever \"status\" says: each watch \
+             it left running, such as a background command, in its provider's own words; \
+             each subagent it delegated to that still works; as \"moving\", whether it asked \
+             to move its session, which wakes it there once the move applies; and, as \
+             \"queued_delegations\", how many delegations you queued for it with \
+             send_to_subagent wait to begin. While any of that runs, more of the work may \
+             follow, and a report reaches you of each further stretch it wakes the \
+             subagent into or a queued delegation begins. An id naming no subagent spawned with \
+             spawn_subagent by you or by a subagent beneath you is refused.",
+            $($more)?
+        )
+    };
+}
+
+const READ_SUBAGENT_DESCRIPTION: &str = read_subagent_description!();
+
+/// `read_subagent` as a caller reaching Remotes reads it: a Subagent working
+/// on one is named by its `origin` besides.
+const READ_ANY_SUBAGENT_DESCRIPTION: &str = read_subagent_description!(
+    " A subagent working on a Remote is answered with \"origin\" besides, the name \
+     of the Remote it works on; its id alone names it to every Tool here."
+);
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
 Send more work to a Subagent spawned with spawn_subagent — by you, or by a \
@@ -721,35 +726,52 @@ top-level Session; it is never queued, and wait_subagents waits for one to \
 settle. A message the Subagent is stopped before receiving is refused, saying \
 so. A refused message reaches no one.";
 
-const WAIT_SUBAGENTS_DESCRIPTION: &str = "\
-Wait until a subagent spawned with spawn_subagent settles with nothing more of \
-the work you delegated still running, when you must have its result before \
-your turn ends. When you have nothing left to do but wait, \
-end your turn instead: a Subagent's settling reaches you as a new message that \
-wakes you if your turn has ended. Takes \"ids\", the session_ids of the Subagents \
-to wait on — ones you spawned, or ones a Subagent beneath you spawned — and \
-\"timeout_seconds\", how long to wait at most: 60 unless you say, and never \
-less than 10 nor more than 600, a timeout outside those kept at the nearest. \
-Leave \"ids\" out to wait on every subagent you spawned with spawn_subagent \
-that is working or has work you delegated still running. A subagent counts as \
-settled only once its latest stretch has settled and nothing of the work you \
-delegated to it — a watch it left running, a subagent it delegated to, a move \
-of its session, a message you queued for it with send_to_subagent — may still \
-wake it into more of that work, so a watch that never ends keeps the wait \
-waiting until its timeout. \
-Answers as soon as any Subagent waited on has settled — at once, when one \
-already has — with JSON of the shape {\"settled\": [subagent, \
-...], \"timed_out\": false, \"timeout_seconds\": ...}: one entry for every \
-Subagent waited on that has settled, each shaped as read_subagent answers, \
-{\"session_id\": \"...\", \"status\": \"...\", \"duration_ms\": ..., \
-\"message\": ..., \"still_running\": ...}, and the timeout the wait kept. When none settles in time it \
-answers {\"settled\": [], \"timed_out\": true, \"timeout_seconds\": ...}; call \
-it again to wait on. With nothing to wait on — no ids given and none of your \
-subagents working or with work still running — it answers at once, {\"settled\": [], \"timed_out\": \
-false, \"timeout_seconds\": ..., \"reason\": \"...\"}. A Subagent Report \
-still reaches you when a Subagent settles, whether or not a wait answered \
-with it. An id naming no Subagent spawned with spawn_subagent by you or by a \
-Subagent beneath you is refused.";
+/// `wait_subagents`' description, `$more` saying what a caller reaching
+/// Remotes is answered besides.
+macro_rules! wait_subagents_description {
+    ($($more:literal)?) => {
+        concat!(
+            "Wait until a subagent spawned with spawn_subagent settles with nothing more of \
+             the work you delegated still running, when you must have its result before \
+             your turn ends. When you have nothing left to do but wait, \
+             end your turn instead: a Subagent's settling reaches you as a new message that \
+             wakes you if your turn has ended. Takes \"ids\", the session_ids of the Subagents \
+             to wait on — ones you spawned, or ones a Subagent beneath you spawned — and \
+             \"timeout_seconds\", how long to wait at most: 60 unless you say, and never \
+             less than 10 nor more than 600, a timeout outside those kept at the nearest. \
+             Leave \"ids\" out to wait on every subagent you spawned with spawn_subagent \
+             that is working or has work you delegated still running. A subagent counts as \
+             settled only once its latest stretch has settled and nothing of the work you \
+             delegated to it — a watch it left running, a subagent it delegated to, a move \
+             of its session, a message you queued for it with send_to_subagent — may still \
+             wake it into more of that work, so a watch that never ends keeps the wait \
+             waiting until its timeout. \
+             Answers as soon as any Subagent waited on has settled — at once, when one \
+             already has — with JSON of the shape {\"settled\": [subagent, \
+             ...], \"timed_out\": false, \"timeout_seconds\": ...}: one entry for every \
+             Subagent waited on that has settled, each shaped as read_subagent answers, \
+             {\"session_id\": \"...\", \"status\": \"...\", \"duration_ms\": ..., \
+             \"message\": ..., \"still_running\": ...}, and the timeout the wait kept. When none settles in time it \
+             answers {\"settled\": [], \"timed_out\": true, \"timeout_seconds\": ...}; call \
+             it again to wait on. With nothing to wait on — no ids given and none of your \
+             subagents working or with work still running — it answers at once, {\"settled\": [], \"timed_out\": \
+             false, \"timeout_seconds\": ..., \"reason\": \"...\"}. A Subagent Report \
+             still reaches you when a Subagent settles, whether or not a wait answered \
+             with it. An id naming no Subagent spawned with spawn_subagent by you or by a \
+             Subagent beneath you is refused.",
+            $($more)?
+        )
+    };
+}
+
+const WAIT_SUBAGENTS_DESCRIPTION: &str = wait_subagents_description!();
+
+/// `wait_subagents` as a caller reaching Remotes reads it: a settled
+/// Subagent that worked on one is named by its `origin` besides.
+const WAIT_ANY_SUBAGENTS_DESCRIPTION: &str = wait_subagents_description!(
+    " A settled subagent that works on a Remote is answered with \"origin\" besides, \
+     the name of the Remote it works on, as read_subagent answers it."
+);
 
 const STOP_SUBAGENT_DESCRIPTION: &str = "\
 Stop a Subagent spawned with spawn_subagent — by you, or by a Subagent beneath \
@@ -770,6 +792,8 @@ id that names no Subagent spawned through the Broker beneath you is refused.";
 /// caller asked to hear of it.
 pub(super) struct ToolCall {
     pub(super) caller: BrokerCaller,
+    /// What the caller is offered as this call is made.
+    pub(super) profile: BrokerProfile,
     pub(super) arguments: Map<String, Value>,
     pub(super) progress: Option<ProgressReporter>,
 }
@@ -861,6 +885,19 @@ impl BrokerTools {
         caller.attributed(agent, &self.sessions)
     }
 
+    /// What `caller` is offered now: what it is to the Broker, read against
+    /// `broker.crossWorkspaceSubagents` as it stands at this moment.
+    pub(super) fn profile(&self, caller: BrokerCaller) -> BrokerProfile {
+        BrokerProfile::new(
+            caller.role(),
+            self.settings
+                .borrow()
+                .settings
+                .broker
+                .cross_workspace_subagents,
+        )
+    }
+
     /// Keeps `wait_subagents`' clock by `timings` rather than real seconds.
     pub(crate) fn with_wait_timings(mut self, timings: WaitTimings) -> Self {
         self.wait = timings;
@@ -879,13 +916,7 @@ impl BrokerTools {
             "Broker Tool called"
         );
         match tool {
-            BrokerTool::ListProviders => {
-                takes_no_arguments(tool, &call.arguments)?;
-                Ok(
-                    serde_json::to_value(provider_listing(self.model_catalog.known().await))
-                        .expect("a Provider listing always serializes"),
-                )
-            }
+            BrokerTool::ListProviders => self.list_providers(&call).await,
             BrokerTool::SpawnSubagent => self.spawn_subagent(call).await,
             BrokerTool::ReadSubagent => self.read_subagent(call),
             BrokerTool::SendToSubagent => {
@@ -952,6 +983,34 @@ impl BrokerTools {
             BrokerTool::UpdateMemory => self.update_memory(&call).await,
             BrokerTool::ForgetMemory => self.forget_memory(&call).await,
         }
+    }
+
+    /// Answers `list_providers`: the Providers this server hosts, or — for a
+    /// caller reaching Remotes whose `origin` names one — that Remote's, as
+    /// its own Landing offers them.
+    async fn list_providers(&self, call: &ToolCall) -> Result<Value, ToolRefusal> {
+        let tool = BrokerTool::ListProviders;
+        if !tool.takes_origin_from(call.profile) {
+            takes_no_arguments(tool, &call.arguments)?;
+        }
+        takes_only(tool, &call.arguments, &["origin"])?;
+        let (catalog, origin) = match origins::origin(tool, &call.arguments)? {
+            Outlook::Local => (self.model_catalog.known().await, None),
+            Outlook::Remote(name) => (
+                self.operations
+                    .remote_model_catalog(&name)
+                    .await
+                    .map_err(|refusal| {
+                        origins::origin_refusal(refusal, "Its Providers were not listed.")
+                    })?,
+                Some(name),
+            ),
+        };
+        Ok(serde_json::to_value(ProviderListing {
+            origin,
+            ..provider_listing(catalog)
+        })
+        .expect("a Provider listing always serializes"))
     }
 
     /// Answers `read_subagent`: how the brokered Subagent the call names
@@ -1233,6 +1292,10 @@ fn unreachable_refusal(
 #[derive(Debug, Serialize)]
 struct SubagentReadout {
     session_id: SessionId,
+    /// The Remote the Subagent works on, and nothing for one on this server,
+    /// which is every Subagent a reading here reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     status: SubagentStatus,
     duration_ms: Option<u64>,
     message: Option<String>,
@@ -1284,6 +1347,7 @@ impl From<BrokeredSubagentReading> for SubagentReadout {
     fn from(reading: BrokeredSubagentReading) -> Self {
         Self {
             session_id: reading.session_id,
+            origin: None,
             status: SubagentStatus::from(reading.status),
             duration_ms: reading.duration_ms,
             message: reading.message,
@@ -1536,13 +1600,21 @@ struct SpawnArguments {
     name: String,
     description: String,
     prompt: String,
-    /// The Worktree of the caller's Repository the Subagent is to begin in,
-    /// by a name already shaped as every Managed Worktree's is; `None` to
-    /// begin where the caller works.
+    /// The Worktree the Subagent is to begin in, by a name already shaped as
+    /// every Managed Worktree's is, of the Repository `directory` lies in, or
+    /// the caller's where it names none; `None` to begin in the directory.
     worktree: Option<String>,
+    /// The directory the Subagent is to work in, as the call wrote it — an
+    /// absolute path, or one beginning with `~` — for the Server it works on
+    /// to read in its own syntax; `None` to work where the caller does.
+    directory: Option<String>,
+    /// The Remote the Subagent is to work on, by its name; `None` for this
+    /// server.
+    origin: Option<String>,
 }
 
 impl SpawnArguments {
+    /// What every caller may name.
     const TAKES: [&'static str; 7] = [
         "provider",
         "model",
@@ -1552,9 +1624,48 @@ impl SpawnArguments {
         "prompt",
         "worktree",
     ];
+    /// What a call must name.
+    const REQUIRED: [&'static str; 5] = ["provider", "model", "name", "description", "prompt"];
 
-    fn read(arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
-        takes_only(BrokerTool::SpawnSubagent, arguments, &Self::TAKES)?;
+    /// What a caller offered what `profile` offers may name: besides
+    /// [`Self::TAKES`], a `directory` where it reaches other directories, and
+    /// an `origin` where it reaches Remotes.
+    fn takes(profile: BrokerProfile) -> Vec<&'static str> {
+        let mut takes = Self::TAKES.to_vec();
+        if profile.reaches_directories() {
+            takes.push("directory");
+        }
+        if BrokerTool::SpawnSubagent.takes_origin_from(profile) {
+            takes.push("origin");
+        }
+        takes
+    }
+
+    fn read(profile: BrokerProfile, arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
+        if !profile.reaches_directories() && arguments.contains_key("directory") {
+            return Err(ToolRefusal::new(
+                "spawn_subagent takes no `directory` from you: the Subagents you spawn work in \
+                 your own Workspace, as the user's broker.crossWorkspaceSubagents Setting keeps \
+                 them; call it again without `directory`, or name a `worktree` of your \
+                 Repository. Nothing was spawned.",
+            ));
+        }
+        if !BrokerTool::SpawnSubagent.takes_origin_from(profile) && arguments.contains_key("origin")
+        {
+            return Err(ToolRefusal::new(match profile.role() {
+                BrokerRole::PeersSubagent => {
+                    "spawn_subagent takes no `origin` from you: you were spawned from another \
+                     machine, and the Subagents you spawn work on this one alone; call it again \
+                     without `origin`. Nothing was spawned."
+                }
+                _ => {
+                    "spawn_subagent takes no `origin` from you: the Subagents you spawn work on \
+                     this machine, as the user's broker.crossWorkspaceSubagents Setting keeps \
+                     them; call it again without `origin`. Nothing was spawned."
+                }
+            }));
+        }
+        takes_only(BrokerTool::SpawnSubagent, arguments, &Self::takes(profile))?;
         let text = |argument: &str| match arguments.get(argument) {
             Some(Value::String(text)) => Ok(text.clone()),
             None | Some(Value::Null) => Err(ToolRefusal::new(format!(
@@ -1582,6 +1693,28 @@ impl SpawnArguments {
                 ));
             }
         };
+        let directory = match arguments.get("directory") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(directory)) => Some(spawn_directory(directory)?),
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "spawn_subagent's `directory` must be a string: an absolute path, or one \
+                     beginning with ~.",
+                ));
+            }
+        };
+        let origin = match origins::origin(BrokerTool::SpawnSubagent, arguments)? {
+            Outlook::Local => None,
+            Outlook::Remote(name) => Some(name),
+        };
+        if origin.is_some() && directory.is_none() {
+            return Err(ToolRefusal::new(
+                "spawn_subagent needs `directory` beside `origin`: the absolute path of the \
+                 directory on that Remote for the Subagent to work in, as that machine writes \
+                 paths, or one beginning with ~ for its user's home; list_workspaces with the \
+                 same `origin` names its Workspaces. Nothing was spawned.",
+            ));
+        }
         let read = Self {
             provider: text("provider")?,
             model: text("model")?,
@@ -1590,6 +1723,8 @@ impl SpawnArguments {
             description: text("description")?,
             prompt: text("prompt")?,
             worktree,
+            directory,
+            origin,
         };
         if read.name.trim().is_empty() {
             return Err(ToolRefusal::new(
@@ -1603,6 +1738,41 @@ impl SpawnArguments {
         }
         Ok(read)
     }
+}
+
+/// `written` as a spawn's `directory`: an absolute path, or one beginning
+/// with `~` for the home of the user the Server it names runs as, kept as
+/// written, since a Remote reads it in its own syntax. A relative path is
+/// refused, since nothing a Subagent elsewhere could read it against is the
+/// caller's to say.
+fn spawn_directory(written: &str) -> Result<String, ToolRefusal> {
+    if written.trim().is_empty() {
+        return Err(ToolRefusal::new(
+            "spawn_subagent's `directory` is empty; name a directory, or leave it out for the \
+             Subagent to work where you do.",
+        ));
+    }
+    if written.starts_with('~') || is_absolute_anywhere(written) {
+        return Ok(written.to_owned());
+    }
+    Err(ToolRefusal::new(format!(
+        "spawn_subagent's `directory` must be an absolute path, or one beginning with ~ for the \
+         home of the machine it names, and `{written}` is relative; give the whole path, as \
+         list_workspaces gives a Workspace's. Nothing was spawned."
+    )))
+}
+
+/// Whether `written` is an absolute path on some machine Shaman runs on —
+/// rooted as Unix roots one, or at a Windows drive or share — since a path
+/// for a Remote is read in that Remote's syntax, not this machine's. This
+/// machine judges again, by its own syntax, a path it is to read itself.
+fn is_absolute_anywhere(written: &str) -> bool {
+    let bytes = written.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    written.starts_with('/') || written.starts_with("\\\\") || drive
 }
 
 /// `name` as a spawn's `worktree`, which must already be the name Shaman would
@@ -1780,6 +1950,9 @@ fn takes_no_arguments(tool: BrokerTool, arguments: &Map<String, Value>) -> Resul
 #[derive(Debug, Serialize)]
 struct ProviderListing {
     providers: Vec<ListedProvider>,
+    /// The Remote whose Providers these are, and nothing for this server's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1870,6 +2043,7 @@ struct ListedChoice {
 fn provider_listing(catalog: ModelCatalog) -> ProviderListing {
     ProviderListing {
         providers: catalog.providers.into_iter().map(listed_provider).collect(),
+        origin: None,
     }
 }
 
@@ -2226,11 +2400,11 @@ mod tests {
     #[test]
     fn no_tool_any_agent_is_offered_reaches_a_relay() {
         for tool in BrokerTool::ALL {
-            for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
+            for profile in PROFILES {
                 assert!(
                     !tool.name().contains("relay")
                         && !tool.name().contains("machine")
-                        && !tool.description(role).to_lowercase().contains("relay"),
+                        && !tool.description(profile).to_lowercase().contains("relay"),
                     "{} reaches a Relay",
                     tool.name()
                 );
@@ -2378,16 +2552,59 @@ mod tests {
         );
     }
 
+    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is on.
+    const REACHING: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, true);
+    /// An ordinary Agent while it is off.
+    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
+    /// A Subagent a Peer spawned here, while the Setting here is on.
+    const PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, true);
+    /// A Subagent a Peer spawned here, while the Setting here is off.
+    const CONFINED_PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, false);
+    /// Every profile a caller may be offered.
+    const PROFILES: [BrokerProfile; 6] = [
+        BrokerProfile::SIDEKICK,
+        BrokerProfile::new(BrokerRole::Sidekick, false),
+        REACHING,
+        CONFINED,
+        PEERS,
+        CONFINED_PEERS,
+    ];
+
+    /// The four profiles of ADR 0042 as amended: a Sidekick is offered every
+    /// Tool and reaches every directory and Remote whatever the Setting
+    /// holds; an ordinary Agent is offered every Agent's Tool, and
+    /// `list_remotes` with a `directory` and an `origin` only while the
+    /// Setting is on; a Subagent a Peer spawned here is never offered a
+    /// Remote, and a `directory` only while the Setting here is on.
     #[test]
-    fn a_sidekick_is_offered_every_tool_and_any_other_agent_all_but_the_sidekicks_own() {
+    fn each_profile_is_offered_its_tools_and_its_reach() {
+        let names = |profile| {
+            BrokerTool::offered_to(profile)
+                .map(BrokerTool::name)
+                .collect::<Vec<_>>()
+        };
+        let agents = [
+            "list_providers",
+            "spawn_subagent",
+            "read_subagent",
+            "send_to_subagent",
+            "wait_subagents",
+            "stop_subagent",
+            "list_workspaces",
+            "move_session",
+        ];
         assert_eq!(
-            BrokerTool::offered_to(BrokerRole::Sidekick).collect::<Vec<_>>(),
+            BrokerTool::offered_to(BrokerProfile::SIDEKICK).collect::<Vec<_>>(),
             BrokerTool::ALL
         );
         assert_eq!(
-            BrokerTool::offered_to(BrokerRole::Agent)
-                .map(BrokerTool::name)
+            BrokerTool::offered_to(BrokerProfile::new(BrokerRole::Sidekick, false))
                 .collect::<Vec<_>>(),
+            BrokerTool::ALL,
+            "no Setting narrows a Sidekick"
+        );
+        assert_eq!(
+            names(REACHING),
             [
                 "list_providers",
                 "spawn_subagent",
@@ -2396,36 +2613,109 @@ mod tests {
                 "wait_subagents",
                 "stop_subagent",
                 "list_workspaces",
+                "list_remotes",
                 "move_session",
             ]
         );
+        for confined in [CONFINED, PEERS, CONFINED_PEERS] {
+            assert_eq!(names(confined), agents, "{confined:?}");
+        }
         assert!(
             BrokerTool::ALL
-                .starts_with(&BrokerTool::offered_to(BrokerRole::Agent).collect::<Vec<_>>()),
+                .iter()
+                .skip_while(|tool| !tool.is_sidekicks())
+                .all(|tool| tool.is_sidekicks()),
             "every Agent's Tools are listed first, then a Sidekick's own"
         );
-        assert!(!BrokerTool::ListSessions.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::ReadSession.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::AnswerQuestionnaire.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::SetWorkspaceDescription.is_offered_to(BrokerRole::Agent));
-        assert!(
-            !BrokerTool::CloneWorkspace.is_offered_to(BrokerRole::Agent)
-                && BrokerTool::CloneWorkspace.is_offered_to(BrokerRole::Sidekick),
-            "only a Sidekick writes to disk outside its own Execution Directory"
+        let reach = |profile: BrokerProfile| {
+            let schema = BrokerTool::SpawnSubagent.input_schema(profile);
+            let takes = |argument| schema["properties"].get(argument).is_some();
+            (takes("directory"), takes("origin"))
+        };
+        assert_eq!(reach(BrokerProfile::SIDEKICK), (true, true));
+        assert_eq!(
+            reach(BrokerProfile::new(BrokerRole::Sidekick, false)),
+            (true, true)
         );
+        assert_eq!(reach(REACHING), (true, true));
+        assert_eq!(reach(CONFINED), (false, false));
+        assert_eq!(reach(PEERS), (true, false));
+        assert_eq!(reach(CONFINED_PEERS), (false, false));
+        for tool in [BrokerTool::ListProviders, BrokerTool::ListWorkspaces] {
+            for profile in PROFILES {
+                assert_eq!(
+                    tool.input_schema(profile)["properties"]
+                        .get("origin")
+                        .is_some(),
+                    profile.reaches_remotes(),
+                    "{} takes an `origin` from {profile:?} exactly where it reaches Remotes",
+                    tool.name()
+                );
+            }
+        }
+        for profile in [REACHING, CONFINED, PEERS, CONFINED_PEERS] {
+            for tool in [
+                BrokerTool::ListSessions,
+                BrokerTool::ReadSession,
+                BrokerTool::AnswerQuestionnaire,
+                BrokerTool::SetWorkspaceDescription,
+                BrokerTool::CloneWorkspace,
+                BrokerTool::ListSettings,
+                BrokerTool::DescribeSetting,
+                BrokerTool::SetSetting,
+                BrokerTool::StoreMemory,
+                BrokerTool::SearchMemory,
+                BrokerTool::RecallMemory,
+                BrokerTool::UpdateMemory,
+                BrokerTool::ForgetMemory,
+            ] {
+                assert!(
+                    !tool.is_offered_to(profile),
+                    "{} is a Sidekick's alone",
+                    tool.name()
+                );
+            }
+            assert!(
+                BrokerTool::MoveSession.input_schema(profile)["properties"]
+                    .get("origin")
+                    .is_none(),
+                "an ordinary Agent's move_session stays bounded by where it works"
+            );
+        }
         assert!(!BrokerTool::CloneWorkspace.is_read_only());
-        assert!(!BrokerTool::ListRemotes.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::ListSettings.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::DescribeSetting.is_offered_to(BrokerRole::Agent));
-        assert!(!BrokerTool::SetSetting.is_offered_to(BrokerRole::Agent));
-        for memory_tool in [
-            BrokerTool::StoreMemory,
-            BrokerTool::SearchMemory,
-            BrokerTool::RecallMemory,
-            BrokerTool::UpdateMemory,
-            BrokerTool::ForgetMemory,
-        ] {
-            assert!(!memory_tool.is_offered_to(BrokerRole::Agent));
+    }
+
+    /// A caller's Tools are told as its profile reads them: only a caller
+    /// reaching Remotes reads of one in `list_providers`, `spawn_subagent`,
+    /// `read_subagent` and `wait_subagents`, and only one reaching other
+    /// directories reads of a `directory`.
+    #[test]
+    fn each_tool_is_described_to_a_caller_as_its_profile_reaches() {
+        for profile in PROFILES {
+            for tool in [
+                BrokerTool::ListProviders,
+                BrokerTool::SpawnSubagent,
+                BrokerTool::ReadSubagent,
+                BrokerTool::WaitSubagents,
+            ] {
+                let described = tool.description(profile);
+                assert_eq!(
+                    described.contains("\"origin\""),
+                    profile.reaches_remotes(),
+                    "{} as {profile:?} reads it: {described}",
+                    tool.name()
+                );
+            }
+            let spawn = BrokerTool::SpawnSubagent.description(profile);
+            assert_eq!(
+                spawn.contains("\"directory\", the directory"),
+                profile.reaches_directories(),
+                "{profile:?}: {spawn}"
+            );
+            assert!(
+                spawn.contains("\"directory\": \"...\""),
+                "every caller is answered where its Subagent works: {spawn}"
+            );
         }
     }
 
@@ -2449,32 +2739,39 @@ mod tests {
         );
     }
 
-    /// A Remote shares its Sessions and Workspaces and nothing else, so only
-    /// a Tool reading or acting on those takes an `origin`, and only from a
-    /// Sidekick: one says so to take it, a Sidekick's schema offers it
-    /// exactly then, and the one place an `origin` is read refuses it to
-    /// every other Tool — a Settings or Memory Tool among them, whatever it
-    /// is given. Any other Agent is told of no Remote, so no schema it is
-    /// shown offers one.
+    /// A Remote shares its Sessions, Workspaces and Providers and nothing
+    /// else, so only a Tool reading or acting on those, or delegating work
+    /// there, takes an `origin`: one says so to take it, a Sidekick's schema
+    /// offers it exactly then, and the one place an `origin` is read refuses
+    /// it to every other Tool — a Settings or Memory Tool among them,
+    /// whatever it is given. A caller reaching no Remote is shown none.
     #[test]
-    fn a_tool_takes_an_origin_only_where_it_opts_in_and_only_from_a_sidekick() {
+    fn a_tool_takes_an_origin_only_where_it_opts_in_and_only_from_a_caller_reaching_remotes() {
         for tool in BrokerTool::ALL {
             assert_eq!(
-                tool.input_schema(BrokerRole::Sidekick)["properties"]
+                tool.input_schema(BrokerProfile::SIDEKICK)["properties"]
                     .get("origin")
                     .is_some(),
                 tool.takes_origin(),
                 "{} offers a Sidekick an `origin` exactly where it takes one",
                 tool.name()
             );
-            assert!(
-                !tool.is_offered_to(BrokerRole::Agent)
-                    || tool.input_schema(BrokerRole::Agent)["properties"]
-                        .get("origin")
-                        .is_none(),
-                "{} is every Agent's, and shows any other Agent no Remote",
-                tool.name()
-            );
+            for profile in PROFILES {
+                assert_eq!(
+                    tool.is_offered_to(profile)
+                        && tool.input_schema(profile)["properties"]
+                            .get("origin")
+                            .is_some(),
+                    tool.is_offered_to(profile) && tool.takes_origin_from(profile),
+                    "{} shows {profile:?} an `origin` exactly where it takes one from it",
+                    tool.name()
+                );
+                assert!(
+                    !tool.takes_origin_from(profile) || profile.reaches_remotes(),
+                    "{} takes no `origin` from a caller reaching no Remote",
+                    tool.name()
+                );
+            }
             let named = options(json!({ "origin": "workstation" }));
             if tool.takes_origin() {
                 assert_eq!(
@@ -2498,10 +2795,10 @@ mod tests {
     fn every_tool_is_found_by_the_name_it_is_listed_under() {
         for tool in BrokerTool::ALL {
             assert_eq!(BrokerTool::named(tool.name()), Some(tool));
-            for role in [BrokerRole::Agent, BrokerRole::Sidekick] {
-                assert_eq!(tool.input_schema(role)["type"], json!("object"));
+            for profile in PROFILES {
+                assert_eq!(tool.input_schema(profile)["type"], json!("object"));
                 assert_eq!(
-                    tool.input_schema(role)["additionalProperties"],
+                    tool.input_schema(profile)["additionalProperties"],
                     json!(false),
                     "{} refuses an argument its schema does not name",
                     tool.name()
@@ -2518,7 +2815,7 @@ mod tests {
     #[test]
     fn list_workspaces_is_described_to_each_caller_as_what_it_answers_that_caller() {
         let tool = BrokerTool::ListWorkspaces;
-        let agents = tool.description(BrokerRole::Agent);
+        let agents = tool.description(CONFINED);
         for unknown in [
             "Remote",
             "origin",
@@ -2553,7 +2850,7 @@ mod tests {
             "{agents}"
         );
         assert_eq!(
-            tool.input_schema(BrokerRole::Agent),
+            tool.input_schema(CONFINED),
             options(json!({
                 "type": "object",
                 "properties": {},
@@ -2561,11 +2858,11 @@ mod tests {
             }))
         );
         assert_eq!(
-            tool.description(BrokerRole::Sidekick),
+            tool.description(BrokerProfile::SIDEKICK),
             workspaces::LIST_WORKSPACES_DESCRIPTION
         );
         assert!(
-            tool.input_schema(BrokerRole::Sidekick)["properties"]
+            tool.input_schema(BrokerProfile::SIDEKICK)["properties"]
                 .get("origin")
                 .is_some()
         );
@@ -2630,7 +2927,7 @@ mod tests {
 
     #[test]
     fn stop_subagents_schema_requires_what_its_description_says_it_takes() {
-        let schema = BrokerTool::StopSubagent.input_schema(BrokerRole::Agent);
+        let schema = BrokerTool::StopSubagent.input_schema(CONFINED);
         for argument in STOP_TAKES {
             assert!(
                 schema["properties"]
@@ -2821,26 +3118,32 @@ mod tests {
     #[test]
     fn spawn_arguments_are_read_as_their_schema_gives_them() {
         let arguments = |value| options(value);
-        let read = SpawnArguments::read(&arguments(json!({
-            "provider": "codex",
-            "model": "runs",
-            "name": "Researcher",
-            "description": "",
-            "prompt": "Map the seams.",
-        })))
+        let read = SpawnArguments::read(
+            CONFINED,
+            &arguments(json!({
+                "provider": "codex",
+                "model": "runs",
+                "name": "Researcher",
+                "description": "",
+                "prompt": "Map the seams.",
+            })),
+        )
         .expect("every required argument is given");
         assert_eq!(read.options, Map::new(), "options may be left out");
         assert_eq!(read.description, "", "and a description may be empty");
         assert_eq!(read.worktree, None, "and a Worktree too");
 
-        let read = SpawnArguments::read(&arguments(json!({
-            "provider": "codex",
-            "model": "runs",
-            "name": "Researcher",
-            "description": "",
-            "prompt": "Map the seams.",
-            "worktree": "impl-936",
-        })))
+        let read = SpawnArguments::read(
+            CONFINED,
+            &arguments(json!({
+                "provider": "codex",
+                "model": "runs",
+                "name": "Researcher",
+                "description": "",
+                "prompt": "Map the seams.",
+                "worktree": "impl-936",
+            })),
+        )
         .expect("a Worktree may be named");
         assert_eq!(read.worktree.as_deref(), Some("impl-936"));
 
@@ -2890,7 +3193,7 @@ mod tests {
                 "retry with `feature-impl-936`",
             ),
         ] {
-            let refusal = SpawnArguments::read(&arguments(value))
+            let refusal = SpawnArguments::read(CONFINED, &arguments(value))
                 .expect_err("the arguments are refused")
                 .to_string();
             assert!(refusal.contains(says), "{says:?} is said in {refusal:?}");
@@ -3025,48 +3328,146 @@ mod tests {
 
     #[test]
     fn spawn_subagents_schema_requires_what_its_description_says_it_takes() {
-        let schema = BrokerTool::SpawnSubagent.input_schema(BrokerRole::Agent);
-        let properties = schema["properties"]
-            .as_object()
-            .expect("the schema names its properties");
-        for argument in SpawnArguments::TAKES {
-            assert!(
-                properties.contains_key(argument),
-                "the schema takes {argument}"
+        for profile in PROFILES {
+            let schema = BrokerTool::SpawnSubagent.input_schema(profile);
+            let described = BrokerTool::SpawnSubagent.description(profile);
+            let properties = schema["properties"]
+                .as_object()
+                .expect("the schema names its properties");
+            let mut takes = properties.keys().map(String::as_str).collect::<Vec<_>>();
+            takes.sort_unstable();
+            let mut read = SpawnArguments::takes(profile);
+            read.sort_unstable();
+            assert_eq!(takes, read, "{profile:?} is shown what it may give");
+            for argument in read {
+                assert!(
+                    described.contains(&format!("\"{argument}\"")),
+                    "the description says what {argument} is: {described}"
+                );
+            }
+            assert_eq!(schema["additionalProperties"], json!(false));
+            assert_eq!(
+                schema["required"],
+                json!(["provider", "model", "name", "description", "prompt"]),
+                "a Worktree, a directory and an origin are the spawn's to name or leave out"
             );
             assert!(
-                SPAWN_SUBAGENT_DESCRIPTION.contains(&format!("\"{argument}\"")),
-                "the description says what {argument} is"
+                properties["worktree"]["description"]
+                    .as_str()
+                    .is_some_and(|said| said.starts_with("Optionally")),
+                "and its schema says so"
             );
+            for said in [
+                "Optionally \"worktree\"",
+                "which the Subagent then shares as it stands",
+                "which Shaman checks out there again",
+                "Left out, the Subagent works in the same directory and checkout as you",
+                "\"outcome\" is \"created\", \"reused\" or \"recovered\"",
+                "\"branch\" is null where the Worktree stands at no branch",
+                "If you meant a fresh Worktree and \"outcome\" is not \"created\", the name was \
+                 taken",
+                "where its branch is checked out elsewhere, saying where",
+            ] {
+                assert!(
+                    described.contains(said),
+                    "the description says {said:?}: {described}"
+                );
+            }
         }
-        assert_eq!(schema["additionalProperties"], json!(false));
-        assert_eq!(
-            schema["required"],
-            json!(["provider", "model", "name", "description", "prompt"]),
-            "a Worktree is the spawn's to name or leave out"
+        assert!(
+            BrokerTool::SpawnSubagent.description(CONFINED).contains(
+                "Shaman makes it now on a new branch from the commit your HEAD stands at"
+            )
+        );
+    }
+
+    /// A `directory` is an absolute path in any syntax Shaman runs on, or
+    /// one beginning with `~`, kept as written for the Server it names to
+    /// read; and an `origin` comes with one, naming one Remote.
+    #[test]
+    fn a_spawns_directory_is_absolute_and_an_origin_needs_one() {
+        let base = json!({
+            "provider": "codex",
+            "model": "runs",
+            "name": "R",
+            "description": "",
+            "prompt": "p",
+        });
+        let with = |more: Value| {
+            let mut arguments = base.clone();
+            for (key, value) in more.as_object().expect("an object") {
+                arguments[key] = value.clone();
+            }
+            options(arguments)
+        };
+        for written in [
+            "/srv/work",
+            "~",
+            "~/src/atlas",
+            r"C:\Users\ada\atlas",
+            "D:/atlas",
+            r"\\share\atlas",
+        ] {
+            let read = SpawnArguments::read(REACHING, &with(json!({ "directory": written })))
+                .expect("an absolute path is taken");
+            assert_eq!(read.directory.as_deref(), Some(written));
+            assert_eq!(read.origin, None);
+        }
+        for (more, says) in [
+            (
+                json!({ "directory": "src/atlas" }),
+                "`src/atlas` is relative",
+            ),
+            (json!({ "directory": "./atlas" }), "is relative"),
+            (json!({ "directory": "" }), "`directory` is empty"),
+            (json!({ "directory": 7 }), "`directory` must be a string"),
+            (
+                json!({ "origin": "workstation" }),
+                "needs `directory` beside `origin`",
+            ),
+            (
+                json!({ "origin": "everywhere", "directory": "/srv" }),
+                "`everywhere` names no one server",
+            ),
+        ] {
+            let refused = SpawnArguments::read(REACHING, &with(more))
+                .expect_err("refused")
+                .to_string();
+            assert!(refused.contains(says), "{says:?} is said in {refused:?}");
+        }
+        let read = SpawnArguments::read(
+            REACHING,
+            &with(json!({ "origin": " workstation ", "directory": "/srv/work" })),
+        )
+        .expect("a Remote is named with a directory there");
+        assert_eq!(read.origin.as_deref(), Some("workstation"));
+
+        let refused = |profile, more| {
+            SpawnArguments::read(profile, &with(more))
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(
+            refused(CONFINED, json!({ "directory": "/srv/work" }))
+                .contains("broker.crossWorkspaceSubagents"),
+            "a caller the Setting keeps home is told why"
         );
         assert!(
-            properties["worktree"]["description"]
-                .as_str()
-                .is_some_and(|said| said.starts_with("Optionally")),
-            "and its schema says so"
+            refused(CONFINED, json!({ "origin": "workstation" }))
+                .contains("takes no `origin` from you"),
         );
-        for said in [
-            "Optionally \"worktree\"",
-            "Shaman makes it now on a new branch from the commit your HEAD stands at",
-            "which the Subagent then shares as it stands",
-            "which Shaman checks out there again",
-            "Left out, the Subagent works in the same directory and checkout as you.",
-            "\"outcome\" is \"created\", \"reused\" or \"recovered\"",
-            "\"branch\" is null where the Worktree stands at no branch",
-            "If you meant a fresh Worktree and \"outcome\" is not \"created\", the name was taken",
-            "where its branch is checked out elsewhere, saying where",
-        ] {
-            assert!(
-                SPAWN_SUBAGENT_DESCRIPTION.contains(said),
-                "the description says {said:?}"
-            );
-        }
+        assert!(
+            refused(
+                PEERS,
+                json!({ "origin": "workstation", "directory": "/srv" })
+            )
+            .contains("spawned from another machine"),
+            "a Peer's Subagent reaches no Remote, whatever the Setting holds"
+        );
+        assert!(
+            SpawnArguments::read(PEERS, &with(json!({ "directory": "/srv/work" }))).is_ok(),
+            "though it reaches this server's directories while the Setting is on"
+        );
     }
 
     #[test]
@@ -3127,7 +3528,8 @@ mod tests {
             );
         }
         assert_eq!(
-            BrokerTool::SendToSubagent.input_schema(BrokerRole::Agent)["properties"]["delivery"]["enum"],
+            BrokerTool::SendToSubagent.input_schema(BrokerProfile::new(BrokerRole::Agent, false))["properties"]
+                ["delivery"]["enum"],
             json!(["steer", "queue"]),
             "the schema spells every delivery a call may name"
         );
@@ -3244,7 +3646,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let schema = tool.input_schema(BrokerRole::Agent);
+            let schema = tool.input_schema(CONFINED);
             for argument in takes {
                 assert!(
                     schema["properties"]
@@ -3278,7 +3680,7 @@ mod tests {
             );
         }
         assert_eq!(
-            BrokerTool::SendToSubagent.input_schema(BrokerRole::Agent)["required"],
+            BrokerTool::SendToSubagent.input_schema(CONFINED)["required"],
             json!(SendArguments::REQUIRED),
             "a send must name the Subagent and the message; its summary may be left out"
         );
@@ -3290,7 +3692,7 @@ mod tests {
         );
         assert_eq!(
             BrokerTool::WaitSubagents
-                .input_schema(BrokerRole::Agent)
+                .input_schema(CONFINED)
                 .get("required"),
             None,
             "a wait may name nothing it takes"

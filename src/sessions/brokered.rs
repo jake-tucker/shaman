@@ -39,7 +39,7 @@ use crate::protocol::{
     SessionTimestamp, Turn, TurnId, TurnStatus, Workspace,
 };
 use crate::provider::first_line;
-use crate::storage::StorageSink;
+use crate::storage::{StorageSink, WorkspaceProvenance};
 
 use super::{
     SessionRecord, SessionStore, SessionStoreState,
@@ -63,21 +63,22 @@ pub(crate) struct BrokeredSpawn {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) delegation: NormalizedText,
-    /// Where it begins, where the delegating Agent named a Worktree for it;
-    /// `None` to begin in the caller's Execution Directory, Workspace and
-    /// checkout.
+    /// Where it begins, where the delegating Agent named a directory or a
+    /// Worktree for it; `None` to begin in the caller's Execution Directory,
+    /// Workspace and checkout.
     pub(crate) location: Option<BrokeredLocation>,
 }
 
 /// Where a brokered Subagent begins when its delegating Agent named a
-/// Worktree of its Repository for it: that Worktree's root, the Workspace it
-/// groups under — the caller's own, since it is a Worktree of the caller's
-/// Repository — and the Worktree itself.
+/// directory or a Worktree for it: that directory, or that Worktree's root,
+/// the Workspace it groups under — the caller's own for a Worktree of the
+/// caller's Repository, and otherwise the one the directory lies in — and
+/// the Worktree it stands in, where it stands in one.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct BrokeredLocation {
     pub(crate) execution_directory: ExecutionDirectory,
     pub(crate) workspace: Workspace,
-    pub(crate) checkout: CheckoutAssociation,
+    pub(crate) checkout: Option<CheckoutAssociation>,
 }
 
 /// The child Session a brokered spawn opened: the Session the Broker answers
@@ -232,6 +233,29 @@ impl SessionStore {
             return Err(refusal);
         }
         let delegator = state.delegating_agent(caller);
+        // A Workspace the Subagent begins in is known from now on, as one a
+        // Session begins in is, and dressed in what is known of it.
+        let mut location = spawn.location;
+        let mut inherited = None;
+        if let Some(location) = &mut location {
+            if state.sessions[&caller].snapshot.session.workspace.id != location.workspace.id {
+                self.enter_workspace(
+                    &mut state,
+                    &location.workspace.id,
+                    Some(&location.workspace),
+                    WorkspaceProvenance::Session,
+                );
+                if self.retire_superseded(
+                    &mut state,
+                    &location.workspace,
+                    Some(&location.execution_directory.path),
+                    None,
+                ) {
+                    inherited = Some(location.workspace.id.clone());
+                }
+            }
+            state.dress_workspace(&mut location.workspace);
+        }
         let approval_posture = brokered_subagent_posture(
             state.sessions[&caller]
                 .snapshot
@@ -250,7 +274,7 @@ impl SessionStore {
                 approval_posture,
                 delegation: Some(spawn.delegation),
                 route: SubagentRoute::Brokered,
-                location: spawn.location,
+                location,
             },
         );
         if let Err(error) = state.stand_brokered_row(
@@ -272,6 +296,12 @@ impl SessionStore {
             state.reconcile_liveness(&self.storage, caller);
             state.reconcile_usage(&self.storage, caller);
             return Err(BrokeredSpawnError::Storage(error.to_string()));
+        }
+        drop(state);
+        if let Some(workspace) = inherited {
+            // What a superseded entry carried now dresses the Workspace, so
+            // every Session already grouped there wears it too.
+            self.regroup_workspace(&workspace);
         }
         Ok(SpawnedBrokeredSubagent {
             session_id: spawned.session_id,
@@ -700,6 +730,11 @@ impl SessionStoreState {
     /// Agent has no Turn working, in a Continuation begun to hold it and
     /// settled in the same commit, since that Agent's Provider never learns
     /// of it and nothing else would ever settle it (ADR 0033, 0035).
+    ///
+    /// Where the child works in another Workspace than `holder` does as the
+    /// row stands, the row names that Workspace by its presented path, and
+    /// otherwise names none: read now, so a row never comes to name a
+    /// Workspace because either Session Moved after it stood.
     fn stand_brokered_row(
         &mut self,
         storage: &StorageSink,
@@ -708,8 +743,17 @@ impl SessionStoreState {
         description: String,
         child: SessionId,
     ) -> anyhow::Result<()> {
+        let workspace = |session_id| {
+            self.sessions
+                .get(&session_id)
+                .map(|record| &record.snapshot.session.workspace)
+        };
+        let workspace_path = match (workspace(holder), workspace(child)) {
+            (Some(holders), Some(childs)) if holders.id != childs.id => Some(childs.path.clone()),
+            _ => None,
+        };
         self.stand_row(storage, holder, |turn_id| {
-            opening_brokered_subagent_row(turn_id, name, description, child)
+            opening_brokered_subagent_row(turn_id, name, description, child, workspace_path)
         })
     }
 

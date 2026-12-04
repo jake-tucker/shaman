@@ -5587,7 +5587,11 @@ impl ProviderConnector<'_> {
         // instructions, is told only a few sentences more by the Broker's MCP
         // `initialize`.
         let broker_grant = broker
-            .grant(&snapshot.session, grant_terms(runtime.as_ref()))
+            .grant(
+                &snapshot.session,
+                sessions.stands_beneath_a_peer(session_id),
+                grant_terms(runtime.as_ref()),
+            )
             .await;
         let connection = tokio::select! {
             biased;

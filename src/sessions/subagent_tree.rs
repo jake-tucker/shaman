@@ -114,6 +114,21 @@ impl TreeChannel {
 }
 
 impl SessionStore {
+    /// Whether `session_id` stands in a tree a Peer heads here: it is a
+    /// Subagent a Peer spawned on this Server, or stands beneath one (ADR
+    /// 0095). A Session not held, or whose line up is broken, stands in no
+    /// Peer's tree.
+    pub(crate) fn stands_beneath_a_peer(&self, session_id: SessionId) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state
+            .top_level_of(session_id)
+            .and_then(|top_level| state.sessions.get(&top_level))
+            .is_some_and(|record| record.snapshot.session.remote_parent.is_some())
+    }
+
     /// Subscribes to the tree `session_id` belongs to, whichever Session in it
     /// that is. `None` when no such Session is held, or its history still waits to be
     /// read. Every other Session of the tree is drawn from what was stored of

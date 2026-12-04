@@ -91,24 +91,96 @@ impl fmt::Debug for BrokerToken {
 /// handed alike.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BrokerRole {
-    /// Any Agent but a Sidekick — a Sidekick's own Subagents among them —
-    /// offered the Tools through which it reaches any Provider Shaman hosts, a
-    /// listing of its own Server's Workspaces, and a Move of its own Session
-    /// and its brokered Subagents' bounded by where it works.
+    /// Any Agent of this Server's own but a Sidekick — a Sidekick's own
+    /// Subagents among them — offered the Tools through which it reaches any
+    /// Provider Shaman hosts, a listing of Workspaces, and a Move of its own
+    /// Session and its brokered Subagents' bounded by where it works.
     Agent,
     /// The Agent of a top-level Session in the Sidekick Workspace, offered
     /// besides those the Tools that work across Shaman itself.
     Sidekick,
+    /// The Agent of a Subagent a Peer spawned on this Server, or of one
+    /// spawned beneath it here: offered an ordinary Agent's Tools, but never
+    /// a Remote, since a Pairing reaches one Server and no further (ADR
+    /// 0044, ADR 0095).
+    PeersSubagent,
 }
 
 impl BrokerRole {
     /// What `session`'s Agent is to the Broker on the Server whose Sidekick
-    /// Workspace is `sidekick`.
-    pub(crate) fn of(session: &Session, sidekick: &SidekickWorkspace) -> Self {
-        if sidekick.is_sidekicks(session) {
+    /// Workspace is `sidekick`, where `beneath_a_peer` says whether the tree
+    /// it stands in is headed by a Subagent a Peer spawned here.
+    pub(crate) fn of(
+        session: &Session,
+        sidekick: &SidekickWorkspace,
+        beneath_a_peer: bool,
+    ) -> Self {
+        if beneath_a_peer {
+            Self::PeersSubagent
+        } else if sidekick.is_sidekicks(session) {
             Self::Sidekick
         } else {
             Self::Agent
+        }
+    }
+}
+
+/// What a caller is offered on one request (ADR 0042, ADR 0095): what it is
+/// to the Broker, and how far the Subagents it spawns reach as
+/// `broker.crossWorkspaceSubagents` stands as it asks — read at every
+/// `tools/list` and every `tools/call`, so turning the Setting reaches the
+/// very next request of every Agent already started.
+///
+/// - A Sidekick reaches other Workspaces and the Remotes this Server is
+///   paired with, whatever the Setting holds.
+/// - Any other Agent of this Server's reaches both while the Setting is on,
+///   and neither while it is off.
+/// - A Subagent a Peer spawned here, and any beneath it, reaches other
+///   Workspaces of this Server as the Setting here says, and never a Remote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BrokerProfile {
+    role: BrokerRole,
+    cross_workspace_subagents: bool,
+}
+
+impl BrokerProfile {
+    /// A Sidekick's, which no Setting narrows.
+    pub(crate) const SIDEKICK: Self = Self::new(BrokerRole::Sidekick, true);
+
+    /// What an Agent that is `role` to the Broker is offered while
+    /// `broker.crossWorkspaceSubagents` holds `cross_workspace_subagents`.
+    pub(crate) const fn new(role: BrokerRole, cross_workspace_subagents: bool) -> Self {
+        Self {
+            role,
+            cross_workspace_subagents,
+        }
+    }
+
+    pub(crate) const fn role(self) -> BrokerRole {
+        self.role
+    }
+
+    pub(crate) const fn is_sidekick(self) -> bool {
+        matches!(self.role, BrokerRole::Sidekick)
+    }
+
+    /// Whether the caller reaches the Remotes this Server is paired with: is
+    /// offered `list_remotes`, and an `origin` on `list_providers`,
+    /// `list_workspaces` and `spawn_subagent`.
+    pub(crate) const fn reaches_remotes(self) -> bool {
+        match self.role {
+            BrokerRole::Sidekick => true,
+            BrokerRole::Agent => self.cross_workspace_subagents,
+            BrokerRole::PeersSubagent => false,
+        }
+    }
+
+    /// Whether the caller may name another directory of this Server's for a
+    /// Subagent to work in: is offered a `directory` on `spawn_subagent`.
+    pub(crate) const fn reaches_directories(self) -> bool {
+        match self.role {
+            BrokerRole::Sidekick => true,
+            BrokerRole::Agent | BrokerRole::PeersSubagent => self.cross_workspace_subagents,
         }
     }
 }
@@ -121,9 +193,10 @@ impl BrokerRole {
 pub struct BrokerHandoff {
     endpoint: BrokerEndpoint,
     token: BrokerToken,
-    /// What the Session's Agent is to the Broker, which the note it is told
-    /// is written for and which no harness reads otherwise.
-    role: BrokerRole,
+    /// What the Session's Agent was offered as its Provider started, which
+    /// the note it is told is written for and which no harness reads
+    /// otherwise.
+    profile: BrokerProfile,
     /// What a Sidekick begins knowing of Memories, as they stood when the
     /// token was minted, and nothing for any other Agent.
     memories: MemoryIndex,
@@ -199,7 +272,7 @@ impl BrokerHandoff {
     /// where there are any; every other Agent's is the same.
     pub fn instruction_note(&self, tool_name: impl Fn(&str) -> String) -> String {
         super::note_for(
-            self.role,
+            self.profile,
             &self.memories,
             &self.roots,
             self.own_session,
@@ -215,7 +288,7 @@ impl BrokerHandoff {
     /// conversation began; nothing for any other Agent, whose note says
     /// nothing that changes.
     pub fn refreshed_note(&self, tool_name: impl Fn(&str) -> String) -> Option<String> {
-        super::refresh_for(self.role, &self.memories, &self.roots, tool_name)
+        super::refresh_for(self.profile.role(), &self.memories, &self.roots, tool_name)
     }
 
     /// The note as the Broker's own MCP `initialize` answers it: naming each
@@ -239,7 +312,7 @@ impl BrokerHandoff {
         Self {
             endpoint: BrokerEndpoint(endpoint.to_owned()),
             token: BrokerToken::mint(),
-            role,
+            profile: BrokerProfile::new(role, true),
             memories: MemoryIndex::default(),
             roots: Vec::new(),
             own_session: OwnSession::Moves,
@@ -289,7 +362,8 @@ impl BrokerCaller {
     /// can only narrow its caller to an Agent the token's connection serves,
     /// never reach past it (ADR 0035). A native Subagent is no top-level
     /// Session, so a call narrowed to one is no Sidekick's whatever its
-    /// token's Session is.
+    /// token's Session is; one beneath a Subagent a Peer spawned here stands
+    /// in that Peer's tree as surely as its parent does.
     pub(crate) fn attributed(
         self,
         agent: Option<&ProviderSubagentId>,
@@ -308,7 +382,10 @@ impl BrokerCaller {
                 );
                 Self {
                     session_id,
-                    role: BrokerRole::Agent,
+                    role: match self.role {
+                        BrokerRole::Agent | BrokerRole::Sidekick => BrokerRole::Agent,
+                        BrokerRole::PeersSubagent => BrokerRole::PeersSubagent,
+                    },
                 }
             }
             None => self,
@@ -381,18 +458,34 @@ impl BrokerAccess {
 
     /// Mints a token naming `session` for one Provider connection, live
     /// until the returned grant is dropped, and fixes what its Agent is to the
-    /// Broker from where `session` stands as it is started — and, for a
+    /// Broker from where `session` stands as it is started — `beneath_a_peer`
+    /// saying whether the tree it stands in is headed by a Subagent a Peer
+    /// spawned here — and its note from what that Agent is offered as
+    /// `broker.crossWorkspaceSubagents` stands now — and, for a
     /// Sidekick, what it begins knowing of Memories, from what the Server
     /// keeps now. `terms` fix what the Agent is told `move_session` reaches
     /// and what the Broker's MCP `initialize` tells it. Nothing while the
     /// Broker is off, so a Provider started then is handed no endpoint at all
     /// — a Sidekick's no more than any other.
-    pub(crate) async fn grant(&self, session: &Session, terms: GrantTerms) -> Option<BrokerGrant> {
+    pub(crate) async fn grant(
+        &self,
+        session: &Session,
+        beneath_a_peer: bool,
+        terms: GrantTerms,
+    ) -> Option<BrokerGrant> {
         if !self.is_enabled() {
             return None;
         }
         let session_id = session.id;
-        let role = BrokerRole::of(session, &self.sidekick);
+        let role = BrokerRole::of(session, &self.sidekick, beneath_a_peer);
+        let profile = BrokerProfile::new(
+            role,
+            self.settings
+                .borrow()
+                .settings
+                .broker
+                .cross_workspace_subagents,
+        );
         let (memories, roots) = match role {
             BrokerRole::Sidekick => {
                 let roots = self.settings.borrow().settings.workspace.roots.clone();
@@ -401,12 +494,12 @@ impl BrokerAccess {
                     self.clone_roots.open_to_clones(roots).await,
                 )
             }
-            BrokerRole::Agent => (MemoryIndex::default(), Vec::new()),
+            BrokerRole::Agent | BrokerRole::PeersSubagent => (MemoryIndex::default(), Vec::new()),
         };
         let handoff = BrokerHandoff {
             endpoint: self.endpoint.clone(),
             token: BrokerToken::mint(),
-            role,
+            profile,
             memories,
             roots,
             own_session: terms.own_session,
@@ -609,7 +702,7 @@ mod tests {
         let session = ordinary();
         let session_id = session.id;
         let grant = access
-            .grant(&session, TERMS)
+            .grant(&session, false, TERMS)
             .await
             .expect("the Broker is on");
         let headers = presenting(&grant.handoff().token().bearer());
@@ -645,11 +738,11 @@ mod tests {
         let session = ordinary();
         let session_id = session.id;
         let first = access
-            .grant(&session, TERMS)
+            .grant(&session, false, TERMS)
             .await
             .expect("the Broker is on");
         let second = access
-            .grant(&session, TERMS)
+            .grant(&session, false, TERMS)
             .await
             .expect("the Broker is on");
         assert_ne!(first.handoff().token(), second.handoff().token());
@@ -673,12 +766,13 @@ mod tests {
     async fn only_a_grant_on_terms_asking_for_it_has_initialize_tell_the_note() {
         let access = access(true).await;
         let native = access
-            .grant(&ordinary(), TERMS)
+            .grant(&ordinary(), false, TERMS)
             .await
             .expect("the Broker is on");
         let acp = access
             .grant(
                 &ordinary(),
+                false,
                 GrantTerms {
                     own_session: OwnSession::Stays,
                     native_subagents: NativeSubagents::Unreported,
@@ -709,7 +803,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_granted_while_the_broker_is_off() {
         let access = access(false).await;
-        assert!(access.grant(&ordinary(), TERMS).await.is_none());
+        assert!(access.grant(&ordinary(), false, TERMS).await.is_none());
         let sidekick = Session::for_tests(Workspace::directory(
             access
                 .sidekick
@@ -717,12 +811,12 @@ mod tests {
                 .expect("make the Sidekick Workspace"),
         ));
         assert!(
-            access.grant(&sidekick, TERMS).await.is_none(),
+            access.grant(&sidekick, false, TERMS).await.is_none(),
             "a Sidekick's Session is handed nothing either"
         );
         access.settings.send_replace(settings(true));
         assert!(
-            access.grant(&ordinary(), TERMS).await.is_some(),
+            access.grant(&ordinary(), false, TERMS).await.is_some(),
             "turning the Broker back on reaches the very next grant"
         );
     }
@@ -731,7 +825,7 @@ mod tests {
     async fn an_unknown_or_malformed_credential_names_no_one() {
         let access = access(true).await;
         let grant = access
-            .grant(&ordinary(), TERMS)
+            .grant(&ordinary(), false, TERMS)
             .await
             .expect("the Broker is on");
         for refused in [
@@ -753,7 +847,7 @@ mod tests {
     async fn a_handoff_never_prints_its_token() {
         let access = access(true).await;
         let grant = access
-            .grant(&ordinary(), TERMS)
+            .grant(&ordinary(), false, TERMS)
             .await
             .expect("the Broker is on");
         let printed = format!("{grant:?}");
@@ -789,11 +883,53 @@ mod tests {
         );
     }
 
+    /// A Subagent a Peer spawned here, and any beneath it, is a Peer's
+    /// Subagent to the Broker wherever it works — the Sidekick Workspace's
+    /// place among them — and a native Subagent's call it carries is too.
+    #[tokio::test]
+    async fn a_session_in_a_tree_a_peer_heads_is_granted_as_a_peers_subagent() {
+        let access = access(true).await;
+        let root = access
+            .sidekick
+            .ensure()
+            .expect("make the Sidekick Workspace");
+        for session in [
+            ordinary(),
+            Session::for_tests(Workspace::directory(root.clone())),
+        ] {
+            let grant = access
+                .grant(&session, true, TERMS)
+                .await
+                .expect("the Broker is on");
+            assert_eq!(
+                access
+                    .presented_caller(&presenting(&grant.handoff().token().bearer()))
+                    .map(BrokerCaller::role),
+                Some(BrokerRole::PeersSubagent)
+            );
+        }
+    }
+
+    /// How far each profile reaches, as ADR 0042 as amended tables it.
+    #[test]
+    fn each_profile_reaches_as_its_role_and_the_setting_say() {
+        let reach = |role, setting| {
+            let profile = BrokerProfile::new(role, setting);
+            (profile.reaches_directories(), profile.reaches_remotes())
+        };
+        assert_eq!(reach(BrokerRole::Sidekick, true), (true, true));
+        assert_eq!(reach(BrokerRole::Sidekick, false), (true, true));
+        assert_eq!(reach(BrokerRole::Agent, true), (true, true));
+        assert_eq!(reach(BrokerRole::Agent, false), (false, false));
+        assert_eq!(reach(BrokerRole::PeersSubagent, true), (true, false));
+        assert_eq!(reach(BrokerRole::PeersSubagent, false), (false, false));
+    }
+
     /// What `session`'s Agent is to the Broker, as the token a grant for it
     /// mints resolves.
     async fn granted_role(access: &Access, session: &Session) -> Option<BrokerRole> {
         let grant = access
-            .grant(session, TERMS)
+            .grant(session, false, TERMS)
             .await
             .expect("the Broker is on");
         access
@@ -815,7 +951,7 @@ mod tests {
         let memories = |grant: &BrokerGrant| grant.handoff().memories.clone();
 
         let before = access
-            .grant(&sidekick, TERMS)
+            .grant(&sidekick, false, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(memories(&before), MemoryIndex::default());
@@ -834,7 +970,7 @@ mod tests {
             "a grant already minted is not told of a Memory stored since"
         );
         let after = access
-            .grant(&sidekick, TERMS)
+            .grant(&sidekick, false, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(
@@ -848,7 +984,7 @@ mod tests {
             }
         );
         let ordinary = access
-            .grant(&ordinary(), TERMS)
+            .grant(&ordinary(), false, TERMS)
             .await
             .expect("the Broker is on");
         assert_eq!(memories(&ordinary), MemoryIndex::default());

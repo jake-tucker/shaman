@@ -514,3 +514,72 @@ async fn a_brokered_subagent_of_a_brokered_subagent_derives_from_the_posture_its
         .await
         .expect("shut down server");
 }
+
+/// A brokered Subagent sent to work in another Workspace, or spawned by a
+/// Sidekick, takes its posture from its spawner through the same fixed table
+/// as any other (ADR 0036) — whatever Workspace it works in and whatever
+/// its spawner is — carrying the spawner's pin, and is never set on itself.
+#[tokio::test]
+async fn a_subagent_spawned_elsewhere_or_by_a_sidekick_derives_its_posture_from_its_spawner_alone()
+{
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let elsewhere = tempfile::tempdir().expect("create another Workspace");
+    let mut delegating = delegating(state_dir.path(), "broker-posture-cross-workspace", None).await;
+    let descriptor = delegating.descriptor.clone();
+    pin(
+        &descriptor,
+        delegating.caller,
+        claude(ClaudePermissionMode::BypassPermissions),
+    )
+    .await;
+
+    let mut arguments = researcher("codex", "gpt-5.5", json!({}));
+    arguments["directory"] = json!(super::agent_moves::canonical(elsewhere.path()));
+    let away = delegating.client.spawn_subagent(arguments).await;
+    start_child(
+        &mut delegating.hosted.codex,
+        "codex-agent",
+        codex_selection("high"),
+        codex_unrestricted(),
+        "a Subagent in another Workspace starts under its spawner's level",
+    )
+    .await;
+    assert_eq!(
+        posture_of(&descriptor, away).await,
+        applied(codex_unrestricted(), true)
+    );
+    let response = set_posture(&descriptor, away, Some(codex_asking())).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "and refuses a posture set on it"
+    );
+
+    let (sidekick, mut sidekick_client, _sidekick_provider) =
+        super::sidekick::start_sidekick(&descriptor, &mut delegating.hosted.claude).await;
+    pin(&descriptor, sidekick, claude(ClaudePermissionMode::Default)).await;
+    let delegated = sidekick_client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    start_child(
+        &mut delegating.hosted.codex,
+        "codex-agent",
+        codex_selection("high"),
+        codex_asking(),
+        "a Sidekick's Subagent starts under the Sidekick's level",
+    )
+    .await;
+    assert_eq!(
+        posture_of(&descriptor, delegated).await,
+        applied(codex_asking(), true)
+    );
+    let response = set_posture(&descriptor, delegated, None).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    delegating
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}

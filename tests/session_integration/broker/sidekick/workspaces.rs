@@ -69,6 +69,18 @@ pub(in crate::session_integration::broker) fn row(
     })
 }
 
+/// The Sidekick Workspace's row: as any other's, and saying it is the
+/// Sidekick Workspace, where no Subagent is sent to work.
+pub(in crate::session_integration::broker) fn sidekick_row(
+    workspace: &Workspace,
+    description: Value,
+    icon: Value,
+) -> Value {
+    let mut row = row(workspace, description, icon);
+    row["sidekick"] = json!(true);
+    row
+}
+
 /// A Description as a row gives it: its text, and whether it was set rather
 /// than derived.
 pub(in crate::session_integration::broker) fn description(text: &str, set: bool) -> Value {
@@ -338,7 +350,7 @@ async fn list_workspaces_names_each_workspace_once_with_its_path_description_and
                 description("Where the user keeps notes.", true),
                 json!("dev-rust"),
             ),
-            row(&sidekick_workspace, Value::Null, json!("md-robot")),
+            sidekick_row(&sidekick_workspace, Value::Null, json!("md-robot")),
         ],
         "every Workspace a Session works in is listed once, most recently worked in first, \
          the Sidekick's own among them, each with what it carries"
@@ -458,9 +470,13 @@ async fn a_workspace_known_without_a_session_is_listed_and_a_sidekick_may_descri
         ),
     ];
     unworked.sort_by(|left, right| left["path"].as_str().cmp(&right["path"].as_str()));
-    let expected = std::iter::once(row(&sidekick_workspace, Value::Null, json!("md-robot")))
-        .chain(unworked)
-        .collect::<Vec<_>>();
+    let expected = std::iter::once(sidekick_row(
+        &sidekick_workspace,
+        Value::Null,
+        json!("md-robot"),
+    ))
+    .chain(unworked)
+    .collect::<Vec<_>>();
     assert_eq!(
         list_workspaces(&mut sidekick).await,
         expected,

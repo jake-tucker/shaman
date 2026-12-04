@@ -63,7 +63,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{
-    BrokerRole, BrokerTool, BrokerTools, ToolCall, ToolRefusal,
+    BrokerProfile, BrokerTool, BrokerTools, ToolCall, ToolRefusal,
     origins::{self, Unanswered},
     takes_no_arguments, takes_only,
 };
@@ -108,7 +108,9 @@ macro_rules! list_workspaces_description {
             "; \"description\", what it is for, as {\"text\": \"...\", \"set\": \
              true} where the user or a Sidekick set it, \"set\": false where Shaman \
              derived it, or null where it has none; \"icon\", the name of its Icon \
-             in Shaman's Icon Catalog, or null; and, only where Shaman cannot read its \
+             in Shaman's Icon Catalog, or null; \"sidekick\": true, only for a \
+             server's own Sidekick Workspace, where no Subagent may be sent to work; \
+             and, only where Shaman cannot read its \
              directory now, \"unavailable\", saying why in plain words — its \
              directory gone, or it or the directory holding it unreadable, as on a \
              drive not mounted — so no work can begin there until it can be read. ",
@@ -136,9 +138,30 @@ pub(super) const LIST_WORKSPACES_DESCRIPTION: &str = list_workspaces_description
         or one that does not answer, is refused saying so.",
 );
 
-/// `list_workspaces` as any Agent but a Sidekick reads it: this server's
-/// Workspaces alone, in the rows a Sidekick's listing gives, and nothing of a
-/// Remote or of the Tools it is not offered.
+/// `list_workspaces` as any Agent but a Sidekick reaching Remotes reads it:
+/// this server's Workspaces, or a Remote's, in the rows a Sidekick's listing
+/// gives, and nothing of the Tools it is not offered.
+pub(super) const LIST_ANY_WORKSPACES_DESCRIPTION: &str = list_workspaces_description!(
+    purpose: "know where the user's other work lives, here or on their other machines, and \
+        may read it where your own tools reach or send a Subagent to work there",
+    takes: "Takes one optional argument, \"origin\": the name of a Remote, as \
+        list_remotes gives it, to list the Workspaces that Remote knows instead, or \
+        \"everywhere\" to list this server's and then each Remote's in turn.",
+    row_origin: "\"origin\", the name of the Remote that knows it, left out for one \
+        on this server; ",
+    path_used: ", which spawn_subagent takes as its \"directory\" beside the same \
+        \"origin\"",
+    then: "Shaman's own Workspace, the Sidekick Workspace, is among them. A listing \
+        \"everywhere\" lists only what each server answered with now: one with a \
+        Remote that did not answer also has \"unanswered\", a list naming each such \
+        Remote as \"origin\" with a \"reason\" saying why, and none of its \
+        Workspaces. An \"origin\" naming a Remote this server is not paired with, \
+        or one that does not answer, is refused saying so.",
+);
+
+/// `list_workspaces` as any other Agent reads it: this server's Workspaces
+/// alone, in the rows a Sidekick's listing gives, and nothing of a Remote or
+/// of the Tools it is not offered.
 pub(super) const LIST_THIS_SERVERS_WORKSPACES_DESCRIPTION: &str = list_workspaces_description!(
     purpose: "know where the user's other work lives and may read it where your own \
         tools reach",
@@ -291,56 +314,54 @@ fn clone_arguments(arguments: &Map<String, Value>) -> Result<CloneWorkspaceReque
     })
 }
 
-/// The JSON Schema of `list_workspaces`' arguments, as an Agent that is
-/// `role` to the Broker may give them: a Sidekick, the Origins to list, and
-/// any other Agent nothing.
-pub(super) fn list_workspaces_schema(role: BrokerRole) -> Value {
-    match role {
-        BrokerRole::Sidekick => json!({
+/// The JSON Schema of `list_workspaces`' arguments, as a caller offered
+/// what `profile` offers may give them: one reaching Remotes, the Origins to
+/// list, and any other nothing.
+pub(super) fn list_workspaces_schema(profile: BrokerProfile) -> Value {
+    if BrokerTool::ListWorkspaces.takes_origin_from(profile) {
+        json!({
             "type": "object",
             "properties": {
                 "origin": origins::origins_property("Workspaces"),
             },
             "additionalProperties": false,
-        }),
-        BrokerRole::Agent => json!({
+        })
+    } else {
+        json!({
             "type": "object",
             "properties": {},
             "additionalProperties": false,
-        }),
+        })
     }
 }
 
-/// The Servers a call of `list_workspaces` by an Agent that is `role` to the
-/// Broker lists: for a Sidekick, those its `origin` names; for any other
-/// Agent, which is told of no Remote, this server alone — an `origin` it
-/// gives, whatever it names, refused saying so and to call again without
-/// one. A Sidekick's native Codex Subagent is shown the Sidekick's schema,
-/// `origin` and all, since Codex names the calling thread on a call but not
-/// on `tools/list` (`docs/validation/0408-subagent-mcp-attribution.md`), so
-/// the refusal says the `origin` is refused to it, not to every caller.
+/// The Servers a call of `list_workspaces` by a caller offered what
+/// `profile` offers lists: for one reaching Remotes, those its `origin`
+/// names; for any other, which is told of no Remote, this server alone — an
+/// `origin` it gives, whatever it names, refused saying so and to call again
+/// without one. A Sidekick's native Codex Subagent is shown the Sidekick's
+/// schema, `origin` and all, since Codex names the calling thread on a call
+/// but not on `tools/list`
+/// (`docs/validation/0408-subagent-mcp-attribution.md`), so the refusal says
+/// the `origin` is refused to it, not to every caller.
 fn listed_origins(
-    role: BrokerRole,
+    profile: BrokerProfile,
     arguments: &Map<String, Value>,
 ) -> Result<Origins, ToolRefusal> {
     let tool = BrokerTool::ListWorkspaces;
-    match role {
-        BrokerRole::Sidekick => {
-            takes_only(tool, arguments, &LIST_TAKES)?;
-            origins::origins(tool, arguments)
-        }
-        BrokerRole::Agent => {
-            if arguments.contains_key("origin") {
-                return Err(ToolRefusal::new(format!(
-                    "{} answers you with this Shaman server's Workspaces alone, so it takes no \
-                     `origin` from you; call it again without `origin`.",
-                    tool.name()
-                )));
-            }
-            takes_no_arguments(tool, arguments)?;
-            Ok(Origins::One(Outlook::Local))
-        }
+    if tool.takes_origin_from(profile) {
+        takes_only(tool, arguments, &LIST_TAKES)?;
+        return origins::origins(tool, arguments);
     }
+    if arguments.contains_key("origin") {
+        return Err(ToolRefusal::new(format!(
+            "{} answers you with this Shaman server's Workspaces alone, so it takes no `origin` \
+             from you; call it again without `origin`.",
+            tool.name()
+        )));
+    }
+    takes_no_arguments(tool, arguments)?;
+    Ok(Origins::One(Outlook::Local))
 }
 
 /// The JSON Schema of `set_workspace_description`'s arguments.
@@ -444,6 +465,10 @@ struct ListedWorkspace {
     /// The Icon Catalog's name for its Icon, never the glyph: a name is what
     /// an Agent can read.
     icon: Option<String>,
+    /// Whether it is its Server's own Sidekick Workspace, said only of that
+    /// one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sidekick: bool,
     /// Why it cannot be opened now, where its Server could not read its
     /// directory as it listed it, and nothing for one that can be.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -469,9 +494,11 @@ fn listed_workspace(
     origin: &Outlook,
     paths: &WorkspacePaths,
     workspace: Workspace,
+    sidekick: bool,
 ) -> ListedWorkspace {
     ListedWorkspace {
         origin: origins::row_origin(origin.clone()),
+        sidekick,
         name: paths.workspace_name(&workspace),
         path: workspace.path.to_string_lossy().into_owned(),
         workspace_id: workspace.id,
@@ -572,7 +599,7 @@ impl BrokerTools {
     /// call ranges over, this server's alone unless a Sidekick's call names
     /// others, as a row.
     pub(super) async fn list_workspaces(&self, call: &ToolCall) -> Result<Value, ToolRefusal> {
-        let origins = listed_origins(call.caller.role(), &call.arguments)?;
+        let origins = listed_origins(call.profile, &call.arguments)?;
         let gathered = self
             .operations
             .workspaces_in(&origins)
@@ -580,18 +607,33 @@ impl BrokerTools {
             .map_err(|refusal| {
                 origins::origin_refusal(refusal, "Its Workspaces were not listed.")
             })?;
+        // A listing names each Workspace by the directory an Agent acts on,
+        // the Sidekick Workspace's among them, so which is the Sidekick
+        // Workspace is this server's store's to say of its own, and each
+        // Remote's own paths' of its — read beside its listing, and said of
+        // none where they cannot be.
+        let mut sidekicks = Vec::with_capacity(gathered.answered.len());
+        for (origin, _) in &gathered.answered {
+            sidekicks.push(match origin {
+                Outlook::Local => None,
+                Outlook::Remote(name) => self.operations.remote_workspace_paths(name).await,
+            });
+        }
+        let mut workspaces = Vec::new();
+        for ((origin, listing), sidekick_paths) in gathered.answered.into_iter().zip(sidekicks) {
+            let paths = listing.workspace_paths;
+            for workspace in listing.workspaces {
+                let sidekick = match &origin {
+                    Outlook::Local => self.sessions.is_sidekick_workspace(&workspace.id),
+                    Outlook::Remote(_) => sidekick_paths
+                        .as_ref()
+                        .is_some_and(|there| there.is_sidekick_workspace(&workspace.path)),
+                };
+                workspaces.push(listed_workspace(&origin, &paths, workspace, sidekick));
+            }
+        }
         let listing = WorkspaceListing {
-            workspaces: gathered
-                .answered
-                .into_iter()
-                .flat_map(|(origin, listing)| {
-                    let paths = listing.workspace_paths;
-                    listing
-                        .workspaces
-                        .into_iter()
-                        .map(move |workspace| listed_workspace(&origin, &paths, workspace))
-                })
-                .collect(),
+            workspaces,
             unanswered: gathered
                 .unanswered
                 .into_iter()
@@ -672,7 +714,7 @@ impl BrokerTools {
             }
         };
         Ok(
-            serde_json::to_value(listed_workspace(&origin, &paths, workspace))
+            serde_json::to_value(listed_workspace(&origin, &paths, workspace, false))
                 .expect("a row of Workspaces always serializes"),
         )
     }
@@ -745,6 +787,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::broker::BrokerRole;
     use crate::protocol::{
         MAX_WORKSPACE_DESCRIPTION_CHARS, Repository, RepositoryId, RepositoryLocation,
         SourceControlAvailability, SourceControlCapabilities,
@@ -846,8 +889,13 @@ mod tests {
         });
         let here = WorkspacePaths::default();
         assert_eq!(
-            serde_json::to_value(listed_workspace(&Outlook::Local, &here, atlas.clone()))
-                .expect("a row serializes"),
+            serde_json::to_value(listed_workspace(
+                &Outlook::Local,
+                &here,
+                atlas.clone(),
+                false
+            ))
+            .expect("a row serializes"),
             json!({
                 "workspace_id": atlas.id,
                 "name": "atlas",
@@ -870,7 +918,7 @@ mod tests {
             ..metadata
         };
         assert_eq!(
-            listed_workspace(&Outlook::Local, &here, unknown_main).name,
+            listed_workspace(&Outlook::Local, &here, unknown_main, false).name,
             "atlas.git (main checkout unknown)"
         );
     }
@@ -887,6 +935,7 @@ mod tests {
             &Outlook::Remote("workstation".to_owned()),
             &windows,
             atlas,
+            false,
         ))
         .expect("a row serializes");
         assert_eq!(row["origin"], json!("workstation"));
@@ -948,36 +997,58 @@ mod tests {
         takes.sort_unstable();
         assert_eq!(properties, takes);
         assert_eq!(schema["required"], json!(DescribeArguments::REQUIRED));
-        assert_eq!(
-            list_workspaces_schema(BrokerRole::Sidekick)["properties"]
-                .as_object()
-                .map(|properties| properties.keys().cloned().collect::<Vec<_>>()),
-            Some(LIST_TAKES.map(str::to_owned).to_vec()),
-            "a Sidekick's list_workspaces takes only the Origins to list"
-        );
-        assert_eq!(
-            list_workspaces_schema(BrokerRole::Agent),
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-            "any other Agent's takes nothing"
-        );
+        for reaching in [REACHING, BrokerProfile::SIDEKICK] {
+            assert_eq!(
+                list_workspaces_schema(reaching)["properties"]
+                    .as_object()
+                    .map(|properties| properties.keys().cloned().collect::<Vec<_>>()),
+                Some(LIST_TAKES.map(str::to_owned).to_vec()),
+                "a caller reaching Remotes takes only the Origins to list"
+            );
+        }
+        for confined in [CONFINED, PEERS] {
+            assert_eq!(
+                list_workspaces_schema(confined),
+                json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+                "any other caller's takes nothing"
+            );
+        }
     }
 
-    fn listed(role: BrokerRole, arguments: Value) -> Result<Origins, ToolRefusal> {
+    /// An ordinary Agent while `broker.crossWorkspaceSubagents` is on.
+    const REACHING: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, true);
+    /// An ordinary Agent while it is off.
+    const CONFINED: BrokerProfile = BrokerProfile::new(BrokerRole::Agent, false);
+    /// A Subagent a Peer spawned here, whatever the Setting holds.
+    const PEERS: BrokerProfile = BrokerProfile::new(BrokerRole::PeersSubagent, true);
+
+    fn listed(profile: BrokerProfile, arguments: Value) -> Result<Origins, ToolRefusal> {
         let Value::Object(arguments) = arguments else {
             panic!("arguments are an object");
         };
-        listed_origins(role, &arguments)
+        listed_origins(profile, &arguments)
     }
 
-    /// An Agent other than a Sidekick is told of no Remote, so its listing is
-    /// this server's alone: an `origin` it gives — `everywhere` among them,
-    /// and one naming this server — is refused saying so, and any other
-    /// argument as a Tool taking none refuses it. A Sidekick's listing reaches
-    /// where its `origin` says, as it always has.
+    /// A caller told of no Remote — an ordinary Agent while
+    /// `broker.crossWorkspaceSubagents` is off, or a Subagent a Peer spawned
+    /// here — lists this server's Workspaces alone: an `origin` it gives —
+    /// `everywhere` among them, and one naming this server — is refused
+    /// saying so, and any other argument as a Tool taking none refuses it. A
+    /// Sidekick's listing, and an ordinary Agent's while the Setting is on,
+    /// reaches where its `origin` says.
     #[test]
-    fn an_agents_listing_is_this_servers_alone_and_a_sidekicks_reaches_where_its_origin_says() {
+    fn a_listing_reaches_where_its_origin_says_only_for_a_caller_reaching_remotes() {
         let here = Ok(Origins::One(Outlook::Local));
-        assert_eq!(listed(BrokerRole::Agent, json!({})), here);
+        for confined in [CONFINED, PEERS] {
+            refused_any_origin(confined, &here);
+        }
+        for reaching in [BrokerProfile::SIDEKICK, REACHING] {
+            reaches_its_origin(reaching, &here);
+        }
+    }
+
+    fn refused_any_origin(profile: BrokerProfile, here: &Result<Origins, ToolRefusal>) {
+        assert_eq!(&listed(profile, json!({})), here);
         for origin in [
             json!("everywhere"),
             json!("Everywhere"),
@@ -987,7 +1058,7 @@ mod tests {
             json!(7),
         ] {
             assert_eq!(
-                listed(BrokerRole::Agent, json!({ "origin": origin })),
+                listed(profile, json!({ "origin": origin })),
                 Err(ToolRefusal::new(
                     "list_workspaces answers you with this Shaman server's Workspaces alone, so it \
                      takes no `origin` from you; call it again without `origin`."
@@ -996,23 +1067,25 @@ mod tests {
             );
         }
         assert_eq!(
-            listed(BrokerRole::Agent, json!({ "limit": 5 })),
+            listed(profile, json!({ "limit": 5 })),
             Err(ToolRefusal::new(
                 "list_workspaces takes no arguments; call it again without limit."
             ))
         );
+    }
 
-        assert_eq!(listed(BrokerRole::Sidekick, json!({})), here);
+    fn reaches_its_origin(profile: BrokerProfile, here: &Result<Origins, ToolRefusal>) {
+        assert_eq!(&listed(profile, json!({})), here);
         assert_eq!(
-            listed(BrokerRole::Sidekick, json!({ "origin": "everywhere" })),
+            listed(profile, json!({ "origin": "everywhere" })),
             Ok(Origins::Everywhere)
         );
         assert_eq!(
-            listed(BrokerRole::Sidekick, json!({ "origin": "workstation" })),
+            listed(profile, json!({ "origin": "workstation" })),
             Ok(Origins::One(Outlook::Remote("workstation".to_owned())))
         );
         assert_eq!(
-            listed(BrokerRole::Sidekick, json!({ "limit": 5 })),
+            listed(profile, json!({ "limit": 5 })),
             Err(ToolRefusal::new(
                 "list_workspaces takes no argument `limit`; it takes `origin`."
             ))

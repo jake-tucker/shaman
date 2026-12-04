@@ -33,8 +33,25 @@ mod reports;
 mod settings;
 pub(super) mod workspaces;
 
-/// The Tools every Agent is offered, in the Broker's order.
-pub(super) const ORDINARY_TOOLS: [&str; 8] = [
+/// The Tools every Agent is offered while `broker.crossWorkspaceSubagents`
+/// is on, as it is unless the user turns it off: those reaching any Provider,
+/// and `list_remotes`, in the Broker's order.
+pub(super) const ORDINARY_TOOLS: [&str; 9] = [
+    "list_providers",
+    "spawn_subagent",
+    "read_subagent",
+    "send_to_subagent",
+    "wait_subagents",
+    "stop_subagent",
+    "list_workspaces",
+    "list_remotes",
+    "move_session",
+];
+
+/// The Tools any Agent but a Sidekick is offered while
+/// `broker.crossWorkspaceSubagents` is off, and a Subagent a Peer spawned
+/// whatever it holds: no `list_remotes`.
+pub(super) const CONFINED_TOOLS: [&str; 8] = [
     "list_providers",
     "spawn_subagent",
     "read_subagent",
@@ -54,6 +71,7 @@ pub(super) const SIDEKICK_TOOLS: [&str; 26] = [
     "wait_subagents",
     "stop_subagent",
     "list_workspaces",
+    "list_remotes",
     "move_session",
     "list_sessions",
     "read_session",
@@ -64,7 +82,6 @@ pub(super) const SIDEKICK_TOOLS: [&str; 26] = [
     "answer_questionnaire",
     "set_workspace_description",
     "clone_workspace",
-    "list_remotes",
     "list_settings",
     "describe_setting",
     "set_setting",
