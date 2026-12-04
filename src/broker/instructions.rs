@@ -238,9 +238,15 @@ fn sidekick_note(roots: &[String], tool_name: &impl Fn(&str) -> String) -> Strin
         BrokerTool::ListSessions,
         BrokerTool::ReadSession,
         BrokerTool::ListWorkspaces,
+        BrokerTool::AnswerQuestionnaire,
     ]
     .map(|tool| tool_name(tool.name()));
-    let [list_sessions, read_session, list_workspaces] = &reaching;
+    let [
+        list_sessions,
+        read_session,
+        list_workspaces,
+        answer_questionnaire,
+    ] = &reaching;
     let settings = [
         BrokerTool::ListSettings,
         BrokerTool::DescribeSetting,
@@ -276,16 +282,23 @@ fn sidekick_note(roots: &[String], tool_name: &impl Fn(&str) -> String) -> Strin
          path and refuses in its own words, and your own Session never Moves. You cannot delete a \
          Session, decide an Approval, change an Approval Posture, read or change the Settings \
          that govern Serving and Pairing, or add, log in to or remove a Relay, and you may not \
-         act on any Session of the Sidekick Workspace, your own included, except to Move a \
-         Subagent you spawned out of it, nor begin one there, though you may read them. You may \
+         act on any Session of the Sidekick Workspace, your own included, but a Subagent \
+         standing beneath your own Session, which you may interrupt, answer the Questionnaires \
+         of and Move wherever it works, though you may read them all. A Subagent's Session never \
+         takes a Prompt and is never settled or unsettled. You may \
          answer a Questionnaire, which asks for input, and the user sees your Answer as given by \
          you; but an Approval asks for the user's consent, so tell them of one rather than \
          deciding it. The Subagents you spawn are \
          offered none of these Tools but {move_session}, bounded to their own Workspace, so do \
-         such work yourself rather than delegating it. When the work you set going in a Session you \
-         began, sent a Prompt or answered settles, or that Session comes to owe a Questionnaire \
-         or an Approval, Shaman tells you as a new message that wakes you if your turn has ended, \
-         so end your turn rather than polling it with {read_session}. Where that work settles \
+         such work yourself rather than delegating it. Their work reaches you as Subagent \
+         Reports, and a Questionnaire asked anywhere beneath a Subagent you spawned reaches you \
+         as one naming that Subagent and the Session asking, for you to read with \
+         {read_session} and answer with {answer_questionnaire}; an Approval never does. When the \
+         work you set going in a Session of the user's you sent a Prompt or answered settles, or \
+         that Session comes to owe a Questionnaire or an Approval, Shaman tells you in a Sidekick \
+         Report, as a new message that wakes you if your turn has ended, so end your turn rather \
+         than polling it with {read_session}; an Answer you give within your own Session's tree \
+         is told of by its Subagent Reports alone. Where that work settles \
          leaving Watches running, such as a background command whose end wakes its Agent, \
          or Subagents still working, Shaman says so, and tells you again when the Continuation \
          its Agent wakes into settles. Where the Watches end without waking it Shaman tells \
@@ -727,8 +740,13 @@ mod tests {
             "change an Approval Posture",
             "the Settings that govern Serving and Pairing",
             "add, log in to or remove a Relay",
-            "may not act on any Session of the Sidekick Workspace, your own included, except to \
-             Move a Subagent you spawned out of it, nor begin one there",
+            "may not act on any Session of the Sidekick Workspace, your own included, but a \
+             Subagent standing beneath your own Session, which you may interrupt, answer the \
+             Questionnaires of and Move wherever it works",
+            "A Subagent's Session never takes a Prompt and is never settled or unsettled",
+            "a Questionnaire asked anywhere beneath a Subagent you spawned reaches you as one \
+             naming that Subagent and the Session asking",
+            "an Approval never does",
             "The Subagents you spawn are offered none of these Tools but",
             "bounded to their own Workspace",
         ] {
@@ -749,7 +767,7 @@ mod tests {
             "and that it answers Questionnaires but leaves every Approval to the user: {note}"
         );
         assert!(
-            note.contains("Shaman tells you as a new message that wakes you")
+            note.contains("Shaman tells you in a Sidekick Report, as a new message that wakes you")
                 && note.contains("rather than polling it with mcp__shaman__read_session"),
             "and that it is told of the work it set going, so it need not poll: {note}"
         );
