@@ -3676,11 +3676,7 @@ mod tests {
                         problem
                             .remediation()
                             .unwrap()
-                            .starts_with("Add this user to the tss group")
-                            && problem
-                                .remediation()
-                                .unwrap()
-                                .contains("sudo usermod -aG tss \"$USER\""),
+                            .starts_with("Run `sudo usermod -aG tss \"$USER\"`"),
                         "{}",
                         problem.remediation().unwrap()
                     );

@@ -25,6 +25,9 @@ mod signer;
 // So is a TPM's, over a stand-in for CNG.
 #[cfg(any(windows, test))]
 mod windows;
+// And a Linux TPM's, over a stand-in for the TPM.
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 
 #[cfg(test)]
 pub(crate) use signer::{HandleFailure, HardwareSigner, SigningHandle};
@@ -55,7 +58,7 @@ pub(crate) trait HardwareKeyStore: Send + Sync {
 
 /// Whether hardware could make or open a key now.
 #[cfg_attr(
-    not(any(test, target_os = "macos", windows)),
+    not(any(test, target_os = "macos", windows, target_os = "linux")),
     expect(
         dead_code,
         reason = "no platform's hardware is kept in until its backend is"
@@ -97,7 +100,7 @@ pub(crate) enum HardwareKeyRef {
 
 impl HardwareKeyRef {
     /// Whether the hardware it names is of the platform this Server runs on.
-    #[cfg(any(test, not(any(target_os = "macos", windows))))]
+    #[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
     pub(crate) fn native_here(&self) -> bool {
         match self {
             Self::MacosSecureEnclave { .. } => cfg!(target_os = "macos"),
@@ -232,7 +235,7 @@ impl HardwareCause {
             Self::NoHardware(_) => NO_HARDWARE_HINT,
             Self::TpmBusy => "Try again shortly.",
             Self::LinuxTpmPermissionDenied => {
-                "Add this user to the tss group with `sudo usermod -aG tss \"$USER\"`, log in \
+                "Run `sudo usermod -aG tss \"$USER\"` to add this user to the tss group, log in \
                  again, and try again. Where /dev/tpmrm0 is 0600 root:root, a udev rule must also \
                  give the tss group access to it."
             }
@@ -368,15 +371,17 @@ impl fmt::Display for HardwareError {
 impl std::error::Error for HardwareError {}
 
 /// The hardware of the platform this Server runs on: the Secure Enclave on
-/// macOS, and the TPM 2.0 on Windows. No other platform's is kept in yet,
-/// so there it counts as unavailable, a key its marker names there
+/// macOS, and the TPM 2.0 on Windows and Linux. No other platform's is kept
+/// in, so there it counts as unavailable, a key its marker names there
 /// included.
 pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn HardwareKeyStore> {
     #[cfg(target_os = "macos")]
     return macos::platform_secure_enclave(signing);
     #[cfg(windows)]
     return windows::platform_windows_tpm(signing);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return linux::platform_linux_tpm(signing);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = signing;
         Arc::new(NoHardwareKeyStore)
@@ -385,10 +390,10 @@ pub(crate) fn platform_hardware_key_store(signing: HardwareSigning) -> Arc<dyn H
 
 /// Hardware a Server does not use: none is available, and a key its marker
 /// names in another platform's hardware is refused for good.
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 pub(crate) struct NoHardwareKeyStore;
 
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 impl NoHardwareKeyStore {
     /// Why `key_ref` cannot be reached.
     fn unreachable(key_ref: &HardwareKeyRef) -> HardwareError {
@@ -400,7 +405,7 @@ impl NoHardwareKeyStore {
     }
 }
 
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+#[cfg(any(test, not(any(target_os = "macos", windows, target_os = "linux"))))]
 impl HardwareKeyStore for NoHardwareKeyStore {
     fn backend_name(&self) -> &'static str {
         platform_hardware()
@@ -1026,9 +1031,7 @@ mod tests {
         assert!(
             HardwareCause::LinuxTpmPermissionDenied
                 .remediation()
-                .starts_with(
-                    "Add this user to the tss group with `sudo usermod -aG tss \"$USER\"`"
-                )
+                .starts_with("Run `sudo usermod -aG tss \"$USER\"`")
         );
         assert!(
             HardwareCause::MacosKeychainLocked

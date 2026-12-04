@@ -12,11 +12,6 @@
 //! after a timeout well inside the handshake's own, and, on a runtime with
 //! workers to spare, hands its worker's other tasks to another while it
 //! waits.
-#![cfg_attr(
-    not(any(test, target_os = "macos", windows)),
-    expect(dead_code, reason = "no Linux TPM is kept in until its backend is")
-)]
-
 use std::{
     sync::{
         Arc,
@@ -46,7 +41,7 @@ pub(crate) const BUSY_RETRY_BACKOFF: Duration = Duration::from_millis(20);
 const QUEUED_SIGNATURES: usize = 16;
 /// How many times a signature is asked of a chip answering that it is busy
 /// before the signature fails.
-const BUSY_ATTEMPTS: usize = 3;
+pub(super) const BUSY_ATTEMPTS: usize = 3;
 
 /// How a hardware-backed key signs: how long a signature may take, and how
 /// long a busy chip is left before it is asked again.
