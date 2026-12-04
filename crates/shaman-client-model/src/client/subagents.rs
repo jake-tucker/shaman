@@ -202,8 +202,18 @@ impl ClientModel {
             .tree_for(open)
             .and_then(|tree| tree.subagent_entry(open));
 
+        // Named as its tree names it, else as the Peer's Delegation named a
+        // peer-owned one, which its own Session keeps.
         let name = entry
             .map(|e| e.name.trim())
+            .or_else(|| {
+                snapshot
+                    .session
+                    .remote_parent
+                    .as_ref()
+                    .and_then(|parent| parent.subagent_name.as_deref())
+                    .map(str::trim)
+            })
             .filter(|n| !n.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| "Subagent".to_owned());
@@ -1085,6 +1095,10 @@ mod tests {
             .subagent_bar()
             .expect("a peer-owned Subagent's bar stands in the composer's place");
         assert_eq!(bar.parent, None, "no Back: no parent this Client reaches");
+        assert_eq!(
+            bar.name, "researcher",
+            "named as the Peer's Delegation named it, with no tree entry to name it"
+        );
         assert!(
             bar.can_stop,
             "working, it stops: a Peer's Subagent is brokered, whatever its Provider"

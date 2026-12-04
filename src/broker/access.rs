@@ -954,6 +954,7 @@ mod tests {
             parent_session_id: crate::protocol::SessionId::new(),
             root_session_id: crate::protocol::SessionId::new(),
             delegator_name: None,
+            subagent_name: None,
             ancestor_depth: 1,
             origin_max_depth: 4,
             origin_max_concurrent: 10,

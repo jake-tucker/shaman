@@ -501,7 +501,11 @@ mod band_and_bar {
         in_order(&rt, &["band-from-peer", "band-title", "band-workspace"]);
 
         assert!(find(&rt, SUBAGENT_BAR_KEY).is_some());
-        assert_eq!(text_of(&rt, SUBAGENT_BAR_NAME_KEY), "Subagent");
+        assert_eq!(
+            text_of(&rt, SUBAGENT_BAR_NAME_KEY),
+            "Scout",
+            "named as the Peer's Delegation named it"
+        );
         assert!(text_of(&rt, SUBAGENT_BAR_STANDING_KEY).starts_with("Working"));
         assert!(find(&rt, SUBAGENT_BAR_STOP_KEY).is_some());
         assert!(find(&rt, SUBAGENT_BAR_BACK_KEY).is_none(), "no Back");

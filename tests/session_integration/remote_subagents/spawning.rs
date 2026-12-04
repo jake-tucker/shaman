@@ -42,6 +42,11 @@ async fn a_peer_spawns_a_subagent_that_lives_here_as_its_own_listed_nowhere() {
     assert_eq!(remote_parent.peer_fingerprint, paired.peer_fingerprint);
     assert_eq!(remote_parent.parent_session_id, parent);
     assert_eq!(remote_parent.root_session_id, root);
+    assert_eq!(
+        remote_parent.subagent_name.as_deref(),
+        Some("researcher"),
+        "the Subagent keeps the name the Peer's Delegation gave it"
+    );
     assert_eq!(snapshot.session.parent, None, "no Session here spawned it");
     assert!(snapshot.session.is_subagent());
     assert_eq!(snapshot.turns[0].id, answer.turn_id);

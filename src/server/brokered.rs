@@ -247,6 +247,7 @@ pub(super) async fn spawn_brokered_subagent(
                     parent_session_id: spawn.parent_session_id,
                     root_session_id: spawn.root_session_id,
                     delegator_name: spawn.delegator_name.clone(),
+                    subagent_name: None,
                     ancestor_depth: spawn.ancestor_depth,
                     origin_max_depth: spawn.origin_max_depth,
                     origin_max_concurrent: spawn.origin_max_concurrent,

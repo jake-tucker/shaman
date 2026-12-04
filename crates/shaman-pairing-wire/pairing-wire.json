@@ -7307,6 +7307,12 @@
             "null"
           ]
         },
+        "subagent_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "ancestor_depth": {
           "type": "integer",
           "format": "uint32",

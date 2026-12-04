@@ -485,6 +485,7 @@ pub(crate) fn remote_parent(
         parent_session_id: parent,
         root_session_id: parent,
         delegator_name: None,
+        subagent_name: Some("researcher".to_owned()),
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,

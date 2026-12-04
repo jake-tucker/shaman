@@ -1924,6 +1924,7 @@ async fn a_peers_subagent_and_everything_beneath_it_stand_in_the_peers_tree() {
         parent_session_id: SessionId::new(),
         root_session_id: SessionId::new(),
         delegator_name: None,
+        subagent_name: None,
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,

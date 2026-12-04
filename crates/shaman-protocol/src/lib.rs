@@ -5910,6 +5910,11 @@ pub struct RemoteParent {
     /// The name of the Agent that delegated, where the Peer gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegator_name: Option<String>,
+    /// The name the Peer's Delegation gave the Subagent itself — which kind
+    /// of agent it is, as its row on the Peer names it — where it gave one:
+    /// what names the Subagent where it is opened apart from that row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_name: Option<String>,
     /// How many Sessions stand above the Subagent in its tree on the Peer.
     pub ancestor_depth: u32,
     /// The deepest tree the Peer allows.

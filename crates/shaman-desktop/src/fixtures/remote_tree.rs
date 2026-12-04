@@ -292,6 +292,7 @@ pub(crate) fn remote_parent(peer_name: &str, parent: SessionId) -> shaman_protoc
         parent_session_id: parent,
         root_session_id: parent,
         delegator_name: None,
+        subagent_name: Some("Scout".to_owned()),
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,

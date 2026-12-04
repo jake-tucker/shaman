@@ -282,7 +282,10 @@ impl SessionStore {
         if let Some(cap) = state.peer_spawn_cap(&spawn.remote_parent, &settings.broker) {
             return Err(PeerSpawnRefusal::Capped(cap));
         }
-        let remote_parent = spawn.remote_parent;
+        let mut remote_parent = spawn.remote_parent;
+        // It keeps the name the Peer's Delegation gave it, which names it where it is opened apart from its row there.
+        remote_parent.subagent_name =
+            Some(spawn.name.trim().to_owned()).filter(|name| !name.is_empty());
         state
             .note_peer_delegator(
                 remote_parent.parent_session_id,

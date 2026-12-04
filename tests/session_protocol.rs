@@ -1631,6 +1631,7 @@ fn a_remote_subagent_names_its_remote_parent_and_its_row_names_its_remote() {
         parent_session_id: parent,
         root_session_id: parent,
         delegator_name: None,
+        subagent_name: None,
         ancestor_depth: 1,
         origin_max_depth: 4,
         origin_max_concurrent: 10,
