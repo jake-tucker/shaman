@@ -6,33 +6,31 @@
 
 use rune::{El, row, text};
 use rune_kit::Kit;
-use shaman_client_model::subagent_place::{self, Separator};
+use shaman_client_model::pairings::Reach;
+use shaman_client_model::subagent_place::{Separator, entry_place};
 use shaman_client_model::subagent_tree::EntryLocation;
-use shaman_protocol::Outlook;
 
 use crate::icons;
 use crate::window::Window;
 
-/// What stands between a Remote's name and its Workspace's in a drawn place.
-const MIDDOT: &str = "·";
+/// A place as the window draws it, and what a screen reader is told of it.
+pub(crate) struct DrawnPlace {
+    pub(crate) line: El,
+    pub(crate) spoken: String,
+}
 
-/// `location`, a Session's place on the Server `lives_on` names, where this Client reaches it, drawn under `key`: its
-/// Remote, where it names one, keyed `{key}-remote`, then its Workspace, keyed `{key}-workspace`, each beside its
-/// Icon. Answers the drawn place and what a screen reader is told of it, or nothing where it names nothing.
+/// `location`, the place of a Session that lives where `reach` says, drawn under `key`: its Remote, where it names
+/// one, keyed `{key}-remote`, then its Workspace, keyed `{key}-workspace`, each beside its Icon, named as the shared
+/// model names a place. Nothing where it names nothing.
 pub(crate) fn drawn(
     window: &Window,
     key: String,
     location: &EntryLocation,
-    lives_on: Option<&Outlook>,
+    reach: &Reach,
     kit: &Kit,
-) -> Option<(El, String)> {
+) -> Option<DrawnPlace> {
     let c = &kit.c;
-    let place = subagent_place::place(
-        window.model.checkouts_and_paths(),
-        location.remote.clone(),
-        lives_on,
-        &location.workspace_path,
-    );
+    let place = entry_place(window.model.checkouts_and_paths(), location, reach);
     if place.is_empty() {
         return None;
     }
@@ -40,10 +38,9 @@ pub(crate) fn drawn(
     if let Some(remote) = &place.remote {
         // A Remote this Client holds a Pairing with is drawn beside the Icon the user chose for it, any other beside
         // the plain monitor.
-        let glyph = match lives_on {
-            Some(Outlook::Remote(ours)) => crate::sessions::remote_icon(window, ours),
-            Some(Outlook::Local) | None => shaman_icons::MONITOR,
-        };
+        let glyph = reach.paired_remote().map_or(shaman_icons::MONITOR, |ours| {
+            crate::sessions::remote_icon(window, ours)
+        });
         line = line.child(icons::glyph(glyph, 11.0, c.icon_faint)).child(
             text(remote.clone())
                 .key(format!("{key}-remote"))
@@ -54,7 +51,7 @@ pub(crate) fn drawn(
         );
         if !place.workspace.is_empty() {
             line = line.child(
-                text(MIDDOT)
+                text(Separator::Middot.glyph())
                     .font(kit.ty.small)
                     .color(c.text_faint)
                     .a11y_hidden(),
@@ -76,5 +73,8 @@ pub(crate) fn drawn(
                 .min_w(0.0),
         );
     }
-    Some((line, place.joined(Separator::Middot)))
+    Some(DrawnPlace {
+        line,
+        spoken: place.joined(Separator::Middot),
+    })
 }

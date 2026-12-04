@@ -21,7 +21,8 @@ use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
-use shaman_client_model::subagent_picker::SubagentPickerRowKind;
+use shaman_client_model::subagent_picker::{SubagentPickerRowKind, queued_words};
+use shaman_client_model::subagent_place::entry_place;
 use shaman_client_model::working::{WorkingState, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -6317,7 +6318,7 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
                 model,
                 waiting,
                 location,
-                not_paired,
+                reach,
                 ..
             } = row.kind;
             let model = model
@@ -6328,20 +6329,20 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
                     format!(" · {}", named.unwrap_or(model))
                 })
                 .unwrap_or_default();
-            let place = match (not_paired, location) {
-                (Some(not_paired), _) => format!(" · {not_paired}"),
-                (None, Some(location)) => format!(
-                    " · {}",
-                    places
-                        .place(
-                            location.remote,
-                            Some(&row.session.origin),
-                            &location.workspace_path,
-                        )
-                        .joined(Separator::Middot)
-                ),
-                (None, None) => String::new(),
-            };
+            // One this Client cannot reach keeps its place, and says why it
+            // cannot after it.
+            let place = location
+                .map(|location| {
+                    format!(
+                        " · {}",
+                        entry_place(places.paths, &location, &reach).joined(Separator::Middot)
+                    )
+                })
+                .unwrap_or_default();
+            let not_paired = reach
+                .not_paired()
+                .map(|not_paired| format!(" · {not_paired}"))
+                .unwrap_or_default();
             let interventions = waiting
                 .filter(|waiting| !waiting.is_empty() && !state.interventions_are_held())
                 .map(|waiting| format!(" · {}", waiting.words()))
@@ -6349,7 +6350,7 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
             SubagentPickerEntry {
                 session: row.session,
                 guides,
-                text: format!("{name}{model}{place}{interventions}: {title}"),
+                text: format!("{name}{model}{place}{not_paired}{interventions}: {title}"),
                 opens,
             }
         })
@@ -8713,14 +8714,13 @@ fn render_session_header(
 fn subagent_footer(state: &TuiState, snapshot: &SessionSnapshot) -> String {
     let mut footer = String::from("Subagent session");
     let parent = state.model.open_subagent_parent();
-    if parent.is_none()
-        && let Some(remote_parent) = &snapshot.session.remote_parent
-    {
+    if let Some(peer) = state.model.subagent_from_peer() {
         footer.push_str(" from ");
-        footer.push_str(&remote_parent.peer_name);
+        footer.push_str(peer);
     }
-    if snapshot.queued_delegations > 0 {
-        footer.push_str(&format!(" · {} queued", snapshot.queued_delegations));
+    if let Some(queued) = queued_words(snapshot.queued_delegations) {
+        footer.push_str(" · ");
+        footer.push_str(&queued);
     }
     if snapshot.working_since().is_none() && snapshot.monitoring_since().is_some() {
         footer.push_str(" · Esc stops its watches");

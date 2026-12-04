@@ -444,7 +444,9 @@ fn a_subagent_on_a_remote_this_client_is_not_paired_with_says_so_and_opens_nothi
                     top,
                     0,
                     ("Ledger", "Bind the ledger"),
-                    &remote_workspace("ledger"),
+                    // Spelled as a Server on another platform spells it,
+                    // which this Client hears no spelling of.
+                    Path::new(r"D:\work\ledger"),
                 ),
                 false,
             )],
@@ -460,8 +462,9 @@ fn a_subagent_on_a_remote_this_client_is_not_paired_with_says_so_and_opens_nothi
             "    Ledger · not paired with wor… 12s",
         ],
         "a remote this client holds no pairing with is named as the tree's server names it, \
-         and the entry keeps its name and says this client is not paired with it, the words \
-         giving way before the name: {rows:#?}"
+         its workspace by the last part of its path whatever platform spells it, and the entry \
+         keeps its name and says this client is not paired with it, the words giving way \
+         before the name: {rows:#?}"
     );
     assert_eq!(
         click_aside_row(&mut application, "Bind the ledger"),
@@ -655,7 +658,7 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
         top,
         5,
         ("Lab", "Run the lab"),
-        &remote_workspace("lab"),
+        &remote_workspace("bench"),
     ));
     unpaired.origin = Some("lab".to_owned());
     unpaired.origin_fingerprint = Some("lab-key".to_owned());
@@ -717,7 +720,7 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
         "Bind · api: Bind the api",
         "Ledger · studio · ledger: Bind the ledger",
         "Audit: Audit the ledger",
-        "Lab · not paired with lab: Run the lab",
+        "Lab · lab · bench · not paired with lab: Run the lab",
     ] {
         assert!(
             text.contains(row),

@@ -18,7 +18,9 @@ use shaman_protocol::{
     SessionTimestamp, Waiting,
 };
 
-use crate::{remotes::RemoteRenames, status::WorkStanding, subagent_tree::EntryLocation};
+use crate::{
+    pairings::Reach, remotes::RemoteRenames, status::WorkStanding, subagent_tree::EntryLocation,
+};
 
 /// One working Subagent on offer directly from a Session's snapshot: the child
 /// Session its entry opens, the name and description its row is drawn from,
@@ -200,17 +202,19 @@ impl SubagentPickerRow {
     /// Whether choosing this row opens its Session: everywhere but on a
     /// Server this Client holds no Pairing with.
     pub const fn opens(&self) -> bool {
-        self.not_paired().is_none()
+        self.reach().origin().is_some()
+    }
+
+    /// Where the row's Subagent lives, as this Client reaches it.
+    pub const fn reach(&self) -> &Reach {
+        let SubagentPickerRowKind::Subagent { reach, .. } = &self.kind;
+        reach
     }
 
     /// What the row says of a Subagent on a Server this Client holds no
-    /// Pairing with.
-    pub const fn not_paired(&self) -> Option<&str> {
-        let SubagentPickerRowKind::Subagent { not_paired, .. } = &self.kind;
-        match not_paired {
-            Some(words) => Some(words.as_str()),
-            None => None,
-        }
+    /// Pairing with, beside its place.
+    pub fn not_paired(&self) -> Option<String> {
+        self.reach().not_paired()
     }
 
     /// Whether this row may be stopped directly from the picker right now.
@@ -249,10 +253,10 @@ pub enum SubagentPickerRowKind {
         /// its immediate parent's: its Workspace, preceded by its Remote
         /// where that is not the open tree's heading Origin.
         location: Option<EntryLocation>,
-        /// Where it lives on a Server this Client holds no Pairing with,
-        /// what the row says of it, subdued: it opens nothing and offers no
-        /// Stop.
-        not_paired: Option<String>,
+        /// Where it lives, as this Client reaches it: on a Server this
+        /// Client holds no Pairing with, the row says so beside its place,
+        /// subdued, names no Model, opens nothing and offers no Stop.
+        reach: Reach,
         stoppable: bool,
         stop_disabled: bool,
     },
@@ -320,7 +324,19 @@ pub struct SubagentBarReading {
     pub posture: Option<String>,
 }
 
+/// What a Subagent says of the Delegations waiting queued behind its work,
+/// where any do: `N queued`.
+pub fn queued_words(queued: usize) -> Option<String> {
+    (queued > 0).then(|| format!("{queued} queued"))
+}
+
 impl SubagentBarReading {
+    /// What the bar says of the Delegations waiting queued behind the
+    /// Subagent's work, where any do.
+    pub fn queued_words(&self) -> Option<String> {
+        queued_words(self.queued)
+    }
+
     /// Whether the bar renders a `"Stop"` button (enabled or disabled).
     pub const fn offers_stop(&self) -> bool {
         self.can_stop || self.stop_disabled

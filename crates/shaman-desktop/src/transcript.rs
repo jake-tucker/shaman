@@ -43,7 +43,6 @@
 //! time ends, and the runtime's timer wakes the window then (`Wants::opening_loading`).
 
 use std::borrow::Cow;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -61,11 +60,11 @@ use shaman_client_model::entrance::{
 };
 use shaman_client_model::keys::FocusedSurface;
 use shaman_client_model::model_picker::ModelPicker;
-use shaman_client_model::pairings::{Named, Pairings};
+use shaman_client_model::pairings::Pairings;
 use shaman_client_model::pictures::{PictureSource, attachment_name};
 use shaman_client_model::session::OpeningLoading;
 use shaman_client_model::status::{StatusRole, WorkStanding};
-use shaman_client_model::subagent_place::{self, Separator};
+use shaman_client_model::subagent_place::{Separator, SpawnPlaces};
 use shaman_client_model::text_binding::{BindingKind, TextBindings};
 use shaman_client_model::transcript::{
     ChangedPath, CutShort, FoldStep, GroupableKind, KeysVersion, MemberSummary, OUTPUT_TRUNCATED,
@@ -196,6 +195,17 @@ struct Drawing {
     session: SessionReference,
     /// The Servers this Client reaches, through which a delegation's row opens the Subagent it spawned where it lives.
     pairings: Pairings,
+}
+
+impl Drawing {
+    /// What the Transcript names of where each delegation's Subagent was spawned, and reaches it through.
+    fn spawn_places<'a>(&'a self, window: &'a Window) -> SpawnPlaces<'a> {
+        SpawnPlaces {
+            heading: &self.origin,
+            pairings: &self.pairings,
+            paths: window.model.checkouts_and_paths(),
+        }
+    }
 }
 
 /// The pane: the open Session, what stands in its place while it is on its way or failed to open, or what to do while
@@ -341,7 +351,14 @@ fn transcript(
     let working_indicator = window.model.working_indicator();
     let has_working = working_indicator.is_some();
     let selected_for_rows = selected_stop.clone();
-    let delegations = delegations_digest(window, &drawing);
+    let delegations = drawing.spawn_places(window).fingerprint(
+        window
+            .model
+            .open()
+            .snapshot()
+            .map(|snapshot| snapshot.activities.as_slice())
+            .unwrap_or_default(),
+    );
     let rows = col()
         .key("rows")
         // Omitted from the accessibility tree so each mounted virtual row stands as a direct
@@ -1392,15 +1409,28 @@ fn activity_row(
     );
     // A delegation names, subdued, where its Subagent was spawned, after its name, where that is not where this Session
     // works.
-    let delegated = delegation(window, drawing, activity);
-    let (what, place_span) = match (&delegated, activity) {
-        (Some((_, Some(place))), Activity::Subagent { name, .. })
-            if what.starts_with(name.as_str()) =>
-        {
-            let named = name.len();
-            let placed = format!("{name}{PLACE_SEPARATOR}{place}");
-            let span = Span::new(named, placed.len()).color(c.text_faint);
-            (format!("{placed}{}", &what[named..]), Some(span))
+    let spawned = drawing.spawn_places(window).of(activity);
+    let (what, place_span) = match (
+        activity,
+        spawned.as_ref().and_then(|spawned| spawned.place.as_ref()),
+    ) {
+        (
+            Activity::Subagent {
+                name,
+                description,
+                duration_ms,
+                ..
+            },
+            Some(place),
+        ) => {
+            let (name, rest) = delegation_words(name, description, *duration_ms);
+            let placed = format!(
+                "{name}{}{}",
+                Separator::Middot.text(),
+                place.joined(Separator::Chevron)
+            );
+            let span = Span::new(name.len(), placed.len()).color(c.text_faint);
+            (format!("{placed}{rest}"), Some(span))
         }
         _ => (what, None),
     };
@@ -1478,9 +1508,7 @@ fn activity_row(
         let spoken_label = spoken.join(", ");
         // It opens the Subagent where it lives, as this Client reaches it: nowhere, on a Server it holds no Pairing
         // with.
-        let target = delegated
-            .and_then(|(lives_on, _)| lives_on)
-            .map(|lives_on| SessionReference::new(lives_on, *session_id));
+        let target = spawned.and_then(|spawned| spawned.opens(*session_id));
         if let Some(target) = target {
             return (
                 col().w_full().min_w(0.0).child(
@@ -2011,45 +2039,6 @@ fn run_span(style: RunStyle, start: usize, end: usize, kit: &Kit, ansi: &Ansi) -
     Some(span)
 }
 
-/// What parts a delegation's name from the place its Subagent was spawned in.
-const PLACE_SEPARATOR: &str = " · ";
-
-/// Where the Subagent a delegation's row `activity` spawned lives, as this Client reaches it — on no Server it reaches,
-/// where it holds no Pairing with it — and its place, `[remote › ]workspace`, where that differs from the delegating
-/// Session's. `None` for any other Activity.
-fn delegation(
-    window: &Window,
-    drawing: &Drawing,
-    activity: &Activity,
-) -> Option<(Option<Outlook>, Option<String>)> {
-    let named = Named::spawned_by(&drawing.origin, activity)?;
-    let lives_on = drawing.pairings.reach(named).origin().cloned();
-    let place = subagent_place::spawned_place(
-        window.model.checkouts_and_paths(),
-        &drawing.pairings,
-        &drawing.origin,
-        activity,
-    )
-    .map(|place| place.joined(Separator::Chevron));
-    Some((lives_on, place))
-}
-
-/// A digest of what the open Session's delegation rows say of where their Subagents live, so a row is drawn again
-/// once a Pairing, or a Server's spelling of its paths, changes what it names or where it opens.
-fn delegations_digest(window: &Window, drawing: &Drawing) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for activity in window
-        .model
-        .open()
-        .snapshot()
-        .map(|snapshot| snapshot.activities.as_slice())
-        .unwrap_or_default()
-    {
-        delegation(window, drawing, activity).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// The glyph an Activity's kind is drawn with.
 pub(crate) fn kind_glyph(activity: &Activity) -> char {
     use shaman_icons::activity;
@@ -2134,17 +2123,8 @@ fn activity_line_named(
             duration_ms,
             ..
         } => {
-            let mut out = name.clone();
-            let desc = description.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !desc.is_empty() {
-                out.push_str(": ");
-                out.push_str(&desc);
-            }
-            if let Some(ms) = duration_ms {
-                out.push_str(" · ");
-                out.push_str(&shaman_client_model::transcript::humanized_duration(*ms));
-            }
-            out
+            let (name, rest) = delegation_words(name, description, *duration_ms);
+            format!("{name}{rest}")
         }
         Activity::Move {
             status,
@@ -2184,6 +2164,22 @@ fn activity_line_named(
     } else {
         line
     }
+}
+
+/// What a delegation's line says, in its two parts, between which the place its Subagent was spawned in stands where
+/// its row names one: its Subagent's name, then what it was asked, its whitespace one space, and how long it took.
+fn delegation_words(name: &str, description: &str, duration_ms: Option<u64>) -> (String, String) {
+    let mut rest = String::new();
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !description.is_empty() {
+        rest.push_str(": ");
+        rest.push_str(&description);
+    }
+    if let Some(ms) = duration_ms {
+        rest.push_str(" · ");
+        rest.push_str(&shaman_client_model::transcript::humanized_duration(ms));
+    }
+    (name.to_owned(), rest)
 }
 
 /// Counts the time the open Session's work has been under way, as its Working Indicator says it: wakes the window as

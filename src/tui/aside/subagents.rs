@@ -12,12 +12,13 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::protocol::{
-    ActivityStatus, ModelId, Outlook, ProviderId, SessionReference, SessionTimestamp,
-    SubagentTreeEntry, Waiting,
+    ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
+    Waiting,
 };
 use crate::theme::Theme;
 use shaman_client_model::{
-    pairings::Reach, providers::name_without_catalog, subagent_tree::EntryLocation,
+    pairings::Reach, providers::name_without_catalog, subagent_place::entry_place,
+    subagent_tree::EntryLocation,
 };
 
 use super::super::{
@@ -199,13 +200,7 @@ fn subagent_row(
     };
     let location = tree.location_beneath_parent(subagent).map(|location| {
         location_line(
-            location_parts(
-                entry.continuation_guides(),
-                location,
-                reach.origin().or(Some(tree.origin())),
-                &reach,
-                context,
-            ),
+            location_parts(entry.continuation_guides(), &location, &reach, context),
             width,
             context,
         )
@@ -302,8 +297,7 @@ fn top_level_row(
         let line = location_line(
             location_parts(
                 tree.top_level_continuation_guides(),
-                tree.top_level_location(),
-                Some(tree.origin()),
+                &tree.top_level_location(),
                 &Reach::Paired(tree.origin().clone()),
                 context,
             ),
@@ -626,22 +620,19 @@ struct LocationParts {
     workspace: String,
 }
 
-/// What an entry's location line says of `location`, a Session's place on
-/// the Server `lives_on` names — where this Client reaches it — reached as
-/// `reach` says: its Workspace named in that Server's own spelling beside
-/// its Icon, and its Remote beside the Icon the user chose for it.
+/// What an entry's location line says of `location`, a Session's place,
+/// reached as `reach` says: its Workspace named as the shared model names a
+/// place, beside its Icon, and its Remote beside the Icon the user chose for
+/// it.
 fn location_parts(
     guides: String,
-    location: EntryLocation,
-    lives_on: Option<&Outlook>,
+    location: &EntryLocation,
     reach: &Reach,
     context: &SectionContext<'_>,
 ) -> LocationParts {
     // One whose Remote does not answer keeps the Workspace it was last known
     // by, where it was known by one.
-    let place = context
-        .places
-        .place(location.remote, lives_on, &location.workspace_path);
+    let place = entry_place(context.places.paths, location, reach);
     let workspace = place.workspace;
     let icon = (context.show_icons && !workspace.is_empty()).then(|| {
         location

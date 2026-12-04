@@ -41,7 +41,7 @@ pub(crate) const HIDE_ASIDE: &str = "Hide aside";
 const REMOTE_SEPARATOR: &str = "›";
 
 /// What leads the name of the Peer a peer-owned Subagent opened apart from its parent's tree belongs to.
-pub(crate) const FROM: &str = "from";
+const FROM: &str = "from";
 
 /// The key of the crumb naming the Peer a peer-owned Subagent opened apart from its parent's tree belongs to.
 pub(crate) const BAND_FROM_PEER_KEY: &str = "band-from-peer";

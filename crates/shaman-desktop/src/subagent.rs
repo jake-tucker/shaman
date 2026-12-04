@@ -22,6 +22,7 @@ use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::{
     SubagentBarStanding, SubagentPickerRow, SubagentPickerRowKind,
 };
+use shaman_client_model::subagent_place::Separator;
 use shaman_client_model::working::working_elapsed;
 use shaman_protocol::SessionReference;
 
@@ -67,6 +68,11 @@ pub(crate) fn picker_row_key(session: &SessionReference) -> String {
 /// The key of where one row of the Subagent Picker says its Subagent works, where it says.
 pub(crate) fn picker_place_key(session: &SessionReference) -> String {
     format!("{}-place", picker_row_key(session))
+}
+
+/// The key of what one row of the Subagent Picker says of a Subagent on a Server this Client holds no Pairing with.
+pub(crate) fn picker_not_paired_key(session: &SessionReference) -> String {
+    format!("{}-not-paired", picker_row_key(session))
 }
 
 /// The key of the Stop button on one row of the Subagent Picker.
@@ -128,10 +134,9 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         }
         other => other.label().to_owned(),
     };
-    let standing_text = if bar.queued > 0 {
-        format!("{standing_text} · {} queued", bar.queued)
-    } else {
-        standing_text
+    let standing_text = match bar.queued_words() {
+        Some(queued) => format!("{standing_text}{}{queued}", Separator::Middot.text()),
+        None => standing_text,
     };
     let standing_color = match bar.standing {
         SubagentBarStanding::Working { .. } | SubagentBarStanding::Monitoring => {
@@ -191,7 +196,7 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
     if let Some(posture) = &bar.posture {
         info = info
             .child(
-                text("·")
+                text(Separator::Middot.glyph())
                     .font(kit.ty.small)
                     .color(c.text_faint)
                     .a11y_hidden(),
@@ -394,7 +399,8 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
 /// One row of the Subagent Picker: depth indent, working Marker, dimmed
 /// metadata, where it works where that differs from its spawner, bright
 /// title, and a Stop button where stoppable. One on a Server this Client holds
-/// no Pairing with says so in its place, dimmed, and neither opens nor stops.
+/// no Pairing with keeps its place and says so after it, names no Model,
+/// stands dimmed, and neither opens nor stops.
 fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let row_key = picker_row_key(&entry.session);
@@ -407,13 +413,12 @@ fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit
         model,
         waiting,
         location,
-        not_paired,
+        reach,
         ..
     } = &entry.kind;
-    let meta = match (not_paired, model) {
-        (Some(not_paired), _) => format!("{name} · {not_paired}"),
-        (None, Some(model)) => format!("{name} · {model}"),
-        (None, None) => name.clone(),
+    let meta = match model {
+        Some(model) => format!("{name}{}{model}", Separator::Middot.text()),
+        None => name.clone(),
     };
     let mut details = row()
         .grow(1.0)
@@ -422,23 +427,27 @@ fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit
         .center_y()
         .child(spinner)
         .child(text(meta).font(kit.ty.small).color(c.text_faint));
-    let place = not_paired
-        .is_none()
-        .then_some(location.as_ref())
-        .flatten()
-        .and_then(|location| {
-            crate::place::drawn(
-                window,
-                picker_place_key(&entry.session),
-                location,
-                Some(&entry.session.origin),
-                kit,
-            )
-        });
-    let mut place_spoken = None;
-    if let Some((line, spoken)) = place {
-        details = details.child(line);
-        place_spoken = Some(spoken);
+    let mut spoken = vec![name.clone()];
+    if let Some(place) = location.as_ref().and_then(|location| {
+        crate::place::drawn(
+            window,
+            picker_place_key(&entry.session),
+            location,
+            reach,
+            kit,
+        )
+    }) {
+        details = details.child(place.line);
+        spoken.push(place.spoken);
+    }
+    if let Some(not_paired) = reach.not_paired() {
+        details = details.child(
+            text(not_paired.clone())
+                .key(picker_not_paired_key(&entry.session))
+                .font(kit.ty.small)
+                .color(c.text_faint),
+        );
+        spoken.push(not_paired);
     }
     if !title.is_empty() {
         details = details.child(
@@ -460,9 +469,6 @@ fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit
                 .color(theme::role(kit, StatusRole::Warning)),
         );
     }
-    let mut spoken = vec![name.clone()];
-    spoken.extend(not_paired.clone());
-    spoken.extend(place_spoken);
     if !title.is_empty() {
         spoken.push(title.clone());
     }

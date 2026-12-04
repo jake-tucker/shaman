@@ -3041,15 +3041,7 @@ fn pose_remote_tree(window: &mut Window, pose: RemoteTreePose) {
         return;
     }
     fixtures::reads_branch(window, &studio(), &r_worktree(), "ledger-audit");
-    let mut snapshot = r_snapshot(&tree, now);
-    snapshot.queued_delegations = 2;
-    snapshot.session.approval_posture = Some(shaman_protocol::SessionApprovalPosture {
-        value: shaman_protocol::ApprovalPosture::Claude {
-            permission_mode: shaman_protocol::ClaudePermissionMode::AcceptEdits,
-        },
-        pinned: false,
-        application: shaman_protocol::ApprovalPostureApplication::Applied,
-    });
+    let snapshot = r_snapshot(&tree, now);
     let _ = window.model.apply(ClientEvent::Reader(
         shaman_client_model::entrance::ReaderAct::OpenSession(
             tree.r_ref(),

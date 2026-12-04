@@ -3003,7 +3003,7 @@ impl TuiState {
                 Some(SpawnPlaces {
                     heading: &reference.origin,
                     pairings: &pairings,
-                    places: self.places(),
+                    paths: self.model.checkouts_and_paths(),
                 }),
             )
         }))
@@ -3710,7 +3710,7 @@ impl TuiState {
             Some(SpawnPlaces {
                 heading: self.model.outlook(),
                 pairings: &self.model.pairings(),
-                places: self.places(),
+                paths: self.model.checkouts_and_paths(),
             }),
         ))
     }

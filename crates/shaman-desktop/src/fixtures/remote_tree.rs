@@ -26,6 +26,9 @@ pub(crate) const STUDIO_FP: &str = "studio-fp";
 /// Where `R` and `C` work on `studio`, spelled as that Server spells it.
 pub(crate) const LEDGER: &str = "/srv/ledger";
 
+/// Where `U` works on `attic`, spelled as that Server, on another platform, spells it.
+pub(crate) const ATTIC_BOXES: &str = r"D:\attic\boxes";
+
 /// Where `L` works on this machine, beside the top-level Session's Workspace.
 pub(crate) fn api() -> PathBuf {
     fixtures::workspace()
@@ -162,7 +165,7 @@ pub(crate) fn tree() -> Tree {
         ActivityStatus::Completed,
     );
     l_entry.workspace_path = api();
-    let u_entry = on_remote(
+    let mut u_entry = on_remote(
         entry(
             u,
             p.id,
@@ -174,6 +177,8 @@ pub(crate) fn tree() -> Tree {
         "attic",
         None,
     );
+    // Spelled as a Server on another platform spells it: this Client hears no spelling of attic's.
+    u_entry.workspace_path = PathBuf::from(ATTIC_BOXES);
     let mut n_entry = on_remote(
         entry(n, p.id, 3, "Mute", "", ActivityStatus::Active),
         "studio",
@@ -261,7 +266,15 @@ fn delegations(tree: &Tree, turn: shaman_protocol::TurnId) -> Vec<shaman_protoco
     ]
 }
 
-/// `R`'s own Session, working on `studio` for the 20 seconds before `now`, spawned by `P` on this machine.
+/// The Approval Posture `R` inherited from `P`.
+pub(crate) fn r_posture() -> shaman_protocol::ApprovalPosture {
+    shaman_protocol::ApprovalPosture::Claude {
+        permission_mode: shaman_protocol::ClaudePermissionMode::AcceptEdits,
+    }
+}
+
+/// `R`'s own Session, working on `studio` for the 20 seconds before `now`, spawned by `P` on this machine, two
+/// Delegations queued behind its work and the posture it inherited read.
 pub(crate) fn r_snapshot(tree: &Tree, now: SessionTimestamp) -> SessionSnapshot {
     let mut r = fixtures::session();
     r.id = tree.r;
@@ -275,6 +288,12 @@ pub(crate) fn r_snapshot(tree: &Tree, now: SessionTimestamp) -> SessionSnapshot 
     r.working_since = Some(SessionTimestamp(now.0.saturating_sub(20_000)));
     let mut snapshot = fixtures::snapshot(&r, "Survey the ledger");
     fixtures::still_working(&mut snapshot);
+    snapshot.queued_delegations = 2;
+    snapshot.session.approval_posture = Some(shaman_protocol::SessionApprovalPosture {
+        value: r_posture(),
+        pinned: false,
+        application: shaman_protocol::ApprovalPostureApplication::Applied,
+    });
     snapshot
 }
 

@@ -16,17 +16,13 @@ use crate::fixtures::remote_tree::{
 use crate::testing::{Opened, Opening, asked, hand, land, press, running, server};
 use crate::window::Window;
 
-pub(crate) fn settle(rt: &mut Runtime<Window>) {
+fn settle(rt: &mut Runtime<Window>) {
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
 }
 
-pub(crate) fn hand_attached(
-    rt: &mut Runtime<Window>,
-    reference: SessionReference,
-    snapshot: SessionSnapshot,
-) {
+fn hand_attached(rt: &mut Runtime<Window>, reference: SessionReference, snapshot: SessionSnapshot) {
     hand(
         rt,
         RuntimeEvent::SessionAttached {
@@ -37,7 +33,7 @@ pub(crate) fn hand_attached(
     settle(rt);
 }
 
-pub(crate) fn hand_tree(rt: &mut Runtime<Window>, through: SessionReference, tree: &Tree) {
+fn hand_tree(rt: &mut Runtime<Window>, through: SessionReference, tree: &Tree) {
     hand(
         rt,
         RuntimeEvent::SubagentTree {
@@ -49,7 +45,7 @@ pub(crate) fn hand_tree(rt: &mut Runtime<Window>, through: SessionReference, tre
 }
 
 /// A window paired with `studio`, with `P` open and its tree in hand.
-pub(crate) fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
+fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
     let Opened { mut rt, .. } = Opening::new().open();
     let mut replies = running(&mut rt);
     land(
@@ -71,7 +67,7 @@ pub(crate) fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::
     (rt, replies)
 }
 
-pub(crate) fn attaches(replies: &mut Replies<crate::run::Desktop>) -> Vec<SessionReference> {
+fn attaches(replies: &mut Replies<crate::run::Desktop>) -> Vec<SessionReference> {
     asked(replies)
         .into_iter()
         .filter_map(|ask| match ask {
@@ -208,6 +204,11 @@ mod aside {
         assert_ne!(row.role, "button", "it opens nothing");
         assert!(find(&rt, &stop_key(&u)).is_none(), "nor stops");
         assert_eq!(text_of(&rt, &format!("{}-remote", place_key(&u))), "attic");
+        assert_eq!(
+            text_of(&rt, &format!("{}-workspace", place_key(&u))),
+            "boxes",
+            "a Server this Client cannot reach spells no path of its: the last part names it, on either separator"
+        );
 
         press(&mut rt, &entry_key(&u));
         assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));
@@ -264,6 +265,36 @@ mod transcript {
     }
 
     #[test]
+    fn a_delegation_names_its_place_after_its_name_whatever_else_it_says() {
+        let tree = tree();
+        let (mut rt, _replies) = opened_on_p(&tree);
+        let mut snapshot = p_snapshot(&tree);
+        for activity in &mut snapshot.activities {
+            if let shaman_protocol::Activity::Subagent {
+                session_id,
+                description,
+                status,
+                duration_ms,
+                ..
+            } = activity
+            {
+                if *session_id == tree.r {
+                    // Asked nothing it put in words.
+                    description.clear();
+                }
+                if *session_id == tree.l {
+                    *status = shaman_protocol::ActivityStatus::Completed;
+                    *duration_ms = Some(24_000);
+                }
+            }
+        }
+        hand_attached(&mut rt, tree.p_ref(), snapshot);
+        let said = |subagent| text_of(&rt, &text_key(&tree.delegation_key(subagent)));
+        assert_eq!(said(tree.r), "Scout · studio › ledger");
+        assert_eq!(said(tree.l), "Builder · api: Build the api · 24s");
+    }
+
+    #[test]
     fn a_delegation_opens_its_subagent_where_this_client_reaches_it_and_not_where_it_does_not() {
         let tree = tree();
         let (mut rt, mut replies) = opened_on_p(&tree);
@@ -304,9 +335,8 @@ mod transcript {
 
 mod band_and_bar {
     use rune::{Key, KeyEvent, Mods};
-    use shaman_protocol::{
-        ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, SessionApprovalPosture,
-    };
+
+    use crate::fixtures::remote_tree::r_posture;
 
     use super::*;
     use crate::subagent::{
@@ -338,16 +368,11 @@ mod band_and_bar {
         rt.update(|window, _| {
             fixtures::reads_branch(window, &studio(), &r_worktree(), "ledger-audit");
         });
-        let mut snapshot = r_snapshot(tree, SessionTimestamp(crate::testing::NOW));
-        snapshot.queued_delegations = 2;
-        snapshot.session.approval_posture = Some(SessionApprovalPosture {
-            value: ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::AcceptEdits,
-            },
-            pinned: false,
-            application: ApprovalPostureApplication::Applied,
-        });
-        hand_attached(&mut rt, tree.r_ref(), snapshot);
+        hand_attached(
+            &mut rt,
+            tree.r_ref(),
+            r_snapshot(tree, SessionTimestamp(crate::testing::NOW)),
+        );
         let _ = asked(&mut replies);
         (rt, replies)
     }
@@ -379,6 +404,56 @@ mod band_and_bar {
     }
 
     #[test]
+    fn the_band_reads_a_remote_subagents_branch_from_its_own_server_beside_the_outlook() {
+        let tree = tree();
+        let (mut rt, mut replies) = opened_on_p(&tree);
+        press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
+        hand_attached(
+            &mut rt,
+            tree.r_ref(),
+            r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
+        );
+        let _ = asked(&mut replies);
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert!(
+            rt.state.catalog_origins().contains(&studio()),
+            "the window keeps studio's catalog, which says how R's Worktree stands, while the Outlook faces this machine"
+        );
+        assert!(find(&rt, "band-checkout").is_none(), "nothing read yet");
+
+        let reading = |branch: &str| {
+            ManagedEvent::CheckoutStateChanged(shaman_protocol::CheckoutStateChanged {
+                checkout_id: r_worktree().id,
+                checkout_state: Some(shaman_protocol::CheckoutSummary {
+                    association: r_worktree(),
+                    revision: Some(shaman_protocol::CheckoutRevision::Branch {
+                        name: branch.to_owned(),
+                        commit: None,
+                    }),
+                    availability: shaman_protocol::SourceControlAvailability::Available,
+                }),
+            })
+        };
+        // This machine's Server reading a Worktree of the same id says nothing of R's.
+        land(&mut rt, server(reading("local-branch")));
+        settle(&mut rt);
+        assert!(find(&rt, "band-checkout").is_none());
+        // studio's catalog says how R's stands.
+        hand(
+            &mut rt,
+            RuntimeEvent::Catalog {
+                origin: studio(),
+                event: reading("ledger-audit"),
+            },
+        );
+        settle(&mut rt);
+        assert_eq!(
+            text_of(&rt, "band-checkout-state"),
+            "ledger-audit (worktree)"
+        );
+    }
+
+    #[test]
     fn the_subagent_bar_keeps_its_place_out_reads_its_posture_and_counts_what_is_queued() {
         let tree = tree();
         let (rt, _replies) = r_open(&tree);
@@ -391,9 +466,7 @@ mod band_and_bar {
         );
         assert_eq!(
             text_of(&rt, SUBAGENT_BAR_POSTURE_KEY),
-            shaman_client_model::model_picker::posture_plain_words(&ApprovalPosture::Claude {
-                permission_mode: ClaudePermissionMode::AcceptEdits,
-            })
+            shaman_client_model::model_picker::posture_plain_words(&r_posture())
         );
         let posture = element(&rt, SUBAGENT_BAR_POSTURE_KEY);
         assert_ne!(posture.role, "button", "the inherited posture is only read");
@@ -526,7 +599,9 @@ mod picker {
     use shaman_client_model::entrance::ClientTransition;
 
     use super::*;
-    use crate::subagent::{picker_place_key, picker_row_key, picker_stop_key};
+    use crate::subagent::{
+        picker_not_paired_key, picker_place_key, picker_row_key, picker_stop_key,
+    };
     use crate::testing::{element, find, said_by, text_of, within};
 
     fn picker_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
@@ -597,10 +672,27 @@ mod picker {
         let (mut rt, _replies) = picker_on_p(&tree);
         let u = SessionReference::new(Outlook::Remote("attic".to_owned()), tree.u);
         let row = picker_row_key(&u);
+        assert_eq!(
+            text_of(&rt, &format!("{}-remote", picker_place_key(&u))),
+            "attic"
+        );
+        assert_eq!(
+            text_of(&rt, &format!("{}-workspace", picker_place_key(&u))),
+            "boxes",
+            "it keeps its place"
+        );
+        assert_eq!(
+            text_of(&rt, &picker_not_paired_key(&u)),
+            "not paired with attic"
+        );
+        let said = said_by(&rt, &row).unwrap_or_default();
         assert!(
-            said_by(&rt, &row).is_some_and(|said| said.contains("not paired with attic")),
-            "{:?}",
-            said_by(&rt, &row)
+            !said.contains("claude-sonnet"),
+            "a Subagent this Client cannot reach names no Model, saying why in its stead: {said:?}"
+        );
+        assert_eq!(
+            element(&rt, &row).label.as_deref(),
+            Some("Archivist, attic · boxes, not paired with attic, Dust the attic")
         );
         assert!(
             find(&rt, &picker_stop_key(&u)).is_none(),

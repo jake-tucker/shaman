@@ -66,7 +66,7 @@ use super::{
     model_picker::CatalogNames,
     slots::{SlotText, truncate_slot_text},
     spinner,
-    subagent_place::SpawnPlaces,
+    subagent_place::{Separator, SpawnPlaces},
     text_binding::{BindingStyle as _, TextBindings},
     text_layout::{StyledLayout, StyledLine, StyledRow, StyledSpan, TextLayout},
 };
@@ -395,7 +395,7 @@ impl TranscriptCache {
     ) -> Ref<'_, TranscriptView> {
         let key = ViewKey {
             catalog_revision: model_names.map_or(0, |names| names.revision),
-            places_fingerprint: places.map_or(0, |places| places.fingerprint(snapshot)),
+            places_fingerprint: places.map_or(0, |places| places.fingerprint(&snapshot.activities)),
             previews: previews.fingerprint(),
             generation,
             session_id: snapshot.session.id,
@@ -2691,7 +2691,9 @@ fn render_activity_with_model_names(
             SubagentRow {
                 status: *status,
                 name,
-                place: places.and_then(|places| places.of(activity)),
+                place: places
+                    .and_then(|places| places.of(activity)?.place)
+                    .map(|place| place.joined(Separator::Chevron)),
                 description,
                 duration_ms: *duration_ms,
             },

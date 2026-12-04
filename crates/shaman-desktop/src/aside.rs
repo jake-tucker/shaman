@@ -26,6 +26,7 @@ use shaman_client_model::changes::{ChangedFile, ChangesReading, FileChangeMark};
 use shaman_client_model::header::INITIALISING_TITLE;
 use shaman_client_model::keys::{FocusedSurface, KeySurface};
 use shaman_client_model::model_picker::ModelPicker;
+use shaman_client_model::pairings::Reach;
 use shaman_client_model::sidebar::words::working_duration;
 use shaman_client_model::status::{StatusRole, WorkStanding};
 use shaman_client_model::subagent_picker::AsideItemKey;
@@ -41,6 +42,7 @@ use crate::chords::{list_step, tooltip_with_chord};
 use crate::composer::bare;
 use crate::diff_sheet;
 use crate::icons;
+use crate::place::DrawnPlace;
 use crate::subagent::{STOP_LABEL, SUBAGENTS_LABEL, is_stop_key};
 use crate::theme;
 use crate::transcript::mark;
@@ -928,18 +930,12 @@ fn top_level_row(
                 window,
                 place_key(reference),
                 &tree.top_level_location(),
-                Some(tree.origin()),
+                &Reach::Paired(tree.origin().clone()),
                 kit,
             )
         })
         .flatten();
-    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
-    let mut place_spoken = None;
-    if let Some((line, spoken)) = place {
-        content = content.child(row().w_full().min_w(0.0).pl(20.0).child(line));
-        place_spoken = Some(spoken);
-    }
-    let content = content.child(detail);
+    let (content, place_spoken) = entry_content(line1, place, detail);
 
     let opens = reference.clone();
     let label = entry_spoken(&top.title, place_spoken.as_deref(), waiting, None);
@@ -1069,15 +1065,9 @@ fn subagent_row(
 
     // One whose Remote does not answer keeps the place it was last known by.
     let place = tree.location_beneath_parent(subagent).and_then(|location| {
-        crate::place::drawn(window, place_key(reference), &location, reach.origin(), kit)
+        crate::place::drawn(window, place_key(reference), &location, &reach, kit)
     });
-    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(line1);
-    let mut place_spoken = None;
-    if let Some((line, spoken)) = place {
-        content = content.child(row().w_full().min_w(0.0).pl(20.0).child(line));
-        place_spoken = Some(spoken);
-    }
-    let content = content.child(line2);
+    let (content, place_spoken) = entry_content(line1, place, line2);
 
     let label = entry_spoken(
         &title_str,
@@ -1104,6 +1094,19 @@ fn subagent_row(
         kit,
     );
     (row_el, working && subagent.working_since.is_some())
+}
+
+/// An entry's lines: its Title's, then the line naming where it works where it names one, then its detail line; and
+/// what a screen reader is told of that place.
+fn entry_content(title: El, place: Option<DrawnPlace>, detail: El) -> (El, Option<String>) {
+    let content = col().grow(1.0).min_w(0.0).gap(1.0).child(title);
+    let Some(DrawnPlace { line, spoken }) = place else {
+        return (content.child(detail), None);
+    };
+    let content = content
+        .child(row().w_full().min_w(0.0).pl(20.0).child(line))
+        .child(detail);
+    (content, Some(spoken))
 }
 
 /// The Provider / Model / outcome / right-slot detail line of the top-level

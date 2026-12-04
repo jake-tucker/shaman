@@ -326,8 +326,8 @@ impl ClientModel {
                     .into_iter()
                     .map(|item| {
                         let unreachable = self.connection.is_unreachable(&item.reference.origin);
-                        let not_paired = item.reach.not_paired();
-                        let offers_stop = not_paired.is_none()
+                        let paired = item.reach.origin().is_some();
+                        let offers_stop = paired
                             && self.subagent_tree.can_stop_entry(
                                 &item.reference,
                                 Some(open),
@@ -354,13 +354,19 @@ impl ClientModel {
                             (said, None) => said,
                         }
                         .filter(|_| !unreachable);
+                        // One this Client cannot reach names no Model: it
+                        // says why in its stead, as its Aside entry does.
                         let kind = SubagentPickerRowKind::Subagent {
                             name: entry.name.clone(),
                             title: entry.title.clone(),
-                            model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
+                            model: entry
+                                .model
+                                .as_ref()
+                                .filter(|_| paired)
+                                .map(|m| model_named(m).to_owned()),
                             waiting,
                             location: tree.location_beneath_parent(entry),
-                            not_paired,
+                            reach: item.reach,
                             stoppable,
                             stop_disabled,
                         };
@@ -398,9 +404,9 @@ impl ClientModel {
                     Outlook::Remote(entry.origin.unwrap_or_default().to_owned())
                 });
                 let reference = SessionReference::new(lives_on, entry.session_id);
-                let not_paired = reach.not_paired();
+                let paired = reach.origin().is_some();
                 let unreachable = self.connection.is_unreachable(&reference.origin);
-                let offers_stop = not_paired.is_none()
+                let offers_stop = paired
                     && (entry.brokered
                         || self.subagent_tree.can_stop_entry(
                             &reference,
@@ -417,7 +423,10 @@ impl ClientModel {
                     kind: SubagentPickerRowKind::Subagent {
                         name: entry.name.to_owned(),
                         title: entry.description.to_owned(),
-                        model: entry.model.map(|m| model_named(m).to_owned()),
+                        model: entry
+                            .model
+                            .filter(|_| paired)
+                            .map(|m| model_named(m).to_owned()),
                         waiting: {
                             let waiting = Waiting::counted(
                                 entry.pending_approvals,
@@ -426,7 +435,7 @@ impl ClientModel {
                             (!held && !unreachable && !waiting.is_empty()).then_some(waiting)
                         },
                         location: None,
-                        not_paired,
+                        reach,
                         stoppable,
                         stop_disabled,
                     },
@@ -1352,7 +1361,13 @@ mod tests {
                 spawned(remote_entry(entry(r, p), "studio", "studio-fp", None), 1),
                 remote_entry(entry(c, r), "studio", "studio-fp", Some("studio")),
                 unanswered,
-                spawned(remote_entry(entry(n, p), "vault", "vault-fp", None), 3),
+                spawned(
+                    shaman_protocol::SubagentTreeEntry {
+                        model: Some(shaman_protocol::ModelId::new("claude-sonnet-4-6")),
+                        ..remote_entry(entry(n, p), "vault", "vault-fp", None)
+                    },
+                    3,
+                ),
             ],
         );
         let local = |id| SessionReference::new(Outlook::Local, id);
@@ -1402,7 +1417,14 @@ mod tests {
             rows.iter()
                 .map(SubagentPickerRow::not_paired)
                 .collect::<Vec<_>>(),
-            vec![None, None, None, Some("not paired with vault")]
+            vec![None, None, None, Some("not paired with vault".to_owned())]
+        );
+        let SubagentPickerRowKind::Subagent {
+            model: unpaired, ..
+        } = &rows[3].kind;
+        assert_eq!(
+            *unpaired, None,
+            "a Subagent this Client cannot reach names no Model, saying why in its stead"
         );
         assert!(!rows[3].opens() && rows[2].opens());
         assert!(model.has_subagents_to_browse());
