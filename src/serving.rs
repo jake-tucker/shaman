@@ -4019,6 +4019,42 @@ mod tests {
         );
     }
 
+    /// The five routes a Peer drives the remote brokered Subagents it owns
+    /// here by (ADR-0095) are the Session API a Peer may ask: each is served,
+    /// let through to a Peer, and held to the Pairing wire's schema.
+    #[test]
+    fn every_route_a_peer_drives_its_remote_subagents_by_is_served_to_it_and_on_the_pairing_wire() {
+        use crate::protocol::{
+            BROKERED_DELEGATIONS_PATH, BROKERED_EVENTS_PATH, BROKERED_READING_PATH,
+            BROKERED_SUBAGENTS_PATH, REMOTE_PARENT_POSTURE_PATH,
+        };
+
+        let served = crate::server::served_api_routes();
+        let held = schema_routes("api");
+        for (method, path) in [
+            (Method::POST, BROKERED_SUBAGENTS_PATH),
+            (Method::GET, BROKERED_READING_PATH),
+            (Method::POST, BROKERED_DELEGATIONS_PATH),
+            (Method::PUT, REMOTE_PARENT_POSTURE_PATH),
+            (Method::GET, BROKERED_EVENTS_PATH),
+        ] {
+            let named = format!("{method} {path}");
+            let route = served
+                .iter()
+                .find(|route| route.named() == named)
+                .unwrap_or_else(|| panic!("{named} is served"));
+            assert!(
+                held.contains(&named),
+                "{named} is held in crates/shaman-pairing-wire/src/pairing.rs"
+            );
+            let (method, path) = asked(route);
+            assert!(
+                peer_route_class(&method, &path) == PeerRouteClass::Api,
+                "{method} {path}"
+            );
+        }
+    }
+
     /// Which key a Server proves itself by is for its own machine alone to
     /// say: every route its API serves beneath `/v1/server/identity` is its
     /// administration, refused to a Peer, and so none is on the Pairing wire
