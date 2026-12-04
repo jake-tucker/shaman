@@ -505,7 +505,13 @@ impl<N: NCrypt> ProviderHandle<N> {
                 .create_persisted_key(self.0.raw, &algorithm, &name, flags)
         };
         let raw = match create(NCRYPT_SILENT_FLAG) {
-            Err(NTE_BAD_FLAGS) => create(0)?,
+            Err(NTE_BAD_FLAGS) => {
+                tracing::info!(
+                    "the Platform Crypto Provider refused to create a key silently \
+                     (NTE_BAD_FLAGS), so it is asked again without the silent flag"
+                );
+                create(0)?
+            }
             made => made?,
         };
         Ok(self.key(raw))
