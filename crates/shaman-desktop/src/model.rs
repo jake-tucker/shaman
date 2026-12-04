@@ -219,6 +219,10 @@ impl Window {
     /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
     /// ask anything of, and nothing is.
     pub(crate) fn reply(&mut self, mut asks: Vec<Ask>) {
+        if self.replier.is_none() {
+            // What the model asks of the updater stays its own until a run can carry it out.
+            return;
+        }
         asks.extend(self.update_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {

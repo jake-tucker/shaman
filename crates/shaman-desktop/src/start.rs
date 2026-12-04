@@ -47,6 +47,9 @@ pub struct StartConfig {
     pub(crate) runtime: RuntimeTimings,
     /// How often the run reads an update's apply journal while an apply is watched.
     pub(crate) journal_poll: Duration,
+    /// Who every run of this process claims a rollback's Notice as, so a claim whose answer one run's end lost is
+    /// known for the same app when the next run asks it again.
+    pub(crate) notice_claimant: uuid::Uuid,
     #[cfg(unix)]
     shell_env: Option<crate::shell_env::ShellEnvConfig>,
 }
@@ -63,6 +66,7 @@ impl StartConfig {
             attach_limit: ATTACH_LIMIT,
             runtime: RuntimeTimings::default(),
             journal_poll: shaman_client_model::update::APPLY_JOURNAL_POLL,
+            notice_claimant: uuid::Uuid::new_v4(),
             #[cfg(unix)]
             shell_env: None,
         }

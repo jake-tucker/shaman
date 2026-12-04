@@ -127,6 +127,26 @@ fn present(rt: &Runtime<Window>, key: &str) -> bool {
     find(rt, key).is_some()
 }
 
+/// The choices of the settings card's `updates.mode` control, in order.
+fn mode_choices(rt: &Runtime<Window>) -> Vec<rune::ElementInfo> {
+    crate::testing::within(rt, super::card::MODE_KEY)
+        .into_iter()
+        .filter(|element| element.role == "radio")
+        .collect()
+}
+
+/// Presses the settings card's `updates.mode` choice saying `words`.
+fn press_choice(rt: &mut Runtime<Window>, words: &str) {
+    let choice = mode_choices(rt)
+        .into_iter()
+        .find(|choice| choice.label.as_deref() == Some(words))
+        .unwrap_or_else(|| panic!("no choice says {words:?}"));
+    let [x, y, w, h] = choice.rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+}
+
 #[test]
 fn the_pill_says_what_the_updater_has_to_tell_beside_the_palette_button() {
     let mut window = attached();
@@ -281,12 +301,20 @@ fn the_popover_snoozes_downloads_retries_and_copies_as_the_updater_stands() {
         ask: UpdateAsk::Stage,
         snapshot: Box::new(snapshot(failed())),
     });
+    assert_eq!(
+        text_of(&window.rt, "update-popover-retry"),
+        "Retry download"
+    );
     press(&mut window.rt, "update-popover-retry");
-    assert_eq!(window.update_asks(), vec![UpdateAsk::Check]);
+    assert_eq!(
+        window.update_asks(),
+        vec![UpdateAsk::Stage],
+        "a failed download is downloaded again"
+    );
 
     window.rt.update(|window, _| window.close_update_surface());
     window.answer(UpdateAnswer::Standing {
-        ask: UpdateAsk::Check,
+        ask: UpdateAsk::Stage,
         snapshot: Box::new(snapshot(manual())),
     });
     press(&mut window.rt, PILL_KEY);
@@ -565,20 +593,14 @@ fn the_settings_card_heads_general_and_pins_updates_mode_without_a_second_row() 
         !present(&window.rt, &crate::settings::row_key("updates.mode")),
         "the generic rows never list updates.mode"
     );
-    let auto = element(&window.rt, &super::card::mode_segment_key("auto"));
-    assert_eq!(auto.role, "radio");
-    assert_eq!(auto.label.as_deref(), Some("Auto"));
-    for (value, words) in [("check_only", "Check only"), ("off", "Off")] {
-        assert_eq!(
-            element(&window.rt, &super::card::mode_segment_key(value))
-                .label
-                .as_deref(),
-            Some(words)
-        );
-    }
+    let choices: Vec<_> = mode_choices(&window.rt)
+        .into_iter()
+        .map(|choice| choice.label.unwrap_or_default())
+        .collect();
+    assert_eq!(choices, ["Auto", "Check only", "Off"]);
 
     asked(&mut window.replies);
-    press(&mut window.rt, &super::card::mode_segment_key("check_only"));
+    press_choice(&mut window.rt, "Check only");
     let mutations: Vec<_> = asked(&mut window.replies)
         .into_iter()
         .filter_map(|ask| match ask {
@@ -660,4 +682,208 @@ fn the_window_spawns_the_apply_helper_itself_on_macos_alone() {
             shaman_client_runtime::ApplySpawn::ByServer
         }
     );
+}
+
+/// A check the reader asked for, failed before any release was found.
+fn failed_check() -> UpdateState {
+    UpdateState::Failed {
+        phase: shaman_protocol::update::UpdateFailurePhase::Check,
+        message: "GitHub Releases could not be reached.".to_owned(),
+        retry_at: None,
+        release: None,
+        user_initiated: true,
+    }
+}
+
+#[test]
+fn a_retry_downloads_again_what_failed_to_download_and_checks_again_what_failed_to_check() {
+    let mut window = attached();
+    window.stands(snapshot(failed()));
+    window.rt.update(|window, tx| window.open_settings(tx));
+    window.rt.frame(0.0);
+    assert_eq!(
+        text_of(&window.rt, "settings-update-status"),
+        "The last download failed"
+    );
+    window.rt.update(|window, _| window.settings.close());
+    window.rt.frame(0.0);
+    press(&mut window.rt, PILL_KEY);
+    window.update_asks();
+    press(&mut window.rt, "update-popover-retry");
+    assert_eq!(window.update_asks(), vec![UpdateAsk::Stage]);
+
+    window.answer(UpdateAnswer::Standing {
+        ask: UpdateAsk::Stage,
+        snapshot: Box::new(snapshot(failed_check())),
+    });
+    assert_eq!(text_of(&window.rt, "update-popover-retry"), "Retry check");
+    press(&mut window.rt, "update-popover-retry");
+    assert_eq!(window.update_asks(), vec![UpdateAsk::Check]);
+    window.rt.update(|window, _| window.close_update_surface());
+    window.answer(UpdateAnswer::Standing {
+        ask: UpdateAsk::Check,
+        snapshot: Box::new(snapshot(failed_check())),
+    });
+    window.rt.update(|window, tx| window.open_settings(tx));
+    window.rt.frame(0.0);
+    assert_eq!(
+        text_of(&window.rt, "settings-update-status"),
+        "The last check failed"
+    );
+    assert!(present(&window.rt, "settings-update-retry"));
+}
+
+#[test]
+fn with_no_release_newer_the_surfaces_name_the_version_running_and_offer_a_check() {
+    let mut window = attached();
+    window.stands(snapshot(failed_check()));
+    press(&mut window.rt, PILL_KEY);
+    assert_eq!(
+        text_of(&window.rt, "update-popover-title"),
+        format!("Shaman v{CURRENT}")
+    );
+    assert_eq!(
+        text_of(&window.rt, "update-popover-standing"),
+        "The last check failed"
+    );
+    assert!(!present(&window.rt, "update-popover-notes"));
+    window.rt.update(|window, _| window.close_update_surface());
+
+    window.stands(snapshot(UpdateState::UpToDate {
+        checked_at: SessionTimestamp(1),
+    }));
+    window.rt.update(|window, tx| {
+        window.run_command(SemanticCommandId::UpdateOpen, tx);
+    });
+    window.rt.frame(0.0);
+    assert_eq!(text_of(&window.rt, "update-sheet-title"), "Software update");
+    assert!(text_of(&window.rt, "update-sheet-version").contains(&format!("v{CURRENT}")));
+    assert!(!text_of(&window.rt, "update-sheet-version").contains('→'));
+    assert_eq!(text_of(&window.rt, "update-sheet-status"), "Up to date");
+    assert!(present(&window.rt, "update-sheet-standing"));
+    assert!(!present(&window.rt, "update-sheet-notes"));
+    window.update_asks();
+    press(&mut window.rt, "update-sheet-check");
+    assert_eq!(window.update_asks(), vec![UpdateAsk::Check]);
+
+    // A release no newer than the one running is no update to name either.
+    window.stands(snapshot(UpdateState::Available {
+        release: shaman_protocol::update::ReleaseSummary {
+            version: CURRENT.to_owned(),
+            ..fixture::release()
+        },
+        manual_only: None,
+    }));
+    assert_eq!(text_of(&window.rt, "update-sheet-title"), "Software update");
+}
+
+#[test]
+fn the_sheet_opened_before_the_updater_has_said_says_it_is_reading_and_esc_takes_it_away() {
+    let mut window = attached();
+    assert!(window.rt.state.model.update().snapshot().is_none());
+    window.rt.update(|window, tx| {
+        window.run_command(SemanticCommandId::UpdateOpen, tx);
+    });
+    window.rt.frame(0.0);
+    assert_eq!(
+        text_of(&window.rt, "update-sheet-reading"),
+        "Reading how updates stand…"
+    );
+    window.key(RuneKey::Escape);
+    assert_eq!(window.rt.state.update.surface, Surface::Closed);
+    assert!(!present(&window.rt, "update-sheet"));
+}
+
+#[test]
+fn review_under_the_reconnect_overlay_leaves_the_settings_view_open_and_opens_nothing() {
+    let mut window = attached();
+    window.stands(snapshot(ready()));
+    window.rt.update(|window, tx| window.open_settings(tx));
+    land(
+        &mut window.rt,
+        server(ManagedEvent::Recovering(
+            shaman_managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(50),
+                unreachable: None,
+            },
+        )),
+    );
+    hand(
+        &mut window.rt,
+        RuntimeEvent::GraceElapsed(shaman_protocol::Outlook::Local),
+    );
+    assert!(window.rt.state.reconnect_overlay_open());
+    window.rt.update(|window, _| window.open_update_sheet());
+    assert!(window.rt.state.settings.is_open());
+    assert_eq!(window.rt.state.update.surface, Surface::Closed);
+}
+
+#[test]
+fn what_the_updater_is_asked_with_no_run_to_carry_it_is_asked_of_the_next_run() {
+    let Opened { mut rt, .. } = opened();
+    rt.update(|window, _| {
+        // The Server went: its journal is to be read, with no run to read it.
+        window.model.update_mut().server_lost();
+        window.reply(Vec::new());
+    });
+    let mut replies = running(&mut rt);
+    let asks: Vec<_> = asked(&mut replies)
+        .into_iter()
+        .filter_map(|ask| match ask {
+            Ask::Runtime(RuntimeRequest::Update(ask)) => Some(ask),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        asks.contains(&UpdateAsk::ReadJournal),
+        "the reading is kept for the run, never latched and lost: {asks:?}"
+    );
+}
+
+#[test]
+fn a_new_build_met_as_the_window_starts_again_quits_it_and_says_so_should_it_stay_open() {
+    let mut window = attached();
+    window.applying(ApplyPhase::Starting);
+    window
+        .rt
+        .update(|window, _| window.timings.update_quit_fallback = Duration::from_millis(50));
+    // The run fails as the helper has the Server down, and the reader starts again.
+    land(
+        &mut window.rt,
+        StartEvent::Failed(crate::scenes::start_failure(crate::start::Cause::Lost)),
+    );
+    press(&mut window.rt, "try-again");
+    assert!(!matches!(
+        window.rt.state.server,
+        crate::whole_window::ServerStanding::Attached
+    ));
+    land(
+        &mut window.rt,
+        StartEvent::AnotherRelease(AnotherRelease::Updated),
+    );
+    assert_eq!(window.quits(), 1);
+    assert!(present(&window.rt, "update-applying"));
+    window.rt.frame(0.06);
+    window.rt.frame(0.0);
+    assert_eq!(text_of(&window.rt, "update-applying-title"), UPDATED);
+    assert!(present(&window.rt, "update-applying-quit"));
+}
+
+#[test]
+fn the_window_waits_out_the_helper_before_offering_quit() {
+    let timings = crate::whole_window::Timings::default();
+    assert!(
+        timings.update_quit_fallback > shaman_protocol::update::DESKTOP_WAIT,
+        "the helper has given the window up by the time it says it is still open"
+    );
+}
+
+#[test]
+fn every_run_of_the_app_claims_a_rollback_as_the_same_claimant() {
+    let config = crate::start::StartConfig::new(
+        shaman_managed_client::ManagedClientConfig::new(std::env::temp_dir(), "debug").unwrap(),
+        std::env::temp_dir().join("shaman"),
+    );
+    assert_eq!(config.clone().notice_claimant, config.notice_claimant);
 }

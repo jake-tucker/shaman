@@ -582,7 +582,8 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             shift: true,
             ..BARE
         };
-        let mode = crate::update::card::mode_segment_key("auto");
+        // Rune's segmented control keys its segments by place: "Auto" is the first.
+        let mode = "segment0".to_owned();
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
         send_key(&mut rt, Key::Tab, BARE);

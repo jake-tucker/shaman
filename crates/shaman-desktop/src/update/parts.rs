@@ -5,7 +5,7 @@ use rune::{Cursor, El, Icon, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use shaman_client_model::status::StatusRole;
 use shaman_client_model::update::{
-    ReleaseNotesReading, manual_reason_words, release_note_items, verification_items,
+    ReleaseNotesReading, UpdateOffer, manual_reason_words, release_note_items, verification_items,
 };
 use shaman_protocol::update::{ManualGuidance, VerificationSummary};
 
@@ -369,4 +369,82 @@ pub(crate) fn progress_bar(percent: u8, height: f32, kit: &Kit) -> El {
         track = track.child(el().h_full().grow(1.0 - filled));
     }
     track
+}
+
+/// What the surfaces head themselves with: the release an update moves to, or the version running where there is
+/// none newer, or Shaman alone before the updater has said.
+pub(crate) fn headline(window: &Window) -> String {
+    let standing = window.model.update();
+    match (standing.newer_release(), standing.snapshot()) {
+        (Some(release), _) => format!("Shaman {}", release.version),
+        (None, Some(snapshot)) => format!("Shaman v{}", snapshot.current_version),
+        (None, None) => "Shaman".to_owned(),
+    }
+}
+
+/// How the updater stands, in its words, in the colour its tone takes.
+pub(crate) fn status(window: &Window, key: &str, kit: &Kit) -> El {
+    let status = window.model.update().status();
+    let ink = status
+        .tone
+        .map_or(kit.c.text_muted, |tone| theme::role(kit, tone));
+    text(status.words)
+        .key(key.to_owned())
+        .font(kit.ty.small_medium)
+        .color(ink)
+}
+
+/// The offers a surface draws as its primary button, the first offered of them.
+const PRIMARY: [UpdateOffer; 5] = [
+    UpdateOffer::Apply,
+    UpdateOffer::Download,
+    UpdateOffer::RetryDownload,
+    UpdateOffer::RetryCheck,
+    UpdateOffer::Check,
+];
+
+/// The primary of what may be done of the update as the updater stands, where one of it is a button's.
+pub(crate) fn primary_offer(window: &Window) -> Option<UpdateOffer> {
+    window
+        .model
+        .update()
+        .offers()
+        .into_iter()
+        .find(|offer| PRIMARY.contains(offer))
+}
+
+/// What a button does when pressed.
+type Handler = fn(&mut Window);
+
+/// What a surface's button for `offer` does, and the last part of its key.
+fn offer_handler(offer: UpdateOffer) -> Option<(Handler, &'static str)> {
+    Some(match offer {
+        UpdateOffer::Apply => (Window::open_update_confirm, "update"),
+        UpdateOffer::Download => (Window::stage_update, "download"),
+        UpdateOffer::RetryDownload | UpdateOffer::RetryCheck => (Window::retry_update, "retry"),
+        UpdateOffer::Check => (Window::check_for_update, "check"),
+        UpdateOffer::Snooze => (Window::snooze_update, "snooze"),
+        UpdateOffer::Close => (Window::close_update_surface, "close-offer"),
+        UpdateOffer::CopyCommand | UpdateOffer::CopyReleaseUrl => return None,
+    })
+}
+
+/// The button for `offer`, saying `words`, keyed `<surface>-<what it does>`.
+pub(crate) fn offer_button(
+    offer: UpdateOffer,
+    words: String,
+    variant: ButtonVariant,
+    size: ControlSize,
+    surface: &str,
+    kit: &Kit,
+) -> Option<El> {
+    let (handler, name) = offer_handler(offer)?;
+    Some(
+        Button::new(words)
+            .variant(variant)
+            .control_size(size)
+            .on_press(handler)
+            .build(kit)
+            .key(format!("{surface}-{name}")),
+    )
 }

@@ -4,7 +4,7 @@
 use rune::{Cursor, El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Spinner};
 use shaman_client_model::status::StatusRole;
-use shaman_client_model::update::{UpdateIndicator, download_percent};
+use shaman_client_model::update::{UpdateIndicator, UpdateOffer, download_percent};
 use shaman_protocol::update::UpdateState;
 
 use super::parts::{self, NotesFoot, UPDATE_ICON};
@@ -97,51 +97,29 @@ pub(crate) fn pill(window: &Window, kit: &Kit) -> Option<El> {
     )
 }
 
-/// What the popover's header says beneath the release's name.
-fn standing_words(window: &Window) -> String {
-    let standing = window.model.update();
-    let Some(snapshot) = standing.snapshot() else {
-        return "Reading how updates stand…".to_owned();
-    };
-    match &snapshot.state {
-        UpdateState::Ready { .. } => "Ready to install".to_owned(),
-        UpdateState::Available {
-            manual_only: Some(_),
-            ..
-        } => "Install it by hand".to_owned(),
-        UpdateState::Available { .. } => "Available to download".to_owned(),
-        UpdateState::Downloading {
-            bytes_downloaded,
-            total_bytes,
-            ..
-        } => format!(
-            "Downloading · {}%",
-            download_percent(*bytes_downloaded, *total_bytes)
-        ),
-        UpdateState::Verifying { .. } => "Verifying its signature…".to_owned(),
-        UpdateState::Failed { .. } => "The update failed".to_owned(),
-        UpdateState::Checking => "Checking for updates…".to_owned(),
-        UpdateState::Idle { .. } | UpdateState::UpToDate { .. } | UpdateState::Applying { .. } => {
-            "Up to date".to_owned()
-        }
+/// What the popover's primary button says for `offer`.
+fn primary_words(offer: UpdateOffer) -> &'static str {
+    match offer {
+        UpdateOffer::Apply => "Update…",
+        UpdateOffer::Download => "Download",
+        UpdateOffer::RetryDownload => "Retry download",
+        UpdateOffer::RetryCheck => "Retry check",
+        _ => "Check now",
     }
 }
 
-/// The popover beneath the pill: the release's name, whether it is signed and verified, its highlights and how many
-/// versions it skips, and what may be done of it.
+/// The popover beneath the pill: the release, whether it is signed and verified, how the updater stands, the release's
+/// highlights and how many versions it skips, and what may be done of it. With no release newer than the one running,
+/// it names the version running and offers a check.
 pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if window.update.surface != Surface::Popover {
         return;
     }
     let c = &kit.c;
     let standing = window.model.update();
-    let version = standing
-        .release()
-        .map(|release| release.version.clone())
-        .unwrap_or_default();
 
     let mut name = row().gap(6.0).center_y().child(
-        text(format!("Shaman {version}"))
+        text(parts::headline(window))
             .key("update-popover-title")
             .font(kit.ty.ui_medium)
             .color(c.text_base),
@@ -157,12 +135,12 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(
-            col().grow(1.0).min_w(0.0).gap(1.0).child(name).child(
-                text(standing_words(window))
-                    .key("update-popover-standing")
-                    .font(kit.ty.small)
-                    .color(c.text_muted),
-            ),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(name)
+                .child(parts::status(window, "update-popover-standing", kit)),
         )
         .child(
             IconButton::new(kit.glyph.close)
@@ -216,7 +194,7 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .wrap(),
         );
     }
-    if standing.release().is_some() {
+    if standing.newer_release().is_some() {
         body = body.child(parts::release_notes(
             window,
             "update-popover-notes",
@@ -225,8 +203,17 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
             NotesFoot::Sheet,
             kit,
         ));
+    } else if let Some(never) = standing.never_checks_words() {
+        body = body.child(
+            text(never)
+                .key("update-popover-never")
+                .font(kit.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
     }
 
+    let offers = standing.offers();
     let mut footer = row()
         .key("update-popover-actions")
         .w_full()
@@ -235,58 +222,39 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base);
-    if standing.can_snooze() {
-        footer = footer.child(
-            Button::new("Snooze")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(Window::snooze_update)
-                .build(kit)
-                .key("update-popover-snooze"),
-        );
+    if offers.contains(&UpdateOffer::Snooze) {
+        footer = footer.children(parts::offer_button(
+            UpdateOffer::Snooze,
+            "Snooze".to_owned(),
+            ButtonVariant::Ghost,
+            ControlSize::Small,
+            "update-popover",
+            kit,
+        ));
     }
     footer = footer.child(el().grow(1.0));
-    let primary = match state {
-        Some(UpdateState::Ready { .. }) if standing.can_apply() => Some(
-            Button::new("Update…")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(Window::open_update_confirm)
-                .build(kit)
-                .key("update-popover-update")
-                .autofocus(),
-        ),
-        Some(UpdateState::Available {
-            manual_only: None, ..
-        }) if standing.can_stage() => Some(
-            Button::new("Download")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(Window::stage_update)
-                .build(kit)
-                .key("update-popover-download")
-                .autofocus(),
-        ),
-        Some(UpdateState::Failed { .. }) => Some(
-            Button::new("Retry")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(Window::retry_update)
-                .build(kit)
-                .key("update-popover-retry")
-                .autofocus(),
-        ),
-        _ => None,
-    };
-    footer = footer.child(primary.unwrap_or_else(|| {
-        Button::new("Close")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press(Window::close_update_surface)
-            .build(kit)
-            .key("update-popover-dismiss")
-            .autofocus()
-    }));
+    let primary = parts::primary_offer(window).and_then(|offer| {
+        parts::offer_button(
+            offer,
+            primary_words(offer).to_owned(),
+            ButtonVariant::Contrast,
+            ControlSize::Small,
+            "update-popover",
+            kit,
+        )
+    });
+    footer = footer.child(
+        primary
+            .unwrap_or_else(|| {
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(Window::close_update_surface)
+                    .build(kit)
+                    .key("update-popover-dismiss")
+            })
+            .autofocus(),
+    );
 
     let card = col()
         .key("update-popover")

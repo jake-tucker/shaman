@@ -82,7 +82,8 @@ pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) 
             config.client.data_dir().join("updates"),
             config.journal_poll,
         )
-        .spawning_apply_helper(apply_spawn());
+        .spawning_apply_helper(apply_spawn())
+        .claiming_notices_as(config.notice_claimant);
     drive(runtime, config, land).await;
 }
 

@@ -14,11 +14,8 @@
 //! later, it says so and offers "Quit". A rollback ends the overlay as the old Server answers again, and the Notice
 //! the Server gives this window of it stands in the notice strip with "Show log".
 
-use std::path::PathBuf;
-
 use rune::{Key, KeyEvent, Mods, Tx};
 use shaman_client_model::update::{UpdateAnswer, UpdateHeard, UpdateIndicator};
-use shaman_client_runtime::RuntimeRequest;
 use shaman_protocol::update::UpdateState;
 
 use crate::run::Ask;
@@ -75,22 +72,12 @@ pub(crate) struct UpdateView {
     pub(crate) pill: Option<[f32; 4]>,
     /// Set once Shaman was updated under the window.
     pub(crate) handover: Option<Handover>,
-    /// The log each rollback the Server gave this window the Notice of points at, by the rollback's id.
-    pub(crate) rollback_logs: Vec<(uuid::Uuid, PathBuf)>,
 }
 
 impl UpdateView {
     /// Whether any of the software update's surfaces stands over the window.
     pub(crate) fn is_open(&self) -> bool {
         self.surface != Surface::Closed
-    }
-
-    /// The log the rollback `notice` points at, where the Server gave this window its Notice.
-    pub(crate) fn rollback_log(&self, notice: uuid::Uuid) -> Option<&PathBuf> {
-        self.rollback_logs
-            .iter()
-            .find(|(id, _)| *id == notice)
-            .map(|(_, log)| log)
     }
 }
 
@@ -99,33 +86,23 @@ impl Window {
     /// Notice is claimed only while the window can show it, attached to its Server's panes.
     pub(crate) fn update_asks(&mut self) -> Vec<Ask> {
         let presentable = matches!(self.server, ServerStanding::Attached);
-        self.model
-            .update_mut()
-            .take_asks(presentable)
-            .into_iter()
-            .map(|ask| Ask::Runtime(RuntimeRequest::Update(ask)))
-            .collect()
+        shaman_client_runtime::owed::update_asks(&mut self.model, presentable)
     }
 
-    /// Takes what one of the model's asks of the updater came to: a rollback the Server gave this window the Notice
-    /// of keeps its log for the notice strip's "Show log", and an apply refused stands the sheet again, saying why.
+    /// Takes what one of the model's asks of the updater came to: an apply refused stands the sheet again, saying
+    /// why. A rollback the Server gave this window the Notice of is the model's to raise, with its log.
     pub(crate) fn take_update_answer(&mut self, answer: UpdateAnswer) {
-        match self.model.hear_update_answer(answer) {
-            UpdateHeard::Nothing => {}
-            UpdateHeard::RolledBack(notice) => {
-                self.update.rollback_logs.push((notice.id, notice.log_path));
-            }
-            UpdateHeard::ApplyRefused(_) => {
-                self.open_update_sheet();
-            }
+        if let UpdateHeard::ApplyRefused(_) = self.model.hear_update_answer(answer) {
+            self.open_update_sheet();
         }
     }
 
-    /// Whether the applying overlay stands over the window: an apply watched whose helper has not been seen to go, or
-    /// Shaman updated under the window.
+    /// Whether the applying overlay stands over the window: Shaman updated under the window, whatever the window
+    /// stands in, or, attached, an apply watched whose helper has not been seen to go.
     pub(crate) fn applying_overlay_open(&self) -> bool {
-        matches!(self.server, ServerStanding::Attached)
-            && (self.model.update().applying_overlay().is_some() || self.update.handover.is_some())
+        self.update.handover.is_some()
+            || (matches!(self.server, ServerStanding::Attached)
+                && self.model.update().applying_overlay().is_some())
     }
 
     /// Whether the window may open a software update surface: attached, with nothing modal over it.
@@ -163,6 +140,9 @@ impl Window {
 
     /// Opens the split sheet, as "View full release notes →", Settings' "Review" and "Software update…" do.
     pub(crate) fn open_update_sheet(&mut self) {
+        if !self.may_open_update() {
+            return;
+        }
         if self.settings.is_open() {
             self.settings.close();
         }
@@ -229,12 +209,10 @@ impl Window {
         }
     }
 
-    /// Tries a failed download again where the release may still be staged, and checks again otherwise.
+    /// Tries what failed again: a download downloaded again, a check checked again.
     pub(crate) fn retry_update(&mut self) {
-        if self.model.update().can_stage() {
-            self.stage_update();
-        } else {
-            self.check_for_update();
+        if self.model.update_mut().ask_retry() {
+            self.reply(Vec::new());
         }
     }
 
@@ -266,13 +244,6 @@ impl Window {
         };
         if let Some(url) = url {
             self.services.links.open(tx, &url);
-        }
-    }
-
-    /// Reveals the log the rollback `notice` points at in the platform's file manager.
-    pub(crate) fn reveal_rollback_log(&mut self, notice: uuid::Uuid, tx: &mut Tx) {
-        if let Some(log) = self.update.rollback_log(notice).cloned() {
-            self.services.files.reveal(tx, &log);
         }
     }
 

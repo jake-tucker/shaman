@@ -3,8 +3,8 @@
 //! may be done of it. What an apply interrupts is the confirmation's alone.
 
 use rune::{El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
-use shaman_client_model::update::{download_percent, install_kind_words, track_words};
+use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use shaman_client_model::update::{UpdateOffer, download_percent, install_kind_words, track_words};
 use shaman_protocol::update::UpdateState;
 
 use super::Surface;
@@ -43,21 +43,22 @@ fn fact(key: &str, label: &str, value: String, kit: &Kit) -> El {
         )
 }
 
-/// Pushes the split sheet and its scrim into `layer` while it stands; it stays beneath the confirmation it opens.
+/// Pushes the split sheet and its scrim into `layer` while it stands; it stays beneath the confirmation it opens. Until
+/// the updater has said how it stands the sheet says it is reading it, and with no release newer than the one running
+/// it says how the updater stands and offers a check.
 pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     if window.update.surface != Surface::Sheet {
         return;
     }
     let c = &kit.c;
     let standing = window.model.update();
-    let Some(snapshot) = standing.snapshot() else {
-        return;
+    let newer = standing
+        .newer_release()
+        .map(|release| release.version.clone());
+    let title = match &newer {
+        Some(target) => format!("Update to Shaman {target}"),
+        None => "Software update".to_owned(),
     };
-    let target = standing
-        .release()
-        .map(|release| release.version.clone())
-        .unwrap_or_else(|| snapshot.current_version.clone());
-    let title = format!("Update to Shaman {target}");
 
     let header = row()
         .w_full()
@@ -85,84 +86,106 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 .size(22.0, 22.0),
         );
 
-    let notes = col()
-        .key("update-sheet-left")
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(20.0)
-        .gap(10.0)
-        .child(
-            text(format!("What's new since v{}", snapshot.current_version))
-                .font(kit.ty.small_medium)
-                .color(c.text_muted),
-        )
-        .child(if standing.release().is_some() {
-            parts::release_notes(
-                window,
-                "update-sheet-notes",
-                NOTES_HEIGHT,
-                false,
-                NotesFoot::GitHub,
-                kit,
-            )
-        } else {
-            text("No newer release is known yet.")
+    let content = match standing.snapshot() {
+        None => row().w_full().padding(20.0).child(
+            text("Reading how updates stand…")
+                .key("update-sheet-reading")
                 .font(kit.ty.body)
-                .color(c.text_muted)
-        });
-
-    let mut card = col()
-        .key("update-sheet-facts")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(kit.radius.lg)
-        .fill(c.bg_base)
-        .border(1.0, c.border_base)
-        .child(fact(
-            "update-sheet-version",
-            "Version",
-            format!("v{} → v{target}", snapshot.current_version),
-            kit,
-        ))
-        .child(fact(
-            "update-sheet-install",
-            "Install",
-            format!(
-                "{} · {}",
-                install_kind_words(snapshot.install_kind),
-                track_words(snapshot.track)
-            ),
-            kit,
-        ))
-        .child(
-            text(snapshot.install_path.display().to_string())
-                .key("update-sheet-path")
-                .font(kit.ty.small)
-                .color(c.text_faint)
-                .truncate()
-                .selectable(true),
-        );
-    if let UpdateState::Ready { checks, .. } = &snapshot.state {
-        card = card.child(
-            col()
+                .color(c.text_muted),
+        ),
+        Some(snapshot) => {
+            let left = col()
+                .key("update-sheet-left")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(20.0)
+                .gap(10.0);
+            let left = match &newer {
+                Some(_) => left
+                    .child(
+                        text(format!("What's new since v{}", snapshot.current_version))
+                            .font(kit.ty.small_medium)
+                            .color(c.text_muted),
+                    )
+                    .child(parts::release_notes(
+                        window,
+                        "update-sheet-notes",
+                        NOTES_HEIGHT,
+                        false,
+                        NotesFoot::GitHub,
+                        kit,
+                    )),
+                None => left.child(
+                    text(match (&snapshot.state, standing.never_checks_words()) {
+                        (_, Some(never)) => never.to_owned(),
+                        (UpdateState::Failed { message, .. }, None) => message.clone(),
+                        (UpdateState::Checking, None) => "Checking for a newer Shaman…".to_owned(),
+                        (_, None) => format!(
+                            "Shaman v{} is the newest release known.",
+                            snapshot.current_version
+                        ),
+                    })
+                    .key("update-sheet-standing")
+                    .font(kit.ty.body)
+                    .color(c.text_muted)
+                    .wrap()
+                    .selectable(true),
+                ),
+            };
+            let version = match &newer {
+                Some(target) => format!("v{} → v{target}", snapshot.current_version),
+                None => format!("v{}", snapshot.current_version),
+            };
+            let mut card = col()
+                .key("update-sheet-facts")
                 .w_full()
-                .pt(6.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-                .child(parts::verification_badges(checks, kit)),
-        );
-    }
-
-    let rail = col()
-        .key("update-sheet-rail")
-        .w(RAIL_WIDTH)
-        .padding(16.0)
-        .gap(12.0)
-        .fill(c.layer_02)
-        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
-        .child(card)
-        .child(el().grow(1.0))
-        .child(actions(window, &target, kit));
+                .padding(12.0)
+                .gap(8.0)
+                .radius(kit.radius.lg)
+                .fill(c.bg_base)
+                .border(1.0, c.border_base)
+                .child(fact("update-sheet-version", "Version", version, kit))
+                .child(fact(
+                    "update-sheet-install",
+                    "Install",
+                    format!(
+                        "{} · {}",
+                        install_kind_words(snapshot.install_kind),
+                        track_words(snapshot.track)
+                    ),
+                    kit,
+                ))
+                .child(
+                    text(snapshot.install_path.display().to_string())
+                        .key("update-sheet-path")
+                        .font(kit.ty.small)
+                        .color(c.text_faint)
+                        .truncate()
+                        .selectable(true),
+                )
+                .child(parts::status(window, "update-sheet-status", kit));
+            if let UpdateState::Ready { checks, .. } = &snapshot.state {
+                card = card.child(
+                    col()
+                        .w_full()
+                        .pt(6.0)
+                        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                        .child(parts::verification_badges(checks, kit)),
+                );
+            }
+            let rail = col()
+                .key("update-sheet-rail")
+                .w(RAIL_WIDTH)
+                .padding(16.0)
+                .gap(12.0)
+                .fill(c.layer_02)
+                .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+                .child(card)
+                .child(el().grow(1.0))
+                .child(actions(window, newer.as_deref(), kit));
+            row().w_full().min_h(0.0).child(left).child(rail)
+        }
+    };
 
     let panel = col()
         .key("update-sheet")
@@ -177,7 +200,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .border(1.0, c.border_base)
         .token_motion(kit.motion.overlay)
         .child(header)
-        .child(row().w_full().min_h(0.0).child(notes).child(rail));
+        .child(content);
     let panel = kit
         .elevate(panel, &kit.elevation.overlay)
         .modal(true, Window::close_update_surface)
@@ -205,8 +228,20 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     );
 }
 
+/// What the sheet's primary button says for `offer`, the update moving to `target`.
+fn primary_words(offer: UpdateOffer, target: Option<&str>) -> String {
+    match (offer, target) {
+        (UpdateOffer::Apply, _) => "Update…".to_owned(),
+        (UpdateOffer::Download, Some(target)) => format!("Download v{target}"),
+        (UpdateOffer::Download, None) => "Download".to_owned(),
+        (UpdateOffer::RetryDownload, _) => "Retry download".to_owned(),
+        (UpdateOffer::RetryCheck, _) => "Retry check".to_owned(),
+        _ => "Check now".to_owned(),
+    }
+}
+
 /// What may be done of the update as the updater stands, at the foot of the rail.
-fn actions(window: &Window, target: &str, kit: &Kit) -> El {
+fn actions(window: &Window, target: Option<&str>, kit: &Kit) -> El {
     let c = &kit.c;
     let standing = window.model.update();
     let state = standing.snapshot().map(|snapshot| &snapshot.state);
@@ -220,35 +255,12 @@ fn actions(window: &Window, target: &str, kit: &Kit) -> El {
                 .wrap(),
         );
     }
-    let wide = |button: El| button.w_full();
     match state {
-        Some(UpdateState::Ready { .. }) if standing.can_apply() => {
-            actions = actions.child(wide(
-                Button::new("Update…")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(Window::open_update_confirm)
-                    .build(kit)
-                    .key("update-sheet-update")
-                    .autofocus(),
-            ));
-        }
         Some(UpdateState::Available {
             manual_only: Some(guidance),
             ..
         }) => {
             actions = actions.child(parts::manual_guidance(guidance, window.update.copied, kit));
-        }
-        Some(UpdateState::Available { .. }) if standing.can_stage() => {
-            actions = actions.child(wide(
-                Button::new(format!("Download v{target}"))
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(Window::stage_update)
-                    .build(kit)
-                    .key("update-sheet-download")
-                    .autofocus(),
-            ));
         }
         Some(UpdateState::Downloading {
             bytes_downloaded,
@@ -265,55 +277,48 @@ fn actions(window: &Window, target: &str, kit: &Kit) -> El {
                 )
                 .child(parts::progress_bar(percent, 4.5, kit));
         }
-        Some(UpdateState::Verifying { .. }) => {
+        Some(UpdateState::Failed { message, .. }) if target.is_some() => {
             actions = actions.child(
-                text("Verifying its signature…")
-                    .key("update-sheet-verifying")
-                    .font(kit.ty.small_medium)
-                    .color(c.text_base),
+                text(message.clone())
+                    .key("update-sheet-failure")
+                    .font(kit.ty.small)
+                    .color(c.danger.fg)
+                    .wrap()
+                    .selectable(true),
             );
-        }
-        Some(UpdateState::Failed { message, .. }) => {
-            actions = actions
-                .child(
-                    text(message.clone())
-                        .key("update-sheet-failure")
-                        .font(kit.ty.small)
-                        .color(c.danger.fg)
-                        .wrap()
-                        .selectable(true),
-                )
-                .child(wide(
-                    Button::new("Retry download")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(Window::retry_update)
-                        .build(kit)
-                        .key("update-sheet-retry")
-                        .autofocus(),
-                ));
-        }
-        _ if standing.can_check() => {
-            actions = actions.child(wide(
-                Button::new("Check now")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(Window::check_for_update)
-                    .build(kit)
-                    .key("update-sheet-check"),
-            ));
         }
         _ => {}
     }
-    if standing.can_snooze() {
-        actions = actions.child(wide(
-            Button::new("Snooze")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(Window::snooze_update)
-                .build(kit)
-                .key("update-sheet-snooze"),
-        ));
+    if let Some(offer) = parts::primary_offer(window) {
+        let variant = if offer == UpdateOffer::Check {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Contrast
+        };
+        actions = actions.children(
+            parts::offer_button(
+                offer,
+                primary_words(offer, target),
+                variant,
+                ControlSize::Regular,
+                "update-sheet",
+                kit,
+            )
+            .map(|button| button.w_full().autofocus()),
+        );
+    }
+    if standing.offers().contains(&UpdateOffer::Snooze) {
+        actions = actions.children(
+            parts::offer_button(
+                UpdateOffer::Snooze,
+                "Snooze".to_owned(),
+                ButtonVariant::Ghost,
+                ControlSize::Small,
+                "update-sheet",
+                kit,
+            )
+            .map(El::w_full),
+        );
     }
     actions
 }

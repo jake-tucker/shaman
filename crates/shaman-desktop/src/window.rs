@@ -696,9 +696,19 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
         // chords do nothing (macOS ⌘Q / ⌘W still quit).
         .on_key_preview(Window::resolve_window_key);
     match &window.server {
-        ServerStanding::WholeWindow(state) => root
-            .child(whole_window_band(kit, controls))
-            .child(whole_window::view(window, state, kit)),
+        ServerStanding::WholeWindow(state) => {
+            let root = root
+                .child(whole_window_band(kit, controls))
+                .child(whole_window::view(window, state, kit));
+            // Shaman updated under a window its run has ended in still says so, and offers "Quit" should it stay.
+            let mut layer = Vec::new();
+            crate::update::applying_view(window, kit, &mut layer);
+            if layer.is_empty() {
+                root
+            } else {
+                rune_kit::root(root, layer)
+            }
+        }
         ServerStanding::Attached => {
             if window.onboarding.is_open() {
                 let mut layer = Vec::new();

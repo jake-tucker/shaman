@@ -48,8 +48,8 @@ pub(crate) enum StripNoticeId {
 pub(crate) enum NoticeAction {
     /// Reveals the Channel's `server.log` in the platform's file manager.
     ShowLog,
-    /// Reveals the log the apply helper of the rollback it names kept, in the platform's file manager.
-    ShowUpdateLog(uuid::Uuid),
+    /// Reveals the log the Notice points at, an apply helper's, in the platform's file manager.
+    ShowNoticeLog(std::path::PathBuf),
     /// Opens the "Restart server" confirmation dialog (offered on the
     /// shell-environment notice once the reader has fixed their profile).
     RestartServer,
@@ -64,7 +64,7 @@ pub(crate) enum NoticeAction {
 impl NoticeAction {
     fn label(&self) -> &'static str {
         match self {
-            NoticeAction::ShowLog | NoticeAction::ShowUpdateLog(_) => "Show log",
+            NoticeAction::ShowLog | NoticeAction::ShowNoticeLog(_) => "Show log",
             NoticeAction::RestartServer => crate::restart::TITLE,
             #[cfg(test)]
             NoticeAction::Custom { label, .. } => label,
@@ -137,13 +137,8 @@ impl NoticeStrip {
     }
 
     /// Synchronises the strip with the model's shared Notices: `has_log` says whether the Channel's `server.log` is
-    /// known, and `has_rollback_log` whether a rollback's log is.
-    pub(crate) fn sync_from_model(
-        &mut self,
-        model: &ClientModel,
-        has_log: bool,
-        has_rollback_log: impl Fn(uuid::Uuid) -> bool,
-    ) {
+    /// known. A Notice pointing at a log of its own offers it.
+    pub(crate) fn sync_from_model(&mut self, model: &ClientModel, has_log: bool) {
         let active_model = model.notices().active();
         // Withdraw any model-backed Notice that the model itself has withdrawn.
         self.stack.retain(|entry| match &entry.kind {
@@ -151,23 +146,19 @@ impl NoticeStrip {
             _ => true,
         });
         for notice in active_model {
+            // A Notice pointing at a log of its own, a rollback's, offers it.
             // The detail of the diagnostics, and of the identity key that
             // stopped Serving or was refused, is in the Log; nothing is of a
-            // software-backed key hardware could keep instead. A rollback's
-            // is in the update's own log.
-            let action = match (&notice.kind, &notice.identity) {
+            // software-backed key hardware could keep instead.
+            let action = match (&notice.log, &notice.kind) {
+                (Some(log), _) => Some(NoticeAction::ShowNoticeLog(log.clone())),
                 (
+                    None,
                     NoticeKind::SettingsDiagnostics
                     | NoticeKind::IdentityStartupBlocked
                     | NoticeKind::IdentityRuntimeFailed,
-                    _,
                 ) if has_log => Some(NoticeAction::ShowLog),
-                (NoticeKind::UpdateRolledBack, NoticeIdentity::UpdateRolledBack(rollback))
-                    if has_rollback_log(*rollback) =>
-                {
-                    Some(NoticeAction::ShowUpdateLog(*rollback))
-                }
-                _ => None,
+                (None, _) => None,
             };
             self.raise(StripNotice {
                 kind: StripNoticeKind::Model(notice.kind.clone()),
@@ -184,11 +175,7 @@ impl Window {
     /// Synchronises the notice strip with the model's Notices.
     pub(crate) fn sync_notices(&mut self) {
         let has_log = self.server_log.is_some();
-        let update = &self.update;
-        self.notices
-            .sync_from_model(&self.model, has_log, |rollback| {
-                update.rollback_log(rollback).is_some()
-            });
+        self.notices.sync_from_model(&self.model, has_log);
     }
 
     /// Updates the notice strip for the outcome of a shell environment read.
@@ -243,7 +230,7 @@ impl Window {
         };
         match action {
             NoticeAction::ShowLog => self.reveal_server_log(tx),
-            NoticeAction::ShowUpdateLog(rollback) => self.reveal_rollback_log(rollback, tx),
+            NoticeAction::ShowNoticeLog(log) => self.services.files.reveal(tx, &log),
             NoticeAction::RestartServer => self.open_restart_dialog(),
             #[cfg(test)]
             NoticeAction::Custom { id, .. } => self.notices.triggered.push(id),

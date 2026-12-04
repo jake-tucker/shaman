@@ -5,25 +5,21 @@
 //! `updates.mode` is a Server Setting, which the tab's generic rows never list (`settings::lists_setting`), so it
 //! stands here alone and never twice.
 
-use rune::{Color, Cursor, El, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedMetrics};
-use shaman_client_model::status::StatusRole;
-use shaman_client_model::update::{Pending, download_percent, track_words};
-use shaman_protocol::settings::{SCHEMA, SettingDescriptor, keys};
-use shaman_protocol::update::{UpdateEligibility, UpdateState};
+use rune::{El, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use shaman_client_model::update::{Pending, UpdateOffer, track_words};
+use shaman_protocol::settings::{SCHEMA, SettingDescriptor, SettingValues, keys};
+use shaman_protocol::update::UpdateState;
 
 use super::parts::{self, REFRESH_ICON};
 use crate::settings::choice_words;
-use crate::theme;
 use crate::window::Window;
 
 /// The card's key.
 pub(crate) const CARD_KEY: &str = "settings-update-card";
 
-/// The key of `updates.mode`'s segment for the choice spelled `value`.
-pub(crate) fn mode_segment_key(value: &str) -> String {
-    format!("settings-update-mode-{value}")
-}
+/// The key of what holds `updates.mode`'s segmented control, whose segments are Rune's `segment<i>`.
+pub(crate) const MODE_KEY: &str = "settings-update-mode";
 
 /// `updates.mode` as the schema declares it.
 pub(crate) fn mode_descriptor() -> &'static SettingDescriptor {
@@ -33,67 +29,8 @@ pub(crate) fn mode_descriptor() -> &'static SettingDescriptor {
         .expect("the schema declares updates.mode")
 }
 
-/// What the card says of how the updater stands, in the colour it says it in.
-fn status(window: &Window, kit: &Kit) -> (String, Color) {
-    let c = &kit.c;
-    let info = theme::role(kit, StatusRole::Info);
-    let standing = window.model.update();
-    if standing.pending() == Some(Pending::Checking) {
-        return ("Checking…".to_owned(), c.text_muted);
-    }
-    let Some(snapshot) = standing.snapshot() else {
-        return ("Not checked yet".to_owned(), c.text_muted);
-    };
-    match &snapshot.eligibility {
-        UpdateEligibility::DevBuild => return ("Development build".to_owned(), c.text_muted),
-        UpdateEligibility::NonLastingPath => {
-            return ("Runs from a temporary location".to_owned(), c.text_muted);
-        }
-        _ => {}
-    }
-    match &snapshot.state {
-        UpdateState::Ready { release, .. } => {
-            (format!("v{} ready to install", release.version), info)
-        }
-        UpdateState::Available {
-            release,
-            manual_only: Some(_),
-        } => (
-            format!("v{} · install it by hand", release.version),
-            theme::role(kit, StatusRole::Warning),
-        ),
-        UpdateState::Available { release, .. } => (format!("v{} available", release.version), info),
-        UpdateState::Downloading {
-            release,
-            bytes_downloaded,
-            total_bytes,
-        } => (
-            format!(
-                "Downloading v{} · {}%",
-                release.version,
-                download_percent(*bytes_downloaded, *total_bytes)
-            ),
-            info,
-        ),
-        UpdateState::Verifying { release } => (format!("Verifying v{}…", release.version), info),
-        UpdateState::Checking => ("Checking…".to_owned(), c.text_muted),
-        UpdateState::Applying { target_version } => {
-            (format!("Updating to v{target_version}…"), info)
-        }
-        UpdateState::Failed { .. } => (
-            "The last check failed".to_owned(),
-            theme::role(kit, StatusRole::Error),
-        ),
-        UpdateState::UpToDate { .. } => (
-            "Up to date".to_owned(),
-            theme::role(kit, StatusRole::Success),
-        ),
-        UpdateState::Idle { .. } => ("Not checked yet".to_owned(), c.text_muted),
-    }
-}
-
-/// The card's button: "Review v<target>" where there is a release to review, "Check now" where a check may be asked
-/// for, busy while one is under way.
+/// The card's button: "Review v<target>" where there is a release newer than the one running, busy while a check is
+/// under way, and otherwise the check or retry the updater offers.
 fn action(window: &Window, kit: &Kit) -> Option<El> {
     let standing = window.model.update();
     if standing.pending() == Some(Pending::Checking)
@@ -107,7 +44,7 @@ fn action(window: &Window, kit: &Kit) -> Option<El> {
                 .key("settings-update-checking"),
         );
     }
-    if let Some(release) = standing.release() {
+    if let Some(release) = standing.newer_release() {
         return Some(
             Button::new(format!("Review v{}", release.version))
                 .variant(ButtonVariant::Contrast)
@@ -117,21 +54,38 @@ fn action(window: &Window, kit: &Kit) -> Option<El> {
                 .key("settings-update-review"),
         );
     }
-    standing.can_check().then(|| {
-        Button::new("Check now")
+    let (words, handler, key): (&'static str, fn(&mut Window), &str) =
+        match parts::primary_offer(window)? {
+            UpdateOffer::RetryDownload => (
+                "Retry download",
+                Window::retry_update,
+                "settings-update-retry",
+            ),
+            UpdateOffer::RetryCheck => {
+                ("Retry check", Window::retry_update, "settings-update-retry")
+            }
+            UpdateOffer::Check => (
+                "Check now",
+                Window::check_for_update,
+                "settings-update-check",
+            ),
+            _ => return None,
+        };
+    Some(
+        Button::new(words)
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .label_with(|font, ink| {
+            .label_with(move |font, ink| {
                 row()
                     .gap(5.0)
                     .center_y()
                     .child(rune::icon(&REFRESH_ICON, 12.0).color(ink))
-                    .child(text("Check now").font(font).color(ink))
+                    .child(text(words).font(font).color(ink))
             })
-            .on_press(Window::check_for_update)
+            .on_press(handler)
             .build(kit)
-            .key("settings-update-check")
-    })
+            .key(key),
+    )
 }
 
 /// The card, `stacked` where the sheet is too narrow to set the mode's control beside its words.
@@ -139,7 +93,6 @@ pub(crate) fn view(window: &Window, stacked: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let standing = window.model.update();
     let snapshot = standing.snapshot();
-    let (status_words, status_ink) = status(window, kit);
     let mut facts = Vec::new();
     if let Some(snapshot) = snapshot {
         facts.push(snapshot.install_path.display().to_string());
@@ -170,12 +123,7 @@ pub(crate) fn view(window: &Window, stacked: bool, kit: &Kit) -> El {
                             .font(kit.ty.ui_medium)
                             .color(c.text_base),
                     )
-                    .child(
-                        text(status_words)
-                            .key("settings-update-status")
-                            .font(kit.ty.small_medium)
-                            .color(status_ink),
-                    ),
+                    .child(parts::status(window, "settings-update-status", kit)),
             )
             .child(
                 text(facts.join(" · "))
@@ -273,91 +221,22 @@ fn words_capitalised(words: &str) -> String {
     })
 }
 
-/// `updates.mode`'s segmented control: a radio group of its choices, each pinned as it is pressed or chosen by keys.
+/// `updates.mode`'s segmented control: Rune's own, a radio group of its choices, one Tab stop, each choice pinned as
+/// it is picked by the pointer or the arrow keys.
 fn mode_control(window: &Window, descriptor: &'static SettingDescriptor, kit: &Kit) -> El {
-    let c = &kit.c;
-    let shaman_protocol::settings::SettingValues::Fixed(choices) = descriptor.values else {
+    let SettingValues::Fixed(choices) = descriptor.values else {
         return el();
     };
+    let words: Vec<String> = choices.iter().map(choice_words).collect();
     let current = window
         .settings
         .displayed_choice_index(descriptor, window.model.settings());
-    let m = kit
-        .metrics
-        .segmented
-        .unwrap_or_else(|| SegmentedMetrics::kit(kit));
-    let inner_h = m.height - 2.0 * m.inset;
-    let inner_r = (m.radius - m.inset).max(0.0);
-    let font = TextStyle {
-        line_height: 13.0,
-        ..kit.ty.ui
-    };
-    let mut track = row()
-        .key("settings-update-mode")
-        .role("radiogroup")
-        .label(descriptor.label)
-        .focus_group()
-        .equal_columns(choices.len())
-        .h(m.height)
-        .center_y()
-        .radius(m.radius)
-        .fill(c.layer_01)
-        .padding(m.inset)
-        .gap(m.gap)
-        .instant_changes()
-        .box_shadow(rune::Shadow {
-            spread: 0.5,
-            color: c.border_base,
-            ..Default::default()
-        });
-    if let Some(selected) = current {
-        track = track.child(
-            el().key("settings-update-mode-indicator")
-                .grid_cell(selected)
-                .h(inner_h)
-                .radius(inner_r)
-                .fill(c.bg_base)
-                .box_shadow(rune::Shadow {
-                    spread: 0.5,
-                    color: c.border_strong,
-                    ..Default::default()
-                })
-                .token_motion(kit.motion.control),
-        );
-    }
-    for (index, choice) in choices.iter().enumerate() {
-        let on = current == Some(index);
-        let words = choice_words(choice);
-        let segment = row()
-            .key(mode_segment_key(choice.value))
-            .role("radio")
-            .label(words.clone())
-            .checked(on)
-            .position_in_set(index + 1, choices.len())
-            .focusable(true)
-            .focus_selected(on)
-            .grid_cell(index)
-            .grow(1.0)
-            .shrink()
-            .h(inner_h)
-            .px(m.padding_x)
-            .center()
-            .radius(inner_r)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |window: &mut Window, _: &mut Tx| {
+    col().key(MODE_KEY).child(
+        SegmentedControl::new(&words, current)
+            .label(descriptor.label)
+            .on_pick(|window: &mut Window, index, _: &mut Tx| {
                 window.apply_descriptor_choice(mode_descriptor(), index);
             })
-            .child(
-                text(words)
-                    .font(font)
-                    .color(if on { c.text_base } else { c.text_muted })
-                    .truncate(),
-            );
-        track = track.child(if on {
-            segment
-        } else {
-            kit.interactive(segment)
-        });
-    }
-    track
+            .build(kit),
+    )
 }
