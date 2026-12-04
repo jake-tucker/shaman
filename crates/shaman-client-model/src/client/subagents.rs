@@ -1435,4 +1435,33 @@ mod tests {
         assert!(!model.has_subagents_to_browse());
         assert!(!model.open_subagent_picker());
     }
+
+    #[test]
+    fn an_open_remote_subagent_is_named_by_its_own_origins_model_catalog() {
+        use crate::fixtures::{hear_catalog, listed, on_provider};
+
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        hear_catalog(
+            &mut model,
+            &Outlook::Local,
+            vec![listed("gemini", "Gemini here", None, None)],
+        );
+        hear_catalog(
+            &mut model,
+            &studio(),
+            vec![listed("gemini", "Gemini on studio", None, None)],
+        );
+
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            on_provider(remote_subagent_snapshot(r, p), "gemini"),
+        );
+
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(
+            model.open_session_provider_name().as_deref(),
+            Some("Gemini on studio")
+        );
+    }
 }

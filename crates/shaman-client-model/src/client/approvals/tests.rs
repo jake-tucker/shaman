@@ -628,3 +628,58 @@ fn remote_removal_purges_approval_panel_guard_and_dismissals() {
     assert!(!model.is_intervention_arming(t0 + Duration::from_millis(50)));
     assert!(!model.dismissed_interventions.contains_key(&session));
 }
+
+/// A remote Subagent opened from its parent's tree, the Outlook left on this
+/// machine's own Server, sends its decisions to the Server it lives on.
+#[test]
+fn a_decision_in_a_session_open_beside_the_outlook_goes_to_its_own_origin() {
+    let now = Instant::now();
+    let turn_id = TurnId::new();
+    let (approval_id, activity) = command_approval(turn_id, "cargo test");
+    let snapshot = make_snapshot(vec![activity], vec![approval_id], turn_id);
+    let mut model = ClientModel::new(Workspace::directory(workspace()));
+    model
+        .apply(ClientEvent::SettingsReported(Box::default()))
+        .unwrap();
+    model
+        .apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::Remotes(vec![remote_entry(
+                "studio",
+                "studio-fp",
+            )])),
+            moment: now,
+        })
+        .unwrap();
+    let session = SessionReference::new(Outlook::Remote("studio".to_owned()), snapshot.session.id);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            session.clone(),
+            now,
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: now,
+        })
+        .unwrap();
+    assert_eq!(model.outlook(), &Outlook::Local);
+
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenIntervention))
+        .unwrap();
+    let applied = model
+        .apply(ClientEvent::Reader(ReaderAct::ApprovalCommand(
+            SemanticCommandId::ApprovalAccept,
+        )))
+        .unwrap();
+
+    assert_eq!(
+        applied.transition,
+        ClientTransition::SubmitDecision {
+            session,
+            id: approval_id,
+            decision: Decision::Accept,
+        }
+    );
+}

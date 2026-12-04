@@ -1462,3 +1462,45 @@ fn reading_for_file_resolves_rename_summary_keyed_under_moved_to() {
         "expected Kept slot via moved_to fallback, got {reading:?}"
     );
 }
+
+/// A remote Subagent opened from its parent's tree, which leaves the Outlook
+/// on this machine's own Server, asks its diffs of the Server it lives on,
+/// and waits on that Server alone.
+#[test]
+fn a_session_open_beside_the_outlook_asks_its_diffs_of_its_own_origin() {
+    let turn_id = TurnId::new();
+    let edit = file_change(
+        turn_id,
+        ActivityStatus::Completed,
+        "src/lib.rs",
+        Some(kept_summary("src/lib.rs", 1)),
+    );
+    let activity_id = edit.id();
+    let snapshot = make_snapshot(vec![edit], turn_id);
+    let studio = Outlook::Remote("studio".to_owned());
+    let (mut model, _) = model_with_snapshot(Outlook::Local, make_snapshot(Vec::new(), turn_id));
+    let reference = SessionReference::new(studio.clone(), snapshot.session.id);
+    model
+        .apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            reference.clone(),
+            Instant::now(),
+        )))
+        .unwrap();
+    model
+        .apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: Instant::now(),
+        })
+        .unwrap();
+    assert_eq!(model.outlook(), &Outlook::Local);
+
+    let asked = press_open(&mut model, activity_id, true);
+
+    assert_eq!(
+        asked
+            .iter()
+            .map(|request| &request.session)
+            .collect::<Vec<_>>(),
+        vec![&reference]
+    );
+}
