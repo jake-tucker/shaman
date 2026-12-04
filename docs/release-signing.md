@@ -71,8 +71,8 @@ choose *Generate a new primary key* instead, and commit the new key's entry.
 
 ## (a) Planned rotation
 
-Rotate `primary` about every 90 days. The new key signs beside the old one for an overlap of about 90 days, which
-covers at least two or three stable releases.
+A planned rotation replaces `primary` with no downtime: the new key signs beside the old one through an overlap of
+about 90 days, or two or three stable releases, before the old one is dropped.
 
 1. **Generate `K_new`.** Run the wizard and choose *Generate a new next key*. The wizard hands `K_new` to your
    password manager and prints its entry. It does not upload `K_new` yet.
@@ -131,11 +131,11 @@ Rotate any GitHub credential that might also be exposed, and then:
    now on, releases are signed by `backup`, which every install already trusts.
 2. **Generate `primary_2` and `backup_2`.** In the same wizard run, choose *Generate a new next key* (`primary_2`)
    and *Generate a new offline backup key* (`backup_2`). Both go to the password manager only.
-3. **Commit `[backup, primary_2, backup_2]`.** Drop the compromised `primary` from `EMBEDDED_PUBLIC_KEYS` and merge
+3. **Set `_NEXT_` to `primary_2`.** Re-run the wizard, choose *Set the next key to one you paste*, and paste
+   `primary_2`. Until the commit in the next step lands, `sign` refuses `primary_2`, so no release is signed in
+   between.
+4. **Commit `[backup, primary_2, backup_2]`.** Drop the compromised `primary` from `EMBEDDED_PUBLIC_KEYS` and merge
    to `main`.
-4. **Set `_NEXT_` to `primary_2`.** Re-run the wizard, choose *Set the next key to one you paste*, and paste
-   `primary_2`. The spec lists this step before the commit. The order makes no difference to safety: before the
-   commit lands, `sign` refuses `primary_2` and no release is signed at all.
 5. **Publish an emergency release, `vE`, at once.** It is dual-signed by `backup` and `primary_2`. Once `vE` is
    published, `/releases/latest` points past every release the leaked key could have signed, and installs that
    update to `vE` stop trusting the leaked key.
