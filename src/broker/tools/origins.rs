@@ -214,12 +214,12 @@ pub(super) fn remote_act_sentence(refusal: RemoteActRefusal) -> String {
             remote,
             reason: Refusal::Said(reason),
             ..
-        } => format!("The Remote `{remote}` refused it: {reason}"),
+        } => format!("The remote `{remote}` refused it: {reason}"),
         RemoteActRefusal::Refused {
             remote,
             reason: Refusal::Failed(reason),
             ..
-        } => format!("The Remote `{remote}` could not do it: {reason}."),
+        } => format!("The remote `{remote}` could not do it: {reason}."),
     }
 }
 

@@ -275,7 +275,7 @@ async fn a_remote_refuses_a_move_in_its_own_words() {
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: No directory there, so the Session stays where it \
+            "The remote `{REMOTE}` refused it: No directory there, so the Session stays where it \
              is."
         ),
     );
@@ -298,7 +298,7 @@ async fn a_remote_refuses_a_move_in_its_own_words() {
     ] {
         assert_eq!(
             refused(&mut sidekick, "move_session", arguments.clone()).await,
-            format!("The Remote `{REMOTE}` refused it: {says}"),
+            format!("The remote `{REMOTE}` refused it: {says}"),
             "{arguments}"
         );
     }
@@ -310,7 +310,7 @@ async fn a_remote_refuses_a_move_in_its_own_words() {
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: The Session does not exist on this Shaman server."
+            "The remote `{REMOTE}` refused it: The Session does not exist on this Shaman server."
         ),
     );
     assert_eq!(
@@ -436,7 +436,7 @@ async fn a_move_at_a_remote_that_does_not_answer_is_refused_and_kept_for_nothing
     assert_eq!(
         refused(&mut sidekick, "move_session", moving.clone()).await,
         format!(
-            "The Remote `{REMOTE}` is not answering: Shaman could not reach it at any address it \
+            "The remote `{REMOTE}` is not answering: Shaman could not reach it at any address it \
              was paired at. Nothing was done there, and nothing is kept to do once it answers."
         ),
     );
@@ -451,7 +451,7 @@ async fn a_move_at_a_remote_that_does_not_answer_is_refused_and_kept_for_nothing
     assert_eq!(
         refused(&mut sidekick, "move_session", moving).await,
         format!(
-            "The Remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. It \
+            "The remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. It \
              may have been done there all the same: read the Session with read_session, \
              \"session_id\": \"{target}\" and \"origin\": \"{REMOTE}\", to find out before asking \
              again; nothing is kept to do later."

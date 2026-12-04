@@ -10,7 +10,7 @@ use super::*;
 /// What a Remote that ended the Pairing on its side is said to have done.
 fn revoked() -> String {
     format!(
-        "The Remote `{REMOTE}` refused this Shaman server's key: its user has ended the Pairing on \
+        "The remote `{REMOTE}` refused this Shaman server's key: its user has ended the Pairing on \
          their side, and reaching it again takes a new Invite."
     )
 }
@@ -18,7 +18,7 @@ fn revoked() -> String {
 /// What a Remote that no longer speaks with this server is said to do.
 fn incompatible() -> String {
     format!(
-        "The Remote `{REMOTE}` no longer works with a Shaman as old as this server's, so it \
+        "The remote `{REMOTE}` no longer works with a Shaman as old as this server's, so it \
          refused what was asked; it works again once Shaman here is updated."
     )
 }
@@ -133,7 +133,7 @@ async fn a_remote_unpaired_while_everywhere_is_asked_takes_what_it_answered_with
     working_session(&workstation.descriptor(), there.path(), "Bind the ledger").await;
     working_session(&laptop.descriptor(), there.path(), "Press the atlas").await;
     let (_sidekick, sidekick, _provider) = start_sidekick(&own.1, &mut claude).await;
-    let silent = "The Remote `laptop` is not answering: it said nothing within 2 seconds.";
+    let silent = "The remote `laptop` is not answering: it said nothing within 2 seconds.";
 
     laptop.route.swallow_connections().await;
     let asked = laptop.route.opened_connections();

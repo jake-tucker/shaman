@@ -33,6 +33,18 @@ fn plain(words: &str) -> bool {
     !words.contains("version") && !words.contains("floor")
 }
 
+/// That `refused`, a spawn refused before anything was asked of the remote,
+/// names it in lowercase and says nothing was spawned, and nothing of
+/// deleting what it began.
+fn assert_never_asked(refused: &str) {
+    assert!(
+        refused.starts_with(&format!("The remote `{REMOTE}` ")),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was spawned."), "{refused}");
+    assert!(!refused.contains("deleted"), "{refused}");
+}
+
 /// The Peer's probe of the Serving Server, as its Client asks it.
 async fn probe(paired: &PairedServers) -> RemoteHealth {
     let probed = paired
@@ -86,6 +98,7 @@ async fn a_spawn_on_a_remote_too_old_to_work_with_names_it_to_update_and_heals_a
         "{refused}"
     );
     assert!(plain(&refused), "{refused}");
+    assert_never_asked(&refused);
     assert_eq!(probe(&paired).await.status, RemoteStatus::Behind);
     the_pairing_stands(&paired, false).await;
     let parent = read_session(&paired.peer, delegating.caller).await;
@@ -132,6 +145,7 @@ async fn a_spawn_from_a_server_too_old_for_its_remote_names_this_side_to_update_
     );
     assert!(refused.contains("once Shaman here is updated"), "{refused}");
     assert!(plain(&refused), "{refused}");
+    assert_never_asked(&refused);
     assert_eq!(probe(&paired).await.status, RemoteStatus::Ahead);
     the_pairing_stands(&paired, true).await;
 

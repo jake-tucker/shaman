@@ -966,7 +966,7 @@ async fn complete_turn(
 /// What the Remote is said to be when it cannot be reached at all.
 fn unreachable() -> String {
     format!(
-        "The Remote `{REMOTE}` is not answering: Shaman could not reach it at any address it was \
+        "The remote `{REMOTE}` is not answering: Shaman could not reach it at any address it was \
          paired at."
     )
 }
@@ -1354,7 +1354,7 @@ async fn a_remote_that_says_nothing_is_named_as_not_answering_once_the_reach_tim
 
     pair.remote.route.swallow_connections().await;
     let silent =
-        format!("The Remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds.");
+        format!("The remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds.");
     assert_eq!(
         answered(&mut sidekick, "list_remotes", json!({})).await,
         json!({ "remotes": [{ "name": REMOTE, "answers": false, "reason": silent }] })

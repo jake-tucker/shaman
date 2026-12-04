@@ -750,6 +750,20 @@ impl SilentRemote {
         }
     }
 
+    /// For tests: the remote `name`, too old for this Server, so nothing
+    /// was asked of it.
+    #[cfg(test)]
+    pub(crate) fn behind(name: &str) -> Self {
+        Self::new(name, Silence::Behind)
+    }
+
+    /// For tests: the remote `name`, which stopped answering once asked, so
+    /// it may have acted all the same.
+    #[cfg(test)]
+    pub(crate) fn broke_off(name: &str) -> Self {
+        Self::new(name, Silence::BrokeOff)
+    }
+
     /// Whether its name was paired anew, to another key, while it was asked.
     pub(crate) fn is_repaired(&self) -> bool {
         matches!(self.silence, Silence::Repaired)
@@ -830,55 +844,55 @@ impl fmt::Display for SilentRemote {
         match &self.silence {
             Silence::Unreachable => write!(
                 formatter,
-                "The Remote `{name}` is not answering: Shaman could not reach it at any address it \
+                "The remote `{name}` is not answering: Shaman could not reach it at any address it \
                  was paired at."
             ),
             Silence::BrokeOff => write!(
                 formatter,
-                "The Remote `{name}` stopped answering once it had been asked."
+                "The remote `{name}` stopped answering once it had been asked."
             ),
             Silence::TimedOut(timeout) => write!(
                 formatter,
-                "The Remote `{name}` is not answering: it said nothing within {}.",
+                "The remote `{name}` is not answering: it said nothing within {}.",
                 spelled_duration(*timeout)
             ),
             Silence::Revoked => write!(
                 formatter,
-                "The Remote `{name}` refused this Shaman server's key: its user has ended the \
+                "The remote `{name}` refused this Shaman server's key: its user has ended the \
                  Pairing on their side, and reaching it again takes a new Invite."
             ),
             Silence::Behind => write!(
                 formatter,
-                "The Remote `{name}` runs a Shaman too old for this server to work with, so nothing \
+                "The remote `{name}` runs a Shaman too old for this server to work with, so nothing \
                  was asked of it; it works again once Shaman there is updated."
             ),
             Silence::Ahead => write!(
                 formatter,
-                "The Remote `{name}` no longer works with a Shaman as old as this server's, so it \
+                "The remote `{name}` no longer works with a Shaman as old as this server's, so it \
                  refused what was asked; it works again once Shaman here is updated."
             ),
             Silence::TooOld => write!(
                 formatter,
-                "The Remote `{name}` is too old for this: it does not know what was asked, and \
+                "The remote `{name}` is too old for this: it does not know what was asked, and \
                  knows it once Shaman there is updated."
             ),
             Silence::PastBudget(budget) => write!(
                 formatter,
-                "The Remote `{name}` answered with more than the {} this server reads of one \
-                 answer from a Remote, so nothing it said was read.",
+                "The remote `{name}` answered with more than the {} this server reads of one \
+                 answer from a remote, so nothing it said was read.",
                 spelled_bytes(*budget)
             ),
             Silence::NotHeld => write!(
                 formatter,
-                "The Remote `{name}` holds no such session any longer."
+                "The remote `{name}` holds no such session any longer."
             ),
             Silence::Repaired => write!(
                 formatter,
-                "The Remote `{name}` was paired anew while it was asked, so what it said is not \
+                "The remote `{name}` was paired anew while it was asked, so what it said is not \
                  this Pairing's; ask again."
             ),
             Silence::Failed(reason) => {
-                write!(formatter, "The Remote `{name}` could not answer: {reason}.")
+                write!(formatter, "The remote `{name}` could not answer: {reason}.")
             }
         }
     }
@@ -1443,11 +1457,11 @@ mod tests {
         let said = |silence| SilentRemote::new("laptop", silence).to_string();
         assert_eq!(
             said(Silence::TimedOut(Duration::from_secs(10))),
-            "The Remote `laptop` is not answering: it said nothing within 10 seconds."
+            "The remote `laptop` is not answering: it said nothing within 10 seconds."
         );
         assert_eq!(
             said(Silence::TimedOut(Duration::from_millis(150))),
-            "The Remote `laptop` is not answering: it said nothing within 150 milliseconds."
+            "The remote `laptop` is not answering: it said nothing within 150 milliseconds."
         );
         assert!(said(Silence::Unreachable).contains("could not reach it at any address"));
         assert!(said(Silence::Revoked).contains("reaching it again takes a new Invite"));
@@ -1463,20 +1477,20 @@ mod tests {
         }
         assert_eq!(
             said(Silence::PastBudget(64 * 1024 * 1024)),
-            "The Remote `laptop` answered with more than the 64 MiB this server reads of one \
-             answer from a Remote, so nothing it said was read."
+            "The remote `laptop` answered with more than the 64 MiB this server reads of one \
+             answer from a remote, so nothing it said was read."
         );
         assert!(said(Silence::Repaired).contains("was paired anew while it was asked"));
         assert_eq!(
             said(Silence::Failed(failed_with(
                 StatusCode::INTERNAL_SERVER_ERROR
             ))),
-            "The Remote `laptop` could not answer: it answered with an error, 500 Internal Server \
+            "The remote `laptop` could not answer: it answered with an error, 500 Internal Server \
              Error."
         );
         assert_eq!(
             said(Silence::BrokeOff),
-            "The Remote `laptop` stopped answering once it had been asked."
+            "The remote `laptop` stopped answering once it had been asked."
         );
         for silence in [
             Silence::Unreachable,
@@ -1491,7 +1505,7 @@ mod tests {
         ] {
             let sentence = said(silence);
             assert!(
-                sentence.starts_with("The Remote `laptop`") && sentence.ends_with('.'),
+                sentence.starts_with("The remote `laptop`") && sentence.ends_with('.'),
                 "{sentence}"
             );
         }

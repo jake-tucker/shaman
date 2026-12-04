@@ -332,10 +332,19 @@ fn remote_spawn_refusal(origin: &str, refusal: RemoteSpawnRefusal) -> ToolRefusa
         RemoteSpawnRefusal::Origin(OriginRefusal::UnknownRemote(name)) => {
             ToolRefusal::new(origins::unknown_remote(&name))
         }
+        // Where it may have begun one before its answer was lost, that is
+        // deleted there once it answers; where nothing was done there,
+        // nothing is.
+        RemoteSpawnRefusal::Origin(OriginRefusal::Silent(silent)) if silent.may_have_acted() => {
+            ToolRefusal::new(format!(
+                "{silent} No subagent was spawned for you: whatever it may have begun there is \
+                 deleted once it answers. Spawn it again, or spawn it on this server, leaving \
+                 `origin` out."
+            ))
+        }
         RemoteSpawnRefusal::Origin(OriginRefusal::Silent(silent)) => ToolRefusal::new(format!(
-            "{silent} No subagent was spawned for you: whatever it may have begun there is \
-             deleted once it answers. Spawn it again, or spawn it on this server, leaving \
-             `origin` out."
+            "{silent} No subagent was spawned. Spawn it again later, or spawn it on this server, \
+             leaving `origin` out."
         )),
     }
 }
@@ -549,6 +558,44 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::server::operations::SilentRemote;
+
+    /// A spawn a remote may have begun before its answer was lost is told
+    /// that what it began goes; one never asked of it is told only that
+    /// nothing was spawned, naming the remote in lowercase either way.
+    #[test]
+    fn a_spawn_refused_by_a_silent_remote_speaks_of_deleting_only_what_it_may_have_begun() {
+        let refused = |silent| {
+            remote_spawn_refusal(
+                "studio",
+                RemoteSpawnRefusal::Origin(OriginRefusal::Silent(silent)),
+            )
+            .0
+        };
+        let never_asked = refused(SilentRemote::behind("studio"));
+        assert!(
+            never_asked.starts_with("The remote `studio` "),
+            "{never_asked}"
+        );
+        assert!(
+            never_asked.ends_with(
+                "nothing was asked of it; it works again once Shaman there is updated. No \
+                 subagent was spawned. Spawn it again later, or spawn it on this server, \
+                 leaving `origin` out."
+            ),
+            "{never_asked}"
+        );
+        assert!(!never_asked.contains("deleted"), "{never_asked}");
+        let may_have_begun = refused(SilentRemote::broke_off("studio"));
+        assert!(
+            may_have_begun.starts_with("The remote `studio` "),
+            "{may_have_begun}"
+        );
+        assert!(
+            may_have_begun.contains("whatever it may have begun there is deleted once it answers"),
+            "{may_have_begun}"
+        );
+    }
 
     fn rooted(path: &str) -> PathBuf {
         let root = if cfg!(windows) {

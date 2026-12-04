@@ -543,7 +543,7 @@ fn unresolved_on(name: &str, named: &str, refusal: RemoteActRefusal) -> ToolRefu
             reason: Refusal::Said(reason) | Refusal::Failed(reason),
             ..
         } => ToolRefusal::new(format!(
-            "The Remote `{name}` knows no Workspace `{named}`, and resolving it there found none: \
+            "The remote `{name}` knows no Workspace `{named}`, and resolving it there found none: \
              \"{reason}\". Name one by the workspace_id or the path list_workspaces gives it \
              with \"origin\": \"{name}\", or by the absolute path of a directory in it, written \
              as that server writes paths."
@@ -565,7 +565,7 @@ fn remote_clone_refusal(refusal: RemoteActRefusal) -> ToolRefusal {
     match refusal {
         RemoteActRefusal::Origin(OriginRefusal::Silent(silent)) if silent.is_too_old() => {
             ToolRefusal::new(format!(
-                "The Remote `{}` does not understand a Clone: it runs a Shaman too old for one, so \
+                "The remote `{}` does not understand a Clone: it runs a Shaman too old for one, so \
                  it understands one once Shaman there is updated. Nothing was cloned there, and \
                  nothing is kept to do once it answers.",
                 silent.name

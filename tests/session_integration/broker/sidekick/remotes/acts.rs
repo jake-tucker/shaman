@@ -564,7 +564,7 @@ async fn each_act_on_a_remotes_session_is_done_there_as_a_clients_is() {
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` knows no Workspace `/nowhere/at/all`, and resolving it there \
+            "The remote `{REMOTE}` knows no Workspace `/nowhere/at/all`, and resolving it there \
              found none: \"No directory there\". Name one by the workspace_id or the path \
              list_workspaces gives it with \"origin\": \"{REMOTE}\", or by the absolute path \
              of a directory in it, written as that server writes paths."
@@ -654,7 +654,7 @@ async fn a_directory_a_remote_lists_no_workspace_at_is_described_as_its_client_d
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: The Workspace is the Sidekick Workspace, which a \
+            "The remote `{REMOTE}` refused it: The Workspace is the Sidekick Workspace, which a \
              Sidekick on another machine may not describe."
         )
     );
@@ -837,7 +837,7 @@ async fn a_remotes_sidekick_workspace_refuses_a_peers_sidekick_though_it_reads_t
         )
         .await;
     let their_subagent = first_subagent(&remote, theirs).await;
-    let refusal = format!("The Remote `{REMOTE}` refused it: {SIDEKICK_WORKSPACE_REFUSAL}");
+    let refusal = format!("The remote `{REMOTE}` refused it: {SIDEKICK_WORKSPACE_REFUSAL}");
 
     for (tool, arguments) in [
         (
@@ -905,7 +905,7 @@ async fn a_remotes_sidekick_workspace_refuses_a_peers_sidekick_though_it_reads_t
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: The Workspace is the Sidekick Workspace, which a \
+            "The remote `{REMOTE}` refused it: The Workspace is the Sidekick Workspace, which a \
              Sidekick on another machine may not describe."
         ),
         "nor may it describe the Remote's Sidekick Workspace"
@@ -1010,7 +1010,7 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
     assert_eq!(
         refused(&mut sidekick, "send_prompt", send.clone()).await,
         format!(
-            "The Remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. \
+            "The remote `{REMOTE}` is not answering: it said nothing within 300 milliseconds. \
              It may have been done there all the same: read the Session with read_session, \
              \"session_id\": \"{target}\" and \"origin\": \"{REMOTE}\", to find out before \
              asking again; nothing is kept to do later."
@@ -1023,7 +1023,7 @@ async fn an_act_on_a_remote_that_does_not_answer_is_refused_and_nothing_is_kept_
     assert_eq!(
         refused(&mut sidekick, "send_prompt", send).await,
         nothing_done(&format!(
-            "The Remote `{REMOTE}` no longer works with a Shaman as old as this server's, so it \
+            "The remote `{REMOTE}` no longer works with a Shaman as old as this server's, so it \
              refused what was asked; it works again once Shaman here is updated."
         )),
         "a Remote that no longer speaks with this server is answered as not answering"
@@ -1108,7 +1108,7 @@ async fn an_act_whose_answer_is_lost_once_the_remote_took_it_is_neither_denied_n
     assert_eq!(
         refusal,
         format!(
-            "The Remote `{REMOTE}` stopped answering once it had been asked. It may have been \
+            "The remote `{REMOTE}` stopped answering once it had been asked. It may have been \
              done there all the same: read the Session with read_session, \"session_id\": \
              \"{target}\" and \"origin\": \"{REMOTE}\", to find out before asking again; nothing \
              is kept to do later."

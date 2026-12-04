@@ -361,7 +361,13 @@ async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_
         paired.serving.route_mut().lose_answers();
         held.release();
     },);
-    assert!(refused.contains("No subagent was spawned"), "{refused}");
+    assert!(
+        refused.contains(
+            "No subagent was spawned for you: whatever it may have begun there is deleted once \
+             it answers."
+        ),
+        "it may have begun one, so it is told that goes: {refused}"
+    );
     let parent = read_session(&paired.peer, delegating.caller).await;
     assert!(
         !parent

@@ -265,7 +265,7 @@ async fn a_remote_refuses_a_clone_by_its_own_roots_and_rules_in_its_own_words() 
     assert_eq!(
         refused(&mut sidekick, "clone_workspace", clone.clone()).await,
         format!(
-            "The Remote `{REMOTE}` refused it: No Workspace Root is configured on this server, so \
+            "The remote `{REMOTE}` refused it: No Workspace Root is configured on this server, so \
              there is nowhere to Clone into; ask the user to name the directories their work \
              lives in as Workspace Roots, in the workspace.roots Setting."
         ),
@@ -281,7 +281,7 @@ async fn a_remote_refuses_a_clone_by_its_own_roots_and_rules_in_its_own_words() 
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: `{}` is none of this server's Workspace Roots, so \
+            "The remote `{REMOTE}` refused it: `{}` is none of this server's Workspace Roots, so \
              nothing was cloned; name one of those configured as `root`: `{}`.",
             spelled(&here),
             spelled(&there)
@@ -300,7 +300,7 @@ async fn a_remote_refuses_a_clone_by_its_own_roots_and_rules_in_its_own_words() 
         )
         .await,
         format!(
-            "The Remote `{REMOTE}` refused it: `.atlas.shaman-clone-deadbeef` begins with a dot, and \
+            "The remote `{REMOTE}` refused it: `.atlas.shaman-clone-deadbeef` begins with a dot, and \
              a Workspace's name may not be hidden, so nothing was cloned; give `name` as one that \
              does not begin with a dot."
         ),
@@ -316,7 +316,7 @@ async fn a_remote_refuses_a_clone_by_its_own_roots_and_rules_in_its_own_words() 
     assert_eq!(
         refused(&mut sidekick, "clone_workspace", clone.clone()).await,
         format!(
-            "The Remote `{REMOTE}` refused it: `{}` already exists, so nothing was cloned there: \
+            "The remote `{REMOTE}` refused it: `{}` already exists, so nothing was cloned there: \
              it is the Workspace `{}`; give another `name` to Clone beside it.",
             spelled(&atlas),
             repository_id(&atlas).0
@@ -329,7 +329,7 @@ async fn a_remote_refuses_a_clone_by_its_own_roots_and_rules_in_its_own_words() 
     assert_eq!(
         refused(&mut sidekick, "clone_workspace", clone.clone()).await,
         format!(
-            "The Remote `{REMOTE}` refused it: `{}` lies within the Sidekick Workspace, which a \
+            "The remote `{REMOTE}` refused it: `{}` lies within the Sidekick Workspace, which a \
              Sidekick on another machine may not Clone into, so nothing was cloned.",
             spelled(&theirs.join("atlas"))
         ),
@@ -412,7 +412,7 @@ async fn a_remote_takes_no_clone_where_its_sidekick_workspace_would_be_made_howe
             )
             .await,
             format!(
-                "The Remote `{REMOTE}` refused it: `{}` names Shaman's own data directory, where \
+                "The remote `{REMOTE}` refused it: `{}` names Shaman's own data directory, where \
                  the Sidekick Workspace is kept, which is not a Root a Clone may go in, so \
                  nothing was cloned; Clone into another of this server's Workspace Roots, or ask \
                  the user to name a directory of their own in the workspace.roots Setting.",
@@ -462,7 +462,7 @@ async fn a_remote_takes_no_clone_where_its_relocated_sidekick_workspace_would_ap
             )
             .await,
             format!(
-                "The Remote `{REMOTE}` refused it: `{}` is where the Sidekick Workspace is kept, \
+                "The remote `{REMOTE}` refused it: `{}` is where the Sidekick Workspace is kept, \
                  in whatever case its name is spelled, and no Clone may take its place, so \
                  nothing was cloned; give another `name`.",
                 spelled(&there.join(name))
@@ -521,7 +521,7 @@ async fn a_clone_on_a_remote_that_does_not_answer_or_understand_it_is_refused_an
     assert_eq!(
         refused(&mut sidekick, "clone_workspace", clone).await,
         format!(
-            "The Remote `{REMOTE}` does not understand a Clone: it runs a Shaman too old for one, \
+            "The remote `{REMOTE}` does not understand a Clone: it runs a Shaman too old for one, \
              so it understands one once Shaman there is updated. Nothing was cloned there, and \
              nothing is kept to do once it answers."
         ),
@@ -602,7 +602,7 @@ async fn a_clone_on_a_remote_is_waited_on_as_a_clone_and_one_whose_answer_is_los
     assert_eq!(
         refusal,
         format!(
-            "The Remote `{REMOTE}` stopped answering once it had been asked. The Clone may have \
+            "The remote `{REMOTE}` stopped answering once it had been asked. The Clone may have \
              been done there all the same: list that Remote's Workspaces with list_workspaces \
              and \"origin\": \"{REMOTE}\" to find out before asking again; nothing is kept to do \
              later."
@@ -697,12 +697,12 @@ async fn a_remote_stopping_mid_clone_stops_git_and_removes_what_it_began_before_
 
     let (_sidekick, refusal) = cloning.await.expect("the Tool answers");
     let stopped = format!(
-        "The Remote `{REMOTE}` refused it: This server began to stop before the Clone of `{url}` \
+        "The remote `{REMOTE}` refused it: This server began to stop before the Clone of `{url}` \
          was done, so it was stopped and what it had begun is removed; a clone already whole may \
          land all the same, and is then listed among this server's Workspaces once it is back."
     );
     let cut_off = format!(
-        "The Remote `{REMOTE}` stopped answering once it had been asked. The Clone may have been \
+        "The remote `{REMOTE}` stopped answering once it had been asked. The Clone may have been \
          done there all the same: list that Remote's Workspaces with list_workspaces and \
          \"origin\": \"{REMOTE}\" to find out before asking again; nothing is kept to do later."
     );
