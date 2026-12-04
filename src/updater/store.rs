@@ -20,6 +20,8 @@ use crate::{
     runtime::{protect_current_user_directory, replace_private_file},
 };
 
+/// The directory beneath a Channel's data directory the updater keeps all it keeps in.
+const UPDATES: &str = "updates";
 const STATE_FILE: &str = "state.json";
 const STAGED: &str = "staged";
 /// The handoff a Server writes for an apply helper, which the helper, or the sweep after one, removes.
@@ -129,10 +131,17 @@ pub(crate) struct UpdateStore {
 impl UpdateStore {
     /// The store beneath `data_dir`, made private to its user where it is not there yet.
     pub(crate) fn open(data_dir: &Path) -> std::io::Result<Self> {
-        let directory = create_dir_beneath(data_dir, "updates")?;
+        let directory = create_dir_beneath(data_dir, UPDATES)?;
         protect_current_user_directory(&directory).map_err(std::io::Error::other)?;
         create_dir_beneath(&directory, STAGED)?;
         Ok(Self { directory })
+    }
+
+    /// The store beneath `data_dir` as it stands, made nothing of: for an updater that only looks.
+    pub(crate) fn at(data_dir: &Path) -> Self {
+        Self {
+            directory: data_dir.join(UPDATES),
+        }
     }
 
     pub(crate) fn directory(&self) -> &Path {
@@ -175,6 +184,11 @@ impl UpdateStore {
             self.clear_staged(version)?;
         }
         Ok(directory)
+    }
+
+    /// Where `staged/<version>/` is, made or not.
+    pub(crate) fn staged_path(&self, version: Version) -> PathBuf {
+        self.directory.join(STAGED).join(version.to_string())
     }
 
     /// Removes what is staged of `version` but its release notes, which describe it whether or not it stages.

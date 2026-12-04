@@ -47,6 +47,7 @@ use shaman_managed_client::{
     LaunchedServer, ManagedClientConfig, ReplacementStop, ServerStatus, ask_replacement_stop,
     launch_server, server_status,
 };
+use shaman_release_manifest::Version;
 use uuid::Uuid;
 
 use self::{
@@ -142,20 +143,35 @@ pub(crate) async fn apply_logged(handoff: &ApplyHandoff) -> ApplyOutcome {
     outcome
 }
 
-/// The version an apply helper running now applies, where one runs: it holds the apply lock, and its journal names
-/// what it applies, unless it has yet to write it. `Some(None)` where one runs whose target is not yet known.
-pub(crate) fn apply_under_way(updates_dir: &Path) -> Option<Option<String>> {
-    if !updates_dir.is_dir() {
-        return None;
-    }
-    match journal::take_apply_lock(updates_dir, Duration::ZERO) {
-        Ok(Some(_)) | Err(_) => None,
-        Ok(None) => Some(
-            std::fs::read(updates_dir.join(crate::protocol::update::APPLY_JOURNAL_FILE))
+/// An apply a helper is running now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApplyUnderWay {
+    /// The version it applies, as its journal names it; `None` where it has yet to write one.
+    pub(crate) target_version: Option<Version>,
+}
+
+/// The apply a helper is running now, where one is: it holds the apply lock. Only looks: it makes nothing, not even
+/// the lock's file.
+pub(crate) fn apply_under_way(updates_dir: &Path) -> Option<ApplyUnderWay> {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(updates_dir.join(crate::protocol::update::APPLY_LOCK_FILE))
+        .ok()?;
+    match lock.try_lock_exclusive() {
+        // Free: let go again as `lock` is dropped.
+        Ok(()) => None,
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Some(ApplyUnderWay {
+                target_version: std::fs::read(
+                    updates_dir.join(crate::protocol::update::APPLY_JOURNAL_FILE),
+                )
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<ApplyJournal>(&bytes).ok())
-                .map(|journal| journal.target_version),
-        ),
+                .and_then(|journal| journal.target_version.parse().ok()),
+            })
+        }
+        Err(_) => None,
     }
 }
 

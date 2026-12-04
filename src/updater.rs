@@ -112,6 +112,8 @@ pub(crate) struct Updater {
     /// What is kept under `<data_dir>/updates/`, made only for an install that checks, so a build that follows no
     /// release writes nothing there.
     store: Option<UpdateStore>,
+    /// Whether it may write beneath `<data_dir>`: a looking updater only reads what is kept there.
+    writes: bool,
     platform: Platform,
 }
 
@@ -122,6 +124,23 @@ impl Updater {
         access: UpdaterAccess,
         data_dir: &Path,
         release_channel: bool,
+    ) -> std::io::Result<Self> {
+        Self::opening(access, data_dir, release_channel, true)
+    }
+
+    /// [`Self::new`] as an updater that only looks: it checks and reads release notes, but makes nothing beneath
+    /// `data_dir`, not even the store's directories, keeps no release notes it read, and stages nothing. For `shaman
+    /// update --check`, and for `shaman update` until its reader has let it change anything.
+    pub(crate) fn looking(access: UpdaterAccess, data_dir: &Path, release_channel: bool) -> Self {
+        Self::opening(access, data_dir, release_channel, false)
+            .expect("an updater that only looks opens nothing")
+    }
+
+    fn opening(
+        access: UpdaterAccess,
+        data_dir: &Path,
+        release_channel: bool,
+        writes: bool,
     ) -> std::io::Result<Self> {
         let source = access.source_for(release_channel).cloned();
         let install = match &access.install {
@@ -140,11 +159,13 @@ impl Updater {
             .filter(|_| install.eligibility.checks())
             .map(|source| ReleaseHttp::new(source, access.timings.request_timeout));
         let store = match http {
-            Some(_) => Some(UpdateStore::open(data_dir)?),
+            Some(_) if writes => Some(UpdateStore::open(data_dir)?),
+            Some(_) => Some(UpdateStore::at(data_dir)),
             None => None,
         };
         Ok(Self {
             store,
+            writes,
             access,
             source,
             http,
@@ -302,7 +323,7 @@ impl Updater {
     /// `None` where it is gone or no longer verifies.
     pub(crate) fn restore(&self, staged: &StagedRelease) -> Option<DiscoveredRelease> {
         let (_, _, store) = self.reach()?;
-        let directory = store.staged_dir(staged.version, false).ok()?;
+        let directory = store.staged_path(staged.version);
         let bytes = std::fs::read(directory.join(MANIFEST_FILE)).ok()?;
         let signatures = std::fs::read(directory.join(SIGNATURES_FILE)).ok()?;
         if !staged.shaman.is_file() {
@@ -336,6 +357,13 @@ impl Updater {
                 false,
             ));
         };
+        if !self.writes {
+            return Err(failure(
+                UpdateFailurePhase::Stage,
+                "an updater that only looks stages nothing".to_owned(),
+                false,
+            ));
+        }
         if !self.install.eligibility.stages() || release.manual.is_some() {
             return Err(failure(
                 UpdateFailurePhase::Stage,
@@ -468,12 +496,7 @@ impl Updater {
         release: &DiscoveredRelease,
     ) -> Result<ReleaseNotesResponse, FetchError> {
         let running = self.access.running_version;
-        let compare_url = format!(
-            "https://github.com/{}/compare/{}...{}",
-            shaman_release_manifest::REPOSITORY,
-            running.tag(),
-            release.summary.tag
-        );
+        let compare_url = compare_url(running, &release.summary.tag);
         let (Some((source, http, store)), Some(verified)) =
             (self.reach(), release.verified.as_ref())
         else {
@@ -501,11 +524,14 @@ impl Updater {
                     FetchError::Refused(format!("{RELEASE_NOTES_FILE} {mismatch}"))
                 })?;
                 // Kept where the release is staged, made for them where it is not, so a check-only or manual install
-                // reads them once.
+                // reads them once; by an updater that writes.
                 let (store, version) = (store.clone(), release.version);
-                let made =
-                    tokio::task::spawn_blocking(move || store.staged_dir(version, false)).await;
-                if matches!(made, Ok(Ok(_)))
+                let writes = self.writes;
+                let made = tokio::task::spawn_blocking(move || {
+                    writes.then(|| store.staged_dir(version, false))
+                })
+                .await;
+                if matches!(made, Ok(Some(Ok(_))))
                     && let Err(error) = tokio::fs::write(&cache, &bytes).await
                 {
                     tracing::debug!("the release notes could not be kept: {error}");
@@ -521,6 +547,16 @@ impl Updater {
             .map_err(|error| FetchError::Refused(format!("{RELEASE_NOTES_FILE} {error}")))?;
         Ok(filtered_notes(&notes, running, release, compare_url))
     }
+}
+
+/// Where the changes from the release `running` to the release tagged `tag` are compared, for notes that do not say
+/// them all.
+pub(crate) fn compare_url(running: Version, tag: &str) -> String {
+    format!(
+        "https://github.com/{}/compare/{}...{tag}",
+        shaman_release_manifest::REPOSITORY,
+        running.tag(),
+    )
 }
 
 /// The entries of `notes` newer than `running` and no newer than `release`, newest first, and whether releases
