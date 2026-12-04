@@ -3,11 +3,13 @@
 //! values, under the schema's group headings in schema order (spec E12, seam 2), in a sheet `680 pt` wide.
 //! **Providers** widens the sheet to `900×640 pt` and manages every Provider its Server hosts ([`providers`]).
 //!
-//! The General tab names no Setting in this module's code: it picks rows purely by [`lists_setting`] over a
-//! `&'static [SettingDescriptor]` table (defaulting to [`SCHEMA`]), chooses each row's control purely by
-//! [`control_kind`] (a switch for a two-choice `true`/`false` Setting, a segmented control otherwise), formats values
-//! in words derived from their Config Document spelling, and applies or resets each change through the same Server
-//! administration call the TUI's settings panel makes. The Providers tab changes its Settings through that call too.
+//! The General tab is headed by the "Software update" card (`update::card`), which presents the Server Setting
+//! `updates.mode` alone. Beneath it, the tab names no Setting in this module's code: it picks rows purely by
+//! [`lists_setting`] over a `&'static [SettingDescriptor]` table (defaulting to [`SCHEMA`]), chooses each row's control
+//! purely by [`control_kind`] (a switch for a two-choice `true`/`false` Setting, a segmented control otherwise),
+//! formats values in words derived from their Config Document spelling, and applies or resets each change through the
+//! same Server administration call the TUI's settings panel makes. The card and the Providers tab change their
+//! Settings through that call too.
 //!
 //! The settings view is usable at any time once attached, every value in it being its Server's.
 
@@ -426,7 +428,7 @@ impl SettingsView {
     }
 
     /// The choice index currently displayed for `descriptor` (optimistic pending value, else authoritative snapshot).
-    fn displayed_choice_index(
+    pub(crate) fn displayed_choice_index(
         &self,
         descriptor: &SettingDescriptor,
         settings: &EffectiveSettings,
@@ -435,6 +437,11 @@ impl SettingsView {
             return Some(pending.choice_index);
         }
         effective_choice_index(descriptor, settings)
+    }
+
+    /// Why the Server refused the last change to the Setting keyed `key`, where it did.
+    pub(crate) fn error_of(&self, key: &str) -> Option<&'static str> {
+        self.errors.get(key).copied()
     }
 
     /// Whether `descriptor`'s currently displayed value differs from its built-in default.
@@ -928,6 +935,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
+                        // The software update heads the tab, above the rows, which never list `updates.mode`.
+                        .child(
+                            col()
+                                .w_full()
+                                .px(12.0)
+                                .pt(8.0)
+                                .child(crate::update::card::view(window, stacked, kit)),
+                        )
                         .child(general_rows(window, stacked, kit)),
                 )
                 .child(

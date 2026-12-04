@@ -85,6 +85,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     {
         toolbar = toolbar.trailing(pill);
     }
+    // The software update's quiet pill stands directly beside the Command Palette's button.
+    if let Some(pill) = crate::update::band::pill(window, kit) {
+        toolbar = toolbar.trailing(pill);
+    }
     toolbar
         .trailing(crate::palette::band_button(window, kit))
         .trailing(toggle)

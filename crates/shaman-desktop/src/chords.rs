@@ -561,6 +561,9 @@ impl Window {
                 self.open_restart_dialog();
                 true
             }
+            SemanticCommandId::UpdateOpen | SemanticCommandId::UpdateCheck => {
+                self.run_update_command(id)
+            }
             SemanticCommandId::ApplicationExit => {
                 self.quit(tx);
                 true

@@ -185,6 +185,7 @@ impl Window {
     pub(crate) fn end_run(&mut self) {
         self.replier = None;
         self.restart.clear();
+        self.update.surface = crate::update::Surface::Closed;
         self.settings.close_and_clear();
         self.metrics.clear_in_flight();
         self.onboarding.close();
@@ -217,7 +218,8 @@ impl Window {
 
     /// Hands the run what the reader's act asks, at once, as the act is applied. With no run, there is no Server to
     /// ask anything of, and nothing is.
-    pub(crate) fn reply(&mut self, asks: Vec<Ask>) {
+    pub(crate) fn reply(&mut self, mut asks: Vec<Ask>) {
+        asks.extend(self.update_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -254,6 +256,7 @@ impl Window {
         self.sync_notices();
         self.sync_composer_skills_and_completion();
         self.collect_visible_picture_asks(&mut asks);
+        asks.extend(self.update_asks());
         self.speak_announcements(tx);
         let reply = Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
@@ -524,7 +527,7 @@ impl Window {
             // The shared model holds what the updater answered, and raises a
             // rollback's Notice where this app was given it.
             RuntimeEvent::Update(answer) => {
-                self.model.hear_update_answer(answer);
+                self.take_update_answer(answer);
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {
@@ -771,6 +774,10 @@ impl Window {
         };
         let remotes_changed = applied.remotes.take();
         let outlook_left_remote = applied.outlook_left_remote.take();
+        // This machine's Server answered as the build an apply moved to: the window quits for it.
+        if applied.update_handoff.take().is_some() {
+            self.hand_over_to_update(tx);
+        }
         self.adopt_settings_effects(tx, had_settings, was);
         let mut asks = owed::owed(applied);
         if let Some(changed) = remotes_changed {

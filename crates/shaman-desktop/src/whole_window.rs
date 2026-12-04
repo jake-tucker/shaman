@@ -85,6 +85,9 @@ pub(crate) struct Timings {
     pub(crate) live_work_tick: Duration,
     /// How long a self-presented Intervention ignores keys and taps before arming.
     pub(crate) intervention_arming: Duration,
+    /// How long the window, quitting for the build Shaman was updated to, waits before saying it is still open and
+    /// offering "Quit": longer than an apply's helper waits for it to close before asking it to.
+    pub(crate) update_quit_fallback: Duration,
 }
 
 impl Default for Timings {
@@ -94,6 +97,7 @@ impl Default for Timings {
             reading_environment: Duration::from_millis(1500),
             live_work_tick: Duration::from_secs(1),
             intervention_arming: shaman_client_model::approval::INTERVENTION_ARMING_DELAY,
+            update_quit_fallback: Duration::from_secs(10),
         }
     }
 }
@@ -247,6 +251,13 @@ impl Window {
             StartEvent::Stopped if self.server.has_a_start() => {
                 self.end_run();
                 self.server = ServerStanding::WholeWindow(WholeWindow::Stopped);
+            }
+            // Shaman was updated under the window as it watched the apply, and speaks a wire the window does not: it
+            // quits for the new build as it does for one that speaks its own.
+            StartEvent::AnotherRelease(AnotherRelease::Updated)
+                if self.server.has_a_start() && self.model.update().updated_under().is_some() =>
+            {
+                self.hand_over_to_update(tx);
             }
             StartEvent::AnotherRelease(release) if self.server.has_a_start() => {
                 self.end_run();

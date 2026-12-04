@@ -45,6 +45,8 @@ pub struct StartConfig {
     carried: PathBuf,
     pub(crate) attach_limit: Duration,
     pub(crate) runtime: RuntimeTimings,
+    /// How often the run reads an update's apply journal while an apply is watched.
+    pub(crate) journal_poll: Duration,
     #[cfg(unix)]
     shell_env: Option<crate::shell_env::ShellEnvConfig>,
 }
@@ -60,6 +62,7 @@ impl StartConfig {
             carried,
             attach_limit: ATTACH_LIMIT,
             runtime: RuntimeTimings::default(),
+            journal_poll: shaman_client_model::update::APPLY_JOURNAL_POLL,
             #[cfg(unix)]
             shell_env: None,
         }
@@ -77,6 +80,12 @@ impl StartConfig {
     /// injectable so a test meets it in milliseconds.
     pub fn with_attach_limit(mut self, limit: Duration) -> StartConfig {
         self.attach_limit = limit;
+        self
+    }
+
+    /// Reads an update's apply journal every `poll` while an apply is watched, which a test sets to milliseconds.
+    pub fn with_journal_poll(mut self, poll: Duration) -> StartConfig {
+        self.journal_poll = poll;
         self
     }
 

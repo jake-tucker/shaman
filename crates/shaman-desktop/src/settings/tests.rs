@@ -575,12 +575,14 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             Some(row_key("appearance.mode").as_str())
         );
 
-        // Three Tab stops inside the modal: the settings list, the tab switcher (one stop for both tabs) and the close
-        // button.
+        // Three Tab stops inside the modal — the settings list, the tab switcher (one stop for both tabs) and the close
+        // button — and on General the "Software update" card's two before the list: its "Check now" and the
+        // `updates.mode` control (one stop for its choices).
         let shift = Mods {
             shift: true,
             ..BARE
         };
+        let mode = crate::update::card::mode_segment_key("auto");
         send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(focused(&rt).as_deref(), Some(tab_key(SettingsTab::General)));
         send_key(&mut rt, Key::Tab, BARE);
@@ -592,11 +594,19 @@ fn tab_stops_and_every_key_on_mac_and_windows() {
             "Return on close button must do nothing"
         );
         send_key(&mut rt, Key::Tab, BARE);
+        assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
+        send_key(&mut rt, Key::Tab, BARE);
+        assert_eq!(focused(&rt).as_deref(), Some(mode.as_str()));
+        send_key(&mut rt, Key::Tab, BARE);
         assert_eq!(
             focused(&rt).as_deref(),
             Some(row_key("appearance.mode").as_str())
         );
-        // Shift+Tab cycles back through the close button and the switcher to the list.
+        // Shift+Tab cycles back through the card, the close button and the switcher to the list.
+        send_key(&mut rt, Key::Tab, shift);
+        assert_eq!(focused(&rt).as_deref(), Some(mode.as_str()));
+        send_key(&mut rt, Key::Tab, shift);
+        assert_eq!(focused(&rt).as_deref(), Some("settings-update-check"));
         send_key(&mut rt, Key::Tab, shift);
         assert_eq!(focused(&rt).as_deref(), Some(SETTINGS_CLOSE_KEY));
         send_key(&mut rt, Key::Tab, shift);

@@ -171,6 +171,9 @@ pub(crate) struct Window {
     /// What the window holds of an in-flight Restart: the confirmation dialog, the immediate "Restarting Shaman…"
     /// overlay, and any post-stop failure.
     pub(crate) restart: restart::RestartState,
+    /// What the window holds of the software update beside the model: which of its surfaces stands, where the band's
+    /// pill was laid out, and whether Shaman was updated under the window.
+    pub(crate) update: crate::update::UpdateView,
     /// The surface Rune's focus was last synchronized to from the model's [`KeySurface`].
     pub(crate) synced_surface: Option<KeySurface>,
     /// The macOS menu bar snapshot last sent through [`Services::menu_bar`], so unchanged frames send nothing again.
@@ -288,6 +291,7 @@ impl Window {
             aside_state: aside::AsideState::default(),
             subagent_focus: crate::subagent::SubagentFocus::default(),
             restart: restart::RestartState::default(),
+            update: crate::update::UpdateView::default(),
             synced_surface: None,
             menu_bar: None,
             withdrawn_on_focus: None,
@@ -318,6 +322,8 @@ impl Window {
     /// main view.
     pub(crate) fn overlay_open(&self) -> bool {
         self.reconnect_overlay_open()
+            || self.applying_overlay_open()
+            || self.update.is_open()
             || self.restart_dialog_open()
             || self.model.diff_sheet().is_some()
             || self.has_picker_open()
@@ -509,6 +515,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
     let diffs = window.sync_diffs();
+    let update = window.poll_update(clock, tx);
     let focus = sync_focus(window, tx);
     window.speak_announcements(tx);
     crate::menu_bar::sync(window);
@@ -521,6 +528,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || counted
         || pictures
         || diffs
+        || update
         || focus
 }
 
@@ -538,6 +546,8 @@ fn sync_focus(window: &mut Window, tx: &mut Tx) -> bool {
         || window.settings.is_open()
         || window.onboarding.is_open()
         || window.viewer_open()
+        || window.update.is_open()
+        || window.applying_overlay_open()
     {
         window.synced_surface = None;
         return false;
@@ -696,6 +706,7 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
                 crate::pickers::view(window, kit, &mut layer);
                 restart::view(window, kit, &mut layer);
                 reconnect::view(window, kit, &mut layer);
+                crate::update::applying_view(window, kit, &mut layer);
                 return rune_kit::root(root.child(canvas), layer);
             }
             let version = styles_version(window.theme, form);
@@ -717,8 +728,13 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::dialogs::view(window, kit, &mut layer);
             crate::settings::view(window, kit, &mut layer);
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
+            crate::update::band::popover(window, kit, &mut layer);
+            crate::update::sheet_view(window, kit, &mut layer);
+            crate::update::confirm_view(window, kit, &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
+            // An apply stands over everything, the reconnect overlay its own recovery would stand among it.
+            crate::update::applying_view(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }

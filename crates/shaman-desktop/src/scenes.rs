@@ -1183,6 +1183,119 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         w.land_restart_stage(shaman_managed_client::RestartStage::Stopping);
     }),
+    // The software update's quiet pill in the band, beside the Command Palette's button: an update staged and ready.
+    ("update-pill", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+    }),
+    // The pill while the release downloads.
+    ("update-pill-downloading", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(
+            w,
+            fixtures::update::snapshot(fixtures::update::downloading(42)),
+        );
+    }),
+    // The popover the pill drops, without a scrim: a staged update, signed and verified, ready to install.
+    ("update-popover", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+        w.toggle_update_popover();
+    }),
+    // The popover over a release found but not downloaded, as `updates.mode` "check only" leaves one.
+    ("update-popover-available", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::available()));
+        w.toggle_update_popover();
+    }),
+    // The popover over a release Homebrew is to install, with its command to copy.
+    ("update-popover-manual", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::manual()));
+        w.toggle_update_popover();
+    }),
+    // The popover after a download the reader asked for failed, with "Retry".
+    ("update-popover-failed", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::failed()));
+        w.toggle_update_popover();
+    }),
+    // The split sheet: every release the update brings beside the rail of what it is and what may be done.
+    ("update-sheet", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+        w.open_update_sheet();
+    }),
+    // The split sheet while the release downloads.
+    ("update-sheet-downloading", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(
+            w,
+            fixtures::update::snapshot(fixtures::update::downloading(42)),
+        );
+        w.open_update_sheet();
+    }),
+    // The confirmation an apply is asked through, with two Sessions working on this machine it interrupts.
+    ("update-confirm", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+        w.open_update_sheet();
+        w.open_update_confirm();
+        w.take_update_answer(shaman_client_model::update::UpdateAnswer::LocalWork(Some(
+            vec![
+                "Refactor transport".to_owned(),
+                "Write integration tests".to_owned(),
+            ],
+        )));
+    }),
+    // The confirmation while the Outlook is turned to a Remote, whose Sessions it leaves be.
+    ("update-confirm-remote", |w| {
+        attached(w, Platform::current());
+        fixtures::remotes(
+            w,
+            vec![fixtures::remote(
+                "studio",
+                "aa",
+                shaman_protocol::RemoteStatus::Available,
+            )],
+        );
+        w.turn_outlook(Outlook::Remote("studio".to_owned()));
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+        w.open_update_confirm();
+        w.take_update_answer(shaman_client_model::update::UpdateAnswer::LocalWork(Some(
+            Vec::new(),
+        )));
+    }),
+    // The overlay an apply is watched through, its helper replacing the installed app.
+    ("update-applying", |w| {
+        working(w, Platform::current());
+        fixtures::update::applying(w, shaman_protocol::update::ApplyPhase::Replacing);
+    }),
+    // The overlay while the helper puts the old version back, the new one having failed to start.
+    ("update-applying-rolling-back", |w| {
+        working(w, Platform::current());
+        fixtures::update::applying(w, shaman_protocol::update::ApplyPhase::RollingBack);
+    }),
+    // Shaman updated under the window, which is still open a while after quitting for the new build.
+    ("update-updated", |w| {
+        working(w, Platform::current());
+        fixtures::update::applying(w, shaman_protocol::update::ApplyPhase::Relaunching);
+        w.update.handover = Some(crate::update::Handover {
+            since: Some(0.0),
+            still_open: true,
+        });
+    }),
+    // The rollback's Notice in the notice strip, with "Show log", after an apply that failed to start.
+    ("update-rollback-notice", |w| {
+        working(w, Platform::current());
+        fixtures::update::rolled_back(w);
+    }),
+    // The settings view's General tab headed by the "Software update" card, an update ready, `updates.mode` beneath.
+    ("settings-update-card", |w| {
+        working(w, Platform::current());
+        fixtures::update::stand(w, fixtures::update::snapshot(fixtures::update::ready()));
+        w.settings.pose_open();
+    }),
     // The Command Palette open at top centre under the band with nothing typed, showing its groups and dimmed reasons.
     ("palette", |w| {
         working(w, Platform::current());

@@ -45,9 +45,11 @@ pub(crate) fn failure_sentence(failure: RecoveryFailure, development: bool) -> S
 impl Window {
     /// Whether the reconnect overlay stands over the window: attached to its
     /// Server's panes, either restarting this machine's Server (with no grace)
-    /// or with this machine's own Server lost past its 1-second grace.
+    /// or with this machine's own Server lost past its 1-second grace, unless an
+    /// update's apply, which stops that Server, stands its own overlay.
     pub(crate) fn reconnect_overlay_open(&self) -> bool {
         matches!(self.server, ServerStanding::Attached)
+            && !self.applying_overlay_open()
             && (self.restart.restarting || self.model.connection().local_loss_presented())
     }
 

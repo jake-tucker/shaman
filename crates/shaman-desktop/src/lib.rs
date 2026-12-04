@@ -80,6 +80,7 @@ mod testing;
 mod theme;
 mod transcript;
 mod unreachable;
+mod update;
 mod whole_window;
 mod window;
 

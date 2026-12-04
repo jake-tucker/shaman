@@ -1528,3 +1528,213 @@ pub(crate) fn registry_catalog(stale: bool) -> shaman_protocol::RegistryCatalog 
         fetched_at_millis: now.saturating_sub(3 * 3_600_000),
     }
 }
+
+/// The software update as a Server's updater would stand: what it says, what it reads and what an apply's helper
+/// writes, landed in the model as the runtime would answer them.
+pub(crate) mod update {
+    use std::path::PathBuf;
+
+    use shaman_client_model::update::{JournalReading, UpdateAnswer, UpdateAsk};
+    use shaman_protocol::SessionTimestamp;
+    use shaman_protocol::update::{
+        ApplyJournal, ApplyPhase, InstallKind, ManualGuidance, ManualReason, ReleaseNoteEntry,
+        ReleaseNotesResponse, ReleaseSummary, ReleaseTrack, RollbackNotice, UpdateEligibility,
+        UpdateSnapshot, UpdateState, VerificationSummary,
+    };
+
+    use crate::window::Window;
+
+    /// The version every fixture runs.
+    pub(crate) const CURRENT: &str = "0.5.3";
+
+    /// The version every fixture's release moves to.
+    pub(crate) const TARGET: &str = "0.6.0";
+
+    /// The release every fixture's updater knows of.
+    pub(crate) fn release() -> ReleaseSummary {
+        ReleaseSummary {
+            version: TARGET.to_owned(),
+            tag: format!("v{TARGET}"),
+            published_at: Some(SessionTimestamp(1_764_806_400_000)),
+            release_url: format!("https://github.com/jake-tucker/shaman/releases/tag/v{TARGET}"),
+        }
+    }
+
+    /// Every check a staged update passes, as macOS checks one.
+    pub(crate) fn checks() -> VerificationSummary {
+        VerificationSummary {
+            manifest_signature: true,
+            archive_digest: true,
+            code_signature: Some(true),
+            smoke_check: true,
+        }
+    }
+
+    /// The release staged and verified.
+    pub(crate) fn ready() -> UpdateState {
+        UpdateState::Ready {
+            release: release(),
+            staged_at: SessionTimestamp(1_764_806_500_000),
+            checks: checks(),
+        }
+    }
+
+    /// The release found, not staged.
+    pub(crate) fn available() -> UpdateState {
+        UpdateState::Available {
+            release: release(),
+            manual_only: None,
+        }
+    }
+
+    /// The release found, for an install Homebrew manages.
+    pub(crate) fn manual() -> UpdateState {
+        UpdateState::Available {
+            release: release(),
+            manual_only: Some(ManualGuidance {
+                reason: ManualReason::ExternallyManaged,
+                message: "Homebrew manages this install. Upgrade it with Homebrew.".to_owned(),
+                suggested_command: Some("brew upgrade shaman".to_owned()),
+                release_url: Some(release().release_url),
+            }),
+        }
+    }
+
+    /// The release downloading, `percent` of the way.
+    pub(crate) fn downloading(percent: u64) -> UpdateState {
+        UpdateState::Downloading {
+            release: release(),
+            bytes_downloaded: percent * 300_000,
+            total_bytes: 30_000_000,
+        }
+    }
+
+    /// A download the reader asked for, failed.
+    pub(crate) fn failed() -> UpdateState {
+        UpdateState::Failed {
+            phase: shaman_protocol::update::UpdateFailurePhase::Download,
+            message: "The download stopped before it finished.".to_owned(),
+            retry_at: None,
+            release: Some(release()),
+            user_initiated: true,
+        }
+    }
+
+    /// How the updater of a desktop install stands at `state`.
+    pub(crate) fn snapshot(state: UpdateState) -> UpdateSnapshot {
+        UpdateSnapshot {
+            current_version: CURRENT.to_owned(),
+            track: ReleaseTrack::Stable,
+            install_kind: InstallKind::Desktop,
+            install_path: PathBuf::from("/Applications/Shaman.app"),
+            eligibility: UpdateEligibility::Eligible,
+            snoozed_version: None,
+            state,
+            rollback_notice: None,
+        }
+    }
+
+    /// The release notes of the two releases the fixture's update brings, newest first.
+    pub(crate) fn notes() -> ReleaseNotesResponse {
+        ReleaseNotesResponse {
+            entries: vec![
+                ReleaseNoteEntry {
+                    version: TARGET.to_owned(),
+                    tag: format!("v{TARGET}"),
+                    published_at: Some(SessionTimestamp(1_764_806_400_000)),
+                    markdown: "### Features\n\
+                        - Automated updates, verified by signature and rolled back if the new version fails to start\n\
+                        - A usage metrics view with spending trends and per-model token breakdowns\n\
+                        - Onboarding that sets up providers and workspace roots on first launch\n\
+                        ### Bug Fixes\n\
+                        - Keep the context breakdown steady while a turn streams"
+                        .to_owned(),
+                },
+                ReleaseNoteEntry {
+                    version: "0.5.4".to_owned(),
+                    tag: "v0.5.4".to_owned(),
+                    published_at: Some(SessionTimestamp(1_764_288_000_000)),
+                    markdown: "### Bug Fixes\n\
+                        - Keep the login shell's environment across server restarts\n\
+                        - Load a provider's skills before the first turn begins"
+                        .to_owned(),
+                },
+            ],
+            release_url: release().release_url,
+            compare_url: format!("https://github.com/jake-tucker/shaman/compare/v{CURRENT}...v{TARGET}"),
+            truncated: false,
+        }
+    }
+
+    /// The updater heard standing as `snapshot` says, with the release notes of its release read.
+    pub(crate) fn stand(window: &mut Window, snapshot: UpdateSnapshot) {
+        let has_release = snapshot.state.release().is_some();
+        let standing = window.model.update_mut();
+        standing.hear(snapshot);
+        if has_release {
+            standing.want_release_notes();
+            standing.hear_answer(UpdateAnswer::ReleaseNotes {
+                target: TARGET.to_owned(),
+                notes: Ok(notes()),
+            });
+        }
+        // What the model would have asked of a Server, which a scene has none of.
+        let _ = standing.take_asks(false);
+    }
+
+    /// An apply the window asked for of the staged release, its helper at `phase`.
+    pub(crate) fn applying(window: &mut Window, phase: ApplyPhase) {
+        stand(window, snapshot(ready()));
+        let standing = window.model.update_mut();
+        assert!(standing.ask_apply(), "a staged update may be applied");
+        let _ = standing.hear_answer(UpdateAnswer::Applying);
+        let _ = standing.hear_answer(UpdateAnswer::Journal(Box::new(JournalReading {
+            journal: Some(journal(phase)),
+            helper_running: true,
+        })));
+        let _ = standing.take_asks(false);
+    }
+
+    /// The apply helper's journal at `phase`, moving [`CURRENT`] to [`TARGET`].
+    pub(crate) fn journal(phase: ApplyPhase) -> ApplyJournal {
+        ApplyJournal {
+            from_version: CURRENT.to_owned(),
+            target_version: TARGET.to_owned(),
+            phase,
+            install_kind: InstallKind::Desktop,
+            started_at: SessionTimestamp(1_764_806_600_000),
+            replacements: Vec::new(),
+            db_backup_path: None,
+            target_identity: None,
+            new_server: Default::default(),
+        }
+    }
+
+    /// The rollback of an apply of [`TARGET`], back to [`CURRENT`].
+    pub(crate) fn rollback() -> RollbackNotice {
+        RollbackNotice {
+            id: uuid::Uuid::from_u128(0x1002),
+            attempted_version: TARGET.to_owned(),
+            restored_version: CURRENT.to_owned(),
+            reason: "v0.6.0 did not answer /health in time".to_owned(),
+            log_path: PathBuf::from("/Users/me/Library/Application Support/shaman/update.log"),
+        }
+    }
+
+    /// A rollback whose Notice the Server gave the window, landed as the runtime would answer its claim.
+    pub(crate) fn rolled_back(window: &mut Window) {
+        let notice = rollback();
+        let mut rolled_back = snapshot(UpdateState::UpToDate {
+            checked_at: SessionTimestamp(1_764_806_700_000),
+        });
+        rolled_back.rollback_notice = Some(notice.clone());
+        window.model.update_mut().hear(rolled_back);
+        let asks = window.model.update_mut().take_asks(true);
+        assert!(asks.contains(&UpdateAsk::ClaimRollback(notice.id)));
+        window.take_update_answer(UpdateAnswer::RollbackClaimed {
+            notice: notice.id,
+            claimed: true,
+        });
+        window.sync_notices();
+    }
+}

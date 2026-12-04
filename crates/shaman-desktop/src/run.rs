@@ -23,7 +23,9 @@ use std::sync::{
 
 use shaman_client_model::attachments::ClipboardRead;
 use shaman_client_model::events::ManagedEvent;
-use shaman_client_runtime::{Client, Event, OwnRequestContext, Runtime, RuntimeEvent, Whereabouts};
+use shaman_client_runtime::{
+    ApplySpawn, Client, Event, OwnRequestContext, Runtime, RuntimeEvent, Whereabouts,
+};
 use shaman_managed_client::{ManagedClient, SessionStreamError};
 
 use crate::start::{Cause, Land, StartConfig, StartEvent, StartFailure};
@@ -71,10 +73,26 @@ pub type Replier = shaman_client_runtime::Replier<Desktop>;
 pub type Ask = shaman_client_runtime::Ask<Desktop>;
 
 /// Runs the runtime over `client`, which has just attached, until the window ends it, the start fails, a Manual stop
-/// or a Server of another release ends it, or it fails, landing each event with `land`.
+/// or a Server of another release ends it, or it fails, landing each event with `land`. The runtime reads an update's
+/// apply journal beneath the Channel's data directory while an apply is watched, and on macOS spawns the apply helper
+/// the window asks for itself, so the helper carries the app's signature for App Management (ADR-0100).
 pub(crate) async fn run(client: ManagedClient, config: StartConfig, land: Land) {
-    let runtime = Runtime::new(client, Desktop, Whereabouts::default(), config.runtime);
+    let runtime = Runtime::new(client, Desktop, Whereabouts::default(), config.runtime)
+        .watching_updates(
+            config.client.data_dir().join("updates"),
+            config.journal_poll,
+        )
+        .spawning_apply_helper(apply_spawn());
     drive(runtime, config, land).await;
+}
+
+/// Who spawns the helper of an apply the window asks for: the app itself on macOS, the Server elsewhere.
+pub(crate) fn apply_spawn() -> ApplySpawn {
+    if cfg!(target_os = "macos") {
+        ApplySpawn::ByClient
+    } else {
+        ApplySpawn::ByServer
+    }
 }
 
 /// Drives `runtime` as [`run`] says: a test hands it one standing as the test needs.
