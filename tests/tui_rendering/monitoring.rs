@@ -261,6 +261,38 @@ fn a_watch_stop_that_fails_offers_the_gesture_again() {
     );
 }
 
+/// A peer-owned Subagent opened on its Serving Server, apart from its parent's tree, says whose
+/// it is, and Escape there stops its Watches as it does in any Subagent's Monitoring Session.
+#[test]
+fn a_monitoring_peer_owned_subagent_says_whose_it_is_and_that_escape_stops_its_watches() {
+    let workspace = workspace_dir();
+    let mut snapshot = monitoring_snapshot(workspace.path(), seconds_ago(3), &["cargo test"]);
+    let parent = SessionId::new();
+    snapshot.session.remote_parent = Some(shaman::protocol::RemoteParent {
+        peer_fingerprint: "laptop-key".to_owned(),
+        peer_name: "laptop".to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+    });
+    let mut application = attached(workspace.path(), snapshot);
+
+    let monitoring = drawn(&application);
+    assert!(
+        monitoring.contains("Subagent session from laptop · Esc stops its watches"),
+        "{monitoring}"
+    );
+    assert_eq!(
+        press_escape(&mut application),
+        ApplicationTransition::Continue,
+        "the first Escape arms the stop"
+    );
+    assert!(drawn(&application).contains("s • Esc again to stop)"));
+}
+
 /// A settled Subagent whose Watches outlive it is stopped from its own Session: Escape there
 /// arms and then asks the Server to interrupt that Session — which stops only the Watches in its
 /// subtree — and once they have settled, Escape leaves for the parent again.

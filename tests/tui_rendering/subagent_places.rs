@@ -747,3 +747,187 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
         "a reachable working remote subagent is stopped on its own server"
     );
 }
+
+/// The Session of a peer-owned remote Subagent `session_id` as its Serving
+/// Server answers for it: spawned by `parent` on the Peer it knows as
+/// `peer_name`, and no Session of its own Server's beneath it.
+fn peer_owned_subagent(
+    session_id: SessionId,
+    parent: SessionId,
+    peer_name: &str,
+) -> SessionSnapshot {
+    let mut snapshot = failed_session_snapshot(
+        session_id,
+        PromptId::new(),
+        "Bind the ledger",
+        &remote_workspace("ledger"),
+    );
+    snapshot.session.parent = None;
+    snapshot.session.remote_parent = Some(shaman::protocol::RemoteParent {
+        peer_fingerprint: "laptop-key".to_owned(),
+        peer_name: peer_name.to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+    });
+    snapshot
+}
+
+fn main_rows(application: &Application) -> Vec<String> {
+    rendered_application_rows_at(application, WIDTH, HEIGHT)
+        .iter()
+        .map(|row| {
+            row.chars()
+                .take(usize::from(WIDTH - ASIDE_WIDTH))
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn opening_a_remote_subagent_from_its_tree_keeps_the_outlook_and_esc_returns_across_servers() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let studio = Outlook::Remote(OUR_NAME.to_owned());
+    let mut application = client(here, false, Some(None));
+    open_tree(
+        &mut application,
+        here,
+        top,
+        tree(
+            top_level(top, here),
+            vec![on_remote(
+                entry(
+                    ledger,
+                    top,
+                    0,
+                    ("Ledger", "Bind the ledger"),
+                    &remote_workspace("ledger"),
+                ),
+                false,
+            )],
+        ),
+    );
+
+    let remote = SessionReference::new(studio, ledger);
+    assert_eq!(
+        click_aside_row(&mut application, "Bind the ledger"),
+        ApplicationTransition::AttachSession(remote.clone()),
+        "the remote subagent is attached on its own server, the outlook left where it was"
+    );
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttached {
+            reference: remote.clone(),
+            snapshot: peer_owned_subagent(ledger, top, "laptop"),
+        })
+        .expect("attach the remote subagent");
+
+    let rows = main_rows(&application);
+    assert!(
+        rows.iter().any(|row| row.contains("Bind the ledger")),
+        "the main view shows the remote subagent's session: {rows:#?}"
+    );
+    assert!(
+        rows[0].trim_start().starts_with("studio"),
+        "the header names the remote the open subagent lives on: {rows:#?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Subagent session · Esc returns to the parent")),
+        "opened inside its parent's tree, the subagent returns to it: {rows:#?}"
+    );
+    assert!(
+        aside_rows(&application)
+            .iter()
+            .any(|row| row.contains("Map every seam")),
+        "the aside keeps the tree the subagent was opened from"
+    );
+    assert_eq!(
+        press_key(&mut application, crossterm::event::KeyCode::Esc),
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Outlook::Local, top)),
+        "Esc walks back across servers to the parent"
+    );
+}
+
+#[test]
+fn a_subagent_opened_directly_on_its_serving_server_says_whose_it_is_and_esc_goes_nowhere() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let mut application = attached(
+        client(here, false, None),
+        peer_owned_subagent(SessionId::new(), SessionId::new(), "laptop"),
+    );
+
+    let rows = main_rows(&application);
+    assert!(
+        rows.iter()
+            .any(|row| row.trim() == "Subagent session from laptop"),
+        "the footer names the peer whose subagent it is: {rows:#?}"
+    );
+    assert!(
+        !rows.iter().any(|row| row.contains("Type a prompt")),
+        "a subagent's session takes no prompt: {rows:#?}"
+    );
+    assert_eq!(
+        press_key(&mut application, crossterm::event::KeyCode::Esc),
+        ApplicationTransition::Continue,
+        "with no parent this client reaches, Esc goes nowhere"
+    );
+}
+
+#[test]
+fn a_subagent_with_delegations_queued_behind_its_work_says_how_many() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let mut snapshot = peer_owned_subagent(SessionId::new(), SessionId::new(), "laptop");
+    snapshot.queued_delegations = 2;
+    let (session_id, revision) = (snapshot.session.id, snapshot.revision);
+    let mut application = attached(client(here, false, None), snapshot);
+
+    let footer = |application: &Application| {
+        main_rows(application)
+            .into_iter()
+            .find(|row| row.contains("Subagent session"))
+            .map(|row| row.trim().to_owned())
+    };
+    assert_eq!(
+        footer(&application).as_deref(),
+        Some("Subagent session from laptop · 2 queued")
+    );
+
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::Updated(shaman::protocol::SessionUpdate {
+                session_id,
+                revision: shaman::protocol::SessionRevision(revision.0 + 1),
+                changes: vec![shaman::protocol::SessionChange::QueuedDelegationsChanged {
+                    queued_delegations: 0,
+                }],
+            }),
+        ))
+        .expect("take the queue's change");
+    assert_eq!(
+        footer(&application).as_deref(),
+        Some("Subagent session from laptop"),
+        "with nothing queued the count is left out"
+    );
+}
+
+#[test]
+fn a_subagents_title_in_the_header_is_no_way_into_renaming_it() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let mut snapshot = peer_owned_subagent(SessionId::new(), SessionId::new(), "laptop");
+    snapshot.title = "Bind the ledger".to_owned();
+    let mut application = attached(client(here, false, None), snapshot);
+
+    assert_eq!(
+        press_text(&mut application, "Bind the ledger"),
+        ApplicationTransition::Continue,
+        "a subagent's title is not the user's to rename"
+    );
+}

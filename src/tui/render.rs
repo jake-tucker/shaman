@@ -7941,7 +7941,7 @@ fn render_session_surface(
     // A Subagent's Session is read rather than conversed with: the composer
     // stands down for a one-line way back, and Escape means leaving rather
     // than interrupting.
-    let subagent_view = snapshot.session.parent.is_some();
+    let subagent_view = snapshot.session.is_subagent();
     let composer_text = state.composers().text(key.clone());
     let composer_cursor = state.composers().cursor(key.clone());
     let bindings = state.composers().bindings(key.clone());
@@ -8328,13 +8328,7 @@ fn render_session_surface(
     let cursor = if subagent_view {
         frame.render_widget(
             Paragraph::new(Line::styled(
-                // Escape leaves, unless all that is left in the Subagent's
-                // Session is its Watches, which Escape there stops instead.
-                if snapshot.working_since().is_none() && snapshot.monitoring_since().is_some() {
-                    "Subagent session · Esc stops its watches"
-                } else {
-                    "Subagent session · Esc returns to the parent"
-                },
+                subagent_footer(state, snapshot),
                 theme.text.subdued,
             )),
             composer_area,
@@ -8625,6 +8619,9 @@ fn render_session_header(
         .icon
         .filter(|_| show_icons && !header.title_pending)
         .map(|icon| format!("{icon} "));
+    // A Subagent's Title and Icon are no one's to choose, so neither is a
+    // way into renaming it or choosing its Icon.
+    let pressable = !snapshot.session.is_subagent();
     let icon_width = icon_prefix.as_deref().map(str::width).unwrap_or(0);
     // Each side may always hold a third of the header, and whatever more a
     // centered Title leaves it, so a short Title stays centered however long
@@ -8676,14 +8673,16 @@ fn render_session_header(
             // Recorded here rather than resolved from the Title's own
             // geometry, because the Icon is the target: a press meant for
             // the Title text beside it opens nothing (issue #360).
-            *state.header_icon_area.borrow_mut() = Some(PointableSpan::new(
-                title_area.y,
-                title_area.x..title_area.x.saturating_add(icon_width as u16),
-            ));
+            if pressable {
+                *state.header_icon_area.borrow_mut() = Some(PointableSpan::new(
+                    title_area.y,
+                    title_area.x..title_area.x.saturating_add(icon_width as u16),
+                ));
+            }
             spans.push(Span::styled(icon_prefix, theme.text.primary));
         }
         // The Title text is the way into renaming the open Session (once its Title has settled).
-        if !header.title_pending {
+        if !header.title_pending && pressable {
             let title_x = title_area.x.saturating_add(icon_width as u16);
             *state.header_title_area.borrow_mut() = Some(PointableSpan::new(
                 title_area.y,
@@ -8698,6 +8697,33 @@ fn render_session_header(
         spans.push(Span::styled(title, title_style));
         frame.render_widget(Paragraph::new(Line::from(spans)), title_area);
     }
+}
+
+/// The one line that stands in the composer's place while a Subagent's
+/// Session is open: that it is a Subagent's — and, for a peer-owned one opened
+/// apart from its parent's tree, whose — how many Delegations wait queued
+/// behind its work, where any do, and what Escape does there. Escape leaves
+/// for the parent, unless all that is left in the Session is its Watches,
+/// which Escape there stops instead; with no parent this Client reaches it
+/// does nothing else, and the line says nothing of it.
+fn subagent_footer(state: &TuiState, snapshot: &SessionSnapshot) -> String {
+    let mut footer = String::from("Subagent session");
+    let parent = state.model.open_subagent_parent();
+    if parent.is_none()
+        && let Some(remote_parent) = &snapshot.session.remote_parent
+    {
+        footer.push_str(" from ");
+        footer.push_str(&remote_parent.peer_name);
+    }
+    if snapshot.queued_delegations > 0 {
+        footer.push_str(&format!(" · {} queued", snapshot.queued_delegations));
+    }
+    if snapshot.working_since().is_none() && snapshot.monitoring_since().is_some() {
+        footer.push_str(" · Esc stops its watches");
+    } else if parent.is_some() {
+        footer.push_str(" · Esc returns to the parent");
+    }
+    footer
 }
 
 /// Where a Session header says the Session is, reading by reading: its
@@ -8716,7 +8742,17 @@ fn header_orientation_readings(
         if show_icons {
             readings.push(ExecutionReading::pressable(
                 format!("{} ", remote_glyph(state, remote)),
-                SemanticCommandId::RemoteIconChoose.on_origin(state.model.outlook().clone()),
+                // The Remote the open Session lives on, which a Subagent
+                // opened inside a tree spanning Servers does apart from the
+                // Outlook.
+                SemanticCommandId::RemoteIconChoose.on_origin(
+                    state
+                        .model
+                        .open()
+                        .reference()
+                        .map_or(state.model.outlook(), |reference| &reference.origin)
+                        .clone(),
+                ),
             ));
         }
         readings.push(ExecutionReading::pressable(

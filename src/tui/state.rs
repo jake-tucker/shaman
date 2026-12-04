@@ -2762,7 +2762,7 @@ impl TuiState {
     fn follow_move(&mut self, left: &crate::protocol::WorkspaceId) {
         // Any Session's Move leaves the picker open on it saying where it stood.
         self.move_picker_stale = true;
-        if self.open_subagent_parent().is_some() {
+        if self.in_subagent_view() {
             return;
         }
         let Some(session) = self
@@ -2807,8 +2807,24 @@ impl TuiState {
         ApplicationTransition::Continue
     }
 
+    /// Whether an attach answered for `reference` lands here: a Session of
+    /// the Server the Outlook faces, or the one the main view's route names
+    /// on whichever Server it lives — a remote Subagent opened inside the
+    /// tree the reader is in.
+    fn attaches_here(&self, reference: &SessionReference) -> bool {
+        reference.origin == *self.model.outlook() || self.model.open().route() == Some(reference)
+    }
+
     fn apply_attached_session(&mut self, snapshot: SessionSnapshot) -> Result<SessionEventTaken> {
-        let reference = self.model.in_outlook(snapshot.session.id);
+        // The route says where the Session lives, which is the Outlook's
+        // Server unless it was opened inside a tree spanning Servers.
+        let reference = self
+            .model
+            .open()
+            .route()
+            .filter(|route| route.session_id == snapshot.session.id)
+            .cloned()
+            .unwrap_or_else(|| self.model.in_outlook(snapshot.session.id));
         for questionnaire in super::questionnaire::pending(&snapshot) {
             self.questionnaires
                 .reconcile_submission(&reference, questionnaire.id, &snapshot);
@@ -2875,15 +2891,12 @@ impl TuiState {
             .map(|current| SessionReference::new(current.origin.clone(), session_id))
     }
 
-    /// The parent of the open Session, present exactly while the reader is in
-    /// a Subagent's Session. Every property of viewing one keys off this one
-    /// reading: Escape returning to the parent, the composer standing down,
-    /// and the input mode that keeps Prompt delivery out of reach.
-    pub(super) fn open_subagent_parent(&self) -> Option<SessionId> {
-        self.model
-            .open()
-            .projection()
-            .and_then(|session| session.snapshot().session.parent)
+    /// Whether the reader is in a Subagent's Session — one spawned here, or a
+    /// peer-owned one a Peer spawned on this Server. Every property of
+    /// viewing one keys off this one reading: the composer standing down and
+    /// the input mode that keeps Prompt delivery out of reach.
+    pub(super) fn in_subagent_view(&self) -> bool {
+        self.model.is_subagent_session()
     }
 
     /// The working Subagents the Subagent Picker browses, as the shared
@@ -5520,7 +5533,7 @@ impl Application {
                 reference,
                 snapshot,
             } => {
-                if reference.origin != *self.state.model.outlook()
+                if !self.state.attaches_here(&reference)
                     || reference.session_id != snapshot.session.id
                 {
                     return Ok(ApplicationTransition::Continue);
@@ -5553,7 +5566,7 @@ impl Application {
                     ));
                     return Ok(ApplicationTransition::Continue);
                 }
-                if reference.origin != *self.state.model.outlook() {
+                if !self.state.attaches_here(&reference) {
                     return Ok(ApplicationTransition::Continue);
                 }
                 if self.state.model.open().route() == Some(&reference)
@@ -8565,7 +8578,7 @@ impl Application {
     /// paste the reader pointed at. Answers whether one is drawn there: a
     /// right press anywhere else in the draft opens nothing here.
     fn open_composer_menu_at(&mut self, position: Position) -> bool {
-        if self.state.overlay_owns_input() || self.state.open_subagent_parent().is_some() {
+        if self.state.overlay_owns_input() || self.state.in_subagent_view() {
             return false;
         }
         let Some(paste) = self
@@ -9414,7 +9427,7 @@ impl Application {
     fn paste_from_clipboard(&mut self) -> ApplicationTransition {
         if self.state.overlay_owns_input()
             || self.state.reconnect_overlay_visible()
-            || self.state.open_subagent_parent().is_some()
+            || self.state.in_subagent_view()
             || !matches!(self.state.model.composer_mode(), ComposerMode::Draft)
         {
             return ApplicationTransition::Continue;
@@ -10281,6 +10294,17 @@ impl Application {
     /// Outlook faces: a Subagent of the open tree on a Remote. The Outlook
     /// turns toward it as opening a row of it under Everywhere does, toward
     /// the Workspace the client remembers there.
+    /// Opens `session`, a Session of the tree the reader is in, on the
+    /// Server it lives on, which is not the one the Outlook faces: a remote
+    /// Subagent, or the Session a Subagent there steps back to. The Outlook
+    /// stays on the tree's heading Origin, so the Sidebar stays put and New
+    /// Session keeps its target; the route moves at once and the Session is
+    /// attached where it lives.
+    fn open_within_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
+        self.state.open_session_route(session.clone());
+        ApplicationTransition::AttachSession(session)
+    }
+
     fn open_across_outlook(&mut self, session: SessionReference) -> ApplicationTransition {
         self.state.turn_outlook_for_session(
             session.clone(),
@@ -10504,7 +10528,7 @@ impl Application {
             SemanticCommandId::ComposerPlaceCursor => {
                 if !self.state.overlay_owns_input()
                     && !self.state.reconnect_overlay_visible()
-                    && self.state.open_subagent_parent().is_none()
+                    && !self.state.in_subagent_view()
                     && let SemanticSubject::ComposerCursor(target) = invocation.subject
                 {
                     self.state
@@ -11366,14 +11390,14 @@ impl Application {
             }
             // The child Session is the command's subject, so an invocation
             // that names none has nothing to open and leaves the view put.
-            // An Aside entry may name one on another Server than the open
-            // Session's, and an attach there would be refused for answering
-            // from beyond the Outlook.
+            // An Aside entry, a picker row or a Transcript row may name one on
+            // another Server than the Outlook's, which opens inside the tree
+            // the reader is in, the Outlook left where it is.
             SemanticCommandId::SubagentOpen => Ok(match invocation.subject {
                 SemanticSubject::Session(session)
                     if session.origin != *self.state.model.outlook() =>
                 {
-                    self.open_across_outlook(session)
+                    self.open_within_outlook(session)
                 }
                 SemanticSubject::Session(session) => {
                     if self.state.is_unreachable(&session.origin) {
@@ -11419,19 +11443,23 @@ impl Application {
                 | SemanticSubject::Relay(_) => ApplicationTransition::Continue,
             }),
             // Leaving acts on the Session the reader is in: only a Subagent's
-            // Session has a parent to return to, so anywhere else the command
-            // has nowhere to go and leaves the view put.
-            SemanticCommandId::SubagentLeave => Ok(self
-                .state
-                .open_subagent_parent()
-                .zip(self.session_reference())
-                .map_or(ApplicationTransition::Continue, |(parent, session)| {
-                    let target = SessionReference::new(session.origin, parent);
+            // Session has a parent to return to — on whichever Server it
+            // lives, the open tree walking across Servers — so anywhere else,
+            // and in a peer-owned Subagent's Session opened apart from its
+            // parent's tree, the command has nowhere to go and leaves the view
+            // put.
+            SemanticCommandId::SubagentLeave => Ok(self.state.model.open_subagent_parent().map_or(
+                ApplicationTransition::Continue,
+                |target| {
+                    if target.origin != *self.state.model.outlook() {
+                        return self.open_within_outlook(target);
+                    }
                     if self.state.is_unreachable(&target.origin) {
                         self.state.open_session_route(target.clone());
                     }
                     ApplicationTransition::ViewAndAttachSession(target)
-                })),
+                },
+            )),
             SemanticCommandId::SessionContext => {
                 self.state.close_composer_mode();
                 Ok(self.read_open_session_context())
@@ -13438,7 +13466,7 @@ impl Application {
         // own key table: Escape leaves for the parent instead of arming an
         // interrupt, the reading keys stay, and the composer's keys — text,
         // history, submission — reach nothing.
-        if self.state.open_subagent_parent().is_some() {
+        if self.state.in_subagent_view() {
             // A settled Subagent whose Watches outlive it is still stopped
             // from its own Session: Escape there arms stopping the Watches in
             // its subtree and none above it, and leaves the view once there
