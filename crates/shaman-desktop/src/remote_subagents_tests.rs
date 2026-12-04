@@ -793,3 +793,102 @@ mod band_and_bar {
         assert_eq!(rt.state.model.open().route(), Some(&here));
     }
 }
+
+mod picker {
+    use shaman_client_model::entrance::ClientTransition;
+
+    use super::*;
+    use crate::subagent::{picker_place_key, picker_row_key, picker_stop_key};
+    use crate::testing::{element, find, said_by, text_of, within};
+
+    fn picker_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
+        let (mut rt, replies) = opened_on_p(tree);
+        rt.update(|window, _| {
+            window.open_subagent_picker();
+        });
+        settle(&mut rt);
+        (rt, replies)
+    }
+
+    #[test]
+    fn the_picker_names_where_an_entry_works_where_it_differs_from_its_spawner() {
+        let tree = tree();
+        let (rt, _replies) = picker_on_p(&tree);
+
+        let r = tree.r_ref();
+        assert_eq!(
+            text_of(&rt, &format!("{}-remote", picker_place_key(&r))),
+            "studio"
+        );
+        assert_eq!(
+            text_of(&rt, &format!("{}-workspace", picker_place_key(&r))),
+            "ledger"
+        );
+        let icons: Vec<String> = within(&rt, &picker_place_key(&r))
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(
+            icons.contains(&shaman_icons::MONITOR.to_string())
+                && icons.contains(
+                    &shaman_icons::glyph("md-book_open_variant")
+                        .unwrap()
+                        .to_string()
+                ),
+            "the Remote's and the Workspace's Icons stand beside their names: {icons:?}"
+        );
+        assert!(
+            element(&rt, &picker_row_key(&r))
+                .label
+                .is_some_and(|label| label.contains("studio · ledger")),
+            "its place is said too"
+        );
+        // C, beneath R, works where R does.
+        assert!(find(&rt, &picker_row_key(&tree.c_ref())).is_some());
+        assert!(find(&rt, &picker_place_key(&tree.c_ref())).is_none());
+    }
+
+    #[test]
+    fn the_picker_stops_a_reachable_remote_subagent_on_its_own_server() {
+        let tree = tree();
+        let (mut rt, mut replies) = picker_on_p(&tree);
+        press(&mut rt, &picker_stop_key(&tree.r_ref()));
+        let interrupts: Vec<SessionReference> = asked(&mut replies)
+            .into_iter()
+            .filter_map(|ask| match ask {
+                Ask::Model(ClientTransition::InterruptSession { session }) => Some(session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(interrupts, vec![tree.r_ref()]);
+    }
+
+    #[test]
+    fn the_picker_says_an_unpaired_entry_cannot_be_reached_and_leaves_out_one_not_answering() {
+        let tree = tree();
+        let (mut rt, _replies) = picker_on_p(&tree);
+        let u = SessionReference::new(Outlook::Remote("attic".to_owned()), tree.u);
+        let row = picker_row_key(&u);
+        assert!(
+            said_by(&rt, &row).is_some_and(|said| said.contains("not paired with attic")),
+            "{:?}",
+            said_by(&rt, &row)
+        );
+        assert!(
+            find(&rt, &picker_stop_key(&u)).is_none(),
+            "nothing stops it"
+        );
+        press(&mut rt, &row);
+        assert_eq!(
+            rt.state.model.open().route(),
+            Some(&tree.p_ref()),
+            "nor opens it"
+        );
+
+        let n = SessionReference::new(studio(), tree.n);
+        assert!(
+            find(&rt, &picker_row_key(&n)).is_none(),
+            "a Subagent whose Remote does not answer is left out"
+        );
+    }
+}

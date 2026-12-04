@@ -64,6 +64,11 @@ pub(crate) fn picker_row_key(session: &SessionReference) -> String {
     format!("subagent-picker-row-{}", session.session_id)
 }
 
+/// The key of where one row of the Subagent Picker says its Subagent works, where it says.
+pub(crate) fn picker_place_key(session: &SessionReference) -> String {
+    format!("{}-place", picker_row_key(session))
+}
+
 /// The key of the Stop button on one row of the Subagent Picker.
 pub(crate) fn picker_stop_key(session: &SessionReference) -> String {
     format!("subagent-picker-stop-{}", session.session_id)
@@ -317,15 +322,8 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
     if !window.model.subagent_picker().is_open() {
         return None;
     }
-    // A row this Client cannot open is not drawn until the picker draws
-    // what it says of it.
-    let rows: Vec<SubagentPickerRow> = window
-        .model
-        .subagent_picker_rows()
-        .into_iter()
-        .filter(SubagentPickerRow::opens)
-        .collect();
-    if rows.is_empty() {
+    let rows: Vec<SubagentPickerRow> = window.model.subagent_picker_rows();
+    if !rows.iter().any(SubagentPickerRow::opens) {
         return None;
     }
     let c = &kit.c;
@@ -370,7 +368,7 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
         .gap(2.0);
     for entry in &rows {
         let is_selected = selected == Some(&entry.session);
-        list = list.child(picker_row(entry, is_selected, kit));
+        list = list.child(picker_row(window, entry, is_selected, kit));
     }
 
     Some(
@@ -394,8 +392,10 @@ pub(crate) fn picker_view(window: &Window, kit: &Kit) -> Option<El> {
 }
 
 /// One row of the Subagent Picker: depth indent, working Marker, dimmed
-/// metadata, bright title, and a Stop button where stoppable.
-fn picker_row(entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
+/// metadata, where it works where that differs from its spawner, bright
+/// title, and a Stop button where stoppable. One on a Server this Client holds
+/// no Pairing with says so in its place, dimmed, and neither opens nor stops.
+fn picker_row(window: &Window, entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
     let c = &kit.c;
     let row_key = picker_row_key(&entry.session);
     let (spinner, _) = mark(WorkStanding::Running, kit);
@@ -406,11 +406,14 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
         title,
         model,
         waiting,
+        location,
+        not_paired,
         ..
     } = &entry.kind;
-    let meta = match model {
-        Some(model) => format!("{name} · {model}"),
-        None => name.clone(),
+    let meta = match (not_paired, model) {
+        (Some(not_paired), _) => format!("{name} · {not_paired}"),
+        (None, Some(model)) => format!("{name} · {model}"),
+        (None, None) => name.clone(),
     };
     let mut details = row()
         .grow(1.0)
@@ -419,6 +422,24 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
         .center_y()
         .child(spinner)
         .child(text(meta).font(kit.ty.small).color(c.text_faint));
+    let place = not_paired
+        .is_none()
+        .then_some(location.as_ref())
+        .flatten()
+        .and_then(|location| {
+            crate::place::drawn(
+                window,
+                picker_place_key(&entry.session),
+                location,
+                Some(&entry.session.origin),
+                kit,
+            )
+        });
+    let mut place_spoken = None;
+    if let Some((line, spoken)) = place {
+        details = details.child(line);
+        place_spoken = Some(spoken);
+    }
     if !title.is_empty() {
         details = details.child(
             row().grow(1.0).min_w(0.0).child(
@@ -439,43 +460,50 @@ fn picker_row(entry: &SubagentPickerRow, is_selected: bool, kit: &Kit) -> El {
                 .color(theme::role(kit, StatusRole::Warning)),
         );
     }
-    let accessible_label = if let Some(waiting) = waiting {
-        format!("{name}, {title}, {}", waiting.words())
-    } else if title.is_empty() {
-        name.clone()
-    } else {
-        format!("{name}, {title}")
-    };
+    let mut spoken = vec![name.clone()];
+    spoken.extend(not_paired.clone());
+    spoken.extend(place_spoken);
+    if !title.is_empty() {
+        spoken.push(title.clone());
+    }
+    spoken.extend(waiting.map(|waiting| waiting.words().to_owned()));
+    let accessible_label = spoken.join(", ");
 
-    let open_target = entry.session.clone();
-    let hover_target = entry.session.clone();
-    let main_area = kit
-        .interactive(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .h(30.0)
-                .pl(indent)
-                .pr(4.0)
-                .center_y()
-                .child(details),
-        )
-        .key(row_key)
-        .role("option")
-        .label(accessible_label.clone())
-        .focus_selected(is_selected)
-        .preserve_focus_on_press(true)
-        .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
-            window.open_from_subagent_picker(open_target.clone(), tx);
-        })
-        .on_hover_change(move |window: &mut Window, over: bool, _| {
-            if over {
-                window
-                    .model
-                    .subagent_picker_mut()
-                    .select(hover_target.clone());
-            }
-        });
+    let inner = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(30.0)
+        .pl(indent)
+        .pr(4.0)
+        .center_y()
+        .child(details);
+    let main_area = if entry.opens() {
+        let open_target = entry.session.clone();
+        let hover_target = entry.session.clone();
+        kit.interactive(inner)
+            .key(row_key)
+            .role("option")
+            .label(accessible_label.clone())
+            .focus_selected(is_selected)
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                window.open_from_subagent_picker(open_target.clone(), tx);
+            })
+            .on_hover_change(move |window: &mut Window, over: bool, _| {
+                if over {
+                    window
+                        .model
+                        .subagent_picker_mut()
+                        .select(hover_target.clone());
+                }
+            })
+    } else {
+        inner
+            .key(row_key)
+            .role("option")
+            .label(accessible_label.clone())
+            .opacity(0.7)
+    };
 
     let mut container = row()
         .w_full()
