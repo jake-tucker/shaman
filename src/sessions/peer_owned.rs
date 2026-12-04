@@ -252,6 +252,30 @@ impl SessionStore {
         }
     }
 
+    /// Waits while the Peer `peer`'s spawn of `session_id` is being
+    /// answered, so whatever that Peer asks of the Subagent next — deleting
+    /// one it gave up on as its answer was lost — finds it spawned or not
+    /// spawned at all, never halfway (ADR-0095).
+    pub(crate) async fn peer_spawn_settled(&self, peer: &str, session_id: SessionId) {
+        let act = PeerAct::Spawn {
+            peer: peer.to_owned(),
+            session_id,
+        };
+        loop {
+            let mut answering = {
+                let state = self
+                    .state
+                    .lock()
+                    .expect("Session store lock is not poisoned");
+                match state.peer_acts.standing.get(&act) {
+                    Some(ActStanding::Answering(answering)) => answering.subscribe(),
+                    _ => return,
+                }
+            };
+            let _ = answering.changed().await;
+        }
+    }
+
     /// Spawns the remote brokered Subagent `spawn` asks for, beneath the
     /// Session on the Peer its `remote_parent` names, opened with
     /// `delegation`: a Session of its own on the Agent Selection the Peer

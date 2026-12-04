@@ -5335,6 +5335,14 @@ async fn delete_session(
         Ok(peer) => peer,
         Err(response) => return response,
     };
+    // A Peer deleting a Subagent it gave up spawning, its answer lost, finds
+    // the spawn landed or not: never deleted before it lands.
+    if let Some(peer) = &peer {
+        state
+            .sessions
+            .peer_spawn_settled(&peer.fingerprint, session_id)
+            .await;
+    }
     // A remote brokered Subagent goes with its parent on the Peer that owns
     // it, so only that Peer deletes it, and whatever works in it with it; to
     // anyone else here it is a Subagent's Session, deleted with its parent
