@@ -38,8 +38,8 @@ fn the_slash_list_ranks_as_it_always_has() {
             "sidekick",
             "context",
             "metrics",
-            "workspace",
-            "themes"
+            "update",
+            "workspace"
         ]
     );
     assert_eq!(
@@ -67,9 +67,9 @@ fn the_slash_list_ranks_as_it_always_has() {
             "connect",
             "questions",
             "onboarding",
+            "update",
             "posture",
-            "new",
-            "rename"
+            "new"
         ]
     );
     assert_eq!(offered("x"), ["exit", "context", "worktree", "compact"]);

@@ -80,6 +80,8 @@ pub enum NoticeKind {
     /// This machine's own Server's identity key is software-backed where
     /// hardware could keep it instead.
     IdentitySoftwareKeyHardwareAvailable,
+    /// An update was applied, failed, and was rolled back.
+    UpdateRolledBack,
 }
 
 /// What an identity Notice says, and what its reader does about it at
@@ -119,6 +121,8 @@ pub enum NoticeIdentity {
     /// The software-backed identity key of this fingerprint could be kept by
     /// hardware instead.
     IdentitySoftwareKeyHardwareAvailable(String),
+    /// One rollback, by its id, whose Notice the Server gave this Client.
+    UpdateRolledBack(uuid::Uuid),
 }
 
 impl NoticeIdentity {
@@ -139,7 +143,8 @@ impl NoticeIdentity {
             | Self::DocumentDiffers(_)
             | Self::NewerRemote(_)
             | Self::AttachmentsDemoted(_)
-            | Self::RemoteEnded(_) => return None,
+            | Self::RemoteEnded(_)
+            | Self::UpdateRolledBack(_) => return None,
         };
         Some(IdentityNoticeWords { summary, act })
     }
@@ -233,6 +238,17 @@ impl ModelNotices {
             return false;
         };
         self.dismiss(&identity)
+    }
+
+    /// Records that an update was rolled back, the Server having given this
+    /// Client its Notice, `text` saying so.
+    pub(crate) fn receive_update_rolled_back(&mut self, notice: uuid::Uuid, text: &str) {
+        self.raise(ModelNotice {
+            kind: NoticeKind::UpdateRolledBack,
+            identity: NoticeIdentity::UpdateRolledBack(notice),
+            severity: NoticeSeverity::Error,
+            text: format!("{text}."),
+        });
     }
 
     /// Records that this machine's own Server answered as an unasked new

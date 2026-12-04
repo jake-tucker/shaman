@@ -23,6 +23,8 @@ shaman-icons = { path = "../shaman-icons" }
 # How a Transcript names a path a Session's work touched, from where it works. It does no I/O, and the thin Client's
 # core links it already.
 shaman-text = { path = "../shaman-text" }
+# The ids a rollback's Notice is claimed by, which the protocol already links.
+uuid = "1.18.1"
 
 [dev-dependencies]
 # The protocol's fixtures, such as `Session::for_tests`, which the model's tests build Sessions from.

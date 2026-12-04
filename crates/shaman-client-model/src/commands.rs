@@ -526,6 +526,37 @@ pub enum SemanticCommandId {
     AsideOpen,
     RemoteRetry,
     SettingsOpen,
+    /// Opens `/update`, this machine's software update: the release an
+    /// update moves to, its notes, and what may be done about it.
+    UpdateOpen,
+    /// Has this machine's Server check for a newer release now, whatever
+    /// `updates.mode` says.
+    UpdateCheck,
+    UpdateClose,
+    UpdateActionPrevious,
+    UpdateActionNext,
+    /// Runs the action `/update` has focused.
+    UpdateActionRun,
+    UpdateNotesScrollUp,
+    UpdateNotesScrollDown,
+    UpdateNotesPageUp,
+    UpdateNotesPageDown,
+    /// Hides the passive indicator of the release the updater stands at,
+    /// until a newer one, on every Client.
+    UpdateSnooze,
+    /// Downloads, verifies and stages the release an update moves to, where
+    /// the updater does not of its own accord.
+    UpdateStage,
+    /// Asks the reader to confirm applying the staged update.
+    UpdateApplyConfirm,
+    /// Applies the staged update, restarting this machine's Server.
+    UpdateApply,
+    /// Leaves the confirmation, applying nothing.
+    UpdateApplyCancel,
+    /// Copies the command that upgrades an install updated by hand.
+    UpdateCopyCommand,
+    /// Copies the address of the release on GitHub.
+    UpdateCopyReleaseUrl,
     SettingsPrevious,
     SettingsNext,
     SettingsTabPrevious,
@@ -994,6 +1025,23 @@ impl SemanticCommandId {
             Self::AsideOpen => "aside.open",
             Self::RemoteRetry => "remote.retry",
             Self::SettingsOpen => "settings.open",
+            Self::UpdateOpen => "update.open",
+            Self::UpdateCheck => "update.check",
+            Self::UpdateClose => "update.close",
+            Self::UpdateActionPrevious => "update.action.previous",
+            Self::UpdateActionNext => "update.action.next",
+            Self::UpdateActionRun => "update.action.run",
+            Self::UpdateNotesScrollUp => "update.notes.scroll-up",
+            Self::UpdateNotesScrollDown => "update.notes.scroll-down",
+            Self::UpdateNotesPageUp => "update.notes.page-up",
+            Self::UpdateNotesPageDown => "update.notes.page-down",
+            Self::UpdateSnooze => "update.snooze",
+            Self::UpdateStage => "update.stage",
+            Self::UpdateApplyConfirm => "update.apply.confirm",
+            Self::UpdateApply => "update.apply",
+            Self::UpdateApplyCancel => "update.apply.cancel",
+            Self::UpdateCopyCommand => "update.command.copy",
+            Self::UpdateCopyReleaseUrl => "update.release-url.copy",
             Self::SettingsPrevious => "settings.previous",
             Self::SettingsNext => "settings.next",
             Self::SettingsTabPrevious => "settings.tab.previous",

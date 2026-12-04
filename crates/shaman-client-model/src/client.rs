@@ -188,6 +188,9 @@ pub struct ClientModel {
     pub(crate) directory_browser: DirectoryBrowser,
     /// Shared Notices raised by the model about Shaman's own behavior.
     notices: ModelNotices,
+    /// How this machine's Server's updater stands, whichever way the Outlook
+    /// is turned.
+    pub(crate) update: crate::update::UpdateStanding,
     /// Which top-level Sessions call a reader who is not looking, with the
     /// model's whole-Server Session listing(s).
     notifications: Notifications,
@@ -298,6 +301,7 @@ impl ClientModel {
             intervention_arming_delay: INTERVENTION_ARMING_DELAY,
             intervention_armed_until: None,
             notices: ModelNotices::default(),
+            update: crate::update::UpdateStanding::default(),
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
@@ -1263,6 +1267,26 @@ impl ClientModel {
     /// Shared Notices raised by the model, to dismiss one or withdraw one.
     pub fn notices_mut(&mut self) -> &mut ModelNotices {
         &mut self.notices
+    }
+
+    /// How this machine's Server's updater stands.
+    pub fn update(&self) -> &crate::update::UpdateStanding {
+        &self.update
+    }
+
+    /// How this machine's Server's updater stands, to take what the Client
+    /// read of it and to note what it asked.
+    pub fn update_mut(&mut self) -> &mut crate::update::UpdateStanding {
+        &mut self.update
+    }
+
+    /// The Server answered this Client's claim to the Notice of the rollback
+    /// `notice`: where it was given it, the Notice is raised, and its words
+    /// answered for a Client keeping Notices of its own.
+    pub fn rollback_notice_claimed(&mut self, notice: uuid::Uuid, claimed: bool) -> Option<String> {
+        let text = self.update.rollback_claimed(notice, claimed)?;
+        self.notices.receive_update_rolled_back(notice, &text);
+        Some(text)
     }
 
     /// The model's notification decision state and whole-Server catalog.

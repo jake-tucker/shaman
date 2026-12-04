@@ -387,6 +387,14 @@ impl ClientModel {
         } else {
             origin
         };
+        // While this Client watches an apply, the Server going and another
+        // answering is what it asked for or heard asked, never news.
+        if lifecycle_origin == &Outlook::Local
+            && matches!(event, ManagedEvent::Connected(_))
+            && self.update.apply().is_some()
+        {
+            self.connection.note_new_instance_asked();
+        }
         let mut news = Applied {
             lifecycle: Some(self.take_lifecycle(lifecycle_origin, event)),
             news_of_outlook: true,
@@ -404,6 +412,10 @@ impl ClientModel {
                             .receive_server_restarted(*health.instance_id.as_bytes());
                     }
                     self.take_own_server_answering(&mut news);
+                    news.update_handoff = self.update.hear_connected(
+                        &health.identity.build_identity,
+                        matches!(news.lifecycle, Some(Lifecycle::Replaced { .. })),
+                    );
                 }
                 news.landing_selection_taken =
                     self.take_server_landing_selection(health.landing_agent_selection.clone());
@@ -431,6 +443,9 @@ impl ClientModel {
             ManagedEvent::SessionDeleted(deleted) => {
                 news.take_ending(self.session_missing(deleted.session_id));
             }
+            // The updater is this machine's Server's, whichever Server the
+            // event came by.
+            ManagedEvent::UpdateStatus(snapshot) => self.update.hear(snapshot.as_ref().clone()),
             ManagedEvent::SessionCatalogReconciled(snapshot) => {
                 if let Some(session_id) = self.open.projection().map(|open| open.session_id())
                     && !snapshot.session_ids.contains(&session_id)

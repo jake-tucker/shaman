@@ -333,6 +333,8 @@ impl ClientModel {
             | SemanticCommandId::MetricsShow
             | SemanticCommandId::TranscriptFocus
             | SemanticCommandId::SettingsOpen
+            | SemanticCommandId::UpdateOpen
+            | SemanticCommandId::UpdateCheck
             | SemanticCommandId::ServerRestart
             | SemanticCommandId::ApplicationExit => CommandAvailability::Available,
 

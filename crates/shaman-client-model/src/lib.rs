@@ -100,6 +100,7 @@ pub mod subagent_tree;
 pub mod submission;
 pub mod text_binding;
 pub mod transcript;
+pub mod update;
 pub mod view;
 pub mod working;
 pub mod workspace_picker;

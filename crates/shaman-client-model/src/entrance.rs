@@ -85,6 +85,8 @@ mod identity_notice_tests;
 mod replacement_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod update_tests;
 
 /// What the model takes in. The model has no clock of its own, so an event
 /// that moves anything timed carries the instant on the Client's presentation
@@ -669,6 +671,9 @@ pub struct Applied {
     /// Session, moved its draft to the Landing, turned the Outlook to
     /// `Outlook::Local`, and raised the Notice.
     pub outlook_left_remote: Option<crate::remotes::OutlookLeftRemote>,
+    /// Where this machine's Server answered as another build than before:
+    /// Shaman was updated under this Client, which hands over to the new one.
+    pub update_handoff: Option<crate::update::UpdateHandoff>,
     /// Whether this event restored an awaited queued-Prompt edit into the
     /// open Session's composer once the Server confirmed cancellation.
     pub edited_prompt: bool,
