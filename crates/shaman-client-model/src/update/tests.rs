@@ -428,7 +428,8 @@ fn a_client_that_missed_the_apply_finds_it_in_the_journal_as_its_server_goes() {
     assert_eq!(
         standing.hear_connected("v2", true),
         Some(UpdateHandoff {
-            origin: ApplyOrigin::Heard
+            origin: ApplyOrigin::Heard,
+            install_kind: InstallKind::Bare,
         })
     );
 
@@ -516,7 +517,8 @@ fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch
     assert_eq!(
         initiating.hear_connected("v2", true),
         Some(UpdateHandoff {
-            origin: ApplyOrigin::Asked
+            origin: ApplyOrigin::Asked,
+            install_kind: InstallKind::Bare,
         })
     );
 
@@ -527,7 +529,8 @@ fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch
     assert_eq!(
         peer.hear_connected("v2", true),
         Some(UpdateHandoff {
-            origin: ApplyOrigin::Heard
+            origin: ApplyOrigin::Heard,
+            install_kind: InstallKind::Bare,
         })
     );
 
@@ -805,4 +808,32 @@ fn an_apply_macos_refused_offers_its_guidance_and_the_command_to_copy() {
     assert_eq!(standing.manual_guidance(), Some(&guidance));
     assert!(standing.offers().contains(&UpdateOffer::CopyCommand));
     assert_eq!(heard(failed(true)).manual_guidance(), None);
+}
+
+#[test]
+fn a_handoff_says_whether_its_helper_opens_the_desktop_app_again_by_what_the_journal_replaced() {
+    let mut desktop = UpdateStanding::default();
+    desktop.hear_connected("v1", false);
+    desktop.hear(snapshot(applying()));
+    desktop.hear_answer(UpdateAnswer::Journal(Box::new(JournalReading {
+        journal: Some(ApplyJournal {
+            install_kind: InstallKind::Desktop,
+            ..journal(ApplyPhase::Replacing)
+        }),
+        helper_running: true,
+    })));
+    let handoff = desktop.hear_connected("v2", true).expect("a handoff");
+    assert!(handoff.reopens_desktop_app());
+
+    let mut bare = UpdateStanding::default();
+    bare.hear_connected("v1", false);
+    bare.hear(snapshot(applying()));
+    let handoff = bare.hear_connected("v2", true).expect("a handoff");
+    assert!(
+        !handoff.reopens_desktop_app(),
+        "a bare install reopens no app"
+    );
+    bare.let_go_of_apply();
+    assert!(bare.apply().is_none());
+    assert!(bare.applying_overlay().is_none());
 }

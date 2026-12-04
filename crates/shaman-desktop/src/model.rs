@@ -778,9 +778,10 @@ impl Window {
         };
         let remotes_changed = applied.remotes.take();
         let outlook_left_remote = applied.outlook_left_remote.take();
-        // This machine's Server answered as the build an apply moved to: the window quits for it.
-        if applied.update_handoff.take().is_some() {
-            self.hand_over_to_update(tx);
+        // This machine's Server answered as the build an apply moved to: the window quits for it where the apply's
+        // helper opens it again, and stays on the new build, reconnected, where it does not.
+        if let Some(handoff) = applied.update_handoff.take() {
+            self.follow_update(tx, handoff);
         }
         self.adopt_settings_effects(tx, had_settings, was);
         let mut asks = owed::owed(applied);

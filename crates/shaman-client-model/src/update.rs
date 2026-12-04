@@ -266,6 +266,9 @@ pub struct ApplyProgress {
     /// Client's asking for it: until then a snapshot standing otherwise may
     /// be older than the asking, and ends nothing.
     confirmed: bool,
+    /// What the apply replaces, as the updater, and then the helper's
+    /// journal, says.
+    pub install_kind: InstallKind,
 }
 
 impl ApplyProgress {
@@ -281,9 +284,18 @@ impl ApplyProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UpdateHandoff {
     pub origin: ApplyOrigin,
+    /// What the apply replaced: a desktop install's helper opens its desktop
+    /// app again once it quits, and a bare install's opens none.
+    pub install_kind: InstallKind,
 }
 
 impl UpdateHandoff {
+    /// Whether the apply's helper opens the desktop app again once it quits:
+    /// where it replaced a desktop install, whose app it is.
+    pub fn reopens_desktop_app(&self) -> bool {
+        self.install_kind == InstallKind::Desktop
+    }
+
     /// Whether this Client asked for the update, so it is the one to start
     /// the new build in its place where it can.
     pub fn initiated(&self) -> bool {
@@ -365,6 +377,7 @@ impl UpdateStanding {
                     rolling_back: false,
                     helper: HelperSeen::NotYet,
                     confirmed: true,
+                    install_kind: snapshot.install_kind,
                 });
                 watched.confirmed = true;
                 if begun {
@@ -850,6 +863,7 @@ impl UpdateStanding {
             rolling_back: false,
             helper: HelperSeen::NotYet,
             confirmed: false,
+            install_kind: snapshot.install_kind,
         });
         self.refusal = None;
         self.ask(UpdateAsk::Apply);
@@ -968,6 +982,7 @@ impl UpdateStanding {
                 rolling_back: false,
                 helper: HelperSeen::NotYet,
                 confirmed: true,
+                install_kind: journal.install_kind,
             });
         }
         let Some(apply) = &mut self.apply else {
@@ -976,6 +991,8 @@ impl UpdateStanding {
         if let Some(journal) = &journal
             && journal.target_version == apply.target_version
         {
+            // The helper's own word for what it replaces, and so whether it opens the desktop app again.
+            apply.install_kind = journal.install_kind;
             apply.rolling_back = journal.phase == ApplyPhase::RollingBack;
             if let Some(step) = ApplyStep::of(journal.phase) {
                 apply.step = apply.step.max(step);
@@ -1008,6 +1025,7 @@ impl UpdateStanding {
             apply.rolling_back = false;
             return Some(UpdateHandoff {
                 origin: apply.origin,
+                install_kind: apply.install_kind,
             });
         }
         if replaced {
@@ -1026,7 +1044,14 @@ impl UpdateStanding {
     pub fn updated_under(&self) -> Option<UpdateHandoff> {
         self.apply.as_ref().map(|apply| UpdateHandoff {
             origin: apply.origin,
+            install_kind: apply.install_kind,
         })
+    }
+
+    /// Lets go of the apply watched, once Shaman was updated under a Client
+    /// that stays open on the new build rather than hand over to it.
+    pub fn let_go_of_apply(&mut self) {
+        self.apply = None;
     }
 
     /// Why the last thing this Client asked of the updater was refused.

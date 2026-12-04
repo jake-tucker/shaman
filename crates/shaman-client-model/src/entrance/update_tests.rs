@@ -64,7 +64,8 @@ fn an_apply_heard_hands_over_to_the_new_build_without_a_restart_notice() {
     assert_eq!(
         applied.update_handoff,
         Some(UpdateHandoff {
-            origin: ApplyOrigin::Heard
+            origin: ApplyOrigin::Heard,
+            install_kind: InstallKind::Bare,
         })
     );
     assert!(

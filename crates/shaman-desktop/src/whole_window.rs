@@ -256,7 +256,12 @@ impl Window {
             // run is over, and the window quits for the new build as it does for one that speaks its own, its overlay
             // standing over whatever the window stands in until it is gone.
             StartEvent::AnotherRelease(AnotherRelease::Updated)
-                if self.server.has_a_start() && self.model.update().updated_under().is_some() =>
+                if self.server.has_a_start()
+                    && self
+                        .model
+                        .update()
+                        .updated_under()
+                        .is_some_and(|handoff| handoff.reopens_desktop_app()) =>
             {
                 self.end_run();
                 self.hand_over_to_update(tx);

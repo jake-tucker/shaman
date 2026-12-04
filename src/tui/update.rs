@@ -552,7 +552,10 @@ mod tests {
         let mut out = Vec::new();
         let mut started = false;
         hand_over(
-            UpdateHandoff { origin },
+            UpdateHandoff {
+                origin,
+                install_kind: shaman_protocol::update::InstallKind::Bare,
+            },
             installed,
             |command| {
                 started = true;

@@ -1281,6 +1281,7 @@ pub(crate) const SCENES: &[Scene] = &[
         working(w, Platform::current());
         fixtures::update::applying(w, shaman_protocol::update::ApplyPhase::Relaunching);
         w.update.handover = Some(crate::update::Handover {
+            target: fixtures::update::TARGET.to_owned(),
             since: Some(0.0),
             still_open: true,
         });

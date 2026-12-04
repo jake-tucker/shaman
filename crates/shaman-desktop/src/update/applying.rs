@@ -25,14 +25,18 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     }
     let c = &kit.c;
     let apply = window.model.update().apply();
-    let target = apply
-        .map(|apply| apply.target_version.clone())
-        .unwrap_or_default();
+    // Handed over, the version is the one the window quit for, whatever the new build's updater has said since.
+    let target = match &window.update.handover {
+        Some(handover) => handover.target.clone(),
+        None => apply
+            .map(|apply| apply.target_version.clone())
+            .unwrap_or_default(),
+    };
     let from = apply
         .map(|apply| apply.from_version.clone())
         .unwrap_or_default();
 
-    let card = match window.update.handover {
+    let card = match &window.update.handover {
         Some(handover) if handover.still_open => col()
             .key("update-applying")
             .role("alertdialog")
@@ -65,7 +69,7 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                 ),
             ),
         _ => {
-            let step = match (window.update.handover, apply) {
+            let step = match (&window.update.handover, apply) {
                 (Some(_), _) => quitting_words(&target),
                 (None, Some(apply)) if apply.rolling_back => rolling_back_words(&from, &target),
                 (None, Some(apply)) => {

@@ -15,7 +15,7 @@
 //! the Server gives this window of it stands in the notice strip with "Show log".
 
 use rune::{Key, KeyEvent, Mods, Tx};
-use shaman_client_model::update::{UpdateAnswer, UpdateHeard, UpdateIndicator};
+use shaman_client_model::update::{UpdateAnswer, UpdateHandoff, UpdateHeard, UpdateIndicator};
 use shaman_protocol::update::UpdateState;
 
 use crate::run::Ask;
@@ -53,8 +53,11 @@ pub(crate) enum Surface {
 }
 
 /// Shaman updated under the window, which quit for the new build.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Handover {
+    /// The version the window quit for, as the apply named it when it was handed over: the apply itself is let go of
+    /// once the new build's updater says how it stands.
+    pub(crate) target: String,
     /// When, on the frame clock, the window quit; none until the next frame stamps it.
     pub(crate) since: Option<f64>,
     /// Whether the window is still open past [`crate::whole_window::Timings::update_quit_fallback`], so it says
@@ -247,6 +250,17 @@ impl Window {
         }
     }
 
+    /// Shaman was updated under the window as `handoff` says: where the apply's helper opens the desktop app again,
+    /// the window hands over to it; where it opens none — a bare install's Server updated under it — the window stays
+    /// open on the new build, which it is already reconnected to, and lets the apply go.
+    pub(crate) fn follow_update(&mut self, tx: &mut Tx, handoff: UpdateHandoff) {
+        if handoff.reopens_desktop_app() {
+            self.hand_over_to_update(tx);
+        } else {
+            self.model.update_mut().let_go_of_apply();
+        }
+    }
+
     /// Shaman was updated under the window: it quits through the Quit path, so the apply's helper opens the new build
     /// in its place, standing the overlay until it is gone.
     pub(crate) fn hand_over_to_update(&mut self, tx: &mut Tx) {
@@ -254,7 +268,16 @@ impl Window {
             return;
         }
         self.update.surface = Surface::Closed;
-        self.update.handover = Some(Handover::default());
+        let target = self
+            .model
+            .update()
+            .apply()
+            .map(|apply| apply.target_version.clone())
+            .unwrap_or_default();
+        self.update.handover = Some(Handover {
+            target,
+            ..Handover::default()
+        });
         self.quit(tx);
     }
 

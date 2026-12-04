@@ -9,7 +9,9 @@ use shaman_client_model::events::ManagedEvent;
 use shaman_client_model::update::{JournalReading, UpdateAnswer, UpdateAsk};
 use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
 use shaman_managed_client::AnotherRelease;
-use shaman_protocol::update::{ApplyPhase, UpdateEligibility, UpdateSnapshot, UpdateState};
+use shaman_protocol::update::{
+    ApplyJournal, ApplyPhase, InstallKind, UpdateEligibility, UpdateSnapshot, UpdateState,
+};
 use shaman_protocol::{Health, LifecycleState, ServerIdentity, SessionTimestamp};
 
 use super::band::{PILL_KEY, POPOVER_WIDTH};
@@ -94,14 +96,25 @@ impl Attached {
 
     /// An apply of the staged release asked for and confirmed, its helper at `phase`.
     fn applying(&mut self, phase: ApplyPhase) {
-        self.stands(snapshot(ready()));
+        self.applying_over(InstallKind::Desktop, phase);
+    }
+
+    /// An apply of the staged release over an install of `kind` asked for and confirmed, its helper at `phase`.
+    fn applying_over(&mut self, kind: InstallKind, phase: ApplyPhase) {
+        self.stands(UpdateSnapshot {
+            install_kind: kind,
+            ..snapshot(ready())
+        });
         self.rt.update(|window, _| window.open_update_confirm());
         self.rt.frame(0.0);
         press(&mut self.rt, "update-confirm-apply");
         assert!(self.update_asks().contains(&UpdateAsk::Apply));
         self.answer(UpdateAnswer::Applying);
         self.answer(UpdateAnswer::Journal(Box::new(JournalReading {
-            journal: Some(fixture::journal(phase)),
+            journal: Some(ApplyJournal {
+                install_kind: kind,
+                ..fixture::journal(phase)
+            }),
             helper_running: true,
         })));
     }
@@ -488,6 +501,58 @@ fn the_new_build_answering_quits_the_window_and_one_still_open_later_offers_quit
     assert_eq!(text_of(&window.rt, "update-applying-title"), UPDATED);
     press(&mut window.rt, "update-applying-quit");
     assert_eq!(window.quits(), 2);
+}
+
+#[test]
+fn the_window_still_open_names_the_version_it_quit_for_whatever_the_new_build_says_since() {
+    let mut window = attached();
+    window.applying(ApplyPhase::Starting);
+    window
+        .rt
+        .update(|window, _| window.timings.update_quit_fallback = Duration::from_millis(50));
+    land(
+        &mut window.rt,
+        answered_as_build(uuid::Uuid::new_v4(), "shaman-build-v2:test"),
+    );
+    assert_eq!(window.quits(), 1);
+    // The new build's updater says it is up to date, which lets the apply go.
+    window.stands(UpdateSnapshot {
+        current_version: TARGET.to_owned(),
+        ..snapshot(UpdateState::UpToDate {
+            checked_at: SessionTimestamp(1),
+        })
+    });
+    window.rt.frame(0.0);
+    window.rt.frame(0.06);
+    window.rt.frame(0.0);
+    assert_eq!(text_of(&window.rt, "update-applying-title"), UPDATED);
+    let said = text_of(&window.rt, "update-applying-step");
+    assert!(
+        said.contains(&format!("Shaman {TARGET} is installed")),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_bare_installs_server_updated_under_the_window_leaves_it_open_on_the_new_build() {
+    let mut window = attached();
+    window.applying_over(InstallKind::Bare, ApplyPhase::Starting);
+    land(
+        &mut window.rt,
+        answered_as_build(uuid::Uuid::new_v4(), "shaman-build-v2:test"),
+    );
+    assert_eq!(window.quits(), 0, "no helper opens this app again");
+    assert!(window.rt.state.model.update().apply().is_none());
+    assert!(!present(&window.rt, "update-applying"));
+
+    // Nor does one speaking another wire close it: the window says which side to update, as ever.
+    let mut window = attached();
+    window.applying_over(InstallKind::Bare, ApplyPhase::Starting);
+    land(
+        &mut window.rt,
+        StartEvent::AnotherRelease(AnotherRelease::Updated),
+    );
+    assert_eq!(window.quits(), 0);
 }
 
 #[test]
