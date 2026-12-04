@@ -767,7 +767,11 @@ mod tests {
     fn the_followed_tree_reaches_remote_entries_through_the_clients_own_pairings() {
         let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
         hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
-        model.know_own_fingerprint("own-fp");
+        // The Client's own Server says its key as the stream connects.
+        let _ = model.apply(ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::OwnFingerprint("own-fp".to_owned())),
+            moment: Instant::now(),
+        });
         let (p, r, m) = (SessionId::new(), SessionId::new(), SessionId::new());
         let a = Outlook::Remote("a".to_owned());
         hear_remotes(

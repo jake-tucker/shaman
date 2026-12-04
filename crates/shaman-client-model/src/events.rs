@@ -160,6 +160,11 @@ pub enum ManagedEvent {
     /// The lifecycle stream is the local Server's, so they are always its
     /// own.
     Remotes(Vec<shaman_protocol::Remote>),
+    /// The fingerprint of the Server's own identity key, pushed ahead of its
+    /// Remotes on every connect where it has made one: what another Server
+    /// names it by. The lifecycle stream is the local Server's, so it is
+    /// always this machine's own.
+    OwnFingerprint(String),
     /// A Remote catalog stream resumed after a transient link failure.
     RemoteRecovered,
     /// A Remote rejected further use of its Pairing. Unlike a transient drop,

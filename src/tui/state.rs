@@ -2399,6 +2399,12 @@ impl TuiState {
             // whichever Outlook is turned to; and a Remote no longer held is
             // the listing's to say what became of.
             ManagedEvent::Remotes(_) | ManagedEvent::RemoteRemoved => {}
+            // The model reaches Sessions another Server names on this one
+            // by it, which the Aside's tree reads through the Pairings.
+            ManagedEvent::OwnFingerprint(_) => {
+                let pairings = self.model.pairings();
+                self.aside.know_pairings(pairings);
+            }
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there

@@ -76,6 +76,10 @@ impl ClientModel {
         if let ManagedEvent::Remotes(remotes) = event {
             return self.hear_remotes(remotes.clone());
         }
+        if let ManagedEvent::OwnFingerprint(fingerprint) = event {
+            self.know_own_fingerprint(fingerprint.clone());
+            return Applied::default();
+        }
         self.sidebar.note_working_event(&Outlook::Local, event);
         self.take_departure(&Outlook::Local, event);
         self.take_server_loss(&Outlook::Local, event);

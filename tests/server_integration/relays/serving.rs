@@ -1461,3 +1461,50 @@ async fn the_server_tells_its_clients_how_its_listener_stands() {
 
     server.shutdown().await;
 }
+
+/// A Server tells its own Clients the fingerprint of its key as they
+/// connect, once it has made one: what a Server paired with it knows it by,
+/// so a Client reading that Server's trees knows a Session there is its own
+/// Server's.
+#[tokio::test]
+async fn a_server_tells_its_own_clients_the_key_its_remotes_know_it_by() {
+    let workstation = TestServer::start("own-key-workstation").await;
+    let laptop = TestServer::start("own-key-laptop").await;
+    workstation.serve().await;
+    workstation.pair(&laptop).await;
+    let known_by = laptop
+        .client
+        .list_remotes()
+        .await
+        .expect("list the laptop's Remotes")
+        .into_iter()
+        .find(|remote| remote.name == "workstation")
+        .expect("the laptop is paired with the workstation")
+        .fingerprint;
+
+    let mut attached = ManagedClient::connect(
+        ManagedClientConfig::new(workstation.state.path(), &workstation.channel)
+            .expect("configure another Client"),
+    )
+    .await
+    .expect("attach another Client");
+    let told = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            match attached.next().await {
+                Some(ManagedEvent::OwnFingerprint(fingerprint)) => return fingerprint,
+                Some(ManagedEvent::Remotes(_)) => {
+                    panic!("the Server's own key comes ahead of its Remotes")
+                }
+                Some(_) => {}
+                None => panic!("the Client stopped hearing from its Server"),
+            }
+        }
+    })
+    .await
+    .expect("the Server tells its own key");
+    assert_eq!(told, known_by);
+
+    drop(attached);
+    laptop.shutdown().await;
+    workstation.shutdown().await;
+}

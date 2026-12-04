@@ -237,6 +237,7 @@ pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
             Some(
                 ManagedEvent::WorkspaceListing(_)
                 | ManagedEvent::Remotes(_)
+                | ManagedEvent::OwnFingerprint(_)
                 | ManagedEvent::IdentityStanding(_),
             ) => {}
             event => return event,

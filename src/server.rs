@@ -2678,6 +2678,13 @@ fn remotes_event(remotes: &[crate::protocol::Remote]) -> Event {
         .expect("Remote listings always serialize")
 }
 
+fn own_key_event(fingerprint: &str) -> Event {
+    Event::default()
+        .event(crate::protocol::OWN_KEY_EVENT)
+        .json_data(fingerprint)
+        .expect("a key fingerprint always serializes")
+}
+
 fn onboarded_event(onboarded: bool) -> Event {
     Event::default()
         .event(ONBOARDED_EVENT)
@@ -2757,6 +2764,13 @@ fn event_stream(
     // another Client may have marked the Server between the two: what the
     // stream says is what holds.
     let onboarding = onboarded_event(*onboarded.borrow_and_update());
+    // The fingerprint of its own key follows, where it has made one: what
+    // another Server names it by, so a Client reading that Server's tree
+    // knows a Session there is on its own Server.
+    let own_key = remotes
+        .own_fingerprint()
+        .ok()
+        .map(|fingerprint| own_key_event(&fingerprint));
     // The Remotes it is paired with follow, and then each change of them,
     // so a Remote gained, renamed or removed by any Client or command shows
     // in every Client at once. The change watch is read first, so a change
@@ -2796,6 +2810,7 @@ fn event_stream(
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(onboarding)
     }))
+    .chain(stream::iter(own_key.map(Ok::<_, std::convert::Infallible>)))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(remote_listing)
     }))
@@ -6325,6 +6340,10 @@ mod tests {
             first.next().await.is_some(),
             "whether the Server has been onboarded arrives first"
         );
+        assert!(
+            first.next().await.is_some(),
+            "the first is told the Server's own key"
+        );
         assert!(first.next().await.is_some(), "first Remotes arrive");
         assert!(
             first.next().await.is_some(),
@@ -6350,6 +6369,10 @@ mod tests {
         assert!(
             second.next().await.is_some(),
             "whether the Server has been onboarded arrives second"
+        );
+        assert!(
+            second.next().await.is_some(),
+            "the second is told the Server's own key"
         );
         assert!(second.next().await.is_some(), "second Remotes arrive");
         assert!(
