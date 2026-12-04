@@ -481,15 +481,7 @@ impl ModelPicker {
         )
     }
 
-    pub(super) fn selection_summary(&self, selection: &AgentSelection, detailed: bool) -> String {
-        self.selection_readings(selection, detailed)
-            .into_iter()
-            .map(|reading| reading.text)
-            .collect::<Vec<_>>()
-            .join(" · ")
-    }
-
-    /// What [`Self::selection_summary`] says, part by part, each beside what
+    /// An Agent Selection as the TUI names it, part by part, each beside what
     /// it names: the Provider, the Model, and each Model Option chosen.
     pub(super) fn selection_readings(
         &self,

@@ -21,17 +21,17 @@ use shaman_client_model::header::SessionHeader;
 use shaman_client_model::provider_management::{ManualField, UNVERIFIED_CHECKSUM};
 use shaman_client_model::sidebar::words::{self as sidebar_words, standing_presentation};
 use shaman_client_model::status::StatusRole;
+use shaman_client_model::subagent_picker::SubagentPickerRowKind;
 use shaman_client_model::working::{WorkingState, working_elapsed};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     invite_qr,
-    managed_client::SessionProjection,
     protocol::{
         Author, CostTotal, LandingPage, LapsePenalty, ListenerState, MAX_TITLE_CHARS,
-        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, RelayState, ServerIdentity,
-        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Waiting, Way,
+        MAX_WORKSPACE_DESCRIPTION_CHARS, ModelAvailability, ModelId, RelayState, ServerIdentity,
+        SessionContentWidth, SessionSnapshot, SessionStatus, SessionTimestamp, Way,
     },
     shown_text::short_fingerprint,
     theme::Theme,
@@ -100,7 +100,6 @@ use super::{
         ClaimState, CommandId, ComposerMode, PointableSpan, QueuedPrompt, SessionInteraction,
         TranscriptViewport, TuiState,
     },
-    subagent_picker::working_subagents,
     text_layout::{TextLayout, draw_row, drawn_character},
     theme_picker::ThemePickerRow,
     transcript::{TranscriptModelNames, TranscriptView, client_error_lines, model_display_name},
@@ -6201,15 +6200,7 @@ fn render_subagent_picker(
     composer_area: Rect,
     theme: &Theme,
 ) {
-    let Some(snapshot) = state
-        .model
-        .open()
-        .projection()
-        .map(SessionProjection::snapshot)
-    else {
-        return;
-    };
-    let entries = subagent_picker_entries(state, snapshot);
+    let entries = subagent_picker_entries(state);
     if entries.is_empty() {
         return;
     }
@@ -6237,33 +6228,30 @@ fn render_subagent_picker(
             .window()
             .settle_rows(entries.len(), row_capacity, selected_index);
     let mut lines = Vec::with_capacity(content_height);
-    for (index, entry) in entries
-        .iter()
-        .enumerate()
-        .skip(shown.start)
-        .take(shown.len())
-    {
-        let guide = if index + 1 == entries.len() {
-            "└"
-        } else {
-            "├"
-        };
+    for entry in entries.iter().skip(shown.start).take(shown.len()) {
         let content = truncate_to_width(
             &format!(
-                "{guide} {} {}",
+                "{}{} {}",
+                entry.guides,
                 spinner::frame(state.spinner_frame / 3),
                 entry.text
             ),
             usize::from(content_width),
         );
-        state.subagent_picker.record_row(
-            content_y.saturating_add(lines.len() as u16),
-            content_x..content_x.saturating_add(content_width),
-            entry.session.clone(),
-        );
+        // A row choosing opens nothing answers no press, and is drawn
+        // subdued.
+        if entry.opens {
+            state.subagent_picker.record_row(
+                content_y.saturating_add(lines.len() as u16),
+                content_x..content_x.saturating_add(content_width),
+                entry.session.clone(),
+            );
+        }
         lines.push(Line::styled(
             content,
-            if Some(&entry.session) == selected {
+            if !entry.opens {
+                theme.text.subdued
+            } else if Some(&entry.session) == selected {
                 theme.selection.focused
             } else {
                 theme.text.primary
@@ -6294,66 +6282,71 @@ fn render_subagent_picker(
     record_overlay_selection(frame, state, area, SelectionSurface::Subagents, bordered);
 }
 
-/// One entry the Subagent Picker offers: the Session it opens, and what its
-/// row says after the Spinner.
+/// One entry the Subagent Picker offers: the Session it opens, the guides
+/// that hang it in the tree it spawned in, what its row says after the
+/// Spinner, and whether choosing it opens anything.
 struct SubagentPickerEntry {
     session: crate::protocol::SessionReference,
+    guides: String,
     text: String,
+    opens: bool,
 }
 
-/// The entries the Subagent Picker offers over the open Session: each
-/// working Subagent by its name, the Model its Provider confirmed, and its
-/// open Interventions, before what it was asked.
-fn subagent_picker_entries(
-    state: &TuiState,
-    snapshot: &crate::protocol::SessionSnapshot,
-) -> Vec<SubagentPickerEntry> {
-    working_subagents(snapshot)
+/// The entries the Subagent Picker offers over the open Session, as the
+/// shared model lists them: each working Subagent by its name, the Model its
+/// Provider confirmed — named as its own Server's catalog names it — where
+/// it lives on another Server or works in another Workspace than its
+/// spawner, that place, and its open Interventions, before what it was
+/// asked. One on a Server this Client holds no Pairing with says so in the
+/// place's stead.
+fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
+    let places = state.places();
+    let catalog = state.model_picker.catalog_names();
+    state
+        .subagent_picker_rows()
         .into_iter()
-        .filter_map(|entry| {
-            let model = entry
-                .model
+        .map(|row| {
+            let opens = row.opens();
+            let guides = row.guides();
+            let SubagentPickerRowKind::Subagent {
+                name,
+                title,
+                model,
+                waiting,
+                location,
+                not_paired,
+                ..
+            } = row.kind;
+            let model = model
                 .map(|model| {
-                    snapshot
-                        .session
-                        .agent_selection
-                        .as_ref()
-                        .or_else(|| {
-                            snapshot
-                                .turns
-                                .last()
-                                .and_then(|turn| turn.agent.as_ref())
-                                .map(|agent| &agent.selection)
-                        })
-                        .map_or_else(
-                            || model.as_str().to_owned(),
-                            |selection| {
-                                state.model_picker.selection_summary(
-                                    &crate::protocol::AgentSelection {
-                                        provider: selection.provider.clone(),
-                                        model: model.clone(),
-                                        options: Vec::new(),
-                                    },
-                                    false,
-                                )
-                            },
-                        )
+                    let named = catalog
+                        .model(&row.session.origin, None, &ModelId::new(model.clone()))
+                        .map(ToOwned::to_owned);
+                    format!(" · {}", named.unwrap_or(model))
                 })
-                .map(|model| format!(" · {model}"))
                 .unwrap_or_default();
-            let waiting = Waiting::counted(entry.pending_approvals, entry.pending_questionnaires);
-            let interventions = if state.interventions_are_held() || waiting.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", waiting.words())
+            let place = match (not_paired, location) {
+                (Some(not_paired), _) => format!(" · {not_paired}"),
+                (None, Some(location)) => {
+                    let workspace =
+                        places.workspace_name(Some(&row.session.origin), &location.workspace_path);
+                    match location.remote {
+                        Some(remote) => format!(" · {remote} · {workspace}"),
+                        None => format!(" · {workspace}"),
+                    }
+                }
+                (None, None) => String::new(),
             };
-            Some(SubagentPickerEntry {
-                session: state.reference_in_current_origin(entry.session_id)?,
-                text: format!(
-                    "{}{model}{interventions}: {}",
-                    entry.name, entry.description
-                ),
-            })
+            let interventions = waiting
+                .filter(|waiting| !waiting.is_empty() && !state.interventions_are_held())
+                .map(|waiting| format!(" · {}", waiting.words()))
+                .unwrap_or_default();
+            SubagentPickerEntry {
+                session: row.session,
+                guides,
+                text: format!("{name}{model}{place}{interventions}: {title}"),
+                opens,
+            }
         })
         .collect()
 }

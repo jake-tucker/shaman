@@ -598,3 +598,152 @@ fn a_delegation_to_a_remote_names_it_by_this_clients_name_and_opens_nothing_wher
         "and its row opens nothing"
     );
 }
+
+fn press_key(
+    application: &mut Application,
+    code: crossterm::event::KeyCode,
+) -> ApplicationTransition {
+    application
+        .handle_terminal_event(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(code, KeyModifiers::NONE),
+        ))
+        .expect("press the key")
+}
+
+fn working(mut entry: SubagentTreeEntry) -> SubagentTreeEntry {
+    entry.status = ActivityStatus::Active;
+    entry.worked_ms = None;
+    entry
+}
+
+#[test]
+fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_subagent_there() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let api = here.join("api");
+    let [top, explore, bind, ledger, audit, silent, lab] =
+        std::array::from_fn(|_| SessionId::new());
+    let mut quiet = on_remote(
+        working(entry(
+            silent,
+            top,
+            4,
+            ("Quiet", "Wait quietly"),
+            &remote_workspace("quiet"),
+        )),
+        false,
+    );
+    quiet.unanswered = true;
+    let mut unpaired = working(entry(
+        lab,
+        top,
+        5,
+        ("Lab", "Run the lab"),
+        &remote_workspace("lab"),
+    ));
+    unpaired.origin = Some("lab".to_owned());
+    unpaired.origin_fingerprint = Some("lab-key".to_owned());
+    let mut application = client(here, false, Some(None));
+    let mut snapshot = failed_session_snapshot(top, PromptId::new(), "Open work", here);
+    snapshot.session.status = SessionStatus::Active;
+    snapshot.turns[0].status = TurnStatus::Active;
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("open the top-level session");
+    application
+        .handle_event(ApplicationEvent::SubagentTree {
+            through: SessionReference::new(Outlook::Local, top),
+            event: SubagentTreeEvent::Snapshot(tree(
+                top_level(top, here),
+                vec![
+                    working(entry(explore, top, 0, ("Explore", "Map the seams"), here)),
+                    working(entry(bind, top, 1, ("Bind", "Bind the api"), &api)),
+                    on_remote(
+                        working(entry(
+                            ledger,
+                            top,
+                            2,
+                            ("Ledger", "Bind the ledger"),
+                            &remote_workspace("ledger"),
+                        )),
+                        false,
+                    ),
+                    on_remote(
+                        working(entry(
+                            audit,
+                            ledger,
+                            0,
+                            ("Audit", "Audit the ledger"),
+                            &remote_workspace("ledger"),
+                        )),
+                        true,
+                    ),
+                    quiet,
+                    unpaired,
+                ],
+            )),
+        })
+        .expect("take the tree");
+
+    press_key(&mut application, crossterm::event::KeyCode::Down);
+    // The main column alone, where the picker docks, apart from the Aside.
+    let text = rendered_application_rows_at(&application, WIDTH, HEIGHT)
+        .iter()
+        .map(|row| {
+            row.chars()
+                .take(usize::from(WIDTH - ASIDE_WIDTH))
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for row in [
+        "Explore: Map the seams",
+        "Bind · api: Bind the api",
+        "Ledger · studio · ledger: Bind the ledger",
+        "Audit: Audit the ledger",
+        "Lab · Not paired with lab: Run the lab",
+    ] {
+        assert!(
+            text.contains(row),
+            "the picker lists {row:?}, naming a place only where it differs from its \
+             spawner's: {text}"
+        );
+    }
+    assert!(
+        text.contains("│ └ ") && text.contains("Audit: Audit the ledger"),
+        "a remote subagent's own working subagent stands beneath it: {text}"
+    );
+    assert!(
+        !text.contains("Wait quietly"),
+        "a subagent whose remote does not answer is left out of the picker: {text}"
+    );
+
+    // Walk to the remote subagent: the row on a remote this client is not
+    // paired with stands in the picker but is never chosen.
+    let choosable = [
+        "Explore: Map the seams",
+        "Bind · api: Bind the api",
+        "Ledger · studio · ledger: Bind the ledger",
+        "Audit: Audit the ledger",
+    ];
+    let mut order = choosable
+        .iter()
+        .map(|row| (text.find(row).expect("the row is drawn"), *row))
+        .collect::<Vec<_>>();
+    order.sort();
+    let steps = order
+        .iter()
+        .position(|(_, row)| row.starts_with("Ledger"))
+        .expect("the remote subagent is choosable");
+    for _ in 0..steps {
+        press_key(&mut application, crossterm::event::KeyCode::Down);
+    }
+    let stop = press_key(&mut application, crossterm::event::KeyCode::Char('x'));
+    assert_eq!(
+        stop,
+        ApplicationTransition::InterruptSession {
+            session: SessionReference::new(Outlook::Remote(OUR_NAME.to_owned()), ledger),
+        },
+        "a reachable working remote subagent is stopped on its own server"
+    );
+}

@@ -1,10 +1,11 @@
 //! The Subagent Picker: the list a reader docks over the composer to browse
 //! the open Session's working Subagents, drawn as the tree they spawned in.
 //!
-//! The picker owns no listing of its own: its entries are read live from the
-//! open Session's snapshot, the same rows the Transcript draws, so a Subagent
-//! spawning or settling moves the picker the moment the session stream says
-//! so. All the picker holds is that it is open, the entry the reader is on,
+//! The picker owns no listing of its own: its entries are the shared model's
+//! Subagent Picker rows, read live from the open Session's tree — on
+//! whichever Server each Subagent lives — or, until that tree is in hand,
+//! from the open Session's snapshot, so a Subagent spawning or settling moves
+//! the picker the moment either stream says so. All the picker holds is that it is open, the entry the reader is on,
 //! and the geometry the frame in force drew so the pointer can answer a row.
 
 use std::cell::RefCell;
@@ -12,8 +13,6 @@ use std::ops::Range;
 
 use ratatui::layout::Position;
 use shaman_client_model::subagent_picker::SubagentPicker as PickerState;
-
-pub(super) use shaman_client_model::subagent_picker::working_subagents;
 
 use crate::protocol::SessionReference;
 

@@ -33,6 +33,7 @@ use shaman_client_model::{
     remotes::removed_from_this_machine,
     session::{AttachFailure, Hydrated, SessionEventTaken, SessionProjection},
     sidebar::SidebarListing,
+    subagent_picker::SubagentPickerRow,
     submission::{CreationTaken, LandingPlace, PreparationAttempt, PreparationFailure},
     view::{PressedUnit, SessionView, UnitPress},
 };
@@ -128,7 +129,7 @@ use super::{
     settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
     slots::RenderSlots,
-    subagent_picker::{SubagentPicker, working_subagents},
+    subagent_picker::SubagentPicker,
     subagent_place::SpawnPlaces,
     text_binding::{BoundAttachment, attachment_name},
     theme_picker::ThemePicker,
@@ -2885,19 +2886,22 @@ impl TuiState {
             .and_then(|session| session.snapshot().session.parent)
     }
 
-    /// The child Sessions of the open Session's working Subagents, in the
-    /// order they spawned: the entries the Subagent Picker browses, each by
-    /// the Session it opens.
+    /// The working Subagents the Subagent Picker browses, as the shared
+    /// model lists them: every working Subagent beneath the open Session at
+    /// any depth, on whichever Server it lives, as the tree they spawned in.
+    pub(super) fn subagent_picker_rows(&self) -> Vec<SubagentPickerRow> {
+        self.model.subagent_picker_rows()
+    }
+
+    /// The Sessions the Subagent Picker's selection walks: each row choosing
+    /// opens, a row on a Server this Client holds no Pairing with standing
+    /// among them unchosen.
     fn working_subagent_references(&self) -> Vec<SessionReference> {
-        self.model
-            .open()
-            .projection()
-            .map_or_else(Vec::new, |session| {
-                working_subagents(session.snapshot())
-                    .iter()
-                    .filter_map(|subagent| self.reference_in_current_origin(subagent.session_id))
-                    .collect()
-            })
+        self.subagent_picker_rows()
+            .into_iter()
+            .filter(SubagentPickerRow::opens)
+            .map(|row| row.session)
+            .collect()
     }
 
     /// Opens the Subagent Picker over the open Session's working Subagents.
@@ -2928,13 +2932,13 @@ impl TuiState {
     }
 
     /// Whether the working Subagent `subagent` may be stopped on its own from
-    /// its Subagent Picker row, as the shared model's rule says (brokered, or
-    /// its Provider stopping one alone as its Origin's catalog declares).
+    /// its Subagent Picker row right now, as the shared model's rule says
+    /// (brokered, or its Provider stopping one alone as its Origin's catalog
+    /// declares, on a Server this Client reaches and that answers).
     pub(super) fn subagent_stop_offered(&self, subagent: &SessionReference) -> bool {
-        self.reference_in_current_origin(subagent.session_id)
-            .as_ref()
-            == Some(subagent)
-            && self.model.entry_offers_stop(subagent)
+        self.subagent_picker_rows()
+            .iter()
+            .any(|row| row.session == *subagent && row.stoppable())
     }
 
     fn composer_down_is_inert(&self) -> bool {
@@ -5483,6 +5487,13 @@ impl Application {
                 }
                 let open = self.state.model.open().route().cloned();
                 let named = self.state.aside.catalog_origins();
+                // The shared model follows the tree as well, for what it
+                // reads of it beside the Aside: the Subagent Picker's rows
+                // and the Session an open Subagent steps back to.
+                self.state.apply_event(ClientEvent::SubagentTree {
+                    through: through.clone(),
+                    event: event.clone(),
+                });
                 self.state.aside.receive_tree(through, event, open.as_ref());
                 // The tree may name Sessions on Remotes whose catalogs say what
                 // their Providers and Models are called.
