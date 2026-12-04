@@ -6,17 +6,18 @@
 
 use crate::tui_rendering::support::{
     PANDA, buffer_rows, click_mouse, connected_application, deliver_settings,
-    failed_session_snapshot, rendered_application_buffer, rendered_application_rows_at,
-    text_position, workspace_dir,
+    failed_session_snapshot, model_descriptor, rendered_application_buffer,
+    rendered_application_rows_at, text_position, workspace_dir,
 };
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shaman::{
     managed_client::{ManagedEvent, SubagentTreeEvent},
     protocol::{
-        Activity, ActivityStatus, EffectiveSettings, ModelId, Outlook, PromptId, ProviderId,
-        Remote, RemoteStatus, SessionId, SessionReference, SessionSnapshot, SessionStatus,
-        SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
-        SubagentTreeTopLevel, TurnStatus,
+        Activity, ActivityStatus, AgentId, AgentIdentity, AgentSelection, EffectiveSettings,
+        ModelAvailability, ModelCatalog, ModelId, Outlook, PromptId, ProviderCatalogStatus,
+        ProviderId, ProviderModelCatalog, Remote, RemoteStatus, SessionId, SessionReference,
+        SessionSnapshot, SessionStatus, SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision,
+        SubagentTreeSnapshot, SubagentTreeTopLevel, TurnStatus,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition},
 };
@@ -1225,6 +1226,55 @@ fn the_headers_remote_icon_chooses_the_icon_of_the_remote_the_open_subagent_live
         name, OUR_NAME,
         "the icon chosen is the open subagent's remote's, not the outlook's server's"
     );
+}
+
+#[test]
+fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let mut application = client(here, false, Some(None));
+    // A Provider only studio hosts, which this machine's catalog never names.
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: Outlook::Remote(OUR_NAME.to_owned()),
+            event: ManagedEvent::ModelCatalog(ModelCatalog {
+                providers: vec![ProviderModelCatalog {
+                    provider: ProviderId::new("kiro"),
+                    display_name: "Kiro".to_owned(),
+                    models: vec![model_descriptor(
+                        "kiro",
+                        "kiro-sonnet",
+                        "Kiro Sonnet",
+                        true,
+                        ModelAvailability::Available,
+                    )],
+                    status: ProviderCatalogStatus::Fresh,
+                    approval_posture: None,
+                    kind: None,
+                    capabilities: None,
+                }],
+            }),
+        })
+        .expect("hear studio's catalog");
+    let mut snapshot = peer_owned_subagent(ledger, top, "laptop");
+    snapshot.turns[0].agent = Some(AgentIdentity {
+        agent: AgentId::new("kiro-agent"),
+        selection: AgentSelection {
+            provider: ProviderId::new("kiro"),
+            model: ModelId::new("kiro-sonnet"),
+            options: Vec::new(),
+        },
+    });
+    opened_remote_subagent(&mut application, here, top, ledger, snapshot);
+
+    let text = main_rows(&application).join("\n");
+    assert!(
+        text.contains("Kiro · Kiro Sonnet"),
+        "the open subagent's selection is named as its own server's catalog names it, \
+         though the outlook faces this machine: {text}"
+    );
+    assert!(!text.contains("kiro-sonnet"), "{text}");
 }
 
 #[test]

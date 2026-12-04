@@ -2956,7 +2956,9 @@ impl TuiState {
     /// event genuinely changed the Agent Selection.
     fn remember_agent_selection_presentation(&mut self) {
         let selection = self.agent_selection().cloned();
-        self.model_picker.remember_selection(selection.as_ref());
+        let origin = self.model.open_origin().clone();
+        self.model_picker
+            .remember_selection(&origin, selection.as_ref());
     }
 
     pub(super) fn session_interaction(
@@ -7537,7 +7539,7 @@ impl Application {
         if let Some(affordance) = banner
             && affordance.contains(position)
         {
-            let origin = self.state.model.banner_origin().clone();
+            let origin = self.state.model.open_origin().clone();
             return self.invoke_semantic(SemanticCommandId::RemoteRetry.on_origin(origin));
         }
         // A thumbnail is drawn over the rows of the composer or Transcript it

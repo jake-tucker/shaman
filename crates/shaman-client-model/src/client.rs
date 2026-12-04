@@ -1534,7 +1534,7 @@ impl ClientModel {
     /// nor for the Client's own Server, whose loss stands the whole frame
     /// down instead.
     pub fn unreachable_remote(&self) -> Option<UnreachableRemote<'_>> {
-        let origin = self.banner_origin();
+        let origin = self.open_origin();
         let recovery = self.connection.presented_recovery(origin)?;
         Some(UnreachableRemote {
             name: origin.remote_name()?,
@@ -1542,9 +1542,12 @@ impl ClientModel {
         })
     }
 
-    /// The Origin whose reach the banner answers for: where the open Session
-    /// lives, and otherwise the Outlook.
-    pub fn banner_origin(&self) -> &Outlook {
+    /// Where the open Session lives, and otherwise the Outlook: the Origin
+    /// whatever a Client reads of the open Session answers for — its banner,
+    /// the names its Server's catalog gives its Provider and Model, and the
+    /// word that its Server is newer than this Client. A remote Subagent
+    /// opened inside a tree spanning Servers lives apart from the Outlook.
+    pub fn open_origin(&self) -> &Outlook {
         self.open
             .route()
             .map_or(&self.outlook, |route| &route.origin)

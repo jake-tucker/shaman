@@ -369,11 +369,21 @@ impl ModelPicker {
     /// Closed, that listing goes stale, and the catalog last pushed is the newer word.
     /// Nothing while no catalog has named it.
     fn listed_provider(&self, provider: &ProviderId) -> Option<&ProviderModels> {
+        self.listed_on(&self.outlook, provider)
+    }
+
+    /// A Provider's Models as `origin`'s Server last gave them. For the
+    /// Outlook the picker looks at, that is [`Self::listed_provider`]'s
+    /// answer; any other Origin has only the catalog last heard from it.
+    fn listed_on(&self, origin: &Outlook, provider: &ProviderId) -> Option<&ProviderModels> {
         let cached = || {
-            self.cache()
+            self.catalog_of(origin)
                 .iter()
                 .find(|candidate| &candidate.provider == provider)
         };
+        if origin != &self.outlook {
+            return cached();
+        }
         if self.open {
             self.list.provider(provider).or_else(cached)
         } else {
@@ -481,19 +491,21 @@ impl ModelPicker {
         )
     }
 
-    /// An Agent Selection as the TUI names it, part by part, each beside what
-    /// it names: the Provider, the Model, and each Model Option chosen.
-    pub(super) fn selection_readings(
+    /// An Agent Selection on `origin` as the TUI names it, part by part, each
+    /// beside what it names: the Provider, the Model, and each Model Option
+    /// chosen, as `origin`'s catalog names them.
+    pub(super) fn selection_readings_on(
         &self,
+        origin: &Outlook,
         selection: &AgentSelection,
         detailed: bool,
     ) -> Vec<SelectionReading> {
         let presentation = self.selection_presentations.iter().find(|presentation| {
-            presentation.outlook == self.outlook && presentation.selection == *selection
+            presentation.outlook == *origin && presentation.selection == *selection
         });
         // The latest catalog names the Model; the presentation frozen when the
         // selection came into force stands in only while no catalog does.
-        let listed = self.listed_provider(&selection.provider);
+        let listed = self.listed_on(origin, &selection.provider);
         let provider_display_name = listed
             .map(|provider| provider.display_name.as_str())
             .or_else(|| {
@@ -564,27 +576,30 @@ impl ModelPicker {
     }
 
     /// Keeps the best presentation currently available beside the durable
-    /// selection, as the fallback a summary reads when no catalog the picker
-    /// holds names the Model. A missing catalog has an explicit ID fallback. A
-    /// real selection change replaces the Outlook's presentation, and an
-    /// interval with no selection ends it so reselecting the same Agent can
-    /// capture metadata learned in the meantime.
-    pub(super) fn remember_selection(&mut self, selection: Option<&AgentSelection>) {
+    /// selection on `origin`, as the fallback a summary reads when no catalog
+    /// the picker holds names the Model. A missing catalog has an explicit ID
+    /// fallback. A real selection change replaces the Origin's presentation,
+    /// and an interval with no selection ends it so reselecting the same
+    /// Agent can capture metadata learned in the meantime.
+    pub(super) fn remember_selection(
+        &mut self,
+        origin: &Outlook,
+        selection: Option<&AgentSelection>,
+    ) {
         let Some(selection) = selection else {
-            let outlook = self.outlook.clone();
             self.selection_presentations
-                .retain(|presentation| presentation.outlook != outlook);
+                .retain(|presentation| presentation.outlook != *origin);
             return;
         };
         let existing = self
             .selection_presentations
             .iter()
-            .position(|presentation| presentation.outlook == self.outlook);
+            .position(|presentation| presentation.outlook == *origin);
         if existing.is_some_and(|index| self.selection_presentations[index].selection == *selection)
         {
             return;
         }
-        let provider = self.listed_provider(&selection.provider);
+        let provider = self.listed_on(origin, &selection.provider);
         let provider_display_name = provider.map_or_else(
             || selection.provider.to_string(),
             |provider| provider.display_name.clone(),
@@ -597,7 +612,7 @@ impl ModelPicker {
                 .cloned()
         });
         let presentation = SelectionPresentation {
-            outlook: self.outlook.clone(),
+            outlook: origin.clone(),
             selection: selection.clone(),
             provider_display_name,
             model,

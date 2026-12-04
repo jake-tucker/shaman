@@ -8819,7 +8819,11 @@ fn agent_selection_readings(
     let detailed = detail.shows_secondary();
     let show_icons = state.settings().appearance.show_icons;
     let mut readings = Vec::new();
-    for reading in state.model_picker.selection_readings(selection, detailed) {
+    let origin = state.model.open_origin();
+    for reading in state
+        .model_picker
+        .selection_readings_on(origin, selection, detailed)
+    {
         if !readings.is_empty() {
             readings.push(SlotText::new(" · ", style));
         }
@@ -9184,7 +9188,7 @@ fn render_unreachable_banner(
     );
     // The affordance reads what a press on it does, and is the whole of what
     // that press has to land within: a login, where one is needed.
-    let reason = state.unreachable_reason(state.model.banner_origin());
+    let reason = state.unreachable_reason(state.model.open_origin());
     let offer = unreachable_reason::offer(reason);
     // It, and why above it, stand over whatever the Transcript drew there,
     // so each is painted the whole way across.
