@@ -67,6 +67,9 @@ pub(crate) struct StillRunning {
     /// Whether a stretch of it asked for a Move of the Subagent's own
     /// Session that is still to wake it into a Continuation.
     pub(crate) moving: bool,
+    /// How many Delegations its delegating Agents queued behind the
+    /// Subagent's work wait to begin, each a stretch of that work of its own.
+    pub(crate) queued_delegations: usize,
 }
 
 impl From<StillRunning> for LeftRunning {
@@ -79,6 +82,7 @@ impl From<StillRunning> for LeftRunning {
                 .map(|(_, name)| name)
                 .collect(),
             moving: running.moving,
+            queued_delegations: running.queued_delegations,
         }
     }
 }
@@ -175,9 +179,12 @@ impl SessionStoreState {
     /// each owed one to its delegating Agent — those in `repaired`, which a
     /// restart settled, told with neither a duration nor an excerpt — and
     /// lets go of the branches beneath that have settled, wherever in the
-    /// tree `session_id` stands.
+    /// tree `session_id` stands. A Turn settling failed or stopped drops the
+    /// Delegations queued behind it, which the Reports of its settling tell
+    /// (see `queued_delegations`).
     pub(super) fn follow_delegated_work(
         &mut self,
+        storage: &crate::storage::StorageSink,
         session_id: SessionId,
         changes: &[SessionChange],
         repaired: &[TurnId],
@@ -189,6 +196,7 @@ impl SessionStoreState {
         {
             let settling = settled_turns(changes, &[]);
             self.hold_delegations(session_id, &settling);
+            self.drop_delegations_behind_settled(storage, session_id, &settling);
             let mut owed = Vec::new();
             for change in changes {
                 if let SessionChange::TurnAdded { turn } = change {
@@ -204,6 +212,11 @@ impl SessionStoreState {
                 self, session_id,
             ));
             self.hold_delegated_reports(owed, repaired);
+            // Whoever queued what a settling stretch dropped and is owed no
+            // Report of that stretch is told of it in a Report of its own.
+            if !settling.is_empty() {
+                self.tell_dropped_delegations(session_id);
+            }
         }
         let owed = let_go_of_settled_branches::<DelegatingSession>(self, session_id);
         self.hold_delegated_reports(owed, repaired);
@@ -265,6 +278,7 @@ impl SessionStoreState {
                     .iter()
                     .map(|work| work.recipient),
             )
+            .chain(record.queued_delegations.callers().map(DelegatingSession))
             .collect::<Vec<_>>();
         let reader = DelegatingSession(reader);
         if delegators.contains(&reader) {
@@ -276,14 +290,20 @@ impl SessionStoreState {
     }
 
     /// Whether more is owed to any of `delegators` of the work they set
-    /// going in the brokered Subagent `session_id`: a Turn of it working, or
-    /// anything it left going that may yet bring a Continuation.
+    /// going in the brokered Subagent `session_id`: a Turn of it working,
+    /// anything it left going that may yet bring a Continuation, or a
+    /// Delegation one of them queued that is yet to begin a stretch of its
+    /// own.
     pub(super) fn owes_delegated_work(
         &self,
         session_id: SessionId,
         delegators: &[DelegatingSession],
     ) -> bool {
         owes_more(self, session_id, delegators)
+            || self
+                .sessions
+                .get(&session_id)
+                .is_some_and(|record| record.queued_delegations.queued_by(delegators) > 0)
     }
 
     /// What of the work `delegators` set going in the brokered Subagent
@@ -309,6 +329,7 @@ impl SessionStoreState {
                     .any(|owner| delegators.contains(owner))
             })
             .collect::<Vec<_>>();
+        running.queued_delegations = record.queued_delegations.queued_by(delegators);
         watches.sort_by_key(|watch| watch.started_at);
         running.watches = watches
             .into_iter()
@@ -342,6 +363,7 @@ impl SessionStoreState {
                 } => (
                     recipient,
                     self.settled_report(recipient, session_id, turn_id, repaired)
+                        .map(|report| self.fold_dropped_delegations(session_id, recipient, report))
                         .map(Report::from),
                 ),
                 Followed::Ended {
@@ -422,7 +444,7 @@ impl SessionStoreState {
     /// The name `holder`'s rows give the Subagent `subagent`, as its spawn
     /// gave it: its latest row's, or — where `holder` holds none, as for a
     /// Subagent another Agent delegated to — its Session's Title.
-    fn subagent_name(&self, holder: SessionId, subagent: SessionId) -> String {
+    pub(super) fn subagent_name(&self, holder: SessionId, subagent: SessionId) -> String {
         self.sessions
             .get(&holder)
             .and_then(|record| {

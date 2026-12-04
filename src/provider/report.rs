@@ -161,6 +161,13 @@ pub struct SubagentReport {
     pub stretch: SubagentStretch,
     /// What of that work the stretch left running.
     pub left_running: LeftRunning,
+    /// How many Delegations the delegating Agent queued behind the
+    /// Subagent's work were dropped before they began (ADR 0035): the
+    /// stretch failed or was stopped with them still waiting, or — for a
+    /// [`SubagentStretch::Unbegun`] Report standing alone — they were
+    /// dropped where no Report of a stretch of the Agent's own could tell it. A Delegation never begun reached no one, so the Agent that
+    /// queued it is told it was dropped, and may send it again.
+    pub dropped_queued_delegations: usize,
 }
 
 /// Which stretch of the work a Delegation set going a Subagent Report tells
@@ -173,6 +180,13 @@ pub enum SubagentStretch {
     /// A Continuation of the work it set going, which something that work
     /// left running woke the Subagent into.
     Continuation,
+    /// Delegations the delegating Agent queued behind the Subagent's work
+    /// that never began a stretch of their own, and were dropped: their turn
+    /// came once that work had settled and been reported, and none could
+    /// begin; or a stop or failure that dropped them told the Agent in no
+    /// Report of a stretch of its own. Its Report stands alone, so the Agent
+    /// waiting on them is never left waiting.
+    Unbegun,
 }
 
 /// What of the work a Delegation set going a settled stretch left running,
@@ -189,12 +203,19 @@ pub struct LeftRunning {
     /// Whether the stretch asked for a Move of the Subagent's own Session,
     /// which wakes it into a Continuation once it applies.
     pub moving: bool,
+    /// How many Delegations the delegating Agent queued behind the stretch
+    /// wait to begin, each a stretch of its own, the first as this one
+    /// settles (ADR 0035).
+    pub queued_delegations: usize,
 }
 
 impl LeftRunning {
-    /// Whether nothing of the work runs on.
+    /// Whether nothing of the work runs on, nor waits to begin.
     pub fn is_empty(&self) -> bool {
-        self.watches.is_empty() && self.subagents.is_empty() && !self.moving
+        self.watches.is_empty()
+            && self.subagents.is_empty()
+            && !self.moving
+            && self.queued_delegations == 0
     }
 }
 
@@ -234,7 +255,40 @@ impl SubagentReport {
             truncated,
             stretch: SubagentStretch::Delegated,
             left_running: LeftRunning::default(),
+            dropped_queued_delegations: 0,
         }
+    }
+
+    /// The Report standing alone for `dropped` Delegations the delegating
+    /// Agent queued behind the brokered Subagent `subagent`'s work that could
+    /// not begin when their turn came, after that work had settled and been
+    /// reported, failing with `error`: so the Agent waiting on them hears
+    /// they never will (ADR 0035).
+    pub fn queued_delegations_dropped(
+        subagent: SessionId,
+        name: impl Into<String>,
+        dropped: usize,
+        error: &str,
+    ) -> Self {
+        let mut report = Self::new(
+            subagent,
+            name,
+            SubagentReportOutcome::Failed,
+            None,
+            None,
+            Some(error),
+        );
+        report.stretch = SubagentStretch::Unbegun;
+        report.dropped_queued_delegations = dropped;
+        report
+    }
+
+    /// This Report, saying besides that `dropped` Delegations the delegating
+    /// Agent queued behind the stretch were dropped before they began.
+    #[must_use]
+    pub fn dropping_queued(mut self, dropped: usize) -> Self {
+        self.dropped_queued_delegations = dropped;
+        self
     }
 
     /// This Report of `stretch`, saying besides what of the work it
@@ -271,13 +325,15 @@ impl fmt::Display for SubagentReport {
             "Subagent report from Shaman: the subagent \"{}\" you delegated to through the broker ",
             one_line(&self.name),
         )?;
-        if self.stretch == SubagentStretch::Continuation {
-            write!(
+        match self.stretch {
+            SubagentStretch::Continuation => write!(
                 formatter,
                 "has settled a continuation of the work you delegated to it, which {settled}"
-            )?;
-        } else {
-            formatter.write_str(settled)?;
+            )?,
+            SubagentStretch::Unbegun => {
+                formatter.write_str("could not begin the work you queued for it")?;
+            }
+            SubagentStretch::Delegated => formatter.write_str(settled)?,
         }
         if let Some(duration_ms) = self.duration_ms {
             write!(formatter, " after {}", duration(duration_ms))?;
@@ -293,6 +349,7 @@ impl fmt::Display for SubagentReport {
                 watches,
                 subagents,
                 moving,
+                queued_delegations,
             } = &self.left_running;
             if !watches.is_empty() {
                 formatter.write_str(" It left watches running, which may wake it:")?;
@@ -319,6 +376,21 @@ impl fmt::Display for SubagentReport {
                      applies. Another report follows when that continuation settles.",
                 )?;
             }
+            match queued_delegations {
+                0 => {}
+                1 => formatter.write_str(
+                    " A message you queued for it with send_to_subagent waits, and begins a new \
+                     stretch of its work now.",
+                )?,
+                queued => write!(
+                    formatter,
+                    " {queued} messages you queued for it with send_to_subagent wait, the first of \
+                     which begins a new stretch of its work now."
+                )?,
+            }
+            if *queued_delegations > 0 {
+                formatter.write_str(" Another report follows when that stretch settles.")?;
+            }
         } else if self.stretch == SubagentStretch::Continuation {
             formatter.write_str(
                 "\n\nNothing of that work is still running, so no further report of it follows.",
@@ -326,6 +398,23 @@ impl fmt::Display for SubagentReport {
         }
         if let Some(error) = &self.error {
             write!(formatter, "\n\nIt failed with: {error}")?;
+        }
+        match self.dropped_queued_delegations {
+            0 => {}
+            1 => formatter.write_str(
+                "\n\nA message you queued for it with send_to_subagent was dropped before it \
+                 began, so it never reached it; call send_to_subagent again if it is still wanted.",
+            )?,
+            dropped => write!(
+                formatter,
+                "\n\n{dropped} messages you queued for it with send_to_subagent were dropped \
+                 before they began, so they never reached it; call send_to_subagent again for any \
+                 still wanted."
+            )?,
+        }
+        // Delegations that never began wrote nothing to excerpt.
+        if self.stretch == SubagentStretch::Unbegun {
+            return Ok(());
         }
         match &self.excerpt {
             None => formatter.write_str("\n\nIt wrote no final message."),
@@ -657,6 +746,7 @@ mod tests {
                 watches: vec!["cargo build".to_owned(), "npm test".to_owned()],
                 subagents: vec!["Reviewer".to_owned()],
                 moving: false,
+                queued_delegations: 0,
             },
         );
         assert!(report.promises_another());
@@ -750,6 +840,107 @@ mod tests {
                  Another report follows when that continuation settles."
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_report_with_delegations_queued_behind_it_says_the_next_begins_now_and_another_follows() {
+        let one = report(SubagentReportOutcome::Completed, Some("Three seams.")).left_working(
+            SubagentStretch::Delegated,
+            LeftRunning {
+                queued_delegations: 1,
+                ..LeftRunning::default()
+            },
+        );
+        assert!(
+            one.promises_another(),
+            "a queued Delegation is more of the work"
+        );
+        assert_eq!(
+            one.to_string(),
+            format!(
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker completed after 1m 23s. Its session_id is {}, which read_subagent and \
+                 send_to_subagent take.\n\nIts work is not yet done. A message you queued for it \
+                 with send_to_subagent waits, and begins a new stretch of its work now. Another \
+                 report follows when that stretch settles.\n\nIts final message:\n\nThree seams.",
+                one.subagent
+            )
+        );
+        let three = report(SubagentReportOutcome::Completed, None).left_working(
+            SubagentStretch::Delegated,
+            LeftRunning {
+                queued_delegations: 3,
+                ..LeftRunning::default()
+            },
+        );
+        assert!(
+            three.to_string().contains(
+                "3 messages you queued for it with send_to_subagent wait, the first of which \
+                 begins a new stretch of its work now. Another report follows when that stretch \
+                 settles."
+            ),
+            "{three}"
+        );
+    }
+
+    #[test]
+    fn a_report_says_how_many_queued_delegations_its_stretch_dropped_before_they_began() {
+        let failed = SubagentReport::new(
+            SessionId::new(),
+            "Researcher",
+            SubagentReportOutcome::Failed,
+            Some(453),
+            None,
+            Some("Provider execution failed."),
+        )
+        .dropping_queued(2);
+        assert!(!failed.promises_another(), "dropped work is owed no report");
+        assert_eq!(
+            failed.to_string(),
+            format!(
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker failed after 0.4s. Its session_id is {}, which read_subagent and \
+                 send_to_subagent take.\n\nIt failed with: Provider execution failed.\n\n2 \
+                 messages you queued for it with send_to_subagent were dropped before they began, \
+                 so they never reached it; call send_to_subagent again for any still \
+                 wanted.\n\nIt wrote no final message.",
+                failed.subagent
+            )
+        );
+        let one = report(SubagentReportOutcome::Stopped, None).dropping_queued(1);
+        assert!(
+            one.to_string().contains(
+                "A message you queued for it with send_to_subagent was dropped before it began, \
+                 so it never reached it; call send_to_subagent again if it is still wanted."
+            ),
+            "{one}"
+        );
+    }
+
+    #[test]
+    fn queued_delegations_that_could_not_begin_are_reported_on_their_own_as_failed() {
+        let subagent = SessionId::new();
+        let report = SubagentReport::queued_delegations_dropped(
+            subagent,
+            "Researcher",
+            2,
+            "Provider `codex` is turned off in Shaman's Settings.",
+        );
+        assert_eq!(report.outcome, SubagentReportOutcome::Failed);
+        assert_eq!(report.stretch, SubagentStretch::Unbegun);
+        assert_eq!(report.dropped_queued_delegations, 2);
+        assert!(!report.promises_another());
+        assert_eq!(
+            report.to_string(),
+            format!(
+                "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+                 the broker could not begin the work you queued for it. Its session_id is \
+                 {subagent}, which read_subagent and send_to_subagent take.\n\nIt failed with: \
+                 Provider `codex` is turned off in Shaman's Settings.\n\n2 messages you queued for \
+                 it with send_to_subagent were dropped before they began, so they never reached \
+                 it; call send_to_subagent again for any still wanted."
+            )
         );
     }
 

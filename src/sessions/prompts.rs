@@ -698,6 +698,7 @@ impl SessionStore {
                 sidekick_work: Default::default(),
                 sidekick_prompts: Vec::new(),
                 delegated_work: Default::default(),
+                queued_delegations: Default::default(),
             },
         );
         state.publish_catalog_change(SessionCatalogChange::Created { session_id });

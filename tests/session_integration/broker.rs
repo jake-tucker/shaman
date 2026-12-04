@@ -57,6 +57,7 @@ mod limits;
 mod moves;
 mod posture;
 mod prompt_cache;
+mod queued;
 mod reports;
 mod scheduled_compaction;
 mod send_wait;
@@ -2469,7 +2470,7 @@ async fn reading_a_brokered_subagent_says_it_works_and_for_how_long_then_how_it_
             "status": "completed",
             "duration_ms": row_duration,
             "message": FINDING,
-            "still_running": { "watches": [], "subagents": [], "moving": false },
+            "still_running": { "watches": [], "subagents": [], "moving": false, "queued_delegations": 0 },
         }),
         "once settled: how it settled, how long it worked as its row says, and its final Message \
          whole"
@@ -2538,7 +2539,7 @@ async fn a_brokered_subagent_whose_turn_failed_or_was_stopped_reads_as_failed_or
             "duration_ms": failing_duration,
             "message": "The sandbox will not let me run the tests.",
             "error": "the sandbox refused the command",
-            "still_running": { "watches": [], "subagents": [], "moving": false },
+            "still_running": { "watches": [], "subagents": [], "moving": false, "queued_delegations": 0 },
         }),
         "a failed Subagent reads so, with its last words and what it failed with"
     );
@@ -2551,7 +2552,7 @@ async fn a_brokered_subagent_whose_turn_failed_or_was_stopped_reads_as_failed_or
             "status": "stopped",
             "duration_ms": stopped_duration,
             "message": Value::Null,
-            "still_running": { "watches": [], "subagents": [], "moving": false },
+            "still_running": { "watches": [], "subagents": [], "moving": false, "queued_delegations": 0 },
         }),
         "a stopped Subagent reads so, with nothing it failed with"
     );
@@ -2615,7 +2616,7 @@ async fn a_brokered_subagent_a_restart_settled_reads_as_failed_with_no_duration(
             "duration_ms": null,
             "message": "Halfway through the seams.",
             "error": "The server stopped before this Subagent finished.",
-            "still_running": { "watches": [], "subagents": [], "moving": false },
+            "still_running": { "watches": [], "subagents": [], "moving": false, "queued_delegations": 0 },
         }),
         "but nothing timed the end of its work, so it says no duration, as its row does"
     );
@@ -2870,6 +2871,7 @@ async fn a_brokered_subagent_that_spawns_after_its_turn_settled_still_reads_as_i
                 "watches": [],
                 "subagents": [{ "session_id": grandchild_id, "name": "Scout" }],
                 "moving": false,
+                "queued_delegations": 0,
             },
         }),
         "the child still reads as its own work ended: a Continuation that only holds a row is no \

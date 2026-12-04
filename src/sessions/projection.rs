@@ -217,7 +217,7 @@ impl SessionStoreState {
         // Agent delegated that Turn, once this commit has landed.
         self.follow_brokered_turns(storage, session_id, &update.changes, &repaired);
         // Its delegating Agents hear what the work they set going owes.
-        self.follow_delegated_work(session_id, &update.changes, &repaired);
+        self.follow_delegated_work(storage, session_id, &update.changes, &repaired);
         // And a Sidekick owed a Report of this Session hears what it owes.
         self.follow_sidekick_reports(session_id, &update.changes, &repaired);
         Ok(update)

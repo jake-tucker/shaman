@@ -47,7 +47,7 @@ use crate::{
         ProviderUnavailability, SessionId, SettingsSnapshot, TurnStatus,
     },
     provider::{
-        BrokeredDelivery, BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop,
+        BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop, DeliveryMode, DeliveryOutcome,
         ProviderOrchestrator, ProviderSubagentId,
     },
     server::operations::SessionOperations,
@@ -468,6 +468,14 @@ impl BrokerTool {
                             resume adds to your Transcript; the message's first line stands \
                             in where none is given.",
                     },
+                    "delivery": {
+                        "type": "string",
+                        "enum": SendArguments::DELIVERIES.map(|(spelled, _)| spelled),
+                        "description": "How the message reaches a subagent still working: \
+                            \"steer\" (the default) into the work under way, or \"queue\" \
+                            behind it, to begin a new stretch of its own once that work \
+                            settles. A settled subagent is resumed either way.",
+                    },
                 },
                 "required": SendArguments::REQUIRED,
                 "additionalProperties": false,
@@ -662,35 +670,50 @@ once settled, and null where Shaman never learned when it ended; and \
 \"failed\" stretch also carries \"error\": what it failed with, as its \
 transcript says, where anything says why. \"still_running\", of the shape \
 {\"watches\": [\"...\", ...], \"subagents\": [{\"session_id\": \"...\", \
-\"name\": \"...\"}, ...], \"moving\": ...}, says what of the work you \
-delegated still runs whatever \"status\" says: each watch it left running, \
-such as a background command, in its provider's own words; each subagent it \
-delegated to that still works; and, as \"moving\", whether it asked to move \
-its session, which wakes it there once the move applies. While any of that \
-runs, more of the work may follow, and a report reaches you of each further \
-stretch it wakes the subagent into. An id naming no subagent spawned with \
+\"name\": \"...\"}, ...], \"moving\": ..., \"queued_delegations\": ...}, says \
+what of the work you delegated still runs whatever \"status\" says: each watch \
+it left running, such as a background command, in its provider's own words; \
+each subagent it delegated to that still works; as \"moving\", whether it asked \
+to move its session, which wakes it there once the move applies; and, as \
+\"queued_delegations\", how many delegations you queued for it with \
+send_to_subagent wait to begin. While any of that runs, more of the work may \
+follow, and a report reaches you of each further stretch it wakes the \
+subagent into or a queued delegation begins. An id naming no subagent spawned with \
 spawn_subagent by you or by a subagent beneath you is refused.";
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
 Send more work to a Subagent spawned with spawn_subagent — by you, or by a \
 Subagent beneath you. Takes \"id\", the session_id spawn_subagent answered \
 with; \"message\", everything the Subagent needs to know of what it is to \
-do next; and \"summary\", a few words on what the message asks, for your own \
-Transcript rather than the Subagent, which may be left out. When the \
-Subagent's work has settled, it is resumed on its own conversation, with \
-everything it learned: the message begins a new stretch of its work, which \
-stands as a new row in your Transcript leading into the same Session — reading \
-the summary, or the message's first line where you gave none — and you are \
-sent its Subagent Report when that stretch settles, as after a spawn. When it \
-is still working on what it was delegated, the message \
-steers that work and reaches it there; nothing new begins and no row is \
-added — unless its Provider takes nothing into work under way, when the \
-message is refused at once rather than held: send it again once the Subagent \
-has settled, which its Subagent Report tells you. Work it took up of its own accord since it settled is stopped instead, \
-and it is resumed with the message; so is one whose work ends as the message \
-arrives, once that work has settled. Answers once the message has been \
-delivered, with JSON of the shape {\"session_id\": \"...\", \"delivered\": \
-\"...\"}, where \"delivered\" is \"resumed\" or \"steered\". An id naming no \
+do next; \"summary\", a few words on what the message asks, for your own \
+Transcript rather than the Subagent, which may be left out; and \"delivery\", \
+how the message reaches a subagent still working: \"steer\", the default, or \
+\"queue\". When the Subagent's work has settled, it is resumed on its own \
+conversation, with everything it learned, whichever delivery you chose: the \
+message begins a new stretch of its work, which stands as a new row in your \
+Transcript leading into the same Session — reading the summary, or the \
+message's first line where you gave none — and you are sent its Subagent \
+Report when that stretch settles, as after a spawn. When it is still working \
+on what it was delegated, a \"steer\" message steers that work and reaches it \
+there; nothing new begins and no row is added — unless its Provider takes \
+nothing into work under way, when the message is refused at once rather than \
+held: send it again with \"delivery\": \"queue\", or once the subagent has \
+settled, which its subagent report tells you. Work it took up of its own \
+accord since it settled is stopped instead, and it is resumed with the \
+message; so is one whose work ends as the message arrives, once that work has \
+settled. A \"queue\" message to a subagent still working, on any provider, \
+waits behind its current work instead, and the call answers at once: each \
+queued delegation begins a new stretch of the subagent's work, with a row of \
+its own, in the order they were sent, as the work ahead of it settles. The \
+subagent report of the stretch ahead says a queued delegation begins next, \
+and another report follows each queued stretch. Queued delegations that have \
+not begun are dropped if the subagent is stopped, if the work ahead of them \
+fails, if none can begin when their turn comes, or if Shaman restarts; a \
+subagent report tells you of any dropped, unless your own stop_subagent, an \
+interrupt of your own work, or a restart dropped them. Answers once the \
+message has been delivered or queued, with JSON of the shape \
+{\"session_id\": \"...\", \"delivered\": \"...\"}, where \"delivered\" is \
+\"resumed\", \"steered\" or \"queued\". An id naming no \
 Subagent spawned with spawn_subagent by you or by a Subagent beneath you is \
 refused, as is an empty message. So is a resume that would pass the user's \
 limit on how many Subagents spawned this way work at once beneath the \
@@ -711,8 +734,9 @@ Leave \"ids\" out to wait on every subagent you spawned with spawn_subagent \
 that is working or has work you delegated still running. A subagent counts as \
 settled only once its latest stretch has settled and nothing of the work you \
 delegated to it — a watch it left running, a subagent it delegated to, a move \
-of its session — may still wake it into more of that work, so a watch that \
-never ends keeps the wait waiting until its timeout. \
+of its session, a message you queued for it with send_to_subagent — may still \
+wake it into more of that work, so a watch that never ends keeps the wait \
+waiting until its timeout. \
 Answers as soon as any Subagent waited on has settled — at once, when one \
 already has — with JSON of the shape {\"settled\": [subagent, \
 ...], \"timed_out\": false, \"timeout_seconds\": ...}: one entry for every \
@@ -873,6 +897,7 @@ impl BrokerTools {
                         send.id,
                         &send.message,
                         send.summary.as_deref(),
+                        send.delivery,
                     )
                     .await
                     .map_err(|refusal| send_refusal(refusal, send.id))?;
@@ -1229,6 +1254,8 @@ struct StillRunningReadout {
     /// Whether it asked to move its Session, which wakes it there once the
     /// move applies.
     moving: bool,
+    /// How many queued delegations wait to begin stretches of their own.
+    queued_delegations: usize,
 }
 
 /// A Subagent a Subagent delegated to that still works.
@@ -1248,6 +1275,7 @@ impl From<StillRunning> for StillRunningReadout {
                 .map(|(session_id, name)| RunningSubagent { session_id, name })
                 .collect(),
             moving: running.moving,
+            queued_delegations: running.queued_delegations,
         }
     }
 }
@@ -1338,13 +1366,17 @@ enum Delivered {
     Resumed,
     /// It reached the work the Subagent was doing.
     Steered,
+    /// It waits behind the work the Subagent is doing, to begin a new stretch
+    /// of its own once that work settles.
+    Queued,
 }
 
-impl From<BrokeredDelivery> for Delivered {
-    fn from(delivery: BrokeredDelivery) -> Self {
+impl From<DeliveryOutcome> for Delivered {
+    fn from(delivery: DeliveryOutcome) -> Self {
         match delivery {
-            BrokeredDelivery::Resumed => Self::Resumed,
-            BrokeredDelivery::Steered => Self::Steered,
+            DeliveryOutcome::Resumed => Self::Resumed,
+            DeliveryOutcome::Steered => Self::Steered,
+            DeliveryOutcome::Queued => Self::Queued,
         }
     }
 }
@@ -1353,17 +1385,24 @@ impl From<BrokeredDelivery> for Delivered {
 const STOP_TAKES: [&str; 1] = ["id"];
 
 /// What `send_to_subagent` was called with: the Subagent to send to, what it
-/// is to do next, and the caller's few words on that, where it gave any.
+/// is to do next, the caller's few words on that, where it gave any, and how
+/// it is to reach a Subagent at work.
 #[derive(Debug, Eq, PartialEq)]
 struct SendArguments {
     id: SessionId,
     message: String,
     summary: Option<String>,
+    delivery: DeliveryMode,
 }
 
 impl SendArguments {
     /// Everything a call may name.
-    const TAKES: [&'static str; 3] = ["id", "message", "summary"];
+    const TAKES: [&'static str; 4] = ["id", "message", "summary", "delivery"];
+    /// How `delivery` may be spelled, each as it is delivered.
+    const DELIVERIES: [(&'static str, DeliveryMode); 2] = [
+        ("steer", DeliveryMode::Steer),
+        ("queue", DeliveryMode::Queue),
+    ];
     /// What a call must name: a summary may be left out.
     const REQUIRED: [&'static str; 2] = ["id", "message"];
 
@@ -1399,10 +1438,30 @@ impl SendArguments {
                 ));
             }
         };
+        // Left out, a message steers a Subagent at work, as it always has.
+        let delivery = match arguments.get("delivery") {
+            None | Some(Value::Null) => DeliveryMode::default(),
+            Some(Value::String(delivery)) => Self::DELIVERIES
+                .iter()
+                .find(|(spelled, _)| spelled == delivery)
+                .map(|(_, delivery)| *delivery)
+                .ok_or_else(|| {
+                    ToolRefusal(format!(
+                        "send_to_subagent's `delivery` is \"steer\" or \"queue\", not \
+                         {delivery:?}."
+                    ))
+                })?,
+            Some(_) => {
+                return Err(ToolRefusal::new(
+                    "send_to_subagent's `delivery` is \"steer\" or \"queue\".",
+                ));
+            }
+        };
         Ok(Self {
             id,
             message,
             summary,
+            delivery,
         })
     }
 }
@@ -3019,7 +3078,9 @@ mod tests {
                 id,
                 message: "Go on.".to_owned(),
                 summary: None,
-            })
+                delivery: DeliveryMode::Steer,
+            }),
+            "a message left without a delivery steers a Subagent at work"
         );
         assert_eq!(
             SendArguments::read(&options(json!({
@@ -3031,6 +3092,7 @@ mod tests {
                 id,
                 message: "Go on.".to_owned(),
                 summary: Some("Carry on with the survey".to_owned()),
+                delivery: DeliveryMode::Steer,
             }),
             "a summary is read trimmed"
         );
@@ -3044,10 +3106,32 @@ mod tests {
                     id,
                     message: "Go on.".to_owned(),
                     summary: None,
+                    delivery: DeliveryMode::Steer,
                 }),
                 "a summary that says nothing is none: {value}"
             );
         }
+        for (spelled, delivery) in [
+            ("steer", DeliveryMode::Steer),
+            ("queue", DeliveryMode::Queue),
+        ] {
+            assert_eq!(
+                SendArguments::read(&options(json!({
+                    "id": id,
+                    "message": "Go on.",
+                    "delivery": spelled,
+                })))
+                .map(|send| send.delivery),
+                Ok(delivery),
+                "a delivery is read as it is spelled: {spelled}"
+            );
+        }
+        assert_eq!(
+            BrokerTool::SendToSubagent.input_schema(BrokerRole::Agent)["properties"]["delivery"]["enum"],
+            json!(["steer", "queue"]),
+            "the schema spells every delivery a call may name"
+        );
+
         for (value, says) in [
             (
                 json!({ "message": "Go on." }),
@@ -3070,7 +3154,15 @@ mod tests {
             (
                 json!({ "id": id, "message": "Go on.", "urgent": true }),
                 "send_to_subagent takes no argument `urgent`; it takes `id`, `message`, \
-                 `summary`.",
+                 `summary`, `delivery`.",
+            ),
+            (
+                json!({ "id": id, "message": "Go on.", "delivery": "later" }),
+                "`delivery` is \"steer\" or \"queue\", not \"later\"",
+            ),
+            (
+                json!({ "id": id, "message": "Go on.", "delivery": true }),
+                "`delivery` is \"steer\" or \"queue\"",
             ),
         ] {
             let refusal = SendArguments::read(&options(value))
@@ -3176,7 +3268,7 @@ mod tests {
             }
             assert_eq!(schema["additionalProperties"], json!(false));
         }
-        for delivered in [Delivered::Resumed, Delivered::Steered] {
+        for delivered in [Delivered::Resumed, Delivered::Steered, Delivered::Queued] {
             let spelled = serde_json::to_value(delivered)
                 .expect("a delivery serializes")
                 .to_string();

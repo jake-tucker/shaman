@@ -554,7 +554,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
     );
     assert_eq!(
         reading["still_running"],
-        json!({ "watches": ["cargo test"], "subagents": [], "moving": false }),
+        json!({ "watches": ["cargo test"], "subagents": [], "moving": false, "queued_delegations": 0 }),
         "and what of the work still runs is read beside it: {reading}"
     );
 
@@ -597,7 +597,7 @@ async fn a_monitoring_subagent_reads_what_still_runs_and_is_waited_on_until_noth
     );
     assert_eq!(
         answer["settled"][0]["still_running"],
-        json!({ "watches": [], "subagents": [], "moving": false }),
+        json!({ "watches": [], "subagents": [], "moving": false, "queued_delegations": 0 }),
         "{answer}"
     );
     assert_eq!(
@@ -662,6 +662,7 @@ async fn a_subagent_its_subagent_delegates_to_once_its_turn_settled_carries_the_
             "watches": [],
             "subagents": [{ "session_id": grandchild_id, "name": "Researcher" }],
             "moving": false,
+            "queued_delegations": 0,
         }),
         "the Subagent it delegated to is the work's"
     );

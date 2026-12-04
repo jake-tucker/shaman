@@ -22,10 +22,18 @@
 //! A Subagent whose Provider takes no steer at all, as an ACP Provider's does
 //! not, is the exception: a Delegation reaching its Turn under way is refused
 //! at once rather than held for as long as that Turn works, and the sending
-//! Agent resumes the Subagent once it has settled (ADR 0035). An idle one is
-//! resumed as any other.
+//! Agent queues it instead, or resumes the Subagent once it has settled (ADR
+//! 0035). An idle one is resumed as any other.
+//!
+//! A Delegation sent to be queued (`delivery: "queue"`) never steers: reaching
+//! a Subagent at work, on any Provider, it is queued behind that work and the
+//! call answered at once, adding no row; each queued Delegation begins a
+//! resume of its own — its Turn and its row — as the work ahead of it settles,
+//! first in first out (see `crate::sessions` for what drops one unbegun). An
+//! idle Subagent is resumed by it as by any other.
 
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::oneshot;
 
@@ -38,17 +46,33 @@ use crate::ansi::{NormalizedText, normalize_provider_text};
 use crate::protocol::{ProviderId, SessionId, TurnId};
 use crate::provider::{ProviderInput, ProviderPrompt, ProviderSession, ProviderSteerInput};
 use crate::sessions::{
-    BrokeredReadError, BrokeredResumeError, BrokeredSpawnCap, DeliveredDelegation, SessionStore,
+    BrokeredReadError, BrokeredResumeError, BrokeredSpawnCap, DeliveredDelegation, QueuedResume,
+    SessionStore,
 };
 
 /// How a Delegation sent to a brokered Subagent after its spawn was delivered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BrokeredDelivery {
+pub(crate) enum DeliveryOutcome {
     /// It began a new Turn in the Subagent's Session: a resume, standing as
     /// a row of its own in the sending Agent's Transcript.
     Resumed,
     /// It reached the Turn the Subagent was working in, adding no row.
     Steered,
+    /// It waits queued behind the work the Subagent is doing, to begin a
+    /// resume of its own once that has settled; no row stands for it yet.
+    Queued,
+}
+
+/// How the Agent sending a Delegation to a brokered Subagent at work asked
+/// for it to reach the Subagent. An idle Subagent is resumed either way.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DeliveryMode {
+    /// Into the work it is doing, as a steer, where its Provider takes one.
+    #[default]
+    Steer,
+    /// Behind the work it is doing, as a resume of its own once that work
+    /// has settled.
+    Queue,
 }
 
 /// Why a Delegation sent to a brokered Subagent was not delivered, for the
@@ -74,20 +98,27 @@ pub(super) struct SentDelegation {
     caller: SessionId,
     text: NormalizedText,
     summary: Option<String>,
+    mode: DeliveryMode,
+    /// When it was sent, among every Delegation this Server is sent: what
+    /// orders it against those queued in the store, first sent first begun.
+    arrived: u64,
 }
+
+/// The order Delegations are sent in, across every brokered Subagent.
+static SENT: AtomicU64 = AtomicU64::new(0);
 
 /// A Delegation on its way to a brokered Subagent's actor, or held there
 /// until it can be delivered, with the call waiting on how it was.
 pub(super) struct PendingDelegation {
     delegation: SentDelegation,
-    response: oneshot::Sender<Result<BrokeredDelivery, BrokeredSendRefusal>>,
+    response: oneshot::Sender<Result<DeliveryOutcome, BrokeredSendRefusal>>,
     /// The Turn whose Provider would not take this Delegation as a steer,
     /// which it waits out: it is delivered only once that Turn has settled.
     waits_out: Option<TurnId>,
 }
 
 impl PendingDelegation {
-    pub(super) fn answer(self, delivery: Result<BrokeredDelivery, BrokeredSendRefusal>) {
+    pub(super) fn answer(self, delivery: Result<DeliveryOutcome, BrokeredSendRefusal>) {
         let _ = self.response.send(delivery);
     }
 
@@ -101,6 +132,17 @@ impl PendingDelegation {
     /// Turn: not into one being stopped, and not into the one it waits out.
     pub(super) fn may_reach(&self, turn: &ActiveProviderTurn) -> bool {
         !turn.interruption_acknowledged && self.waits_out != Some(turn.turn_id)
+    }
+
+    /// Whether its Agent asked for it to queue behind work under way rather
+    /// than steer it.
+    pub(super) fn queues(&self) -> bool {
+        self.delegation.mode == DeliveryMode::Queue
+    }
+
+    /// When it was sent, among every Delegation (see [`SentDelegation`]).
+    pub(super) fn arrived(&self) -> u64 {
+        self.delegation.arrived
     }
 }
 
@@ -126,6 +168,10 @@ impl ProviderOrchestrator {
     /// Delegation arrived — is held until that Turn settles, and answered as
     /// the resume it then begins.
     ///
+    /// Sent with `delivery` [`DeliveryMode::Queue`], a Delegation
+    /// reaching the Subagent at work is queued behind that work instead, and
+    /// answered as queued at once (see [`queue_behind`]).
+    ///
     /// Refused, in words the sending Agent reads, for a Subagent that is no
     /// brokered Subagent beneath `caller`, an empty message, a resume on a
     /// Provider the user has turned off or past the concurrency cap, and a
@@ -136,7 +182,8 @@ impl ProviderOrchestrator {
         subagent: SessionId,
         message: &str,
         summary: Option<&str>,
-    ) -> Result<BrokeredDelivery, BrokeredSendRefusal> {
+        mode: DeliveryMode,
+    ) -> Result<DeliveryOutcome, BrokeredSendRefusal> {
         self.sessions
             .reach_brokered_subagent(caller, subagent)
             .map_err(BrokeredSendRefusal::Unreachable)?;
@@ -175,6 +222,8 @@ impl ProviderOrchestrator {
                     caller,
                     text,
                     summary,
+                    mode,
+                    arrived: SENT.fetch_add(1, Ordering::Relaxed),
                 },
                 response,
                 waits_out: None,
@@ -263,7 +312,7 @@ pub(super) fn open_resume(
     let (answer, begun) = match resumed {
         None => (Err(BrokeredSendRefusal::Refused(STOPPING.to_owned())), None),
         Some(Ok(resumed)) => (
-            Ok(BrokeredDelivery::Resumed),
+            Ok(DeliveryOutcome::Resumed),
             Some((
                 resumed.turn_id,
                 delegated_prompt(&resumed.delegator, &delivered),
@@ -382,7 +431,7 @@ pub(super) async fn steer_with_delegation(
     }) {
         tracing::warn!(%session_id, "a steering Delegation could not be recorded: {error:#}");
     }
-    let _ = response.send(Ok(BrokeredDelivery::Steered));
+    let _ = response.send(Ok(DeliveryOutcome::Steered));
     SteerOutcome::Answered
 }
 
@@ -399,16 +448,89 @@ pub(super) fn refuse_while_stopping(pending: PendingDelegation) {
 
 /// Refuses `pending` because the Subagent is working and its Provider takes
 /// nothing into a Turn under way: rather than hold the sending Agent's call
-/// until that Turn settles, however long it works, the Agent is told to wait
-/// for the Subagent's Report and resume it then.
+/// until that Turn settles, however long it works, the Agent is told to queue
+/// it behind that work, or to wait for the Subagent's Report and resume it
+/// then.
 pub(super) fn refuse_while_working(pending: PendingDelegation) {
     pending.answer(Err(BrokeredSendRefusal::Refused(
-        "The Subagent is still working, and its Provider cannot take a message into a turn \
-         under way, so the message was not delivered. Its Subagent Report reaches you once it \
-         settles, or call wait_subagents to wait for it or stop_subagent to stop it; then call \
+        "The subagent is still working, and its provider cannot take a message into a turn \
+         under way, so the message was not delivered. Call send_to_subagent again with \
+         \"delivery\": \"queue\" to queue it behind the subagent's current work, which begins it \
+         once that work settles; or wait for its subagent report, which reaches you once it \
+         settles (wait_subagents waits for it, and stop_subagent stops it), and then call \
          send_to_subagent again to resume it."
             .to_owned(),
     )));
+}
+
+/// Queues `pending`, sent to be queued, behind the Turn the brokered
+/// Subagent whose Session the actor behind `connector` owns is working in,
+/// answering the sending Agent's call at once: the Delegation begins a resume
+/// of its own once that Turn and everything queued ahead of it have settled
+/// (see [`open_queued_resume`]), and stands as no row until then. Whether
+/// that resume may begin — its Provider on, room under the concurrency cap —
+/// is asked once its turn comes, since either may change meanwhile; only a
+/// Subagent out of the sending Agent's reach is refused now.
+pub(super) fn queue_behind(connector: &ProviderConnector<'_>, pending: PendingDelegation) {
+    let PendingDelegation {
+        delegation,
+        response,
+        ..
+    } = pending;
+    let queued = connector.updates.apply(|| {
+        connector.sessions.queue_delegation(
+            connector.session_id,
+            delegation.caller,
+            delegation.text,
+            delegation.summary,
+            delegation.arrived,
+        )
+    });
+    let _ = response.send(match queued {
+        None => Err(BrokeredSendRefusal::Refused(STOPPING.to_owned())),
+        Some(Ok(())) => Ok(DeliveryOutcome::Queued),
+        Some(Err(error)) => Err(BrokeredSendRefusal::Unreachable(error)),
+    });
+}
+
+/// Opens the resume the first Delegation queued behind the brokered
+/// Subagent's work begins, now that the work ahead of it has settled — its
+/// Turn and its row, in the Agent's Transcript that queued it — with the Turn
+/// and the input its Provider is to begin it with. Where it cannot begin —
+/// its Provider turned off, or the store refusing it — every Delegation
+/// queued is dropped unbegun, and each Agent that queued any is told so in a
+/// failed Report of its own, the stretch ahead of them having been reported
+/// already (see [`SessionStore::resume_queued_delegation`]). With Shaman
+/// stopping, the queue is forgotten, as a restart forgets it, so nothing is
+/// left to ask for again. `None` with nothing begun.
+pub(super) fn open_queued_resume(
+    connector: &ProviderConnector<'_>,
+) -> Option<(TurnId, ProviderPrompt)> {
+    let sessions = connector.sessions;
+    let session_id = connector.session_id;
+    let enabled = connector
+        .runtime
+        .is_enabled(&connector.settings.borrow().settings);
+    let begun = connector.updates.apply(|| {
+        if enabled {
+            sessions.resume_queued_delegation(session_id)
+        } else {
+            sessions.drop_unbegun_delegations(session_id, &turned_off(connector.provider_id));
+            None
+        }
+    });
+    let Some(begun) = begun else {
+        sessions.forget_queued_delegations(session_id);
+        return None;
+    };
+    let QueuedResume {
+        resumed,
+        delegation,
+    } = begun?;
+    Some((
+        resumed.turn_id,
+        delegated_prompt(&resumed.delegator, &delegation),
+    ))
 }
 
 /// Refuses `pending`, held until what its Subagent was doing had settled,

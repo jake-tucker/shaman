@@ -57,6 +57,7 @@ pub(crate) use prompt_cache::{
     RatesFor, ReportedLapse,
 };
 mod prompts;
+mod queued_delegations;
 mod remote_reports;
 pub(crate) use remote_reports::{Pairing, RemoteContribution, RemoteOwing, RemoteRaise};
 mod remote_sessions;
@@ -118,6 +119,7 @@ pub(crate) use prompts::{
     PromptAdmissionDisposition, PromptMutationError, SteerSupport, earliest_pending_prompt,
     effective_delivery,
 };
+pub(crate) use queued_delegations::QueuedResume;
 pub(crate) use selection::AgentSelectionMutationError;
 pub(crate) use settled::SettleSessionError;
 pub(crate) use settlement::{
@@ -456,6 +458,11 @@ struct SessionRecord {
     /// [`SessionStoreState::follow_delegated_work`]). Never stored, as that
     /// is not.
     delegated_work: followed_work::HeldWork<subagent_reports::DelegatingSession>,
+    /// The Delegations queued behind this brokered Subagent's work, to begin
+    /// as resumes of their own once it settles, and those dropped that their
+    /// Agents are yet to be told of (see [`queued_delegations`]). Never
+    /// stored: a restart drops what was queued.
+    queued_delegations: queued_delegations::DelegationQueue,
 }
 
 pub(crate) struct SessionFeed {

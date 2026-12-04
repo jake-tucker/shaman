@@ -490,6 +490,7 @@ pub(super) fn restored_record(
         sidekick_work: Default::default(),
         sidekick_prompts: Vec::new(),
         delegated_work: Default::default(),
+        queued_delegations: Default::default(),
     };
     (record, recovered_activities)
 }
@@ -539,6 +540,7 @@ impl SessionRecord {
             sidekick_work,
             sidekick_prompts,
             delegated_work,
+            queued_delegations,
         } = held;
         self.context_fill_order = context_fill_order;
         self.context_breakdown_order = context_breakdown_order;
@@ -562,6 +564,7 @@ impl SessionRecord {
         self.sidekick_work = sidekick_work;
         self.sidekick_prompts = sidekick_prompts;
         self.delegated_work = delegated_work;
+        self.queued_delegations = queued_delegations;
     }
 }
 

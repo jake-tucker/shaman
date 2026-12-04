@@ -635,6 +635,7 @@ impl SessionStoreState {
                 sidekick_work: Default::default(),
                 sidekick_prompts: Vec::new(),
                 delegated_work: Default::default(),
+                queued_delegations: Default::default(),
             },
         );
         // The child begins working the moment it exists, which the listed

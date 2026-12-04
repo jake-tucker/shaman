@@ -11,10 +11,11 @@ mod watch_outcomes;
 
 use approvals::{DecisionDeliveries, LiveApprovals};
 use compactions::{CompactionOutcome, LiveCompaction};
-pub(crate) use delegations::{BrokeredDelivery, BrokeredSendRefusal};
+pub(crate) use delegations::{BrokeredSendRefusal, DeliveryMode, DeliveryOutcome};
 use delegations::{
-    PendingDelegation, SteerOutcome, open_resume, refuse_while_stopping, refuse_while_working,
-    refuse_withdrawn, resume_refusal, run_delegated_turn, steer_with_delegation,
+    PendingDelegation, SteerOutcome, open_queued_resume, open_resume, queue_behind,
+    refuse_while_stopping, refuse_while_working, refuse_withdrawn, resume_refusal,
+    run_delegated_turn, steer_with_delegation,
 };
 use questionnaires::{LiveQuestionnaires, QuestionnaireDeliveries};
 use watch_outcomes::{HeldWatchOutcomes, WatchOutcome};
@@ -562,6 +563,11 @@ enum ProviderCommand {
     /// and never while one is at work. Unlike a Report's delivery it starts a
     /// Provider, the Move having stopped the one that ran.
     ContinueAfterMove,
+    /// Begin the first Delegation queued behind the brokered Subagent's work
+    /// as a resume of its own, now that the work ahead of it has settled
+    /// (ADR 0035). The actor asks this of itself, never while a Turn is at
+    /// work.
+    DeliverQueuedDelegation,
     /// Stop the Session's work, whatever it is: the active Turn — the
     /// Provider stops its background work first, in the established ordering
     /// — or, with no Turn running, every Watch still live and every Subagent
@@ -2605,13 +2611,17 @@ impl ProviderOrchestrator {
     /// The interrupt of [`Self::interrupt_session`], answering what it
     /// stopped — or, for the delegating Agent of `by`, its `stop_subagent`.
     /// Watches whatever it stops ends tell no delegating Agent whose own
-    /// stop it is that they ended (CONTEXT.md: Subagent Report).
+    /// stop it is that they ended (CONTEXT.md: Subagent Report), and the
+    /// Delegations queued behind the work it stops are dropped unbegun as the
+    /// stop is read, telling none that queued them whose own stop it is or
+    /// whom it interrupted too, and put back should the stop fail (ADR 0035).
     async fn stop_session(
         &self,
         session_id: SessionId,
         by: Option<SessionId>,
     ) -> Result<SessionStop, InterruptSessionError> {
-        let target = self.sessions.interrupt_or_withdraw(session_id)?;
+        let (target, stopped_queues) = self.sessions.interrupt_dropping_queues(session_id, by);
+        let target = target?;
         let stops = !matches!(
             target,
             InterruptTarget::WithdrewPrompt(_) | InterruptTarget::WithdrewSteers
@@ -2623,10 +2633,15 @@ impl ProviderOrchestrator {
         if stops && stopped.is_err() {
             self.sessions.delegators_stopped_no_watches(session_id);
         }
+        // A stop that failed leaves the work it meant to stop at work, and
+        // what was queued behind it still to begin.
+        if stopped.is_err() {
+            self.sessions.restore_stopped_queues(stopped_queues);
+        }
         stopped
     }
 
-    /// Stops what `target`, as [`SessionStore::interrupt_or_withdraw`] read
+    /// Stops what `target`, as [`SessionStore::interrupt_dropping_queues`] read
     /// it, says `session_id` is doing.
     async fn stop_target(
         &self,
@@ -3316,11 +3331,23 @@ async fn run_provider_session(
             if !std::mem::take(&mut idle_wait_kept) {
                 idle_wait_from = tokio::time::Instant::now();
             }
+            // Delegations queued behind the work that has just settled begin
+            // resumes of their own now (ADR 0035), in the order they were
+            // sent among those this actor holds: the first of either begins
+            // the next Turn, and any held behind it steer that Turn.
+            let first_queued = sessions.first_queued_delegation(session_id);
+            let queued_delegations = first_queued.is_some();
+            let queued_first = first_queued.is_some_and(|queued| {
+                pending_delegations
+                    .front()
+                    .is_none_or(|held| queued < held.arrived())
+            });
             // What the actor itself owes the Session, which would begin a
             // Turn of its own or needs the Provider it has: no idle process
             // is stopped, nor scheduled Compaction begun, while it does.
             let actor_owes_work = pending_prompt.is_some()
                 || !pending_delegations.is_empty()
+                || queued_delegations
                 || reports_owed
                 || subagents.owes_continuation()
                 || !subagents.watch_outcomes.is_empty();
@@ -3393,7 +3420,10 @@ async fn run_provider_session(
                         );
                         ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
                     }
-                    _ = std::future::ready(()), if !pending_delegations.is_empty() && !move_holds_turns => {
+                    _ = std::future::ready(()), if queued_first && !move_holds_turns => {
+                        ActorInput::Command(Some(ProviderCommand::DeliverQueuedDelegation))
+                    }
+                    _ = std::future::ready(()), if !pending_delegations.is_empty() && !queued_first && !move_holds_turns => {
                         taken_from_a_queue = true;
                         let pending = pending_delegations.pop_front().expect("pending Delegation");
                         ActorInput::Command(Some(ProviderCommand::DeliverDelegation(pending)))
@@ -3440,6 +3470,8 @@ async fn run_provider_session(
                 let prompt_id = take_start(&mut pending_turn_starts, &mut deferred_prompt_id, next);
                 taken_from_a_queue = true;
                 ActorInput::Command(Some(ProviderCommand::StartPrompt { prompt_id }))
+            } else if !move_holds_turns && queued_first {
+                ActorInput::Command(Some(ProviderCommand::DeliverQueuedDelegation))
             } else if !move_holds_turns && let Some(pending) = pending_delegations.pop_front() {
                 taken_from_a_queue = true;
                 ActorInput::Command(Some(ProviderCommand::DeliverDelegation(pending)))
@@ -3834,6 +3866,8 @@ async fn run_provider_session(
                     }
                     continue;
                 }
+                // What is queued stays queued, and begins where the Move lands.
+                ProviderCommand::DeliverQueuedDelegation if move_waits => continue,
                 ProviderCommand::DeliverReports { target }
                     if move_waits && target == session_id =>
                 {
@@ -3939,6 +3973,27 @@ async fn run_provider_session(
                     continue;
                 }
                 ProviderCommand::StartDelegation { turn_id, input } => {
+                    let begun = run_delegated_turn(
+                        &connector,
+                        &mut provider,
+                        &mut subagents,
+                        &mut shutdown,
+                        &mut active,
+                        turn_id,
+                        input,
+                    )
+                    .await;
+                    if begun.is_break() {
+                        break 'actor;
+                    }
+                    continue;
+                }
+                // The work a Delegation was queued behind has settled, so it
+                // begins a resume of its own (ADR 0035).
+                ProviderCommand::DeliverQueuedDelegation => {
+                    let Some((turn_id, input)) = open_queued_resume(&connector) else {
+                        continue;
+                    };
                     let begun = run_delegated_turn(
                         &connector,
                         &mut provider,
@@ -4527,12 +4582,14 @@ async fn run_provider_session(
             }
             // So does a Delegation's resume, which a Continuation the
             // Provider runs is no Delegation's to steer: it waits for the
-            // Continuation to settle.
+            // Continuation to settle. One sent to be queued waits behind the
+            // Continuation instead, which stops nothing.
             ActorInput::Command(Some(ProviderCommand::DeliverDelegation(pending)))
-                if active.as_ref().is_some_and(|turn| {
-                    turn.continuation == Some(ContinuationExecution::ProviderTurn)
-                        && !turn.interruption_acknowledged
-                }) =>
+                if !pending.queues()
+                    && active.as_ref().is_some_and(|turn| {
+                        turn.continuation == Some(ContinuationExecution::ProviderTurn)
+                            && !turn.interruption_acknowledged
+                    }) =>
             {
                 // A resume bound to be refused stops nothing.
                 if let Some(refusal) = resume_refusal(&connector, &pending) {
@@ -4664,6 +4721,8 @@ async fn run_provider_session(
             // The actor asks this of itself only while no Turn is at work,
             // and whatever is owed is read again once this one settles.
             ActorInput::Command(Some(ProviderCommand::ContinueAfterMove)) => {}
+            // Nor this, which begins once the Turn at work has settled.
+            ActorInput::Command(Some(ProviderCommand::DeliverQueuedDelegation)) => {}
 
             // A Delegation sent after the spawn reaches the Turn at work here
             // as a steer when a Delegation began it (ADR 0032); one its
@@ -4681,6 +4740,15 @@ async fn run_provider_session(
                     // it: the Delegation is refused, where one arriving while
                     // a Continuation is stopped is held and resumes after.
                     None if current.interruption_acknowledged => refuse_while_stopping(pending),
+                    // One sent to be queued waits behind the work under way,
+                    // whatever its Provider takes, and begins a resume of its
+                    // own once that work has settled (ADR 0035). So it does
+                    // behind a Continuation its Provider runs.
+                    None | Some(ContinuationExecution::ProviderTurn)
+                        if pending.queues() && !current.interruption_acknowledged =>
+                    {
+                        queue_behind(&connector, pending);
+                    }
                     // A Provider that takes no steer would hold the call
                     // until the Turn settles, however long it works: it is
                     // refused at once, and the Agent resumes the Subagent

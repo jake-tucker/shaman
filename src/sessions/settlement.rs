@@ -351,76 +351,16 @@ impl SessionStore {
         Ok(())
     }
 
-    /// What one interrupt of a Session should reach, deciding and — where the
-    /// answer is a Prompt — acting under the one lock.
-    ///
-    /// Stopping work comes first: a Session running a Turn, or with Subagents
-    /// outliving one, is interrupted the way it always was, and a Session
-    /// that is only Monitoring has its Watches stopped. Only a Session
-    /// Working solely because it owes a Turn to an undelivered Prompt has that
-    /// Prompt withdrawn, and because the delivery that would end that state
-    /// takes this same lock, the race resolves one way or the other rather
-    /// than into a failure: delivery first leaves a Turn here to stop, and the
-    /// withdrawal first leaves the actor a Cancelled Prompt it declines to
-    /// deliver.
-    ///
-    /// An interrupt that reaches the work of the Provider actor the Session
-    /// owns — its Turn, or the Subagents outliving one — is recorded as it is
-    /// read, so the output that actor's Provider still owed brokered
-    /// Subagents is owed no longer, and a scheduled Compaction's Turn it
-    /// reached withdraws the Prompts held behind it unless its Compaction
-    /// completes, however the Provider answers the stop.
+    /// [`SessionStoreState::interrupt_or_withdraw`], under the store's lock.
+    #[cfg(test)]
     pub(crate) fn interrupt_or_withdraw(
         &self,
         session_id: SessionId,
     ) -> Result<InterruptTarget, InterruptSessionError> {
-        let mut state = self
-            .state
+        self.state
             .lock()
-            .expect("Session store lock is not poisoned");
-        let prompt = match state.interrupt_reading(session_id)? {
-            // Work under way ahead of the Turn a completed Turn's waiting
-            // steers were owed, a Continuation of the Provider's own loop or
-            // the Subagents still working after that Turn, is stopped with
-            // them: each goes back to whoever wrote it rather than beginning
-            // the Agent again after the stop (ADR 0087). Withdrawn as the
-            // interrupt is read, since an interrupt its Provider then fails
-            // fails the Turn and lets go of the connection all the same, so
-            // the work the reader stopped ends either way.
-            InterruptReading::Turn(turn) => {
-                state.record_work_interrupted(session_id);
-                state.withdraw_carried_steers(&self.storage, session_id, None)?;
-                return Ok(InterruptTarget::Turn(turn));
-            }
-            InterruptReading::Subagents => {
-                state.record_work_interrupted(session_id);
-                state.withdraw_carried_steers(&self.storage, session_id, None)?;
-                return Ok(InterruptTarget::Subagents);
-            }
-            InterruptReading::Subagent => return Ok(InterruptTarget::Subagent),
-            InterruptReading::Watches => return Ok(InterruptTarget::Watches),
-            InterruptReading::UndeliveredPrompt(prompt) => prompt,
-        };
-        let prompt_id = prompt.id;
-        // The steer a completed Turn left owed the next Turn's start goes,
-        // with the steers waiting behind it, to whoever wrote each, and is
-        // handed to no one who interrupted (ADR 0087).
-        if state.withdraw_carried_steers(&self.storage, session_id, Some(prompt_id))? {
-            return Ok(InterruptTarget::WithdrewSteers);
-        }
-        state
-            .commit(
-                &self.storage,
-                session_id,
-                vec![SessionChange::PromptStatusChanged {
-                    prompt_id,
-                    status: PromptStatus::Cancelled,
-                }],
-            )
-            .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
-        let mut withdrawn = *prompt;
-        withdrawn.status = PromptStatus::Cancelled;
-        Ok(InterruptTarget::WithdrewPrompt(Box::new(withdrawn)))
+            .expect("Session store lock is not poisoned")
+            .interrupt_or_withdraw(&self.storage, session_id)
     }
 
     /// Marks the Turn each of `sessions` is working in as the one an
@@ -456,6 +396,76 @@ impl SessionStore {
 }
 
 impl SessionStoreState {
+    /// What one interrupt of a Session should reach, deciding and — where the
+    /// answer is a Prompt — acting under the one lock.
+    ///
+    /// Stopping work comes first: a Session running a Turn, or with Subagents
+    /// outliving one, is interrupted the way it always was, and a Session
+    /// that is only Monitoring has its Watches stopped. Only a Session
+    /// Working solely because it owes a Turn to an undelivered Prompt has that
+    /// Prompt withdrawn, and because the delivery that would end that state
+    /// takes this same lock, the race resolves one way or the other rather
+    /// than into a failure: delivery first leaves a Turn here to stop, and the
+    /// withdrawal first leaves the actor a Cancelled Prompt it declines to
+    /// deliver.
+    ///
+    /// An interrupt that reaches the work of the Provider actor the Session
+    /// owns — its Turn, or the Subagents outliving one — is recorded as it is
+    /// read, so the output that actor's Provider still owed brokered
+    /// Subagents is owed no longer, and a scheduled Compaction's Turn it
+    /// reached withdraws the Prompts held behind it unless its Compaction
+    /// completes, however the Provider answers the stop.
+    pub(super) fn interrupt_or_withdraw(
+        &mut self,
+        storage: &crate::storage::StorageSink,
+        session_id: SessionId,
+    ) -> Result<InterruptTarget, InterruptSessionError> {
+        let state = self;
+        let prompt = match state.interrupt_reading(session_id)? {
+            // Work under way ahead of the Turn a completed Turn's waiting
+            // steers were owed, a Continuation of the Provider's own loop or
+            // the Subagents still working after that Turn, is stopped with
+            // them: each goes back to whoever wrote it rather than beginning
+            // the Agent again after the stop (ADR 0087). Withdrawn as the
+            // interrupt is read, since an interrupt its Provider then fails
+            // fails the Turn and lets go of the connection all the same, so
+            // the work the reader stopped ends either way.
+            InterruptReading::Turn(turn) => {
+                state.record_work_interrupted(session_id);
+                state.withdraw_carried_steers(storage, session_id, None)?;
+                return Ok(InterruptTarget::Turn(turn));
+            }
+            InterruptReading::Subagents => {
+                state.record_work_interrupted(session_id);
+                state.withdraw_carried_steers(storage, session_id, None)?;
+                return Ok(InterruptTarget::Subagents);
+            }
+            InterruptReading::Subagent => return Ok(InterruptTarget::Subagent),
+            InterruptReading::Watches => return Ok(InterruptTarget::Watches),
+            InterruptReading::UndeliveredPrompt(prompt) => prompt,
+        };
+        let prompt_id = prompt.id;
+        // The steer a completed Turn left owed the next Turn's start goes,
+        // with the steers waiting behind it, to whoever wrote each, and is
+        // handed to no one who interrupted (ADR 0087).
+        if state.withdraw_carried_steers(storage, session_id, Some(prompt_id))? {
+            return Ok(InterruptTarget::WithdrewSteers);
+        }
+        state
+            .commit(
+                storage,
+                session_id,
+                vec![SessionChange::PromptStatusChanged {
+                    prompt_id,
+                    status: PromptStatus::Cancelled,
+                }],
+            )
+            .map_err(|error| InterruptSessionError::Storage(error.to_string()))?;
+        let mut withdrawn = *prompt;
+        withdrawn.status = PromptStatus::Cancelled;
+        Ok(InterruptTarget::WithdrewPrompt(Box::new(withdrawn)))
+    }
+
     /// Withdraws every steer a completed Turn of `session_id` left waiting,
     /// each to whoever wrote it, as an interrupt stops the Session before
     /// the Turn they were owed took them, answering whether there were any.

@@ -326,56 +326,17 @@ impl SessionStore {
         summary: Option<String>,
     ) -> Result<ResumedBrokeredSubagent, BrokeredResumeError> {
         let settings = self.settings.borrow().settings.clone();
-        let mut state = self
-            .state
+        self.state
             .lock()
-            .expect("Session store lock is not poisoned");
-        state.resume_refusal(caller, subagent, &settings.broker)?;
-        let delegating = state.delegating_agent(caller);
-        let title = &state.sessions[&subagent].snapshot.title;
-        // The name the spawn's row carries, which every later row repeats.
-        let name = delegator(&state.sessions, subagent)
-            .name
-            .unwrap_or_else(|| title.clone());
-        let description = summary
-            .or_else(|| first_line(&delegation.content))
-            .unwrap_or_else(|| title.clone());
-        let turn_id = state
-            .begin_subagent_turn(
+            .expect("Session store lock is not poisoned")
+            .begin_resume(
                 &self.storage,
+                &settings.broker,
+                caller,
                 subagent,
-                Some(DeliveredDelegation {
-                    delegating_session: caller,
-                    text: delegation,
-                }),
+                delegation,
+                summary,
             )
-            .map_err(|error| BrokeredResumeError::Storage(error.to_string()))?;
-        if let Err(error) =
-            state.stand_brokered_row(&self.storage, caller, name, description, subagent)
-        {
-            // A stretch no row stands for would work where no reader of the
-            // delegating Transcript could reach it, and report to no one, so
-            // it settles before its Provider ever hears of it.
-            let failed = fail_turn_changes(
-                &state.sessions[&subagent].snapshot,
-                turn_id,
-                TrailingCommandOutput::new(),
-                format!("Shaman could not record this resume: {error}"),
-                None,
-                OpenInterventions::TurnEnded,
-            );
-            if let Err(error) = state.commit(&self.storage, subagent, failed) {
-                tracing::warn!(
-                    session_id = %subagent,
-                    "a resume whose row could not be added was not settled: {error:#}"
-                );
-            }
-            return Err(BrokeredResumeError::Storage(error.to_string()));
-        }
-        Ok(ResumedBrokeredSubagent {
-            turn_id,
-            delegator: delegating,
-        })
     }
 
     /// Why a resume of the brokered Subagent `subagent` for the Agent of
@@ -647,7 +608,7 @@ impl SessionStoreState {
     /// is: a Subagent out of the caller's reach, or one more brokered Subagent
     /// working than `broker` allows, counted as a spawn is but for `subagent`
     /// itself, which the resume sets working again rather than adds.
-    fn resume_refusal(
+    pub(super) fn resume_refusal(
         &self,
         caller: SessionId,
         subagent: SessionId,
@@ -659,6 +620,78 @@ impl SessionStoreState {
             Some(cap) => Err(BrokeredResumeError::Capped(cap)),
             None => Ok(()),
         }
+    }
+
+    /// Begins the resume [`SessionStore::resume_brokered_subagent`] describes,
+    /// under the store's lock, against the Broker's Settings `broker`.
+    pub(super) fn begin_resume(
+        &mut self,
+        storage: &StorageSink,
+        broker: &BrokerSettings,
+        caller: SessionId,
+        subagent: SessionId,
+        delegation: NormalizedText,
+        summary: Option<String>,
+    ) -> Result<ResumedBrokeredSubagent, BrokeredResumeError> {
+        self.resume_refusal(caller, subagent, broker)?;
+        self.open_resume(storage, caller, subagent, delegation, summary)
+    }
+
+    /// Opens the resume [`Self::begin_resume`] begins, its refusal already
+    /// asked under the same lock: the Turn the Delegation opens, and its row
+    /// in the Transcript of `caller`'s Agent. Refused only where storage
+    /// refuses either.
+    pub(super) fn open_resume(
+        &mut self,
+        storage: &StorageSink,
+        caller: SessionId,
+        subagent: SessionId,
+        delegation: NormalizedText,
+        summary: Option<String>,
+    ) -> Result<ResumedBrokeredSubagent, BrokeredResumeError> {
+        let delegating = self.delegating_agent(caller);
+        let title = &self.sessions[&subagent].snapshot.title;
+        // The name the spawn's row carries, which every later row repeats.
+        let name = delegator(&self.sessions, subagent)
+            .name
+            .unwrap_or_else(|| title.clone());
+        let description = summary
+            .or_else(|| first_line(&delegation.content))
+            .unwrap_or_else(|| title.clone());
+        let turn_id = self
+            .begin_subagent_turn(
+                storage,
+                subagent,
+                Some(DeliveredDelegation {
+                    delegating_session: caller,
+                    text: delegation,
+                }),
+            )
+            .map_err(|error| BrokeredResumeError::Storage(error.to_string()))?;
+        if let Err(error) = self.stand_brokered_row(storage, caller, name, description, subagent) {
+            // A stretch no row stands for would work where no reader of the
+            // delegating Transcript could reach it, and report to no one, so
+            // it settles before its Provider ever hears of it.
+            let failed = fail_turn_changes(
+                &self.sessions[&subagent].snapshot,
+                turn_id,
+                TrailingCommandOutput::new(),
+                format!("Shaman could not record this resume: {error}"),
+                None,
+                OpenInterventions::TurnEnded,
+            );
+            if let Err(error) = self.commit(storage, subagent, failed) {
+                tracing::warn!(
+                    session_id = %subagent,
+                    "a resume whose row could not be added was not settled: {error:#}"
+                );
+            }
+            return Err(BrokeredResumeError::Storage(error.to_string()));
+        }
+        Ok(ResumedBrokeredSubagent {
+            turn_id,
+            delegator: delegating,
+        })
     }
 
     /// Stands the row a stretch of the brokered Subagent `child`'s work opens
@@ -721,7 +754,7 @@ impl SessionStoreState {
     /// only a brokered Subagent beneath it (see
     /// [`SessionStoreState::is_brokered_beneath`]), and only while `caller`
     /// itself is held.
-    fn reach_brokered_subagent(
+    pub(super) fn reach_brokered_subagent(
         &self,
         caller: SessionId,
         subagent: SessionId,

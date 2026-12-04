@@ -483,7 +483,8 @@ impl SessionStoreState {
                                 .as_ref()
                                 .map(|selection| selection.provider.clone())
                         }),
-                        queued_delegations: 0,
+                        queued_delegations: own
+                            .map_or(0, |record| record.snapshot.queued_delegations),
                     }
                 },
             )
@@ -833,6 +834,8 @@ pub(super) fn moves_subagent_tree(change: &SessionChange) -> bool {
             | SessionChange::AgentSelectionChanged { .. }
             | SessionChange::WorkspaceChanged { .. }
             | SessionChange::Moved { .. }
+            // How many Delegations wait queued behind a Subagent's work.
+            | SessionChange::QueuedDelegationsChanged { .. }
     )
 }
 
