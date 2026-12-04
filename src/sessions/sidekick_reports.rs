@@ -458,6 +458,7 @@ impl SessionStoreState {
                     asking: session_id,
                     questionnaire_id,
                     origin: None,
+                    subagent_origin: None,
                 },
             );
         }

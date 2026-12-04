@@ -575,17 +575,21 @@ pub struct SubagentQuestionnaire {
     /// working beneath it.
     pub asking: SessionId,
     pub questionnaire_id: QuestionnaireId,
-    /// The Remote the Subagent lives on, by the name the Sidekick's Server
-    /// knows it by, which the Tools that reach it take as `origin`; `None`
-    /// for one of the Sidekick's own Server.
+    /// The Remote the asking Session lives on, by the name the Sidekick's
+    /// Server knows it by, which the Tools that reach it take as `origin`;
+    /// `None` for one of the Sidekick's own Server.
     pub origin: Option<String>,
+    /// The Remote the Sidekick's own Subagent lives on, as `origin` names
+    /// one; `None` for one of the Sidekick's own Server, beneath which the
+    /// asking Session may still live on a Remote.
+    pub subagent_origin: Option<String>,
 }
 
 /// The one text it is delivered as, whichever harness carries it.
 impl fmt::Display for SubagentQuestionnaire {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = one_line(&self.name);
-        let remote = on_the_remote(self.origin.as_deref());
+        let remote = on_the_remote(self.subagent_origin.as_deref());
         formatter.write_str("Subagent report from Shaman: ")?;
         if self.asking == self.subagent {
             write!(
@@ -593,10 +597,17 @@ impl fmt::Display for SubagentQuestionnaire {
                 "the subagent \"{name}\" you delegated to through the broker{remote} asks"
             )?;
         } else {
+            // Where the asking Session lives is named apart where it is not
+            // where the Subagent it works beneath lives.
+            let asking_remote = if self.origin == self.subagent_origin {
+                String::new()
+            } else {
+                on_the_remote(self.origin.as_deref())
+            };
             write!(
                 formatter,
                 "a subagent working beneath the subagent \"{name}\" you delegated to through the \
-                 broker{remote}, in the session {}, asks",
+                 broker{remote}, in the session {}{asking_remote}, asks",
                 self.asking
             )?;
         }
@@ -679,6 +690,7 @@ mod tests {
             asking,
             questionnaire_id,
             origin: Some("workstation".to_owned()),
+            subagent_origin: Some("workstation".to_owned()),
         };
         assert_eq!(
             report.to_string(),
@@ -692,6 +704,31 @@ mod tests {
                  \"{asking}\", \"origin\": \"workstation\" and \"questionnaire_id\": \
                  \"{questionnaire_id}\"."
             )
+        );
+    }
+
+    /// A Questionnaire asked on a Remote beneath a Subagent of the
+    /// Sidekick's own Server names the Remote where the asking Session
+    /// lives, and the Subagent as one of its own Server's.
+    #[test]
+    fn a_questionnaire_on_a_remote_beneath_a_local_subagent_names_the_remote_where_it_waits() {
+        let subagent = SessionId::new();
+        let asking = SessionId::new();
+        let report = SubagentQuestionnaire {
+            subagent,
+            name: "Planner".to_owned(),
+            asking,
+            questionnaire_id: QuestionnaireId::new(),
+            origin: Some("workstation".to_owned()),
+            subagent_origin: None,
+        };
+        let text = report.to_string();
+        assert!(
+            text.contains(&format!(
+                "a subagent working beneath the subagent \"Planner\" you delegated to through \
+                 the broker, in the session {asking} on the remote \"workstation\", asks"
+            )),
+            "{text}"
         );
     }
 

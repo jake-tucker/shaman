@@ -1703,6 +1703,7 @@ impl SessionStoreState {
                 name,
                 asking,
                 questionnaire_id,
+                subagent_origin: (child == subagent).then(|| remote_name.clone()),
                 origin: Some(remote_name),
             },
         );
