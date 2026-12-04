@@ -18,18 +18,20 @@ use serde_json::{Value, json};
 use shaman::protocol::{
     Activity, ActivityStatus, AgentId, AgentIdentity, AgentSelection, CreateSessionRequest,
     ExecutionDirectory, InitialPrompt, ModelId, PromptId, ProviderId, Remote, SessionId,
-    SessionSnapshot,
+    SessionSnapshot, SubagentTreeSnapshot,
 };
 use shaman::provider::{ProviderEvent, Report};
 use shaman::server::ServerTimings;
 use tokio::time::timeout;
 
+use crate::session_integration::subagent_tree::open_tree;
 use crate::support::PROGRESS_DEADLINE;
 use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession, as_subagent};
 
 mod caps;
+mod compatibility;
 mod failures;
 mod follow_ups;
 mod metering;
@@ -224,6 +226,26 @@ async fn read_session(server: &HostedServer, session_id: SessionId) -> SessionSn
     response.json().await.expect("decode the Session")
 }
 
+/// What `ask` answers, asked again every few milliseconds until `holds`
+/// holds of it; failing, saying `what`, where it never does.
+async fn asked_until<T>(
+    what: &str,
+    mut ask: impl AsyncFnMut() -> T,
+    holds: impl Fn(&T) -> bool,
+) -> T {
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let answer = ask().await;
+            if holds(&answer) {
+                return answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"))
+}
+
 /// Reads `session_id` on `server` until `predicate` holds of it.
 async fn read_until(
     server: &HostedServer,
@@ -231,17 +253,28 @@ async fn read_until(
     what: &str,
     predicate: impl Fn(&SessionSnapshot) -> bool,
 ) -> SessionSnapshot {
-    timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let snapshot = read_session(server, session_id).await;
-            if predicate(&snapshot) {
-                return snapshot;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
+    asked_until(
+        what,
+        async || read_session(server, session_id).await,
+        predicate,
+    )
     .await
-    .unwrap_or_else(|_| panic!("{what}"))
+}
+
+/// The parent's tree, opened afresh until `predicate` holds of it.
+async fn tree_until(
+    server: &HostedServer,
+    session_id: SessionId,
+    what: &str,
+    predicate: impl Fn(&SubagentTreeSnapshot) -> bool,
+) -> SubagentTreeSnapshot {
+    let descriptor = server.descriptor();
+    asked_until(
+        what,
+        async || open_tree(&descriptor, session_id).await.0,
+        predicate,
+    )
+    .await
 }
 
 /// The rows `snapshot` holds leading into `subagent`, in Transcript order.

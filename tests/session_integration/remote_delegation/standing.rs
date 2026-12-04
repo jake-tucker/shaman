@@ -5,15 +5,13 @@
 //! is reported, and the Subagent reads as not answering — and all of it
 //! comes back, its Reports with it, once the Remote answers again.
 
-use shaman::protocol::{
-    Approval, ApprovalId, ApprovalSubject, SubagentInterventions, SubagentTreeSnapshot,
-};
+use shaman::protocol::{Approval, ApprovalId, ApprovalSubject, SubagentInterventions};
 use shaman::provider::ProviderWatchId;
 
 use super::*;
-use crate::session_integration::subagent_tree::open_tree;
 
-fn approval() -> Approval {
+/// An Approval to run the project's tests.
+pub(super) fn approval() -> Approval {
     Approval {
         id: ApprovalId::new(),
         subject: ApprovalSubject::Command {
@@ -25,29 +23,8 @@ fn approval() -> Approval {
     }
 }
 
-/// The parent's tree, opened afresh until `predicate` holds of it.
-async fn tree_until(
-    server: &HostedServer,
-    session_id: SessionId,
-    what: &str,
-    predicate: impl Fn(&SubagentTreeSnapshot) -> bool,
-) -> SubagentTreeSnapshot {
-    let descriptor = server.descriptor();
-    timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let (tree, _) = open_tree(&descriptor, session_id).await;
-            if predicate(&tree) {
-                return tree;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"))
-}
-
 /// What waits beneath `snapshot`'s Session on the Remote.
-fn remote_interventions(snapshot: &SessionSnapshot) -> Vec<&SubagentInterventions> {
+pub(super) fn remote_interventions(snapshot: &SessionSnapshot) -> Vec<&SubagentInterventions> {
     snapshot
         .subagent_interventions
         .iter()

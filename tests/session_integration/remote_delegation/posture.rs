@@ -8,12 +8,12 @@ use shaman::protocol::{ApprovalPosture, ClaudePermissionMode, UpdateApprovalPost
 
 use super::*;
 
-fn claude_posture(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
+pub(super) fn claude_posture(permission_mode: ClaudePermissionMode) -> ApprovalPosture {
     ApprovalPosture::Claude { permission_mode }
 }
 
 /// Pins `posture` on `session_id` on `server`, as its Client does.
-async fn pin(server: &HostedServer, session_id: SessionId, posture: ApprovalPosture) {
+pub(super) async fn pin(server: &HostedServer, session_id: SessionId, posture: ApprovalPosture) {
     let response = server
         .ask(
             Method::POST,
@@ -31,7 +31,7 @@ async fn pin(server: &HostedServer, session_id: SessionId, posture: ApprovalPost
 
 /// Reads the remote Subagent `session_id` on the Serving Server until it
 /// acts under `posture`.
-async fn remote_posture_becomes(
+pub(super) async fn remote_posture_becomes(
     paired: &PairedServers,
     session_id: SessionId,
     posture: &ApprovalPosture,
