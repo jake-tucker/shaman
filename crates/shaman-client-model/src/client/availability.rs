@@ -9,7 +9,8 @@
 
 use shaman_protocol::{
     Activity, AgentSelection, ClientKind, FoldPosture, GroupPosture, ModelAvailability,
-    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, SessionStatus, TurnStatus,
+    ModelDescriptor, ModelOptionKind, ModelOptionRole, ModelOptionValue, Outlook, SessionStatus,
+    TurnStatus,
 };
 
 use super::ClientModel;
@@ -278,7 +279,9 @@ impl ClientModel {
     ///
     /// Every listed Semantic Command has an explicit case here; commands whose
     /// reach is [`SemanticReach::Origin`] are also unavailable whenever the
-    /// Outlook's Remote is Unreachable, with the sentence the TUI already says.
+    /// Remote their work travels to is Unreachable — the open Session's for
+    /// what acts on it, the Outlook's otherwise — with the sentence the TUI
+    /// already says.
     pub fn command_availability(
         &self,
         id: SemanticCommandId,
@@ -305,10 +308,13 @@ impl ClientModel {
             _ => {}
         }
 
-        // Any command whose work travels to the Outlook's Server waits while
-        // that Remote is Unreachable.
+        // Any command whose work travels to a Server waits while that Remote
+        // is Unreachable: the open Session's, for what acts on it, and the
+        // Outlook's for the rest.
         if command.reach == SemanticReach::Origin
-            && let Some(refusal) = self.connection.unreachable_refusal(&self.outlook)
+            && let Some(refusal) = self
+                .connection
+                .unreachable_refusal(self.origin_bound_for(id))
         {
             return CommandAvailability::Unavailable(refusal);
         }
@@ -556,7 +562,7 @@ impl ClientModel {
                 CommandAvailability::Available
             }
             SemanticCommandId::RemoteRetry => {
-                if self.connection.is_unreachable(&self.outlook) {
+                if self.remote_retry_origin().is_some() {
                     CommandAvailability::Available
                 } else if let Some(remote) = self.outlook.remote_name() {
                     CommandAvailability::Unavailable(format!("{remote} is already answering"))
@@ -570,6 +576,27 @@ impl ClientModel {
             }
             _ => CommandAvailability::Available,
         }
+    }
+
+    /// The Server `id`'s work travels to: the open Session's, for a command
+    /// that acts on the open Session — which may live on a Server the
+    /// Outlook is not turned toward, as a remote Subagent opened from its
+    /// parent's tree does — and the Outlook's otherwise.
+    pub(crate) fn origin_bound_for(&self, id: SemanticCommandId) -> &Outlook {
+        match self.open.route() {
+            Some(route) if acts_on_open_session(id) => &route.origin,
+            _ => &self.outlook,
+        }
+    }
+
+    /// The Unreachable Remote retrying reaches: the Outlook's, or else the
+    /// open Session's where that lives on another Remote that does not
+    /// answer. `None` where neither is Unreachable.
+    pub fn remote_retry_origin(&self) -> Option<Outlook> {
+        std::iter::once(&self.outlook)
+            .chain(self.open.route().map(|route| &route.origin))
+            .find(|origin| origin.remote_name().is_some() && self.connection.is_unreachable(origin))
+            .cloned()
     }
 
     /// Answers [`CommandAvailability::Available`] when a Session route is open,
@@ -588,6 +615,41 @@ impl ClientModel {
 
 /// Why reasoning effort cannot be cycled for `model` under `current`, or
 /// `None` when an alternate available choice exists.
+/// Whether `id` acts on the open Session, so its work travels to the Server
+/// that Session lives on rather than the Outlook's.
+const fn acts_on_open_session(id: SemanticCommandId) -> bool {
+    matches!(
+        id,
+        SemanticCommandId::ApprovalPostureCycle
+            | SemanticCommandId::ApprovalPostureOpen
+            | SemanticCommandId::ApprovalPostureSelect
+            | SemanticCommandId::ApprovalOpen
+            | SemanticCommandId::ApprovalChoose
+            | SemanticCommandId::ApprovalAccept
+            | SemanticCommandId::ApprovalAcceptForSession
+            | SemanticCommandId::ApprovalDecline
+            | SemanticCommandId::ApprovalDeclineAndInterrupt
+            | SemanticCommandId::QuestionnaireOpen
+            | SemanticCommandId::QuestionnaireSubmit
+            | SemanticCommandId::QuestionnaireDecline
+            | SemanticCommandId::ModelOptions
+            | SemanticCommandId::ModelOptionsApply
+            | SemanticCommandId::ModelOptionReasoningCycle
+            | SemanticCommandId::SessionDelete
+            | SemanticCommandId::SessionSettle
+            | SemanticCommandId::SessionUnsettle
+            | SemanticCommandId::SessionCompact
+            | SemanticCommandId::SessionContext
+            | SemanticCommandId::SessionIconChoose
+            | SemanticCommandId::SessionRename
+            | SemanticCommandId::SessionMove
+            | SemanticCommandId::RenameDerive
+            | SemanticCommandId::RenameSave
+            | SemanticCommandId::IconPickerChoose
+            | SemanticCommandId::SubagentStop
+    )
+}
+
 fn reasoning_effort_unavailable(
     model: Option<&ModelDescriptor>,
     current: Option<&AgentSelection>,

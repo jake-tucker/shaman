@@ -304,11 +304,13 @@ impl Window {
             self.model.say(reason);
             return;
         }
-        let outlook = self.model.outlook().clone();
-        if self.model.is_origin_retrying(&outlook) {
+        let Some(origin) = self.model.remote_retry_origin() else {
+            return;
+        };
+        if self.model.is_origin_retrying(&origin) {
             return;
         }
-        self.retry_unreachable_origin(outlook);
+        self.retry_unreachable_origin(origin);
     }
 
     /// Copies `shaman relay login <relay>` to the system clipboard, as `"Copy login command"` asks.

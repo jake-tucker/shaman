@@ -1298,4 +1298,59 @@ mod tests {
             Some(Reach::Paired(studio()))
         );
     }
+
+    fn studio_stops_answering(model: &mut ClientModel) {
+        let _ = model.apply(ClientEvent::Catalog {
+            origin: studio(),
+            event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(5),
+                unreachable: None,
+            })),
+            moment: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn commands_on_an_open_remote_subagent_wait_on_its_origin_not_the_outlooks() {
+        use crate::client::{AvailabilityContext, CommandAvailability};
+        use crate::commands::SemanticCommandId;
+
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            remote_subagent_snapshot(r, p),
+        );
+        let ctx = AvailabilityContext::for_desktop();
+        assert_eq!(model.remote_retry_origin(), None);
+        studio_stops_answering(&mut model);
+
+        for id in [
+            SemanticCommandId::SubagentStop,
+            SemanticCommandId::SessionContext,
+            SemanticCommandId::ApprovalOpen,
+            SemanticCommandId::ApprovalAccept,
+            SemanticCommandId::QuestionnaireOpen,
+        ] {
+            assert!(
+                matches!(
+                    model.command_availability(id, &ctx),
+                    CommandAvailability::Unavailable(ref reason) if reason.contains("studio")
+                ),
+                "{id:?} waits on studio"
+            );
+        }
+        // What begins on the Outlook's Server, which answers, does not wait.
+        assert_eq!(
+            model.command_availability(SemanticCommandId::SessionNew, &ctx),
+            CommandAvailability::Available
+        );
+        // Retrying reaches the open Session's Remote.
+        assert_eq!(
+            model.command_availability(SemanticCommandId::RemoteRetry, &ctx),
+            CommandAvailability::Available
+        );
+        assert_eq!(model.remote_retry_origin(), Some(studio()));
+    }
 }

@@ -11850,15 +11850,20 @@ impl Application {
             }
             SemanticCommandId::RemoteRetry => Ok(match invocation.subject {
                 SemanticSubject::Origin(outlook) => self.retry_origin(outlook),
-                // Naming no Origin means the one the Outlook is turned toward,
+                // Naming no Origin means the Unreachable one in view: the one
+                // the Outlook is turned toward, or else the open Session's,
                 // which is what a key press and the banner's own affordance
                 // both mean by it.
                 SemanticSubject::View => {
                     if self.refuse_if_unavailable(SemanticCommandId::RemoteRetry) {
                         return Ok(ApplicationTransition::Continue);
                     }
-                    let outlook = self.state.model.outlook().clone();
-                    self.retry_origin(outlook)
+                    let origin = self
+                        .state
+                        .model
+                        .remote_retry_origin()
+                        .unwrap_or_else(|| self.state.model.outlook().clone());
+                    self.retry_origin(origin)
                 }
                 SemanticSubject::ScreenPosition(_)
                 | SemanticSubject::ComposerCursor(_)

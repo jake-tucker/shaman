@@ -1518,8 +1518,9 @@ impl ClientModel {
     }
 
     /// Refuses a Semantic Command offered to `client` whose reach is
-    /// [`crate::commands::SemanticReach::Origin`] when the current Outlook is
-    /// an Unreachable Remote. Commands owned by another Client (such as a
+    /// [`crate::commands::SemanticReach::Origin`] when the Server its work
+    /// travels to — the open Session's for what acts on it, the Outlook's
+    /// otherwise — is an Unreachable Remote. Commands owned by another Client (such as a
     /// TUI-only command asked of the desktop app) are skipped so they keep
     /// their client-ownership sentence instead.
     pub fn refuse_command_if_unreachable(
@@ -1529,7 +1530,8 @@ impl ClientModel {
     ) -> Option<String> {
         let command = crate::commands::descriptor(id);
         if command.offered_to(client) && command.reach == crate::commands::SemanticReach::Origin {
-            self.refuse_outlook_if_unreachable()
+            let origin = self.origin_bound_for(id).clone();
+            self.refuse_origin_if_unreachable(&origin)
         } else {
             None
         }
