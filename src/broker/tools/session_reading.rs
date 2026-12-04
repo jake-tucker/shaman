@@ -64,11 +64,13 @@ it, such as \"4.7\", to read it whole, its output included — given with \
 never the headings, numbers and labels the transcript sets around them — so \
 however small it is, a read shows something and the read after it moves on. \
 Answers with JSON of the shape {\"session_id\", \"origin\", \"title\", \
-\"workspace\", \"parent\", \"status\", \"standing\", \
+\"workspace\", \"parent\", \"remote_parent\", \"status\", \"standing\", \
 \"questionnaires\", \"approvals\", \"subagent_interventions\", \
 \"transcript\", \"before\", \"earlier\"}: \"origin\" is left out for a \
 Session on this server; \"parent\" is the Session a Subagent's Session works \
-beneath, or null; \"status\" is \"active\" while the \
+beneath, or null; \"remote_parent\", given only for a Subagent a Session on \
+another server spawned, whose \"parent\" is null, says which Session that is \
+and where it lives as you reach it; \"status\" is \"active\" while the \
 Session works or owes a Turn to a Prompt, and \"idle\" otherwise; \"standing\" \
 is as list_sessions gives it; \"questionnaires\" lists each Questionnaire \
 waiting on an Answer, with its \"id\", its \"item\" and its \"questions\", \
@@ -329,6 +331,10 @@ struct SessionReadout<'a> {
     transcript: String,
     before: Option<String>,
     earlier: Option<String>,
+    /// Where the Session that spawned it lives, said as a sentence, for a
+    /// Subagent a Session on another server spawned; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_parent: Option<String>,
 }
 
 /// A Questionnaire waiting on an Answer, as a read gives it: its identity,
@@ -466,12 +472,60 @@ fn readout<'a>(
         transcript: reading.transcript,
         before: reading.before.map(|before| before.to_string()),
         earlier: reading.earlier,
+        remote_parent: reading.remote_parent,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Subagent a Session on another server spawned says so, and where
+    /// that Session lives, as the reading put it; any other Session's
+    /// answer says nothing of one.
+    #[test]
+    fn a_read_of_a_peer_owned_subagent_says_which_session_spawned_it() {
+        use crate::protocol::{
+            Session, SessionStandingInputs, SessionSummary, SessionTimestamp, Workspace,
+        };
+        let summary = SessionSummary {
+            checkout_state: None,
+            session: Session::for_tests(Workspace::directory(std::env::temp_dir().join("atlas"))),
+            title: "Survey the seams".to_owned(),
+            title_pending: false,
+            icon: None,
+            settled_at: None,
+            standing_inputs: SessionStandingInputs::default(),
+            total_usage: None,
+            own_cost: None,
+            created_at: SessionTimestamp(0),
+            updated_at: SessionTimestamp(1),
+        };
+        let read = |remote_parent: Option<&str>| {
+            serde_json::to_value(readout(
+                None,
+                &summary,
+                None,
+                SessionReading {
+                    questionnaires: Vec::new(),
+                    approvals: Vec::new(),
+                    subagent_interventions: Vec::new(),
+                    transcript: String::new(),
+                    before: None,
+                    earlier: None,
+                    remote_parent: remote_parent.map(str::to_owned),
+                },
+            ))
+            .expect("a reading always serializes")
+        };
+        let spawned = "A subagent spawned by Session 5 on the Remote `workstation`.";
+        assert_eq!(read(Some(spawned))["remote_parent"], json!(spawned));
+        assert_eq!(read(None).get("remote_parent"), None);
+        assert!(
+            DESCRIPTION.contains("\"remote_parent\""),
+            "the description says what it is"
+        );
+    }
 
     fn arguments(arguments: Value) -> Result<ReadArguments, ToolRefusal> {
         let Value::Object(arguments) = arguments else {
