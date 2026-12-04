@@ -30,6 +30,7 @@ use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession, as_subagent};
 
 mod caps;
+mod failures;
 mod follow_ups;
 mod posture;
 mod questionnaires;
