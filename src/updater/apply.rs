@@ -118,18 +118,51 @@ pub async fn run_from_handoff(handoff_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let _logging = start_log(&handoff);
-    let timings = UpdaterAccess::for_this_build().timings;
-    let outcome = apply_on(&*helper_disk(), &handoff, timings).await;
-    match outcome {
+    match apply_logged(&handoff).await {
         ApplyOutcome::Committed => ExitCode::SUCCESS,
-        ApplyOutcome::NotApplied(reason)
-        | ApplyOutcome::RolledBack(reason)
-        | ApplyOutcome::Unresolved(reason) => {
-            tracing::error!("the update was not applied: {reason}");
+        ApplyOutcome::NotApplied(_) | ApplyOutcome::RolledBack(_) | ApplyOutcome::Unresolved(_) => {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Applies the update `handoff` names as the apply helper does, logging to `<state_dir>/update.log` on the disk the
+/// helper applies on, under this build's timings: for the helper, and for `shaman update` applying in its own process
+/// where no Server runs.
+pub(crate) async fn apply_logged(handoff: &ApplyHandoff) -> ApplyOutcome {
+    let _logging = start_log(handoff);
+    let timings = UpdaterAccess::for_this_build().timings;
+    let outcome = apply_on(&*helper_disk(), handoff, timings).await;
+    if let ApplyOutcome::NotApplied(reason)
+    | ApplyOutcome::RolledBack(reason)
+    | ApplyOutcome::Unresolved(reason) = &outcome
+    {
+        tracing::error!("the update was not applied: {reason}");
+    }
+    outcome
+}
+
+/// The version an apply helper running now applies, where one runs: it holds the apply lock, and its journal names
+/// what it applies, unless it has yet to write it. `Some(None)` where one runs whose target is not yet known.
+pub(crate) fn apply_under_way(updates_dir: &Path) -> Option<Option<String>> {
+    if !updates_dir.is_dir() {
+        return None;
+    }
+    match journal::take_apply_lock(updates_dir, Duration::ZERO) {
+        Ok(Some(_)) | Err(_) => None,
+        Ok(None) => Some(
+            std::fs::read(updates_dir.join(crate::protocol::update::APPLY_JOURNAL_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<ApplyJournal>(&bytes).ok())
+                .map(|journal| journal.target_version),
+        ),
+    }
+}
+
+/// Whether the desktop app of the install of `kind` at `install_path` is running.
+pub(crate) fn desktop_running(kind: InstallKind, install_path: &Path) -> bool {
+    DesktopApp::of(kind, install_path, Platform::this())
+        .is_some_and(|app| !app.running().is_empty())
 }
 
 /// The disk the helper applies on: the OS's, but where the test override names faults for it to meet.

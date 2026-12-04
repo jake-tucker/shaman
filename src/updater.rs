@@ -31,7 +31,9 @@ pub use access::{
 #[cfg(shaman_updater_test_override)]
 pub use access::{FaultMode, TEST_CONFIG_VARIABLE, TestRole, this_test_binary};
 pub use apply::{ApplyOutcome, UPDATE_LOG_FILE, apply, run_from_handoff};
-pub(crate) use apply::{sweep_unfinished_apply, take_apply_failure};
+pub(crate) use apply::{
+    apply_logged, apply_under_way, desktop_running, sweep_unfinished_apply, take_apply_failure,
+};
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
 pub(crate) use install::Platform;
