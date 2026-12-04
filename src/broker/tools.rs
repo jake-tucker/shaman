@@ -1012,7 +1012,17 @@ impl BrokerTools {
                     .stop_brokered_subagent(call.caller.session_id(), subagent)
                     .await
                     .map_err(ToolRefusal)?;
-                Ok(stop_answer(subagent, stop))
+                // What it delegated to Remotes stops with it, there (ADR-0095).
+                let stopped_remotes = self.operations.interrupt_remote_beneath(subagent).await;
+                Ok(stop_answer(
+                    subagent,
+                    match stop {
+                        BrokeredStop::NothingRunning if stopped_remotes => {
+                            BrokeredStop::StoppedDelegatedWork
+                        }
+                        stop => stop,
+                    },
+                ))
             }
             BrokerTool::MoveSession => self.move_session(call).await,
             BrokerTool::ListSessions => {

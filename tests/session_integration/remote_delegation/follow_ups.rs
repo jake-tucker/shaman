@@ -215,3 +215,49 @@ async fn stopping_a_remote_subagent_stops_it_there_and_reports_it_stopped() {
     .await;
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn stopping_a_subagent_here_stops_what_it_delegated_to_a_remote_too() {
+    let mut paired = PairedServers::start("remote-delegation-stop-beneath", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let child = delegating
+        .client
+        .spawn_subagent(json!({
+            "provider": "claude",
+            "model": "haiku",
+            "name": "Planner",
+            "description": "Plan the survey",
+            "prompt": "Plan the survey.",
+        }))
+        .await;
+    let (mut child_provider, mut child_client) =
+        run_spawned_on_broker(&mut paired.peer.provider).await;
+    let directory = paired.serving.workspace().to_owned();
+    let result = child_client
+        .call_tool("spawn_subagent", remote_researcher(&directory))
+        .await;
+    assert_ne!(result["isError"], json!(true), "{result}");
+    let (mut remote_provider, _) = run_spawned(&mut paired.serving.provider).await;
+
+    let (stopped, (), ()) = tokio::join!(
+        answer(
+            &mut delegating.client,
+            "stop_subagent",
+            json!({ "id": child })
+        ),
+        async {
+            timeout(PROGRESS_DEADLINE, child_provider.next_interrupt())
+                .await
+                .expect("the stop reaches the Subagent here")
+                .succeed();
+        },
+        async {
+            timeout(PROGRESS_DEADLINE, remote_provider.next_interrupt())
+                .await
+                .expect("the stop reaches what it delegated on the Remote")
+                .succeed();
+        },
+    );
+    assert_eq!(stopped["stopped"], json!(true), "{stopped}");
+    paired.shutdown().await;
+}
