@@ -275,6 +275,20 @@ jobs:
         # Every failure in one run, rather than only the first.
         run: cargo nextest run --locked --no-fail-fast --target "$TARGET"
 
+      # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
+      # (ADR-0097). Apple silicon runners have one, so they run here: each makes its keys afresh and keeps nothing in
+      # any keychain. A runner without the chip fails at once, saying so, rather than leave them proving nothing.
+      - name: Test the Secure Enclave
+        if: env.RELEASE_TAG == '' && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if ! cargo nextest run --locked --target "$TARGET" --run-ignored only \
+            -E 'package(shaman-macos-enclave) & test(=tests::secure_enclave_is_available)'; then
+            echo "::error::SecureEnclave.isAvailable is false on this runner, so no test of the Secure Enclave can run."
+            exit 1
+          fi
+          cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(secure_enclave)'
+
       - name: Test install.sh on macOS
         if: env.RELEASE_TAG == '' && runner.os == 'macOS'
         run: bash scripts/test-install.sh
@@ -293,6 +307,13 @@ jobs:
         # Shaman's package alone, so the schema the Pairing wire's guard turns on in the shared crates is never built
         # into the binary that ships.
         run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman
+
+      # The macOS binary links only what every Mac it runs on already carries, the Secure Enclave bridge's Swift
+      # runtime and CryptoKit included, so it runs as a bare executable and inside Shaman.app alike, with no
+      # entitlement or provisioning profile (ADR-0097). Checked before signing, so no release ships one that doesn't.
+      - name: Check the macOS binary's linkage
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.build.outcome == 'success' }}
+        run: scripts/check-macos-linkage.sh "target/$TARGET/$BUILD_PROFILE/shaman"
 
       # A release's macOS binary is signed with the maintainer's Developer ID and notarized, so the login keychain
       # trusts every Shaman release by its publisher rather than by one binary's hash, and an upgrade never asks

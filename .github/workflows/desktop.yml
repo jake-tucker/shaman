@@ -40,6 +40,7 @@ on:
       - crates/shaman-client-model/**
       - crates/shaman-client-runtime/**
       - crates/shaman-icons/**
+      - crates/shaman-macos-enclave/**
       - crates/shaman-managed-client/**
       - crates/shaman-pairing/**
       - crates/shaman-private-files/**
