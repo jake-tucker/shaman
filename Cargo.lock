@@ -5944,6 +5944,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shaman-release-manifest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "shaman-text"
 version = "0.1.0"
 dependencies = [

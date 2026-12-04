@@ -47,6 +47,8 @@ on:
       - crates/shaman-protocol/**
       - crates/shaman-relay-address/**
       - crates/shaman-relay-protocol/**
+      # The signed release manifest, which names the desktop archives each release carries for its updater.
+      - crates/shaman-release-manifest/**
       - crates/shaman-text/**
       # The root package, which the Server-backed tests run a Server of: what it is built from.
       - src/**
