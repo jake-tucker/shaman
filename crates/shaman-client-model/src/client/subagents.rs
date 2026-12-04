@@ -104,10 +104,24 @@ impl ClientModel {
         Some(open.clone())
     }
 
-    /// The Session that directly spawned the open Subagent's Session, or
-    /// `None` when the open Session is not a Subagent's.
+    /// The Session that directly spawned the open Subagent's Session, on
+    /// whichever Server it lives: where the followed tree holds the open
+    /// Session, the spawner its entry names there — so stepping back walks
+    /// across Servers, from a Subagent spawned on a Remote to the remote
+    /// Subagent that spawned it, and from that to its parent here — and
+    /// otherwise the parent its own Session names on its own Server. `None`
+    /// when the open Session is not a Subagent's, and for a peer-owned
+    /// remote Subagent opened apart from its parent's tree, whose spawner
+    /// this Client does not reach through it.
     pub fn open_subagent_parent(&self) -> Option<SessionReference> {
         let open = self.open.reference()?;
+        if let Some(parent) = self
+            .subagent_tree
+            .tree_for(open)
+            .and_then(|tree| tree.parent_reference_of(open))
+        {
+            return Some(parent);
+        }
         let parent_id = self.open.snapshot()?.session.parent?;
         Some(SessionReference::new(open.origin.clone(), parent_id))
     }
@@ -135,10 +149,9 @@ impl ClientModel {
                 return trail;
             }
         }
-        let Some(parent_id) = snapshot.session.parent else {
+        let Some(parent_ref) = self.open_subagent_parent() else {
             return Vec::new();
         };
-        let parent_ref = SessionReference::new(open.origin.clone(), parent_id);
         let title = self
             .sidebar
             .listed_session(&parent_ref)
@@ -156,8 +169,10 @@ impl ClientModel {
     pub fn subagent_bar(&self) -> Option<SubagentBarReading> {
         let open = self.open.reference()?;
         let snapshot = self.open.snapshot()?;
-        let parent_id = snapshot.session.parent?;
-        let parent = SessionReference::new(open.origin.clone(), parent_id);
+        if !snapshot.session.is_subagent() {
+            return None;
+        }
+        let parent = self.open_subagent_parent()?;
         let entry = self
             .subagent_tree
             .tree_for(open)
@@ -836,5 +851,175 @@ mod tests {
             tree.entry_reach(workshop).not_paired().as_deref(),
             Some("Not paired with workshop")
         );
+    }
+
+    fn studio() -> Outlook {
+        Outlook::Remote("studio".to_owned())
+    }
+
+    /// The Session of a remote brokered Subagent `session_id` on studio,
+    /// spawned by `parent` on the Server paired with studio.
+    fn remote_subagent_snapshot(session_id: SessionId, parent: SessionId) -> SessionSnapshot {
+        let mut snapshot = blank_snapshot(session_id, "Remote work");
+        snapshot.session.remote_parent = Some(shaman_protocol::RemoteParent {
+            peer_fingerprint: "laptop-fp".to_owned(),
+            peer_name: "laptop".to_owned(),
+            parent_session_id: parent,
+            root_session_id: parent,
+            delegator_name: None,
+            ancestor_depth: 1,
+            origin_max_depth: 4,
+            origin_max_concurrent: 10,
+        });
+        snapshot
+    }
+
+    /// `P` open on Local, its tree holding `R`, a remote brokered Subagent
+    /// on studio, and `C`, which `R` spawned there.
+    fn local_tree_with_remote_subagents() -> (ClientModel, SessionId, SessionId, SessionId) {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        let (p, r, c) = (SessionId::new(), SessionId::new(), SessionId::new());
+        open_tree(
+            &mut model,
+            SessionReference::new(Outlook::Local, p),
+            vec![
+                remote_entry(entry(r, p), "studio", "studio-fp", None),
+                remote_entry(entry(c, r), "studio", "studio-fp", Some("studio")),
+            ],
+        );
+        (model, p, r, c)
+    }
+
+    fn open_attached(model: &mut ClientModel, target: SessionReference, snapshot: SessionSnapshot) {
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            target,
+            Instant::now(),
+        )));
+        let _ = model.apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(snapshot),
+            moment: Instant::now(),
+        });
+    }
+
+    #[test]
+    fn opening_a_remote_subagent_from_its_parents_tree_keeps_the_outlook_on_the_trees_origin() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let parent = SessionReference::new(Outlook::Local, p);
+        let remote = SessionReference::new(studio(), r);
+
+        open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
+
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(model.open().reference(), Some(&remote));
+        assert_eq!(
+            model.session_header().and_then(|header| header.remote),
+            Some("studio".to_owned())
+        );
+        assert_eq!(model.subagent_tree_request(), Some(parent.clone()));
+        assert_eq!(model.sidebar_highlight(), Some(parent.clone()));
+        assert!(model.is_subagent_session());
+        assert_eq!(model.open_subagent_parent(), Some(parent.clone()));
+        let bar = model.subagent_bar().expect("a Subagent's bar stands");
+        assert_eq!(bar.parent, parent);
+        assert!(bar.can_stop, "a paired, working brokered Subagent stops");
+        assert_eq!(
+            model
+                .band_trail()
+                .into_iter()
+                .map(|crumb| crumb.reference)
+                .collect::<Vec<_>>(),
+            vec![parent]
+        );
+
+        // Reachability is the open Session's Origin's, not the Outlook's.
+        let _ = model.apply(ClientEvent::Catalog {
+            origin: studio(),
+            event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(5),
+                unreachable: None,
+            })),
+            moment: Instant::now(),
+        });
+        assert!(model.open_session_is_unreachable());
+        assert!(!model.outlook_is_unreachable());
+        let bar = model.subagent_bar().expect("a Subagent's bar stands");
+        assert!(!bar.can_stop && bar.stop_disabled);
+    }
+
+    #[test]
+    fn stepping_back_walks_the_followed_tree_across_servers() {
+        let (mut model, p, r, c) = local_tree_with_remote_subagents();
+        let mut child = blank_snapshot(c, "Remote child");
+        child.session.parent = Some(r);
+        open_attached(&mut model, SessionReference::new(studio(), c), child);
+        assert_eq!(
+            model.open_subagent_parent(),
+            Some(SessionReference::new(studio(), r))
+        );
+        assert_eq!(
+            model.subagent_tree_request(),
+            Some(SessionReference::new(Outlook::Local, p))
+        );
+
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            remote_subagent_snapshot(r, p),
+        );
+        assert_eq!(
+            model.open_subagent_parent(),
+            Some(SessionReference::new(Outlook::Local, p))
+        );
+        assert_eq!(model.outlook(), &Outlook::Local);
+    }
+
+    #[test]
+    fn without_a_tree_in_hand_a_subagents_parent_is_the_one_its_session_names() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        let (p, child) = (SessionId::new(), SessionId::new());
+        let mut snapshot = blank_snapshot(child, "Local child");
+        snapshot.session.parent = Some(p);
+        open_attached(
+            &mut model,
+            SessionReference::new(Outlook::Local, child),
+            snapshot,
+        );
+        assert_eq!(
+            model.open_subagent_parent(),
+            Some(SessionReference::new(Outlook::Local, p))
+        );
+
+        // A peer-owned Subagent opened directly has no parent this Client
+        // reaches, so it stands with no way back.
+        let r = SessionId::new();
+        open_attached(
+            &mut model,
+            SessionReference::new(Outlook::Local, r),
+            remote_subagent_snapshot(r, p),
+        );
+        assert!(model.is_subagent_session());
+        assert_eq!(model.open_subagent_parent(), None);
+    }
+
+    #[test]
+    fn a_remote_subagent_deleted_on_its_server_ends_while_the_outlook_stays() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let remote = SessionReference::new(studio(), r);
+        open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
+
+        let applied = model
+            .apply(ClientEvent::Catalog {
+                origin: studio(),
+                event: Box::new(ManagedEvent::SessionDeleted(
+                    shaman_protocol::SessionDeleted { session_id: r },
+                )),
+                moment: Instant::now(),
+            })
+            .unwrap();
+
+        assert_eq!(applied.ended, Some(remote));
+        assert_eq!(model.outlook(), &Outlook::Local);
     }
 }

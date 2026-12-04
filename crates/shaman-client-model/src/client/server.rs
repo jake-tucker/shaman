@@ -267,7 +267,7 @@ impl ClientModel {
             };
         }
         if origin != &self.outlook {
-            return Applied {
+            let mut applied = Applied {
                 transition: remote_retry_transition.unwrap_or(ClientTransition::Continue),
                 reattach,
                 resubscribe,
@@ -275,6 +275,18 @@ impl ClientModel {
                 notifications,
                 ..Applied::default()
             };
+            // The open Session may live on a Server the Outlook is not turned
+            // toward, as a remote Subagent opened from its parent's tree does:
+            // its deletion there ends it all the same.
+            if let ManagedEvent::SessionDeleted(deleted) = event
+                && self
+                    .open
+                    .reference()
+                    .is_some_and(|open| open.origin == *origin)
+            {
+                applied.take_ending(self.session_missing(deleted.session_id));
+            }
+            return applied;
         }
         let mut applied = self.take_news(origin, event);
         if applied.transition == ClientTransition::Continue
