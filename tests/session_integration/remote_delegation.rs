@@ -33,6 +33,7 @@ mod caps;
 mod follow_ups;
 mod posture;
 mod spawning;
+mod standing;
 mod tree;
 
 /// The timings every Server below runs by: its streams' keep-alive, its
