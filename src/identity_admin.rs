@@ -318,10 +318,13 @@ impl IdentityAdmin {
 
     /// How the identity stands now: asking the hardware whether it could
     /// keep a key only where `probe` says, and nothing else of any store.
+    /// What the hardware answered is told to the Server's Clients at once.
     pub(crate) async fn status(&self, probe: bool) -> Result<IdentityStatus> {
         let inner = &self.0;
         let asked = if probe {
-            Some(self.probe().await)
+            let asked = self.probe().await;
+            self.refresh();
+            Some(asked)
         } else {
             None
         };
@@ -1222,6 +1225,31 @@ mod tests {
             Some(HardwareProbeOutcome::Available)
         );
         assert_eq!(fixture.hardware.calls().probes, probes + 1);
+    }
+
+    /// Asking how the identity stands, with the hardware asked too, tells
+    /// the Server's Clients what it answered at once, not at the next
+    /// change of anything else.
+    #[tokio::test]
+    async fn asking_the_hardware_tells_the_servers_clients_at_once() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let admin = fixture.admin(true, true);
+        assert!(matches!(
+            admin.standing().borrow().backing,
+            protocol::IdentityBacking::Software {
+                hardware_available: false,
+                ..
+            }
+        ));
+        admin.status(true).await.unwrap();
+        assert!(matches!(
+            admin.standing().borrow().backing,
+            protocol::IdentityBacking::Software {
+                hardware_available: true,
+                ..
+            }
+        ));
     }
 
     /// Where `SHAMAN_IDENTITY_STORE` chooses software on a build as it
