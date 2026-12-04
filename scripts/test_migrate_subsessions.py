@@ -1267,6 +1267,20 @@ class RunningServerPreflight(Workspace):
         for store in stores:
             self.assertEqual(self.backups(store.path.parent), [])
 
+    def test_all_channels_refuses_every_channel_when_a_live_process_runs_any(self):
+        stores = [self.pending_store(name) for name in ("release", "dev", "zeta")]
+        dumps = [store.dump() for store in stores]
+        config = self.write_config(HIDING_CONFIG)
+        self.write_runtime(os.getpid(), "dev")
+
+        err = self.assert_refused("--all-channels")
+
+        self.assertIn(str(os.getpid()), err)
+        self.assertEqual([store.dump() for store in stores], dumps)
+        self.assertEqual(config.read_bytes().decode("utf-8"), HIDING_CONFIG)
+        for store in stores:
+            self.assertEqual(self.backups(store.path.parent), [])
+
     def test_a_database_in_a_channels_data_directory_is_guarded_by_that_channel(self):
         store = self.pending_store("dev")
         self.hold_lock("dev")
