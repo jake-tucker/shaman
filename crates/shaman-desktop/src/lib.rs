@@ -77,6 +77,8 @@ mod testing;
 mod theme;
 mod transcript;
 mod unreachable;
+#[cfg(any(debug_assertions, test))]
+mod update_prototype;
 mod whole_window;
 mod window;
 

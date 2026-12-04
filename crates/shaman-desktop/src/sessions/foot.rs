@@ -23,6 +23,24 @@ pub(crate) fn window_title(channel: &Channel) -> String {
 /// The foot: a strip across the Sidebar's bottom, holding the settings gear at its left and the Channel's tag at its
 /// right where there is one to name.
 pub(super) fn view(window: &Window, kit: &Kit) -> El {
+    let gear = crate::settings::gear_button(window, kit);
+    #[cfg(any(debug_assertions, test))]
+    let gear = if crate::update_prototype::sidebar_gear_badge(window) {
+        rune::el().child(gear).child(
+            rune::el()
+                .key("proto-b-gear-badge")
+                .absolute(17.0, 3.0)
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(crate::theme::role(
+                    kit,
+                    shaman_client_model::status::StatusRole::Info,
+                ))
+                .a11y_hidden(),
+        )
+    } else {
+        gear
+    };
     let strip = row()
         .key("sidebar-foot")
         .w_full()
@@ -31,7 +49,7 @@ pub(super) fn view(window: &Window, kit: &Kit) -> El {
         .gap(2.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], kit.c.border_base)
-        .child(crate::settings::gear_button(window, kit))
+        .child(gear)
         .child(crate::metrics::sidebar_button(window, kit));
     if window.channel.is_release() {
         return strip;

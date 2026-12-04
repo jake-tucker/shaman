@@ -342,6 +342,12 @@ impl SettingsView {
         self.errors.clear();
     }
 
+    /// Closes the settings sheet in a debug scene without needing a `Tx`.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn pose_close(&mut self) {
+        self.close();
+    }
+
     /// Opens the settings sheet on its Providers tab for a debug scene, as though `inventory` had been read.
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn pose_providers(
@@ -913,8 +919,14 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .child(header);
-    let panel = match window.settings.tab {
-        SettingsTab::General => {
+    #[cfg(any(debug_assertions, test))]
+    let proto_updates_selected = crate::update_prototype::settings_updates_tab_selected(window);
+    #[cfg(not(any(debug_assertions, test)))]
+    let proto_updates_selected = false;
+
+    let panel = if proto_updates_selected {
+        #[cfg(any(debug_assertions, test))]
+        {
             let stacked = sheet_width < STACK_THRESHOLD;
             panel
                 .max_h(available_height.min(SHEET_MAX_HEIGHT))
@@ -928,38 +940,62 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(general_rows(window, stacked, kit)),
-                )
-                .child(
-                    row()
-                        .key(SETTINGS_FOOT_KEY)
-                        .w_full()
-                        .px(20.0)
-                        .py(12.0)
-                        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
-                        .child(
-                            text(FOOT_NOTE)
-                                .key(SETTINGS_FOOT_NOTE_KEY)
-                                .font(kit.ty.small)
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
+                        .children(crate::update_prototype::settings_updates_tab_body(
+                            window, stacked, kit,
+                        )),
                 )
         }
-        SettingsTab::Providers => {
-            // A fixed height, so the body between the fixed header and footer bounds its own scroll viewports.
-            let sheet_height = available_height.min(providers::SHEET_HEIGHT);
-            let geometry = providers::Geometry {
-                body_height: (sheet_height - HEADER_HEIGHT - FOOTER_HEIGHT - 2.0).max(0.0),
-                narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
-            };
-            let panel = panel
-                .h(sheet_height)
-                .child(providers::body(window, kit, geometry));
-            if in_subview {
+        #[cfg(not(any(debug_assertions, test)))]
+        panel
+    } else {
+        match window.settings.tab {
+            SettingsTab::General => {
+                let stacked = sheet_width < STACK_THRESHOLD;
                 panel
-            } else {
-                panel.child(providers::footer(window, kit, FOOT_NOTE))
+                    .max_h(available_height.min(SHEET_MAX_HEIGHT))
+                    .shrink()
+                    .child(
+                        col()
+                            .key(SETTINGS_LIST_KEY)
+                            .w_full()
+                            .shrink()
+                            .min_h(0.0)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(general_rows(window, stacked, kit)),
+                    )
+                    .child(
+                        row()
+                            .key(SETTINGS_FOOT_KEY)
+                            .w_full()
+                            .px(20.0)
+                            .py(12.0)
+                            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                            .child(
+                                text(FOOT_NOTE)
+                                    .key(SETTINGS_FOOT_NOTE_KEY)
+                                    .font(kit.ty.small)
+                                    .color(c.text_muted)
+                                    .wrap(),
+                            ),
+                    )
+            }
+            SettingsTab::Providers => {
+                // A fixed height, so the body between the fixed header and footer bounds its own scroll viewports.
+                let sheet_height = available_height.min(providers::SHEET_HEIGHT);
+                let geometry = providers::Geometry {
+                    body_height: (sheet_height - HEADER_HEIGHT - FOOTER_HEIGHT - 2.0).max(0.0),
+                    narrow: sheet_width < providers::TWO_COLUMN_FLOOR,
+                };
+                let panel = panel
+                    .h(sheet_height)
+                    .child(providers::body(window, kit, geometry));
+                if in_subview {
+                    panel
+                } else {
+                    panel.child(providers::footer(window, kit, FOOT_NOTE))
+                }
             }
         }
     };
@@ -1038,14 +1074,37 @@ fn tab_switcher(window: &Window, kit: &Kit) -> El {
         ..kit.ty.ui_medium
     };
     let active = window.settings.tab;
+    #[cfg(any(debug_assertions, test))]
+    let has_proto_updates_tab = crate::update_prototype::uses_dedicated_settings_tab(window);
+    #[cfg(not(any(debug_assertions, test)))]
+    let has_proto_updates_tab = false;
+    #[cfg(any(debug_assertions, test))]
+    let proto_updates_on = crate::update_prototype::settings_updates_tab_selected(window);
+    #[cfg(not(any(debug_assertions, test)))]
+    let proto_updates_on = false;
+
+    let tab_count = if has_proto_updates_tab {
+        SettingsTab::ALL.len() + 1
+    } else {
+        SettingsTab::ALL.len()
+    };
+    let active_idx = if proto_updates_on {
+        SettingsTab::ALL.len()
+    } else {
+        active.index()
+    };
     let mut track = row()
         .key(SETTINGS_TABS_KEY)
         .role("tablist")
         .label("Settings")
         .focus_group()
         .on_key(tabs_key)
-        .equal_columns(SettingsTab::ALL.len())
-        .w(TABS_WIDTH)
+        .equal_columns(tab_count)
+        .w(if has_proto_updates_tab {
+            300.0
+        } else {
+            TABS_WIDTH
+        })
         .h(m.height)
         .center_y()
         .radius(m.radius)
@@ -1055,7 +1114,7 @@ fn tab_switcher(window: &Window, kit: &Kit) -> El {
         .border(1.0, c.border_base)
         .child(
             el().key("settings-tab-indicator")
-                .grid_cell(active.index())
+                .grid_cell(active_idx)
                 .h(inner_h)
                 .radius(inner_r)
                 .fill(c.layer_02)
@@ -1063,12 +1122,12 @@ fn tab_switcher(window: &Window, kit: &Kit) -> El {
                 .token_motion(kit.motion.control),
         );
     for tab in SettingsTab::ALL {
-        let on = tab == active;
+        let on = !proto_updates_on && tab == active;
         let segment = row()
             .key(tab_key(tab))
             .role("tab")
             .label(tab.label())
-            .position_in_set(tab.index() + 1, SettingsTab::ALL.len())
+            .position_in_set(tab.index() + 1, tab_count)
             .focusable(true)
             .focus_selected(on)
             .grid_cell(tab.index())
@@ -1079,6 +1138,8 @@ fn tab_switcher(window: &Window, kit: &Kit) -> El {
             .radius(inner_r)
             .cursor(Cursor::Pointer)
             .on_press_tx(move |window: &mut Window, tx: &mut Tx| {
+                #[cfg(any(debug_assertions, test))]
+                window.proto_update_clear_settings_updates_tab();
                 window.show_settings_tab(tab, tx);
             })
             .child(
@@ -1087,6 +1148,35 @@ fn tab_switcher(window: &Window, kit: &Kit) -> El {
                     .color(if on { c.text_base } else { c.text_muted }),
             );
         track = track.child(if on {
+            segment
+        } else {
+            kit.interactive(segment)
+        });
+    }
+    #[cfg(any(debug_assertions, test))]
+    if has_proto_updates_tab {
+        let idx = SettingsTab::ALL.len();
+        let segment = row()
+            .key("settings-tab-proto-updates")
+            .role("tab")
+            .label("Updates")
+            .position_in_set(idx + 1, tab_count)
+            .focusable(true)
+            .focus_selected(proto_updates_on)
+            .grid_cell(idx)
+            .grow(1.0)
+            .h(inner_h)
+            .px(10.0)
+            .center()
+            .radius(inner_r)
+            .cursor(Cursor::Pointer)
+            .on_press(Window::proto_update_select_settings_updates_tab)
+            .child(text("Updates").font(font).color(if proto_updates_on {
+                c.text_base
+            } else {
+                c.text_muted
+            }));
+        track = track.child(if proto_updates_on {
             segment
         } else {
             kit.interactive(segment)
@@ -1130,6 +1220,11 @@ fn general_rows(window: &Window, stacked: bool, kit: &Kit) -> El {
         .gap(2.0)
         .on_key(list_key);
 
+    #[cfg(any(debug_assertions, test))]
+    if let Some(top) = crate::update_prototype::settings_general_top(window, stacked, kit) {
+        rows_col = rows_col.child(top);
+    }
+
     for (group_idx, (group, entries)) in groups.into_iter().enumerate() {
         let heading = text(group_heading(group))
             .key(group_key(group))
@@ -1152,6 +1247,10 @@ fn general_rows(window: &Window, stacked: bool, kit: &Kit) -> El {
                 kit,
             ));
         }
+    }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(bottom) = crate::update_prototype::settings_general_bottom(window, stacked, kit) {
+        rows_col = rows_col.child(bottom);
     }
     rows_col
 }

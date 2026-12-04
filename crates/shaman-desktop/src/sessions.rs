@@ -331,6 +331,16 @@ pub(crate) fn view(window: &Window, kit: &Kit, layer: &mut Vec<El>) -> El {
         })
         .child(head::view(window, kit, layer))
         .child(menu::rows(window, scrolled, kit, layer))
+        .children({
+            #[cfg(any(debug_assertions, test))]
+            {
+                crate::update_prototype::sidebar_card_view(window, kit)
+            }
+            #[cfg(not(any(debug_assertions, test)))]
+            {
+                None::<El>
+            }
+        })
         .child(foot::view(window, kit))
         .children(shows_live_work.then(live_work_begun))
 }

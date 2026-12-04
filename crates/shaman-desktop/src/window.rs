@@ -60,6 +60,9 @@ pub(crate) struct Window {
     /// Debug/test scene override forcing the Model Picker's narrow single-column layout at default snapshot size.
     #[cfg(any(debug_assertions, test))]
     pub(crate) narrow_picker_preview: bool,
+    /// Throwaway desktop update UX prototype state (active only in `--scene prototype-update*`).
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) update_prototype: Option<crate::update_prototype::UpdatePrototype>,
     /// The platform whose window the view lays out.
     pub(crate) platform: Platform,
     /// The Sidebar and the Aside: both widths, which of them show, and which the window closed for want of room.
@@ -241,6 +244,8 @@ impl Window {
             layout_width: opening.size.width,
             #[cfg(any(debug_assertions, test))]
             narrow_picker_preview: false,
+            #[cfg(any(debug_assertions, test))]
+            update_prototype: None,
             platform: opening.platform,
             panes: opening.panes,
             opened_pinned: opening.pinned,
@@ -512,6 +517,10 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
     let counted = transcript::poll(window, tx);
     let pictures = window.poll_pictures(clock, tx);
     let diffs = window.sync_diffs();
+    #[cfg(any(debug_assertions, test))]
+    let proto_update = crate::update_prototype::poll(window, clock, tx);
+    #[cfg(not(any(debug_assertions, test)))]
+    let proto_update = false;
     let focus = sync_focus(window, tx);
     window.speak_announcements(tx);
     crate::menu_bar::sync(window);
@@ -524,6 +533,7 @@ fn poll(window: &mut Window, clock: f64, tx: &mut Tx) -> bool {
         || counted
         || pictures
         || diffs
+        || proto_update
         || focus
 }
 
@@ -722,6 +732,8 @@ pub(crate) fn view(window: &Window, cx: &mut Cx<Window>) -> El {
             crate::pictures::viewer::view(window, kit, cx.is_reduced_motion(), &mut layer);
             restart::view(window, kit, &mut layer);
             reconnect::view(window, kit, &mut layer);
+            #[cfg(any(debug_assertions, test))]
+            crate::update_prototype::overlay_views(window, kit, &mut layer);
             rune_kit::root(root.child(panes), layer)
         }
     }
@@ -787,7 +799,17 @@ fn panes(
         .on_drop_files(|window: &mut Window, files, _| {
             window.handle_dropped_files(files);
         })
-        .child(notice_strip::view(window, kit))
+        .child({
+            #[cfg(any(debug_assertions, test))]
+            {
+                crate::update_prototype::notice_strip_view(window, kit)
+                    .unwrap_or_else(|| notice_strip::view(window, kit))
+            }
+            #[cfg(not(any(debug_assertions, test)))]
+            {
+                notice_strip::view(window, kit)
+            }
+        })
         .child(
             row()
                 .w_full()

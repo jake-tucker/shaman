@@ -83,6 +83,10 @@ pub(crate) fn view(window: &Window, kit: &Kit, controls: Controls) -> Toolbar {
     {
         toolbar = toolbar.trailing(pill);
     }
+    #[cfg(any(debug_assertions, test))]
+    if let Some(pill) = crate::update_prototype::band_pill_view(window, kit) {
+        toolbar = toolbar.trailing(pill);
+    }
     toolbar
         .trailing(crate::palette::band_button(window, kit))
         .trailing(toggle)

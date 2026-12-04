@@ -226,6 +226,10 @@ impl Window {
             }
             return true;
         }
+        #[cfg(any(debug_assertions, test))]
+        if crate::update_prototype::handle_key(self, ev, tx) {
+            return true;
+        }
         if self.handle_metrics_key(ev, tx) {
             return true;
         }

@@ -1592,7 +1592,84 @@ pub(crate) const SCENES: &[Scene] = &[
     ("metrics-error", |w| {
         pose_metrics(w, MetricsPose::Error);
     }),
+    // PROTOTYPE (throwaway, #955): desktop update surfacing, review/apply flow & Settings (variants A, B, C).
+    ("prototype-update", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::A);
+    }),
+    ("prototype-update-a", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::A);
+    }),
+    ("prototype-update-a-dialog", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::A);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::Review;
+            p.remote_outlook = true;
+        }
+        w.proto_update_toggle_outlook();
+        w.proto_update_toggle_outlook();
+    }),
+    ("prototype-update-b", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::B);
+    }),
+    ("prototype-update-b-sheet", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::B);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::Review;
+        }
+    }),
+    ("prototype-update-c", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::C);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::Review;
+        }
+    }),
+    ("prototype-update-c-sheet", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::C);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::FullNotes;
+        }
+    }),
+    ("prototype-update-c-confirm", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::C);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::ConfirmApply;
+            p.remote_outlook = false;
+        }
+        w.proto_update_toggle_outlook();
+    }),
+    ("prototype-update-applying", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::B);
+        w.proto_update_set_preset(crate::update_prototype::StatePreset::Applying);
+    }),
+    ("prototype-update-manual", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::A);
+        w.proto_update_set_preset(crate::update_prototype::StatePreset::Manual);
+        if let Some(p) = w.update_prototype.as_mut() {
+            p.surface = crate::update_prototype::OpenSurface::Review;
+        }
+    }),
+    ("prototype-update-settings-a", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::A);
+        w.proto_update_open_settings();
+    }),
+    ("prototype-update-settings-b", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::B);
+        w.proto_update_open_settings();
+    }),
+    ("prototype-update-settings-c", |w| {
+        pose_update_prototype(w, crate::update_prototype::PrototypeVariant::C);
+        w.proto_update_open_settings();
+    }),
 ];
+
+fn pose_update_prototype(w: &mut Window, variant: crate::update_prototype::PrototypeVariant) {
+    attached(w, Platform::current());
+    let open = listed(w);
+    let mut snapshot = fixtures::snapshot(&open, TITLES[0]);
+    fixtures::conversation(&mut snapshot, 3);
+    fixtures::open(w, snapshot);
+    w.update_prototype = Some(crate::update_prototype::UpdatePrototype::initial(variant));
+}
 
 #[derive(Clone, Copy)]
 enum MetricsPose {
