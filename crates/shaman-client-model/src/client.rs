@@ -221,6 +221,35 @@ pub struct ClientModel {
 /// loading, as each Client says it.
 pub const OPENING_LOADING_DELAY: Duration = Duration::from_millis(300);
 
+/// The Sessions the open Session steps back to should its Remote's Pairing
+/// end, nearest first, read while the Pairings reaching them stood.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WayBack(Vec<crate::entrance::SteppedBack>);
+
+impl WayBack {
+    /// The way back with every Session on a Remote `ended` names left out.
+    fn avoiding<'a>(&self, ended: impl IntoIterator<Item = &'a str>) -> Self {
+        let ended: Vec<&str> = ended.into_iter().collect();
+        Self(
+            self.0
+                .iter()
+                .filter(|back| {
+                    back.to
+                        .origin
+                        .remote_name()
+                        .is_none_or(|name| !ended.contains(&name))
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The nearest Session to step back to.
+    fn nearest(self) -> Option<crate::entrance::SteppedBack> {
+        self.0.into_iter().next()
+    }
+}
+
 impl ClientModel {
     /// The model of a Client turned toward its own Server and standing in
     /// `current_workspace`, which has heard nothing from it yet.
@@ -828,59 +857,26 @@ impl ClientModel {
         remotes: Vec<shaman_protocol::Remote>,
         now: Instant,
     ) -> crate::entrance::Applied {
-        let step_back = self.step_back_target();
-        let mut changed = self.remotes.hear(remotes);
-        self.share_pairings();
+        let (mut changed, way_back) = self.change_remotes(|known| known.hear(remotes));
         let mut applied = crate::entrance::Applied::default();
-        // The open Session lives on a Remote whose Pairing ended while the
-        // Outlook faces another Server, as a remote Subagent opened from its
-        // parent's tree does: the reader steps back, the Outlook staying put.
-        if let Some(Outlook::Remote(open_on)) = self.open.route().map(|route| route.origin.clone())
-            && Outlook::Remote(open_on.clone()) != self.outlook
-        {
-            let reason = if changed.removed.contains(&open_on) {
-                Some(RemoteLeftReason::RemovedFromThisMachine)
-            } else {
-                changed
-                    .status_failed
-                    .iter()
-                    .find(|(failed, _)| *failed == open_on)
-                    .and_then(|(_, status)| RemoteLeftReason::from_terminal_status(*status))
+        let ended = changed.ended();
+        let way_back = way_back.avoiding(ended.iter().map(|(name, _)| name.as_str()));
+        for (name, reason) in ended {
+            let message = match reason {
+                RemoteLeftReason::RemovedFromThisMachine => removed_from_this_machine(&name),
+                _ => reason.notice_text(&name),
             };
-            if let Some(reason) = reason {
-                let origin = Outlook::Remote(open_on.clone());
-                self.step_back_from_remote(&origin, &open_on, reason, step_back, now, &mut applied);
-            }
-        }
-        if let Outlook::Remote(current) = self.outlook.clone() {
-            if changed.removed.iter().any(|removed| removed == &current) {
-                let origin = Outlook::Remote(current.clone());
-                let message = removed_from_this_machine(&current);
-                changed.outlook_removed = Some(OutlookRemoved {
-                    name: current.clone(),
-                    message: message.clone(),
-                });
-                self.leave_remote_to_local(
-                    &origin,
-                    &current,
-                    RemoteLeftReason::RemovedFromThisMachine,
-                    message,
-                    &mut applied,
-                );
-            } else if let Some((_, status)) = changed
-                .status_failed
-                .iter()
-                .find(|(failed, _)| failed == &current)
-                .cloned()
-                && let Some(reason) = RemoteLeftReason::from_terminal_status(status)
-            {
-                let origin = Outlook::Remote(current.clone());
-                let message = reason.notice_text(&current);
-                changed.outlook_removed = Some(OutlookRemoved {
-                    name: current.clone(),
-                    message: message.clone(),
-                });
-                self.leave_remote_to_local(&origin, &current, reason, message, &mut applied);
+            let origin = Outlook::Remote(name.clone());
+            if self.origin_ended(
+                &origin,
+                &name,
+                reason,
+                message.clone(),
+                &way_back,
+                now,
+                &mut applied,
+            ) {
+                changed.outlook_removed = Some(OutlookRemoved { name, message });
             }
         }
         for name in &changed.removed {
@@ -922,43 +918,119 @@ impl ClientModel {
         applied
     }
 
-    /// Where the open Session would step back to were its Remote's Pairing to
-    /// end now: the Session that spawned it, as the followed tree reaches it
-    /// before the Pairings change, and whether that is a Subagent's own.
-    pub(crate) fn step_back_target(&self) -> Option<crate::entrance::SteppedBack> {
-        let parent = self.open_subagent_parent()?;
-        let subagent = self
-            .open
-            .route()
-            .and_then(|open| self.subagent_tree.tree_for(open))
-            .is_some_and(|tree| tree.subagent_entry(&parent).is_some());
-        Some(crate::entrance::SteppedBack {
-            to: parent,
-            subagent,
-        })
+    /// Changes the Remotes as `change` does, and hands the Pairings that
+    /// leaves to everything that reaches a Session through them. The way back
+    /// from the open Session is read first, while the Pairings that reach
+    /// its ancestors still stand.
+    pub(crate) fn change_remotes<R>(
+        &mut self,
+        change: impl FnOnce(&mut KnownRemotes) -> R,
+    ) -> (R, WayBack) {
+        let way_back = self.way_back();
+        let changed = change(&mut self.remotes);
+        self.share_pairings();
+        (changed, way_back)
     }
 
-    /// The Pairing of `origin`, which the open Session lives on and the
-    /// Outlook does not face, ended or can no longer be spoken with: the
-    /// open Session ends, and the reader steps back to `back`, the Session
-    /// that spawned it, or to the Landing where that is gone with `origin`
-    /// or unknown, the Outlook staying where it stood, with a Notice saying
-    /// why.
-    pub(crate) fn step_back_from_remote(
+    /// The Sessions the open Session would step back to, nearest first: its
+    /// ancestors as the followed tree reaches them, up to the top-level
+    /// Session; and where no tree holds it, the parent its own Session names
+    /// and the top-level Session its tree is asked through, as for a
+    /// Subagent opened from its Intervention's Notification.
+    fn way_back(&self) -> WayBack {
+        let Some(open) = self.open.route() else {
+            return WayBack::default();
+        };
+        if let Some(tree) = self.subagent_tree.tree_for(open) {
+            let top = tree.top_level_reference();
+            return WayBack(
+                tree.trail_for(open)
+                    .into_iter()
+                    .rev()
+                    .map(|crumb| crate::entrance::SteppedBack {
+                        subagent: crumb.reference != top,
+                        to: crumb.reference,
+                    })
+                    .collect(),
+            );
+        }
+        let parent = self
+            .open
+            .snapshot()
+            .and_then(|snapshot| snapshot.session.parent)
+            .map(|parent| crate::entrance::SteppedBack {
+                to: SessionReference::new(open.origin.clone(), parent),
+                subagent: false,
+            });
+        let asked_through = self
+            .subagent_tree
+            .tree_request(Some(open))
+            .filter(|tree| tree != open)
+            .map(|tree| crate::entrance::SteppedBack {
+                to: tree,
+                subagent: false,
+            });
+        WayBack(parent.into_iter().chain(asked_through).collect())
+    }
+
+    /// The Pairing of the Remote `origin`, called `name`, ended or can no
+    /// longer be spoken with, as `reason` says. Where the Outlook faced it,
+    /// it turns to this machine's own Server, `message` said where the
+    /// reader sees it, answering `true`; where the open Session lives there
+    /// and the Outlook faces another Server, the reader steps back along
+    /// `way_back`. Either way the Notice says why.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is an orthogonal input to one transition"
+    )]
+    pub(crate) fn origin_ended(
         &mut self,
         origin: &Outlook,
         name: &str,
         reason: RemoteLeftReason,
+        message: String,
+        way_back: &WayBack,
+        now: Instant,
+        applied: &mut crate::entrance::Applied,
+    ) -> bool {
+        if self.outlook == *origin {
+            self.leave_remote_to_local(origin, name, reason, message, applied);
+            return true;
+        }
+        if self
+            .open
+            .route()
+            .is_some_and(|route| route.origin == *origin)
+        {
+            let back = way_back.avoiding([name]).nearest();
+            self.step_back_from_remote(origin, name, reason, &message, back, now, applied);
+        }
+        false
+    }
+
+    /// The open Session, living on the Remote `origin` whose Pairing ended
+    /// while the Outlook faces another Server, ends, and the reader steps
+    /// back to `back`, or to the Landing where no ancestor survives, the
+    /// Outlook staying where it stood, with a Notice saying why.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is an orthogonal input to one transition"
+    )]
+    fn step_back_from_remote(
+        &mut self,
+        origin: &Outlook,
+        name: &str,
+        reason: RemoteLeftReason,
+        message: &str,
         back: Option<crate::entrance::SteppedBack>,
         now: Instant,
         applied: &mut crate::entrance::Applied,
     ) {
-        let message = reason.notice_text(name);
-        let (ended, released) = self.leave_remote(origin, &message);
+        let (ended, released) = self.leave_remote(origin, message);
         applied.ended = ended;
         applied.released = released;
         self.end_recovery(origin);
-        match back.filter(|back| back.to.origin != *origin) {
+        match back {
             Some(back) => {
                 let released = self.open_session(back.to.clone(), now);
                 self.note_subagent_tree_opened(&back.to, None, now);

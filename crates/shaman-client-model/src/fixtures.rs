@@ -472,3 +472,51 @@ pub(crate) fn hear_catalog(
         catalog(model, origin, event);
     }
 }
+
+/// A Remote named `name` whose key is `fingerprint`, standing as `status`.
+pub(crate) fn remote(
+    name: &str,
+    fingerprint: &str,
+    status: shaman_protocol::RemoteStatus,
+) -> shaman_protocol::Remote {
+    shaman_protocol::Remote {
+        name: name.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        ways: Vec::new(),
+        status,
+        icon: None,
+    }
+}
+
+/// A Remote named `name` whose key is `fingerprint`, answering.
+pub(crate) fn paired(name: &str, fingerprint: &str) -> shaman_protocol::Remote {
+    remote(name, fingerprint, shaman_protocol::RemoteStatus::Available)
+}
+
+/// The Pairings of a Client whose own Server's key is `own`, holding each
+/// answering Remote `remotes` names by name and key.
+pub(crate) fn pairings(own: Option<&str>, remotes: &[(&str, &str)]) -> crate::pairings::Pairings {
+    crate::pairings::Pairings::new(
+        own.map(str::to_owned),
+        &remotes
+            .iter()
+            .map(|(name, fingerprint)| paired(name, fingerprint))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `entry` as a remote brokered Subagent living on the Remote the tree's
+/// Server calls `origin`, whose key is `fingerprint`, spawned by a Session
+/// there where `parent_origin` names it too.
+pub(crate) fn remote_entry(
+    mut entry: shaman_protocol::SubagentTreeEntry,
+    origin: &str,
+    fingerprint: &str,
+    parent_origin: Option<&str>,
+) -> shaman_protocol::SubagentTreeEntry {
+    entry.origin = Some(origin.to_owned());
+    entry.origin_fingerprint = Some(fingerprint.to_owned());
+    entry.parent_origin = parent_origin.map(str::to_owned);
+    entry.brokered = true;
+    entry
+}

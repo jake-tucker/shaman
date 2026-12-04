@@ -39,7 +39,7 @@ use crate::{
     listing::{
         ListedSession, SessionListRequest, SessionListScope, SessionListSurface, SessionListing,
     },
-    pairings::{Pairings, Reach},
+    pairings::{Named, Pairings, Reach},
     remotes::RemoteRenames,
 };
 
@@ -381,7 +381,7 @@ impl Notifications {
         &self,
         reference: &SessionReference,
         summary: &SessionSummary,
-    ) -> Option<(InterventionKind, SessionReference, bool)> {
+    ) -> Option<OwedIntervention> {
         first_owed_intervention(
             reference,
             &summary.standing_inputs,
@@ -1165,16 +1165,12 @@ impl Notifications {
         let viewed_at = summary.standing_inputs.viewed_at;
 
         let mut raised = false;
-        if !prev_owed && let Some((kind, target, by_subagent)) = intervention {
+        if !prev_owed && let Some(owed) = intervention {
             let call = NotificationCall {
                 session: reference.clone(),
                 title: summary.title.clone(),
                 workspace: summary.session.workspace.clone(),
-                kind: NotificationKind::NeedsReader {
-                    intervention: kind,
-                    target,
-                    by_subagent,
-                },
+                kind: owed.kind(),
             };
             if call.kind.allowed_by(setting)
                 && !(self.has_attention && open_route == Some(call.target()))
@@ -1313,17 +1309,13 @@ impl Notifications {
         }
 
         // 3. Evaluate `NeedsReader` transitions (called immediately).
-        if !prev_owed && let Some((kind, target, by_subagent)) = intervention {
+        if !prev_owed && let Some(owed) = intervention {
             self.held.remove(reference);
             let call = NotificationCall {
                 session: reference.clone(),
                 title: summary.title.clone(),
                 workspace: summary.session.workspace.clone(),
-                kind: NotificationKind::NeedsReader {
-                    intervention: kind,
-                    target,
-                    by_subagent,
-                },
+                kind: owed.kind(),
             };
             if call.kind.allowed_by(setting)
                 && !(self.has_attention && open_route == Some(call.target()))
@@ -1424,31 +1416,50 @@ impl TrackedSession {
 /// heading Session — and whether a Subagent owes it. What a Subagent on a
 /// Remote in `unreachable` owes counts for nothing while that Remote does
 /// not answer.
+/// An Intervention a tree owes the reader, and the Session choosing its
+/// Notification opens.
+struct OwedIntervention {
+    intervention: InterventionKind,
+    target: SessionReference,
+    by_subagent: bool,
+}
+
+impl OwedIntervention {
+    fn kind(self) -> NotificationKind {
+        NotificationKind::NeedsReader {
+            intervention: self.intervention,
+            target: self.target,
+            by_subagent: self.by_subagent,
+        }
+    }
+}
+
 fn first_owed_intervention(
     heading: &SessionReference,
     inputs: &SessionStandingInputs,
     pairings: &Pairings,
     unreachable: &HashSet<Outlook>,
-) -> Option<(InterventionKind, SessionReference, bool)> {
+) -> Option<OwedIntervention> {
+    let own = |intervention| OwedIntervention {
+        intervention,
+        target: heading.clone(),
+        by_subagent: false,
+    };
     if !inputs.pending_approvals.is_empty() {
-        return Some((InterventionKind::Approval, heading.clone(), false));
+        return Some(own(InterventionKind::Approval));
     }
     if !inputs.pending_questionnaires.is_empty() {
-        return Some((InterventionKind::Questionnaire, heading.clone(), false));
+        return Some(own(InterventionKind::Questionnaire));
     }
     for subagent in &inputs.subagent_interventions {
-        let kind = if !subagent.pending_approvals.is_empty() {
+        let intervention = if !subagent.pending_approvals.is_empty() {
             InterventionKind::Approval
         } else if !subagent.pending_questionnaires.is_empty() {
             InterventionKind::Questionnaire
         } else {
             continue;
         };
-        let target = match pairings.reach(
-            &heading.origin,
-            subagent.origin.as_deref(),
-            subagent.origin_fingerprint.as_deref(),
-        ) {
+        let target = match pairings.reach(Named::interventions(&heading.origin, subagent)) {
             Reach::Paired(lives_on) => {
                 if lives_on != heading.origin && unreachable.contains(&lives_on) {
                     continue;
@@ -1457,7 +1468,11 @@ fn first_owed_intervention(
             }
             Reach::NotPaired { .. } => heading.clone(),
         };
-        return Some((kind, target, true));
+        return Some(OwedIntervention {
+            intervention,
+            target,
+            by_subagent: true,
+        });
     }
     None
 }

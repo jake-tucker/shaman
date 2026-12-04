@@ -174,6 +174,19 @@ pub struct RemotesChanged {
 }
 
 impl RemotesChanged {
+    /// Each Remote whose Pairing this listing ended — removed, revoked, or
+    /// left so one side is too old to speak with it — by the name it was
+    /// known by, and why.
+    pub fn ended(&self) -> Vec<(String, RemoteLeftReason)> {
+        self.removed
+            .iter()
+            .map(|name| (name.clone(), RemoteLeftReason::RemovedFromThisMachine))
+            .chain(self.status_failed.iter().filter_map(|(name, status)| {
+                RemoteLeftReason::from_terminal_status(*status).map(|reason| (name.clone(), reason))
+            }))
+            .collect()
+    }
+
     /// Whether the listing changed no Remote's name, and none was gained or
     /// removed: an Icon chosen or a status moved, say.
     pub fn is_empty(&self) -> bool {

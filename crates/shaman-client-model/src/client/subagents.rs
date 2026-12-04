@@ -11,6 +11,7 @@ use shaman_protocol::{
 use super::ClientModel;
 use crate::{
     events::SubagentTreeEvent,
+    pairings::Named,
     status::WorkStanding,
     subagent_picker::{
         AsideFocusState, SubagentBarReading, SubagentBarStanding, SubagentPicker,
@@ -350,7 +351,11 @@ impl ClientModel {
             .into_iter()
             .filter_map(|entry| {
                 let lives_on = pairings
-                    .reach(&open.origin, entry.origin, entry.origin_fingerprint)
+                    .reach(Named {
+                        heading: &open.origin,
+                        origin: entry.origin,
+                        origin_fingerprint: entry.origin_fingerprint,
+                    })
                     .origin()?
                     .clone();
                 Some((SessionReference::new(lives_on, entry.session_id), entry))
@@ -499,23 +504,14 @@ impl ClientModel {
         session_id: shaman_protocol::SessionId,
     ) -> Option<crate::pairings::Reach> {
         let open = self.open.reference()?;
-        self.open
-            .snapshot()?
-            .activities
-            .iter()
-            .find_map(|activity| match activity {
-                Activity::Subagent {
-                    session_id: spawned,
-                    origin,
-                    origin_fingerprint,
-                    ..
-                } if *spawned == session_id => Some(self.remotes.pairings().reach(
-                    &open.origin,
-                    origin.as_deref(),
-                    origin_fingerprint.as_deref(),
-                )),
-                _ => None,
-            })
+        let row = self.open.snapshot()?.activities.iter().find(|activity| {
+            matches!(activity, Activity::Subagent { session_id: spawned, .. } if *spawned == session_id)
+        })?;
+        Some(
+            self.remotes
+                .pairings()
+                .reach(Named::spawned_by(&open.origin, row)?),
+        )
     }
 
     /// Whether `origin` is a Remote currently answering (not Unreachable).
@@ -568,6 +564,7 @@ mod tests {
         client::ClientModel,
         entrance::{ClientEvent, ReaderAct},
         events::{ManagedEvent, SubagentTreeEvent},
+        fixtures::{paired as remote, remote_entry},
         pairings::Reach,
         subagent_picker::{AsideItemKey, SubagentPickerRowKind},
         subagent_tree::EntryLocation,
@@ -714,16 +711,6 @@ mod tests {
         assert!(model.subagent_tree().catalog_origins().is_empty());
     }
 
-    fn remote(name: &str, fingerprint: &str) -> Remote {
-        Remote {
-            name: name.to_owned(),
-            fingerprint: fingerprint.to_owned(),
-            ways: Vec::new(),
-            status: RemoteStatus::Available,
-            icon: None,
-        }
-    }
-
     fn hear_remotes(model: &mut ClientModel, remotes: Vec<Remote>) -> crate::entrance::Applied {
         model
             .apply(ClientEvent::Lifecycle {
@@ -757,20 +744,6 @@ mod tests {
             workspace_icon: None,
             workspace_path: PathBuf::from("."),
         }
-    }
-
-    /// `entry` living on the Remote the tree's Server calls `origin`, whose
-    /// key is `fingerprint`, spawned there where `parent_origin` says so.
-    fn remote_entry(
-        mut entry: SubagentTreeEntry,
-        origin: &str,
-        fingerprint: &str,
-        parent_origin: Option<&str>,
-    ) -> SubagentTreeEntry {
-        entry.origin = Some(origin.to_owned());
-        entry.origin_fingerprint = Some(fingerprint.to_owned());
-        entry.parent_origin = parent_origin.map(str::to_owned);
-        entry
     }
 
     fn top_level(session_id: SessionId) -> SubagentTreeTopLevel {
@@ -1134,15 +1107,65 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_subagent_whose_parent_lives_on_the_same_ended_remote_steps_back_to_the_landing() {
-        let (mut model, _, r, c) = local_tree_with_remote_subagents();
+    fn a_subagent_spawned_on_an_ended_remote_steps_back_to_its_nearest_surviving_ancestor() {
+        let (mut model, p, r, c) = local_tree_with_remote_subagents();
         let mut child = blank_snapshot(c, "Remote child");
         child.session.parent = Some(r);
         open_attached(&mut model, SessionReference::new(studio(), c), child);
 
         let applied = hear_remotes(&mut model, Vec::new());
 
+        // Its spawner `R` went with studio; `P` survives.
+        let parent = SessionReference::new(Outlook::Local, p);
         assert_eq!(applied.ended, Some(SessionReference::new(studio(), c)));
+        assert!(!applied.left);
+        assert_eq!(
+            applied.stepped_back,
+            Some(crate::entrance::SteppedBack {
+                to: parent.clone(),
+                subagent: false,
+            })
+        );
+        assert_eq!(model.open().route(), Some(&parent));
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert!(told_remote_ended(&model));
+    }
+
+    #[test]
+    fn a_subagent_opened_from_its_notification_steps_back_to_the_tree_it_was_asked_through() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        let (p, r) = (SessionId::new(), SessionId::new());
+        let parent = SessionReference::new(Outlook::Local, p);
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenInTree {
+            session: SessionReference::new(studio(), r),
+            tree: parent.clone(),
+            moment: Instant::now(),
+        }));
+
+        let applied = hear_remotes(&mut model, Vec::new());
+
+        assert_eq!(
+            applied.stepped_back.map(|back| back.to),
+            Some(parent.clone())
+        );
+        assert_eq!(model.open().route(), Some(&parent));
+    }
+
+    #[test]
+    fn a_remote_subagent_with_no_surviving_ancestor_steps_back_to_the_landing() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        let (p, r) = (SessionId::new(), SessionId::new());
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            remote_subagent_snapshot(r, p),
+        );
+
+        let applied = hear_remotes(&mut model, Vec::new());
+
+        assert_eq!(applied.ended, Some(SessionReference::new(studio(), r)));
         assert!(applied.left);
         assert_eq!(applied.stepped_back, None);
         assert_eq!(model.open().route(), None);

@@ -5,10 +5,10 @@ use std::{
 
 use shaman_protocol::{
     ApprovalId, EffectiveSettings, LatestTurnStatus, NotificationEvents, Outlook, QuestionnaireId,
-    Remote, RemoteStatus, Session, SessionCatalogSnapshot, SessionChange, SessionCreated,
-    SessionDeleted, SessionId, SessionListItem, SessionMonitoringChanged, SessionReference,
-    SessionRevision, SessionSettlementChanged, SessionStandingInputs, SessionStandingInputsChanged,
-    SessionSummary, SessionTimestamp, SessionUpdate, SessionWorkingChanged, SettingsSnapshot,
+    RemoteStatus, Session, SessionCatalogSnapshot, SessionChange, SessionCreated, SessionDeleted,
+    SessionId, SessionListItem, SessionMonitoringChanged, SessionReference, SessionRevision,
+    SessionSettlementChanged, SessionStandingInputs, SessionStandingInputsChanged, SessionSummary,
+    SessionTimestamp, SessionUpdate, SessionWorkingChanged, SettingsSnapshot,
     SubagentInterventions, Turn, TurnId, TurnStatus, Workspace,
 };
 
@@ -17,7 +17,7 @@ use crate::{
     client::ClientModel,
     entrance::{ClientEvent, ClientTransition, ReaderAct},
     events::{ManagedEvent, SessionEvent},
-    fixtures::{act, apply, health, recovering, root, snapshot, start},
+    fixtures::{act, apply, health, recovering, remote, root, snapshot, start},
     listing::SessionListSurface,
     sidebar::SidebarListingScope,
 };
@@ -48,16 +48,6 @@ fn summary(id: SessionId, title: &str, rooted_in: &str) -> SessionSummary {
 
 fn item(summary: SessionSummary) -> SessionListItem {
     SessionListItem::Readable(Box::new(summary))
-}
-
-fn remote(name: &str, fingerprint: &str, status: RemoteStatus) -> Remote {
-    Remote {
-        name: name.to_owned(),
-        fingerprint: fingerprint.to_owned(),
-        ways: Vec::new(),
-        status,
-        icon: None,
-    }
 }
 
 fn local_ref(id: SessionId) -> SessionReference {

@@ -18,7 +18,7 @@ use shaman_protocol::{
 };
 
 use crate::{
-    pairings::{Pairings, Reach},
+    pairings::{Named, Pairings, Reach},
     remotes::RemoteRenames,
 };
 
@@ -94,13 +94,13 @@ impl TreeEntry<'_> {
 
 /// Where an entry of a tree works, as its middle line names it: its
 /// Workspace, with that Workspace's Icon, preceded by the Remote it lives on
-/// wherever that is another Server than the one heading the tree.
+/// wherever that is not the tree's heading Origin.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EntryLocation {
     /// The Remote it lives on, by the name this Client knows it by — or the
     /// one the tree's Server gives it, where this Client holds no Pairing
     /// with it or it is this machine — where it is not the tree's heading
-    /// Server.
+    /// Origin.
     pub remote: Option<String>,
     /// The presented root of the Workspace it works in, on its own Server.
     pub workspace_path: PathBuf,
@@ -185,11 +185,7 @@ impl SubagentTreeReading {
     /// Where `entry` lives, as this Client reaches it: its Origin, or the
     /// Server it cannot be opened on.
     pub fn entry_reach(&self, entry: &SubagentTreeEntry) -> Reach {
-        self.pairings.reach(
-            &self.origin,
-            entry.origin.as_deref(),
-            entry.origin_fingerprint.as_deref(),
-        )
+        self.pairings.reach(Named::entry(&self.origin, entry))
     }
 
     pub const fn origin(&self) -> &Outlook {
@@ -235,7 +231,11 @@ impl SubagentTreeReading {
                 .and_then(|entry| entry.origin_fingerprint.as_deref())
         });
         self.pairings
-            .reach(&self.origin, origin, fingerprint)
+            .reach(Named {
+                heading: &self.origin,
+                origin,
+                origin_fingerprint: fingerprint,
+            })
             .origin()
             .map(|reached| SessionReference::new(reached.clone(), session_id))
     }
@@ -382,7 +382,7 @@ impl SubagentTreeReading {
     }
 
     /// Where `entry` works: its Workspace, and its Remote where that is not
-    /// the tree's heading Server.
+    /// the tree's heading Origin.
     pub fn location_of(&self, entry: &SubagentTreeEntry) -> EntryLocation {
         let remote = entry
             .origin
@@ -657,6 +657,14 @@ struct TreeEnd {
     failure: Option<String>,
 }
 
+/// An open Session whose tree, not yet in hand, is asked through the
+/// top-level Session heading it rather than through itself.
+#[derive(Clone, Debug)]
+struct AskedThrough {
+    opened: SessionReference,
+    tree: SessionReference,
+}
+
 /// What the Aside knows of the open Session's Subagent tree right now.
 #[derive(Clone, Copy, Debug)]
 pub enum SubagentTreeStatus<'a> {
@@ -686,7 +694,7 @@ pub struct SubagentTreeFollow {
     /// The open Session whose tree, not yet in hand, is to be asked through
     /// the top-level Session named beside it rather than through itself: a
     /// remote Subagent opened from its Intervention's Notification.
-    asked_through: Option<(SessionReference, SessionReference)>,
+    asked_through: Option<AskedThrough>,
     /// Subagents seen as `brokered: true` in any opened Session's Transcript.
     known_brokered: HashSet<SessionReference>,
     /// Providers seen on opened Sessions, for deciding whether a native
@@ -728,8 +736,8 @@ impl SubagentTreeFollow {
             _ => self
                 .asked_through
                 .as_ref()
-                .filter(|(opened, _)| opened == open)
-                .map_or_else(|| open.clone(), |(_, through)| through.clone()),
+                .filter(|asked| asked.opened == *open)
+                .map_or_else(|| open.clone(), |asked| asked.tree.clone()),
         }
     }
 
@@ -777,7 +785,10 @@ impl SubagentTreeFollow {
     ) {
         self.asked_through = tree
             .filter(|tree| *tree != opened)
-            .map(|tree| (opened.clone(), tree.clone()));
+            .map(|tree| AskedThrough {
+                opened: opened.clone(),
+                tree: tree.clone(),
+            });
         if self.ended_for(opened).is_some() {
             self.ended = None;
         }
@@ -813,15 +824,10 @@ impl SubagentTreeFollow {
             if let Activity::Subagent {
                 session_id,
                 brokered: true,
-                origin,
-                origin_fingerprint,
                 ..
             } = activity
-                && let Reach::Paired(lives_on) = self.pairings.reach(
-                    &reference.origin,
-                    origin.as_deref(),
-                    origin_fingerprint.as_deref(),
-                )
+                && let Some(named) = Named::spawned_by(&reference.origin, activity)
+                && let Reach::Paired(lives_on) = self.pairings.reach(named)
             {
                 self.known_brokered
                     .insert(SessionReference::new(lives_on, *session_id));
@@ -951,9 +957,9 @@ impl SubagentTreeFollow {
         if let Some((waiting, _)) = &mut self.waiting {
             renames.apply_reference(waiting);
         }
-        if let Some((opened, tree)) = &mut self.asked_through {
-            renames.apply_reference(opened);
-            renames.apply_reference(tree);
+        if let Some(asked) = &mut self.asked_through {
+            renames.apply_reference(&mut asked.opened);
+            renames.apply_reference(&mut asked.tree);
         }
         renames.rekey_reference_set(&mut self.known_brokered);
         renames.rekey_reference_map(&mut self.known_providers);
@@ -1076,7 +1082,7 @@ impl SubagentTreeFollow {
         if self
             .asked_through
             .as_ref()
-            .is_some_and(|(opened, tree)| opened.origin == *origin || tree.origin == *origin)
+            .is_some_and(|asked| asked.opened.origin == *origin || asked.tree.origin == *origin)
         {
             self.asked_through = None;
         }
@@ -1108,7 +1114,10 @@ mod tests {
     use shaman_protocol::SubagentTreeRevision;
 
     use super::*;
-    use crate::pairings::{Pairings, Reach};
+    use crate::{
+        fixtures::{pairings, remote_entry},
+        pairings::{Pairings, Reach},
+    };
 
     fn top(session_id: SessionId, title: &str) -> SubagentTreeTopLevel {
         SubagentTreeTopLevel {
@@ -1217,18 +1226,10 @@ mod tests {
         );
     }
 
-    /// `entry` as one living on the Remote the tree's Server calls `origin`,
-    /// spawned by a Session there where `parent_origin` names it too.
-    fn on_remote(
-        mut entry: SubagentTreeEntry,
-        origin: &str,
-        parent_origin: Option<&str>,
-    ) -> SubagentTreeEntry {
-        entry.origin = Some(origin.to_owned());
-        entry.origin_fingerprint = Some(format!("{origin}-fp"));
-        entry.parent_origin = parent_origin.map(str::to_owned);
-        entry.brokered = true;
-        entry
+    /// `entry` as one living on `studio`, spawned by a Session there where
+    /// `parent_origin` names it too.
+    fn on_studio(entry: SubagentTreeEntry, parent_origin: Option<&str>) -> SubagentTreeEntry {
+        remote_entry(entry, "studio", "studio-fp", parent_origin)
     }
 
     /// A Local tree: `P` heading it, a remote brokered Subagent `R` on
@@ -1256,29 +1257,18 @@ mod tests {
                 top_level: top(p, "Plan"),
                 subagents: vec![
                     subagent(l, p, 0, "Explore", "Local work", ActivityStatus::Completed),
-                    on_remote(
+                    on_studio(
                         subagent(r, p, 1, "Build", "Remote work", ActivityStatus::Active),
-                        "studio",
                         None,
                     ),
-                    on_remote(
+                    on_studio(
                         subagent(c, r, 0, "Test", "Remote child", ActivityStatus::Active),
-                        "studio",
                         Some("studio"),
                     ),
                 ],
             },
         )
-        .with_pairings(Pairings::new(
-            None,
-            &[shaman_protocol::Remote {
-                name: "studio".to_owned(),
-                fingerprint: "studio-fp".to_owned(),
-                ways: Vec::new(),
-                status: shaman_protocol::RemoteStatus::Available,
-                icon: None,
-            }],
-        ));
+        .with_pairings(pairings(None, &[("studio", "studio-fp")]));
         CrossServer {
             reading,
             p,
@@ -1438,11 +1428,7 @@ mod tests {
             SessionId::new(),
         ];
         let [p, r, c, u, m] = ids;
-        let on = |entry, origin: &str, fingerprint: &str, parent_origin| {
-            let mut entry = on_remote(entry, origin, parent_origin);
-            entry.origin_fingerprint = Some(fingerprint.to_owned());
-            entry
-        };
+        let on = remote_entry;
         let snapshot = SubagentTreeSnapshot {
             revision: SubagentTreeRevision::INITIAL,
             top_level: top(p, "Plan"),
@@ -1474,21 +1460,12 @@ mod tests {
             ],
         };
         let reading = SubagentTreeReading::new(Outlook::Remote("a".to_owned()), snapshot)
-            .with_pairings(pairings());
+            .with_pairings(desk_pairings());
         (reading, ids)
     }
 
-    fn pairings() -> Pairings {
-        Pairings::new(
-            Some("own-fp".to_owned()),
-            &[shaman_protocol::Remote {
-                name: "desk".to_owned(),
-                fingerprint: "desk-fp".to_owned(),
-                ways: Vec::new(),
-                status: shaman_protocol::RemoteStatus::Available,
-                icon: None,
-            }],
-        )
+    fn desk_pairings() -> Pairings {
+        pairings(Some("own-fp"), &[("desk", "desk-fp")])
     }
 
     #[test]
@@ -1528,7 +1505,7 @@ mod tests {
         let a = |id| SessionReference::new(Outlook::Remote("a".to_owned()), id);
         let desk = |id| SessionReference::new(Outlook::Remote("desk".to_owned()), id);
         let mut follow = SubagentTreeFollow::default();
-        follow.know_pairings(pairings());
+        follow.know_pairings(desk_pairings());
         follow.note_opened(&a(p), Instant::now());
         follow.receive(
             a(p),
@@ -1574,16 +1551,7 @@ mod tests {
         };
         let mut heading = top(p, "Plan");
         heading.workspace_path = PathBuf::from("/work");
-        let studio_pairing = Pairings::new(
-            None,
-            &[shaman_protocol::Remote {
-                name: "atelier".to_owned(),
-                fingerprint: "studio-fp".to_owned(),
-                ways: Vec::new(),
-                status: shaman_protocol::RemoteStatus::Available,
-                icon: None,
-            }],
-        );
+        let studio_pairing = pairings(None, &[("atelier", "studio-fp")]);
         let done = ActivityStatus::Completed;
         let reading = SubagentTreeReading::new(
             Outlook::Local,
@@ -1594,21 +1562,19 @@ mod tests {
                     at(subagent(same, p, 0, "A", "Same", done), "/work"),
                     at(subagent(moved, p, 1, "B", "Moved", done), "/other"),
                     at(
-                        on_remote(subagent(r, p, 2, "C", "Remote", done), "studio", None),
+                        on_studio(subagent(r, p, 2, "C", "Remote", done), None),
                         "/work",
                     ),
                     at(
-                        on_remote(
+                        on_studio(
                             subagent(beside_r, r, 0, "D", "Beside", done),
-                            "studio",
                             Some("studio"),
                         ),
                         "/work",
                     ),
                     at(
-                        on_remote(
+                        on_studio(
                             subagent(apart_from_r, r, 1, "E", "Apart", done),
-                            "studio",
                             Some("studio"),
                         ),
                         "/elsewhere",

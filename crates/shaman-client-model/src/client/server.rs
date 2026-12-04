@@ -649,19 +649,17 @@ impl ClientModel {
         let Some(reason) = RemoteLeftReason::from_terminal_status(status) else {
             return Applied::default();
         };
-        let step_back = self.step_back_target();
-        self.remotes.record_status(name, status);
-        self.share_pairings();
+        let (_, way_back) = self.change_remotes(|known| known.record_status(name, status));
         let mut applied = Applied::default();
-        if self.outlook == *origin {
-            self.leave_remote_to_local(origin, name, reason, message.to_owned(), &mut applied);
-        } else if self
-            .open
-            .route()
-            .is_some_and(|route| route.origin == *origin)
-        {
-            self.step_back_from_remote(origin, name, reason, step_back, now, &mut applied);
-        }
+        self.origin_ended(
+            origin,
+            name,
+            reason,
+            message.to_owned(),
+            &way_back,
+            now,
+            &mut applied,
+        );
         if status == RemoteStatus::Revoked {
             applied
                 .notifications

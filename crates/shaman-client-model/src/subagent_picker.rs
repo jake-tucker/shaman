@@ -229,7 +229,7 @@ pub enum SubagentPickerRowKind {
         waiting: Option<Waiting>,
         /// Where it works, only where its Server or Workspace differs from
         /// its immediate parent's: its Workspace, preceded by its Remote
-        /// where that is not the open tree's heading Server.
+        /// where that is not the open tree's heading Origin.
         location: Option<EntryLocation>,
         stoppable: bool,
         stop_disabled: bool,

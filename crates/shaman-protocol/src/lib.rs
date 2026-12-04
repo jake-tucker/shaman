@@ -178,7 +178,7 @@ pub const REMOTES_EVENT: &str = "remotes";
 /// to the Server's own Clients on every connect, ahead of its Remotes, where
 /// the Server has made its key. Another Server names this one by it, so a
 /// Client reading that Server's tree knows a Session there is on its own
-/// Server (ADR-0095). The stream it rides is refused to Peers.
+/// Server. The stream it rides is refused to Peers.
 pub const OWN_KEY_EVENT: &str = "own_key";
 pub const SKILL_CATALOG_UPDATED_EVENT: &str = "skill_catalog_updated";
 pub const SESSION_CATALOG_SNAPSHOT_EVENT: &str = "session_catalog_snapshot";
