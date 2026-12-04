@@ -264,6 +264,13 @@ fn blocking<T>(wait: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Waits for a chip that answered busy `attempts` times so far before it is
+/// asked again: `backoff` for each time, so a chip busy for longer is left
+/// longer.
+pub(super) fn wait_out_busy(backoff: Duration, attempts: usize) {
+    thread::sleep(backoff * u32::try_from(attempts).unwrap_or(u32::MAX));
+}
+
 /// The signature of `message` by `handle`, asking a busy chip again a few
 /// times, `backoff` apart, and opening a key whose handle was lost once
 /// more; a failure that asking again would not help is answered at once.
@@ -286,7 +293,7 @@ fn sign_healing(
                     );
                     return Err(HardwareError::FixableBlock(super::HardwareCause::TpmBusy));
                 }
-                thread::sleep(backoff * u32::try_from(busy).unwrap_or(u32::MAX));
+                wait_out_busy(backoff, busy);
             }
             Err(HandleFailure::HandleLost(why)) => {
                 if reopened {

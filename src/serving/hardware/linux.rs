@@ -23,7 +23,6 @@ use std::{
     fmt,
     io::{self, Read},
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -47,7 +46,7 @@ use tpm2_protocol::{
 use super::{
     HardwareCause, HardwareError, HardwareKeyRef, HardwareKeyStore, HardwareProbe, HardwareSigning,
     LinuxTpmParentSrk, PermanentLossReason, TPM,
-    signer::{BUSY_ATTEMPTS, HandleFailure, HardwareSigner, SigningHandle},
+    signer::{BUSY_ATTEMPTS, HandleFailure, HardwareSigner, SigningHandle, wait_out_busy},
 };
 use crate::{
     serving::p256_der::{ecdsa_der_from_rs, p256_spki_from_xy},
@@ -179,8 +178,25 @@ const EIO: i32 = 5;
 /// while its driver is reloaded.
 const ENODEV: i32 = 19;
 
+/// Linux's `ENOENT`, `EINVAL` and `EFAULT`, as the kernel's resource
+/// manager fails a command's write with them: a key's handle it no longer
+/// maps, or a key's context it could not load again after the TPM was
+/// reset.
+const ENOENT: i32 = 2;
+const EINVAL: i32 = 22;
+const EFAULT: i32 = 14;
+/// Linux's `ENXIO`: the device has no TPM behind it.
+const ENXIO: i32 = 6;
+
 #[cfg(target_os = "linux")]
-const _: () = assert!(EIO == libc::EIO && ENODEV == libc::ENODEV);
+const _: () = assert!(
+    EIO == libc::EIO
+        && ENODEV == libc::ENODEV
+        && ENOENT == libc::ENOENT
+        && EINVAL == libc::EINVAL
+        && EFAULT == libc::EFAULT
+        && ENXIO == libc::ENXIO
+);
 
 /// Why a command was not done.
 #[derive(Debug)]
@@ -198,14 +214,21 @@ impl TpmFailure {
         matches!(self, Self::Answered(code) if code.busy())
     }
 
-    /// Whether what the transport reaches is no longer the TPM the key was
-    /// loaded in, so the key is to be loaded again: the TPM no longer has
-    /// it loaded at its handle, or the device failed under the process
-    /// (`EIO`, `ENODEV`).
+    /// Whether what the transport reaches no longer has the key loaded, so
+    /// it is to be loaded again: the TPM no longer has it loaded at its
+    /// handle (`TPM_RC_HANDLE`, `TPM_RC_REFERENCE_H0`), the device failed
+    /// under the process (`EIO`, `ENODEV`), or the kernel's resource
+    /// manager failed the command's write, as it does rather than pass
+    /// such an answer on: `EINVAL` for a handle it no longer maps, and
+    /// `ENOENT`, `EINVAL` or `EFAULT` for a key's context it could not load
+    /// again after the TPM was reset.
     fn handle_lost(&self) -> bool {
         match self {
             Self::Answered(code) => code.key_unloaded(),
-            Self::Io(error) => matches!(error.raw_os_error(), Some(EIO | ENODEV)),
+            Self::Io(error) => matches!(
+                error.raw_os_error(),
+                Some(EIO | ENODEV | ENOENT | EINVAL | EFAULT)
+            ),
             Self::Unreadable(_) => false,
         }
     }
@@ -229,6 +252,8 @@ enum Doing {
     DeriveSrk,
     MakeKey,
     LoadKey,
+    /// Load the key just made, which nothing records yet.
+    LoadNewKey,
     Sign,
 }
 
@@ -240,6 +265,7 @@ impl Doing {
             Self::DeriveSrk => "derive its storage root key",
             Self::MakeKey => "make a key",
             Self::LoadKey => "load the key",
+            Self::LoadNewKey => "load the key it made",
             Self::Sign => "sign",
         }
     }
@@ -247,7 +273,8 @@ impl Doing {
 
 /// The hardware error `failure` to `doing` is: by its kind, and, for a key
 /// the TPM refuses, by what was asked, as a refusal of a key's blob means
-/// the key is lost only where the blob was what was given.
+/// the key is lost only where it is a key the marker records: a key just
+/// made that will not load is no key lost, as nothing records it.
 fn hardware_error(failure: TpmFailure, doing: Doing) -> HardwareError {
     if let TpmFailure::Answered(code) = &failure {
         match code.base() {
@@ -289,8 +316,15 @@ fn handle_failure(failure: TpmFailure) -> HandleFailure {
 }
 
 /// The hardware error a TPM's device not opening is: refused to this user,
-/// for its user to put right, or not there.
+/// for its user to put right; not there (`ENOENT`), or with no TPM behind
+/// it (`ENODEV`, `ENXIO`), so no hardware; and otherwise a failure that
+/// may pass, and is no reason to keep a key in software.
 fn device_error(error: &io::Error) -> HardwareError {
+    if matches!(error.raw_os_error(), Some(ENODEV | ENXIO)) {
+        return HardwareError::Unavailable(HardwareCause::NoHardware(format!(
+            "{DEVICE} has no TPM behind it: {error}"
+        )));
+    }
     match error.kind() {
         io::ErrorKind::PermissionDenied => {
             HardwareError::FixableBlock(HardwareCause::LinuxTpmPermissionDenied)
@@ -298,9 +332,7 @@ fn device_error(error: &io::Error) -> HardwareError {
         io::ErrorKind::NotFound => {
             HardwareError::Unavailable(HardwareCause::NoHardware(format!("there is no {DEVICE}")))
         }
-        _ => HardwareError::Unavailable(HardwareCause::NoHardware(format!(
-            "{DEVICE} could not be opened: {error}"
-        ))),
+        _ => HardwareError::Transient(anyhow!("{DEVICE} could not be opened: {error}")),
     }
 }
 
@@ -620,7 +652,7 @@ fn patiently<R>(
     loop {
         match ask() {
             Err(failure) if failure.busy() && attempts < BUSY_ATTEMPTS => {
-                thread::sleep(backoff * u32::try_from(attempts).unwrap_or(u32::MAX));
+                wait_out_busy(backoff, attempts);
                 attempts += 1;
             }
             answered => return answered,
@@ -697,8 +729,11 @@ impl WrappedKey {
         }
     }
 
-    /// Its blobs, read: blobs that do not read as a TPM's are no key any
-    /// TPM will load, so the key is lost for good.
+    /// Its blobs, read. Blobs that do not read as a TPM's `TPM2B_PRIVATE`
+    /// and `TPM2B_PUBLIC` are no key any TPM will load, however often it is
+    /// asked, so the key is lost for good, as one the TPM refuses is
+    /// (`LinuxTpmIntegrity`), and nothing is asked of the TPM: only a
+    /// marker damaged since this store wrote it holds such blobs.
     fn blobs(&self) -> Result<(Tpm2bPrivate, Tpm2bPublic), HardwareError> {
         let read = || {
             Ok::<_, anyhow::Error>((
@@ -724,6 +759,36 @@ impl WrappedKey {
     }
 }
 
+/// What the TPM keeps at [`PERSISTENT_SRK`].
+enum AtPersistentSrk {
+    StorageKey,
+    OtherKey,
+    Nothing,
+}
+
+/// What the TPM keeps at [`PERSISTENT_SRK`], as it reads now.
+fn at_persistent_srk(
+    tpm: &mut Tpm<impl TpmTransport>,
+    backoff: Duration,
+) -> Result<AtPersistentSrk, HardwareError> {
+    match patiently(backoff, || tpm.read_public(PERSISTENT_SRK)) {
+        Ok(public) if is_storage_key(&public) => Ok(AtPersistentSrk::StorageKey),
+        Ok(_) => Ok(AtPersistentSrk::OtherKey),
+        Err(TpmFailure::Answered(code)) if code.no_such_handle() => Ok(AtPersistentSrk::Nothing),
+        Err(failure) => Err(hardware_error(failure, Doing::ReadSrk)),
+    }
+}
+
+/// The storage root key the TCG's template derives, derived for this use.
+fn derived_srk(
+    tpm: &mut Tpm<impl TpmTransport>,
+    backoff: Duration,
+) -> Result<Parent, HardwareError> {
+    patiently(backoff, || tpm.derive_srk())
+        .map(Parent::Transient)
+        .map_err(|failure| hardware_error(failure, Doing::DeriveSrk))
+}
+
 /// The storage root key a new key is to be wrapped under: the machine's own
 /// at [`PERSISTENT_SRK`] where it is a storage key, and otherwise one
 /// derived for this use.
@@ -731,18 +796,17 @@ fn parent_for_a_new_key(
     tpm: &mut Tpm<impl TpmTransport>,
     backoff: Duration,
 ) -> Result<Parent, HardwareError> {
-    match patiently(backoff, || tpm.read_public(PERSISTENT_SRK)) {
-        Ok(public) if is_storage_key(&public) => return Ok(Parent::Persistent),
-        Ok(_) => tracing::info!(
-            "the TPM 2.0 key at 0x81000001 is no storage key, so a storage root key is derived \
-             in its place"
-        ),
-        Err(TpmFailure::Answered(code)) if code.no_such_handle() => {}
-        Err(failure) => return Err(hardware_error(failure, Doing::ReadSrk)),
+    match at_persistent_srk(tpm, backoff)? {
+        AtPersistentSrk::StorageKey => Ok(Parent::Persistent),
+        AtPersistentSrk::OtherKey => {
+            tracing::info!(
+                "the TPM 2.0 key at 0x81000001 is no storage key, so a storage root key is \
+                 derived in its place"
+            );
+            derived_srk(tpm, backoff)
+        }
+        AtPersistentSrk::Nothing => derived_srk(tpm, backoff),
     }
-    patiently(backoff, || tpm.derive_srk())
-        .map(Parent::Transient)
-        .map_err(|failure| hardware_error(failure, Doing::DeriveSrk))
 }
 
 /// The storage root key `key` was wrapped under, as it is now: the
@@ -754,19 +818,12 @@ fn parent_of(
     backoff: Duration,
 ) -> Result<Parent, HardwareError> {
     match key.parent_srk {
-        LinuxTpmParentSrk::Persistent0x81000001 => {
-            match patiently(backoff, || tpm.read_public(PERSISTENT_SRK)) {
-                Ok(public) if is_storage_key(&public) => Ok(Parent::Persistent),
-                Ok(_) => Err(srk_mismatch("is no storage key any more")),
-                Err(TpmFailure::Answered(code)) if code.no_such_handle() => {
-                    Err(srk_mismatch("is gone"))
-                }
-                Err(failure) => Err(hardware_error(failure, Doing::ReadSrk)),
-            }
-        }
-        LinuxTpmParentSrk::TransientOwnerEccP256 => patiently(backoff, || tpm.derive_srk())
-            .map(Parent::Transient)
-            .map_err(|failure| hardware_error(failure, Doing::DeriveSrk)),
+        LinuxTpmParentSrk::Persistent0x81000001 => match at_persistent_srk(tpm, backoff)? {
+            AtPersistentSrk::StorageKey => Ok(Parent::Persistent),
+            AtPersistentSrk::OtherKey => Err(srk_mismatch("is no storage key any more")),
+            AtPersistentSrk::Nothing => Err(srk_mismatch("is gone")),
+        },
+        LinuxTpmParentSrk::TransientOwnerEccP256 => derived_srk(tpm, backoff),
     }
 }
 
@@ -777,63 +834,83 @@ fn srk_mismatch(why: &str) -> HardwareError {
     HardwareError::PermanentRefusal(PermanentLossReason::LinuxPersistentSrkMismatch)
 }
 
-/// `key`, loaded under the storage root key it was wrapped under, which is
-/// flushed again where it was derived for this: the key's handle.
+/// The key `private` and `public` are, loaded under `parent`, which is
+/// flushed again where it was derived for this: the key's handle, or why
+/// not, as `doing` reads it.
+fn load_under(
+    tpm: &mut Tpm<impl TpmTransport>,
+    parent: Parent,
+    (private, public): (Tpm2bPrivate, Tpm2bPublic),
+    backoff: Duration,
+    doing: Doing,
+) -> Result<u32, HardwareError> {
+    let loaded = patiently(backoff, || {
+        tpm.load(parent.handle(), private, public.clone())
+    });
+    parent.let_go(tpm);
+    loaded.map_err(|failure| hardware_error(failure, doing))
+}
+
+/// `key`, loaded under the storage root key it was wrapped under: the
+/// key's handle.
 fn load_key(
     tpm: &mut Tpm<impl TpmTransport>,
     key: &WrappedKey,
     backoff: Duration,
 ) -> Result<u32, HardwareError> {
-    let (private, public) = key.blobs()?;
+    let blobs = key.blobs()?;
     let parent = parent_of(tpm, key, backoff)?;
-    let loaded = patiently(backoff, || {
-        tpm.load(parent.handle(), private, public.clone())
-    });
-    parent.let_go(tpm);
-    loaded.map_err(|failure| hardware_error(failure, Doing::LoadKey))
+    load_under(tpm, parent, blobs, backoff, Doing::LoadKey)
 }
 
 /// A new key made in the TPM and loaded, wrapped under the storage root key
-/// it resolves: the key as the marker keeps it, and its handle.
+/// it resolves: the key as the marker keeps it, and its handle. A key made
+/// that will not load is let go of, as nothing records it.
 fn make_key(
     tpm: &mut Tpm<impl TpmTransport>,
     backoff: Duration,
 ) -> Result<(WrappedKey, u32), HardwareError> {
     let parent = parent_for_a_new_key(tpm, backoff)?;
-    let made = patiently(backoff, || tpm.create_key(parent.handle()))
-        .map_err(|failure| hardware_error(failure, Doing::MakeKey))
-        .and_then(|(private, public)| {
-            let key = WrappedKey {
-                parent_srk: parent.recorded(),
-                private_blob: marshalled(&private),
-                public_blob: marshalled(&public),
-            };
-            let handle = patiently(backoff, || {
-                tpm.load(parent.handle(), private, public.clone())
-            })
-            .map_err(|failure| hardware_error(failure, Doing::LoadKey))?;
-            Ok((key, handle))
-        });
-    parent.let_go(tpm);
-    made
+    let (private, public) = match patiently(backoff, || tpm.create_key(parent.handle())) {
+        Ok(made) => made,
+        Err(failure) => {
+            parent.let_go(tpm);
+            return Err(hardware_error(failure, Doing::MakeKey));
+        }
+    };
+    let key = WrappedKey {
+        parent_srk: parent.recorded(),
+        private_blob: marshalled(&private),
+        public_blob: marshalled(&public),
+    };
+    let handle = load_under(tpm, parent, (private, public), backoff, Doing::LoadNewKey)?;
+    Ok((key, handle))
 }
 
 /// A key loaded in the TPM, as its signing thread holds it: loaded again,
-/// once the TPM is reopened, where the TPM no longer knows its handle, and
+/// once the TPM is reopened, where the TPM no longer has it loaded, and
 /// unloaded once nothing signs with it.
 struct LoadedKey<T: TpmTransport> {
     tpm: Tpm<T>,
     key: WrappedKey,
-    handle: u32,
+    /// Its handle: none while a reload has failed, so the next signature
+    /// loads it first rather than ask a handle that names nothing, or
+    /// another's object.
+    handle: Option<u32>,
     backoff: Duration,
 }
 
 impl<T: TpmTransport> SigningHandle for LoadedKey<T> {
     fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, HandleFailure> {
+        let Some(handle) = self.handle else {
+            return Err(HandleFailure::HandleLost(anyhow!(
+                "the key is not loaded, as it did not load again when last asked"
+            )));
+        };
         let digest = ring::digest::digest(&ring::digest::SHA256, message);
         let (r, s) = self
             .tpm
-            .sign(self.handle, digest.as_ref())
+            .sign(handle, digest.as_ref())
             .map_err(handle_failure)?;
         ecdsa_der_from_rs(&r, &s).map_err(|error| {
             HandleFailure::Failed(HardwareError::Transient(
@@ -845,19 +922,23 @@ impl<T: TpmTransport> SigningHandle for LoadedKey<T> {
     fn reopen(&mut self) -> Result<(), HardwareError> {
         // Where the TPM still knows the handle, it is let go of first; where
         // the device was reopened under it, the handle may name another's.
-        self.tpm.let_go(self.handle, "the key");
+        if let Some(handle) = self.handle.take() {
+            self.tpm.let_go(handle, "the key");
+        }
         self.tpm
             .transport
             .reopen()
             .map_err(|error| device_error(&error))?;
-        self.handle = load_key(&mut self.tpm, &self.key, self.backoff)?;
+        self.handle = Some(load_key(&mut self.tpm, &self.key, self.backoff)?);
         Ok(())
     }
 }
 
 impl<T: TpmTransport> Drop for LoadedKey<T> {
     fn drop(&mut self) {
-        self.tpm.let_go(self.handle, "the key");
+        if let Some(handle) = self.handle {
+            self.tpm.let_go(handle, "the key");
+        }
     }
 }
 
@@ -892,7 +973,7 @@ impl<D: TpmDevice> LinuxTpmKeyStore<D> {
         let loaded = LoadedKey {
             tpm,
             key,
-            handle,
+            handle: Some(handle),
             backoff: self.signing.busy_backoff,
         };
         // Once the loaded key is moved here, dropping it unloads the key.
@@ -1042,6 +1123,22 @@ mod tests {
         }
     }
 
+    /// How a [`FakeTpm`]'s device fails to open.
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        Kind(io::ErrorKind),
+        Errno(i32),
+    }
+
+    impl Refusal {
+        fn error(self) -> io::Error {
+            match self {
+                Self::Kind(kind) => io::Error::from(kind),
+                Self::Errno(errno) => io::Error::from_raw_os_error(errno),
+            }
+        }
+    }
+
     /// How a [`FakeTpm`] fails a command, in place of answering it.
     #[derive(Clone, Copy, Debug)]
     enum Fault {
@@ -1086,7 +1183,13 @@ mod tests {
         /// they are answered.
         failing: HashMap<Command, VecDeque<Fault>>,
         /// What the next opens of the device fail with, in turn.
-        refusing_opens: VecDeque<io::ErrorKind>,
+        refusing_opens: VecDeque<Refusal>,
+        /// What the next reopens of the device fail with, in turn.
+        refusing_reopens: VecDeque<Refusal>,
+        /// Whether the TPM is reached through the kernel's resource
+        /// manager, which fails a command naming a key it has no context
+        /// of with `EINVAL`, rather than passing it to the TPM.
+        resource_manager: bool,
         /// Every command, in turn, and whether it was authorized.
         calls: Vec<(Command, bool)>,
         /// The template each `CreatePrimary` and `Create` was given.
@@ -1133,8 +1236,18 @@ mod tests {
                 .push_back(fault);
         }
 
-        fn refuse_open(&self, kind: io::ErrorKind) {
-            self.state().refusing_opens.push_back(kind);
+        fn refuse_open(&self, refusal: Refusal) {
+            self.state().refusing_opens.push_back(refusal);
+        }
+
+        fn refuse_reopen(&self, refusal: Refusal) {
+            self.state().refusing_reopens.push_back(refusal);
+        }
+
+        /// Reaches the TPM through the kernel's resource manager from now
+        /// on, as `/dev/tpmrm0` does.
+        fn behind_a_resource_manager(&self) {
+            self.state().resource_manager = true;
         }
 
         /// How many commands of the kind were sent.
@@ -1211,6 +1324,14 @@ mod tests {
             let called = Command::of(code);
             let authorized = frame.tag().unwrap() == TpmSt::Sessions;
             let mut state = self.state();
+            if state.resource_manager
+                && let Some(handle) = frame.handles().unwrap().get(..4)
+            {
+                let handle = u32::from_be_bytes(handle.try_into().unwrap());
+                if handle >> 24 == 0x80 && !state.transient.contains_key(&handle) {
+                    return Err(io::Error::from_raw_os_error(EINVAL));
+                }
+            }
             state.calls.push((called, authorized));
             match state.failing.get_mut(&called).and_then(VecDeque::pop_front) {
                 Some(Fault::Code(code)) => return Ok(refusal(code)),
@@ -1390,6 +1511,7 @@ mod tests {
     /// `TPM_RC_VALUE`, of the command's first parameter.
     const TPM_RC_VALUE_1: u32 = 0x1C4;
     const TPM_RC_COMMAND_CODE: u32 = 0x143;
+    const TPM_RC_FAILURE: u32 = 0x101;
     /// The key at the command's first handle is not loaded, as a TPM
     /// restarted since answers.
     const TPM_RC_REFERENCE_H0: u32 = 0x910;
@@ -1467,8 +1589,12 @@ mod tests {
         }
 
         fn reopen(&mut self) -> io::Result<()> {
-            self.0.state().reopens += 1;
-            Ok(())
+            let mut state = self.0.state();
+            state.reopens += 1;
+            match state.refusing_reopens.pop_front() {
+                Some(refusal) => Err(refusal.error()),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1479,7 +1605,7 @@ mod tests {
             let mut state = self.state();
             state.opens += 1;
             match state.refusing_opens.pop_front() {
-                Some(kind) => Err(io::Error::from(kind)),
+                Some(refusal) => Err(refusal.error()),
                 None => Ok(FakeTpmTransport(self.clone())),
             }
         }
@@ -1555,33 +1681,56 @@ mod tests {
 
     /// A probe opens the device and closes it again, sending the TPM
     /// nothing: a device refused to this user is for its user to put right,
-    /// and one not there, or not opening, is no TPM to keep a key in.
+    /// one not there, or with no TPM behind it (`ENODEV`, `ENXIO`), is no
+    /// TPM to keep a key in, and one failing to open otherwise may open
+    /// shortly, so is no reason to keep a key in software.
     #[test]
     fn a_probe_opens_the_device_and_asks_the_tpm_nothing() {
         let tpm = FakeTpm::new();
         let store = store_over(&tpm);
         assert_eq!(store.probe(), HardwareProbe::Available);
 
-        tpm.refuse_open(io::ErrorKind::PermissionDenied);
+        tpm.refuse_open(Refusal::Kind(io::ErrorKind::PermissionDenied));
         assert_eq!(
             store.probe(),
             HardwareProbe::FixableBlock(HardwareCause::LinuxTpmPermissionDenied)
         );
-        tpm.refuse_open(io::ErrorKind::NotFound);
+        tpm.refuse_open(Refusal::Kind(io::ErrorKind::NotFound));
         let HardwareProbe::Unavailable(HardwareCause::NoHardware(detail)) = store.probe() else {
             panic!("no device is no TPM");
         };
         assert_eq!(detail, "there is no /dev/tpmrm0");
-        tpm.refuse_open(io::ErrorKind::Other);
-        let HardwareProbe::Unavailable(HardwareCause::NoHardware(detail)) = store.probe() else {
-            panic!("a device that does not open is no TPM");
-        };
-        assert!(
-            detail.starts_with("/dev/tpmrm0 could not be opened"),
-            "{detail}"
-        );
+        for errno in [ENODEV, ENXIO] {
+            tpm.refuse_open(Refusal::Errno(errno));
+            let HardwareProbe::Unavailable(HardwareCause::NoHardware(detail)) = store.probe()
+            else {
+                panic!("a device with no TPM behind it is no TPM");
+            };
+            assert!(
+                detail.starts_with("/dev/tpmrm0 has no TPM behind it"),
+                "{detail}"
+            );
+        }
+        for refusal in [
+            Refusal::Kind(io::ErrorKind::Other),
+            Refusal::Kind(io::ErrorKind::Interrupted),
+        ] {
+            tpm.refuse_open(refusal);
+            let HardwareProbe::Transient(detail) = store.probe() else {
+                panic!("a device that does not open now may open shortly: {refusal:?}");
+            };
+            assert!(
+                detail.contains("/dev/tpmrm0 could not be opened"),
+                "{detail}"
+            );
+        }
+        tpm.refuse_open(Refusal::Kind(io::ErrorKind::Other));
+        assert!(matches!(
+            store.create("label").err().unwrap(),
+            HardwareError::Transient(_)
+        ));
 
-        assert_eq!(tpm.state().opens, 4);
+        assert_eq!(tpm.state().opens, 8);
         assert!(tpm.sent().is_empty(), "nothing is asked of the TPM");
     }
 
@@ -1893,10 +2042,10 @@ mod tests {
 
     /// A key the TPM no longer has loaded (`TPM_RC_HANDLE`,
     /// `TPM_RC_REFERENCE_H0`), or whose device failed under it (`EIO`,
-    /// `ENODEV`), as after the machine slept, is loaded again once, the device reopened, within the
-    /// signature; lost again at once, the signature fails and may pass, and
-    /// the next is asked afresh. Any other failure of the device is not
-    /// healed so.
+    /// `ENODEV`), as after the machine slept, is loaded again once, the
+    /// device reopened, within the signature; lost again at once, the
+    /// signature fails and may pass, and the next is asked afresh. Any other
+    /// failure of the device is not healed so.
     #[test]
     fn a_lost_key_is_loaded_again_once() {
         let tpm = FakeTpm::new();
@@ -1959,10 +2108,10 @@ mod tests {
             } else {
                 PermanentLossReason::LinuxTpmIntegrity
             };
-            assert!(
-                matches!(refused(&error), HardwareError::PermanentRefusal(reason) if *reason == expected),
-                "{error:#}"
-            );
+            let HardwareError::PermanentRefusal(reason) = refused(&error) else {
+                panic!("refused for good: {error:#}");
+            };
+            assert_eq!(*reason, expected);
             assert_eq!(tpm.state().reopens, 1, "reopened once, and not again");
             assert_eq!(tpm.calls(Command::Sign), 1);
         }
@@ -1987,6 +2136,7 @@ mod tests {
                 Doing::ReadSrk,
                 Doing::DeriveSrk,
                 Doing::MakeKey,
+                Doing::LoadNewKey,
                 Doing::Sign,
             ] {
                 assert!(
@@ -2018,6 +2168,9 @@ mod tests {
             answered(TPM_RC_REFERENCE_H0),
             TpmFailure::Io(io::Error::from_raw_os_error(EIO)),
             TpmFailure::Io(io::Error::from_raw_os_error(ENODEV)),
+            TpmFailure::Io(io::Error::from_raw_os_error(ENOENT)),
+            TpmFailure::Io(io::Error::from_raw_os_error(EINVAL)),
+            TpmFailure::Io(io::Error::from_raw_os_error(EFAULT)),
         ] {
             assert!(matches!(handle_failure(lost), HandleFailure::HandleLost(_)));
         }
@@ -2029,6 +2182,98 @@ mod tests {
             hardware_error(answered(0x0B0F_0000), Doing::Sign).to_string(),
             "the TPM 2.0 could not sign: it answered 0x0b0f0000"
         );
+    }
+
+    /// Through the kernel's resource manager, as `/dev/tpmrm0` is, a key
+    /// whose context the manager lost, as after the machine slept, fails
+    /// the signature's write (`EINVAL` for a handle it no longer maps;
+    /// `ENOENT`, `EINVAL` or `EFAULT` for a context that will not load
+    /// again after a TPM reset): the key is loaded again once, the device
+    /// reopened, within the signature.
+    #[test]
+    fn a_key_the_resource_manager_lost_is_loaded_again() {
+        let tpm = FakeTpm::new();
+        tpm.behind_a_resource_manager();
+        let store = store_over(&tpm);
+        let (_, signer) = store.create("label").unwrap();
+        let public_key = signer.public_key().to_vec();
+
+        tpm.invalidate_handles();
+        assert_fake_signed(&public_key, b"message", &signer.sign(b"message").unwrap());
+        assert_eq!(tpm.state().reopens, 1);
+        assert_eq!(
+            tpm.calls(Command::Sign),
+            1,
+            "the failed write reached no TPM"
+        );
+
+        for errno in [ENOENT, EINVAL, EFAULT] {
+            tpm.fail_next(Command::Sign, Fault::Errno(errno));
+            assert_fake_signed(&public_key, b"message", &signer.sign(b"message").unwrap());
+        }
+        assert_eq!(tpm.state().reopens, 4);
+        drop(signer);
+        assert_eq!(tpm.loaded(), 0);
+    }
+
+    /// A key whose reload fails, its device not reopening or the key not
+    /// loading, is left unloaded rather than named by a handle that names
+    /// nothing, or another's object: the next signature loads it first,
+    /// never sending a signature or a flush to the stale handle.
+    #[test]
+    fn a_key_whose_reload_fails_is_loaded_by_the_next_signature() {
+        for failing in ["reopen", "load"] {
+            let tpm = FakeTpm::new();
+            let store = store_over(&tpm);
+            let (_, signer) = store.create("label").unwrap();
+            let public_key = signer.public_key().to_vec();
+
+            tpm.invalidate_handles();
+            match failing {
+                "reopen" => tpm.refuse_reopen(Refusal::Kind(io::ErrorKind::Other)),
+                _ => tpm.fail_next(Command::Load, Fault::Code(TPM_RC_FAILURE)),
+            }
+            assert!(
+                matches!(
+                    refused(&signer.sign(b"message").unwrap_err()),
+                    HardwareError::Transient(_)
+                ),
+                "{failing}"
+            );
+
+            let sent = tpm.sent().len();
+            assert_fake_signed(&public_key, b"again", &signer.sign(b"again").unwrap());
+            assert_eq!(
+                tpm.sent()[sent..],
+                [
+                    Command::CreatePrimary,
+                    Command::Load,
+                    Command::FlushContext,
+                    Command::Sign,
+                ],
+                "{failing}"
+            );
+            drop(signer);
+            assert_eq!(tpm.loaded(), 0, "{failing}");
+        }
+    }
+
+    /// A key the TPM made but would not load at once was never recorded,
+    /// so is no key lost: making it fails as may pass, and nothing of it
+    /// is left loaded.
+    #[test]
+    fn a_key_just_made_that_will_not_load_is_no_key_lost() {
+        let tpm = FakeTpm::new();
+        let store = store_over(&tpm);
+        for code in [TPM_RC_INTEGRITY_1, TPM_RC_VALUE_1] {
+            tpm.fail_next(Command::Load, Fault::Code(code));
+            assert!(matches!(
+                store.create("label").err().unwrap(),
+                HardwareError::Transient(_)
+            ));
+            assert_eq!(tpm.loaded(), 0);
+        }
+        store.create("label").unwrap();
     }
 
     /// A reader handing a frame over in pieces of its own choosing.
@@ -2123,6 +2368,7 @@ mod tests {
             os::unix::net::UnixStream,
             path::{Path, PathBuf},
             process::{Child, Command as Process, Stdio},
+            thread,
             time::Instant,
         };
 

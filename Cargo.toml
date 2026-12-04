@@ -234,7 +234,7 @@ uuid = "1.18.1"
 rqrr = { version = "0.11.0", default-features = false }
 # The TPM 2.0 frames a Linux TPM's store speaks (ADR-0097), which its tests answer on every platform, where a stand-in
 # for the TPM answers in its place.
-tpm2-protocol = "1.2.5"
+tpm2-protocol = "~1.2.5"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A Secret Service of the tests' own, which the Linux identity store is tested against over a peer-to-peer connection.
@@ -254,7 +254,7 @@ secret-service = { version = "5.2.0", features = ["rt-tokio-crypto-rust"] }
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 # Speaks TPM 2.0 to /dev/tpmrm0, where a Server keeps a hardware-backed identity key (ADR-0097): `no_std`, with no
 # dependencies of its own, so nothing links tpm2-tss and nothing is built from C.
-tpm2-protocol = "1.2.5"
+tpm2-protocol = "~1.2.5"
 
 # The login keychain a Server keeps its identity key in on macOS (ADR-0050), through Keychain Services' item
 # API. Both are already built for rustls-platform-verifier. The Secure Enclave a Server keeps a hardware-backed
