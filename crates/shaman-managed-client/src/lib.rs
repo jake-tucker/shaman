@@ -38,6 +38,7 @@ use crate::{
 };
 
 mod administration;
+pub mod apply_helper;
 pub mod build_identity;
 pub mod channel;
 mod event_stream;

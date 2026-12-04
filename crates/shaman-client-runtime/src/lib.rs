@@ -56,4 +56,4 @@ mod timers;
 pub use asks::{Ask, Replier, Replies, Reply, RuntimeRequest, Ticket, Wants, Whereabouts, replies};
 pub use client::{Client, OwnRequestContext};
 pub use events::{Event, Handed, RuntimeEvent};
-pub use runtime::{Runtime, RuntimeTimings};
+pub use runtime::{ApplySpawn, Runtime, RuntimeTimings};

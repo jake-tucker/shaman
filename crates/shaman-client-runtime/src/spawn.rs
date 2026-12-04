@@ -1554,12 +1554,13 @@ mod tests;
 /// its apply helper's journal beneath `updates`, answering on `arrivals`. A
 /// rollback's Notice is claimed as the Client run `claimant`, again while it
 /// is not heard, so a Server that could not answer at first is asked once it
-/// can.
+/// can; an apply is begun as `apply_spawn` says.
 pub(crate) fn spawn_update_ask(
     commands: Administration,
     local: SessionCommands,
     ask: shaman_client_model::update::UpdateAsk,
     claimant: uuid::Uuid,
+    apply_spawn: crate::runtime::ApplySpawn,
     updates: Option<crate::runtime::UpdateFiles>,
     arrivals: UnboundedSender<Arrival>,
 ) {
@@ -1591,16 +1592,15 @@ pub(crate) fn spawn_update_ask(
             },
             UpdateAsk::Apply => match commands
                 .apply_update(shaman_protocol::update::ApplyUpdateRequest {
-                    caller_spawn: false,
+                    caller_spawn: apply_spawn == crate::runtime::ApplySpawn::ByClient,
                     gui_env: graphical_environment(),
                 })
                 .await
+                .map_err(|error| error.to_string())
+                .and_then(spawn_handed_helper)
             {
-                Ok(_) => UpdateAnswer::Applying,
-                Err(error) => UpdateAnswer::Refused {
-                    ask,
-                    message: error.to_string(),
-                },
+                Ok(()) => UpdateAnswer::Applying,
+                Err(message) => UpdateAnswer::Refused { ask, message },
             },
             UpdateAsk::ClaimRollback(notice) => {
                 let mut backoff = RecoveryBackoff::new(
@@ -1638,6 +1638,24 @@ pub(crate) fn spawn_update_ask(
     });
 }
 
+/// Spawns the apply helper the Server handed this Client to spawn, where it handed one: it names the helper and its
+/// handoff only where the Client asked to spawn it. The helper is reaped on a thread of its own, should it end while
+/// this Client still runs.
+fn spawn_handed_helper(
+    applying: shaman_protocol::update::ApplyUpdateResponse,
+) -> std::result::Result<(), String> {
+    let (Some(helper), Some(handoff)) = (applying.helper_exe, applying.handoff_path) else {
+        return Ok(());
+    };
+    match shaman_managed_client::apply_helper::spawn(&helper, &handoff) {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            Ok(())
+        }
+        Err(error) => Err(format!("the update could not be started: {error}")),
+    }
+}
+
 /// The apply helper's journal beneath `updates`, and whether a helper runs.
 fn read_journal(updates: &std::path::Path) -> shaman_client_model::update::JournalReading {
     shaman_client_model::update::JournalReading {
@@ -1667,7 +1685,36 @@ fn graphical_environment() -> std::collections::HashMap<String, String> {
 
 #[cfg(test)]
 mod update_tests {
-    use super::read_journal;
+    use super::{read_journal, spawn_handed_helper};
+    use shaman_protocol::update::ApplyUpdateResponse;
+
+    fn handed(helper: Option<std::path::PathBuf>) -> ApplyUpdateResponse {
+        ApplyUpdateResponse {
+            target_version: "0.6.0".to_owned(),
+            handoff_path: helper
+                .as_ref()
+                .map(|_| std::path::PathBuf::from("handoff.json")),
+            helper_exe: helper,
+        }
+    }
+
+    #[test]
+    fn a_helper_is_spawned_only_where_the_server_handed_one_and_a_spawn_that_fails_says_why() {
+        assert_eq!(
+            spawn_handed_helper(handed(None)),
+            Ok(()),
+            "a Server that spawns the helper itself hands none"
+        );
+        // Any executable stands in for the helper: what it makes of its arguments is not this test's.
+        let executable = std::env::current_exe().unwrap();
+        assert_eq!(spawn_handed_helper(handed(Some(executable))), Ok(()));
+        let missing = tempfile::tempdir().unwrap().path().join("no-such-shaman");
+        let refused = spawn_handed_helper(handed(Some(missing))).unwrap_err();
+        assert!(
+            refused.starts_with("the update could not be started: "),
+            "{refused}"
+        );
+    }
 
     #[test]
     fn a_journal_is_read_whole_or_not_at_all_beside_whether_a_helper_runs() {

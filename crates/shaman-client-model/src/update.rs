@@ -22,8 +22,9 @@ use std::collections::HashSet;
 use shaman_protocol::{
     Outlook, SessionListItem,
     update::{
-        ApplyJournal, ApplyPhase, ManualGuidance, ReleaseNotesResponse, ReleaseSummary,
-        ReleaseTrack, RollbackNotice, UpdateSnapshot, UpdateState,
+        ApplyJournal, ApplyPhase, InstallKind, ManualGuidance, ManualReason, ReleaseNotesResponse,
+        ReleaseSummary, ReleaseTrack, RollbackNotice, UpdateSnapshot, UpdateState,
+        VerificationSummary,
     },
 };
 use uuid::Uuid;
@@ -833,6 +834,67 @@ pub fn track_words(track: ReleaseTrack) -> &'static str {
     match track {
         ReleaseTrack::Stable => "stable track",
     }
+}
+
+/// What a Client says an apply is doing at `step`, moving to `target`: none
+/// at the handoff, which each Client words as it hands over its own way.
+pub fn apply_step_words(step: ApplyStep, target: &str) -> Option<String> {
+    Some(match step {
+        ApplyStep::Stopping => "Stopping the local server…".to_owned(),
+        ApplyStep::Snapshotting => "Snapshotting the session database…".to_owned(),
+        ApplyStep::Replacing => "Replacing installed binaries…".to_owned(),
+        ApplyStep::Starting => format!("Starting v{target} and verifying /health…"),
+        ApplyStep::Handoff => return None,
+    })
+}
+
+/// What a Client says while an apply's helper puts `from` back, `target`
+/// having failed to start.
+pub fn rolling_back_words(from: &str, target: &str) -> String {
+    format!("v{target} failed to start; restoring v{from}…")
+}
+
+/// What a Client says beside an apply under way of what happens should
+/// `target` fail to start: `from` is put back.
+pub fn rollback_reassurance(from: &str, target: &str) -> String {
+    format!("If v{target} fails to start, Shaman restores v{from} and its session database.")
+}
+
+/// What a Client calls the kind of install an update replaces.
+pub fn install_kind_words(kind: InstallKind) -> &'static str {
+    match kind {
+        InstallKind::Desktop => "Desktop app",
+        InstallKind::Bare => "Bare shaman",
+    }
+}
+
+/// Why an update is to be installed by hand, as a Client heads its guidance.
+pub fn manual_reason_words(reason: ManualReason) -> &'static str {
+    match reason {
+        ManualReason::ExternallyManaged => "Upgrade with your package manager",
+        ManualReason::NotWritable => "Install location is not writable",
+        ManualReason::UpdaterTooOld => "Needs a newer installer",
+        ManualReason::TargetMissing => "No build for this platform yet",
+        ManualReason::AppManagementDenied => "Blocked by macOS",
+    }
+}
+
+/// What a staged update was checked for before it was made ready, each with
+/// whether it passed: its manifest's signature, its archive's digest, and its
+/// code signature beside the smoke check where the platform checks one, the
+/// smoke check alone otherwise.
+pub fn verification_items(checks: &VerificationSummary) -> [(bool, &'static str); 3] {
+    [
+        (checks.manifest_signature, "Ed25519 manifest verified"),
+        (checks.archive_digest, "SHA-256 archive digest"),
+        match checks.code_signature {
+            Some(signed) => (
+                signed && checks.smoke_check,
+                "Apple Developer ID + smoke test",
+            ),
+            None => (checks.smoke_check, "Pre-swap --version smoke test"),
+        },
+    ]
 }
 
 /// The Titles of the Sessions of `listing` with a working Turn, which an

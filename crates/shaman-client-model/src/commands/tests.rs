@@ -600,8 +600,6 @@ fn the_six_tui_commands_and_four_desktop_commands_declare_their_client() {
         SemanticCommandId::ServeOpen,
         SemanticCommandId::RelayOpen,
         SemanticCommandId::ThemeList,
-        // Until the desktop app carries out the software update's commands.
-        SemanticCommandId::UpdateOpen,
     ]
     .into_iter()
     .collect();

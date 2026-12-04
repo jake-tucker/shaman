@@ -615,27 +615,7 @@ fn timestamp_of(text: &str) -> Option<SessionTimestamp> {
 /// Spawns `exe __apply-update --handoff <handoff>`, detached from the Server so it outlives it, with no console on
 /// Windows and none of the Server's standard streams, answering what resolves once it exits.
 pub(crate) fn spawn_apply_helper(exe: &Path, handoff: &Path) -> std::io::Result<HelperExit> {
-    let mut command = std::process::Command::new(exe);
-    command
-        .arg("__apply-update")
-        .arg("--handoff")
-        .arg(handoff)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-    let mut child = command.spawn()?;
+    let mut child = shaman_managed_client::apply_helper::spawn(exe, handoff)?;
     Ok(Box::pin(async move {
         let _ = tokio::task::spawn_blocking(move || child.wait()).await;
     }))

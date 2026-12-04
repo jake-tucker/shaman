@@ -61,11 +61,6 @@ impl Default for RuntimeTimings {
     }
 }
 
-/// What the runtime reads and carries out for one Client, on a tokio
-/// runtime: its Servers' streams, what each of its asks comes to, and the
-/// timers that wake it. It holds the managed Client and what the Client
-/// supplies, and not the Client's model: [`Self::next`] hands the Client
-/// each event, and [`Self::carry_out`] takes the Client's reply.
 /// Where an apply helper keeps its journal and lock, and how often a watched
 /// apply's journal is read.
 #[derive(Clone, Debug)]
@@ -74,6 +69,22 @@ pub(crate) struct UpdateFiles {
     pub(crate) journal_poll: Duration,
 }
 
+/// How an apply this Client asks for is begun: by the Server spawning its
+/// helper, or by this Client spawning the helper the Server names, as the
+/// desktop app does on macOS so the helper carries the app's signature for
+/// App Management (ADR-0100).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ApplySpawn {
+    #[default]
+    ByServer,
+    ByClient,
+}
+
+/// What the runtime reads and carries out for one Client, on a tokio
+/// runtime: its Servers' streams, what each of its asks comes to, and the
+/// timers that wake it. It holds the managed Client and what the Client
+/// supplies, and not the Client's model: [`Self::next`] hands the Client
+/// each event, and [`Self::carry_out`] takes the Client's reply.
 pub struct Runtime<C: Client> {
     managed: ManagedClient,
     /// Where this machine's updater keeps an apply helper's journal and lock,
@@ -84,6 +95,8 @@ pub struct Runtime<C: Client> {
     /// Server: one for the whole run, so a claim asked again is known for the
     /// same one.
     notice_claimant: uuid::Uuid,
+    /// Who spawns the helper of an apply this Client asks for.
+    apply_spawn: ApplySpawn,
     client: C,
     timings: RuntimeTimings,
     whereabouts: Whereabouts,
@@ -232,6 +245,7 @@ impl<C: Client> Runtime<C> {
             managed,
             updates: None,
             notice_claimant: uuid::Uuid::new_v4(),
+            apply_spawn: ApplySpawn::ByServer,
             client,
             timings,
             whereabouts,
@@ -264,6 +278,12 @@ impl<C: Client> Runtime<C> {
             dir: updates_dir,
             journal_poll,
         });
+        self
+    }
+
+    /// The runtime, beginning an apply its Client asks for as `apply_spawn` says.
+    pub fn spawning_apply_helper(mut self, apply_spawn: ApplySpawn) -> Self {
+        self.apply_spawn = apply_spawn;
         self
     }
 
@@ -1464,6 +1484,7 @@ impl<C: Client> Runtime<C> {
                 self.commands_for(Outlook::Local),
                 ask,
                 self.notice_claimant,
+                self.apply_spawn,
                 self.updates.clone(),
                 self.arrivals.clone(),
             ),

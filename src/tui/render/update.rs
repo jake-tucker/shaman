@@ -10,13 +10,14 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 use shaman_client_model::update::{
-    ApplyStep, LocalWork, ReleaseNotesReading, download_percent, release_note_items,
-    scope_sentence, track_words, working_sentence,
+    ApplyStep, LocalWork, ReleaseNotesReading, apply_step_words, download_percent,
+    install_kind_words, manual_reason_words, release_note_items, rollback_reassurance,
+    rolling_back_words, scope_sentence, track_words, verification_items, working_sentence,
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    protocol::update::{InstallKind, ManualReason, UpdateEligibility, UpdateSnapshot, UpdateState},
+    protocol::update::{UpdateEligibility, UpdateSnapshot, UpdateState},
     theme::Theme,
 };
 
@@ -314,10 +315,7 @@ fn rail_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>>
         truncate_to_width(&transition(snapshot), width),
         bold,
     )];
-    let kind = match snapshot.install_kind {
-        InstallKind::Desktop => "Desktop app",
-        InstallKind::Bare => "Bare shaman",
-    };
+    let kind = install_kind_words(snapshot.install_kind);
     lines.push(Line::styled(
         truncate_to_width(&format!("{kind} · {}", track_words(snapshot.track)), width),
         theme.text.subdued,
@@ -379,20 +377,10 @@ fn status_lines(
         Line::styled(truncate_to_width(&format!("{glyph} {what}"), width), style)
     };
     match &snapshot.state {
-        UpdateState::Ready { checks, .. } => {
-            let mut lines = vec![
-                checked(checks.manifest_signature, "Ed25519 manifest verified"),
-                checked(checks.archive_digest, "SHA-256 archive digest"),
-            ];
-            lines.push(match checks.code_signature {
-                Some(signed) => checked(
-                    signed && checks.smoke_check,
-                    "Apple Developer ID + smoke test",
-                ),
-                None => checked(checks.smoke_check, "Pre-swap --version smoke test"),
-            });
-            lines
-        }
+        UpdateState::Ready { checks, .. } => verification_items(checks)
+            .into_iter()
+            .map(|(passed, what)| checked(passed, what))
+            .collect(),
         UpdateState::Downloading {
             release,
             bytes_downloaded,
@@ -435,13 +423,7 @@ fn status_lines(
             manual_only: Some(guidance),
             ..
         } => {
-            let badge = match guidance.reason {
-                ManualReason::ExternallyManaged => "Upgrade with your package manager",
-                ManualReason::NotWritable => "Install location is not writable",
-                ManualReason::UpdaterTooOld => "Needs a newer installer",
-                ManualReason::TargetMissing => "No build for this platform yet",
-                ManualReason::AppManagementDenied => "Blocked by macOS",
-            };
+            let badge = manual_reason_words(guidance.reason);
             let mut lines = vec![Line::styled(
                 truncate_to_width(&format!("! {badge}"), width),
                 theme.feedback.warning.add_modifier(Modifier::BOLD),
@@ -594,16 +576,13 @@ pub(in crate::tui) fn render_applying(frame: &mut Frame<'_>, state: &TuiState, t
     let content = usize::from(width.saturating_sub(2));
     let mut lines = Vec::new();
     for step in ApplyStep::ALL {
-        let label = match step {
-            ApplyStep::Stopping => "Stopping the local server…".to_owned(),
-            ApplyStep::Snapshotting => "Snapshotting the session database…".to_owned(),
-            ApplyStep::Replacing => "Replacing installed binaries…".to_owned(),
-            ApplyStep::Starting => format!("Starting v{target} and verifying /health…"),
-            ApplyStep::Handoff if apply.initiated() && cfg!(unix) => {
+        let label = apply_step_words(step, target).unwrap_or_else(|| {
+            if apply.initiated() && cfg!(unix) {
                 format!("Restarting this terminal on v{target}…")
+            } else {
+                format!("Handing over to v{target}…")
             }
-            ApplyStep::Handoff => format!("Handing over to v{target}…"),
-        };
+        });
         let (glyph, glyph_style, text_style) = if step < apply.step {
             ("✓".to_owned(), theme.feedback.success, theme.text.subdued)
         } else if step == apply.step && !apply.rolling_back {
@@ -627,8 +606,9 @@ pub(in crate::tui) fn render_applying(frame: &mut Frame<'_>, state: &TuiState, t
         lines.push(Line::default());
         lines.extend(wrap(
             &format!(
-                "{} v{target} failed to start; restoring v{from}…",
-                spinner::frame(state.spinner_frame)
+                "{} {}",
+                spinner::frame(state.spinner_frame),
+                rolling_back_words(from, target)
             ),
             content,
             theme.feedback.error,
@@ -636,7 +616,7 @@ pub(in crate::tui) fn render_applying(frame: &mut Frame<'_>, state: &TuiState, t
     }
     lines.push(Line::default());
     lines.extend(wrap(
-        &format!("If v{target} fails to start, Shaman restores v{from} and its session database."),
+        &rollback_reassurance(from, target),
         content,
         theme.text.subdued,
     ));
