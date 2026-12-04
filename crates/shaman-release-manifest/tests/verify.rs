@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use shaman_release_manifest::{
-    ArchiveKind, Artifact, Artifacts, EMBEDDED_PUBLIC_KEYS, Expectation, FileRef, InvalidDocument,
-    MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, Manifest, RelativeFilename, ReleaseTrack, Sha256,
-    SignatureEntry, SignatureEnvelope, SigningKey, TrustedKey, VerifyError, Version, sign_manifest,
-    to_document, verify_manifest, verify_signatures,
+    ArchiveKind, Artifact, Artifacts, EMBEDDED_PUBLIC_KEYS, FileRef, InvalidDocument,
+    MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, Manifest, RelativeFilename, ReleaseTrack,
+    RequestedRelease, Sha256, SignatureEntry, SignatureEnvelope, SigningKey, TrustedKey,
+    VerifyError, Version, sign_manifest, to_document, verify_manifest, verify_signatures,
 };
 
 const RUNNING: Version = Version::new(0, 5, 0);
@@ -21,9 +21,11 @@ fn key() -> SigningKey {
 
 fn artifact(filename: &str, archive: ArchiveKind) -> Artifact {
     Artifact {
-        filename: RelativeFilename::new(filename).unwrap(),
-        sha256: Sha256::of(filename.as_bytes()),
-        size: 1234,
+        file: FileRef {
+            filename: RelativeFilename::new(filename).unwrap(),
+            sha256: Sha256::of(filename.as_bytes()),
+            size: 1234,
+        },
         archive,
     }
 }
@@ -63,12 +65,18 @@ fn manifest(version: &str) -> Manifest {
     }
 }
 
-fn expect(tag: &str) -> Expectation<'_> {
-    Expectation {
+/// Verifies as an updater of version [`RUNNING`] does, having asked for the stable release `tag`.
+fn verify_release(
+    manifest: &[u8],
+    signatures: &[u8],
+    trusted: &[TrustedKey],
+    tag: &str,
+) -> Result<Manifest, VerifyError> {
+    let requested = RequestedRelease {
         track: ReleaseTrack::Stable,
         tag,
-        running_version: RUNNING,
-    }
+    };
+    verify_manifest(manifest, signatures, trusted, &requested, RUNNING)
 }
 
 fn trust(keys: &[&SigningKey]) -> Vec<TrustedKey> {
@@ -95,7 +103,7 @@ fn a_signed_manifest_verifies_and_reads_back_as_written() {
 
     let verified = verify_signatures(&bytes, &signatures, &trusted).unwrap();
     assert_eq!(verified.signed_by(), [primary.key_id()]);
-    let read = verify_manifest(&bytes, &signatures, &trusted, &expect("v0.5.3")).unwrap();
+    let read = verify_release(&bytes, &signatures, &trusted, "v0.5.3").unwrap();
     assert_eq!(read, written);
 }
 
@@ -105,13 +113,7 @@ fn the_offline_backup_alone_is_trusted_after_a_failover() {
     let backup = key();
     let bytes = to_document(&manifest("0.5.3"));
     let signatures = sign(&bytes, &[&backup]);
-    verify_manifest(
-        &bytes,
-        &signatures,
-        &trust(&[&primary, &backup]),
-        &expect("v0.5.3"),
-    )
-    .unwrap();
+    verify_release(&bytes, &signatures, &trust(&[&primary, &backup]), "v0.5.3").unwrap();
 }
 
 #[test]
@@ -122,7 +124,7 @@ fn sign_manifest_signs_with_the_primary_and_the_next_key_together() {
     let verified = verify_signatures(&bytes, &signatures, &trust(&[&keys[0], &keys[1]])).unwrap();
     assert_eq!(verified.signed_by(), [keys[0].key_id(), keys[1].key_id()]);
     for key in &keys {
-        verify_manifest(&bytes, &signatures, &trust(&[key]), &expect("v0.5.3")).unwrap();
+        verify_release(&bytes, &signatures, &trust(&[key]), "v0.5.3").unwrap();
     }
 }
 
@@ -154,13 +156,7 @@ fn an_install_whose_keys_were_all_retired_fails_closed() {
     // Signed once the old key has stopped signing.
     let signatures = sign(&bytes, &[&new]);
     assert_eq!(
-        verify_manifest(
-            &bytes,
-            &signatures,
-            &trust(&[&old, &backup]),
-            &expect("v0.5.3")
-        )
-        .unwrap_err(),
+        verify_release(&bytes, &signatures, &trust(&[&old, &backup]), "v0.5.3").unwrap_err(),
         VerifyError::NoTrustedSignature
     );
 }
@@ -172,7 +168,7 @@ fn a_signature_by_an_unknown_key_is_never_trusted() {
     let bytes = to_document(&manifest("0.5.3"));
     let signatures = sign(&bytes, &[&stranger]);
     assert_eq!(
-        verify_manifest(&bytes, &signatures, &trust(&[&trusted]), &expect("v0.5.3")).unwrap_err(),
+        verify_release(&bytes, &signatures, &trust(&[&trusted]), "v0.5.3").unwrap_err(),
         VerifyError::NoTrustedSignature
     );
 }
@@ -183,7 +179,7 @@ fn a_signature_claiming_a_trusted_key_id_it_was_not_made_by_fails() {
     let stranger = key();
     let bytes = to_document(&manifest("0.5.3"));
     let mut entry = stranger.sign(&bytes);
-    entry.key_id = trusted.key_id().to_string();
+    entry.key_id = trusted.key_id();
     let signatures = to_document(&SignatureEnvelope {
         schema_version: 1,
         signatures: vec![entry],
@@ -200,7 +196,7 @@ fn a_build_trusts_no_key_it_does_not_embed() {
     let bytes = to_document(&manifest("0.5.3"));
     let signatures = sign(&bytes, &[&unembedded]);
     assert_eq!(
-        verify_manifest(&bytes, &signatures, EMBEDDED_PUBLIC_KEYS, &expect("v0.5.3")).unwrap_err(),
+        verify_release(&bytes, &signatures, EMBEDDED_PUBLIC_KEYS, "v0.5.3").unwrap_err(),
         VerifyError::NoTrustedSignature
     );
 }
@@ -231,7 +227,7 @@ fn envelope_of(key: &SigningKey, signature: &[u8]) -> Vec<u8> {
     to_document(&SignatureEnvelope {
         schema_version: 1,
         signatures: vec![SignatureEntry {
-            key_id: key.key_id().to_string(),
+            key_id: key.key_id(),
             ed25519: STANDARD.encode(signature),
         }],
     })
@@ -271,22 +267,22 @@ fn malformed_json_is_never_parsed_before_a_trusted_signature_verifies() {
 
     // Unsigned by a trusted key, it is refused for that alone, before anything reads it.
     assert_eq!(
-        verify_manifest(
+        verify_release(
             &bytes,
             &sign(&bytes, &[&stranger]),
             &trust(&[&trusted]),
-            &expect("v0.5.3")
+            "v0.5.3"
         )
         .unwrap_err(),
         VerifyError::NoTrustedSignature
     );
     // Signed by one, it is read, and refused as malformed.
     assert!(matches!(
-        verify_manifest(
+        verify_release(
             &bytes,
             &sign(&bytes, &[&trusted]),
             &trust(&[&trusted]),
-            &expect("v0.5.3")
+            "v0.5.3"
         )
         .unwrap_err(),
         VerifyError::MalformedManifest(_)
@@ -319,7 +315,7 @@ fn each_body_is_held_to_its_cap_before_anything_decodes_it() {
     let mut padded = to_document(&manifest("0.5.3"));
     padded.resize(MAX_MANIFEST_BYTES, b' ');
     let signatures = sign(&padded, &[&primary]);
-    verify_manifest(&padded, &signatures, &trusted, &expect("v0.5.3")).unwrap();
+    verify_release(&padded, &signatures, &trusted, "v0.5.3").unwrap();
 }
 
 #[test]
@@ -328,7 +324,7 @@ fn a_newer_schema_is_refused_as_such_whatever_else_it_changed() {
     let bytes = br#"{ "schema_version": 2, "entirely": ["different", "fields"] }"#.to_vec();
     let signatures = sign(&bytes, &[&primary]);
     assert_eq!(
-        verify_manifest(&bytes, &signatures, &trust(&[&primary]), &expect("v0.5.3")).unwrap_err(),
+        verify_release(&bytes, &signatures, &trust(&[&primary]), "v0.5.3").unwrap_err(),
         VerifyError::UnsupportedManifestSchema { schema_version: 2 }
     );
 }
@@ -337,7 +333,7 @@ fn verify_written(written: &Manifest, tag: &str) -> Result<Manifest, VerifyError
     let primary = key();
     let bytes = to_document(written);
     let signatures = sign(&bytes, &[&primary]);
-    verify_manifest(&bytes, &signatures, &trust(&[&primary]), &expect(tag))
+    verify_release(&bytes, &signatures, &trust(&[&primary]), tag)
 }
 
 #[test]
@@ -427,8 +423,7 @@ fn a_signed_manifest_naming_a_file_outside_the_release_is_refused() {
         value["artifacts"]["bare"]["aarch64-apple-darwin"]["filename"] = filename.into();
         let bytes = to_document(&value);
         let signatures = sign(&bytes, &[&primary]);
-        let error = verify_manifest(&bytes, &signatures, &trust(&[&primary]), &expect("v0.5.3"))
-            .unwrap_err();
+        let error = verify_release(&bytes, &signatures, &trust(&[&primary]), "v0.5.3").unwrap_err();
         assert!(
             matches!(&error, VerifyError::MalformedManifest(reason) if reason.contains("not a relative filename")),
             "{filename}: {error:?}"
@@ -483,12 +478,13 @@ fn a_malformed_signature_envelope_is_refused() {
         VerifyError::MalformedSignatures(_)
     ));
 
-    let mut misnamed = entry;
-    misnamed.key_id = "NOT-A-KEY-ID".to_owned();
-    let misnamed = to_document(&SignatureEnvelope {
+    let mut misnamed = serde_json::to_value(SignatureEnvelope {
         schema_version: 1,
-        signatures: vec![misnamed],
-    });
+        signatures: vec![entry],
+    })
+    .unwrap();
+    misnamed["signatures"][0]["key_id"] = "NOT-A-KEY-ID".into();
+    let misnamed = to_document(&misnamed);
     assert!(matches!(
         verify_signatures(&bytes, &misnamed, &trusted).unwrap_err(),
         VerifyError::MalformedSignatures(_)
@@ -498,4 +494,28 @@ fn a_malformed_signature_envelope_is_refused() {
         verify_signatures(&bytes, b"{ not json", &trusted).unwrap_err(),
         VerifyError::MalformedSignatures(_)
     ));
+}
+
+#[test]
+fn a_manifest_pointing_a_reader_at_another_page_or_misdating_itself_is_refused() {
+    for url in [
+        "https://evil.example/jake-tucker/shaman/releases/tag/v0.5.3",
+        "http://github.com/jake-tucker/shaman/releases/tag/v0.5.3",
+        "https://github.com/jake-tucker/shaman/releases/tag/v0.5.2",
+        "https://github.com/someone-else/shaman/releases/tag/v0.5.3",
+    ] {
+        let mut written = manifest("0.5.3");
+        written.release_url = url.to_owned();
+        assert_eq!(
+            verify_written(&written, "v0.5.3").unwrap_err(),
+            VerifyError::InvalidManifest(InvalidDocument::WrongReleaseUrl(url.to_owned())),
+        );
+    }
+
+    let mut written = manifest("0.5.3");
+    written.published_at = "yesterday".to_owned();
+    assert_eq!(
+        verify_written(&written, "v0.5.3").unwrap_err(),
+        VerifyError::InvalidManifest(InvalidDocument::NotUtcTimestamp("yesterday".to_owned())),
+    );
 }

@@ -8,6 +8,7 @@
 use std::fmt;
 
 use ring::digest;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::hex;
 
@@ -38,10 +39,7 @@ impl KeyId {
     /// A `key_id` as a signature spells it, or `None` where it is not 16 lowercase hex characters.
     pub fn parse(text: &str) -> Option<Self> {
         let bytes: [u8; KEY_ID_LEN] = text.as_bytes().try_into().ok()?;
-        bytes
-            .iter()
-            .all(|&byte| hex::digit(byte).is_some())
-            .then_some(Self(bytes))
+        hex::is_lowercase_hex(&bytes).then_some(Self(bytes))
     }
 
     /// The `key_id` as a signature spells it.
@@ -54,6 +52,23 @@ impl KeyId {
 impl fmt::Display for KeyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for KeyId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "{text:?} is not a key_id of 16 lowercase hex characters"
+            ))
+        })
     }
 }
 
@@ -77,39 +92,17 @@ impl TrustedKey {
     pub const fn from_hex(key_id: &str, public_key: &str) -> Self {
         let key_id = key_id.as_bytes();
         assert!(
-            key_id.len() == KEY_ID_LEN,
+            key_id.len() == KEY_ID_LEN && hex::is_lowercase_hex(key_id),
             "a key_id is 16 lowercase hex characters"
         );
         let mut id = [0u8; KEY_ID_LEN];
-        let mut index = 0;
-        while index < KEY_ID_LEN {
-            assert!(
-                hex::digit(key_id[index]).is_some(),
-                "a key_id is lowercase hex"
-            );
-            id[index] = key_id[index];
-            index += 1;
-        }
-        let public_key = public_key.as_bytes();
-        assert!(
-            public_key.len() == 64,
-            "a public key is 64 lowercase hex characters"
-        );
-        let mut key = [0u8; 32];
-        let mut index = 0;
-        while index < 32 {
-            let (Some(high), Some(low)) = (
-                hex::digit(public_key[index * 2]),
-                hex::digit(public_key[index * 2 + 1]),
-            ) else {
-                panic!("a public key is lowercase hex");
-            };
-            key[index] = (high << 4) | low;
-            index += 1;
-        }
+        id.copy_from_slice(key_id);
+        let Some(public_key) = hex::decode::<32>(public_key.as_bytes()) else {
+            panic!("a public key is 64 lowercase hex characters");
+        };
         Self {
             key_id: KeyId(id),
-            public_key: key,
+            public_key,
         }
     }
 
@@ -124,7 +117,7 @@ impl TrustedKey {
     /// A trusted key from its raw public key spelled in lowercase hex, as a test's configuration and
     /// `verify --trusted-key` name one, or `None` where it is not 64 lowercase hex characters.
     pub fn parse_public_key_hex(text: &str) -> Option<Self> {
-        hex::decode::<32>(text).map(Self::from_public_key)
+        hex::decode::<32>(text.as_bytes()).map(Self::from_public_key)
     }
 
     pub fn key_id(&self) -> KeyId {
@@ -135,12 +128,17 @@ impl TrustedKey {
         &self.public_key
     }
 
+    /// The raw public key in lowercase hex, as `keygen` prints it and `verify --trusted-key` takes it.
+    pub fn public_key_hex(&self) -> String {
+        hex::encode(&self.public_key)
+    }
+
     /// The entry to paste into `EMBEDDED_PUBLIC_KEYS` for this key, under a comment naming its `role`.
     pub fn rust_entry(&self, role: &str) -> String {
         format!(
             "    // {role}: key_id {key_id}\n    TrustedKey::from_hex(\n        \"{key_id}\",\n        \"{public_key}\",\n    ),\n",
             key_id = self.key_id,
-            public_key = hex::encode(&self.public_key),
+            public_key = self.public_key_hex(),
         )
     }
 }

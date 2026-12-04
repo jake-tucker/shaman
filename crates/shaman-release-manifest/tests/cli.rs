@@ -8,12 +8,11 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use shaman_release_manifest::{
-    Manifest, ReleaseNoteEntry, ReleaseNotes, SignatureEnvelope, SigningKey, TARGETS, Version,
-    to_document,
-};
+use shaman_release_manifest::{Manifest, SignatureEnvelope, SigningKey, TARGETS};
+use support::{TAG, git, write_release_assets, write_release_notes};
 
-const TAG: &str = "v0.5.3";
+mod support;
+
 const PRIMARY: &str = "SHAMAN_RELEASE_SIGNING_KEY_PKCS8_B64";
 const NEXT: &str = "SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64";
 
@@ -82,40 +81,8 @@ impl Release {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");
         fs::create_dir(&assets).unwrap();
-        for target in TARGETS {
-            for (name, body) in [
-                (target.bare_filename(TAG), format!("bare {}", target.triple)),
-                (
-                    target.desktop_filename(TAG),
-                    format!("desktop {}", target.triple),
-                ),
-            ] {
-                fs::write(assets.join(&name), &body).unwrap();
-                let digest = shaman_release_manifest::Sha256::of(body.as_bytes());
-                fs::write(
-                    assets.join(format!("{name}.sha256")),
-                    format!("{digest}  {name}\n"),
-                )
-                .unwrap();
-            }
-        }
-        fs::write(
-            assets.join("shaman-desktop-v0.5.3-aarch64-apple-darwin.dmg"),
-            "dmg",
-        )
-        .unwrap();
-        let notes = ReleaseNotes {
-            schema_version: 1,
-            product: "shaman".to_owned(),
-            track: "stable".to_owned(),
-            releases: vec![ReleaseNoteEntry {
-                version: Version::new(0, 5, 3),
-                tag: TAG.to_owned(),
-                published_at: "2026-12-04T15:00:00Z".to_owned(),
-                markdown: "### Features\n- updates".to_owned(),
-            }],
-        };
-        fs::write(dir.path().join("notes.json"), to_document(&notes)).unwrap();
+        write_release_assets(&assets, true);
+        write_release_notes(&dir.path().join("notes.json"));
         Self { dir }
     }
 
@@ -308,6 +275,28 @@ fn verify_holds_the_manifest_to_the_tag_and_running_version_asked_for() {
 }
 
 #[test]
+fn verify_applies_the_updater_floor_only_given_a_running_version() {
+    let release = Release::new();
+    let (primary, public_key) = keygen();
+    succeeds(release.assemble(&[]));
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(release.manifest()).unwrap()).unwrap();
+    manifest["minimum_updater_version"] = "0.5.1".into();
+    fs::write(
+        release.manifest(),
+        shaman_release_manifest::to_document(&manifest),
+    )
+    .unwrap();
+    succeeds(release.sign(Some(&primary), None, &["--allow-test-keys"]));
+
+    // Release tooling runs no updater, so the floor is no reason to refuse the release.
+    succeeds(release.verify(&[&public_key], &[]));
+    succeeds(release.verify(&[&public_key], &["--running-version", "0.5.1"]));
+    let error = fails(release.verify(&[&public_key], &["--running-version", "0.5.0"]));
+    assert!(error.contains("needs updater 0.5.1"), "{error}");
+}
+
+#[test]
 fn verify_trusts_only_the_embedded_keys_by_default() {
     let release = Release::new();
     let (primary, _) = keygen();
@@ -394,20 +383,13 @@ fn assemble_without_notes_reads_them_from_the_checkouts_stable_tags() {
     // which CI installs and a test cannot count on, is ever run.
     let release = Release::new();
     let repo = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    };
-    git(&["init", "--quiet"]);
-    git(&["commit", "--quiet", "--allow-empty", "-m", "feat: first"]);
-    git(&["tag", "-a", "v0.5.2", "-m", "v0.5.2"]);
+    git(repo.path(), &["init", "--quiet"], None);
+    git(
+        repo.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "feat: first"],
+        None,
+    );
+    git(repo.path(), &["tag", "-a", "v0.5.2", "-m", "v0.5.2"], None);
     let error = fails(run(binary()
         .args(["assemble", "--tag", TAG, "--assets-dir"])
         .arg(release.assets())

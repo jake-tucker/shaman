@@ -9,15 +9,29 @@ publish = false
 # `manifest.json.sig`, the Ed25519 signing and verify-before-parse verification of them, and the public keys a build
 # trusts. The library is what an installed Shaman verifies an update by; the binary is what the release workflow
 # assembles, signs and checks a release with, so both run the one parser, verifier and key table.
+#
+# The binary's release tooling, which shells out to git, git-cliff and gh, is behind the `tool` feature, on by
+# default so `cargo run -p shaman-release-manifest` runs it. A build that only verifies updates depends on the
+# library with `default-features = false` and links none of it.
+
+[features]
+default = ["tool"]
+tool = ["dep:anyhow", "dep:clap", "dep:tempfile"]
+
+[[bin]]
+name = "shaman-release-manifest"
+path = "src/tool/main.rs"
+required-features = ["tool"]
+
+[[test]]
+name = "cli"
+required-features = ["tool"]
 
 [dependencies]
-anyhow = "1.0.99"
 base64 = "0.22.1"
-clap = { version = "4.5.46", features = ["derive"] }
 ring = "0.17.14"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = { version = "1.0.143", features = ["preserve_order"] }
-tempfile = "3.21.0"
-
-[dev-dependencies]
-tempfile = "3.21.0"
+anyhow = { version = "1.0.99", optional = true }
+clap = { version = "4.5.46", features = ["derive"], optional = true }
+tempfile = { version = "3.21.0", optional = true }

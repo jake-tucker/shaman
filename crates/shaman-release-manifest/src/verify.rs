@@ -6,9 +6,10 @@
 //! 3. The manifest's `schema_version` is read alone first: one above [`SCHEMA_VERSION`] is
 //!    [`VerifyError::UnsupportedManifestSchema`], which an updater shows as needing a manual upgrade, whatever else
 //!    the newer schema changed.
-//! 4. The version 1 manifest is parsed and held to itself ([`Manifest::validate`]) and to the release a Client
-//!    asked for ([`Expectation`]): its track and tag, and a version newer than the running one.
-//! 5. A `minimum_updater_version` above the running version is [`VerifyError::UpdaterTooOld`].
+//! 4. The version 1 manifest is parsed and held to itself ([`Manifest::validate`]), to the release a Client asked
+//!    for ([`ensure_requested_release`]: its track and tag), and to the running build
+//!    ([`ensure_installable_over`]): a version newer than the running one, and
+//! 5. a `minimum_updater_version` the running build meets, or [`VerifyError::UpdaterTooOld`].
 //!
 //! [`Verified`] stands between steps 2 and 3: the only way to parse a manifest here is through one, so nothing reads
 //! a manifest no trusted key signed.
@@ -40,7 +41,7 @@ pub enum VerifyError {
         size: usize,
     },
     MalformedSignatures(String),
-    UnsupportedSignatureSchema(u32),
+    UnsupportedSignatureSchema(u64),
     NoSignatures,
     /// No signature verified by any trusted key: every signature was by a key this build does not trust (unknown,
     /// or retired by a rotation), or failed to verify, as one over other bytes or another domain does.
@@ -127,6 +128,12 @@ impl fmt::Display for VerifyError {
 
 impl std::error::Error for VerifyError {}
 
+/// The `schema_version` both signed documents lead with, read alone before anything else of them.
+#[derive(Deserialize)]
+struct SchemaVersion {
+    schema_version: u64,
+}
+
 /// A manifest at least one trusted key signed, not yet parsed.
 #[derive(Debug)]
 pub struct Verified<'a> {
@@ -155,9 +162,7 @@ pub fn verify_signatures<'a>(
     let message = signed_message(manifest);
     let mut signed_by = Vec::new();
     for entry in &envelope.signatures {
-        // Read as the envelope was, so every key_id is well formed.
-        let key_id = KeyId::parse(&entry.key_id).expect("an envelope's key_ids were read");
-        let Some(key) = trusted.iter().find(|key| key.key_id() == key_id) else {
+        let Some(key) = trusted.iter().find(|key| key.key_id() == entry.key_id) else {
             continue;
         };
         let Ok(signature) = STANDARD.decode(&entry.ed25519) else {
@@ -167,7 +172,7 @@ pub fn verify_signatures<'a>(
             .verify(&message, &signature)
             .is_ok()
         {
-            signed_by.push(key_id);
+            signed_by.push(entry.key_id);
         }
     }
     if signed_by.is_empty() {
@@ -181,34 +186,25 @@ pub fn verify_signatures<'a>(
 
 /// Reads `manifest.json.sig`: version 1, at least one signature, each naming a well-formed `key_id` no other names.
 fn read_envelope(signatures: &[u8]) -> Result<SignatureEnvelope, VerifyError> {
-    #[derive(Deserialize)]
-    struct Peek {
-        schema_version: u32,
-    }
-    let peek: Peek = serde_json::from_slice(signatures)
-        .map_err(|error| VerifyError::MalformedSignatures(error.to_string()))?;
-    if peek.schema_version != SCHEMA_VERSION {
+    let malformed = |error: serde_json::Error| VerifyError::MalformedSignatures(error.to_string());
+    let peek: SchemaVersion = serde_json::from_slice(signatures).map_err(malformed)?;
+    if peek.schema_version != u64::from(SCHEMA_VERSION) {
         return Err(VerifyError::UnsupportedSignatureSchema(peek.schema_version));
     }
-    let envelope: SignatureEnvelope = serde_json::from_slice(signatures)
-        .map_err(|error| VerifyError::MalformedSignatures(error.to_string()))?;
+    let envelope: SignatureEnvelope = serde_json::from_slice(signatures).map_err(malformed)?;
     if envelope.signatures.is_empty() {
         return Err(VerifyError::NoSignatures);
     }
-    let mut seen = Vec::with_capacity(envelope.signatures.len());
-    for entry in &envelope.signatures {
-        let key_id = KeyId::parse(&entry.key_id).ok_or_else(|| {
-            VerifyError::MalformedSignatures(format!(
-                "{:?} is not a key_id of 16 lowercase hex characters",
-                entry.key_id
-            ))
-        })?;
-        if seen.contains(&key_id) {
+    for (index, entry) in envelope.signatures.iter().enumerate() {
+        if envelope.signatures[..index]
+            .iter()
+            .any(|earlier| earlier.key_id == entry.key_id)
+        {
             return Err(VerifyError::MalformedSignatures(format!(
-                "key {key_id} signs it twice"
+                "key {} signs it twice",
+                entry.key_id
             )));
         }
-        seen.push(key_id);
     }
     Ok(envelope)
 }
@@ -227,75 +223,75 @@ impl Verified<'_> {
     /// Parses the signed manifest and holds it to itself, whatever release was asked for: refusing a newer
     /// `schema_version` as [`VerifyError::UnsupportedManifestSchema`] before reading anything else of it.
     pub fn parse(&self) -> Result<Manifest, VerifyError> {
-        #[derive(Deserialize)]
-        struct Peek {
-            schema_version: u64,
-        }
-        let peek: Peek = serde_json::from_slice(self.manifest)
-            .map_err(|error| VerifyError::MalformedManifest(error.to_string()))?;
+        let malformed =
+            |error: serde_json::Error| VerifyError::MalformedManifest(error.to_string());
+        let peek: SchemaVersion = serde_json::from_slice(self.manifest).map_err(malformed)?;
         if peek.schema_version > u64::from(SCHEMA_VERSION) {
             return Err(VerifyError::UnsupportedManifestSchema {
                 schema_version: peek.schema_version,
             });
         }
-        let manifest: Manifest = serde_json::from_slice(self.manifest)
-            .map_err(|error| VerifyError::MalformedManifest(error.to_string()))?;
+        let manifest: Manifest = serde_json::from_slice(self.manifest).map_err(malformed)?;
         manifest.validate().map_err(VerifyError::InvalidManifest)?;
         Ok(manifest)
     }
 }
 
-/// The release a Client asked for, and the build asking.
+/// The release a Client asked for: the track it follows, and the tag it resolved as that track's latest release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Expectation<'a> {
+pub struct RequestedRelease<'a> {
     pub track: ReleaseTrack,
-    /// The tag the Client resolved as the track's latest release.
     pub tag: &'a str,
-    /// The running build's version.
-    pub running_version: Version,
 }
 
-/// Holds a parsed manifest to the release a Client asked for: its track and tag, a version newer than the running
-/// one, and a `minimum_updater_version` the running build meets.
-pub fn check(manifest: &Manifest, expected: &Expectation<'_>) -> Result<(), VerifyError> {
-    if manifest.track != expected.track.as_str() {
+/// Holds a parsed manifest to being the release a Client asked for: its track and its tag.
+pub fn ensure_requested_release(
+    manifest: &Manifest,
+    requested: &RequestedRelease<'_>,
+) -> Result<(), VerifyError> {
+    if manifest.track != requested.track.as_str() {
         return Err(VerifyError::WrongTrack {
-            expected: expected.track,
+            expected: requested.track,
             found: manifest.track.clone(),
         });
     }
-    if manifest.tag != expected.tag {
+    if manifest.tag != requested.tag {
         return Err(VerifyError::WrongTag {
-            expected: expected.tag.to_owned(),
+            expected: requested.tag.to_owned(),
             found: manifest.tag.clone(),
-        });
-    }
-    if manifest.version <= expected.running_version {
-        return Err(VerifyError::NotNewer {
-            version: manifest.version,
-            running: expected.running_version,
-        });
-    }
-    if let Some(minimum) = manifest.minimum_updater_version
-        && expected.running_version < minimum
-    {
-        return Err(VerifyError::UpdaterTooOld {
-            minimum,
-            running: expected.running_version,
         });
     }
     Ok(())
 }
 
-/// The whole pipeline: verifies `manifest`'s signatures by `trusted` keys before parsing it, then parses it and
-/// holds it to itself and to the release `expected` names.
+/// Holds a parsed manifest to being a release the running build, of version `running`, may install over itself: one
+/// newer than it, whose `minimum_updater_version`, if any, it meets.
+pub fn ensure_installable_over(manifest: &Manifest, running: Version) -> Result<(), VerifyError> {
+    if manifest.version <= running {
+        return Err(VerifyError::NotNewer {
+            version: manifest.version,
+            running,
+        });
+    }
+    if let Some(minimum) = manifest.minimum_updater_version
+        && running < minimum
+    {
+        return Err(VerifyError::UpdaterTooOld { minimum, running });
+    }
+    Ok(())
+}
+
+/// The whole pipeline an updater runs: verifies `manifest`'s signatures by `trusted` keys before parsing it, then
+/// parses it and holds it to itself, to the `requested` release, and to being installable over the `running` build.
 pub fn verify_manifest(
     manifest: &[u8],
     signatures: &[u8],
     trusted: &[TrustedKey],
-    expected: &Expectation<'_>,
+    requested: &RequestedRelease<'_>,
+    running: Version,
 ) -> Result<Manifest, VerifyError> {
     let manifest = verify_signatures(manifest, signatures, trusted)?.parse()?;
-    check(&manifest, expected)?;
+    ensure_requested_release(&manifest, requested)?;
+    ensure_installable_over(&manifest, running)?;
     Ok(manifest)
 }

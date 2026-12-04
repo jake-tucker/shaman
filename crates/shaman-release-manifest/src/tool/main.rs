@@ -12,22 +12,33 @@
 //!
 //! `docs/release-signing.md` says when each is run.
 
+mod assemble;
+mod notes;
+#[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+mod verify;
+
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::ExitCode,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use shaman_release_manifest::{
-    EMBEDDED_PUBLIC_KEYS, Expectation, MANIFEST_FILE, RELEASE_NOTES_FILE, REPOSITORY, ReleaseNotes,
-    ReleaseTrack, SIGNATURES_FILE, SigningKey, TARGETS, TrustedKey, Version, assemble, check,
-    check_release_files, missing_draft_assets, notes, sign_manifest, verify_signatures,
+    EMBEDDED_PUBLIC_KEYS, MANIFEST_FILE, RELEASE_NOTES_FILE, REPOSITORY, ReleaseNotes, SigningKey,
+    TrustedKey, Version, sign_manifest, verify_signatures,
 };
 
-/// The release Environment's secret holding the primary signing key, base64 PKCS#8 v2.
+use crate::{
+    assemble::{MissingArchives, assemble},
+    verify::{GhCli, check_release_files, key_ids, read, verify_documents, verify_draft},
+};
+
+/// The release environment's secret holding the primary signing key, base64 PKCS#8 v2.
 const PRIMARY_KEY_VAR: &str = "SHAMAN_RELEASE_SIGNING_KEY_PKCS8_B64";
 /// The secret holding the next key while a rotation dual-signs, if any.
 const NEXT_KEY_VAR: &str = "SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64";
@@ -93,9 +104,10 @@ enum Commands {
         /// The tag the release must be for; by default, the one the signed manifest names.
         #[arg(long)]
         tag: Option<String>,
-        /// The version the release must be newer than, as a running build's.
-        #[arg(long, default_value = "0.0.0")]
-        running_version: Version,
+        /// Also hold the release to being installable over a running build of this version: newer than it, and
+        /// needing no newer updater.
+        #[arg(long)]
+        running_version: Option<Version>,
         /// Trust this raw Ed25519 public key, in lowercase hex, instead of the embedded key table. Repeatable.
         #[arg(long = "trusted-key", value_name = "HEX")]
         trusted_keys: Vec<String>,
@@ -161,7 +173,9 @@ fn main() -> ExitCode {
         ),
         Commands::Keygen { role } => run_keygen(&role),
         Commands::InspectKey { role } => run_inspect_key(&role),
-        Commands::VerifyDraft { tag, repo } => run_verify_draft(&tag, &repo),
+        Commands::VerifyDraft { tag, repo } => {
+            verify_draft(&tag, &repo, &GhCli, EMBEDDED_PUBLIC_KEYS)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -190,7 +204,14 @@ fn run_assemble(
             })?
         }
     };
-    let assembled = assemble(tag, assets_dir, &notes, allow_partial_desktop)?;
+    let assembled = assemble(tag, assets_dir, &notes, allow_partial_desktop).map_err(|error| {
+        match error.downcast_ref::<MissingArchives>() {
+            Some(missing) if missing.any_desktop => error.context(
+                "--allow-partial-desktop leaves out a missing desktop archive, never a bare one",
+            ),
+            _ => error,
+        }
+    })?;
     fs::create_dir_all(out_dir)
         .with_context(|| format!("could not create {}", out_dir.display()))?;
     write(&out_dir.join(MANIFEST_FILE), &assembled.manifest)?;
@@ -235,10 +256,7 @@ fn run_sign(manifest_path: &Path, out: &Path, allow_test_keys: bool) -> Result<(
         keys.iter().map(SigningKey::trusted_key).collect()
     } else {
         for key in &keys {
-            if !EMBEDDED_PUBLIC_KEYS
-                .iter()
-                .any(|trusted| *trusted == key.trusted_key())
-            {
+            if !EMBEDDED_PUBLIC_KEYS.contains(&key.trusted_key()) {
                 bail!(
                     "signing key {} is not in EMBEDDED_PUBLIC_KEYS ({KEYS_SOURCE}) at this commit, so no build would \
                      trust what it signs; commit its public key there first (docs/release-signing.md)",
@@ -266,12 +284,11 @@ fn run_sign(manifest_path: &Path, out: &Path, allow_test_keys: bool) -> Result<(
         .parse()
         .context("the signed manifest does not read back")?;
     write(out, &signatures)?;
-    let signed_by: Vec<String> = keys.iter().map(|key| key.key_id().to_string()).collect();
     println!(
         "signed {} for {} with {} and verified it: {}",
         manifest_path.display(),
         parsed.tag,
-        signed_by.join(", "),
+        key_ids(verified.signed_by()),
         out.display()
     );
     Ok(())
@@ -282,7 +299,7 @@ fn run_verify(
     sig_path: &Path,
     assets_dir: Option<&Path>,
     tag: Option<&str>,
-    running_version: Version,
+    running_version: Option<Version>,
     trusted_keys: &[String],
 ) -> Result<()> {
     let trusted: Vec<TrustedKey> = if trusted_keys.is_empty() {
@@ -299,59 +316,19 @@ fn run_verify(
             })
             .collect::<Result<_>>()?
     };
-    verify_release(
-        manifest_path,
-        sig_path,
-        assets_dir,
-        tag,
-        running_version,
-        &trusted,
-    )
-}
-
-/// Verifies a release's manifest as a client would, against `trusted`, and its files in `assets_dir` against it.
-fn verify_release(
-    manifest_path: &Path,
-    sig_path: &Path,
-    assets_dir: Option<&Path>,
-    tag: Option<&str>,
-    running_version: Version,
-    trusted: &[TrustedKey],
-) -> Result<()> {
-    if trusted.is_empty() {
-        bail!(
-            "no key is trusted: EMBEDDED_PUBLIC_KEYS ({KEYS_SOURCE}) is empty, so every manifest is refused"
-        );
-    }
-    let manifest = read(manifest_path)?;
-    let signatures = read(sig_path)?;
-    let verified = verify_signatures(&manifest, &signatures, trusted)?;
-    let parsed = verified.parse()?;
-    let tag = tag.unwrap_or(&parsed.tag);
-    check(
-        &parsed,
-        &Expectation {
-            track: ReleaseTrack::Stable,
-            tag,
-            running_version,
-        },
-    )?;
+    let release = verify_documents(manifest_path, sig_path, &trusted, tag, running_version)?;
     if let Some(dir) = assets_dir {
-        check_release_files(&parsed, dir)?;
+        check_release_files(&release.manifest, dir)?;
     }
-    let signed_by: Vec<String> = verified
-        .signed_by()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
     println!(
-        "{} verified for {tag}, signed by {}{}",
+        "{} verified for {}, signed by {}{}",
         manifest_path.display(),
-        signed_by.join(", "),
+        release.manifest.tag,
+        key_ids(&release.signed_by),
         if assets_dir.is_some() {
             format!(
                 "; release-notes.json and all {} archives match",
-                parsed.artifacts.bare.len() + parsed.artifacts.desktop.len()
+                release.manifest.artifacts.iter().count()
             )
         } else {
             String::new()
@@ -363,14 +340,7 @@ fn verify_release(
 fn print_key(key: &SigningKey, role: &str) {
     let trusted = key.trusted_key();
     println!("key_id: {}", key.key_id());
-    println!(
-        "public_key: {}",
-        trusted
-            .public_key()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
+    println!("public_key: {}", trusted.public_key_hex());
     println!();
     println!("Entry for EMBEDDED_PUBLIC_KEYS in {KEYS_SOURCE}:");
     print!("{}", trusted.rust_entry(role));
@@ -391,70 +361,6 @@ fn run_inspect_key(role: &str) -> Result<()> {
     let key = SigningKey::from_pkcs8_base64(&text)?;
     print_key(&key, role);
     Ok(())
-}
-
-fn run_verify_draft(tag: &str, repo: &str) -> Result<()> {
-    if Version::from_tag(tag).is_none() {
-        bail!("{tag:?} is not a release tag like v1.2.3");
-    }
-    let dir =
-        tempfile::tempdir().context("could not make a directory to download the draft into")?;
-    run(Command::new("gh")
-        .args(["release", "download", tag, "--repo", repo, "--dir"])
-        .arg(dir.path()))
-    .with_context(|| format!("could not download {tag}'s assets from {repo}"))?;
-
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir.path())? {
-        names.push(entry?.file_name().to_string_lossy().into_owned());
-    }
-    let missing = missing_draft_assets(tag, names.iter().map(String::as_str));
-    if !missing.is_empty() {
-        bail!("{tag} lacks {}", missing.join(", "));
-    }
-    verify_release(
-        &dir.path().join(MANIFEST_FILE),
-        &dir.path().join(SIGNATURES_FILE),
-        Some(dir.path()),
-        Some(tag),
-        Version::new(0, 0, 0),
-        EMBEDDED_PUBLIC_KEYS,
-    )?;
-
-    let mac = TARGETS
-        .iter()
-        .find(|target| target.triple == "aarch64-apple-darwin")
-        .expect("macOS is a target");
-    for file in [
-        MANIFEST_FILE.to_owned(),
-        SIGNATURES_FILE.to_owned(),
-        RELEASE_NOTES_FILE.to_owned(),
-        mac.desktop_filename(tag),
-    ] {
-        run(Command::new("gh")
-            .args(["attestation", "verify"])
-            .arg(dir.path().join(&file))
-            .args(["--repo", repo]))
-        .with_context(|| format!("{file}'s build provenance does not verify"))?;
-        println!("attested: {file}");
-    }
-    println!("{tag} is ready to publish");
-    Ok(())
-}
-
-/// Runs `command`, its output going to this one's, failing where it fails.
-fn run(command: &mut Command) -> Result<()> {
-    let status = command
-        .status()
-        .with_context(|| format!("could not run {:?}", command.get_program()))?;
-    if !status.success() {
-        bail!("{:?} failed ({status})", command.get_program());
-    }
-    Ok(())
-}
-
-fn read(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).with_context(|| format!("could not read {}", path.display()))
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {

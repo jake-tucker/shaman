@@ -13,20 +13,18 @@
 //! An installed Shaman verifies an update with [`verify_manifest`] against [`EMBEDDED_PUBLIC_KEYS`], checking a
 //! signature before it parses the manifest at all (see [`verify`] for the order). The release workflow runs the
 //! binary beside this library, `cargo run -p shaman-release-manifest -- <subcommand>`, to assemble, sign and check
-//! the same documents, so both sides run one parser, one verifier and one key table. `docs/release-signing.md`
-//! says how the keys are kept and rotated.
+//! the same documents, so both sides run one parser, one verifier and one key table. The binary's tooling lives in
+//! `src/tool/`, behind the `tool` feature, so this library shells out to nothing. `docs/release-signing.md` says how
+//! the keys are kept and rotated.
 
-mod assemble;
 mod hex;
 mod keys;
 mod manifest;
-pub mod notes;
 mod signature;
 mod targets;
 pub mod verify;
 mod version;
 
-pub use assemble::{Assembled, assemble, check_release_files, missing_draft_assets};
 pub use keys::{EMBEDDED_PUBLIC_KEYS, KEY_ID_LEN, KeyId, TrustedKey};
 pub use manifest::{
     ArchiveKind, Artifact, Artifacts, DigestMismatch, FileRef, InvalidDocument, InvalidFilename,
@@ -39,8 +37,8 @@ pub use signature::{
 };
 pub use targets::{TARGETS, Target};
 pub use verify::{
-    Expectation, MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, Verified, VerifyError, check,
-    verify_manifest, verify_signatures,
+    MAX_MANIFEST_BYTES, MAX_SIGNATURES_BYTES, RequestedRelease, Verified, VerifyError,
+    ensure_installable_over, ensure_requested_release, verify_manifest, verify_signatures,
 };
 pub use version::{InvalidVersion, Version};
 

@@ -30,7 +30,7 @@ pub struct SignatureEnvelope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureEntry {
     /// The signing key's `key_id`.
-    pub key_id: String,
+    pub key_id: KeyId,
     /// The 64-byte RFC 8032 signature, in standard base64.
     pub ed25519: String,
 }
@@ -124,7 +124,7 @@ impl SigningKey {
     pub fn sign(&self, manifest: &[u8]) -> SignatureEntry {
         let signature = self.pair.sign(&signed_message(manifest));
         SignatureEntry {
-            key_id: self.key_id().to_string(),
+            key_id: self.key_id(),
             ed25519: STANDARD.encode(signature.as_ref()),
         }
     }
@@ -226,14 +226,14 @@ mod tests {
     fn an_envelope_carries_one_signature_per_key_in_order() {
         let (first, _) = SigningKey::generate().unwrap();
         let (second, _) = SigningKey::generate().unwrap();
-        let ids = [first.key_id().to_string(), second.key_id().to_string()];
+        let ids = [first.key_id(), second.key_id()];
         let bytes = sign_manifest(b"{}", &[first, second]).unwrap();
         let envelope: SignatureEnvelope = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(envelope.schema_version, 1);
         let signed: Vec<_> = envelope
             .signatures
             .iter()
-            .map(|entry| entry.key_id.clone())
+            .map(|entry| entry.key_id)
             .collect();
         assert_eq!(signed, ids);
     }

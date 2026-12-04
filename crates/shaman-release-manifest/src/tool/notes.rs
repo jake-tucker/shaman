@@ -5,7 +5,7 @@ use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{
+use shaman_release_manifest::{
     MAX_RELEASE_NOTES, PRODUCT, ReleaseNoteEntry, ReleaseNotes, ReleaseTrack, SCHEMA_VERSION,
     Version,
 };
@@ -63,11 +63,12 @@ pub fn stable_tags(repo: &Path) -> Result<Vec<TaggedRelease>> {
 
 /// The notes of the last [`MAX_RELEASE_NOTES`] stable releases up to and including `tag`, newest first, among the
 /// stable `tags` of a checkout, newest first. `render` renders one release's notes given the tag of the stable
-/// release before it, if any, and its own: as [`render_with_git_cliff`] does.
+/// release before it and its own, as [`render_with_git_cliff`] does; the first stable release ever is noted as
+/// `release.yml` notes it, without rendering.
 pub fn collect_release_notes(
     tags: &[TaggedRelease],
     tag: &str,
-    mut render: impl FnMut(Option<&str>, &str) -> Result<String>,
+    mut render: impl FnMut(&str, &str) -> Result<String>,
 ) -> Result<ReleaseNotes> {
     let Some(start) = tags.iter().position(|release| release.tag == tag) else {
         bail!("{tag} is not a stable release tag of this checkout");
@@ -79,7 +80,7 @@ pub fn collect_release_notes(
             // As `release.yml` notes a draft release.
             None => "Initial release".to_owned(),
             Some(previous) => {
-                let rendered = render(Some(previous), &release.tag)
+                let rendered = render(previous, &release.tag)
                     .with_context(|| format!("could not render the notes of {}", release.tag))?;
                 let rendered = rendered.trim();
                 if rendered.is_empty() {
@@ -108,11 +109,8 @@ pub fn collect_release_notes(
 
 /// The notes of the release `tag` since the release `previous`, as `git-cliff` renders them from the checkout at
 /// `repo` with its `cliff.toml`: `git cliff --strip all <previous>..<tag>`, exactly as `release.yml` runs it.
-pub fn render_with_git_cliff(repo: &Path, previous: Option<&str>, tag: &str) -> Result<String> {
-    let range = match previous {
-        Some(previous) => format!("{previous}..{tag}"),
-        None => tag.to_owned(),
-    };
+pub fn render_with_git_cliff(repo: &Path, previous: &str, tag: &str) -> Result<String> {
+    let range = format!("{previous}..{tag}");
     let output = Command::new("git-cliff")
         .current_dir(repo)
         .args(["--strip", "all", &range])
@@ -156,9 +154,8 @@ pub fn utc_timestamp(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
+    use crate::support::git;
 
     #[test]
     fn spells_a_unix_time_as_utc_iso_8601() {
@@ -184,7 +181,7 @@ mod tests {
         let tags = tagged(30);
         let mut asked = Vec::new();
         let notes = collect_release_notes(&tags, "v0.1.25", |previous, tag| {
-            asked.push((previous.map(str::to_owned), tag.to_owned()));
+            asked.push((previous.to_owned(), tag.to_owned()));
             Ok(format!("### Fixes\n- {tag}\n"))
         })
         .unwrap();
@@ -193,8 +190,8 @@ mod tests {
         assert_eq!(notes.releases[19].tag, "v0.1.6");
         assert_eq!(notes.releases[0].markdown, "### Fixes\n- v0.1.25");
         // Each release is rendered since the one before it, even the oldest carried.
-        assert_eq!(asked[0], (Some("v0.1.24".to_owned()), "v0.1.25".to_owned()));
-        assert_eq!(asked[19], (Some("v0.1.5".to_owned()), "v0.1.6".to_owned()));
+        assert_eq!(asked[0], ("v0.1.24".to_owned(), "v0.1.25".to_owned()));
+        assert_eq!(asked[19], ("v0.1.5".to_owned(), "v0.1.6".to_owned()));
         assert_eq!(notes.releases[0].published_at, tags[4].published_at);
     }
 
@@ -213,51 +210,37 @@ mod tests {
         assert!(error.to_string().contains("v9.9.9"), "{error}");
     }
 
-    fn git(repo: &Path, args: &[&str], date: &str) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(args)
-            .env("GIT_COMMITTER_DATE", date)
-            .env("GIT_AUTHOR_DATE", date)
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-
     #[test]
     fn lists_only_stable_tags_newest_first_with_their_tagging_dates() {
         let repo = tempfile::tempdir().unwrap();
         let repo = repo.path();
-        git(repo, &["init", "--quiet"], "@1700000000 +0000");
+        git(repo, &["init", "--quiet"], Some("@1700000000 +0000"));
         git(
             repo,
             &["commit", "--quiet", "--allow-empty", "-m", "feat: one"],
-            "@1700000000 +0000",
+            Some("@1700000000 +0000"),
         );
         git(
             repo,
             &["tag", "-a", "v0.9.0", "-m", "v0.9.0"],
-            "@1700000100 +0000",
+            Some("@1700000100 +0000"),
         );
         git(
             repo,
             &["commit", "--quiet", "--allow-empty", "-m", "fix: two"],
-            "@1700000200 +0500",
+            Some("@1700000200 +0500"),
         );
         // A lightweight tag is dated by its commit.
-        git(repo, &["tag", "v0.10.0"], "@1700000300 +0000");
+        git(repo, &["tag", "v0.10.0"], Some("@1700000300 +0000"));
         git(
             repo,
             &["tag", "-a", "v0.11.0-rc.1", "-m", "rc"],
-            "@1700000400 +0000",
+            Some("@1700000400 +0000"),
         );
         git(
             repo,
             &["tag", "-a", "nightly", "-m", "nightly"],
-            "@1700000500 +0000",
+            Some("@1700000500 +0000"),
         );
         let tags = stable_tags(repo).unwrap();
         let names: Vec<_> = tags.iter().map(|release| release.tag.as_str()).collect();

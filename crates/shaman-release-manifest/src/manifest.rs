@@ -3,7 +3,8 @@
 //! pins the same way.
 //!
 //! Every file either names is a relative filename, resolved by a Client strictly under the release's own download
-//! URL, so a manifest can never send a download to another host.
+//! URL, and the one URL a manifest names, its `release_url`, must be its own release's page on GitHub, so a manifest
+//! can never send a download or a reader to another host.
 
 use std::{collections::BTreeMap, fmt, io::Read, path::Path};
 
@@ -36,8 +37,7 @@ pub fn download_base(tag: &str) -> String {
 
 /// The release track a release is published on. Only `stable` is published so far; the manifest spells its track as
 /// a string so a build refuses another by name rather than failing to read the manifest at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReleaseTrack {
     Stable,
 }
@@ -64,10 +64,12 @@ pub struct Manifest {
     pub track: String,
     pub version: Version,
     pub tag: String,
+    /// When the release was tagged, as UTC ISO 8601 to the second, like `2026-12-04T15:00:00Z`.
     pub published_at: String,
     /// The oldest updater that can apply this release automatically; an older one sends its user to a manual
     /// upgrade instead.
     pub minimum_updater_version: Option<Version>,
+    /// The release's page on GitHub, exactly [`release_url`] of its tag.
     pub release_url: String,
     pub release_notes: FileRef,
     pub artifacts: Artifacts,
@@ -83,6 +85,13 @@ pub struct Artifacts {
     pub desktop: BTreeMap<String, Artifact>,
 }
 
+impl Artifacts {
+    /// Every archive named, bare `shaman`'s first.
+    pub fn iter(&self) -> impl Iterator<Item = &Artifact> {
+        self.bare.values().chain(self.desktop.values())
+    }
+}
+
 /// A file a manifest pins by digest and size.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRef {
@@ -94,21 +103,9 @@ pub struct FileRef {
 /// An archive a manifest pins by digest and size, and the kind of archive it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Artifact {
-    pub filename: RelativeFilename,
-    pub sha256: Sha256,
-    pub size: u64,
+    #[serde(flatten)]
+    pub file: FileRef,
     pub archive: ArchiveKind,
-}
-
-impl Artifact {
-    /// The file this archive is, without the kind, as a digest is checked against it.
-    pub fn file(&self) -> FileRef {
-        FileRef {
-            filename: self.filename.clone(),
-            sha256: self.sha256,
-            size: self.size,
-        }
-    }
 }
 
 /// The kinds of archive an updater can unpack.
@@ -145,6 +142,8 @@ pub enum InvalidDocument {
     TooManyReleaseNotes(usize),
     ReleaseNotesOutOfOrder,
     UnsupportedSchema(u32),
+    WrongReleaseUrl(String),
+    NotUtcTimestamp(String),
 }
 
 impl fmt::Display for InvalidDocument {
@@ -170,6 +169,18 @@ impl fmt::Display for InvalidDocument {
             }
             Self::ReleaseNotesOutOfOrder => {
                 f.write_str("lists its releases other than newest first")
+            }
+            Self::WrongReleaseUrl(url) => {
+                write!(
+                    f,
+                    "names release_url {url:?}, which is not its own release's page"
+                )
+            }
+            Self::NotUtcTimestamp(text) => {
+                write!(
+                    f,
+                    "names {text:?} as a time, not UTC ISO 8601 like 2026-12-04T15:00:00Z"
+                )
             }
             Self::UnsupportedSchema(version) => {
                 write!(f, "is schema_version {version}, not {SCHEMA_VERSION}")
@@ -197,19 +208,15 @@ impl Manifest {
                 version: self.version,
             });
         }
-        for artifact in self
-            .artifacts
-            .bare
-            .values()
-            .chain(self.artifacts.desktop.values())
-        {
-            if !artifact
-                .filename
-                .as_str()
-                .ends_with(artifact.archive.extension())
-            {
+        if self.release_url != release_url(&self.tag) {
+            return Err(InvalidDocument::WrongReleaseUrl(self.release_url.clone()));
+        }
+        require_utc_timestamp(&self.published_at)?;
+        for artifact in self.artifacts.iter() {
+            let filename = artifact.file.filename.as_str();
+            if !filename.ends_with(artifact.archive.extension()) {
                 return Err(InvalidDocument::ArchiveNotKind {
-                    filename: artifact.filename.as_str().to_owned(),
+                    filename: filename.to_owned(),
                     archive: artifact.archive,
                 });
             }
@@ -263,9 +270,57 @@ impl ReleaseNotes {
                     version: entry.version,
                 });
             }
+            require_utc_timestamp(&entry.published_at)?;
         }
         Ok(())
     }
+}
+
+/// Holds `text` to UTC ISO 8601 to the second, `YYYY-MM-DDTHH:MM:SSZ`, as a release's `published_at` is spelled.
+fn require_utc_timestamp(text: &str) -> Result<(), InvalidDocument> {
+    let bytes = text.as_bytes();
+    let refuse = || Err(InvalidDocument::NotUtcTimestamp(text.to_owned()));
+    if bytes.len() != 20 {
+        return refuse();
+    }
+    let number = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = &bytes[range];
+        part.iter().all(u8::is_ascii_digit).then(|| {
+            part.iter()
+                .fold(0, |value, digit| value * 10 + u32::from(digit - b'0'))
+        })
+    };
+    let separators = [
+        (4, b'-'),
+        (7, b'-'),
+        (10, b'T'),
+        (13, b':'),
+        (16, b':'),
+        (19, b'Z'),
+    ];
+    if separators.iter().any(|&(at, byte)| bytes[at] != byte) {
+        return refuse();
+    }
+    let fields = (
+        number(0..4),
+        number(5..7),
+        number(8..10),
+        number(11..13),
+        number(14..16),
+        number(17..19),
+    );
+    let (Some(_), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = fields else {
+        return refuse();
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return refuse();
+    }
+    Ok(())
 }
 
 /// A filename resolved under a release's download URL: ASCII letters, digits, `.`, `_`, `+` and `-` only, never
@@ -395,7 +450,7 @@ impl Sha256 {
 
     /// The digest as 64 lowercase hex characters, or `None` where `text` is anything else.
     pub fn parse(text: &str) -> Option<Self> {
-        hex::decode::<32>(text).map(Self)
+        hex::decode::<32>(text.as_bytes()).map(Self)
     }
 
     fn from_digest(digest: digest::Digest) -> Self {
@@ -483,6 +538,25 @@ impl FileRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_published_at_is_utc_iso_8601_to_the_second() {
+        assert_eq!(require_utc_timestamp("2026-12-04T15:00:00Z"), Ok(()));
+        for text in [
+            "",
+            "2026-12-04",
+            "2026-12-04T15:00:00",
+            "2026-12-04T15:00:00+00:00",
+            "2026-12-04T15:00:00.5Z",
+            "2026-13-04T15:00:00Z",
+            "2026-12-00T15:00:00Z",
+            "2026-12-04T24:00:00Z",
+            "2026-12-04 15:00:00Z",
+            "2026-1a-04T15:00:00Z",
+        ] {
+            assert!(require_utc_timestamp(text).is_err(), "{text:?} was taken");
+        }
+    }
 
     #[test]
     fn takes_a_release_archives_filename() {
