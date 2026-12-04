@@ -215,3 +215,30 @@ async fn a_watch_left_running_on_the_remote_has_the_parent_monitoring_once_nothi
     assert_eq!(parent.session.working_since, None);
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_settled_remote_subagent_in_a_watched_tree_is_followed_and_reads_as_not_answering() {
+    let mut paired = PairedServers::start("remote-delegation-watched", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, provider) = working_remote(&mut paired, &mut delegating).await;
+    complete(&provider).await;
+    steered_reports(&mut delegating.caller_provider).await;
+    // Settled, with nothing more owed, it is followed only while a Client
+    // watches its tree.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let descriptor = paired.peer.descriptor();
+    let (_tree, _watching) = open_tree(&descriptor, delegating.caller).await;
+    paired.serving.route_mut().set_online(false).await;
+
+    let tree = tree_until(
+        &paired.peer,
+        delegating.caller,
+        "the watched tree reads its settled remote Subagent as not answering",
+        |tree| tree.subagents.iter().any(|entry| entry.unanswered),
+    )
+    .await;
+    assert_eq!(tree.subagents[0].session_id, session_id);
+    assert_eq!(tree.subagents[0].status, ActivityStatus::Completed);
+    paired.shutdown().await;
+}
