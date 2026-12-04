@@ -2717,7 +2717,7 @@ mod tests {
                 IdentityKeeping {
                     store: Arc::new(FakeIdentityStore::default()),
                     hardware: Arc::new(swtpm.store()),
-                    selection: Selection::Chosen(IdentityStoreChoice::Hardware),
+                    selection: Selection::chosen(IdentityStoreChoice::Hardware),
                     channel: "test".to_owned(),
                     store_timeout: Duration::from_secs(10),
                 },
@@ -2887,7 +2887,7 @@ mod tests {
             };
             let old_key = IdentityKey::kept_in(
                 directory,
-                keeping(Selection::Chosen(IdentityStoreChoice::File)),
+                keeping(Selection::chosen(IdentityStoreChoice::File)),
             )
             .public_key()
             .await

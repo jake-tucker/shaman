@@ -393,8 +393,13 @@ pub(crate) enum Selection {
     /// too is a program the platform credential store has never seen, and a
     /// test's Server keeps nothing in the store of the machine it runs on.
     CargoRun,
-    /// `SHAMAN_IDENTITY_STORE`, naming the one store whatever the build.
-    Chosen(IdentityStoreChoice),
+    /// `SHAMAN_IDENTITY_STORE`, naming the one store whatever the build,
+    /// and whether the build it chose for ships, as a release build Cargo
+    /// does not run.
+    Chosen {
+        store: IdentityStoreChoice,
+        shipped: bool,
+    },
 }
 
 /// Where a [`Selection`] keeps a new identity key.
@@ -436,7 +441,10 @@ impl Selection {
         chosen: Option<IdentityStoreChoice>,
     ) -> Self {
         match chosen {
-            Some(chosen) => Self::Chosen(chosen),
+            Some(store) => Self::Chosen {
+                store,
+                shipped: !debug_build && !run_by_cargo,
+            },
             None if debug_build => Self::DebugBuild,
             None if run_by_cargo => Self::CargoRun,
             None => Self::ReleaseBuild,
@@ -448,7 +456,17 @@ impl Selection {
         match self {
             Self::ReleaseBuild => Creation::HardwareFirst,
             Self::DebugBuild | Self::CargoRun => Creation::Only(IdentityStoreChoice::File),
-            Self::Chosen(chosen) => Creation::Only(chosen),
+            Self::Chosen { store, .. } => Creation::Only(store),
+        }
+    }
+
+    /// `SHAMAN_IDENTITY_STORE`'s choice of `store`, as a build Cargo runs,
+    /// which every test is, makes it.
+    #[cfg(test)]
+    pub(crate) fn chosen(store: IdentityStoreChoice) -> Self {
+        Self::Chosen {
+            store,
+            shipped: false,
         }
     }
 
@@ -459,10 +477,17 @@ impl Selection {
     /// it touches, and a debug build, or one Cargo runs, touches none.
     pub(crate) fn moves_file_into_store(self) -> bool {
         match self {
-            Self::ReleaseBuild | Self::Chosen(IdentityStoreChoice::System) => true,
+            Self::ReleaseBuild
+            | Self::Chosen {
+                store: IdentityStoreChoice::System,
+                ..
+            } => true,
             Self::DebugBuild
             | Self::CargoRun
-            | Self::Chosen(IdentityStoreChoice::File | IdentityStoreChoice::Hardware) => false,
+            | Self::Chosen {
+                store: IdentityStoreChoice::File | IdentityStoreChoice::Hardware,
+                ..
+            } => false,
         }
     }
 
@@ -471,36 +496,46 @@ impl Selection {
     pub(crate) fn chose_software(self) -> bool {
         matches!(
             self,
-            Self::Chosen(IdentityStoreChoice::System | IdentityStoreChoice::File)
+            Self::Chosen {
+                store: IdentityStoreChoice::System | IdentityStoreChoice::File,
+                ..
+            }
         )
     }
 
-    /// Why a key kept in the file stays there, where it does not move it
-    /// into the platform credential store, as the Log says.
-    pub(crate) fn why_file_stays(self) -> String {
+    /// Whether the Log warns that a key got from where software keeps it is
+    /// not hardware-backed: wherever this build ships, whatever chose the
+    /// store, as the notice its Clients raise is; a debug build, or one
+    /// Cargo runs, keeps its key in software quietly.
+    pub(crate) fn warns_of_software(self) -> bool {
         match self {
-            Self::Chosen(IdentityStoreChoice::Hardware) => {
-                "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
-                 no key already kept"
-                    .to_owned()
-            }
-            _ => self.why(),
+            Self::ReleaseBuild => true,
+            Self::Chosen { shipped, .. } => shipped,
+            Self::DebugBuild | Self::CargoRun => false,
         }
     }
 
-    /// Why a key kept in the file is moved into the platform credential
-    /// store, where it moves it, as the Log says.
-    pub(crate) fn why_moved_into_store(self) -> String {
+    /// Why a key the file keeps is moved into the platform credential store,
+    /// or stays in the file, as [`Self::moves_file_into_store`] says, as the
+    /// Log says.
+    pub(crate) fn why_for_key_file(self) -> String {
         match self {
             Self::ReleaseBuild => {
                 "release builds keep a key already kept in software there rather than in a file"
                     .to_owned()
             }
+            Self::Chosen {
+                store: IdentityStoreChoice::Hardware,
+                ..
+            } => "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
+                  no key already kept"
+                .to_owned(),
             _ => self.why(),
         }
     }
 
-    /// Why a key is kept in the store it selects, as the Log says.
+    /// Why a new key is kept where it selects, as the Log says: for a
+    /// release build, in hardware first.
     pub(crate) fn why(self) -> String {
         match self {
             Self::ReleaseBuild => "release builds keep it in hardware where they can".to_owned(),
@@ -510,7 +545,7 @@ impl Selection {
             Self::CargoRun => {
                 "builds Cargo runs keep it there unless SHAMAN_IDENTITY_STORE=system".to_owned()
             }
-            Self::Chosen(chosen) => format!("SHAMAN_IDENTITY_STORE={chosen} keeps it there"),
+            Self::Chosen { store, .. } => format!("SHAMAN_IDENTITY_STORE={store} keeps it there"),
         }
     }
 }
@@ -898,9 +933,17 @@ mod tests {
                     assert_eq!(selection.creation(), Creation::Only(chosen));
                     assert_eq!(selection.chose_software(), chosen != Hardware);
                     assert_eq!(selection.moves_file_into_store(), chosen == System);
+                    assert_eq!(
+                        selection.warns_of_software(),
+                        !debug_build && !run_by_cargo,
+                        "only a build as it ships warns of a key in software"
+                    );
                 }
             }
         }
+        assert!(Selection::ReleaseBuild.warns_of_software());
+        assert!(!Selection::DebugBuild.warns_of_software());
+        assert!(!Selection::CargoRun.warns_of_software());
         assert!(Selection::ReleaseBuild.moves_file_into_store());
         assert!(!Selection::DebugBuild.moves_file_into_store());
         assert!(!Selection::CargoRun.moves_file_into_store());

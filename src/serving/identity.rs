@@ -1,27 +1,28 @@
 //! A Server's identity key, which its Pairings pin and it proves itself to a
 //! Relay by: where it is kept, and how it is got from there.
 //!
-//! A new key is kept where the Server's [`Selection`] says (ADR-0096): in
-//! the platform's hardware, where it never leaves the chip; in the platform
-//! credential store; or in an owner-only file in the Server's data
-//! directory. A release build keeps it in the platform credential store,
-//! and in the file where that store does not answer (ADR-0050), until
-//! release builds keep keys in hardware. Hardware first, a key is kept in
-//! software only where the machine's identity policy allows the one tier it
-//! names, and `SHAMAN_IDENTITY_STORE` names the one store a new key may be
-//! kept in. A key kept in the file — from before Shaman kept keys in the
-//! store, or from a time the store did not answer — is moved into the store,
-//! as it is, at the first load the store takes it, unless the file was
-//! chosen. Either way the data directory keeps a marker, which holds nothing
-//! secret: where the key is kept — the hardware's or the store's item, a
-//! TPM's wrapped blobs, or the file — and the key's fingerprint. A key the
-//! marker says is kept somewhere is never made anew, whatever stands in the
-//! way of getting it: a new key would end every Pairing and Relay Login the
-//! Server has. Nor is a key used before what the next load needs to get it
-//! again is on the disk — the marker, and the file where it keeps the key —
-//! as a crash could take what is not, and with it every Pairing and Relay
-//! Login made since; nor before it has signed once, so hardware that refuses
-//! it is found out before anything takes it up.
+//! A new key is kept where the Server's [`Selection`] says (ADR-0096): in the
+//! platform's hardware, where it never leaves the chip; in the platform
+//! credential store; or in an owner-only file in the Server's data directory.
+//! A release build keeps it in hardware first, and in software only where the
+//! hardware is unavailable and the machine's identity policy allows the one
+//! tier it names, never silently; a debug build, or one Cargo runs, keeps it
+//! quietly in the file; and `SHAMAN_IDENTITY_STORE` names the one store a new
+//! key may be kept in. A key kept in software already is never moved into
+//! hardware but by replacing it, and a build as it ships warns of it. A key
+//! kept in the file — from before Shaman kept keys in the store, or from a
+//! time the store did not answer (ADR-0050) — is moved into the store, as it
+//! is, at the first load the store takes it, unless the file was chosen.
+//! Either way the data directory keeps a marker, which holds nothing secret:
+//! where the key is kept — the hardware's or the store's item, a TPM's
+//! wrapped blobs, or the file — and the key's fingerprint. A key the marker
+//! says is kept somewhere is never made anew, whatever stands in the way of
+//! getting it: a new key would end every Pairing and Relay Login the Server
+//! has. Nor is a key used before what the next load needs to get it again is
+//! on the disk — the marker, and the file where it keeps the key — as a crash
+//! could take what is not, and with it every Pairing and Relay Login made
+//! since; nor before it has signed once, so hardware that refuses it is found
+//! out before anything takes it up.
 
 use std::{
     fs, io,
@@ -530,7 +531,7 @@ impl IdentityKey {
     /// where it names one.
     pub(crate) fn chosen_store(&self) -> Option<IdentityStoreChoice> {
         match self.0.selection {
-            Selection::Chosen(chosen) => Some(chosen),
+            Selection::Chosen { store, .. } => Some(store),
             _ => None,
         }
     }
@@ -667,17 +668,11 @@ impl KeptKey {
             Some(marker) => match marker.kept() {
                 Kept::Hardware(key_ref) => self.open_in_hardware(&marker, key_ref, generation)?,
                 Kept::Software(kept) => {
-                    let material = self.software(&self.marked_software_key(&marker, kept)?)?;
-                    self.warn_of_software_kept();
-                    material
+                    self.kept_in_software(&self.marked_software_key(&marker, kept)?)?
                 }
             },
             None => match self.file.read()? {
-                Some(key) => {
-                    let material = self.software(&self.unmarked(key)?)?;
-                    self.warn_of_software_kept();
-                    material
-                }
+                Some(key) => self.kept_in_software(&self.unmarked(key)?)?,
                 None => self.make(generation)?,
             },
         };
@@ -691,18 +686,20 @@ impl KeptKey {
         Ok(material)
     }
 
-    /// Warns, where this is a release build, that the key it got from where
-    /// software keeps it is not hardware-backed, and how to move it: debug
-    /// builds and builds Cargo runs keep their keys in software quietly.
-    /// Nothing asks the hardware whether it could keep the key instead.
-    fn warn_of_software_kept(&self) {
-        if self.selection == Selection::ReleaseBuild {
+    /// The material of `key`, an existing key software keeps, once it has
+    /// signed; where the selection says, the Log warns that it is not
+    /// hardware-backed, and how to move it. Nothing asks the hardware whether
+    /// it could keep the key instead.
+    fn kept_in_software(&self, key: &[u8]) -> Result<IdentityMaterial> {
+        let material = self.software(key)?;
+        if self.selection.warns_of_software() {
             tracing::warn!(
                 "Server identity key is kept in software, not hardware-backed: where this \
                  machine's hardware can keep it, Move to hardware in /serve, or `shaman server \
                  identity rotate --yes`, moves it there"
             );
         }
+        Ok(material)
     }
 
     /// Ends the generation `generation` of what is held of the key, the
@@ -745,7 +742,10 @@ impl KeptKey {
             // A debug build, or one Cargo runs, never touches the hardware
             // or the platform credential store, as it never does for a first
             // key.
-            Selection::Chosen(IdentityStoreChoice::File)
+            Selection::Chosen {
+                store: IdentityStoreChoice::File,
+                ..
+            }
             | Selection::DebugBuild
             | Selection::CargoRun => {
                 let key = new_software_key()?;
@@ -758,7 +758,10 @@ impl KeptKey {
                     file_key: Some(key),
                 })
             }
-            Selection::Chosen(IdentityStoreChoice::System) => {
+            Selection::Chosen {
+                store: IdentityStoreChoice::System,
+                ..
+            } => {
                 let key = new_software_key()?;
                 let material = self.software(&key)?;
                 let item = self
@@ -783,9 +786,10 @@ impl KeptKey {
     fn make_replacement_in_hardware(&self) -> Result<Replacement> {
         let backend = self.hardware.backend_name();
         let not_made = |failed: &HardwareError| match self.selection {
-            Selection::Chosen(IdentityStoreChoice::Hardware) => {
-                IdentityKeyUnavailable::hardware_alone(backend, failed)
-            }
+            Selection::Chosen {
+                store: IdentityStoreChoice::Hardware,
+                ..
+            } => IdentityKeyUnavailable::hardware_alone(backend, failed),
             _ => IdentityKeyUnavailable::not_made_in_hardware(backend, failed),
         };
         let failed = match self.hardware.probe() {
@@ -1201,7 +1205,7 @@ impl KeptKey {
         if !self.selection.moves_file_into_store() {
             tracing::info!(
                 "Server identity key is kept in an owner-only file in the data directory: {}",
-                self.selection.why_file_stays()
+                self.selection.why_for_key_file()
             );
             return;
         }
@@ -1248,7 +1252,7 @@ impl KeptKey {
         tracing::info!(
             "Server identity key is moved from an owner-only file in the data directory into \
              {PLATFORM_STORE}, as the item {item}: {}",
-            self.selection.why_moved_into_store()
+            self.selection.why_for_key_file()
         );
         let deleted = match marked {
             Marked::ForGood => self.file.delete(),
@@ -2268,7 +2272,7 @@ mod tests {
         IdentityKeeping {
             store: store.clone(),
             hardware: Arc::new(crate::serving::NoHardwareKeyStore),
-            selection: Selection::Chosen(IdentityStoreChoice::System),
+            selection: Selection::chosen(IdentityStoreChoice::System),
             channel: "test".to_owned(),
             store_timeout: Duration::from_secs(10),
         }
@@ -2535,14 +2539,20 @@ mod tests {
         );
     }
 
-    /// A key the file keeps, marked as kept there — as release builds once
-    /// kept one where the platform credential store did not answer — stays
-    /// there while the store does not answer, and is moved into the store,
-    /// as it is, at the first load once the store answers.
+    /// A key the file keeps, marked as kept there — as a debug build keeps
+    /// one, and as release builds kept one under ADR-0050 where the platform
+    /// credential store did not answer — is moved losslessly by a release
+    /// build: it stays in the file while the store does not answer, and is
+    /// moved into the store, as it is, at the first load once the store
+    /// answers, one Log line saying why.
     #[tokio::test]
     async fn a_key_kept_in_the_file_is_moved_into_the_store_once_it_answers() {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(FakeIdentityStore::default());
+        let release = IdentityKeeping {
+            selection: Selection::ReleaseBuild,
+            ..kept_in(&store)
+        };
         store.set_available(false);
         let public_key = IdentityKey::kept_in(
             directory.path(),
@@ -2557,7 +2567,7 @@ mod tests {
         let kept = fs::read(directory.path().join("server-identity.pk8")).unwrap();
         assert_kept_in_file(directory.path(), &kept);
         assert_eq!(
-            IdentityKey::kept_in(directory.path(), kept_in(&store))
+            IdentityKey::kept_in(directory.path(), release.clone())
                 .public_key()
                 .await
                 .unwrap(),
@@ -2566,14 +2576,27 @@ mod tests {
         assert_kept_in_file(directory.path(), &kept);
 
         store.set_available(true);
+        let (moved, log) =
+            record_log(IdentityKey::kept_in(directory.path(), release.clone()).public_key()).await;
+        assert_eq!(moved.unwrap(), public_key);
+        let item = assert_moved_into(&store, directory.path(), &kept);
+        assert!(
+            log.lines().any(|line| line.contains("moved")
+                && line.contains(&item.to_string())
+                && line.contains(
+                    "release builds keep a key already kept in software there rather than in a \
+                     file"
+                )),
+            "{log}"
+        );
+        assert!(!log.contains(&hex(&kept)), "{log}");
         assert_eq!(
-            IdentityKey::kept_in(directory.path(), kept_in(&store))
+            IdentityKey::kept_in(directory.path(), release)
                 .public_key()
                 .await
                 .unwrap(),
             public_key
         );
-        assert_moved_into(&store, directory.path(), &kept);
     }
 
     /// While the platform credential store does not answer, a key file
@@ -2744,11 +2767,11 @@ mod tests {
         for (selection, why) in [
             (Selection::DebugBuild, "debug builds keep it there"),
             (
-                Selection::Chosen(IdentityStoreChoice::File),
+                Selection::chosen(IdentityStoreChoice::File),
                 "SHAMAN_IDENTITY_STORE=file keeps it there",
             ),
             (
-                Selection::Chosen(IdentityStoreChoice::Hardware),
+                Selection::chosen(IdentityStoreChoice::Hardware),
                 "SHAMAN_IDENTITY_STORE=hardware names the store a new key is kept in, and moves \
                  no key already kept",
             ),
@@ -2822,12 +2845,13 @@ mod tests {
     }
 
     /// A first identity key is made into the platform credential store where
-    /// it is the store selected and answers: the store keeps it as an item, and the data directory no
-    /// key, only an owner-only marker naming the item beside the key's
-    /// fingerprint, by which a fresh identity key over the directory gets
-    /// the same key. The item is labelled with the Server's channel and data
-    /// directory, and one Log line warns where the key is kept, not
-    /// hardware-backed, and why, and says nothing of the key itself.
+    /// it is the store selected and answers: the store keeps it as an item,
+    /// and the data directory no key, only an owner-only marker naming the
+    /// item beside the key's fingerprint, by which a fresh identity key over
+    /// the directory gets the same key. The item is labelled with the
+    /// Server's channel and data directory, and one Log line warns where the
+    /// key is kept, not hardware-backed, and why, and says nothing of the key
+    /// itself.
     #[tokio::test]
     async fn a_first_identity_key_is_made_into_the_store_and_marked_as_kept_there() {
         let directory = tempfile::tempdir().unwrap();
@@ -3346,7 +3370,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(FakeIdentityStore::default());
             let keeping = IdentityKeeping {
-                selection: Selection::Chosen(IdentityStoreChoice::File),
+                selection: Selection::chosen(IdentityStoreChoice::File),
                 ..kept_in(&store)
             };
             let disk = Arc::new(FakeDisk::default());
@@ -3968,7 +3992,7 @@ mod tests {
         let chosen = |store: &Arc<FakeIdentityStore>,
                       hardware: &Arc<FakeHardwareKeyStore>,
                       choice| IdentityKeeping {
-            selection: Selection::Chosen(choice),
+            selection: Selection::chosen(choice),
             ..hardware_first(store, hardware)
         };
 
@@ -4032,10 +4056,10 @@ mod tests {
         assert_eq!(store.calls(), 0);
     }
 
-    /// A debug build and a build Cargo runs never ask the hardware
-    /// anything, though it could keep a key: each keeps its keys in the
-    /// file, its Log saying so and warning of nothing, so no developer's build or test touches the hardware of the
-    /// machine it runs on.
+    /// A debug build and a build Cargo runs never ask the hardware anything,
+    /// though it could keep a key: each keeps its keys in the file, its Log
+    /// saying so and warning of nothing, so no developer's build or test
+    /// touches the hardware of the machine it runs on.
     #[tokio::test]
     async fn builds_keeping_keys_in_software_never_touch_the_hardware() {
         for selection in [Selection::DebugBuild, Selection::CargoRun] {
@@ -4103,14 +4127,15 @@ mod tests {
         assert_eq!(hardware.touched(), 0, "the hardware is never asked");
     }
 
-    /// A release build warns, once each time it gets it, that a key it gets
-    /// from software — the platform credential store, or a key file with a
-    /// marker or without — is not hardware-backed, saying how to move it,
-    /// without asking the hardware; a debug build and a build Cargo runs
-    /// get the same keys warning of nothing.
+    /// A build as it ships warns, once each time it gets it, that a key it
+    /// gets from software — the platform credential store, or a key file
+    /// with a marker or without — is not hardware-backed, saying how to move
+    /// it, without asking the hardware, whether hardware comes first or
+    /// `SHAMAN_IDENTITY_STORE` names the store; a debug build and a build
+    /// Cargo runs get the same keys warning of nothing.
     #[tokio::test]
-    async fn only_a_release_build_warns_of_a_key_it_gets_from_software() {
-        let (store, hardware) = fresh(FakeKind::LinuxTpm);
+    async fn only_a_build_as_it_ships_warns_of_a_key_it_gets_from_software() {
+        use IdentityStoreChoice::{File, System};
         let warned = |log: &str| {
             log.lines()
                 .filter(|line| {
@@ -4120,29 +4145,43 @@ mod tests {
                 })
                 .count()
         };
+        let selections = [
+            (Selection::ReleaseBuild, true),
+            (Selection::for_build(false, false, Some(System)), true),
+            (Selection::for_build(false, false, Some(File)), true),
+            (Selection::DebugBuild, false),
+            (Selection::CargoRun, false),
+            (Selection::for_build(true, false, Some(System)), false),
+            (Selection::for_build(false, true, Some(File)), false),
+        ];
 
-        let in_store = tempfile::tempdir().unwrap();
-        let in_file = key_file_with_no_marker(&KeyPair::generate().unwrap().serialize_der());
-        let unmarked = key_file_with_no_marker(&KeyPair::generate().unwrap().serialize_der());
-        IdentityKey::kept_in(
-            in_store.path(),
-            IdentityKeeping {
-                selection: Selection::Chosen(IdentityStoreChoice::System),
-                ..hardware_first(&store, &hardware)
-            },
-        )
-        .public_key()
-        .await
-        .unwrap();
-        allow(in_file.path(), Some(SoftwareFallbackTier::File));
-        let touched = hardware.touched();
-
-        for directory in [&in_store, &in_file, &unmarked] {
-            for selection in [
-                Selection::ReleaseBuild,
-                Selection::DebugBuild,
-                Selection::CargoRun,
-            ] {
+        for (selection, warns) in selections {
+            for kept_in in ["system_store", "file", "unmarked"] {
+                let (store, hardware) = fresh(FakeKind::LinuxTpm);
+                let directory = match kept_in {
+                    "unmarked" => {
+                        key_file_with_no_marker(&KeyPair::generate().unwrap().serialize_der())
+                    }
+                    _ => {
+                        let directory = tempfile::tempdir().unwrap();
+                        let made_by = match kept_in {
+                            "system_store" => Selection::chosen(System),
+                            _ => Selection::DebugBuild,
+                        };
+                        IdentityKey::kept_in(
+                            directory.path(),
+                            IdentityKeeping {
+                                selection: made_by,
+                                ..hardware_first(&store, &hardware)
+                            },
+                        )
+                        .public_key()
+                        .await
+                        .unwrap();
+                        assert_eq!(marker(directory.path())["kept_in"], kept_in);
+                        directory
+                    }
+                };
                 let identity = IdentityKey::kept_in(
                     directory.path(),
                     IdentityKeeping {
@@ -4156,14 +4195,14 @@ mod tests {
                 })
                 .await;
                 got.unwrap();
-                let expected = usize::from(selection == Selection::ReleaseBuild);
-                assert_eq!(warned(&log), expected, "{selection:?}: {log}");
-                if selection != Selection::ReleaseBuild {
-                    assert!(!log.contains("WARN"), "{selection:?}: {log}");
+                let case = format!("{selection:?}, kept in {kept_in}");
+                assert_eq!(warned(&log), usize::from(warns), "{case}: {log}");
+                if !warns {
+                    assert!(!log.contains("WARN"), "{case}: {log}");
                 }
+                assert_eq!(hardware.touched(), 0, "{case}: the hardware is never asked");
             }
         }
-        assert_eq!(hardware.touched(), touched, "the hardware is never asked");
     }
 
     /// A first key made in hardware is never used before the marker naming
@@ -4579,7 +4618,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let disk = Arc::new(FakeDisk::default());
         let keeping = IdentityKeeping {
-            selection: Selection::Chosen(IdentityStoreChoice::File),
+            selection: Selection::chosen(IdentityStoreChoice::File),
             ..IdentityKeeping::in_file()
         };
         let identity = IdentityKey::written_with(directory.path(), keeping.clone(), disk.writing());

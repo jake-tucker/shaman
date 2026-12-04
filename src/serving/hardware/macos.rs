@@ -868,7 +868,7 @@ mod tests {
             let keeping = || IdentityKeeping {
                 store: Arc::new(FakeIdentityStore::default()),
                 hardware: Arc::new(store_over(&blobs)),
-                selection: Selection::Chosen(IdentityStoreChoice::Hardware),
+                selection: Selection::chosen(IdentityStoreChoice::Hardware),
                 channel: "test".to_owned(),
                 store_timeout: Duration::from_secs(10),
             };

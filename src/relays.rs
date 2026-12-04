@@ -1151,7 +1151,7 @@ mod tests {
                     crate::serving::IdentityKeeping {
                         store: store.clone(),
                         hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
-                        selection: crate::serving::Selection::Chosen(
+                        selection: crate::serving::Selection::chosen(
                             crate::runtime::IdentityStoreChoice::System,
                         ),
                         channel: "test".to_owned(),
