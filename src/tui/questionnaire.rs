@@ -246,7 +246,7 @@ impl QuestionnairePanels {
         {
             return;
         }
-        if snapshot.session.parent.is_some() {
+        if snapshot.session.is_subagent() {
             self.unlisted_sessions.insert(session.clone());
         }
 

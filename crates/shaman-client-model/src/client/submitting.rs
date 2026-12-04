@@ -114,7 +114,7 @@ impl ClientModel {
         if self
             .open
             .snapshot()
-            .is_some_and(|snapshot| snapshot.session.parent.is_some())
+            .is_some_and(|snapshot| snapshot.session.is_subagent())
         {
             return nothing;
         }

@@ -53,7 +53,7 @@ impl ClientModel {
             let subagent_view = self
                 .open
                 .snapshot()
-                .is_some_and(|snapshot| snapshot.session.parent.is_some());
+                .is_some_and(|snapshot| snapshot.session.is_subagent());
             return match (indicator.state, indicator.since) {
                 (WorkingState::Monitoring, Some(since))
                     if self.watch_stop_requested(reference, since) =>

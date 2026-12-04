@@ -123,7 +123,7 @@ impl ClientModel {
         let subagents = self
             .open
             .snapshot()
-            .is_some_and(|snapshot| snapshot.session.parent.is_some());
+            .is_some_and(|snapshot| snapshot.session.is_subagent());
         let waiting_for_remote = self
             .provisional()
             .is_some_and(|claim| claim.waiting_for_remote().is_some() && !claim.can_manual_retry());

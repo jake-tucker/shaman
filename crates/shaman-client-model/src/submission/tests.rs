@@ -762,3 +762,27 @@ fn a_subagents_session_refuses_a_prompt() {
     );
     assert!(!model.submission_pending());
 }
+
+#[test]
+fn a_peer_owned_subagents_session_refuses_a_prompt() {
+    let mut session = snapshot();
+    let parent = SessionId::new();
+    session.session.remote_parent = Some(shaman_protocol::RemoteParent {
+        peer_fingerprint: "laptop-key".to_owned(),
+        peer_name: "laptop".to_owned(),
+        parent_session_id: parent,
+        root_session_id: parent,
+        delegator_name: None,
+        ancestor_depth: 1,
+        origin_max_depth: 3,
+        origin_max_concurrent: 4,
+    });
+    let mut model = open_on(&session);
+    write(&mut model, "Hello");
+
+    assert_eq!(
+        submit(&mut model, PromptDelivery::Steer).submitted,
+        Some(SubmissionOutcome::Nothing)
+    );
+    assert!(!model.submission_pending());
+}
