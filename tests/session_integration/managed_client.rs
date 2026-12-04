@@ -1377,6 +1377,14 @@ fn fixture_lifecycle_stream()
                     .expect("serialize the fixture's Remotes"),
             )
         }))
+        .chain(stream::once(async move {
+            Ok::<_, Infallible>(
+                Event::default()
+                    .event(shaman::protocol::IDENTITY_STANDING_EVENT)
+                    .json_data(crate::support::no_identity_key_yet())
+                    .expect("serialize how the fixture's identity key stands"),
+            )
+        }))
 }
 
 fn fixture_catalog_events_response(

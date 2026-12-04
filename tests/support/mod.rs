@@ -319,9 +319,9 @@ pub async fn receive_connect_state(
 
 /// Reads whether the Server has been onboarded, which follows how its Serving
 /// listener stands on every connect, and the offers to pair back it holds,
-/// where there are any; and the listing of its Remotes that follows, told
-/// just before how its identity key stands, the last thing every connect is
-/// told.
+/// where there are any; then the listing of its Remotes that follows, and how
+/// its identity key stands, the last thing every connect is told, so a reader
+/// of what the client hears next starts past everything connecting said.
 pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
     let mut event = timeout(PROGRESS_DEADLINE, next_event(client))
         .await
@@ -337,7 +337,40 @@ pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
         panic!("expected whether the Server has been onboarded, got {event:?}");
     };
     next_remote_names(client).await;
+    receive_identity_standing(client).await;
     onboarded
+}
+
+/// How a Server's identity key stands where it has made none yet, as a
+/// fixture standing in for a Server tells its Clients on every connect.
+pub fn no_identity_key_yet() -> shaman::protocol::IdentityStanding {
+    shaman::protocol::IdentityStanding {
+        backing: shaman::protocol::IdentityBacking::None,
+        allow_software: None,
+        release_build: false,
+        blast_radius: shaman::protocol::IdentityBlastRadius::default(),
+        startup_serving_blocked: None,
+        runtime_permanent_failure: None,
+    }
+}
+
+/// Reads how the Server's identity key stands, which follows the listing of
+/// its Remotes on every connect, past the Workspace listings the Session
+/// catalog pushes on its own stream, whenever they arrive.
+pub async fn receive_identity_standing(
+    client: &mut ManagedClient,
+) -> shaman::protocol::IdentityStanding {
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            match client.next().await.expect("managed client remains open") {
+                ManagedEvent::IdentityStanding(standing) => return standing,
+                ManagedEvent::WorkspaceListing(_) => {}
+                event => panic!("expected how the identity key stands, got {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("how the identity key stands arrives")
 }
 
 /// Reads how the Server's Serving listener stands, which follows its Relays

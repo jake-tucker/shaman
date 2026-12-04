@@ -4018,6 +4018,9 @@ async fn readiness_events(State(state): State<ReadinessState>, headers: HeaderMa
         .chain(stream::once(std::future::ready(Ok::<_, Infallible>(
             fixture_remotes_event(),
         ))))
+        .chain(stream::once(std::future::ready(Ok::<_, Infallible>(
+            fixture_identity_standing_event(),
+        ))))
     };
     let response = match state.event_behavior {
         FixtureEventBehavior::StayConnected => {
@@ -4143,13 +4146,22 @@ fn fixture_onboarded_event() -> Event {
         .expect("serialize whether the fixture has been onboarded")
 }
 
-/// The Remotes the Server is paired with, the last thing every connect is
-/// told: a fixture is paired with none.
+/// The Remotes the Server is paired with, which follow whether it has been
+/// onboarded on every connect: a fixture is paired with none.
 fn fixture_remotes_event() -> Event {
     Event::default()
         .event(shaman::protocol::REMOTES_EVENT)
         .json_data(Vec::<shaman::protocol::Remote>::new())
         .expect("serialize the fixture's Remotes")
+}
+
+/// How the Server's identity key stands, the last thing every connect is
+/// told: a fixture has made none.
+fn fixture_identity_standing_event() -> Event {
+    Event::default()
+        .event(shaman::protocol::IDENTITY_STANDING_EVENT)
+        .json_data(support::no_identity_key_yet())
+        .expect("serialize how the fixture's identity key stands")
 }
 
 fn fixture_authenticated(headers: &HeaderMap, token: &str) -> bool {
@@ -4353,6 +4365,9 @@ async fn build_replacement_events(
             }))
             .chain(stream::once(async move {
                 Ok::<_, Infallible>(fixture_remotes_event())
+            }))
+            .chain(stream::once(async move {
+                Ok::<_, Infallible>(fixture_identity_standing_event())
             }));
     let shutdowns = stream::unfold(
         state.shutdown_intent.subscribe(),
