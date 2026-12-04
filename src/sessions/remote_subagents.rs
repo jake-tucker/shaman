@@ -187,6 +187,17 @@ impl RemoteLink {
                 || !self.meta.open_rows.is_empty())
     }
 
+    /// Takes up how its Remote says it stands now. A Remote holding
+    /// nothing queued behind it with nothing working begins nothing more, so
+    /// whatever this Server held queued there was dropped — by a stop, a
+    /// failure, or the Remote restarting — and is owed no longer.
+    fn take_reading(&mut self, reading: RemoteReading) {
+        if reading.queued_delegations == 0 && reading.status != BrokeredSubagentStatus::Working {
+            self.queued.clear();
+        }
+        self.meta.reading = reading;
+    }
+
     /// Takes it up again for a Delegation from `holder`'s Agent.
     fn taken_up_by(&mut self, holder: SessionId) {
         self.meta.last_delegator = Some(holder);
@@ -766,7 +777,7 @@ impl SessionStore {
         if link.meta.reading == reading {
             return None;
         }
-        link.meta.reading = reading;
+        link.take_reading(reading);
         let parent = link.parent;
         state.remote_moved(&self.storage, parent);
         Some(Persist::Later)
@@ -920,9 +931,12 @@ impl SessionStore {
     /// Takes up what the Remote of `subagent` opened its `brokered-events`
     /// stream with: how it stands, its tree there, what waits in that tree,
     /// and the events it kept past what was taken up before, each taken up
-    /// in turn. A stretch whose row still stands open here with nothing more
-    /// working there settled while its Remote was not heard, telling no one
-    /// — a restart of the Remote fails it so (ADR 0029) — and is settled and
+    /// in turn. Every event it kept came before its reading, so how it
+    /// stands is what that reading says once they are all taken up, however
+    /// any of them — a queued Delegation beginning — set it meanwhile. A
+    /// stretch whose row still stands open here with nothing more working
+    /// there settled while its Remote was not heard, telling no one — a
+    /// restart of the Remote fails it so (ADR 0029) — and is settled and
     /// reported as the Remote now reads it. `None` where it is held no more.
     pub(crate) fn take_up_remote_snapshot(
         &self,
@@ -935,7 +949,7 @@ impl SessionStore {
             .expect("Session store lock is not poisoned");
         let parent = {
             let link = state.remote_subagents.links.get_mut(&subagent)?;
-            link.meta.reading = snapshot.reading;
+            link.meta.reading = snapshot.reading.clone();
             link.descendants = snapshot.tree.subagents;
             link.interventions = snapshot.interventions;
             link.unanswered = false;
@@ -951,6 +965,7 @@ impl SessionStore {
         }
         if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
             link.last_seq = link.last_seq.max(snapshot.seq);
+            link.take_reading(snapshot.reading);
         }
         if state.settle_rows_unheard(&self.storage, subagent) {
             persist = Persist::Now;
@@ -1112,6 +1127,25 @@ impl SessionStore {
             state.remote_moved(&self.storage, target.parent);
         }
         stopped
+    }
+
+    /// Takes up that the Remote of `subagent` stopped it, or found nothing
+    /// of it at work, as the Agent above it asked: whatever was queued
+    /// behind its work there was dropped with it, and is owed no longer.
+    pub(crate) fn remote_subagent_stopped(&self, subagent: SessionId) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
+            return;
+        };
+        if link.queued.is_empty() {
+            return;
+        }
+        link.queued.clear();
+        let parent = link.parent;
+        state.remote_moved(&self.storage, parent);
     }
 
     /// Takes up that the Remote of `subagent` could not be asked to stop it:
@@ -1440,7 +1474,10 @@ impl SessionStoreState {
         }
         match event {
             BrokeredSubagentEvent::ReadingChanged { reading } => {
-                self.remote_subagents.links.get_mut(&subagent)?.meta.reading = reading;
+                self.remote_subagents
+                    .links
+                    .get_mut(&subagent)?
+                    .take_reading(reading);
                 Some(Persist::Later)
             }
             BrokeredSubagentEvent::TreeChanged { update } => {
@@ -1607,7 +1644,9 @@ impl SessionStoreState {
 
     /// Takes up a report of a stretch of `subagent`'s work settling: its row
     /// settles, and its delegating Agent is told — unless this Server let go
-    /// of that work, which tells no one.
+    /// of that work, which tells no one. A report telling of Delegations
+    /// dropped before they began — its Remote drops every one queued at
+    /// once — leaves nothing queued here.
     fn take_up_remote_report(
         &mut self,
         storage: &StorageSink,
@@ -1617,6 +1656,9 @@ impl SessionStoreState {
         let Some(link) = self.remote_subagents.links.get_mut(&subagent) else {
             return;
         };
+        if report.dropped_queued_delegations > 0 || report.stretch == RemoteStretch::Unbegun {
+            link.queued.clear();
+        }
         let Some(outcome) = report_outcome(report.outcome) else {
             return;
         };

@@ -636,19 +636,22 @@ impl SessionOperations {
     }
 
     /// Stops the remote brokered Subagent `target` for the Agent above it
-    /// that asked, as any Client of its Remote stops it there.
+    /// that asked, as any Client of its Remote stops it there, dropping what
+    /// was queued behind its work.
     pub(crate) async fn stop_remote_subagent(
         &self,
         target: &RemoteTarget,
     ) -> Result<RemoteStopOutcome, RemoteActRefusal> {
-        match self.interrupt_on_remote(target).await {
-            Ok(()) => Ok(RemoteStopOutcome::Stopped),
+        let outcome = match self.interrupt_on_remote(target).await {
+            Ok(()) => RemoteStopOutcome::Stopped,
             Err(RemoteActRefusal::Refused {
                 code: Some(SessionErrorCode::NothingToInterrupt),
                 ..
-            }) => Ok(RemoteStopOutcome::NothingRunning),
-            Err(refusal) => Err(refusal),
-        }
+            }) => RemoteStopOutcome::NothingRunning,
+            Err(refusal) => return Err(refusal),
+        };
+        self.sessions.remote_subagent_stopped(target.session_id);
+        Ok(outcome)
     }
 
     /// Stops every remote brokered Subagent beneath `session_id`, which an
