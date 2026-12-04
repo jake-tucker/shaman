@@ -640,6 +640,8 @@ fn a_login_that_cannot_begin_is_said_on_the_list() {
         .handle_event(ApplicationEvent::RelayLoginNotBegun {
             request,
             error: "the relay did not answer".to_owned(),
+            address: COMPANY.to_owned(),
+            identity_problem: None,
         })
         .expect("take the failed beginning");
 
@@ -712,6 +714,8 @@ fn a_late_beginning_lands_nowhere() {
         .handle_event(ApplicationEvent::RelayLoginNotBegun {
             request: earlier,
             error: "the relay did not answer".to_owned(),
+            address: COMPANY.to_owned(),
+            identity_problem: None,
         })
         .expect("take the earlier failure");
     let waiting = rendered_application_rows(&application).join("\n");

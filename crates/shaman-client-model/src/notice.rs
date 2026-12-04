@@ -77,22 +77,33 @@ pub enum NoticeKind {
 }
 
 impl NoticeKind {
-    /// What the reader does at `/serve` about a Notice of this kind, where it
-    /// is one of the Server's identity key: each points there, where its
-    /// reader acts on fallback, replacement or recovery.
-    pub fn identity_act(&self) -> Option<&'static str> {
-        match self {
-            Self::IdentityStartupBlocked => Some("resolve"),
-            Self::IdentityRuntimeFailed => Some("recover"),
-            Self::IdentitySoftwareKeyHardwareAvailable => Some("move to hardware"),
+    /// What a Notice of this kind says and what its reader does about it at
+    /// `/serve`, where it is one of the Server's identity key: each points
+    /// there, where its reader acts on fallback, replacement or recovery.
+    pub fn identity_words(&self) -> Option<IdentityNoticeWords> {
+        let (summary, act) = match self {
+            Self::IdentityStartupBlocked => (IDENTITY_STARTUP_BLOCKED, "resolve"),
+            Self::IdentityRuntimeFailed => (IDENTITY_RUNTIME_FAILED, "recover"),
+            Self::IdentitySoftwareKeyHardwareAvailable => {
+                (IDENTITY_SOFTWARE_KEY, "move to hardware")
+            }
             Self::ServerRestarted
             | Self::SettingsDiagnostics
             | Self::DocumentDiffers
             | Self::NewerRemote(_)
             | Self::AttachmentsDemoted
-            | Self::RemoteEnded => None,
-        }
+            | Self::RemoteEnded => return None,
+        };
+        Some(IdentityNoticeWords { summary, act })
     }
+}
+
+/// What an identity Notice says, and what its reader does about it at
+/// `/serve`, apart, for each Client to point there in its own way.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IdentityNoticeWords {
+    pub summary: &'static str,
+    pub act: &'static str,
 }
 
 /// The exact condition a Notice speaks for: once dismissed, that identity
@@ -314,11 +325,7 @@ impl ModelNotices {
                     NoticeSeverity::Warning,
                 )
             });
-        self.stand(
-            NoticeKind::IdentityStartupBlocked,
-            IDENTITY_STARTUP_BLOCKED,
-            blocked,
-        );
+        self.stand(NoticeKind::IdentityStartupBlocked, blocked);
         let failed = standing
             .runtime_permanent_failure
             .as_ref()
@@ -329,11 +336,7 @@ impl ModelNotices {
                     NoticeSeverity::Error,
                 )
             });
-        self.stand(
-            NoticeKind::IdentityRuntimeFailed,
-            IDENTITY_RUNTIME_FAILED,
-            failed,
-        );
+        self.stand(NoticeKind::IdentityRuntimeFailed, failed);
         let software = match &standing.backing {
             IdentityBacking::Software {
                 fingerprint,
@@ -346,28 +349,22 @@ impl ModelNotices {
             )),
             _ => None,
         };
-        self.stand(
-            NoticeKind::IdentitySoftwareKeyHardwareAvailable,
-            IDENTITY_SOFTWARE_KEY,
-            software,
-        );
+        self.stand(NoticeKind::IdentitySoftwareKeyHardwareAvailable, software);
     }
 
-    /// Raises the identity Notice of `kind`, saying `summary`, as `raised`
-    /// names it, or withdraws any of that kind where nothing is.
-    fn stand(
-        &mut self,
-        kind: NoticeKind,
-        summary: &str,
-        raised: Option<(NoticeIdentity, NoticeSeverity)>,
-    ) {
-        let Some((identity, severity)) = raised else {
+    /// Raises the identity Notice of `kind` as `raised` names it, or
+    /// withdraws any of that kind where nothing is. The desktop app shows
+    /// it as said here, pointing at `/serve` in `shaman`.
+    fn stand(&mut self, kind: NoticeKind, raised: Option<(NoticeIdentity, NoticeSeverity)>) {
+        let (Some((identity, severity)), Some(words)) = (raised, kind.identity_words()) else {
             self.withdraw_kind(&kind);
             return;
         };
-        let act = kind.identity_act().unwrap_or("resolve");
         self.raise(ModelNotice {
-            text: format!("{summary} — run `shaman` and open /serve to {act}."),
+            text: format!(
+                "{} — run `shaman` and open /serve to {}.",
+                words.summary, words.act
+            ),
             kind,
             identity,
             severity,

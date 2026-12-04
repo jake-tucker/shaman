@@ -845,6 +845,15 @@ impl RelayOverlay {
         Some(self.returned_on_listing(&address, Some(note)))
     }
 
+    /// Whether the beginning of a login `request` asked for is the one the
+    /// list awaits.
+    pub(super) fn awaits_beginning(&self, request: RelayRequest) -> bool {
+        matches!(
+            &self.state,
+            RelayOverlayState::BeginningLogin { request: awaited, .. } if *awaited == request
+        )
+    }
+
     pub(super) fn login_not_begun(&mut self, request: RelayRequest, error: &str) {
         if let RelayOverlayState::BeginningLogin {
             request: awaited,

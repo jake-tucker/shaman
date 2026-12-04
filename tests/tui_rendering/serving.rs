@@ -174,6 +174,7 @@ fn serve_asks_for_serving_again_where_its_listener_has_failed() {
         .handle_event(ApplicationEvent::ServingPreparationFailed {
             request,
             error: still.to_owned(),
+            identity_problem: None,
         })
         .expect("say why serving still cannot start");
     let picker = rendered_application_rows(&application).join(" ");

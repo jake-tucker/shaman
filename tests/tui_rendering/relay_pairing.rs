@@ -629,6 +629,7 @@ fn an_invite_the_server_refuses_says_why_and_keeps_the_ways_chosen() {
             .handle_event(ApplicationEvent::InviteIssuanceFailed {
                 request,
                 error: refusal.clone(),
+                identity_problem: None,
             })
             .expect("take the refusal");
 
@@ -1134,6 +1135,7 @@ fn a_direct_way_is_tried_first_and_no_login_begins_where_one_carried_the_redempt
                 request,
                 error: "could not reach an offered address with the invite's pinned key".to_owned(),
                 login_needed_at: None,
+                identity_problem: None,
             })
             .expect("take the refusal"),
         ApplicationTransition::Continue
@@ -1162,6 +1164,7 @@ fn a_refusal_under_different_accounts_is_said_on_the_step_that_failed_in_words_t
                 request: second,
                 error: DIFFERENT_ACCOUNTS.to_owned(),
                 login_needed_at: None,
+                identity_problem: None,
             })
             .expect("take the refusal");
         let shown = prose_at(&application, width);
@@ -1684,6 +1687,7 @@ fn a_late_serving_preparation_lands_nowhere() {
         .handle_event(ApplicationEvent::ServingPreparationFailed {
             request: first,
             error: "could not list the machine's addresses".to_owned(),
+            identity_problem: None,
         })
         .expect("take the late failure");
     let shown = prose(&application);
@@ -1717,6 +1721,7 @@ fn a_long_refusal_on_the_remotes_details_reads_whole_with_the_keys_in_view() {
             request,
             error: refusal.clone(),
             login_needed_at: None,
+            identity_problem: None,
         })
         .expect("take the refusal");
 
@@ -2683,6 +2688,8 @@ fn a_login_that_cannot_begin_says_why_on_the_row_where_the_reader_is() {
         .handle_event(ApplicationEvent::RelayLoginNotBegun {
             request,
             error: "the relay stopped answering".to_owned(),
+            address: COMPANY.to_owned(),
+            identity_problem: None,
         })
         .expect("take the failure");
     let rows = boxed_rows_at(&application, 80);
@@ -3685,6 +3692,7 @@ fn refused_for_login_at(
                 "this server holds no login at the relay at {relay}; log in there, then try again"
             ),
             login_needed_at: Some(relay.to_owned()),
+            identity_problem: None,
         })
         .expect("take the refusal")
 }

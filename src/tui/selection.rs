@@ -182,6 +182,8 @@ pub(super) enum SelectionSurface {
     ComposerMenu,
     WorkspaceDescriptionEditor,
     RenameDialog,
+    /// The modal over this machine's own Server's identity key.
+    IdentityModal,
     /// The Usage Metrics view, which covers the whole frame.
     Metrics,
 }

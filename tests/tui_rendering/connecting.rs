@@ -1141,6 +1141,7 @@ fn a_redemption_refused_says_all_of_why_however_narrow_the_overlay() {
                 request,
                 error: refusal.to_owned(),
                 login_needed_at: None,
+                identity_problem: None,
             })
             .unwrap();
         let details = prose_at(&application, width);
@@ -1376,6 +1377,7 @@ fn every_invite_refusal_is_precise_and_visible_on_the_step_that_failed() {
                 request,
                 error: error.to_owned(),
                 login_needed_at: None,
+                identity_problem: None,
             })
             .unwrap();
         let details = rendered_application_rows(&application).join("\n");

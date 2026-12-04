@@ -74,13 +74,14 @@ use super::{
         DirectoryBrowserProvenance, DirectoryBrowserView, DirectoryListingAsk, DirectoryListingId,
     },
     icon_picker::{IconPicker, IconPickerTarget},
+    identity_modal::{IdentityAct, IdentityChoice, IdentityModal, IdentityRequest, IdentityUse},
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
         command_for_completion_event, command_for_composer_menu_event,
         command_for_connect_overlay_event, command_for_context_overlay_event,
         command_for_directory_browser_event, command_for_icon_picker_event,
-        command_for_interrupt_confirmation_event, command_for_leader_event,
-        command_for_list_editor_event, command_for_manual_form_event,
+        command_for_identity_modal_event, command_for_interrupt_confirmation_event,
+        command_for_leader_event, command_for_list_editor_event, command_for_manual_form_event,
         command_for_metrics_view_event, command_for_model_options_event,
         command_for_model_picker_event, command_for_monitoring_subagent_view_event,
         command_for_numeric_editor_event, command_for_queued_prompt_event,
@@ -600,6 +601,8 @@ pub struct TuiState {
     pub(super) subagent_picker: SubagentPicker,
     pub(super) icon_picker: IconPicker,
     pub(super) rename_dialog: RenameDialog,
+    /// The guarded modal over this machine's own Server's identity key.
+    pub(super) identity_modal: IdentityModal,
     /// Where the last frame drew the Session header's Title text, so a press
     /// there opens the rename dialog over the open Session.
     pub(super) header_title_area: RefCell<Option<PointableSpan>>,
@@ -783,6 +786,7 @@ impl TuiState {
             subagent_picker: SubagentPicker::default(),
             icon_picker: IconPicker::default(),
             rename_dialog: RenameDialog::default(),
+            identity_modal: IdentityModal::default(),
             header_title_area: RefCell::new(None),
             header_icon_area: RefCell::new(None),
             unreachable_banner_area: RefCell::new(None),
@@ -2094,6 +2098,63 @@ impl TuiState {
         act(&mut self.serve_overlay, ways)
     }
 
+    /// Opens the identity modal over `problem`, where the refusal of
+    /// `interrupted` carried one: why the Server's identity key could not be
+    /// got, and what can be done about it.
+    fn open_identity_problem(
+        &mut self,
+        problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
+        interrupted: IdentityUse,
+    ) {
+        let Some(problem) = problem else {
+            return;
+        };
+        let blast_radius = self
+            .model
+            .identity_standing()
+            .map(|standing| standing.blast_radius)
+            .unwrap_or_default();
+        self.identity_modal
+            .open_problem(*problem, blast_radius, interrupted);
+    }
+
+    /// How this machine's own Server's identity key stands where `/serve`
+    /// is to say it is software-backed: on a release build, in the software
+    /// tier it is kept in, and whether hardware could keep it instead.
+    pub(super) fn software_identity(
+        &self,
+    ) -> Option<(crate::protocol::SoftwareFallbackTier, bool)> {
+        let standing = self.model.identity_standing()?;
+        match standing.backing {
+            crate::protocol::IdentityBacking::Software {
+                tier,
+                hardware_available,
+                ..
+            } if standing.release_build => Some((tier, hardware_available)),
+            _ => None,
+        }
+    }
+
+    /// Whether `/serve` offers to move the software-backed identity key to
+    /// hardware: on a release build, where hardware could keep it.
+    pub(super) fn serve_moves_to_hardware(&self) -> bool {
+        self.software_identity()
+            .is_some_and(|(_, hardware_available)| hardware_available)
+    }
+
+    /// What moving the software-backed identity key to hardware would end,
+    /// where `/serve` offers it: the key software-backed on a release build,
+    /// hardware able to keep it, and `/serve` holding the keys. Moving one
+    /// hardware key to another is the command line's alone.
+    fn move_to_hardware_offered(&self) -> Option<crate::protocol::IdentityBlastRadius> {
+        if !self.serve_moves_to_hardware() || !self.serve_overlay_has_the_keys() {
+            return None;
+        }
+        self.model
+            .identity_standing()
+            .map(|standing| standing.blast_radius)
+    }
+
     /// Whether `/serve`'s overlay has the keys, with nothing standing over it.
     pub(super) fn serve_overlay_has_the_keys(&self) -> bool {
         matches!(
@@ -2328,8 +2389,11 @@ impl TuiState {
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(state) => self.serving_listener = state,
-            // How the identity key stands is the model's to hold.
-            ManagedEvent::IdentityStanding(_) => {}
+            // How the identity key stands is the model's to hold, and the
+            // Notices it raised of it are said here.
+            ManagedEvent::IdentityStanding(_) => self
+                .application_notice
+                .receive_identity_notices(self.model.notices().active()),
             ManagedEvent::ShortCode(standing) => self.receive_short_code(standing),
             ManagedEvent::InviteStanding(standing) => {
                 self.serve_overlay.hear_invite_standing(&standing);
@@ -3376,6 +3440,8 @@ impl TuiState {
         // opened over, so it stands above every other surface.
         if self.metrics_view.is_open() {
             Some(SelectionSurface::Metrics)
+        } else if self.identity_modal.is_open() {
+            Some(SelectionSurface::IdentityModal)
         } else if self.rename_dialog.is_open() {
             Some(SelectionSurface::RenameDialog)
         } else if self.icon_picker.is_open() {
@@ -3457,6 +3523,7 @@ impl TuiState {
     /// acts upon.
     pub(super) fn overlay_owns_input(&self) -> bool {
         self.metrics_view.is_open()
+            || self.identity_modal.is_open()
             || self.rename_dialog.is_open()
             || self.icon_picker.is_open()
             || self.theme_picker.is_open()
@@ -3987,6 +4054,8 @@ pub enum ApplicationEvent {
     ServingPreparationFailed {
         request: ServeRequest,
         error: String,
+        /// Why the Server's identity key could not be got, where that is why.
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     /// The Invite `request` asked for, issued, and the Peers enrolled so far.
     InviteIssued {
@@ -3999,6 +4068,8 @@ pub enum ApplicationEvent {
     InviteIssuanceFailed {
         request: ServeRequest,
         error: String,
+        /// Why the Server's identity key could not be got, where that is why.
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     /// Removing a Peer failed, in words the reader can be shown.
     ServingOperationFailed(String),
@@ -4076,6 +4147,8 @@ pub enum ApplicationEvent {
         request: ConnectRequest,
         error: String,
         login_needed_at: Option<String>,
+        /// Why the Server's identity key could not be got, where that is why.
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     /// How a Remote's removal ended: the local Server forgot it either way,
     /// and the removal says whether the Remote itself answered.
@@ -4120,7 +4193,18 @@ pub enum ApplicationEvent {
     },
     RelayLoginNotBegun {
         request: RelayRequest,
+        /// The Relay the login was to be at.
+        address: String,
         error: String,
+        /// Why the Server's identity key could not be got, where that is why.
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
+    },
+    /// What the Client's own Server answered the act on its identity key the
+    /// identity modal asked under `request`: done, or why not, in words the
+    /// reader can be shown.
+    IdentityActed {
+        request: IdentityRequest,
+        result: Result<(), String>,
     },
     /// How the login the follower `request` followed ended.
     RelayLoginSettled {
@@ -4731,6 +4815,20 @@ pub enum ApplicationTransition {
     /// [`ApplicationEvent::RelayLoginSettled`] or
     /// [`ApplicationEvent::RelayLoginLost`].
     FollowRelayLogins(Vec<RelayLoginFollow>),
+    /// Asks the Client's own Server for `act` on its identity key, confirmed
+    /// in the identity modal, and answers with
+    /// [`ApplicationEvent::IdentityActed`] under `request`.
+    ActOnIdentity {
+        request: IdentityRequest,
+        act: IdentityAct,
+    },
+    /// Has the Client's own Server keep the Notice of its software-backed
+    /// identity key of `fingerprint`, which hardware could keep instead,
+    /// dismissed for good: across its restarts and for every Client. Nothing
+    /// is answered: the Server pushes how the key stands as it keeps it.
+    DismissIdentitySoftwareNotice {
+        fingerprint: String,
+    },
     /// Remove the Relay at `address`, which the reader confirmed by pressing
     /// the removal key a second time.
     RemoveRelay {
@@ -5697,8 +5795,17 @@ impl Application {
                     .load_candidates(request, candidates);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::ServingPreparationFailed { request, error } => {
+            ApplicationEvent::ServingPreparationFailed {
+                request,
+                error,
+                identity_problem,
+            } => {
+                let awaited = self.state.serve_overlay.awaits_preparation(request);
                 self.state.serve_overlay.fail_preparation(request, error);
+                if awaited {
+                    self.state
+                        .open_identity_problem(identity_problem, IdentityUse::Serve);
+                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::InviteIssued {
@@ -5712,8 +5819,17 @@ impl Application {
                 self.state.serve_overlay.hear_invite_standing(&standing);
                 Ok(ApplicationTransition::Continue)
             }
-            ApplicationEvent::InviteIssuanceFailed { request, error } => {
+            ApplicationEvent::InviteIssuanceFailed {
+                request,
+                error,
+                identity_problem,
+            } => {
+                let awaited = self.state.serve_overlay.awaits_issuance(request);
                 self.state.serve_overlay.issuance_failed(request, error);
+                if awaited {
+                    self.state
+                        .open_identity_problem(identity_problem, IdentityUse::IssueInvite);
+                }
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ServingOperationFailed(error) => {
@@ -5847,12 +5963,18 @@ impl Application {
                 request,
                 error,
                 login_needed_at,
+                identity_problem,
             } => Ok(match login_needed_at {
                 Some(relay) if self.state.connect_overlay.awaits_redemption(request) => {
                     self.redemption_needs_login(request, relay, error)
                 }
                 _ => {
+                    let awaited = self.state.connect_overlay.awaits_redemption(request);
                     self.state.connect_overlay.redemption_failed(request, error);
+                    if awaited {
+                        self.state
+                            .open_identity_problem(identity_problem, IdentityUse::Redeem);
+                    }
                     ApplicationTransition::Continue
                 }
             }),
@@ -5948,10 +6070,41 @@ impl Application {
                         ApplicationTransition::ListRelays,
                     ))
             }
-            ApplicationEvent::RelayLoginNotBegun { request, error } => {
+            ApplicationEvent::RelayLoginNotBegun {
+                request,
+                address,
+                error,
+                identity_problem,
+            } => {
+                // A login a redemption waits on is tried again by redeeming
+                // again, which leads back to it; one the Relay list began, by
+                // logging in there again.
+                let interrupted = if self
+                    .state
+                    .connect_overlay
+                    .awaited_beginning(request)
+                    .is_some()
+                {
+                    Some(IdentityUse::Redeem)
+                } else {
+                    self.state
+                        .relay_overlay
+                        .awaits_beginning(request)
+                        .then_some(IdentityUse::RelayLogin(address))
+                };
                 self.state.connect_overlay.login_not_begun(request, &error);
                 self.state.relay_overlay.login_not_begun(request, &error);
+                if let Some(interrupted) = interrupted {
+                    self.state
+                        .open_identity_problem(identity_problem, interrupted);
+                }
                 Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::IdentityActed { request, result } => {
+                Ok(match self.state.identity_modal.acted(request, result) {
+                    Some(interrupted) => self.use_identity_again(interrupted),
+                    None => ApplicationTransition::Continue,
+                })
             }
             // How the Relay stands once its login has ended is the Server's
             // to picture, so it is asked for afresh. A redemption waiting on
@@ -6804,6 +6957,34 @@ impl Application {
         )
     }
 
+    /// Tries again the use of the identity key `interrupted` names, now its
+    /// problem is put right: the reader lands where they were going.
+    fn use_identity_again(&mut self, interrupted: IdentityUse) -> ApplicationTransition {
+        match interrupted {
+            IdentityUse::Serve => ApplicationTransition::BeginServing {
+                request: self.state.serve_overlay.open(),
+            },
+            IdentityUse::IssueInvite => self
+                .state
+                .with_serve_ways(ServeOverlay::issue_request)
+                .map_or(ApplicationTransition::Continue, |(request, issuance)| {
+                    ApplicationTransition::IssueInvite { request, issuance }
+                }),
+            IdentityUse::Redeem => self
+                .state
+                .connect_overlay
+                .begin_redemption()
+                .or_else(|| self.state.connect_overlay.redeem_again())
+                .map_or(ApplicationTransition::Continue, |(request, redemption)| {
+                    ApplicationTransition::RedeemInvite {
+                        request,
+                        redemption,
+                    }
+                }),
+            IdentityUse::RelayLogin(address) => self.log_in_at_relay(address),
+        }
+    }
+
     /// Takes the refusal, as `refusal`, of the redemption `request` asked
     /// for, for want of a login at the Relay at `relay`. One carried on of
     /// itself already stops there rather than log in again; one this Client
@@ -7145,6 +7326,11 @@ impl Application {
     fn handle_click(&mut self, position: Position) -> Result<ApplicationTransition> {
         if let Some(pressed) = self.press_pointer_list(position) {
             return pressed;
+        }
+        // The identity modal stands over everything and is answered by its
+        // keys alone, so nothing it guards is taken by a stray press.
+        if self.state.identity_modal.is_open() {
+            return Ok(ApplicationTransition::Continue);
         }
         // The rename dialog stands over everything, the Icon Picker included,
         // since it is opened over a Session the way the picker is and never
@@ -10497,7 +10683,42 @@ impl Application {
             SemanticCommandId::ServeOpen => {
                 let request = self.state.serve_overlay.open();
                 self.state.close_composer_mode();
+                // A key the hardware refused for good while the Server ran is
+                // what its Notice sends the reader here to recover from: it
+                // is said at once, whatever preparing Serving comes to.
+                let refused = self
+                    .state
+                    .model
+                    .identity_standing()
+                    .and_then(|standing| standing.runtime_permanent_failure.clone());
+                self.state
+                    .open_identity_problem(refused.map(Box::new), IdentityUse::Serve);
                 Ok(ApplicationTransition::BeginServing { request })
+            }
+            SemanticCommandId::ServeMoveToHardware => {
+                if let Some(blast_radius) = self.state.move_to_hardware_offered() {
+                    self.state
+                        .identity_modal
+                        .open_move_to_hardware(blast_radius);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::IdentityModalSwitch => {
+                self.state.identity_modal.switch();
+                Ok(ApplicationTransition::Continue)
+            }
+            SemanticCommandId::IdentityModalChoose => {
+                Ok(match self.state.identity_modal.choose() {
+                    IdentityChoice::Nothing => ApplicationTransition::Continue,
+                    IdentityChoice::Retry(interrupted) => self.use_identity_again(interrupted),
+                    IdentityChoice::Act { request, act } => {
+                        ApplicationTransition::ActOnIdentity { request, act }
+                    }
+                })
+            }
+            SemanticCommandId::IdentityModalCancel => {
+                self.state.identity_modal.close();
+                Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServePrevious => {
                 self.state.with_serve_ways(ServeOverlay::select_previous);
@@ -12787,6 +13008,19 @@ impl Application {
         std::mem::take(&mut self.state.asked_again)
     }
 
+    /// What the Client's own Server is to keep of the identity Notices the
+    /// reader dismissed since last asked: the Notice of a software-backed key
+    /// hardware could keep instead stays dismissed for that key. Each is
+    /// asked once.
+    pub fn take_identity_notice_dismissals(&mut self) -> Vec<ApplicationTransition> {
+        self.state
+            .application_notice
+            .take_kept_dismissals()
+            .into_iter()
+            .map(|fingerprint| ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint })
+            .collect()
+    }
+
     /// What the surfaces presenting the Providers asked of the Client's own
     /// Server beside the transition the event answered: the inventory, read
     /// afresh. Each is asked once.
@@ -13025,6 +13259,7 @@ impl Application {
             }
             Some(SurfaceAboveInterventions::Selection(surface)) => match surface {
                 SelectionSurface::RenameDialog => return command_for_rename_dialog_event(event),
+                SelectionSurface::IdentityModal => return command_for_identity_modal_event(event),
                 SelectionSurface::Icons => return command_for_icon_picker_event(event),
                 SelectionSurface::Connect => {
                     return command_for_connect_overlay_event(

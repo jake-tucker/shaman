@@ -1234,6 +1234,11 @@ impl ServeOverlay {
         matches!(self.state, ServeOverlayState::Issuing { request: awaited, .. } if awaited == request)
     }
 
+    /// Whether the issuance `request` asked for is the one awaited.
+    pub(super) fn awaits_issuance(&self, request: ServeRequest) -> bool {
+        self.awaits(request)
+    }
+
     pub(super) fn window(&self) -> &ListWindow {
         &self.window
     }

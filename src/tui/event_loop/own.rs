@@ -102,6 +102,8 @@ pub(super) enum TuiAnswer {
     /// What the Client's own Server read of every Provider for Onboarding,
     /// and what its Provider routes answered the settings surfaces.
     Providers(ApplicationEvent),
+    /// What the Client's own Server answered an act on its identity key.
+    Identity(ApplicationEvent),
 }
 
 /// Where one kind of the TUI's own answers is sent, as the answer it is.
@@ -464,6 +466,35 @@ impl TuiClient {
                     }
                 }
             }
+            ApplicationTransition::ActOnIdentity { request, act } => {
+                let commands = managed.administration();
+                let answers = Answers::to(context, TuiAnswer::Identity);
+                tokio::spawn(async move {
+                    let result = match act {
+                        crate::tui::IdentityAct::AllowSoftware(tier) => {
+                            commands.allow_identity_software(tier).await.map(drop)
+                        }
+                        crate::tui::IdentityAct::Reset => commands.reset_identity().await.map(drop),
+                        crate::tui::IdentityAct::MoveToHardware => {
+                            commands.rotate_identity().await.map(drop)
+                        }
+                    }
+                    .map_err(|error| identity_refusal_said(&error));
+                    let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
+                });
+            }
+            ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint } => {
+                let commands = managed.administration();
+                tokio::spawn(async move {
+                    if let Err(error) = commands.dismiss_identity_software_notice(fingerprint).await
+                    {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "could not keep the identity key notice dismissed"
+                        );
+                    }
+                });
+            }
             ApplicationTransition::RemoveRelay { request, address } => {
                 spawn_relay_removal(managed.administration(), request, address, relays());
             }
@@ -583,6 +614,7 @@ pub(super) enum PairingResult {
     PreparationFailed {
         request: crate::tui::ServeRequest,
         error: String,
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     InviteIssued {
         request: crate::tui::ServeRequest,
@@ -592,6 +624,7 @@ pub(super) enum PairingResult {
     InviteIssuanceFailed {
         request: crate::tui::ServeRequest,
         error: String,
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     PeerRemoved(String),
     RemotesListed(Vec<crate::protocol::Remote>),
@@ -647,6 +680,7 @@ pub(super) enum PairingResult {
         request: crate::tui::ConnectRequest,
         error: String,
         login_needed_at: Option<String>,
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
     RemoteRemoved {
         name: String,
@@ -671,11 +705,36 @@ fn spawn_invite_redemption(
             Err(error) => PairingResult::InviteRedemptionFailed {
                 request,
                 login_needed_at: relay_login_needed(&error),
+                identity_problem: identity_problem(&error),
                 error: error.to_string(),
             },
         };
         let _ = results.send(result);
     });
+}
+
+/// Why the Client's own Server's identity key could not be got, where its
+/// refusal says that is why it refused.
+fn identity_problem(error: &anyhow::Error) -> Option<Box<crate::protocol::IdentityKeyProblem>> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::protocol::SessionError>())?
+        .identity_problem
+        .clone()
+}
+
+/// What a refusal of an act on the identity key says to its reader: the
+/// Server's words, and why the key could not be got and what can be done
+/// about it, where it says.
+fn identity_refusal_said(error: &anyhow::Error) -> String {
+    match identity_problem(error) {
+        Some(problem) if problem.remediation.is_empty() => problem.cause,
+        Some(problem) => format!("{} {}", problem.cause, problem.remediation),
+        None => error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<crate::protocol::SessionError>())
+            .map_or_else(|| format!("{error:#}"), |refusal| refusal.message.clone()),
+    }
 }
 
 /// The Relay a refusal says a login is needed at, where that is why: what
@@ -878,6 +937,7 @@ fn spawn_serving_preparation(
             },
             Err(error) => PairingResult::PreparationFailed {
                 request,
+                identity_problem: identity_problem(&error),
                 error: error.to_string(),
             },
         };
@@ -904,6 +964,7 @@ fn spawn_invite_issuance(
         .await
         .unwrap_or_else(|error| PairingResult::InviteIssuanceFailed {
             request,
+            identity_problem: identity_problem(&error),
             error: error.to_string(),
         });
         let _ = results.send(result);
@@ -992,7 +1053,9 @@ fn spawn_relay_login(
             },
             Err(error) => ApplicationEvent::RelayLoginNotBegun {
                 request,
+                identity_problem: identity_problem(&error),
                 error: error.to_string(),
+                address,
             },
         };
         let _ = answers.send(answer);

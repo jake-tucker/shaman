@@ -23,6 +23,7 @@ mod directory_browser;
 mod finding_machines;
 mod hidden_subsessions;
 mod icon_picker;
+mod identity;
 mod image_paste;
 mod interventions;
 mod landing_notice;

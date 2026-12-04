@@ -406,7 +406,16 @@ pub enum SemanticCommandId {
     ServeRelayLogin,
     ServeRelayServeThrough,
     ServeRelayAdd,
+    /// Asks, guarded, to move a software-backed identity key to hardware,
+    /// where hardware could keep it.
+    ServeMoveToHardware,
     ServeClose,
+    /// Moves the keys of the identity modal between its act and `Cancel`.
+    IdentityModalSwitch,
+    /// Presses the identity modal's button the keys are on.
+    IdentityModalChoose,
+    /// Closes the identity modal, changing nothing.
+    IdentityModalCancel,
     RelayOpen,
     RelayPrevious,
     RelayNext,
@@ -927,7 +936,11 @@ impl SemanticCommandId {
             Self::ServeRelayLogin => "serve.relay.login",
             Self::ServeRelayServeThrough => "serve.relay.serve-through",
             Self::ServeRelayAdd => "serve.relay.add",
+            Self::ServeMoveToHardware => "serve.identity.move-to-hardware",
             Self::ServeClose => "serve.close",
+            Self::IdentityModalSwitch => "identity.switch",
+            Self::IdentityModalChoose => "identity.choose",
+            Self::IdentityModalCancel => "identity.cancel",
             Self::RelayOpen => "relay.open",
             Self::RelayPrevious => "relay.previous",
             Self::RelayNext => "relay.next",

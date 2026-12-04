@@ -656,6 +656,7 @@ pub(super) fn command_for_serve_overlay_event(
             SemanticCommandId::ServeNewShortCode
         }
         (KeyCode::Char('x'), KeyModifiers::NONE) => SemanticCommandId::ServeRemovePeer,
+        (KeyCode::Char('h'), KeyModifiers::NONE) => SemanticCommandId::ServeMoveToHardware,
         (KeyCode::Char('q'), KeyModifiers::NONE) if !removal_armed => {
             SemanticCommandId::ServeShowQrCode
         }
@@ -1050,6 +1051,26 @@ pub(super) fn command_for_directory_browser_event(event: InputEvent) -> Option<C
                 character.to_string(),
             ));
         }
+        _ => return None,
+    };
+    Some(CommandId::InvokeSemantic(semantic))
+}
+
+/// The identity modal has the keys while it stands: ←, → and Tab move them
+/// between its act and `Cancel`, Enter presses the one they are on, and Esc
+/// closes it, changing nothing.
+pub(super) fn command_for_identity_modal_event(event: InputEvent) -> Option<CommandId> {
+    let InputEvent::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let semantic = match (key.code, key.modifiers) {
+        (KeyCode::Left | KeyCode::Right | KeyCode::Tab, KeyModifiers::NONE)
+        | (KeyCode::BackTab, _) => SemanticCommandId::IdentityModalSwitch,
+        (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::IdentityModalChoose,
+        (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::IdentityModalCancel,
         _ => return None,
     };
     Some(CommandId::InvokeSemantic(semantic))

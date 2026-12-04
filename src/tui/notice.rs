@@ -26,6 +26,14 @@
 //! The Client's own Server answering as a new instance this Client did not
 //! ask for says that it restarted and that work in progress was stopped,
 //! once for each instance, in the shared model's words.
+//!
+//! How the Client's own Server's identity key stands raises the shared
+//! model's identity Notices here too, in its words (ADR-0096): Serving that
+//! could not start for want of the key, a key the hardware refused for good,
+//! and a software-backed key hardware could keep instead. Each points at
+//! `/serve`, where its reader acts on it, rather than at the Log, and goes
+//! once the model withdraws it. Dismissing the last has the Server keep it
+//! dismissed for that key.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -34,6 +42,8 @@ use uuid::Uuid;
 
 use ratatui::style::Style;
 use unicode_width::UnicodeWidthStr;
+
+use shaman_client_model::notice::{ModelNotice, NoticeSeverity};
 
 use crate::{
     protocol::{SettingsDiagnostic, SettingsDiagnosticSeverity, ShortCodeState},
@@ -58,6 +68,10 @@ pub(super) const RELAY_LOGIN_POINTER: &str = "/relay to log in";
 /// Where a reader told a short code is dead goes for a new one.
 const NEW_CODE_POINTER: &str = "/serve for a new one";
 
+/// Where the Notice of the Client's own Server's identity key has its reader
+/// act on it, before what they do there.
+const IDENTITY_POINTER: &str = "open /serve";
+
 /// Where the Notice of an offer to pair back has its reader answer it.
 const ANSWER_OFFER_POINTER: &str = "/connect to answer";
 
@@ -77,6 +91,9 @@ pub(super) struct ApplicationNotice {
     demotions: u64,
     /// How many installs from the ACP Registry failed unseen so far.
     install_failures: u64,
+    /// The fingerprints of software-backed identity keys whose Notice the
+    /// reader dismissed, for the Server to be asked to keep so.
+    kept_dismissals: Vec<String>,
 }
 
 impl ApplicationNotice {
@@ -229,6 +246,53 @@ impl ApplicationNotice {
         );
     }
 
+    /// Takes the shared model's `active` Notices of the Client's own Server's
+    /// identity key: each raised where the reader has not dismissed it, and
+    /// each the model no longer holds taken back, drawn or not, since what
+    /// it said no longer holds — another Client's reader dismissed it for
+    /// good, say.
+    pub(super) fn receive_identity_notices(&mut self, active: &[ModelNotice]) {
+        let identity_notices = active
+            .iter()
+            .filter_map(|notice| Some((notice, notice.kind.identity_words()?)))
+            .collect::<Vec<_>>();
+        if let Some(notice) = self.showing.as_mut() {
+            notice.parts.retain(|part| {
+                part.identities.iter().all(|identity| match identity {
+                    NoticeIdentity::Identity { identity, .. } => identity_notices
+                        .iter()
+                        .any(|(notice, _)| &notice.identity == identity),
+                    _ => true,
+                })
+            });
+            if notice.parts.is_empty() {
+                self.showing = None;
+            }
+        }
+        for (notice, words) in identity_notices {
+            self.raise(
+                NoticeIdentity::Identity {
+                    identity: notice.identity.clone(),
+                    act: words.act,
+                },
+                match notice.severity {
+                    NoticeSeverity::Error => SettingsDiagnosticSeverity::Error,
+                    NoticeSeverity::Warning | NoticeSeverity::Info => {
+                        SettingsDiagnosticSeverity::Warning
+                    }
+                },
+                words.summary.to_owned(),
+            );
+        }
+    }
+
+    /// The fingerprints of software-backed identity keys whose Notice the
+    /// reader has dismissed since last asked, each once, for the Server to
+    /// keep dismissed across its restarts and for every Client.
+    pub(super) fn take_kept_dismissals(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.kept_dismissals)
+    }
+
     /// Takes back the Notice of each offer `ended` says no longer stands,
     /// where no frame has drawn it yet: an offer gone before its reader could
     /// see it is nothing to tell them.
@@ -321,6 +385,13 @@ impl ApplicationNotice {
             return false;
         }
         for identity in notice.identities() {
+            if let NoticeIdentity::Identity {
+                identity: shared, ..
+            } = identity
+                && let Some(dismissal) = shared.persisted_dismissal()
+            {
+                self.kept_dismissals.push(dismissal.fingerprint);
+            }
             if !self.dismissed.contains(identity) {
                 self.dismissed.push(identity.clone());
             }
@@ -421,6 +492,12 @@ pub(super) enum NoticeIdentity {
     /// An install from the ACP Registry failed after the browser that asked
     /// for it closed, the failures so far numbering this.
     InstallFailed(u64),
+    /// The shared model's Notice of the Client's own Server's identity key,
+    /// and what its reader does about it at `/serve`.
+    Identity {
+        identity: shaman_client_model::notice::NoticeIdentity,
+        act: &'static str,
+    },
 }
 
 impl NoticeIdentity {
@@ -649,7 +726,8 @@ impl Notice {
     }
 
     /// Where the Notice points its reader: at the Log for whatever it keeps
-    /// the detail of, and at where to log in for a Relay needing a login.
+    /// the detail of, at where to log in for a Relay needing a login, and at
+    /// `/serve` for the Server's identity key.
     fn pointers(&self) -> String {
         let logged = self.identities().any(|identity| {
             !matches!(
@@ -659,6 +737,7 @@ impl Notice {
                     | NoticeIdentity::PairBackOffered(_)
                     | NoticeIdentity::NewerRemote(_)
                     | NoticeIdentity::InstallFailed(_)
+                    | NoticeIdentity::Identity { .. }
             )
         });
         let relay = !self.relays_needing_login().is_empty();
@@ -668,7 +747,7 @@ impl Notice {
         let offer = self
             .identities()
             .any(|identity| matches!(identity, NoticeIdentity::PairBackOffered(_)));
-        [
+        let mut pointers = [
             logged.then_some(LOG_POINTER),
             relay.then_some(RELAY_LOGIN_POINTER),
             code.then_some(NEW_CODE_POINTER),
@@ -676,8 +755,17 @@ impl Notice {
         ]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        for identity in self.identities() {
+            if let NoticeIdentity::Identity { act, .. } = identity {
+                let pointer = format!("{IDENTITY_POINTER} to {act}");
+                if !pointers.contains(&pointer) {
+                    pointers.push(pointer);
+                }
+            }
+        }
+        pointers.join(" · ")
     }
 
     pub(super) fn style(&self, theme: &Theme) -> Style {

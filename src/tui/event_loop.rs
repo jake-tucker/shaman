@@ -498,6 +498,11 @@ impl RunLoop {
         for ask in self.application.take_provider_asks() {
             self.asks_for(ask, asks);
         }
+        // And what the Server is to keep of an identity Notice the reader
+        // dismissed, whichever interaction dismissed it.
+        for ask in self.application.take_identity_notice_dismissals() {
+            self.asks_for(ask, asks);
+        }
         use ApplicationTransition as Transition;
         let runtime = |request| Ask::Runtime(request);
         match transition {
@@ -1514,7 +1519,9 @@ impl RunLoop {
                 self.retries_waiting_on_relays(asks);
                 Ok(())
             }
-            TuiAnswer::Renamed(answer) | TuiAnswer::Providers(answer) => {
+            TuiAnswer::Renamed(answer)
+            | TuiAnswer::Providers(answer)
+            | TuiAnswer::Identity(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }
@@ -1669,9 +1676,15 @@ impl RunLoop {
                 settings: settings.map(|settings| *settings),
                 candidates,
             },
-            PairingResult::PreparationFailed { request, error } => {
-                ApplicationEvent::ServingPreparationFailed { request, error }
-            }
+            PairingResult::PreparationFailed {
+                request,
+                error,
+                identity_problem,
+            } => ApplicationEvent::ServingPreparationFailed {
+                request,
+                error,
+                identity_problem,
+            },
             PairingResult::InviteIssued {
                 request,
                 invite,
@@ -1681,9 +1694,15 @@ impl RunLoop {
                 invite,
                 peers,
             },
-            PairingResult::InviteIssuanceFailed { request, error } => {
-                ApplicationEvent::InviteIssuanceFailed { request, error }
-            }
+            PairingResult::InviteIssuanceFailed {
+                request,
+                error,
+                identity_problem,
+            } => ApplicationEvent::InviteIssuanceFailed {
+                request,
+                error,
+                identity_problem,
+            },
             PairingResult::PeerRemoved(peer_id) => ApplicationEvent::PeerRemoved(peer_id),
             PairingResult::RemotesListed(remotes) => ApplicationEvent::RemotesListed(remotes),
             PairingResult::RemoteListingFailed(error) => {
@@ -1747,10 +1766,12 @@ impl RunLoop {
                 request,
                 error,
                 login_needed_at,
+                identity_problem,
             } => ApplicationEvent::InviteRedemptionFailed {
                 request,
                 error,
                 login_needed_at,
+                identity_problem,
             },
             PairingResult::RemoteProbed { name, result } => {
                 ApplicationEvent::RemoteProbed { name, result }

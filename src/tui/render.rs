@@ -510,6 +510,12 @@ pub(super) fn render_with_slots(
     if state.rename_dialog.is_open() && !state.reconnect_overlay_visible() {
         render_rename_dialog(frame, state, main, theme, truecolor);
     }
+    // The identity modal stands over every overlay, the one whose use of the
+    // identity key it interrupted among them, as `top_selection_overlay`
+    // answers for it first.
+    if state.identity_modal.is_open() && !state.reconnect_overlay_visible() {
+        render_identity_modal(frame, state, main, theme);
+    }
     if state.reconnect_overlay_visible() {
         state.selection_frames.borrow_mut().clear();
         // The modal dims the whole frame, so it covers every strip.
@@ -533,6 +539,7 @@ pub(super) fn render_with_slots(
         && !state.subagent_picker.is_open()
         && !state.icon_picker.is_open()
         && !state.rename_dialog.is_open()
+        && !state.identity_modal.is_open()
         && state.composer_focused()
         && matches!(state.model.composer_mode(), ComposerMode::Draft)
         // The frame may have drawn no composer at all — a Subagent's Session
@@ -1982,6 +1989,9 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         main.width.saturating_sub(4).min(96),
         main.height.saturating_sub(2).min(18),
     );
+    // A software-backed identity key is said first, whatever else `/serve`
+    // shows, and quiet where the key is hardware-backed.
+    let identity = serve_identity_lines(state, area.width.saturating_sub(2), theme);
     if state.serve_overlay.is_preparing() {
         render_overlay_box(
             frame,
@@ -2008,7 +2018,8 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 .collect::<Vec<_>>(),
         };
         let paired = state.serve_overlay.paired();
-        let mut lines = vec![match (invite_ended, paired) {
+        let mut lines = identity.clone();
+        lines.push(match (invite_ended, paired) {
             (Some(_), Some(peer)) => Line::styled(
                 format!("Paired with {}", peer.name),
                 theme.feedback.success.add_modifier(Modifier::BOLD),
@@ -2021,7 +2032,7 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 "Fresh invite",
                 theme.text.primary.add_modifier(Modifier::BOLD),
             ),
-        }];
+        });
         // The code comes first, however long the long string wraps on a narrow
         // terminal, since it is what a reader reads off the screen.
         let shown_code = state.serve_overlay.shown_code(&state.short_code);
@@ -2063,6 +2074,7 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 (new_code, "n new code"),
                 (true, "↑↓ choose peer"),
                 (true, "x remove"),
+                (state.serve_moves_to_hardware(), MOVE_TO_HARDWARE_KEY),
                 (true, "Esc close"),
             ]
             .into_iter()
@@ -2127,13 +2139,104 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
         return;
     }
 
+    // The picker shares out what Rows the identity line leaves it.
+    let rows = u16::try_from(identity.len()).unwrap_or(u16::MAX);
+    let picker_area = Rect {
+        height: area.height.saturating_sub(rows),
+        ..area
+    };
+    let mut lines = identity;
+    lines.extend(serve_picker_lines(state, picker_area, theme));
     render_overlay_box(
         frame,
         state,
         SelectionSurface::Serve,
         area,
-        serve_picker_lines(state, area, theme),
+        lines,
         " Serve ",
+        theme,
+    );
+}
+
+/// What `/serve`'s key moving a software-backed identity key to hardware
+/// says, where it is offered.
+const MOVE_TO_HARDWARE_KEY: &str = "h move to hardware";
+
+/// The Rows `/serve` says the Client's own Server's identity key is
+/// software-backed on, naming where it is kept, and the key that moves it
+/// to hardware where hardware could keep it: nothing where it is
+/// hardware-backed, or the Server warns of nothing.
+fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
+    let Some((tier, _)) = state.software_identity() else {
+        return Vec::new();
+    };
+    let kept_in = match tier {
+        crate::protocol::SoftwareFallbackTier::System => "platform credential store",
+        crate::protocol::SoftwareFallbackTier::File
+        | crate::protocol::SoftwareFallbackTier::Unknown => "owner-only file",
+    };
+    let mut said = format!("! Identity key is software-backed ({kept_in})");
+    if state.serve_moves_to_hardware() {
+        said.push_str(&format!(" · {MOVE_TO_HARDWARE_KEY}"));
+    }
+    wrapped_lines(&said, width, theme.feedback.warning)
+}
+
+/// The identity modal, centred over the main view and over every overlay:
+/// what failed and what can be done about it, or what moving to hardware
+/// ends, then its act and `Cancel`, the one the keys are on marked.
+fn render_identity_modal(frame: &mut Frame<'_>, state: &TuiState, main: Rect, theme: &Theme) {
+    let Some(view) = state.identity_modal.view() else {
+        return;
+    };
+    let width = main.width.saturating_sub(4).min(88);
+    let content_width = width.saturating_sub(2);
+    let mut lines = vec![Line::styled(
+        view.heading,
+        theme.text.primary.add_modifier(Modifier::BOLD),
+    )];
+    for (said, warning) in &view.said {
+        let style = if *warning {
+            theme.feedback.warning
+        } else {
+            theme.text.primary
+        };
+        lines.extend(wrapped_lines(said, content_width, style));
+    }
+    if let Some(error) = view.error {
+        lines.extend(wrapped_lines(error, content_width, theme.feedback.error));
+    }
+    let act = if view.acting {
+        format!("{}…", view.act)
+    } else {
+        view.act.to_owned()
+    };
+    let button = |label: String, focused: bool| {
+        if focused {
+            Span::styled(format!("[ {label} ]"), theme.selection.focused)
+        } else {
+            Span::styled(format!("  {label}  "), theme.text.primary)
+        }
+    };
+    lines.push(Line::from(vec![
+        button(act, view.on_act),
+        Span::raw("  "),
+        button("Cancel".to_owned(), !view.on_act),
+    ]));
+    lines.extend(key_lines(
+        &["←→ choose", "Enter confirm", "Esc cancel"],
+        content_width,
+        theme.text.subdued,
+    ));
+    let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
+    let area = centered_rect(main, width, height);
+    render_overlay_box(
+        frame,
+        state,
+        SelectionSurface::IdentityModal,
+        area,
+        lines,
+        " Server identity ",
         theme,
     );
 }
