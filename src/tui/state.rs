@@ -649,8 +649,9 @@ pub struct TuiState {
     /// from stays on show meanwhile, and stays if it cannot be opened.
     opening_led: Option<LedOpening>,
     /// What the Client's own Server answering asked again of what its loss
-    /// cut off, waiting for the Client to take it beside the transition
-    /// that event answered.
+    /// cut off, and the Session the model stepped back to from a remote
+    /// Subagent whose Pairing ended, waiting for the Client to take it beside
+    /// the transition that event answered.
     asked_again: Vec<ApplicationTransition>,
     /// What the surfaces presenting the Providers asked of the Client's own
     /// Server's Provider routes beside the transition an event answered —
@@ -1401,11 +1402,24 @@ impl TuiState {
         .flatten()
     }
 
-    /// Hands `event` to the model's one entrance.
+    /// Hands `event` to the model's one entrance. The Aside's tree reaches
+    /// Sessions on other Servers through the model's Pairings, which it
+    /// follows from here, and a Session the model stepped back to from a
+    /// remote Subagent whose Pairing ended is attached after the event.
     fn apply_event(&mut self, event: ClientEvent) -> Applied {
-        self.model
+        let applied = self
+            .model
             .apply(event)
-            .expect("only a Session's stream event can be refused, and none is handed here")
+            .expect("only a Session's stream event can be refused, and none is handed here");
+        self.aside.follow_pairings(self.model.pairings());
+        if let Some(back) = &applied.stepped_back {
+            self.asked_again.push(if back.subagent {
+                ApplicationTransition::AttachSession(back.to.clone())
+            } else {
+                ApplicationTransition::ViewAndAttachSession(back.to.clone())
+            });
+        }
+        applied
     }
 
     /// Hands what the reader did to the model's one entrance.
@@ -2400,11 +2414,8 @@ impl TuiState {
             // the listing's to say what became of.
             ManagedEvent::Remotes(_) | ManagedEvent::RemoteRemoved => {}
             // The model reaches Sessions another Server names on this one
-            // by it, which the Aside's tree reads through the Pairings.
-            ManagedEvent::OwnFingerprint(_) => {
-                let pairings = self.model.pairings();
-                self.aside.know_pairings(pairings);
-            }
+            // by it, and the Aside follows the model's Pairings.
+            ManagedEvent::OwnFingerprint(_) => {}
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
@@ -9584,8 +9595,6 @@ impl Application {
     /// whatever lists Everywhere; nothing is said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
         let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
-        let pairings = self.state.model.pairings();
-        self.state.aside.know_pairings(pairings);
         self.state.know_remote_icons(&remotes);
         let changed = applied.remotes.unwrap_or_default();
         self.state

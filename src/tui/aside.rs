@@ -615,9 +615,13 @@ impl Aside {
         });
     }
 
-    /// Takes the Client's own Pairings, which every tree the Aside holds
-    /// reaches its entries on other Servers through from now on.
-    pub(super) fn know_pairings(&mut self, pairings: Pairings) {
+    /// Follows the Client's own Pairings, as the model holds them, which
+    /// every tree the Aside holds reaches its entries on other Servers
+    /// through from now on.
+    pub(super) fn follow_pairings(&mut self, pairings: Pairings) {
+        if pairings == self.tree.pairings {
+            return;
+        }
         if let Some(reading) = &mut self.tree.reading {
             reading.set_pairings(pairings.clone());
         }
