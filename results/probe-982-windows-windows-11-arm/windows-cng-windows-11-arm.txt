@@ -1,0 +1,42 @@
+runner=windows-11-arm
+=== Get-Tpm ===
+
+TpmPresent                : False
+TpmReady                  : False
+TpmEnabled                : False
+TpmActivated              : False
+TpmOwned                  : False
+RestartPending            : False
+ManufacturerId            : 0
+PpiVersion                : 
+ManufacturerIdTxt         : 
+ManufacturerVersion       : 
+ManufacturerVersionFull20 : 
+ManagedAuthLevel          : Full
+OwnerAuth                 : 
+OwnerClearDisabled        : True
+AutoProvisioning          : NotDefined
+LockedOut                 : False
+LockoutHealTime           : 
+LockoutCount              : 
+LockoutMax                : 
+SelfTest                  : 
+
+
+=== probe-windows-cng ===
+    Updating crates.io index
+     Locking 2 packages to highest Rust 1.99.1 compatible versions
+      Adding windows-sys v0.61.2 (available: v0.101.0)
+ Downloading crates ...
+  Downloaded windows-link v0.2.1
+  Downloaded windows-sys v0.61.2
+   Compiling windows-link v0.2.1
+   Compiling windows-sys v0.61.2
+   Compiling probe-windows-cng v0.1.0 (D:\a\shaman\shaman\probe-windows-cng)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.10s
+     Running `probe-windows-cng\target\debug\probe-windows-cng.exe`
+arch = aarch64
+Tbsi_Is_Tpm_Present() = 0
+Tbsi_GetDeviceInfo() = 0x8028400f (TBS_SUCCESS=false) | structVersion=0, tpmVersion=0, tpmInterfaceType=0, tpmImpRevision=0
+NCryptOpenStorageProvider(MS_PLATFORM_CRYPTO_PROVIDER) = 0x80090030 (h_prov=0x0)
+Provider open failed; probe() cleanly rejects without false positive.

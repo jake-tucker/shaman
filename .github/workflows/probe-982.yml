@@ -2,10 +2,9 @@ name: Probe 982
 
 # Throwaway CI verification spikes for issue #982 (Map: hardware-backed server identity keys, #974).
 # Orphan branch holding only these probes so no other workflow runs on it.
+# It ran on run 47294310276, and its results are committed in results/.
+# Push trigger removed so committing results does not re-run it; use workflow_dispatch to run again.
 on:
-  push:
-    branches:
-      - probe/982-hardware-identity-spikes
   workflow_dispatch:
 
 permissions:

@@ -1,0 +1,122 @@
+=== Binary inspection (--profile dist) ===
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		15.8.2
+BuildVersion:		24H232
+$ xcrun swiftc --version
+swift-driver version: 1.120.5 Apple Swift version 6.1.2 (swiftlang-6.1.2.1.2 clang-1700.0.13.5)
+Target: arm64-apple-macosx15.0
+$ stat -f %z bytes: %N /Users/runner/work/shaman/shaman/probe-macos-enclave/target/dist/probe-macos-enclave
+493040 bytes: /Users/runner/work/shaman/shaman/probe-macos-enclave/target/dist/probe-macos-enclave
+$ otool -L /Users/runner/work/shaman/shaman/probe-macos-enclave/target/dist/probe-macos-enclave
+/Users/runner/work/shaman/shaman/probe-macos-enclave/target/dist/probe-macos-enclave:
+	/System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 61439.120.27)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 3502.1.255)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)
+	/usr/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 3502.1.255)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1900.180.0)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+	/usr/lib/swift/libswiftCore.dylib (compatibility version 1.0.0, current version 0.0.0)
+	/usr/lib/swift/libswiftCoreFoundation.dylib (compatibility version 1.0.0, current version 120.100.0, weak)
+	/usr/lib/swift/libswiftDarwin.dylib (compatibility version 1.0.0, current version 310.100.8, weak)
+	/usr/lib/swift/libswiftDispatch.dylib (compatibility version 1.0.0, current version 54.0.0, weak)
+	/usr/lib/swift/libswiftIOKit.dylib (compatibility version 1.0.0, current version 1.0.0, weak)
+	/usr/lib/swift/libswiftObjectiveC.dylib (compatibility version 1.0.0, current version 940.4.0, weak)
+	/usr/lib/swift/libswiftXPC.dylib (compatibility version 1.0.0, current version 69.120.3, weak)
+	/usr/lib/swift/libswiftFoundation.dylib (compatibility version 1.0.0, current version 1.0.0)
+=== LC_RPATH check ===
+LC_RPATH: none (0 entries)
+=== LC_BUILD_VERSION check ===
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 11.0
+      sdk 15.5
+   ntools 1
+     tool 3
+  version 1167.5
+Load command 11
+=== Runtime check on macos-15 runner ===
+$ /Users/runner/work/shaman/shaman/probe-macos-enclave/target/dist/probe-macos-enclave
+SecureEnclave.isAvailable = true
+generated SE key: blob_len=324, spki_len=91
+signed 22 B message => DER sig 71 B
+ring ECDSA_P256_SHA256_ASN1 verify => OK
+$ codesign --display --verbose=2 /Users/runner/work/_temp/probe-macos/shaman
+Executable=/Users/runner/work/_temp/probe-macos/shaman
+Identifier=ai.shaman.cli
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=4025 flags=0x10000(runtime) hashes=120+2 location=embedded
+Signature size=9042
+Authority=Developer ID Application: Jake Tucker (645L89QC7B)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Dec 4, 2026 at 8:04:28 AM
+Info.plist=not bound
+TeamIdentifier=645L89QC7B
+Runtime Version=15.5.0
+Sealed Resources=none
+Internal requirements count=1 size=176
+$ codesign --verify --strict --verbose=2 /Users/runner/work/_temp/probe-macos/shaman
+/Users/runner/work/_temp/probe-macos/shaman: valid on disk
+/Users/runner/work/_temp/probe-macos/shaman: satisfies its Designated Requirement
+$ /Users/runner/work/_temp/probe-macos/shaman
+SecureEnclave.isAvailable = true
+generated SE key: blob_len=324, spki_len=91
+signed 22 B message => DER sig 70 B
+ring ECDSA_P256_SHA256_ASN1 verify => OK
+notarization of bare-cli: Accepted (submission db35f9f7-e0a3-4527-9f26-f5ef5c27b67e)
+$ codesign --display --verbose=2 /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+Executable=/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/MacOS/ShamanProbe982
+Identifier=ai.shaman.desktop.probe982
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20500 size=646 flags=0x10000(runtime) hashes=13+3 location=embedded
+Signature size=9042
+Authority=Developer ID Application: Jake Tucker (645L89QC7B)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Dec 4, 2026 at 8:04:54 AM
+Info.plist entries=9
+TeamIdentifier=645L89QC7B
+Runtime Version=15.5.0
+Sealed Resources version=2 rules=13 files=1
+Internal requirements count=1 size=188
+$ codesign --display --verbose=2 /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/Helpers/shaman
+Executable=/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/Helpers/shaman
+Identifier=ai.shaman.cli
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=4025 flags=0x10000(runtime) hashes=120+2 location=embedded
+Signature size=9042
+Authority=Developer ID Application: Jake Tucker (645L89QC7B)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=Dec 4, 2026 at 8:04:28 AM
+Info.plist=not bound
+TeamIdentifier=645L89QC7B
+Runtime Version=15.5.0
+Sealed Resources=none
+Internal requirements count=1 size=176
+$ codesign --verify --deep --strict --verbose=2 /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+--prepared:/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/Helpers/shaman
+--validated:/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/Helpers/shaman
+/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app: valid on disk
+/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app: satisfies its Designated Requirement
+notarization of app-bundle: Accepted (submission 84a6aae3-2f46-4c6a-ab15-8ee1ed76521c)
+$ xcrun stapler staple /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+Processing: /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+Processing: /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+The staple and validate action worked!
+$ xcrun stapler validate /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+Processing: /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+The validate action worked!
+$ spctl --assess --type execute -vvv /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app
+/Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Jake Tucker (645L89QC7B)
+$ /Users/runner/work/_temp/probe-macos/stage/Shaman Probe 982.app/Contents/Helpers/shaman
+SecureEnclave.isAvailable = true
+generated SE key: blob_len=324, spki_len=91
+signed 22 B message => DER sig 72 B
+ring ECDSA_P256_SHA256_ASN1 verify => OK

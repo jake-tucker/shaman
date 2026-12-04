@@ -1,0 +1,55 @@
+runner=ubuntu-24.04 arch=x86_64
+    Updating crates.io index
+     Locking 20 packages to highest Rust 1.99.1 compatible versions
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded untrusted v0.9.0
+  Downloaded cc v1.12.0
+  Downloaded shlex v2.0.1
+  Downloaded find-msvc-tools v0.1.16
+  Downloaded getrandom v0.2.17
+  Downloaded tpm2-protocol v1.2.5
+  Downloaded libc v0.2.191
+  Downloaded ring v0.17.14
+   Compiling shlex v2.0.1
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling tpm2-protocol v1.2.5
+   Compiling cc v1.12.0
+   Compiling getrandom v0.2.17
+   Compiling ring v0.17.14
+   Compiling probe-linux-swtpm v0.1.0 (/home/runner/work/shaman/shaman/probe-linux-swtpm)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.86s
+     Running `probe-linux-swtpm/target/debug/probe-linux-swtpm`
+=== 1. swtpm version ===
+TPM emulator version 0.7.3, Copyright (c) 2014-2021 IBM Corp.
+
+=== 2. swtpm Unix-socket wire framing matrix ===
+  with_ctrl=true  framing=Raw: Ok("ReadPublic(0x81000001) => TpmRc::Fmt1(TpmRcFmt1 { base: Handle, index: Some(Handle(1)) }) (0x0000018b)")
+  with_ctrl=true  framing=Mssim: Ok("ReadPublic(0x81000001) => TpmRc::Fmt1(TpmRcFmt1 { base: Handle, index: Some(Handle(1)) }) (0x0000018b)")
+  with_ctrl=false framing=Raw: Ok("ReadPublic(0x81000001) => TpmRc::Fmt1(TpmRcFmt1 { base: Handle, index: Some(Handle(1)) }) (0x0000018b)")
+  with_ctrl=false framing=Mssim: Ok("ReadPublic(0x81000001) => TpmRc::Fmt1(TpmRcFmt1 { base: Handle, index: Some(Handle(1)) }) (0x0000018b)")
+
+=> Winning framing: Raw (with_ctrl=true)
+
+=== 3. Full tpm2-protocol 1.2.5 lifecycle (transient SRK) ===
+  3a. ReadPublic(0x81000001) on fresh swtpm: Err((Fmt1(TpmRcFmt1 { base: Handle, index: Some(Handle(1)) }), "0x0000018b"))
+  3b. CreatePrimary(TPM_RH_OWNER) => handle 0x80000000
+  3c. TPM2_Create => out_private=128 B, out_public len=68
+  3d. TPM2_Load => child handle 0x80000001
+  3e. FlushContext(srk) => OK
+  3f. TPM2_Sign + ring ECDSA_P256_SHA256_ASN1 verify => OK
+
+=== 4. Restart swtpm with SAME state dir (deterministic SRK reload) ===
+  4a. Reload + Sign + ring verify after swtpm restart => OK
+
+=== 5. Persist SRK at 0x81000001 via EvictControl, probe ReadPublic, Create/Load/Sign ===
+  5a. ReadPublic(0x81000001) => OK (attrs=0x00030472)
+  5b. Create + Load + Sign under persistent 0x81000001 => OK
+
+=== 6. Wiped state dir (simulated TPM clear) => TPM_RC_INTEGRITY ===
+  6a. TPM2_Load on cleared TPM => Fmt1(TpmRcFmt1 { base: Integrity, index: Some(Parameter(1)) }) (raw=0x000001df, base=Integrity)
+
+ALL LINUX SWTPM CHECKS PASSED

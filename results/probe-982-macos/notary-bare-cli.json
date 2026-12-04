@@ -1,0 +1,19 @@
+{
+  "logFormatVersion": 1,
+  "jobId": "db35f9f7-e0a3-4527-9f26-f5ef5c27b67e",
+  "status": "Accepted",
+  "statusSummary": "Ready for distribution",
+  "statusCode": 0,
+  "archiveFilename": "shaman-bare.zip",
+  "uploadDate": "2026-12-04T08:04:30.140Z",
+  "sha256": "40d6b94f123602f5a0dc4dfd4ca1b6b480bd8157086e3503b22837e800ae2aa0",
+  "ticketContents": [
+    {
+      "path": "shaman-bare.zip/shaman",
+      "digestAlgorithm": "SHA-256",
+      "cdhash": "91ea5071dea0a16e605f79a2c61ecec7c78c55bd",
+      "arch": "arm64"
+    }
+  ],
+  "issues": null
+}
