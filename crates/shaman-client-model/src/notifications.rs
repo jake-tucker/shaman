@@ -301,14 +301,15 @@ impl Notifications {
         self.pairings = pairings;
     }
 
-    /// The Remote `origin` stopped answering: every Notification standing
-    /// for an Intervention a Subagent there owes is withdrawn, and what such
-    /// Subagents owe counts for nothing until it answers again.
+    /// The Remote `origin` stopped answering: what Subagents there owe counts
+    /// for nothing until it answers again, so every Notification standing for
+    /// one is handed to what else its tree still owes — raised again for
+    /// that — or withdrawn where nothing else is owed.
     pub(crate) fn note_unreachable(&mut self, origin: &Outlook) -> Vec<NotificationChange> {
         if !self.unreachable.insert(origin.clone()) {
             return Vec::new();
         }
-        let mut to_withdraw: Vec<SessionReference> = self
+        let mut affected: Vec<SessionReference> = self
             .standing
             .iter()
             .filter(|(reference, entry)| {
@@ -321,11 +322,23 @@ impl Notifications {
             })
             .map(|(reference, _)| reference.clone())
             .collect();
-        to_withdraw.sort_by(cmp_session_ref);
+        affected.sort_by(cmp_session_ref);
         let mut out = Vec::new();
-        for reference in to_withdraw {
-            if self.standing.remove(&reference).is_some() {
-                out.push(NotificationChange::Withdraw(reference));
+        for reference in affected {
+            let still_owed = self
+                .listing
+                .readable(&reference)
+                .and_then(|summary| self.owed(&reference, summary));
+            match (still_owed, self.standing.get_mut(&reference)) {
+                (Some(owed), Some(entry)) => {
+                    entry.call.kind = owed.kind();
+                    out.push(NotificationChange::raise(entry.call.clone()));
+                }
+                (None, Some(_)) => {
+                    self.standing.remove(&reference);
+                    out.push(NotificationChange::Withdraw(reference));
+                }
+                (_, None) => {}
             }
         }
         self.recount_owed();

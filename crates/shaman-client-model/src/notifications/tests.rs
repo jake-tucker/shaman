@@ -2683,3 +2683,51 @@ fn a_call_for_a_subagent_on_a_removed_remote_opens_its_parent_instead() {
     };
     assert_eq!(changes, vec![NotificationChange::raise(retargeted)]);
 }
+
+#[test]
+fn a_remote_going_quiet_hands_the_call_to_what_else_the_tree_still_owes() {
+    let now = start();
+    let (parent, remote_subagent, local_subagent) =
+        (SessionId::new(), SessionId::new(), SessionId::new());
+    let mut model = connected_model(vec![summary(parent, "Parent work", "repo")], now);
+    lifecycle(
+        &mut model,
+        ManagedEvent::Remotes(vec![remote("studio", "studio-fp", RemoteStatus::Available)]),
+        now,
+    );
+    let mut inputs = remote_subagent_approval(remote_subagent, "studio", "studio-fp");
+    inputs.subagent_interventions.push(SubagentInterventions {
+        session_id: local_subagent,
+        via_session_id: local_subagent,
+        revision: SessionRevision(1),
+        pending_questionnaires: vec![QuestionnaireId::new()],
+        submitting_questionnaires: Vec::new(),
+        pending_approvals: Vec::new(),
+        submitting_approvals: Vec::new(),
+        origin: None,
+        origin_fingerprint: None,
+        via_origin: None,
+    });
+    owes(&mut model, parent, inputs, now);
+
+    let changes = catalog(
+        &mut model,
+        Outlook::Remote("studio".to_owned()),
+        ManagedEvent::Recovering(recovering(1)),
+        now,
+    );
+
+    assert_eq!(
+        changes,
+        vec![NotificationChange::raise(NotificationCall {
+            session: local_ref(parent),
+            title: "Parent work".to_owned(),
+            workspace: workspace("repo"),
+            kind: NotificationKind::NeedsReader {
+                intervention: InterventionKind::Questionnaire,
+                target: local_ref(local_subagent),
+                by_subagent: true,
+            },
+        })]
+    );
+}
