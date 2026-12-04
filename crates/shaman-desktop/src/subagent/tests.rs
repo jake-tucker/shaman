@@ -905,6 +905,10 @@ fn subagent_debug_scenes_draw_cleanly() {
         "subagent-intervention",
         "subagent-picker",
         "sidekick-subagent-picker",
+        "subagent-remote-tree",
+        "subagent-remote-open",
+        "subagent-remote-unreachable",
+        "subagent-from-peer",
     ] {
         let mut rt = opened().rt;
         pose(&mut rt, scene);

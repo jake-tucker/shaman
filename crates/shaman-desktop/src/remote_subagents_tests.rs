@@ -2,208 +2,19 @@
 //! other Servers (#971, spec #958 E2–E6): how the Aside, a delegation's
 //! Transcript row, the band, the Subagent bar, the Subagent Picker and an OS
 //! Notification present and open them, the Outlook staying on the tree's
-//! heading Origin throughout.
-//!
-//! The tree, headed by `P` on this machine:
-//!
-//! - `R`, on the paired Remote `studio`, in the Workspace `ledger`, working;
-//! - `C`, which `R` spawned on `studio`, in `R`'s Workspace;
-//! - `L`, on this machine in the Workspace `api`;
-//! - `U`, on `attic`, a Server this Client holds no Pairing with;
-//! - `N`, on `studio`, whose Remote does not answer for it.
-
-use std::path::PathBuf;
+//! heading Origin throughout. The tree is `fixtures::remote_tree`'s.
 
 use rune::Runtime;
 use shaman_client_model::events::{ManagedEvent, SubagentTreeEvent};
 use shaman_client_runtime::{Ask, Replies, RuntimeEvent, RuntimeRequest};
-use shaman_protocol::{
-    ActivityStatus, Outlook, RemoteStatus, Session, SessionId, SessionReference, SessionSnapshot,
-    SessionStatus, SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
-};
+use shaman_protocol::{Outlook, RemoteStatus, SessionReference, SessionSnapshot, SessionTimestamp};
 
 use crate::fixtures;
+use crate::fixtures::remote_tree::{
+    STUDIO_FP, Tree, p_snapshot, r_snapshot, r_worktree, studio, tree,
+};
 use crate::testing::{Opened, Opening, asked, hand, land, press, running, server};
 use crate::window::Window;
-
-fn studio() -> Outlook {
-    Outlook::Remote("studio".to_owned())
-}
-
-/// Where `R` and `C` work on `studio`, spelled as that Server spells it.
-const LEDGER: &str = "/srv/ledger";
-
-/// Where `L` works on this machine, beside the top-level Session's Workspace.
-fn api() -> PathBuf {
-    fixtures::workspace()
-        .parent()
-        .expect("the fixtures' Workspace has a parent")
-        .join("api")
-}
-
-fn on_remote(
-    mut entry: SubagentTreeEntry,
-    origin: &str,
-    parent_origin: Option<&str>,
-) -> SubagentTreeEntry {
-    entry.origin = Some(origin.to_owned());
-    entry.origin_fingerprint = Some(format!("{origin}-fp"));
-    entry.parent_origin = parent_origin.map(ToOwned::to_owned);
-    entry
-}
-
-pub(crate) struct Tree {
-    pub(crate) p: Session,
-    pub(crate) r: SessionId,
-    pub(crate) c: SessionId,
-    pub(crate) l: SessionId,
-    pub(crate) u: SessionId,
-    pub(crate) n: SessionId,
-    /// A Subagent `P` spawned where it works, which the tree does not hold.
-    pub(crate) s: SessionId,
-    pub(crate) snapshot: SubagentTreeSnapshot,
-    /// The Activity of `P`'s delegation to each Subagent it spawned, by that Subagent's Session.
-    delegations: Vec<(SessionId, shaman_protocol::ActivityId)>,
-}
-
-impl Tree {
-    pub(crate) fn p_ref(&self) -> SessionReference {
-        SessionReference::new(Outlook::Local, self.p.id)
-    }
-
-    pub(crate) fn r_ref(&self) -> SessionReference {
-        SessionReference::new(studio(), self.r)
-    }
-
-    pub(crate) fn c_ref(&self) -> SessionReference {
-        SessionReference::new(studio(), self.c)
-    }
-
-    pub(crate) fn l_ref(&self) -> SessionReference {
-        SessionReference::new(Outlook::Local, self.l)
-    }
-
-    /// The Activity of `P`'s delegation to `subagent`.
-    pub(crate) fn delegation(&self, subagent: SessionId) -> shaman_protocol::ActivityId {
-        self.delegations
-            .iter()
-            .find(|(session, _)| *session == subagent)
-            .map(|(_, activity)| *activity)
-            .expect("P delegated to it")
-    }
-
-    /// The key of `P`'s Transcript row for its delegation to `subagent`.
-    pub(crate) fn delegation_key(&self, subagent: SessionId) -> String {
-        shaman_client_model::transcript::UnitKey::Subagent {
-            row: self.delegation(subagent),
-            session_id: subagent,
-        }
-        .to_string()
-    }
-}
-
-pub(crate) fn tree() -> Tree {
-    let p = fixtures::session();
-    let (r, c, l, u, n, s) = (
-        SessionId::new(),
-        SessionId::new(),
-        SessionId::new(),
-        SessionId::new(),
-        SessionId::new(),
-        SessionId::new(),
-    );
-    let entry = |id, parent, order, name: &str, title: &str, status| {
-        fixtures::tree_entry(
-            id,
-            parent,
-            order,
-            name,
-            title,
-            status,
-            Some("claude-sonnet-4-6"),
-        )
-    };
-    let mut r_entry = on_remote(
-        entry(
-            r,
-            p.id,
-            0,
-            "Scout",
-            "Survey the ledger",
-            ActivityStatus::Active,
-        ),
-        "studio",
-        None,
-    );
-    r_entry.workspace_path = PathBuf::from(LEDGER);
-    r_entry.workspace_icon = Some("md-book_open_variant".to_owned());
-    r_entry.queued_delegations = 2;
-    let mut c_entry = on_remote(
-        entry(
-            c,
-            r,
-            0,
-            "Tracer",
-            "Trace the entries",
-            ActivityStatus::Active,
-        ),
-        "studio",
-        Some("studio"),
-    );
-    c_entry.workspace_path = PathBuf::from(LEDGER);
-    let mut l_entry = entry(
-        l,
-        p.id,
-        1,
-        "Builder",
-        "Build the api",
-        ActivityStatus::Completed,
-    );
-    l_entry.workspace_path = api();
-    let u_entry = on_remote(
-        entry(
-            u,
-            p.id,
-            2,
-            "Archivist",
-            "Dust the attic",
-            ActivityStatus::Active,
-        ),
-        "attic",
-        None,
-    );
-    let mut n_entry = on_remote(
-        entry(n, p.id, 3, "Mute", "", ActivityStatus::Active),
-        "studio",
-        None,
-    );
-    n_entry.unanswered = true;
-    n_entry.workspace_path = PathBuf::from(LEDGER);
-    let snapshot = SubagentTreeSnapshot {
-        revision: SubagentTreeRevision::INITIAL,
-        top_level: fixtures::tree_top_level(
-            &p,
-            "Balance the books",
-            Some("claude"),
-            Some(ActivityStatus::Active),
-        ),
-        subagents: vec![r_entry, c_entry, l_entry, u_entry, n_entry],
-    };
-    Tree {
-        p,
-        r,
-        c,
-        l,
-        u,
-        n,
-        s,
-        snapshot,
-        delegations: [r, l, u, s]
-            .into_iter()
-            .map(|session| (session, shaman_protocol::ActivityId::new()))
-            .collect(),
-    }
-}
 
 pub(crate) fn settle(rt: &mut Runtime<Window>) {
     for _ in 0..4 {
@@ -245,7 +56,7 @@ pub(crate) fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::
         &mut rt,
         server(ManagedEvent::Remotes(vec![fixtures::remote(
             "studio",
-            "studio-fp",
+            STUDIO_FP,
             RemoteStatus::Available,
         )])),
     );
@@ -258,97 +69,6 @@ pub(crate) fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::
     hand_tree(&mut rt, p_ref, tree);
     let _ = asked(&mut replies);
     (rt, replies)
-}
-
-/// `P`'s own Session, working, its Turn's delegations to `R`, `L` and `U` among its rows, each stamped with where its
-/// Subagent was spawned; and to `S`, a Subagent spawned where `P` works, whose row names no place.
-pub(crate) fn p_snapshot(tree: &Tree) -> SessionSnapshot {
-    let mut snapshot = fixtures::snapshot(&tree.p, "Balance the books");
-    snapshot.session.status = SessionStatus::Active;
-    let (turn, _) = fixtures::still_working(&mut snapshot);
-    for delegation in delegations(tree, turn) {
-        fixtures::act(&mut snapshot, delegation);
-    }
-    snapshot
-}
-
-/// The delegations `P`'s Turn `turn` made, in the order it made them: to `R`, `L`, `U` and `S`.
-fn delegations(tree: &Tree, turn: shaman_protocol::TurnId) -> Vec<shaman_protocol::Activity> {
-    let delegation =
-        |session_id, name, description, origin: Option<&str>, workspace: Option<PathBuf>| {
-            let mut activity = fixtures::subagent_activity(
-                turn,
-                session_id,
-                name,
-                description,
-                ActivityStatus::Active,
-                Some("claude-sonnet-4-6"),
-                true,
-            );
-            if let shaman_protocol::Activity::Subagent {
-                id,
-                origin: stamped_origin,
-                origin_fingerprint,
-                workspace_path,
-                ..
-            } = &mut activity
-            {
-                *id = tree.delegation(session_id);
-                *stamped_origin = origin.map(ToOwned::to_owned);
-                *origin_fingerprint = origin.map(|origin| format!("{origin}-fp"));
-                *workspace_path = workspace;
-            }
-            activity
-        };
-    vec![
-        delegation(
-            tree.r,
-            "Scout",
-            "Survey the ledger",
-            Some("studio"),
-            Some(PathBuf::from(LEDGER)),
-        ),
-        delegation(tree.l, "Builder", "Build the api", None, Some(api())),
-        delegation(tree.u, "Archivist", "Dust the attic", Some("attic"), None),
-        delegation(tree.s, "Helper", "Tidy up", None, None),
-    ]
-}
-
-/// `R`'s own Session, working on `studio`, spawned by `P` on this machine.
-pub(crate) fn r_snapshot(tree: &Tree) -> SessionSnapshot {
-    let mut r = fixtures::session();
-    r.id = tree.r;
-    r.workspace = shaman_protocol::Workspace::directory(PathBuf::from(LEDGER));
-    r.execution_directory = shaman_protocol::ExecutionDirectory {
-        path: PathBuf::from(LEDGER),
-    };
-    r.remote_parent = Some(remote_parent("laptop", tree.p.id));
-    r.checkout = Some(r_worktree());
-    r.status = SessionStatus::Active;
-    r.working_since = Some(SessionTimestamp(crate::testing::NOW - 20_000));
-    let mut snapshot = fixtures::snapshot(&r, "Survey the ledger");
-    fixtures::still_working(&mut snapshot);
-    snapshot
-}
-
-/// The linked Worktree `R` works in on `studio`.
-pub(crate) fn r_worktree() -> shaman_protocol::CheckoutAssociation {
-    fixtures::worktree(PathBuf::from(LEDGER), shaman_protocol::CheckoutKind::Linked)
-}
-
-/// What `studio` keeps of the Peer `peer_name` that spawned a Subagent there
-/// from its Session `parent`.
-pub(crate) fn remote_parent(peer_name: &str, parent: SessionId) -> shaman_protocol::RemoteParent {
-    shaman_protocol::RemoteParent {
-        peer_fingerprint: format!("{peer_name}-fp"),
-        peer_name: peer_name.to_owned(),
-        parent_session_id: parent,
-        root_session_id: parent,
-        delegator_name: None,
-        ancestor_depth: 1,
-        origin_max_depth: 4,
-        origin_max_concurrent: 10,
-    }
 }
 
 pub(crate) fn attaches(replies: &mut Replies<crate::run::Desktop>) -> Vec<SessionReference> {
@@ -375,7 +95,11 @@ fn opening_a_remote_subagent_from_the_aside_keeps_the_outlook_on_the_trees_origi
     assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
     assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
 
-    hand_attached(&mut rt, tree.r_ref(), r_snapshot(&tree));
+    hand_attached(
+        &mut rt,
+        tree.r_ref(),
+        r_snapshot(&tree, SessionTimestamp(crate::testing::NOW)),
+    );
     assert_eq!(rt.state.model.outlook(), &Outlook::Local);
     assert_eq!(rt.state.model.open().reference(), Some(&tree.r_ref()));
     assert_eq!(
@@ -614,7 +338,7 @@ mod band_and_bar {
         rt.update(|window, _| {
             fixtures::reads_branch(window, &studio(), &r_worktree(), "ledger-audit");
         });
-        let mut snapshot = r_snapshot(tree);
+        let mut snapshot = r_snapshot(tree, SessionTimestamp(crate::testing::NOW));
         snapshot.queued_delegations = 2;
         snapshot.session.approval_posture = Some(SessionApprovalPosture {
             value: ApprovalPosture::Claude {
@@ -723,7 +447,7 @@ mod band_and_bar {
         let tree = tree();
         let (mut rt, mut replies) = opened_on_p(&tree);
         press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
-        let mut snapshot = r_snapshot(&tree);
+        let mut snapshot = r_snapshot(&tree, SessionTimestamp(crate::testing::NOW));
         let turn = snapshot.turns[0].id;
         fixtures::pending_approval(
             &mut snapshot,
@@ -765,7 +489,7 @@ mod band_and_bar {
             let here = here.clone();
             move |window, _| window.open_tree_entry(here)
         });
-        let mut snapshot = r_snapshot(&tree);
+        let mut snapshot = r_snapshot(&tree, SessionTimestamp(crate::testing::NOW));
         snapshot.session.checkout = None;
         hand_attached(&mut rt, here.clone(), snapshot);
         let _ = asked(&mut replies);

@@ -578,6 +578,27 @@ pub(crate) const SCENES: &[Scene] = &[
     ("sidekick-subagent-picker", |w| {
         pose_sidekick_tree(w);
     }),
+    // A tree spanning Workspaces and Servers with its top-level Session open: the Subagents Section naming where each
+    // Subagent works where it differs from its spawner, one on an unpaired Server and one whose Remote does not
+    // answer; the Transcript naming where each delegation's Subagent was spawned; and the Subagent Picker docked over
+    // the composer.
+    ("subagent-remote-tree", |w| {
+        pose_remote_tree(w, RemoteTreePose::TopLevelPicker);
+    }),
+    // A remote Subagent open inside its parent's tree on this machine: the band naming its Remote, Workspace and
+    // branch after the trail, the Subagent bar reading its inherited posture and the Delegations queued behind it.
+    ("subagent-remote-open", |w| {
+        pose_remote_tree(w, RemoteTreePose::RemoteOpen);
+    }),
+    // The same while its Remote does not answer: `unreachable` in the band, the banner over a stilled bar.
+    ("subagent-remote-unreachable", |w| {
+        pose_remote_tree(w, RemoteTreePose::RemoteUnreachable);
+    }),
+    // A peer-owned Subagent opened on the Server serving it, apart from its parent's tree: `from laptop` leading its
+    // Title, and no Back.
+    ("subagent-from-peer", |w| {
+        pose_remote_tree(w, RemoteTreePose::FromPeer);
+    }),
     // Queued Prompts stacked as cards over the composer, with the pointer resting over the first so its actions
     // ("Steer now", "Edit", cancel cross) stand on show.
     ("queued-prompts", |w| {
@@ -2958,6 +2979,89 @@ fn pose_subagent_tree(window: &mut Window, pose: SubagentScenePose) {
             fixtures::subagent_tree(window, top_ref, tree);
             window.open_subagent_picker();
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RemoteTreePose {
+    TopLevelPicker,
+    RemoteOpen,
+    RemoteUnreachable,
+    FromPeer,
+}
+
+/// Poses the tree `fixtures::remote_tree` holds, spanning Workspaces and Servers, for visual inspection.
+fn pose_remote_tree(window: &mut Window, pose: RemoteTreePose) {
+    use fixtures::remote_tree::{STUDIO_FP, p_snapshot, r_snapshot, r_worktree, studio, tree};
+
+    attached(window, Platform::current());
+    let mut tree = tree();
+    let now = window.session_clock.now();
+    // What works has worked a while before the scene's now.
+    let since = |ago: u64| Some(shaman_protocol::SessionTimestamp(now.0.saturating_sub(ago)));
+    let top = &mut tree.snapshot.top_level;
+    if top.working_since.is_some() {
+        top.working_since = since(260_000);
+        top.own_working_since = since(260_000);
+    }
+    for (at, entry) in tree.snapshot.subagents.iter_mut().enumerate() {
+        if entry.working_since.is_some() {
+            entry.working_since = since(20_000 + 37_000 * at as u64);
+        }
+    }
+    if let RemoteTreePose::FromPeer = pose {
+        // On the Server serving it, R is a Session of this machine's, and its parent's tree is not.
+        let mut snapshot = r_snapshot(&tree, now);
+        snapshot.session.checkout = None;
+        snapshot.queued_delegations = 1;
+        fixtures::open(window, snapshot);
+        return;
+    }
+    fixtures::remotes(
+        window,
+        vec![fixtures::remote(
+            "studio",
+            STUDIO_FP,
+            shaman_protocol::RemoteStatus::Available,
+        )],
+    );
+    let listed = window.sidebar.clock.now();
+    fixtures::listing(
+        window,
+        vec![fixtures::standing(
+            fixtures::listed_at(&tree.p, "Balance the books", listed),
+            SessionStanding::Working,
+            listed,
+        )],
+    );
+    fixtures::open(window, p_snapshot(&tree));
+    fixtures::subagent_tree(window, tree.p_ref(), tree.snapshot.clone());
+    if let RemoteTreePose::TopLevelPicker = pose {
+        window.open_subagent_picker();
+        return;
+    }
+    fixtures::reads_branch(window, &studio(), &r_worktree(), "ledger-audit");
+    let mut snapshot = r_snapshot(&tree, now);
+    snapshot.queued_delegations = 2;
+    snapshot.session.approval_posture = Some(shaman_protocol::SessionApprovalPosture {
+        value: shaman_protocol::ApprovalPosture::Claude {
+            permission_mode: shaman_protocol::ClaudePermissionMode::AcceptEdits,
+        },
+        pinned: false,
+        application: shaman_protocol::ApprovalPostureApplication::Applied,
+    });
+    let _ = window.model.apply(ClientEvent::Reader(
+        shaman_client_model::entrance::ReaderAct::OpenSession(
+            tree.r_ref(),
+            std::time::Instant::now(),
+        ),
+    ));
+    let _ = window.model.apply(ClientEvent::SessionAttached {
+        snapshot: Box::new(snapshot),
+        moment: std::time::Instant::now(),
+    });
+    if let RemoteTreePose::RemoteUnreachable = pose {
+        pose_remote_unreachable_past_grace(window, &studio(), None);
     }
 }
 

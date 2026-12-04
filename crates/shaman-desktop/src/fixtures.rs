@@ -19,6 +19,8 @@ use shaman_protocol::{
 
 use crate::window::Window;
 
+pub(crate) mod remote_tree;
+
 /// Where the fixtures' Sessions work: a path absolute on the platform the build runs on.
 pub(crate) fn workspace() -> PathBuf {
     if cfg!(windows) {
