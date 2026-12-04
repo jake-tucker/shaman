@@ -2426,6 +2426,8 @@ impl TuiState {
             // The model reaches Sessions another Server names on this one
             // by it, and the Aside follows the model's Pairings.
             ManagedEvent::OwnFingerprint(_) => {}
+            // How the updater stands is not yet surfaced in the TUI.
+            ManagedEvent::UpdateStatus(_) => {}
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there

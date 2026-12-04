@@ -85,6 +85,7 @@ mod identity;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;
+pub mod update;
 
 mod workspace_paths;
 pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths};
@@ -92,7 +93,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 136;
+pub const PROTOCOL_VERSION: u32 = 137;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -2746,6 +2747,30 @@ pub enum ScheduledCompactionSessions {
     All,
 }
 
+/// How the Server keeps Shaman up to date (ADR-0099).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UpdateSettings {
+    pub mode: UpdateMode,
+}
+
+/// What the Server does of its own accord about a newer release. Whatever
+/// it is, a Client asking to check, and `shaman update`, still do.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// Checks, downloads, verifies and stages an update in the background,
+    /// applying it only once asked to.
+    #[default]
+    Auto,
+    /// Checks in the background and tells its Clients, downloading and
+    /// staging only once asked to.
+    CheckOnly,
+    /// Checks nothing in the background.
+    Off,
+}
+
 /// A dollar figure a Lapse Penalty is held against, to the cent. A Config
 /// Document spells it as a number of USD, as `0.5`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -3452,6 +3477,7 @@ pub struct EffectiveSettings {
     pub serving: ServingSettings,
     pub broker: BrokerSettings,
     pub compaction: CompactionSettings,
+    pub updates: UpdateSettings,
 }
 
 /// The Provider-native controls that govern which tool uses require an
@@ -3874,6 +3900,9 @@ pub enum SettingMutation {
     },
     CompactionScheduledSessions {
         value: Option<ScheduledCompactionSessions>,
+    },
+    UpdatesMode {
+        value: Option<UpdateMode>,
     },
 }
 

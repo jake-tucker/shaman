@@ -1,6 +1,6 @@
 //! A Client's administration of its own Server: its Settings and Onboarding,
 //! where a Client with no directory of its own opens, the Pairings it serves
-//! and redeems, and the Relays it keeps. None of it is
+//! and redeems, the Relays it keeps, and its updater. None of it is
 //! anything a Peer may ask, so it is never turned toward an Outlook: it is
 //! sent to the local Server the descriptor names, with that Server's token.
 
@@ -15,6 +15,11 @@ use crate::protocol::{
     RegistryInstallRequest, RegistryUpdate, Relay, RelayListing, RelayLogin, RelayMachines,
     RelayRemoval, RelayServeThroughRequest, Remote, RemoteHealth, RemoteRemoval, RuntimeDescriptor,
     SetRemoteIconRequest, SettingMutation, SettingsSnapshot,
+};
+
+use crate::protocol::update::{
+    ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, RollbackNoticeClaim,
+    RollbackNoticeClaimRequest, SnoozeRequest, UpdateSnapshot,
 };
 
 use shaman_client::{
@@ -541,6 +546,64 @@ impl Administration {
     /// `segments` name, each encoded whole — a Remote's freely editable name
     /// or a Relay's address, slashes and all — carrying `body` as JSON where
     /// there is one.
+    /// How the Server's updater stands.
+    pub async fn update(&self) -> Result<UpdateSnapshot> {
+        self.get(&["update"], "Update standing").await
+    }
+
+    /// Has the Server check for a newer release now, whatever `updates.mode` says, answering once the check is done.
+    pub async fn check_for_update(&self) -> Result<UpdateSnapshot> {
+        self.post_without_body(&["update", "check"], "Update check command")
+            .await
+    }
+
+    /// Has the Server download, verify and stage the release it found, answering once it is staged or has failed.
+    pub async fn stage_update(&self) -> Result<UpdateSnapshot> {
+        self.post_without_body(&["update", "stage"], "Update staging command")
+            .await
+    }
+
+    /// The notes of the releases between the running one and the one found.
+    pub async fn update_release_notes(&self) -> Result<ReleaseNotesResponse> {
+        self.get(&["update", "release-notes"], "Release notes")
+            .await
+    }
+
+    /// Puts off the passive notice of the release `version`.
+    pub async fn snooze_update(&self, version: impl Into<String>) -> Result<UpdateSnapshot> {
+        self.post(
+            &["update", "snooze"],
+            &SnoozeRequest {
+                version: version.into(),
+            },
+            "Update snooze command",
+        )
+        .await
+    }
+
+    /// Has the Server apply the staged update.
+    pub async fn apply_update(&self, request: ApplyUpdateRequest) -> Result<ApplyUpdateResponse> {
+        self.post(&["update", "apply"], &request, "Update apply command")
+            .await
+    }
+
+    /// Claims the Notice of the rollback `notice` as the Client run `claimant`, answering whether this Client was
+    /// given it to raise.
+    pub async fn claim_rollback_notice(
+        &self,
+        notice: uuid::Uuid,
+        claimant: uuid::Uuid,
+    ) -> Result<bool> {
+        let claim: RollbackNoticeClaim = self
+            .post(
+                &["update", "rollback-notice", "claim"],
+                &RollbackNoticeClaimRequest { notice, claimant },
+                "Rollback Notice claim command",
+            )
+            .await?;
+        Ok(claim.claimed)
+    }
+
     async fn send(
         &self,
         method: reqwest::Method,

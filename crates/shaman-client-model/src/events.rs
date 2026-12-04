@@ -165,6 +165,11 @@ pub enum ManagedEvent {
     /// names it by. The lifecycle stream is the local Server's, so it is
     /// always this machine's own.
     OwnFingerprint(String),
+    /// How the Server's updater stands, each time that changes. Never pushed
+    /// as the stream opens: a Client reads it from `GET /v1/update` and keeps
+    /// it fresh by this. The lifecycle stream is the local Server's, so it is
+    /// always its own updater (ADR-0099).
+    UpdateStatus(Box<shaman_protocol::update::UpdateSnapshot>),
     /// A Remote catalog stream resumed after a transient link failure.
     RemoteRecovered,
     /// A Remote rejected further use of its Pairing. Unlike a transient drop,

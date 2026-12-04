@@ -1,0 +1,348 @@
+//! How a Server's updater stands and what a Client may ask of it (ADR-0099).
+//!
+//! All of it is loopback alone: the routes beneath `/v1/update` and the
+//! [`UPDATE_STATUS_EVENT`] on the Server's own event stream are refused to
+//! Peers, never cross a Pairing, and are never offered to a Sidekick. So none
+//! of these types is described to the Pairing wire's schema, and each may
+//! change as freely as the rest of the loopback wire.
+
+use std::{collections::HashMap, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The event on `GET /v1/events` carrying an [`UpdateSnapshot`] each time
+/// the updater's standing changes. It is not sent as a stream opens: a
+/// Client reads `GET /v1/update` for how the updater stands, and this keeps
+/// it fresh.
+pub const UPDATE_STATUS_EVENT: &str = "update_status";
+
+/// The release cadence a build follows: only stable for now, a nightly track
+/// left open for when nightly builds ship.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseTrack {
+    #[default]
+    Stable,
+}
+
+/// What an install of Shaman is: a bare `shaman`, or the desktop app with
+/// the `shaman` it carries.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallKind {
+    Bare,
+    Desktop,
+}
+
+/// What manages an install that Shaman leaves to it to upgrade.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalManager {
+    /// `cargo install`, into `~/.cargo/bin`.
+    Cargo,
+    Homebrew,
+    Nix,
+    Snap,
+    Flatpak,
+    Scoop,
+    /// Winget, or anything else installing under `Program Files`.
+    Winget,
+    /// A distribution's own system prefix, such as `/usr/bin`.
+    SystemPrefix,
+}
+
+/// Whether this install may update itself, and why not where it may not.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpdateEligibility {
+    /// An official release build, installed where its user may write: it
+    /// checks, stages and applies updates.
+    Eligible,
+    /// A build that is not an official release, or runs on another Channel:
+    /// it follows no Release Track and asks nothing of the network.
+    DevBuild,
+    /// Run from somewhere that does not last, such as a mounted disk image or
+    /// a temporary folder: it asks nothing of the network.
+    NonLastingPath,
+    /// Installed by a package manager, which upgrades it: it checks and
+    /// informs, and stages nothing.
+    ExternallyManaged { manager: ExternalManager },
+    /// Installed where its user cannot write: it checks and informs, and
+    /// stages nothing.
+    NotWritable { directory: PathBuf },
+}
+
+impl UpdateEligibility {
+    /// Whether a build so placed asks the network whether a release is newer.
+    pub fn checks(&self) -> bool {
+        !matches!(self, Self::DevBuild | Self::NonLastingPath)
+    }
+
+    /// Whether a build so placed may download, stage and apply an update.
+    pub fn stages(&self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+}
+
+/// A release an update would move to, as a Client presents it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReleaseSummary {
+    pub version: String,
+    pub tag: String,
+    pub published_at: String,
+    pub release_url: String,
+}
+
+/// What was checked of a staged update before it was called ready.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VerificationSummary {
+    /// The release's manifest carried a signature by a key this build trusts.
+    pub manifest_signature: bool,
+    /// The archive matched the size and SHA-256 its signed manifest gives.
+    pub archive_digest: bool,
+    /// The unpacked app or binary was signed by the release's Developer ID
+    /// Team, on macOS; `None` where no such check is made.
+    pub code_signature: Option<bool>,
+    /// The unpacked `shaman` ran and named the release's version.
+    pub smoke_check: bool,
+}
+
+/// Why an update a Client is told of must be installed by hand.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManualReason {
+    ExternallyManaged,
+    NotWritable,
+    /// The release needs a newer updater than this build's.
+    UpdaterTooOld,
+    /// The release carries no build of this install for this target.
+    TargetMissing,
+    /// macOS refused this process leave to modify the app bundle.
+    AppManagementDenied,
+}
+
+/// What a Client tells its reader of an update it cannot install itself, as
+/// the updater words it, so every Client says the same.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManualGuidance {
+    pub reason: ManualReason,
+    pub message: String,
+    pub suggested_command: Option<String>,
+    pub release_url: Option<String>,
+}
+
+/// Which step of an update failed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateFailurePhase {
+    Check,
+    Download,
+    Verify,
+    Extract,
+    SmokeCheck,
+    Stage,
+    Apply,
+}
+
+/// How the updater stands.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum UpdateState {
+    Idle {
+        last_checked_at: Option<String>,
+    },
+    Checking,
+    UpToDate {
+        checked_at: String,
+    },
+    /// A newer release, not staged: one to stage when asked, or, with
+    /// `manual_only`, one its reader must install by hand.
+    Available {
+        release: ReleaseSummary,
+        manual_only: Option<ManualGuidance>,
+    },
+    Downloading {
+        release: ReleaseSummary,
+        bytes_downloaded: u64,
+        total_bytes: u64,
+    },
+    Verifying {
+        release: ReleaseSummary,
+    },
+    /// Staged and verified, waiting to be applied.
+    Ready {
+        release: ReleaseSummary,
+        staged_at: String,
+        checks: VerificationSummary,
+    },
+    Applying {
+        target_version: String,
+    },
+    Failed {
+        phase: UpdateFailurePhase,
+        message: String,
+        /// When the updater tries again of its own accord, where it will.
+        retry_at: Option<String>,
+        release: Option<ReleaseSummary>,
+        /// Whether a Client asked for what failed, so it is shown, rather
+        /// than the updater working in the background, which a Client keeps
+        /// quiet about.
+        user_initiated: bool,
+    },
+}
+
+impl UpdateState {
+    /// The release this state is about, where it is about one.
+    pub fn release(&self) -> Option<&ReleaseSummary> {
+        match self {
+            Self::Available { release, .. }
+            | Self::Downloading { release, .. }
+            | Self::Verifying { release }
+            | Self::Ready { release, .. } => Some(release),
+            Self::Failed { release, .. } => release.as_ref(),
+            Self::Idle { .. } | Self::Checking | Self::UpToDate { .. } | Self::Applying { .. } => {
+                None
+            }
+        }
+    }
+}
+
+/// An update that was rolled back, until one Client claims its Notice.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RollbackNotice {
+    /// This rollback's own id, which a claim names.
+    pub id: Uuid,
+    pub attempted_version: String,
+    pub restored_version: String,
+    pub reason: String,
+    pub log_path: PathBuf,
+}
+
+/// How a Server's updater stands, as every Client is told.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdateSnapshot {
+    pub current_version: String,
+    pub track: ReleaseTrack,
+    pub install_kind: InstallKind,
+    /// The installed binary, or the app bundle or directory, an update would
+    /// replace.
+    pub install_path: PathBuf,
+    pub eligibility: UpdateEligibility,
+    /// The release whose passive notice its reader put off, until a newer
+    /// release or this one installed.
+    pub snoozed_version: Option<String>,
+    pub state: UpdateState,
+    pub rollback_notice: Option<RollbackNotice>,
+}
+
+/// One release's notes, as a Client shows them.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    pub tag: String,
+    pub published_at: String,
+    pub markdown: String,
+}
+
+/// The notes of every release between the running one and the one an update
+/// moves to, newest first.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReleaseNotesResponse {
+    pub entries: Vec<ReleaseNoteEntry>,
+    pub release_url: String,
+    /// A comparison of the two releases' sources, the fuller account where
+    /// the notes stop short of the running release.
+    pub compare_url: String,
+    /// Whether releases between the two are missing from `entries`, the notes
+    /// carrying only the most recent.
+    pub truncated: bool,
+}
+
+/// Puts off the passive notice of the release `version`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SnoozeRequest {
+    pub version: String,
+}
+
+/// Applies the staged update.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ApplyUpdateRequest {
+    /// Whether the Client asking spawns the apply helper itself, as the
+    /// desktop app does on macOS so the helper carries the app's signature.
+    #[serde(default)]
+    pub caller_spawn: bool,
+    /// The graphical session's environment, for the helper to relaunch the
+    /// desktop app into.
+    #[serde(default)]
+    pub gui_env: HashMap<String, String>,
+}
+
+/// The apply under way, and where its Client is to spawn the helper from
+/// where it asked to.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ApplyUpdateResponse {
+    pub target_version: String,
+    pub handoff_path: Option<PathBuf>,
+    pub helper_exe: Option<PathBuf>,
+}
+
+/// A Client's claim to the Notice of the rollback `notice`, made as the
+/// Client run `claimant`: one id for the whole of that run, so the Client
+/// claiming again, not having heard it was given the Notice, is told it was.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RollbackNoticeClaimRequest {
+    pub notice: Uuid,
+    pub claimant: Uuid,
+}
+
+/// Whether the Client claiming a rollback's Notice was given it, to raise.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RollbackNoticeClaim {
+    pub claimed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_is_spelled_as_clients_read_it() {
+        let snapshot = UpdateSnapshot {
+            current_version: "0.5.0".to_owned(),
+            track: ReleaseTrack::Stable,
+            install_kind: InstallKind::Desktop,
+            install_path: PathBuf::from("Shaman.app"),
+            eligibility: UpdateEligibility::ExternallyManaged {
+                manager: ExternalManager::Homebrew,
+            },
+            snoozed_version: None,
+            state: UpdateState::Downloading {
+                release: ReleaseSummary {
+                    version: "0.5.3".to_owned(),
+                    tag: "v0.5.3".to_owned(),
+                    published_at: "2026-12-04T15:00:00Z".to_owned(),
+                    release_url: "https://example.invalid".to_owned(),
+                },
+                bytes_downloaded: 1,
+                total_bytes: 2,
+            },
+            rollback_notice: None,
+        };
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["track"], "stable");
+        assert_eq!(value["install_kind"], "desktop");
+        assert_eq!(value["eligibility"]["kind"], "externally_managed");
+        assert_eq!(value["eligibility"]["manager"], "homebrew");
+        assert_eq!(value["state"]["state"], "downloading");
+        assert_eq!(value["state"]["bytes_downloaded"], 1);
+        let back: UpdateSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(back, snapshot);
+    }
+
+    #[test]
+    fn an_apply_request_defaults_what_it_omits() {
+        let request: ApplyUpdateRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(request, ApplyUpdateRequest::default());
+    }
+}

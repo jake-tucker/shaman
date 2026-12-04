@@ -119,6 +119,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 .context("decode whether the server has been onboarded")?;
             Ok(ManagedEvent::Onboarded(onboarded))
         }
+        crate::protocol::update::UPDATE_STATUS_EVENT => {
+            let snapshot: crate::protocol::update::UpdateSnapshot =
+                serde_json::from_str(&event.data).context("decode how the updater stands")?;
+            Ok(ManagedEvent::UpdateStatus(Box::new(snapshot)))
+        }
         SERVER_SHUTDOWN_EVENT => {
             let shutdown: ServerShutdown =
                 serde_json::from_str(&event.data).context("decode server shutdown intent")?;

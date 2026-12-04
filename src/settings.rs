@@ -648,6 +648,20 @@ fn server_declaration(setting: &SettingDescriptor) -> ServerDeclaration {
                 })
             },
         },
+        // A change through `POST /v1/settings` is followed at once by the
+        // updater; an outside edit waits for the next start (ADR-0099).
+        SettingMutation::UpdatesMode { .. } => ServerDeclaration {
+            sidekick: SidekickAccess::ReadOnly {
+                why: "whether Shaman keeps itself up to date is the user's alone to choose, and an \
+                      agent turning it off would leave Shaman without fixes unseen",
+            },
+            outside_edit: OutsideEdit::AtNextStart,
+            apply: |settings, value| {
+                apply_value(value, |mode| {
+                    settings.updates.mode = mode;
+                })
+            },
+        },
     }
 }
 
@@ -1374,6 +1388,7 @@ fn pin_for(mutation: &SettingMutation) -> (Cow<'static, str>, Option<Value>) {
         SettingMutation::CompactionScheduledSessions { value } => {
             (COMPACTION_SCHEDULED_SESSIONS, pinned(value))
         }
+        SettingMutation::UpdatesMode { value } => (UPDATES_MODE, pinned(value)),
     };
     (Cow::Borrowed(key), value)
 }
@@ -2252,6 +2267,7 @@ mod tests {
                 // An amount of money is described, since no word lists it.
                 "a dollar amount from 0 to 1000000, to the cent".to_owned(),
                 "one of \"active\" or \"all\"".to_owned(),
+                "one of \"auto\", \"check_only\", or \"off\"".to_owned(),
             ]
         );
     }
@@ -3020,6 +3036,7 @@ mod tests {
                 "compaction.scheduled.enabled",
                 "compaction.scheduled.minimumPenalty",
                 "compaction.scheduled.sessions",
+                "updates.mode",
             ]
         );
         assert_eq!(

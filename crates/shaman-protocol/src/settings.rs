@@ -26,8 +26,8 @@ use crate::{
     FoldPosture, GroupPosture, LandingPage, NotificationEvents, PenaltyThreshold, ProviderId,
     ReasoningSummaryDetail, ReasoningVisibility, ScheduledCompactionSessions, SessionContentWidth,
     SettingMutation, SettingScope, SidebarRowDensity, SidebarScope, SidebarVisibility,
-    TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, holdable_relay_address,
-    holdable_relay_addresses,
+    TextSelectionCopy, TextSelectionPlainText, ToolCallVisibility, UpdateMode,
+    holdable_relay_address, holdable_relay_addresses,
 };
 
 use keys::*;
@@ -86,6 +86,7 @@ pub mod keys {
     pub const COMPACTION_SCHEDULED_ENABLED: &str = "compaction.scheduled.enabled";
     pub const COMPACTION_SCHEDULED_MINIMUM_PENALTY: &str = "compaction.scheduled.minimumPenalty";
     pub const COMPACTION_SCHEDULED_SESSIONS: &str = "compaction.scheduled.sessions";
+    pub const UPDATES_MODE: &str = "updates.mode";
     /// The group every Provider's Settings are keyed under, an ACP
     /// Provider's as `provider.<id>.<name>`.
     pub const PROVIDER: &str = "provider";
@@ -1003,6 +1004,9 @@ fn in_force(mutation: &SettingMutation, settings: &EffectiveSettings) -> Setting
                 value: Some(settings.compaction.scheduled.sessions),
             }
         }
+        SettingMutation::UpdatesMode { .. } => SettingMutation::UpdatesMode {
+            value: Some(settings.updates.mode),
+        },
     }
 }
 
@@ -2236,6 +2240,37 @@ pub const SCHEMA: &[SettingDescriptor] = &[
             },
         ]),
         reset: SettingMutation::CompactionScheduledSessions { value: None },
+    },
+    SettingDescriptor {
+        key: UPDATES_MODE,
+        label: "Software updates",
+        description: "Whether Shaman downloads and stages updates in the background, only checks for them, or does neither until asked",
+        group: SettingGroup::General,
+        scope: SettingScope::Server,
+        values: SettingValues::Fixed(&[
+            SettingChoice {
+                value: "auto",
+                plain: None,
+                build_mutation: || SettingMutation::UpdatesMode {
+                    value: Some(UpdateMode::Auto),
+                },
+            },
+            SettingChoice {
+                value: "check_only",
+                plain: None,
+                build_mutation: || SettingMutation::UpdatesMode {
+                    value: Some(UpdateMode::CheckOnly),
+                },
+            },
+            SettingChoice {
+                value: "off",
+                plain: None,
+                build_mutation: || SettingMutation::UpdatesMode {
+                    value: Some(UpdateMode::Off),
+                },
+            },
+        ]),
+        reset: SettingMutation::UpdatesMode { value: None },
     },
 ];
 
