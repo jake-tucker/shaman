@@ -11,6 +11,8 @@ use std::{collections::HashMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::SessionTimestamp;
+
 /// The event on `GET /v1/events` carrying an [`UpdateSnapshot`] each time
 /// the updater's standing changes. It is not sent as a stream opens: a
 /// Client reads `GET /v1/update` for how the updater stands, and this keeps
@@ -90,7 +92,8 @@ impl UpdateEligibility {
 pub struct ReleaseSummary {
     pub version: String,
     pub tag: String,
-    pub published_at: String,
+    /// When the release was tagged; `None` where its manifest could not be read.
+    pub published_at: Option<SessionTimestamp>,
     pub release_url: String,
 }
 
@@ -150,11 +153,11 @@ pub enum UpdateFailurePhase {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum UpdateState {
     Idle {
-        last_checked_at: Option<String>,
+        last_checked_at: Option<SessionTimestamp>,
     },
     Checking,
     UpToDate {
-        checked_at: String,
+        checked_at: SessionTimestamp,
     },
     /// A newer release, not staged: one to stage when asked, or, with
     /// `manual_only`, one its reader must install by hand.
@@ -173,7 +176,7 @@ pub enum UpdateState {
     /// Staged and verified, waiting to be applied.
     Ready {
         release: ReleaseSummary,
-        staged_at: String,
+        staged_at: SessionTimestamp,
         checks: VerificationSummary,
     },
     Applying {
@@ -183,7 +186,7 @@ pub enum UpdateState {
         phase: UpdateFailurePhase,
         message: String,
         /// When the updater tries again of its own accord, where it will.
-        retry_at: Option<String>,
+        retry_at: Option<SessionTimestamp>,
         release: Option<ReleaseSummary>,
         /// Whether a Client asked for what failed, so it is shown, rather
         /// than the updater working in the background, which a Client keeps
@@ -241,7 +244,7 @@ pub struct UpdateSnapshot {
 pub struct ReleaseNoteEntry {
     pub version: String,
     pub tag: String,
-    pub published_at: String,
+    pub published_at: Option<SessionTimestamp>,
     pub markdown: String,
 }
 
@@ -287,6 +290,41 @@ pub struct ApplyUpdateResponse {
     pub helper_exe: Option<PathBuf>,
 }
 
+/// Why the updater refused what a Client asked of it. Its routes are loopback alone, so it answers with this rather
+/// than a Session error, whose codes cross the Pairing wire.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdateRefusal {
+    pub code: UpdateRefusalCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for UpdateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UpdateRefusal {}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateRefusalCode {
+    /// The request was malformed, such as a snooze naming no newer version.
+    InvalidRequest,
+    /// This install, or how the updater stands, does not allow it: nothing to stage or apply, or an update this
+    /// install must have installed by hand.
+    NotApplicable,
+    /// An update is already being applied.
+    ApplyInProgress,
+    /// Where releases are published did not give what was asked, or gave what failed its verification.
+    ReleaseUnreadable,
+    /// Shaman itself failed, writing or spawning what an apply needs.
+    Internal,
+    /// A code this build does not know, from a newer Server.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A Client's claim to the Notice of the rollback `notice`, made as the
 /// Client run `claimant`: one id for the whole of that run, so the Client
 /// claiming again, not having heard it was given the Notice, is told it was.
@@ -321,7 +359,7 @@ mod tests {
                 release: ReleaseSummary {
                     version: "0.5.3".to_owned(),
                     tag: "v0.5.3".to_owned(),
-                    published_at: "2026-12-04T15:00:00Z".to_owned(),
+                    published_at: Some(SessionTimestamp(1_796_396_400_000)),
                     release_url: "https://example.invalid".to_owned(),
                 },
                 bytes_downloaded: 1,

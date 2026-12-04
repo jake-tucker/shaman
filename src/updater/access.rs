@@ -57,6 +57,8 @@ pub struct UpdaterTimings {
     pub apply_watchdog: Duration,
     /// How long a request for a release's documents may take.
     pub request_timeout: Duration,
+    /// How long a download may go without a byte arriving before it is given up.
+    pub download_idle_timeout: Duration,
 }
 
 impl Default for UpdaterTimings {
@@ -69,6 +71,7 @@ impl Default for UpdaterTimings {
             progress_interval: Duration::from_millis(250),
             apply_watchdog: Duration::from_secs(10),
             request_timeout: Duration::from_secs(60),
+            download_idle_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -116,20 +119,21 @@ impl ReleaseSource {
     /// Whether releases are served over plain HTTP on this machine, as only a test's or a dry run's are; anything
     /// else is reached over HTTPS alone.
     pub(crate) fn on_loopback(&self) -> bool {
-        let Some(rest) = self.base_url.strip_prefix("http://") else {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
             return false;
         };
-        let host = rest.split(['/', ':']).next().unwrap_or_default();
+        if url.scheme() != "http" {
+            return false;
+        }
+        // The host as the URL reads it, an IPv6 address in its brackets.
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
         host.eq_ignore_ascii_case("localhost")
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|address| address.is_loopback())
-            || rest.starts_with('[')
-                && rest[1..]
-                    .split(']')
-                    .next()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok())
-                    .is_some_and(|address| address.is_loopback())
     }
 
     pub(crate) fn latest_url(&self) -> String {
@@ -206,9 +210,13 @@ pub enum SmokeCheck {
     Posed(Result<(), String>),
 }
 
-/// What a test stands in for spawning the apply helper with: called with the helper's executable and its handoff.
+/// What resolves once the apply helper exits.
+pub type HelperExit = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// What a test stands in for spawning the apply helper with: called with the helper's executable and its handoff,
+/// answering what resolves once the helper it stands in for exits.
 pub type LaunchHelper =
-    dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()> + Send + Sync;
+    dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<HelperExit> + Send + Sync;
 
 /// How the Server starts the apply helper where its Client does not: as a detached process of this executable, or
 /// as a test records it.
@@ -265,11 +273,24 @@ impl UpdaterAccess {
                 ),
             }
         }
-        let source = (RELEASE_TRACK == Some("stable")).then(ReleaseSource::official);
+        Self::of_this_executable(
+            (RELEASE_TRACK == Some("stable")).then(ReleaseSource::official),
+            this_version(),
+            UpdaterTimings::default(),
+        )
+    }
+
+    /// This executable following `source`, if anything, as the version `running_version`, under `timings`: its own
+    /// install, checked as this build checks a payload.
+    fn of_this_executable(
+        source: Option<ReleaseSource>,
+        running_version: Version,
+        timings: UpdaterTimings,
+    ) -> Self {
         Self {
             source,
             any_channel: false,
-            running_version: this_version(),
+            running_version,
             install: InstallSource::ThisExecutable,
             checks: PayloadChecks {
                 code_signature: APPLE_TEAM_ID.map(CodeRequirements::developer_id),
@@ -277,7 +298,7 @@ impl UpdaterAccess {
             },
             target_triple: TARGET_TRIPLE.to_owned(),
             launcher: ApplyLauncher::Detached,
-            timings: UpdaterTimings::default(),
+            timings,
         }
     }
 
@@ -410,17 +431,12 @@ impl TestOverride {
             .or(self.default_version)
             .unwrap_or_else(this_version);
         UpdaterAccess {
-            source: Some(ReleaseSource::served_at(self.base_url, keys)),
             any_channel: self.allow_non_release_channel,
-            running_version,
-            install: InstallSource::ThisExecutable,
-            checks: PayloadChecks {
-                code_signature: APPLE_TEAM_ID.map(CodeRequirements::developer_id),
-                smoke: SmokeCheck::RunVersion,
-            },
-            target_triple: TARGET_TRIPLE.to_owned(),
-            launcher: ApplyLauncher::Detached,
-            timings,
+            ..UpdaterAccess::of_this_executable(
+                Some(ReleaseSource::served_at(self.base_url, keys)),
+                running_version,
+                timings,
+            )
         }
     }
 }
@@ -462,6 +478,13 @@ mod tests {
         assert!(!at("http://example.com"));
         assert!(!at("http://10.0.0.1:4000"));
         assert!(!at("https://127.0.0.1:4000"));
+        assert!(
+            !at("http://localhost:80@example.com"),
+            "a user name is no host"
+        );
+        assert!(!at("http://127.0.0.1@example.com/"));
+        assert!(!at("http://localhost.example.com"));
+        assert!(at("http://127.0.0.2:4000"));
         assert!(!ReleaseSource::official().on_loopback());
     }
 

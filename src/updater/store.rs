@@ -13,7 +13,10 @@ use uuid::Uuid;
 
 use crate::{
     paths::create_dir_beneath,
-    protocol::update::{InstallKind, ReleaseSummary, RollbackNotice, VerificationSummary},
+    protocol::{
+        SessionTimestamp,
+        update::{InstallKind, ReleaseSummary, RollbackNotice, VerificationSummary},
+    },
     runtime::{protect_current_user_directory, replace_private_file},
 };
 
@@ -26,7 +29,7 @@ const HANDOFF_FILE: &str = "handoff.json";
 pub(crate) struct StagedRelease {
     pub(crate) version: Version,
     pub(crate) release: ReleaseSummary,
-    pub(crate) staged_at: String,
+    pub(crate) staged_at: SessionTimestamp,
     pub(crate) checks: VerificationSummary,
     pub(crate) install_kind: InstallKind,
     /// The app bundle or folder the archive unpacked to.
@@ -46,7 +49,7 @@ pub(crate) struct GivenNotice {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub(crate) struct StoredState {
-    pub(crate) last_checked_at: Option<String>,
+    pub(crate) last_checked_at: Option<SessionTimestamp>,
     /// A release whose update failed in a way trying it again would not mend, until a newer one or this one is
     /// installed.
     pub(crate) failed_version: Option<Version>,
@@ -153,15 +156,37 @@ impl UpdateStore {
             .map_err(std::io::Error::other)
     }
 
-    /// `staged/<version>/`, made afresh where `fresh`.
+    /// `staged/<version>/`, emptied of all but the release's notes where `fresh`.
     pub(crate) fn staged_dir(&self, version: Version, fresh: bool) -> std::io::Result<PathBuf> {
         let staged = create_dir_beneath(&self.directory, STAGED)?;
-        let directory = staged.join(version.to_string());
-        if fresh && directory.exists() {
-            std::fs::remove_dir_all(&directory)?;
+        let directory = create_dir_beneath(&staged, &version.to_string())?;
+        if fresh {
+            self.clear_staged(version)?;
         }
-        create_dir_beneath(&staged, &version.to_string())?;
         Ok(directory)
+    }
+
+    /// Removes what is staged of `version` but its release notes, which describe it whether or not it stages.
+    pub(crate) fn clear_staged(&self, version: Version) -> std::io::Result<()> {
+        let directory = self.directory.join(STAGED).join(version.to_string());
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name() == shaman_release_manifest::RELEASE_NOTES_FILE {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Where a staged release's notes, once read, are kept.
@@ -172,15 +197,17 @@ impl UpdateStore {
             .join(shaman_release_manifest::RELEASE_NOTES_FILE)
     }
 
-    /// Removes every staged release but `keep`, and every partial download, so at most one is ever kept.
-    pub(crate) fn sweep(&self, keep: Option<Version>) {
+    /// Removes every staged release but those of `keep`, and every partial download, so at most one is ever kept.
+    pub(crate) fn sweep(&self, keep: &[Version]) {
         let staged = self.directory.join(STAGED);
         let Ok(entries) = std::fs::read_dir(&staged) else {
             return;
         };
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
-            let kept = keep.is_some_and(|keep| entry.file_name() == keep.to_string().as_str());
+            let kept = keep
+                .iter()
+                .any(|keep| entry.file_name() == keep.to_string().as_str());
             if kept {
                 sweep_partial(&path);
                 continue;
@@ -257,7 +284,7 @@ mod tests {
         let store = UpdateStore::open(data.path()).unwrap();
         assert_eq!(store.load(), StoredState::default());
         let state = StoredState {
-            last_checked_at: Some("2026-12-04T15:00:00Z".to_owned()),
+            last_checked_at: Some(SessionTimestamp(1_796_396_400_000)),
             snoozed_version: Some(version("0.6.0")),
             ..StoredState::default()
         };
@@ -268,6 +295,20 @@ mod tests {
     }
 
     #[test]
+    fn staging_afresh_keeps_the_release_notes_already_read() {
+        let data = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(data.path()).unwrap();
+        let directory = store.staged_dir(version("0.6.0"), false).unwrap();
+        std::fs::write(store.notes_cache(version("0.6.0")), b"notes").unwrap();
+        std::fs::create_dir_all(directory.join("unpacked/stem")).unwrap();
+        std::fs::write(directory.join("archive.tar.gz"), b"archive").unwrap();
+        store.staged_dir(version("0.6.0"), true).unwrap();
+        assert!(store.notes_cache(version("0.6.0")).is_file());
+        assert!(!directory.join("unpacked").exists());
+        assert!(!directory.join("archive.tar.gz").exists());
+    }
+
+    #[test]
     fn a_sweep_keeps_one_staged_release_and_no_partial_download() {
         let data = tempfile::tempdir().unwrap();
         let store = UpdateStore::open(data.path()).unwrap();
@@ -275,11 +316,11 @@ mod tests {
         let kept = store.staged_dir(version("0.6.0"), true).unwrap();
         std::fs::write(kept.join("archive.tar.gz.tmp"), b"partial").unwrap();
         std::fs::write(kept.join("manifest.json"), b"{}").unwrap();
-        store.sweep(Some(version("0.6.0")));
+        store.sweep(&[version("0.6.0")]);
         assert!(!old.exists());
         assert!(kept.join("manifest.json").exists());
         assert!(!kept.join("archive.tar.gz.tmp").exists());
-        store.sweep(None);
+        store.sweep(&[]);
         assert!(!kept.exists());
     }
 }

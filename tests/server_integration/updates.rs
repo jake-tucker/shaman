@@ -24,8 +24,8 @@ use shaman::{
         RuntimeDescriptor, SettingMutation, UpdateMode,
         update::{
             ApplyUpdateResponse, ExternalManager, InstallKind, ManualReason, ReleaseNotesResponse,
-            UPDATE_STATUS_EVENT, UpdateEligibility, UpdateFailurePhase, UpdateSnapshot,
-            UpdateState,
+            UPDATE_STATUS_EVENT, UpdateEligibility, UpdateFailurePhase, UpdateRefusal,
+            UpdateRefusalCode, UpdateSnapshot, UpdateState,
         },
     },
     updater::{
@@ -57,6 +57,10 @@ struct Served {
     assets: HashMap<String, Vec<u8>>,
     /// An asset sent half and then never finished, by `<tag>/<filename>`.
     stalled: Option<String>,
+    /// What an asset is answered with instead, by `<tag>/<filename>`.
+    asset_status: HashMap<String, StatusCode>,
+    /// Where set, `HEAD /releases/latest` waits for a permit before it answers.
+    hold_latest: Option<Arc<tokio::sync::Semaphore>>,
     /// Every request, as `METHOD /path`.
     asked: Vec<String>,
 }
@@ -112,6 +116,41 @@ impl ReleaseServer {
             .count()
     }
 
+    /// Holds every `HEAD /releases/latest` until [`Self::release_latest`].
+    fn hold_latest(&self) -> Arc<tokio::sync::Semaphore> {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        self.set(|served| served.hold_latest = Some(hold.clone()));
+        hold
+    }
+
+    fn heads(&self) -> usize {
+        self.asked()
+            .iter()
+            .filter(|asked| asked.starts_with("HEAD "))
+            .count()
+    }
+
+    /// What was asked, without the release server's notes of what it answered.
+    fn requests(&self) -> Vec<String> {
+        self.asked()
+            .into_iter()
+            .filter(|asked| !asked.starts_with("answered ") && !asked.starts_with("abandoned "))
+            .collect()
+    }
+
+    /// Waits for the release server to have been asked `holds`.
+    async fn until_asked(&self, what: &str, holds: impl Fn(&ReleaseServer) -> bool) {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        while !holds(self) {
+            assert!(
+                Instant::now() < deadline,
+                "never asked {what}: {:?}",
+                self.asked()
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     fn set(&self, change: impl FnOnce(&mut Served)) {
         change(&mut self.served.lock().unwrap());
     }
@@ -132,8 +171,31 @@ impl ReleaseServer {
 type ServedState = (Arc<Mutex<Served>>, String);
 
 async fn latest(State((served, base)): State<ServedState>, method: Method) -> Response {
+    let hold = {
+        let mut served = served.lock().unwrap();
+        served.asked.push(format!("{method} /releases/latest"));
+        served.hold_latest.clone()
+    };
+    // Notes whether the request was abandoned, its handler dropped as its client went, before it was answered.
+    struct Abandoned(Option<Arc<Mutex<Served>>>);
+    impl Drop for Abandoned {
+        fn drop(&mut self) {
+            if let Some(served) = self.0.take() {
+                served
+                    .lock()
+                    .unwrap()
+                    .asked
+                    .push("abandoned /releases/latest".to_owned());
+            }
+        }
+    }
+    let mut abandoned = Abandoned(Some(served.clone()));
+    if let Some(hold) = hold {
+        hold.acquire().await.expect("the hold stays open").forget();
+    }
+    abandoned.0 = None;
     let mut served = served.lock().unwrap();
-    served.asked.push(format!("{method} /releases/latest"));
+    served.asked.push("answered /releases/latest".to_owned());
     if let Some(status) = served.latest_status {
         return status.into_response();
     }
@@ -156,6 +218,9 @@ async fn asset(
     served
         .asked
         .push(format!("GET /releases/download/{tag}/{file}"));
+    if let Some(status) = served.asset_status.get(&key) {
+        return status.into_response();
+    }
     let Some(bytes) = served.assets.get(&key).cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -308,6 +373,7 @@ fn timings(initial: Duration) -> UpdaterTimings {
         progress_interval: Duration::from_millis(5),
         apply_watchdog: Duration::from_secs(60 * 60),
         request_timeout: Duration::from_secs(10),
+        download_idle_timeout: Duration::from_secs(60 * 60),
     }
 }
 
@@ -448,6 +514,26 @@ impl Running {
         }
     }
 
+    /// `state.json` once `holds` says it has come to it: it is written after the change Clients are told of.
+    async fn until_stored(
+        &self,
+        what: &str,
+        holds: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + PROGRESS_DEADLINE;
+        loop {
+            let stored = std::fs::read(self.data.join("updates/state.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(serde_json::Value::Null);
+            if holds(&stored) {
+                return stored;
+            }
+            assert!(Instant::now() < deadline, "never stored {what}: {stored:#}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn stop(self) {
         self.server.shutdown().await.expect("stop the server");
     }
@@ -501,7 +587,7 @@ async fn a_build_that_follows_no_release_asks_nothing_and_stages_nothing() {
     let data = dev.data.clone();
     dev.stop().await;
     assert_eq!(
-        releases.asked(),
+        releases.requests(),
         Vec::<String>::new(),
         "nothing was asked of the network"
     );
@@ -530,7 +616,7 @@ async fn an_up_to_date_check_downloads_nothing() {
         matches!(checked.state, UpdateState::UpToDate { .. }),
         "{checked:?}"
     );
-    assert_eq!(releases.asked(), ["HEAD /releases/latest"]);
+    assert_eq!(releases.requests(), ["HEAD /releases/latest"]);
     running.stop().await;
 }
 
@@ -573,10 +659,11 @@ async fn a_newer_release_is_found_verified_and_staged_in_the_background_under_au
             .join(format!("shaman{}", std::env::consts::EXE_SUFFIX))
             .is_file()
     );
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
-            .unwrap();
-    assert_eq!(state["staged"]["version"], "0.2.0");
+    running
+        .until_stored("the staged update", |state| {
+            state["staged"]["version"] == "0.2.0"
+        })
+        .await;
     running.stop().await;
 
     // A restart finds the staged update ready again, verified anew from what was kept.
@@ -679,26 +766,33 @@ async fn a_tampered_archive_fails_verification_and_is_never_tried_again_unasked(
         "the stage was the Server's own, chained from the check"
     );
     assert!(
-        !running.data.join("updates/staged/0.2.0").exists(),
+        !running
+            .data
+            .join("updates/staged/0.2.0")
+            .join(&release.archive)
+            .exists()
+            && !running.data.join("updates/staged/0.2.0/unpacked").exists(),
         "nothing of it is kept"
     );
-    // Checked again, it is found, and left: it failed as no release should.
+    running
+        .until_stored("the refused release", |state| {
+            state["failed_version"] == "0.2.0"
+        })
+        .await;
+    // Checked again, it is found, and left: it failed as no release should. A stage begun says so as it begins, so
+    // the check's own answer says none was.
     let checked = running.check().await;
     assert!(is_available(&checked), "{checked:?}");
-    sleep(Duration::from_millis(100)).await;
     assert_eq!(releases.downloads_of(&release.archive), 1);
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
-            .unwrap();
-    assert_eq!(state["failed_version"], "0.2.0");
     // A newer release lets it go.
     releases.publish(&ReleaseShape::new("0.2.1").signed_by(&[&key]));
     running.check().await;
     running.until("the newer release staged", is_ready).await;
-    let state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(running.data.join("updates/state.json")).unwrap())
-            .unwrap();
-    assert_eq!(state["failed_version"], serde_json::Value::Null);
+    running
+        .until_stored("the refusal let go", |state| {
+            state["failed_version"].is_null()
+        })
+        .await;
     running.stop().await;
 }
 
@@ -730,7 +824,10 @@ async fn a_smoke_check_that_fails_keeps_nothing_staged() {
     assert_eq!(*phase, UpdateFailurePhase::SmokeCheck);
     assert_eq!(message, "it would not run");
     assert!(*user_initiated);
-    assert!(!running.data.join("updates/staged/0.2.0").exists());
+    assert!(
+        !running.data.join("updates/staged/0.2.0/unpacked").exists(),
+        "nothing it unpacked is kept"
+    );
     running.stop().await;
 }
 
@@ -880,6 +977,13 @@ async fn release_notes_cover_the_releases_between_and_a_tampered_copy_fails_alon
         notes.release_url,
         "https://github.com/jake-tucker/shaman/releases/tag/v0.2.1"
     );
+    let again: ReleaseNotesResponse = running.get("/v1/update/release-notes").await;
+    assert_eq!(again, notes);
+    assert_eq!(
+        releases.downloads_of("release-notes.json"),
+        1,
+        "notes read once are kept, though nothing is staged"
+    );
 
     releases.set(|served| {
         served.assets.insert(
@@ -939,7 +1043,7 @@ async fn failed_checks_back_off_quietly_and_a_check_asked_for_starts_over() {
     assert!(retry_at.is_some());
     // The backoff doubles, 100 ms then 200 ms then capped at 400 ms: three more checks take at least 700 ms.
     let started = Instant::now();
-    while releases.asked().len() < 4 {
+    while releases.heads() < 4 {
         assert!(started.elapsed() < PROGRESS_DEADLINE, "the checks went on");
         sleep(Duration::from_millis(5)).await;
     }
@@ -979,8 +1083,9 @@ async fn turning_updates_off_and_back_on_is_followed_at_once() {
         r#"{ "updates": { "mode": "off" } }"#,
     )
     .unwrap();
-    let posed = access(&releases, &[&key], dirs.install.path())
-        .with_timings(timings(Duration::from_millis(10)));
+    // The first background check falls due at once: before the Server serves anything, its updater has passed it.
+    let posed =
+        access(&releases, &[&key], dirs.install.path()).with_timings(timings(Duration::ZERO));
     let server = server::spawn_with_timings(
         config,
         ServerTimings {
@@ -995,15 +1100,14 @@ async fn turning_updates_off_and_back_on_is_followed_at_once() {
         server,
         data,
     };
-    sleep(Duration::from_millis(150)).await;
-    assert_eq!(
-        releases.asked(),
-        Vec::<String>::new(),
-        "off checks nothing in the background"
-    );
 
     running.set_mode(UpdateMode::CheckOnly).await;
     running.until("the release found", is_available).await;
+    assert_eq!(
+        releases.heads(),
+        1,
+        "turned on, it checked once; off, it had checked nothing in the background"
+    );
     assert_eq!(releases.downloads_of(&release.archive), 0);
 
     running.set_mode(UpdateMode::Auto).await;
@@ -1088,29 +1192,66 @@ async fn a_snooze_is_kept_until_a_newer_release_lets_it_go() {
     restarted.stop().await;
 }
 
+/// A launcher standing in for the apply helper: it records each launch, and the helper it stands in for runs until
+/// the test lets it exit.
+#[derive(Clone, Default)]
+struct PosedHelper {
+    launched: Arc<Mutex<Vec<(PathBuf, PathBuf)>>>,
+    exits: Arc<Mutex<Vec<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl PosedHelper {
+    fn launcher(&self) -> ApplyLauncher {
+        let helper = self.clone();
+        ApplyLauncher::Posed(Arc::new(move |exe: &Path, handoff: &Path| {
+            helper
+                .launched
+                .lock()
+                .unwrap()
+                .push((exe.to_owned(), handoff.to_owned()));
+            let (exit, exited) = tokio::sync::oneshot::channel::<()>();
+            helper.exits.lock().unwrap().push(exit);
+            Ok(Box::pin(async move {
+                let _ = exited.await;
+            }))
+        }))
+    }
+
+    fn launches(&self) -> Vec<(PathBuf, PathBuf)> {
+        self.launched.lock().unwrap().clone()
+    }
+
+    /// Lets every helper launched exit, never having stopped the Server.
+    fn exit(&self) {
+        self.exits.lock().unwrap().clear();
+    }
+}
+
+async fn refusal(response: reqwest::Response) -> (StatusCode, UpdateRefusal) {
+    let status = response.status();
+    (status, response.json().await.expect("an update refusal"))
+}
+
 #[tokio::test]
-async fn applying_hands_the_staged_update_over_once() {
+async fn applying_hands_the_staged_update_over_once_and_fails_only_once_its_helper_exits() {
     let releases = ReleaseServer::start().await;
     let key = signing_key();
     releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
     let dirs = Dirs::new();
-    let launched: Arc<Mutex<Vec<(PathBuf, PathBuf)>>> = Arc::default();
-    let recording = launched.clone();
-    let mut posed = access(&releases, &[&key], dirs.install.path()).with_launcher(
-        ApplyLauncher::Posed(Arc::new(move |helper: &Path, handoff: &Path| {
-            recording
-                .lock()
-                .unwrap()
-                .push((helper.to_owned(), handoff.to_owned()));
-            Ok(())
-        })),
-    );
-    posed.timings.apply_watchdog = Duration::from_millis(200);
+    let helper = PosedHelper::default();
+    let mut posed =
+        access(&releases, &[&key], dirs.install.path()).with_launcher(helper.launcher());
+    // A helper the Server spawns is never held to the watchdog of one a Client spawns, however long it takes.
+    posed.timings.apply_watchdog = Duration::from_millis(1);
     let running = spawn_in(&dirs, "updates-apply", posed).await;
-    let refused = running
-        .request(Method::POST, "/v1/update/apply", Some(json!({})))
-        .await;
-    assert_eq!(refused.status(), StatusCode::CONFLICT, "nothing is staged");
+    let (status, refused) = refusal(
+        running
+            .request(Method::POST, "/v1/update/apply", Some(json!({})))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "nothing is staged");
+    assert_eq!(refused.code, UpdateRefusalCode::NotApplicable);
     running.check().await;
     running.until("a staged update", is_ready).await;
 
@@ -1128,64 +1269,63 @@ async fn applying_hands_the_staged_update_over_once() {
             target_version: "0.2.0".to_owned()
         }
     );
-    let again = running
-        .request(Method::POST, "/v1/update/apply", Some(json!({})))
-        .await;
-    assert_eq!(again.status(), StatusCode::CONFLICT, "one apply at a time");
-    let launched_once = launched.lock().unwrap().clone();
-    assert_eq!(launched_once.len(), 1);
+    let (status, refused) = refusal(
+        running
+            .request(Method::POST, "/v1/update/apply", Some(json!({})))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "one apply at a time");
+    assert_eq!(refused.code, UpdateRefusalCode::ApplyInProgress);
+    let launches = helper.launches();
+    assert_eq!(launches.len(), 1);
     let handoff: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&launched_once[0].1).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(&launches[0].1).unwrap()).unwrap();
     assert_eq!(handoff["target_version"], "0.2.0");
     assert_eq!(handoff["from_version"], RUNNING);
     assert_eq!(handoff["channel"], "updates-apply");
 
-    // The helper never stopped the Server, so the apply is held to have failed and the update stands staged.
-    let failed = running
-        .until("the apply given up", |snapshot| {
-            matches!(
-                snapshot.state,
-                UpdateState::Failed {
-                    phase: UpdateFailurePhase::Apply,
-                    ..
-                }
-            )
-        })
-        .await;
-    assert!(matches!(
-        failed.state,
-        UpdateState::Failed {
-            user_initiated: true,
-            ..
-        }
-    ));
-    let archives = || {
-        releases
-            .asked()
-            .iter()
-            .filter(|asked| asked.ends_with(".tar.gz"))
-            .count()
+    // The helper exits never having stopped the Server: the apply failed, and the update stands staged.
+    helper.exit();
+    let failed = next_update_status(&mut events).await;
+    let UpdateState::Failed {
+        phase,
+        message,
+        user_initiated,
+        ..
+    } = &failed.state
+    else {
+        panic!("expected the apply to fail: {failed:?}");
     };
-    let downloaded = archives();
+    assert_eq!(*phase, UpdateFailurePhase::Apply);
+    assert!(*user_initiated);
+    assert!(
+        message.contains("exited"),
+        "failed by its helper exiting, not by a watchdog: {message}"
+    );
     let staged: UpdateSnapshot = running.post("/v1/update/stage", json!(null)).await;
     assert!(
         is_ready(&staged),
         "what was staged stands ready again: {staged:?}"
     );
-    assert_eq!(archives(), downloaded, "and is not downloaded again");
+    assert_eq!(
+        releases.downloads_of(&format!("shaman-v0.2.0-{TARGET_TRIPLE}.tar.gz")),
+        1,
+        "and is not downloaded again"
+    );
     running.stop().await;
 }
 
 #[tokio::test]
-async fn a_client_spawning_the_helper_itself_is_told_where_it_is() {
+async fn a_client_spawning_the_helper_itself_is_told_where_it_is_and_held_to_the_watchdog() {
     let releases = ReleaseServer::start().await;
     let key = signing_key();
     releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
     let dirs = Dirs::new();
-    let posed =
-        access(&releases, &[&key], dirs.install.path()).with_launcher(ApplyLauncher::Posed(
-            Arc::new(|_: &Path, _: &Path| panic!("a Client spawning the helper itself spawns it")),
-        ));
+    let helper = PosedHelper::default();
+    let mut posed =
+        access(&releases, &[&key], dirs.install.path()).with_launcher(helper.launcher());
+    posed.timings.apply_watchdog = Duration::from_millis(50);
     let running = spawn_in(&dirs, "updates-caller-spawn", posed).await;
     running.check().await;
     running.until("a staged update", is_ready).await;
@@ -1203,6 +1343,320 @@ async fn a_client_spawning_the_helper_itself_is_told_where_it_is() {
         serde_json::from_slice(&std::fs::read(handoff).unwrap()).unwrap();
     assert_eq!(handoff["gui_env"]["DISPLAY"], ":0");
     assert_eq!(handoff["caller_spawn"], true);
+    assert!(
+        helper.launches().is_empty(),
+        "the Client spawns the helper, not the Server"
+    );
+    let failed = running
+        .until("the apply given up", |snapshot| {
+            matches!(
+                snapshot.state,
+                UpdateState::Failed {
+                    phase: UpdateFailurePhase::Apply,
+                    ..
+                }
+            )
+        })
+        .await;
+    let UpdateState::Failed { message, .. } = &failed.state else {
+        unreachable!()
+    };
+    assert!(message.contains("never stopped"), "{message}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_check_finishing_after_an_apply_began_disturbs_neither_it_nor_its_payload() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-check-during-apply",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.check().await;
+    let ready = running.until("a staged update", is_ready).await;
+    // A newer release, found by a check under way as the apply begins.
+    releases.publish(&ReleaseShape::new("0.2.1").signed_by(&[&key]));
+    let hold = releases.hold_latest();
+    let heads = releases.heads();
+    let checking = {
+        let request = loopback_client()
+            .post(format!("{}/v1/update/check", running.descriptor.base_url))
+            .bearer_auth(&running.descriptor.token);
+        tokio::spawn(async move { request.send().await })
+    };
+    releases
+        .until_asked("the check's HEAD", |releases| releases.heads() > heads)
+        .await;
+    let applied: ApplyUpdateResponse = running
+        .post("/v1/update/apply", json!({ "caller_spawn": true }))
+        .await;
+    hold.add_permits(1);
+    let checked: UpdateSnapshot = checking
+        .await
+        .unwrap()
+        .expect("the check answers")
+        .json()
+        .await
+        .unwrap();
+    let applying = UpdateState::Applying {
+        target_version: applied.target_version,
+    };
+    assert_eq!(checked.state, applying, "the check left the apply standing");
+    assert_eq!(running.update().await.state, applying);
+    assert_eq!(
+        releases.downloads_of(&format!("shaman-v0.2.1-{TARGET_TRIPLE}.tar.gz")),
+        0,
+        "nothing was staged under the apply"
+    );
+    let UpdateState::Ready { .. } = ready.state else {
+        unreachable!()
+    };
+    assert!(
+        running
+            .data
+            .join("updates/staged/0.2.0/unpacked/shaman-stem")
+            .is_dir(),
+        "the payload handed to the helper stands"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_newer_release_failing_its_verification_leaves_the_staged_update() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-keep-staged",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    running.check().await;
+    running.until("0.2.0 staged", is_ready).await;
+    let newer = ReleaseShape::new("0.2.1").signed_by(&[&key]);
+    releases.publish(&newer);
+    releases.set(|served| {
+        let archive = served
+            .assets
+            .get_mut(&format!("v0.2.1/{}", newer.archive))
+            .unwrap();
+        archive[0] ^= 0xff;
+    });
+    running.check().await;
+    running
+        .until_stored("0.2.1 refused", |state| state["failed_version"] == "0.2.1")
+        .await;
+    let snapshot = running.update().await;
+    let UpdateState::Ready { release, .. } = &snapshot.state else {
+        panic!("the update staged before stands ready: {snapshot:?}");
+    };
+    assert_eq!(release.version, "0.2.0");
+    assert!(
+        running
+            .data
+            .join("updates/staged/0.2.0/unpacked/shaman-stem")
+            .is_dir()
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_background_stage_failing_on_the_network_is_tried_again_after_its_backoff() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    let archive = format!("v0.2.0/{}", release.archive);
+    releases.set(|served| {
+        served
+            .asset_status
+            .insert(archive.clone(), StatusCode::SERVICE_UNAVAILABLE);
+    });
+    let dirs = Dirs::new();
+    let posed = access(&releases, &[&key], dirs.install.path())
+        .with_timings(timings(Duration::from_millis(10)));
+    let running = spawn_in(&dirs, "updates-stage-backoff", posed).await;
+    let failed = running
+        .until("a failed download", |snapshot| {
+            matches!(
+                snapshot.state,
+                UpdateState::Failed {
+                    phase: UpdateFailurePhase::Download,
+                    ..
+                }
+            )
+        })
+        .await;
+    let UpdateState::Failed {
+        retry_at,
+        user_initiated,
+        ..
+    } = &failed.state
+    else {
+        unreachable!()
+    };
+    assert!(retry_at.is_some());
+    assert!(!user_initiated);
+    // Backing off 100 ms, then 200 ms, it tries again of its own accord, long before the hour it polls at.
+    releases
+        .until_asked("the download tried twice more", |releases| {
+            releases.downloads_of(&release.archive) >= 3
+        })
+        .await;
+    releases.set(|served| {
+        served.asset_status.remove(&archive);
+    });
+    running.until("the release staged at last", is_ready).await;
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_check_asked_for_while_a_stage_runs_leaves_no_mark_on_a_later_failure() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    releases.set(|served| served.stalled = Some(format!("v0.2.0/{}", release.archive)));
+    let dirs = Dirs::new();
+    let mut posed = access(&releases, &[&key], dirs.install.path());
+    posed.timings.download_idle_timeout = Duration::from_millis(100);
+    let running = spawn_in(&dirs, "updates-asked-leak", posed).await;
+    running.check().await;
+    running
+        .until("the download under way", |snapshot| {
+            matches!(snapshot.state, UpdateState::Downloading { bytes_downloaded, .. } if bytes_downloaded > 0)
+        })
+        .await;
+    // Asked while the stage runs, there is nothing to check.
+    let heads = releases.heads();
+    let asked = running.check().await;
+    assert!(
+        matches!(asked.state, UpdateState::Downloading { .. }),
+        "{asked:?}"
+    );
+    assert_eq!(releases.heads(), heads);
+    // The stalled download fails, and the check its backoff brings fails too, both unasked.
+    releases.set(|served| served.latest_status = Some(StatusCode::SERVICE_UNAVAILABLE));
+    let failed = running
+        .until("a failed background check", |snapshot| {
+            matches!(
+                snapshot.state,
+                UpdateState::Failed {
+                    phase: UpdateFailurePhase::Check,
+                    ..
+                }
+            )
+        })
+        .await;
+    assert!(
+        matches!(
+            failed.state,
+            UpdateState::Failed {
+                user_initiated: false,
+                ..
+            }
+        ),
+        "the check asked for earlier is no mark on it: {failed:?}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn turning_updates_off_stops_a_background_check_under_way() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let hold = releases.hold_latest();
+    let dirs = Dirs::new();
+    let posed =
+        access(&releases, &[&key], dirs.install.path()).with_timings(timings(Duration::ZERO));
+    let running = spawn_in(&dirs, "updates-off-stops-check", posed).await;
+    releases
+        .until_asked("the background check's HEAD", |releases| {
+            releases.heads() == 1
+        })
+        .await;
+    running
+        .until("checking", |snapshot| {
+            matches!(snapshot.state, UpdateState::Checking)
+        })
+        .await;
+    running.set_mode(UpdateMode::Off).await;
+    running
+        .until("idle", |snapshot| {
+            matches!(snapshot.state, UpdateState::Idle { .. })
+        })
+        .await;
+    hold.add_permits(1);
+    // Either the stopped check's request was abandoned, which only a stopped check does, or it was answered, and a
+    // check that still ran would have recorded it was made.
+    releases
+        .until_asked("the held HEAD abandoned or answered", |releases| {
+            releases.asked().iter().any(|asked| {
+                asked == "abandoned /releases/latest" || asked == "answered /releases/latest"
+            })
+        })
+        .await;
+    let snapshot = running.update().await;
+    assert!(
+        matches!(
+            snapshot.state,
+            UpdateState::Idle {
+                last_checked_at: None
+            }
+        ),
+        "{snapshot:?}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_stalled_download_fails_once_nothing_arrives_for_its_idle_timeout() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let release = ReleaseShape::new("0.2.0").signed_by(&[&key]);
+    releases.publish(&release);
+    releases.set(|served| served.stalled = Some(format!("v0.2.0/{}", release.archive)));
+    let dirs = Dirs::new();
+    let mut posed = access(&releases, &[&key], dirs.install.path());
+    posed.timings.download_idle_timeout = Duration::from_millis(50);
+    let running = spawn_in(&dirs, "updates-stalled", posed).await;
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running.check().await;
+    let staged: UpdateSnapshot = running.post("/v1/update/stage", json!(null)).await;
+    let UpdateState::Failed { phase, message, .. } = &staged.state else {
+        panic!("expected the stalled download to fail: {staged:?}");
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Download);
+    assert!(message.contains("stalled"), "{message}");
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_pre_release_named_latest_is_no_update() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.set(|served| served.latest = Some("v0.2.0-rc.1".to_owned()));
+    let dirs = Dirs::new();
+    let running = spawn_in(
+        &dirs,
+        "updates-pre-release",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let checked = running.check().await;
+    assert!(
+        matches!(checked.state, UpdateState::UpToDate { .. }),
+        "{checked:?}"
+    );
+    assert_eq!(releases.requests(), ["HEAD /releases/latest"]);
     running.stop().await;
 }
 

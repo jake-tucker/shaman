@@ -2373,7 +2373,6 @@ async fn start(
             data_dir: config.data_dir().to_owned(),
             state_dir: config.state_dir().to_owned(),
             channel: config.channel().to_owned(),
-            release_channel: config.channel() == shaman_managed_client::channel::Channel::RELEASE,
             instance_id: descriptor.identity.instance_id,
         },
         settings.subscribe(),
@@ -2698,7 +2697,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             remotes: state.serving.redeemer().clone(),
             identity: state.identity.standing(),
         },
-        StandingEvents {
+        OnboardingAndUpdates {
             onboarded: state.onboarded.subscribe(),
             updates: state.updates.subscribe(),
         },
@@ -2720,8 +2719,8 @@ struct ServingEvents {
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
 }
 
-/// What the event stream tells a Client of how the Server itself stands.
-struct StandingEvents {
+/// What the event stream tells a Client of whether the Server was onboarded and how its updater stands.
+struct OnboardingAndUpdates {
     onboarded: watch::Receiver<bool>,
     /// How its updater stands, told as it changes and never as the stream
     /// opens: a Client reads it once from `GET /v1/update`.
@@ -2835,10 +2834,10 @@ fn event_stream(
         remotes,
         mut identity,
     }: ServingEvents,
-    StandingEvents {
+    OnboardingAndUpdates {
         mut onboarded,
         mut updates,
-    }: StandingEvents,
+    }: OnboardingAndUpdates,
     keepalive_interval: Duration,
 ) -> impl futures_util::Stream<Item = std::result::Result<Event, std::convert::Infallible>> {
     // Every connecting client receives the effective-settings snapshot before
@@ -6651,7 +6650,7 @@ mod tests {
                 remotes: remotes.clone(),
                 identity: identity.subscribe(),
             },
-            StandingEvents {
+            OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
             },
@@ -6670,7 +6669,7 @@ mod tests {
                 remotes: remotes.clone(),
                 identity: identity.subscribe(),
             },
-            StandingEvents {
+            OnboardingAndUpdates {
                 onboarded: onboarded.subscribe(),
                 updates: updates.subscribe(),
             },

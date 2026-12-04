@@ -149,9 +149,15 @@ pub(crate) async fn latest(
             "the latest release's redirect names no release: {location}"
         ))
     })?;
-    let version = Version::from_tag(tag).ok_or_else(|| {
-        FetchError::Invalid(format!("the latest release, {tag}, is no stable release"))
-    })?;
+    let Some(version) = Version::from_tag(tag) else {
+        // A pre-release is on no stable track: there is no update to it, rather than a failure.
+        if is_prerelease(tag) {
+            return Ok(Latest::NotNewer);
+        }
+        return Err(FetchError::Invalid(format!(
+            "the latest release, {tag}, is no stable release"
+        )));
+    };
     if version <= running {
         return Ok(Latest::NotNewer);
     }
@@ -159,6 +165,13 @@ pub(crate) async fn latest(
         tag: tag.to_owned(),
         version,
     })
+}
+
+/// Whether `tag` names a pre-release or build of a stable version, as `v1.2.3-rc.1` and `v1.2.3+abc` do.
+fn is_prerelease(tag: &str) -> bool {
+    tag.strip_prefix('v')
+        .and_then(|rest| rest.split_once(['-', '+']))
+        .is_some_and(|(core, rest)| !rest.is_empty() && core.parse::<Version>().is_ok())
 }
 
 /// The tag a redirect to a release's page names: the segment after `/releases/tag/`.
@@ -211,6 +224,7 @@ pub(crate) async fn download(
     tag: &str,
     pinned: &FileRef,
     destination: &Path,
+    idle_timeout: Duration,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), FetchError> {
     let filename = pinned.filename.as_str();
@@ -233,7 +247,15 @@ pub(crate) async fn download(
         let mut received = 0u64;
         progress(0, pinned.size);
         let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let Ok(next) = tokio::time::timeout(idle_timeout, stream.next()).await else {
+                return Err(FetchError::Transient(format!(
+                    "the download of {filename} stalled: nothing arrived for {idle_timeout:?}"
+                )));
+            };
+            let Some(chunk) = next else {
+                break;
+            };
             let chunk = chunk.map_err(|error| {
                 FetchError::Transient(format!("could not download {filename}: {error}"))
             })?;
@@ -316,6 +338,16 @@ mod tests {
             tag_of("https://github.com/jake-tucker/shaman/releases/tag/v1/x"),
             None
         );
+    }
+
+    #[test]
+    fn a_pre_release_tag_is_told_from_one_naming_nothing() {
+        assert!(is_prerelease("v0.6.0-rc.1"));
+        assert!(is_prerelease("v0.6.0+build.7"));
+        assert!(!is_prerelease("v0.6.0"));
+        assert!(!is_prerelease("v0.6.0-"));
+        assert!(!is_prerelease("nightly-2026-12-04"));
+        assert!(!is_prerelease("v0.6-rc.1"));
     }
 
     #[test]

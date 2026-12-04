@@ -1,13 +1,19 @@
 //! The Server's updater (ADR-0099): the one live owner of update activity for its Channel. It checks 30 seconds
-//! after it starts and every 6 hours after, backing off from 15 minutes to 4 hours over a run of failed checks, and
-//! as `updates.mode` says, stages a newer release in the background; it follows a change of that Setting at once.
-//! Its Clients read how it stands on `GET /v1/update` and hear each change on the Server's event stream, and ask it
-//! to check, stage, read release notes, snooze, apply, and claim a rollback's Notice through the routes here.
+//! after it starts and every 6 hours after, backing off from 15 minutes to 4 hours over a run of failed checks or
+//! stages, and as `updates.mode` says, stages a newer release in the background; it follows a change of that Setting
+//! at once. Its Clients read how it stands on `GET /v1/update` and hear each change on the Server's event stream, and
+//! ask it to check, stage, read release notes, snooze, apply, and claim a rollback's Notice through the routes here.
 //!
 //! These routes are server administration, refused to Peers and offered to no Sidekick: an update replaces this
 //! machine's Shaman alone.
+//!
+//! A check or a stage runs as a task of its own, which every request asking for it meanwhile waits on rather than
+//! starting another, and which the Server may stop where it began it of its own accord. Nothing that finishes after
+//! an apply began, or that failed while an update stood staged, displaces either: an update is only ever replaced by
+//! one that has verified.
 
 use std::{
+    future::Future,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -26,6 +32,7 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use shaman_release_manifest::Version;
 use tokio::{
     sync::{Notify, watch},
     task::AbortHandle,
@@ -33,20 +40,21 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{AppState, decode_session_command, is_authenticated, session_error_response};
+use super::{AppState, decode_session_command, is_authenticated};
 use crate::{
     protocol::{
-        SessionErrorCode, SettingsSnapshot, UpdateMode,
+        SettingsSnapshot, UpdateMode,
         update::{
-            ApplyUpdateRequest, ApplyUpdateResponse, ReleaseTrack, RollbackNoticeClaim,
-            RollbackNoticeClaimRequest, SnoozeRequest, UpdateEligibility, UpdateFailurePhase,
-            UpdateSnapshot, UpdateState,
+            ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, ReleaseTrack,
+            RollbackNoticeClaim, RollbackNoticeClaimRequest, SnoozeRequest, UpdateEligibility,
+            UpdateFailurePhase, UpdateRefusal, UpdateRefusalCode, UpdateSnapshot, UpdateState,
         },
     },
     provider::wait_for_shutdown,
     updater::{
         ApplyHandoff, ApplyLauncher, CheckOutcome, DiscoveredRelease, FetchError, InstallTarget,
-        StageFailure, StageProgress, StoredState, Updater, UpdaterAccess,
+        StageFailure, StageProgress, StagedRelease, StoredState, Updater, UpdaterAccess,
+        UpdaterTimings,
     },
 };
 
@@ -67,21 +75,47 @@ pub(crate) struct UpdateContext {
     pub(crate) data_dir: PathBuf,
     pub(crate) state_dir: PathBuf,
     pub(crate) channel: String,
-    pub(crate) release_channel: bool,
     pub(crate) instance_id: Uuid,
 }
 
-/// One run of a check or a stage, a task of its own, which every request asking for it meanwhile waits on rather than
-/// starting another.
-#[derive(Clone)]
-struct Flight {
-    finished: Shared<BoxFuture<'static, ()>>,
-    task: AbortHandle,
+impl UpdateContext {
+    fn release_channel(&self) -> bool {
+        self.channel == shaman_managed_client::channel::Channel::RELEASE
+    }
 }
 
-impl Flight {
-    fn start(work: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
-        let task = tokio::spawn(work);
+/// What a run and whoever stops or joins it say to each other, each read and set with the standing held.
+#[derive(Clone, Default)]
+struct RunFlags {
+    /// Set as the run is stopped, so what it is about to say once stopped is never said.
+    cancelled: Arc<AtomicBool>,
+    /// Set as the run says how it came out, so what asks for another after it begins one rather than joining what
+    /// is left of this one, which is only storing what it found.
+    settled: Arc<AtomicBool>,
+}
+
+impl RunFlags {
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn settle(&self) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One run of a check or a stage: a task of its own, which every request asking for it meanwhile waits on.
+#[derive(Clone)]
+struct Run {
+    finished: Shared<BoxFuture<'static, ()>>,
+    task: AbortHandle,
+    flags: RunFlags,
+}
+
+impl Run {
+    fn start<F: Future<Output = ()> + Send + 'static>(work: impl FnOnce(RunFlags) -> F) -> Self {
+        let flags = RunFlags::default();
+        let task = tokio::spawn(work(flags.clone()));
         let handle = task.abort_handle();
         Self {
             finished: async move {
@@ -90,50 +124,101 @@ impl Flight {
             .boxed()
             .shared(),
             task: handle,
+            flags,
         }
     }
 
-    /// Whether it still runs, whether or not anything waits on it.
+    /// Whether it is still to say how it came out, whether or not anything waits on it.
     fn running(&self) -> bool {
-        !self.task.is_finished()
+        !self.task.is_finished() && !self.flags.settled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.flags.cancelled.store(true, Ordering::SeqCst);
+        self.task.abort();
     }
 }
 
-struct StageFlight {
-    flight: Flight,
+/// A check under way, and whether a Client waits on it, so its failure is one to show.
+struct CheckRun {
+    run: Run,
+    asked: Arc<AtomicBool>,
+}
+
+/// A stage under way, of `version`.
+struct StageRun {
+    run: Run,
+    version: Version,
     /// Begun by the Server of its own accord, rather than by a Client asking.
     background: bool,
 }
 
+/// The check and the stage under way, if any.
 #[derive(Default)]
-struct Flights {
-    check: Option<Flight>,
-    stage: Option<StageFlight>,
+struct RunsUnderWay {
+    check: Option<CheckRun>,
+    stage: Option<StageRun>,
 }
 
-/// What the updater holds in memory beside what it stores.
-struct Memory {
+/// How the updater stands in memory: what it stores, what the last check found, its failures in a row, and the state
+/// its Clients are told.
+struct UpdaterStanding {
     stored: StoredState,
     /// The newer release the last check found, its manifest verified.
     discovered: Option<DiscoveredRelease>,
     /// How many checks in a row failed in a way trying again could mend.
-    failures: u32,
+    check_failures: u32,
+    /// How many stages in a row did.
+    stage_failures: u32,
     state: UpdateState,
+}
+
+impl UpdaterStanding {
+    /// How many failures in a row the next background check backs off for.
+    fn failures(&self) -> u32 {
+        self.check_failures.max(self.stage_failures)
+    }
+
+    /// Whether the state stands whatever a check finds: an apply under way, or a stage.
+    fn held(&self) -> bool {
+        matches!(
+            self.state,
+            UpdateState::Applying { .. }
+                | UpdateState::Downloading { .. }
+                | UpdateState::Verifying { .. }
+        )
+    }
+
+    /// The staged update, where it is of `version`.
+    fn staged_as(&self, version: Version) -> Option<&StagedRelease> {
+        self.stored
+            .staged
+            .as_ref()
+            .filter(|staged| staged.version == version)
+    }
+}
+
+fn ready(staged: &StagedRelease) -> UpdateState {
+    UpdateState::Ready {
+        release: staged.release.clone(),
+        staged_at: staged.staged_at,
+        checks: staged.checks,
+    }
 }
 
 struct Inner {
     /// The updater, `None` where what it keeps could not be opened.
     updater: Option<Updater>,
     install: InstallTarget,
-    current_version: String,
+    current_version: Version,
     snapshot: watch::Sender<UpdateSnapshot>,
-    memory: Mutex<Memory>,
-    flights: Mutex<Flights>,
-    /// Woken once a Client's check has finished, so the next background check is a whole interval after it.
+    standing: Mutex<UpdaterStanding>,
+    runs: Mutex<RunsUnderWay>,
+    /// Woken as a check or a failed stage finishes, so the next background check is timed from then.
     rescheduled: Notify,
     applying: AtomicBool,
-    /// Whether a Client is waiting on the check under way, so its failure is one to show.
-    asked_check: AtomicBool,
+    /// Held while `state.json` is written, so writes land in the order they were asked for.
+    saving: tokio::sync::Mutex<()>,
     settings: watch::Receiver<SettingsSnapshot>,
     context: UpdateContext,
     shutdown: watch::Receiver<bool>,
@@ -148,19 +233,52 @@ pub(crate) struct UpdateService {
 /// Why a Client's request was refused.
 pub(crate) struct Refusal {
     status: StatusCode,
+    code: UpdateRefusalCode,
     message: String,
 }
 
 impl Refusal {
-    fn conflict(message: impl Into<String>) -> Self {
+    fn not_applicable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            code: UpdateRefusalCode::NotApplicable,
+            message: message.into(),
+        }
+    }
+
+    fn apply_in_progress() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: UpdateRefusalCode::ApplyInProgress,
+            message: "an update is already being applied".to_owned(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: UpdateRefusalCode::InvalidRequest,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: UpdateRefusalCode::Internal,
             message: message.into(),
         }
     }
 
     fn into_response(self) -> Response {
-        session_error_response(self.status, SessionErrorCode::InvalidCommand, self.message)
+        (
+            self.status,
+            Json(UpdateRefusal {
+                code: self.code,
+                message: self.message,
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -173,8 +291,8 @@ impl UpdateService {
         settings: watch::Receiver<SettingsSnapshot>,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
-        let current_version = access.running_version().to_string();
-        let updater = Updater::new(access, &context.data_dir, context.release_channel)
+        let current_version = access.running_version();
+        let updater = Updater::new(access, &context.data_dir, context.release_channel())
             .inspect_err(|error| {
                 tracing::error!(
                     "the updater could not open what it keeps, so it checks nothing: {error}"
@@ -198,24 +316,25 @@ impl UpdateService {
                 },
             ),
         };
-        let memory = Memory {
+        let standing = UpdaterStanding {
             stored,
             discovered,
-            failures: 0,
+            check_failures: 0,
+            stage_failures: 0,
             state,
         };
-        let snapshot = watch::channel(snapshot_of(&install, &current_version, &memory)).0;
+        let snapshot = watch::channel(snapshot_of(&install, current_version, &standing)).0;
         Self {
             inner: Arc::new(Inner {
                 updater,
                 install,
                 current_version,
                 snapshot,
-                memory: Mutex::new(memory),
-                flights: Mutex::default(),
+                standing: Mutex::new(standing),
+                runs: Mutex::default(),
                 rescheduled: Notify::new(),
                 applying: AtomicBool::new(false),
-                asked_check: AtomicBool::new(false),
+                saving: tokio::sync::Mutex::new(()),
                 settings,
                 context,
                 shutdown,
@@ -225,8 +344,7 @@ impl UpdateService {
 
     /// Begins the background checks, where this install makes any.
     pub(crate) fn spawn(&self) {
-        let checks = self.inner.updater.as_ref().is_some_and(Updater::checks);
-        if checks {
+        if self.updater().is_some() {
             tokio::spawn(self.clone().run());
         }
     }
@@ -250,48 +368,80 @@ impl UpdateService {
             .filter(|updater| updater.checks())
     }
 
-    /// Changes what is held in memory by `change`, then tells every Client how the updater stands, where that
-    /// changed.
-    fn change<T>(&self, change: impl FnOnce(&mut Memory) -> T) -> T {
-        let mut memory = self.inner.memory.lock().expect("the updater's memory");
-        let answer = change(&mut memory);
-        let snapshot = snapshot_of(&self.inner.install, &self.inner.current_version, &memory);
-        // Told while the memory is still held, so two changes are never told out of order.
+    fn timings(&self) -> Option<UpdaterTimings> {
+        self.updater().map(|updater| *updater.timings())
+    }
+
+    fn standing(&self) -> std::sync::MutexGuard<'_, UpdaterStanding> {
+        self.inner.standing.lock().expect("the updater's standing")
+    }
+
+    fn runs(&self) -> std::sync::MutexGuard<'_, RunsUnderWay> {
+        self.inner.runs.lock().expect("the updates under way")
+    }
+
+    /// Changes how the updater stands by `change`, then tells every Client, where that changed. No I/O is done under
+    /// it: what is stored is written by [`Self::persist`] after.
+    fn change<T>(&self, change: impl FnOnce(&mut UpdaterStanding) -> T) -> T {
+        let mut standing = self.standing();
+        let answer = change(&mut standing);
+        let snapshot = snapshot_of(&self.inner.install, self.inner.current_version, &standing);
+        // Told while the standing is still held, so two changes are never told out of order.
         self.inner.snapshot.send_if_modified(|current| {
             let changed = *current != snapshot;
             *current = snapshot;
             changed
         });
-        drop(memory);
+        drop(standing);
         answer
     }
 
-    /// Stores what the updater keeps, as `memory` holds it.
-    fn store(&self, memory: &Memory) {
-        if let Some(store) = self.updater().and_then(Updater::store)
-            && let Err(error) = store.save(&memory.stored)
-        {
-            tracing::warn!("the updater's state could not be stored: {error}");
+    /// Writes `state.json` as the updater stands now, off the runtime's threads. Writes are taken in turn, each of
+    /// what stands as it is taken, so a later change is never overwritten by an earlier one.
+    async fn persist(&self) {
+        let Some(store) = self.updater().and_then(Updater::store).cloned() else {
+            return;
+        };
+        let _saving = self.inner.saving.lock().await;
+        let stored = self.standing().stored.clone();
+        match tokio::task::spawn_blocking(move || store.save(&stored)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("the updater's state could not be stored: {error}"),
+            Err(error) => tracing::warn!("the updater's state could not be stored: {error}"),
+        }
+    }
+
+    /// Removes every staged release but those of `keep`, off the runtime's threads.
+    async fn sweep(&self, keep: Vec<Version>) {
+        if let Some(store) = self.updater().and_then(Updater::store).cloned() {
+            let _ = tokio::task::spawn_blocking(move || store.sweep(&keep)).await;
         }
     }
 
     /// The background checks: the first `initial_check` after the start, and each after as long as the last ordinary
-    /// check, or the backoff after a run of failed ones, says; a change of `updates.mode` is followed at once.
+    /// check, or the backoff after a run of failed checks or stages, says. A change of `updates.mode` is followed at
+    /// once, a check under way among what it stops.
     async fn run(self) {
-        let Some(updater) = self.updater() else {
+        let Some(timings) = self.timings() else {
             return;
         };
-        let timings = *updater.timings();
         let mut shutdown = self.inner.shutdown.clone();
         let mut settings = self.inner.settings.clone();
         let mut mode = self.mode();
         settings.mark_unchanged();
-        let mut deadline = Instant::now() + timings.initial_check;
+        // `None` while a check runs: its finishing times the next.
+        let mut deadline = Some(Instant::now() + timings.initial_check);
         loop {
+            let due = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = wait_for_shutdown(&mut shutdown) => {
-                    self.cancel_background_stage();
+                    self.cancel_background(true);
                     return;
                 }
                 changed = settings.changed() => {
@@ -303,59 +453,51 @@ impl UpdateService {
                         continue;
                     }
                     let previous = std::mem::replace(&mut mode, next);
-                    if self.follow_mode(previous, next) {
-                        deadline = Instant::now();
-                    }
-                    continue;
+                    deadline = Some(if self.follow_mode(previous, next) {
+                        Instant::now()
+                    } else {
+                        Instant::now() + self.next_wait(&timings)
+                    });
                 }
                 () = self.inner.rescheduled.notified() => {
-                    deadline = Instant::now() + self.next_wait(&timings);
-                    continue;
+                    deadline = Some(Instant::now() + self.next_wait(&timings));
                 }
-                () = tokio::time::sleep_until(deadline) => {}
+                () = due => {
+                    deadline = None;
+                    let started = mode != UpdateMode::Off && self.start_check(false).is_some();
+                    if !started {
+                        deadline = Some(Instant::now() + self.next_wait(&timings));
+                    }
+                }
             }
-            if mode != UpdateMode::Off {
-                self.check(false).await;
-            }
-            deadline = Instant::now() + self.next_wait(&timings);
         }
     }
 
-    fn next_wait(&self, timings: &crate::updater::UpdaterTimings) -> Duration {
-        let failures = self
-            .inner
-            .memory
-            .lock()
-            .expect("the updater's memory")
-            .failures;
-        timings.after_failures(failures)
+    fn next_wait(&self, timings: &UpdaterTimings) -> Duration {
+        timings.after_failures(self.standing().failures())
     }
 
     /// Follows `updates.mode` changing from `previous` to `next`, answering whether to check at once: turned on from
     /// off. Turned to auto from check-only, a release already found is staged; turned from auto, a background
-    /// download stops, keeping an update already staged; turned off, nothing goes on in the background and nothing
-    /// found unasked stands to be shown. Any backoff is forgotten.
+    /// download stops, keeping an update already staged; turned off, no check or stage goes on in the background and
+    /// nothing found unasked stands to be shown. Any backoff is forgotten.
     fn follow_mode(&self, previous: UpdateMode, next: UpdateMode) -> bool {
-        self.change(|memory| memory.failures = 0);
+        self.change(|standing| {
+            standing.check_failures = 0;
+            standing.stage_failures = 0;
+        });
         match (previous, next) {
             (UpdateMode::Off, _) => return true,
             (UpdateMode::CheckOnly, UpdateMode::Auto) => self.stage_in_background(),
             (UpdateMode::Auto, UpdateMode::CheckOnly) => {
-                if self.cancel_background_stage() {
-                    self.change(|memory| {
-                        if let Some(release) = &memory.discovered {
-                            memory.state = UpdateState::Available {
-                                release: release.summary.clone(),
-                                manual_only: release.manual.clone(),
-                            };
-                        }
-                    });
+                if self.cancel_background(false) {
+                    self.show_found();
                 }
             }
             (_, UpdateMode::Off) => {
-                self.cancel_background_stage();
-                self.change(|memory| {
-                    let unasked = match &memory.state {
+                self.cancel_background(true);
+                self.change(|standing| {
+                    let unasked = match &standing.state {
                         UpdateState::Checking
                         | UpdateState::Available { .. }
                         | UpdateState::Downloading { .. }
@@ -367,8 +509,8 @@ impl UpdateService {
                         | UpdateState::Applying { .. } => false,
                     };
                     if unasked {
-                        memory.state = UpdateState::Idle {
-                            last_checked_at: memory.stored.last_checked_at.clone(),
+                        standing.state = UpdateState::Idle {
+                            last_checked_at: standing.stored.last_checked_at,
                         };
                     }
                 });
@@ -378,247 +520,304 @@ impl UpdateService {
         false
     }
 
-    /// Stops a stage the Server began of its own accord, answering whether one was under way.
-    fn cancel_background_stage(&self) -> bool {
-        let mut flights = self.inner.flights.lock().expect("the updater's flights");
-        let running = flights
+    /// After a background stage stops, shows what the last check found: ready where it stands staged, available
+    /// otherwise.
+    fn show_found(&self) {
+        self.change(|standing| {
+            if matches!(standing.state, UpdateState::Applying { .. }) {
+                return;
+            }
+            let Some(release) = &standing.discovered else {
+                return;
+            };
+            standing.state = match standing.staged_as(release.version) {
+                Some(staged) => ready(staged),
+                None => UpdateState::Available {
+                    release: release.summary.clone(),
+                    manual_only: release.manual.clone(),
+                },
+            };
+        });
+    }
+
+    /// Stops the stage the Server began of its own accord, and, where `checks_too`, the check no Client waits on,
+    /// answering whether a stage was stopped. What a stopped stage left is removed, its release notes kept.
+    fn cancel_background(&self, checks_too: bool) -> bool {
+        let mut runs = self.runs();
+        let stage = runs
             .stage
-            .as_ref()
-            .is_some_and(|stage| stage.background && stage.flight.running());
-        if running && let Some(stage) = flights.stage.take() {
-            stage.flight.task.abort();
+            .take_if(|stage| stage.background && stage.run.running());
+        if let Some(stage) = &stage {
+            stage.run.cancel();
         }
-        running
+        if checks_too
+            && let Some(check) = runs
+                .check
+                .take_if(|check| check.run.running() && !check.asked.load(Ordering::SeqCst))
+        {
+            check.run.cancel();
+        }
+        drop(runs);
+        let Some(stage) = stage else {
+            return false;
+        };
+        let staged = self.standing().staged_as(stage.version).is_some();
+        if !staged && let Some(store) = self.updater().and_then(Updater::store).cloned() {
+            tokio::task::spawn_blocking(move || {
+                let _ = store.clear_staged(stage.version);
+            });
+        }
+        true
     }
 
     fn stage_running(&self) -> bool {
-        self.inner
-            .flights
-            .lock()
-            .expect("the updater's flights")
+        self.runs()
             .stage
             .as_ref()
-            .is_some_and(|stage| stage.flight.running())
+            .is_some_and(|stage| stage.run.running())
+    }
+
+    /// Begins a check, or joins the one under way, answering what finishes with it; `None` where none may run: while
+    /// a release is staged, the latest there is, or an update applied. A Client's check, where `asked`, is told as
+    /// one, and forgets any backoff.
+    fn start_check(&self, asked: bool) -> Option<Shared<BoxFuture<'static, ()>>> {
+        if self.updater().is_none()
+            || self.inner.applying.load(Ordering::SeqCst)
+            || self.stage_running()
+        {
+            return None;
+        }
+        if asked {
+            self.change(|standing| {
+                standing.check_failures = 0;
+                standing.stage_failures = 0;
+            });
+        }
+        let mut runs = self.runs();
+        if let Some(check) = runs.check.as_ref().filter(|check| check.run.running()) {
+            if asked {
+                check.asked.store(true, Ordering::SeqCst);
+            }
+            return Some(check.run.finished.clone());
+        }
+        let flag = Arc::new(AtomicBool::new(asked));
+        let service = self.clone();
+        let asking = flag.clone();
+        let run = Run::start(move |flags| service.run_check(asking, flags));
+        let finished = run.finished.clone();
+        runs.check = Some(CheckRun { run, asked: flag });
+        Some(finished)
     }
 
     /// Checks for a newer release, joining a check under way rather than starting another, and staging what it finds
-    /// where `updates.mode` is auto and this install may. Asked for by a Client where `asked`, so its failure is shown
-    /// and the next background check waits a whole interval after it.
+    /// where `updates.mode` is auto and this install may. Asked for by a Client where `asked`, so its failure is shown.
     pub(crate) async fn check(&self, asked: bool) {
-        if self.updater().is_none() || self.inner.applying.load(Ordering::SeqCst) {
-            return;
-        }
-        if asked {
-            self.inner.asked_check.store(true, Ordering::SeqCst);
-            self.change(|memory| memory.failures = 0);
-        }
-        // A release being staged is the latest there is: there is nothing to check meanwhile.
-        if !self.stage_running() {
-            let flight = {
-                let mut flights = self.inner.flights.lock().expect("the updater's flights");
-                match flights.check.as_ref().filter(|flight| flight.running()) {
-                    Some(flight) => flight.clone(),
-                    None => {
-                        let service = self.clone();
-                        let flight = Flight::start(async move { service.run_check().await });
-                        flights.check = Some(flight.clone());
-                        flight
-                    }
-                }
-            };
-            flight.finished.await;
-        }
-        if asked {
-            self.inner.rescheduled.notify_one();
+        if let Some(finished) = self.start_check(asked) {
+            finished.await;
         }
     }
 
-    async fn run_check(self) {
+    async fn run_check(self, asked: Arc<AtomicBool>, flags: RunFlags) {
         let Some(updater) = self.updater() else {
             return;
         };
-        self.change(|memory| {
-            if !matches!(memory.state, UpdateState::Ready { .. }) {
-                memory.state = UpdateState::Checking;
+        self.change(|standing| {
+            if !standing.held() && !matches!(standing.state, UpdateState::Ready { .. }) {
+                standing.state = UpdateState::Checking;
             }
         });
         let outcome = updater.check().await;
-        let asked = self.inner.asked_check.swap(false, Ordering::SeqCst);
         let running = updater.running_version();
         let timings = *updater.timings();
-        let stage = self.change(|memory| {
+        let stage = self.change(|standing| {
+            // Read with the standing held, as a stop is: a check stopped is never told.
+            if flags.cancelled() {
+                return None;
+            }
+            flags.settle();
+            let asked = asked.load(Ordering::SeqCst);
             let now = crate::updater::now();
-            memory.stored.last_checked_at = Some(now.clone());
-            let ready = matches!(memory.state, UpdateState::Ready { .. });
-            let mut stage = false;
+            standing.stored.last_checked_at = Some(now);
             match outcome {
                 Ok(CheckOutcome::UpToDate) => {
-                    memory.failures = 0;
-                    memory.discovered = None;
-                    memory.stored.clear_moot(running, None);
-                    if memory.stored.staged.is_none() || !ready {
-                        memory.state = UpdateState::UpToDate { checked_at: now };
+                    standing.check_failures = 0;
+                    standing.discovered = None;
+                    standing.stored.clear_moot(running, None);
+                    if !standing.held() && standing.stored.staged.is_none() {
+                        standing.state = UpdateState::UpToDate { checked_at: now };
                     }
+                    Some(false)
                 }
                 Ok(CheckOutcome::Available(release)) => {
-                    memory.failures = 0;
-                    memory.stored.clear_moot(running, Some(release.version));
-                    let staged_this = memory
-                        .stored
-                        .staged
-                        .as_ref()
-                        .is_some_and(|staged| staged.version == release.version);
-                    if !staged_this && memory.stored.staged.take().is_some() {
-                        // An older staged release is moot beside a newer one; it is swept as the newer is staged.
-                        if let Some(store) = updater.store() {
-                            store.sweep(None);
-                        }
-                    }
-                    if !(staged_this && ready) {
-                        memory.state = UpdateState::Available {
-                            release: release.summary.clone(),
-                            manual_only: release.manual.clone(),
+                    standing.check_failures = 0;
+                    standing.stored.clear_moot(running, Some(release.version));
+                    if !standing.held() {
+                        standing.state = match standing.staged_as(release.version) {
+                            Some(staged) => ready(staged),
+                            None => UpdateState::Available {
+                                release: release.summary.clone(),
+                                manual_only: release.manual.clone(),
+                            },
                         };
-                        stage = release.manual.is_none()
-                            && self.install_stages()
-                            && memory.stored.failed_version != Some(release.version);
                     }
-                    memory.discovered = Some(*release);
+                    let stage = release.manual.is_none()
+                        && !standing.held()
+                        && standing.staged_as(release.version).is_none()
+                        && standing.stored.failed_version != Some(release.version);
+                    standing.discovered = Some(*release);
+                    Some(stage)
                 }
                 Err(error) => {
                     let (phase, message, wait) = match error {
                         FetchError::Transient(message) => {
-                            memory.failures += 1;
-                            (
-                                UpdateFailurePhase::Check,
-                                message,
-                                timings.after_failures(memory.failures),
-                            )
+                            standing.check_failures += 1;
+                            let wait = timings.after_failures(standing.failures());
+                            (UpdateFailurePhase::Check, message, wait)
                         }
                         FetchError::Invalid(message) => {
-                            memory.failures = 0;
+                            standing.check_failures = 0;
                             (UpdateFailurePhase::Check, message, timings.poll_interval)
                         }
                         FetchError::Refused(message) => {
-                            memory.failures = 0;
+                            standing.check_failures = 0;
                             (UpdateFailurePhase::Verify, message, timings.poll_interval)
                         }
                     };
                     tracing::info!("the check for a Shaman update failed: {message}");
-                    // A staged update stays ready through a check that failed unasked.
-                    if asked || !ready {
-                        memory.state = UpdateState::Failed {
+                    // A staged update stays ready through a check that failed unasked; an apply or stage under way
+                    // stays whatever.
+                    let shown = asked || !matches!(standing.state, UpdateState::Ready { .. });
+                    if !standing.held() && shown {
+                        standing.state = UpdateState::Failed {
                             phase,
                             message,
                             retry_at: Some(crate::updater::from_now(wait)),
-                            release: memory
+                            release: standing
                                 .discovered
                                 .as_ref()
                                 .map(|release| release.summary.clone()),
                             user_initiated: asked,
                         };
                     }
+                    Some(false)
                 }
             }
-            self.store(memory);
-            stage
         });
+        let Some(stage) = stage else {
+            return;
+        };
+        self.persist().await;
         if stage && self.mode() == UpdateMode::Auto {
             self.stage_in_background();
         }
+        self.inner.rescheduled.notify_one();
     }
 
     fn install_stages(&self) -> bool {
         self.inner.install.eligibility.stages()
     }
 
-    /// Stages the release found, in the background, where one stands available to stage and has not failed.
+    /// The release found, where one stands to be staged here and has not failed as no release should.
+    fn stageable(&self) -> Option<DiscoveredRelease> {
+        let standing = self.standing();
+        let release = standing.discovered.as_ref()?;
+        (release.manual.is_none()
+            && self.install_stages()
+            && !standing.held()
+            && standing.stored.failed_version != Some(release.version))
+        .then(|| release.clone())
+    }
+
+    /// Stages the release found, in the background: shown ready at once where it already stands staged, and
+    /// downloaded otherwise.
     fn stage_in_background(&self) {
-        let release = {
-            let memory = self.inner.memory.lock().expect("the updater's memory");
-            match (&memory.state, &memory.discovered) {
-                (
-                    UpdateState::Available {
-                        manual_only: None, ..
-                    },
-                    Some(release),
-                ) if memory.stored.failed_version != Some(release.version) => release.clone(),
-                _ => return,
-            }
-        };
-        if self.install_stages() {
+        if let Some(release) = self.stageable()
+            && !self.ready_if_staged(&release)
+        {
             drop(self.start_stage(release, false));
         }
     }
 
-    /// Stages the release a Client asked for, answering once it is staged or has failed.
+    /// Shows `release` ready where it already stands staged, answering whether it did.
+    fn ready_if_staged(&self, release: &DiscoveredRelease) -> bool {
+        self.change(|standing| {
+            let Some(staged) = standing.staged_as(release.version) else {
+                return false;
+            };
+            if !matches!(standing.state, UpdateState::Applying { .. }) {
+                standing.state = ready(staged);
+            }
+            true
+        })
+    }
+
+    /// Stages the release a Client asked for, answering once it is staged or has failed. One already staged —
+    /// ready, or standing again after an apply that never began — is not staged twice.
     pub(crate) async fn stage(&self) -> Result<(), Refusal> {
         if self.updater().is_none() || !self.install_stages() {
-            return Err(Refusal::conflict("this install does not stage updates"));
+            return Err(Refusal::not_applicable(
+                "this install does not stage updates",
+            ));
         }
         if self.inner.applying.load(Ordering::SeqCst) {
-            return Err(Refusal::conflict("an update is already being applied"));
+            return Err(Refusal::apply_in_progress());
         }
         let release = {
-            let memory = self.inner.memory.lock().expect("the updater's memory");
-            let Some(release) = memory.discovered.clone() else {
-                return Err(Refusal::conflict(
+            let standing = self.standing();
+            let Some(release) = standing.discovered.clone() else {
+                return Err(Refusal::not_applicable(
                     "there is no update to stage; check for one first",
                 ));
             };
             if release.manual.is_some() {
-                return Err(Refusal::conflict("this update must be installed by hand"));
-            }
-            // Already staged — ready, or standing again after an apply that never began — it is not staged twice.
-            let staged = memory
-                .stored
-                .staged
-                .clone()
-                .filter(|staged| staged.version == release.version && staged.shaman.is_file());
-            drop(memory);
-            if let Some(staged) = staged {
-                self.change(|memory| {
-                    memory.state = UpdateState::Ready {
-                        release: staged.release,
-                        staged_at: staged.staged_at,
-                        checks: staged.checks,
-                    };
-                });
-                return Ok(());
+                return Err(Refusal::not_applicable(
+                    "this update must be installed by hand",
+                ));
             }
             release
         };
-        self.start_stage(release, true).await;
+        if !self.ready_if_staged(&release) {
+            self.start_stage(release, true).await;
+        }
         Ok(())
     }
 
     /// Stages `release`, joining a stage under way rather than starting another; one a Client asked for is no longer
-    /// one the Server may stop of its own accord.
+    /// one the Server may stop of its own accord. Its Clients are told it is downloading as it begins.
     fn start_stage(
         &self,
         release: DiscoveredRelease,
         asked: bool,
     ) -> Shared<BoxFuture<'static, ()>> {
-        let mut flights = self.inner.flights.lock().expect("the updater's flights");
-        if let Some(stage) = flights
-            .stage
-            .as_mut()
-            .filter(|stage| stage.flight.running())
-        {
+        let mut runs = self.runs();
+        if let Some(stage) = runs.stage.as_mut().filter(|stage| stage.run.running()) {
             stage.background &= !asked;
-            return stage.flight.finished.clone();
+            return stage.run.finished.clone();
         }
+        let total = self
+            .updater()
+            .and_then(|updater| updater.archive_size(&release))
+            .unwrap_or_default();
+        self.change(|standing| {
+            standing.state = UpdateState::Downloading {
+                release: release.summary.clone(),
+                bytes_downloaded: 0,
+                total_bytes: total,
+            };
+        });
+        let version = release.version;
         let service = self.clone();
-        let flight = Flight::start(async move { service.run_stage(release, asked).await });
-        let finished = flight.finished.clone();
-        flights.stage = Some(StageFlight {
-            flight,
+        let run = Run::start(move |flags| service.run_stage(release, asked, flags));
+        let finished = run.finished.clone();
+        runs.stage = Some(StageRun {
+            run,
+            version,
             background: !asked,
         });
         finished
     }
 
-    async fn run_stage(self, release: DiscoveredRelease, asked: bool) {
+    async fn run_stage(self, release: DiscoveredRelease, asked: bool, flags: RunFlags) {
         let Some(updater) = self.updater() else {
             return;
         };
@@ -626,16 +825,16 @@ impl UpdateService {
         let summary = release.summary.clone();
         let mut told = (std::time::Instant::now(), 0u64);
         let service = self.clone();
+        let stopped = flags.clone();
         let progress = move |progress: StageProgress| {
             let state = match progress {
                 StageProgress::Downloading { received, total } => {
                     // Told to Clients at most every progress interval, and at each further twentieth.
                     let step = (total / 20).max(1);
-                    let first = received == 0;
                     let due = told.0.elapsed() >= timings.progress_interval
                         || received.saturating_sub(told.1) >= step
                         || received == total;
-                    if !first && !due {
+                    if received == 0 || !due {
                         return;
                     }
                     told = (std::time::Instant::now(), received);
@@ -649,122 +848,137 @@ impl UpdateService {
                     release: summary.clone(),
                 },
             };
-            service.change(|memory| memory.state = state);
+            service.change(|standing| {
+                if !stopped.cancelled() {
+                    standing.state = state;
+                }
+            });
         };
         let outcome = updater.stage(&release, progress).await;
-        self.change(|memory| {
-            match outcome {
-                Ok(staged) => {
-                    if let Some(store) = updater.store() {
-                        store.sweep(Some(staged.version));
-                    }
-                    memory.state = UpdateState::Ready {
-                        release: staged.release.clone(),
-                        staged_at: staged.staged_at.clone(),
-                        checks: staged.checks,
-                    };
-                    memory.stored.staged = Some(staged);
+        let staged = self.change(|standing| match outcome {
+            Ok(staged) => {
+                flags.settle();
+                standing.stage_failures = 0;
+                standing.state = ready(&staged);
+                // Only now, verified, does it replace what was staged before.
+                standing.stored.staged = Some(staged);
+                // What the last check found is kept too, its release notes with it.
+                let mut keep = vec![release.version];
+                keep.extend(standing.discovered.as_ref().map(|found| found.version));
+                Some(Ok(keep))
+            }
+            Err(StageFailure {
+                phase,
+                message,
+                transient,
+            }) => {
+                if flags.cancelled() {
+                    return None;
                 }
-                Err(StageFailure {
-                    phase,
-                    message,
-                    transient,
-                }) => {
-                    tracing::info!("staging Shaman {} failed: {message}", release.version);
-                    let retry_at = if transient {
-                        memory.failures += 1;
-                        Some(crate::updater::from_now(
-                            timings.after_failures(memory.failures),
-                        ))
-                    } else {
-                        // Refused as no release should be: never tried again of the Server's own accord.
-                        memory.stored.failed_version = Some(release.version);
-                        memory.stored.failed_reason = Some(message.clone());
-                        None
-                    };
-                    memory.state = UpdateState::Failed {
+                flags.settle();
+                tracing::info!("staging Shaman {} failed: {message}", release.version);
+                let retry_at = if transient {
+                    standing.stage_failures += 1;
+                    Some(crate::updater::from_now(
+                        timings.after_failures(standing.failures()),
+                    ))
+                } else {
+                    // Refused as no release should be: never tried again of the Server's own accord.
+                    standing.stored.failed_version = Some(release.version);
+                    standing.stored.failed_reason = Some(message.clone());
+                    None
+                };
+                // A failure the Server met unasked leaves an update staged before standing ready.
+                standing.state = match (&standing.stored.staged, asked) {
+                    (Some(staged), false) => ready(staged),
+                    _ => UpdateState::Failed {
                         phase,
                         message,
                         retry_at,
                         release: Some(release.summary.clone()),
                         user_initiated: asked,
-                    };
+                    },
+                };
+                Some(Err(transient))
+            }
+        });
+        match staged {
+            None => {}
+            Some(Ok(keep)) => {
+                self.persist().await;
+                self.sweep(keep).await;
+            }
+            Some(Err(transient)) => {
+                self.persist().await;
+                if transient {
+                    // The next check, which stages it again, comes after the backoff.
+                    self.inner.rescheduled.notify_one();
                 }
             }
-            self.store(memory);
-        });
+        }
     }
 
     /// The notes of the releases an update found moves through.
-    pub(crate) async fn release_notes(
-        &self,
-    ) -> Result<crate::protocol::update::ReleaseNotesResponse, Refusal> {
+    pub(crate) async fn release_notes(&self) -> Result<ReleaseNotesResponse, Refusal> {
         let Some(updater) = self.updater() else {
-            return Err(Refusal::conflict("this install checks for no update"));
+            return Err(Refusal::not_applicable("this install checks for no update"));
         };
-        let release = self
-            .inner
-            .memory
-            .lock()
-            .expect("the updater's memory")
-            .discovered
-            .clone()
-            .ok_or_else(|| Refusal::conflict("there is no update to read the notes of"))?;
+        let release =
+            self.standing().discovered.clone().ok_or_else(|| {
+                Refusal::not_applicable("there is no update to read the notes of")
+            })?;
         updater
             .release_notes(&release)
             .await
             .map_err(|error| Refusal {
                 status: StatusCode::BAD_GATEWAY,
+                code: UpdateRefusalCode::ReleaseUnreadable,
                 message: format!("the release notes could not be read: {error}"),
             })
     }
 
     /// Puts off the passive notice of the release `version`.
-    pub(crate) fn snooze(&self, version: &str) -> Result<(), Refusal> {
-        let version: shaman_release_manifest::Version =
-            version.parse().map_err(|error| Refusal {
-                status: StatusCode::BAD_REQUEST,
-                message: format!("{error}"),
-            })?;
-        if version <= self.running_version() {
-            return Err(Refusal {
-                status: StatusCode::BAD_REQUEST,
-                message: format!("Shaman {version} is no newer than the version running"),
-            });
-        }
-        self.change(|memory| {
-            memory.stored.snoozed_version = Some(version);
-            self.store(memory);
-        });
-        Ok(())
-    }
-
-    fn running_version(&self) -> shaman_release_manifest::Version {
-        self.inner
-            .current_version
+    pub(crate) async fn snooze(&self, version: &str) -> Result<(), Refusal> {
+        let version: Version = version
             .parse()
-            .expect("the running version is a version")
+            .map_err(|error| Refusal::invalid(format!("{error}")))?;
+        if version <= self.inner.current_version {
+            return Err(Refusal::invalid(format!(
+                "Shaman {version} is no newer than the version running"
+            )));
+        }
+        self.change(|standing| standing.stored.snoozed_version = Some(version));
+        self.persist().await;
+        Ok(())
     }
 
     /// Hands the staged update to the apply helper: spawned here, or by the Client asking where `caller_spawn`, from
     /// the handoff written for it. Refused while one is already being applied, and where none is staged and ready.
-    pub(crate) fn apply(
+    ///
+    /// A helper the Client spawns is watched for `apply_watchdog`: one that has not stopped the Server by then never
+    /// began. One spawned here is watched as it runs, however long it takes to make ready before it stops the
+    /// Server, and the apply fails only should it exit without having stopped it.
+    pub(crate) async fn apply(
         &self,
         request: ApplyUpdateRequest,
     ) -> Result<ApplyUpdateResponse, Refusal> {
         if self.inner.applying.load(Ordering::SeqCst) {
-            return Err(Refusal::conflict("an update is already being applied"));
+            return Err(Refusal::apply_in_progress());
         }
         let Some(updater) = self.updater() else {
-            return Err(Refusal::conflict("this install applies no update"));
+            return Err(Refusal::not_applicable("this install applies no update"));
         };
         let staged = {
-            let memory = self.inner.memory.lock().expect("the updater's memory");
-            match (&memory.state, &memory.stored.staged) {
+            let standing = self.standing();
+            match (&standing.state, &standing.stored.staged) {
                 (UpdateState::Ready { .. }, Some(staged)) if self.install_stages() => {
                     staged.clone()
                 }
-                _ => return Err(Refusal::conflict("no update is staged and ready to apply")),
+                _ => {
+                    return Err(Refusal::not_applicable(
+                        "no update is staged and ready to apply",
+                    ));
+                }
             }
         };
         if self
@@ -773,23 +987,15 @@ impl UpdateService {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return Err(Refusal::conflict("an update is already being applied"));
+            return Err(Refusal::apply_in_progress());
         }
-        let failed = |service: &Self, message: String| {
-            service.inner.applying.store(false, Ordering::SeqCst);
-            Refusal {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                message,
-            }
+        let refuse = |message: String| {
+            self.inner.applying.store(false, Ordering::SeqCst);
+            Refusal::internal(message)
         };
         let helper = match crate::updater::helper_exe() {
             Ok(helper) => helper,
-            Err(error) => {
-                return Err(failed(
-                    self,
-                    format!("Shaman could not name itself: {error}"),
-                ));
-            }
+            Err(error) => return Err(refuse(format!("Shaman could not name itself: {error}"))),
         };
         let context = &self.inner.context;
         let handoff = ApplyHandoff {
@@ -806,62 +1012,81 @@ impl UpdateService {
             gui_env: request.gui_env,
             caller_spawn: request.caller_spawn,
         };
-        let path = match updater.store().map(|store| store.write_handoff(&handoff)) {
-            Some(Ok(path)) => path,
-            Some(Err(error)) => {
-                return Err(failed(
-                    self,
-                    format!("the update's handoff could not be written: {error}"),
-                ));
+        let Some(store) = updater.store().cloned() else {
+            return Err(refuse("this install applies no update".to_owned()));
+        };
+        let written = tokio::task::spawn_blocking(move || store.write_handoff(&handoff))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|written| written);
+        let path = match written {
+            Ok(path) => path,
+            Err(error) => {
+                return Err(refuse(format!(
+                    "the update's handoff could not be written: {error}"
+                )));
             }
-            None => return Err(failed(self, "this install applies no update".to_owned())),
         };
         let target_version = staged.version.to_string();
-        self.change(|memory| {
-            memory.state = UpdateState::Applying {
+        self.change(|standing| {
+            standing.state = UpdateState::Applying {
                 target_version: target_version.clone(),
             };
         });
-        let response = if request.caller_spawn {
-            ApplyUpdateResponse {
+        if request.caller_spawn {
+            let within = updater.timings().apply_watchdog;
+            self.watch_apply(
+                async move { tokio::time::sleep(within).await }.boxed(),
+                "the update did not begin: the helper never stopped the server",
+                staged,
+            );
+            return Ok(ApplyUpdateResponse {
                 target_version,
                 handoff_path: Some(path),
                 helper_exe: Some(helper),
+            });
+        }
+        let launched = match &updater.access().launcher {
+            ApplyLauncher::Detached => crate::updater::spawn_apply_helper(&helper, &path),
+            ApplyLauncher::Posed(launch) => launch(&helper, &path),
+        };
+        match launched {
+            Ok(exited) => {
+                self.watch_apply(
+                    exited,
+                    "the update did not complete: its helper exited without stopping the server",
+                    staged,
+                );
+                Ok(ApplyUpdateResponse {
+                    target_version,
+                    handoff_path: None,
+                    helper_exe: None,
+                })
             }
-        } else {
-            let launched = match &updater.access().launcher {
-                ApplyLauncher::Detached => crate::updater::spawn_apply_helper(&helper, &path),
-                ApplyLauncher::Posed(launch) => launch(&helper, &path),
-            };
-            if let Err(error) = launched {
+            Err(error) => {
                 let message = format!("the update could not be started: {error}");
                 self.fail_apply(message.clone(), &staged);
-                return Err(failed(self, message));
+                Err(refuse(message))
             }
-            ApplyUpdateResponse {
-                target_version,
-                handoff_path: None,
-                helper_exe: None,
-            }
-        };
-        self.watch_apply(updater.timings().apply_watchdog, staged);
-        Ok(response)
+        }
     }
 
-    /// Holds the apply to stopping this Server within `within`: one that has not is held to have failed, and the
-    /// staged update stands to be applied again.
-    fn watch_apply(&self, within: Duration, staged: crate::updater::StagedRelease) {
+    /// Fails the apply, saying `message`, once `given_up` resolves while this Server still runs; the staged update
+    /// stands to be applied again.
+    fn watch_apply(
+        &self,
+        given_up: impl Future<Output = ()> + Send + 'static,
+        message: &'static str,
+        staged: StagedRelease,
+    ) {
         let service = self.clone();
         let mut shutdown = self.inner.shutdown.clone();
         tokio::spawn(async move {
             tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => {}
-                () = tokio::time::sleep(within) => {
+                () = given_up => {
                     if service.inner.applying.load(Ordering::SeqCst) {
-                        service.fail_apply(
-                            "the update did not begin: the helper never stopped the server".to_owned(),
-                            &staged,
-                        );
+                        service.fail_apply(message.to_owned(), &staged);
                         service.inner.applying.store(false, Ordering::SeqCst);
                     }
                 }
@@ -869,10 +1094,10 @@ impl UpdateService {
         });
     }
 
-    fn fail_apply(&self, message: String, staged: &crate::updater::StagedRelease) {
+    fn fail_apply(&self, message: String, staged: &StagedRelease) {
         tracing::warn!("applying Shaman {} failed: {message}", staged.version);
-        self.change(|memory| {
-            memory.state = UpdateState::Failed {
+        self.change(|standing| {
+            standing.state = UpdateState::Failed {
                 phase: UpdateFailurePhase::Apply,
                 message,
                 retry_at: None,
@@ -884,32 +1109,36 @@ impl UpdateService {
 
     /// Gives the Client run `claimant` the Notice of the rollback `notice`, where it is the one pending and no Client
     /// has been given it, answering whether it gave it; the Client given it, claiming again, is told it was.
-    pub(crate) fn claim_rollback_notice(&self, notice: Uuid, claimant: Uuid) -> bool {
-        self.change(|memory| {
-            if let Some(given) = memory.stored.given_rollback_notice
+    pub(crate) async fn claim_rollback_notice(&self, notice: Uuid, claimant: Uuid) -> bool {
+        let (claimed, changed) = self.change(|standing| {
+            if let Some(given) = standing.stored.given_rollback_notice
                 && given.notice == notice
             {
-                return given.claimant == claimant;
+                return (given.claimant == claimant, false);
             }
-            if memory
+            if standing
                 .stored
                 .pending_rollback_notice
                 .as_ref()
                 .is_none_or(|pending| pending.id != notice)
             {
-                return false;
+                return (false, false);
             }
-            memory.stored.pending_rollback_notice = None;
-            memory.stored.given_rollback_notice =
+            standing.stored.pending_rollback_notice = None;
+            standing.stored.given_rollback_notice =
                 Some(crate::updater::GivenNotice { notice, claimant });
-            self.store(memory);
-            true
-        })
+            (true, true)
+        });
+        if changed {
+            self.persist().await;
+        }
+        claimed
     }
 }
 
 /// What the updater opens with: what it stored, swept of what a newer running build made moot and of every staged
-/// release but the one it records, and that one restored where it still verifies.
+/// release but the one it records, and that one restored where it still verifies. Read once as the Server starts,
+/// before it serves anything.
 fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, UpdateState) {
     let Some(store) = updater.store() else {
         return (
@@ -927,25 +1156,19 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
         .clone()
         .and_then(|staged| updater.restore(&staged).map(|release| (staged, release)));
     let (discovered, state) = match restored {
-        Some((staged, release)) => (
-            Some(release),
-            UpdateState::Ready {
-                release: staged.release,
-                staged_at: staged.staged_at,
-                checks: staged.checks,
-            },
-        ),
+        Some((staged, release)) => (Some(release), ready(&staged)),
         None => {
             changed |= stored.staged.take().is_some();
             (
                 None,
                 UpdateState::Idle {
-                    last_checked_at: stored.last_checked_at.clone(),
+                    last_checked_at: stored.last_checked_at,
                 },
             )
         }
     };
-    store.sweep(stored.staged.as_ref().map(|staged| staged.version));
+    let keep: Vec<Version> = stored.staged.iter().map(|staged| staged.version).collect();
+    store.sweep(&keep);
     if changed && let Err(error) = store.save(&stored) {
         tracing::warn!("the updater's state could not be stored: {error}");
     }
@@ -961,11 +1184,12 @@ pub(super) fn dev_build_snapshot() -> UpdateSnapshot {
             path: PathBuf::new(),
             eligibility: UpdateEligibility::DevBuild,
         },
-        "0.0.0",
-        &Memory {
+        Version::new(0, 0, 0),
+        &UpdaterStanding {
             stored: StoredState::default(),
             discovered: None,
-            failures: 0,
+            check_failures: 0,
+            stage_failures: 0,
             state: UpdateState::Idle {
                 last_checked_at: None,
             },
@@ -973,19 +1197,23 @@ pub(super) fn dev_build_snapshot() -> UpdateSnapshot {
     )
 }
 
-fn snapshot_of(install: &InstallTarget, current_version: &str, memory: &Memory) -> UpdateSnapshot {
+fn snapshot_of(
+    install: &InstallTarget,
+    current_version: Version,
+    standing: &UpdaterStanding,
+) -> UpdateSnapshot {
     UpdateSnapshot {
-        current_version: current_version.to_owned(),
+        current_version: current_version.to_string(),
         track: ReleaseTrack::Stable,
         install_kind: install.kind,
         install_path: install.path.clone(),
         eligibility: install.eligibility.clone(),
-        snoozed_version: memory
+        snoozed_version: standing
             .stored
             .snoozed_version
             .map(|version| version.to_string()),
-        state: memory.state.clone(),
-        rollback_notice: memory.stored.pending_rollback_notice.clone(),
+        state: standing.state.clone(),
+        rollback_notice: standing.stored.pending_rollback_notice.clone(),
     }
 }
 
@@ -1030,7 +1258,7 @@ async fn snooze_update(State(state): State<AppState>, request: Request) -> Respo
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.updates.snooze(&request.version) {
+    match state.updates.snooze(&request.version).await {
         Ok(()) => Json(state.updates.snapshot()).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -1042,7 +1270,7 @@ async fn apply_update(State(state): State<AppState>, request: Request) -> Respon
             Ok(request) => request,
             Err(response) => return response,
         };
-    match state.updates.apply(request) {
+    match state.updates.apply(request).await {
         Ok(response) => Json(response).into_response(),
         Err(refusal) => refusal.into_response(),
     }
@@ -1061,6 +1289,7 @@ async fn claim_rollback_notice(State(state): State<AppState>, request: Request) 
     };
     let claimed = state
         .updates
-        .claim_rollback_notice(claim.notice, claim.claimant);
+        .claim_rollback_notice(claim.notice, claim.claimant)
+        .await;
     Json(RollbackNoticeClaim { claimed }).into_response()
 }

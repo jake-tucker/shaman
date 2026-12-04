@@ -23,9 +23,9 @@ use shaman_release_manifest::{
 #[cfg(shaman_updater_test_override)]
 pub use access::TEST_CONFIG_VARIABLE;
 pub use access::{
-    ApplyLauncher, CodeRequirements, InstallSource, InstallTarget, LaunchHelper, PayloadChecks,
-    ReleaseSource, SmokeCheck, TARGET_TRIPLE, UpdaterAccess, UpdaterTimings, reported_version,
-    this_version,
+    ApplyLauncher, CodeRequirements, HelperExit, InstallSource, InstallTarget, LaunchHelper,
+    PayloadChecks, ReleaseSource, SmokeCheck, TARGET_TRIPLE, UpdaterAccess, UpdaterTimings,
+    reported_version, this_version,
 };
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
@@ -34,6 +34,7 @@ pub use store::ApplyHandoff;
 pub(crate) use store::{GivenNotice, StagedRelease, StoredState, UpdateStore};
 pub use unpack::smoke_check;
 
+use crate::protocol::SessionTimestamp;
 use crate::protocol::update::{
     InstallKind, ManualGuidance, ReleaseNoteEntry, ReleaseNotesResponse, ReleaseSummary,
     UpdateEligibility, UpdateFailurePhase, VerificationSummary,
@@ -215,7 +216,7 @@ impl Updater {
         let unparsed = |release_url: String| ReleaseSummary {
             version: version.to_string(),
             tag: tag.to_owned(),
-            published_at: String::new(),
+            published_at: None,
             release_url,
         };
         let page = shaman_release_manifest::release_url(tag);
@@ -249,7 +250,7 @@ impl Updater {
         let summary = ReleaseSummary {
             version: manifest.version.to_string(),
             tag: manifest.tag.clone(),
-            published_at: manifest.published_at.clone(),
+            published_at: timestamp_of(&manifest.published_at),
             release_url: manifest.release_url.clone(),
         };
         let manual = match shaman_release_manifest::ensure_installable_over(&manifest, running) {
@@ -281,6 +282,7 @@ impl Updater {
                 .is_none()
         {
             release.manual = Some(install::target_missing(
+                self.install.kind,
                 &release.summary.version,
                 &self.access.target_triple,
                 &release.summary.release_url,
@@ -339,10 +341,22 @@ impl Updater {
             .expect("a release with no archive for this install is installed by hand");
         let disk =
             |error: std::io::Error| failure(UpdateFailurePhase::Stage, error.to_string(), true);
-        let directory = store.staged_dir(release.version, true).map_err(disk)?;
+        let version = release.version;
+        let directory = {
+            let store = store.clone();
+            tokio::task::spawn_blocking(move || store.staged_dir(version, true))
+                .await
+                .map_err(std::io::Error::other)
+                .and_then(|made| made)
+                .map_err(disk)?
+        };
         let outcome = async {
-            std::fs::write(directory.join(MANIFEST_FILE), &verified.bytes).map_err(disk)?;
-            std::fs::write(directory.join(SIGNATURES_FILE), &verified.signatures).map_err(disk)?;
+            tokio::fs::write(directory.join(MANIFEST_FILE), &verified.bytes)
+                .await
+                .map_err(disk)?;
+            tokio::fs::write(directory.join(SIGNATURES_FILE), &verified.signatures)
+                .await
+                .map_err(disk)?;
             let archive = directory.join(artifact.file.filename.as_str());
             fetch::download(
                 http,
@@ -350,6 +364,7 @@ impl Updater {
                 &release.summary.tag,
                 &artifact.file,
                 &archive,
+                self.access.timings.download_idle_timeout,
                 |received, total| progress(StageProgress::Downloading { received, total }),
             )
             .await
@@ -399,9 +414,18 @@ impl Updater {
         }
         .await;
         if outcome.is_err() {
-            let _ = std::fs::remove_dir_all(&directory);
+            // What failed is removed; the release notes read of it are kept.
+            let store = store.clone();
+            let _ = tokio::task::spawn_blocking(move || store.clear_staged(version)).await;
         }
         outcome
+    }
+
+    /// The size of the archive this install would download of `release`, where it would download one.
+    pub(crate) fn archive_size(&self, release: &DiscoveredRelease) -> Option<u64> {
+        release
+            .artifact(self.install.kind, &self.access.target_triple)
+            .map(|artifact| artifact.file.size)
     }
 
     /// Holds `payload` to the release's code signature where this build checks one, answering whether it did.
@@ -455,7 +479,8 @@ impl Updater {
         };
         let pinned = &verified.manifest.release_notes;
         let cache = store.notes_cache(release.version);
-        let cached = std::fs::read(&cache)
+        let cached = tokio::fs::read(&cache)
+            .await
             .ok()
             .filter(|bytes| pinned.check_bytes(bytes).is_ok());
         let bytes = match cached {
@@ -468,10 +493,15 @@ impl Updater {
                 pinned.check_bytes(&bytes).map_err(|mismatch| {
                     FetchError::Refused(format!("{RELEASE_NOTES_FILE} {mismatch}"))
                 })?;
-                if let Some(directory) = cache.parent()
-                    && directory.is_dir()
+                // Kept where the release is staged, made for them where it is not, so a check-only or manual install
+                // reads them once.
+                let (store, version) = (store.clone(), release.version);
+                let made =
+                    tokio::task::spawn_blocking(move || store.staged_dir(version, false)).await;
+                if matches!(made, Ok(Ok(_)))
+                    && let Err(error) = tokio::fs::write(&cache, &bytes).await
                 {
-                    let _ = std::fs::write(&cache, &bytes);
+                    tracing::debug!("the release notes could not be kept: {error}");
                 }
                 bytes
             }
@@ -509,7 +539,7 @@ fn filtered_notes(
             .map(|entry| ReleaseNoteEntry {
                 version: entry.version.to_string(),
                 tag: entry.tag.clone(),
-                published_at: entry.published_at.clone(),
+                published_at: timestamp_of(&entry.published_at),
                 markdown: entry.markdown.clone(),
             })
             .collect(),
@@ -519,23 +549,29 @@ fn filtered_notes(
     }
 }
 
-/// Now, as the updater records times: RFC 3339 in UTC.
-pub(crate) fn now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .expect("now formats")
+/// Now, as the updater records times.
+pub(crate) fn now() -> SessionTimestamp {
+    SessionTimestamp::now()
 }
 
 /// `moment` from now, as the updater records times.
-pub(crate) fn from_now(moment: std::time::Duration) -> String {
-    (time::OffsetDateTime::now_utc() + moment)
-        .format(&time::format_description::well_known::Rfc3339)
-        .expect("a moment formats")
+pub(crate) fn from_now(moment: std::time::Duration) -> SessionTimestamp {
+    let millis = u64::try_from(moment.as_millis()).unwrap_or(u64::MAX);
+    SessionTimestamp(now().0.saturating_add(millis))
+}
+
+/// The moment a release document's UTC ISO 8601 `text` names, where it names one.
+fn timestamp_of(text: &str) -> Option<SessionTimestamp> {
+    let moment =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    u64::try_from(moment.unix_timestamp_nanos() / 1_000_000)
+        .ok()
+        .map(SessionTimestamp)
 }
 
 /// Spawns `exe __apply-update --handoff <handoff>`, detached from the Server so it outlives it, with no console on
-/// Windows and none of the Server's standard streams.
-pub(crate) fn spawn_apply_helper(exe: &Path, handoff: &Path) -> std::io::Result<()> {
+/// Windows and none of the Server's standard streams, answering what resolves once it exits.
+pub(crate) fn spawn_apply_helper(exe: &Path, handoff: &Path) -> std::io::Result<HelperExit> {
     let mut command = std::process::Command::new(exe);
     command
         .arg("__apply-update")
@@ -556,7 +592,10 @@ pub(crate) fn spawn_apply_helper(exe: &Path, handoff: &Path) -> std::io::Result<
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
-    command.spawn().map(drop)
+    let mut child = command.spawn()?;
+    Ok(Box::pin(async move {
+        let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+    }))
 }
 
 /// This executable's install as it is classified, as a build that follows no release.
@@ -597,7 +636,7 @@ mod tests {
             summary: ReleaseSummary {
                 version: version.to_owned(),
                 tag: format!("v{version}"),
-                published_at: String::new(),
+                published_at: None,
                 release_url: format!("https://example.invalid/v{version}"),
             },
             verified: None,
@@ -620,6 +659,15 @@ mod tests {
             .collect();
         assert_eq!(versions, ["0.5.3", "0.5.2", "0.5.1"]);
         assert!(!filtered.truncated);
+    }
+
+    #[test]
+    fn a_documents_moment_is_read_as_milliseconds_since_the_epoch() {
+        assert_eq!(
+            timestamp_of("1970-01-01T00:00:01Z"),
+            Some(SessionTimestamp(1000))
+        );
+        assert_eq!(timestamp_of("not a moment"), None);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::protocol::{
 
 use crate::protocol::update::{
     ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, RollbackNoticeClaim,
-    RollbackNoticeClaimRequest, SnoozeRequest, UpdateSnapshot,
+    RollbackNoticeClaimRequest, SnoozeRequest, UpdateRefusal, UpdateSnapshot,
 };
 
 use shaman_client::{
@@ -548,43 +548,71 @@ impl Administration {
     /// there is one.
     /// How the Server's updater stands.
     pub async fn update(&self) -> Result<UpdateSnapshot> {
-        self.get(&["update"], "Update standing").await
+        self.ask_updater(
+            reqwest::Method::GET,
+            &["update"],
+            None::<&()>,
+            "Update standing",
+        )
+        .await
     }
 
     /// Has the Server check for a newer release now, whatever `updates.mode` says, answering once the check is done.
     pub async fn check_for_update(&self) -> Result<UpdateSnapshot> {
-        self.post_without_body(&["update", "check"], "Update check command")
-            .await
+        self.ask_updater(
+            reqwest::Method::POST,
+            &["update", "check"],
+            None::<&()>,
+            "Update check",
+        )
+        .await
     }
 
     /// Has the Server download, verify and stage the release it found, answering once it is staged or has failed.
     pub async fn stage_update(&self) -> Result<UpdateSnapshot> {
-        self.post_without_body(&["update", "stage"], "Update staging command")
-            .await
+        self.ask_updater(
+            reqwest::Method::POST,
+            &["update", "stage"],
+            None::<&()>,
+            "Update staging",
+        )
+        .await
     }
 
     /// The notes of the releases between the running one and the one found.
     pub async fn update_release_notes(&self) -> Result<ReleaseNotesResponse> {
-        self.get(&["update", "release-notes"], "Release notes")
-            .await
+        self.ask_updater(
+            reqwest::Method::GET,
+            &["update", "release-notes"],
+            None::<&()>,
+            "Release notes",
+        )
+        .await
     }
 
     /// Puts off the passive notice of the release `version`.
     pub async fn snooze_update(&self, version: impl Into<String>) -> Result<UpdateSnapshot> {
-        self.post(
+        let request = SnoozeRequest {
+            version: version.into(),
+        };
+        self.ask_updater(
+            reqwest::Method::POST,
             &["update", "snooze"],
-            &SnoozeRequest {
-                version: version.into(),
-            },
-            "Update snooze command",
+            Some(&request),
+            "Update snooze",
         )
         .await
     }
 
     /// Has the Server apply the staged update.
     pub async fn apply_update(&self, request: ApplyUpdateRequest) -> Result<ApplyUpdateResponse> {
-        self.post(&["update", "apply"], &request, "Update apply command")
-            .await
+        self.ask_updater(
+            reqwest::Method::POST,
+            &["update", "apply"],
+            Some(&request),
+            "Update apply",
+        )
+        .await
     }
 
     /// Claims the Notice of the rollback `notice` as the Client run `claimant`, answering whether this Client was
@@ -595,13 +623,39 @@ impl Administration {
         claimant: uuid::Uuid,
     ) -> Result<bool> {
         let claim: RollbackNoticeClaim = self
-            .post(
+            .ask_updater(
+                reqwest::Method::POST,
                 &["update", "rollback-notice", "claim"],
-                &RollbackNoticeClaimRequest { notice, claimant },
-                "Rollback Notice claim command",
+                Some(&RollbackNoticeClaimRequest { notice, claimant }),
+                "Rollback Notice claim",
             )
             .await?;
         Ok(claim.claimed)
+    }
+
+    /// Asks the updater `method` `segments`, with `body` where there is one. A refusal is answered as the
+    /// [`UpdateRefusal`] it is, so a caller can tell an apply already under way from any other refusal.
+    async fn ask_updater<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        body: Option<&(impl Serialize + ?Sized)>,
+        operation: &str,
+    ) -> Result<T> {
+        use http_body_util::BodyExt;
+        let response = self
+            .send(method, segments, body)
+            .await
+            .with_context(|| format!("send {operation}"))?;
+        if response.status().is_success() {
+            return decode_api_response(response, operation).await;
+        }
+        let status = response.status();
+        let body = response.into_body().collect().await.ok();
+        match body.and_then(|body| serde_json::from_slice::<UpdateRefusal>(&body.to_bytes()).ok()) {
+            Some(refusal) => Err(anyhow!(refusal)),
+            None => bail!("{operation} failed with HTTP {status}"),
+        }
     }
 
     async fn send(

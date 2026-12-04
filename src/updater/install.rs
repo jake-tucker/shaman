@@ -40,7 +40,8 @@ impl Platform {
         self != Self::Linux
     }
 
-    fn exe(self, name: &str) -> String {
+    /// The file name of the executable `name` on this platform.
+    pub(crate) fn exe(self, name: &str) -> String {
         match self {
             Self::Windows => format!("{name}.exe"),
             Self::MacOs | Self::Linux => name.to_owned(),
@@ -268,7 +269,15 @@ fn external_manager(
             }
         })
         .collect();
-    let has = |name: &str| names.iter().any(|part| part == name);
+    // Names are compared as this platform's disks compare them, so the needle is cased as the names were.
+    let has = |name: &str| {
+        let name = if ignore_case {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        };
+        names.contains(&name)
+    };
     let has_run = |run: &[&str]| names.windows(run.len()).any(|window| window == run);
     let under = |root: &str| within_temporary(target, Path::new(root), ignore_case);
     if let Some(cargo_bin) = facts.cargo_bin()
@@ -424,12 +433,21 @@ pub(crate) fn updater_too_old(
     }
 }
 
-/// What a reader is told of the release `target` that carries no build of this install for `triple`.
-pub(crate) fn target_missing(target: &str, triple: &str, release_url: &str) -> ManualGuidance {
+/// What a reader is told of the release `target` that carries no build of this install, of `kind`, for `triple`.
+pub(crate) fn target_missing(
+    kind: InstallKind,
+    target: &str,
+    triple: &str,
+    release_url: &str,
+) -> ManualGuidance {
+    let build = match kind {
+        InstallKind::Desktop => "a desktop build",
+        InstallKind::Bare => "a build",
+    };
     ManualGuidance {
         reason: ManualReason::TargetMissing,
         message: format!(
-            "Shaman {target} does not include a desktop build for {triple} yet. Check {release_url}."
+            "Shaman {target} does not include {build} for {triple} yet. Check {release_url}."
         ),
         suggested_command: None,
         release_url: Some(release_url.to_owned()),
@@ -670,6 +688,23 @@ mod tests {
         );
         assert_eq!(
             posed(
+                "/usr/local/Cellar/shaman/0.5.3/bin/shaman",
+                Platform::MacOs,
+                &facts
+            ),
+            managed(ExternalManager::Homebrew),
+            "Homebrew on an Intel Mac keeps its Cellar beneath /usr/local"
+        );
+        assert_eq!(
+            posed(
+                "/home/linuxbrew/.linuxbrew/Cellar/shaman/0.5.3/bin/shaman",
+                Platform::Linux,
+                &facts
+            ),
+            managed(ExternalManager::Homebrew)
+        );
+        assert_eq!(
+            posed(
                 "/nix/store/abc-shaman-0.5.3/bin/shaman",
                 Platform::Linux,
                 &facts
@@ -764,9 +799,26 @@ mod tests {
                 .as_deref(),
             Some(INSTALL_PS1)
         );
-        let missing = target_missing("0.9.0", "aarch64-apple-darwin", url);
+        let missing = target_missing(InstallKind::Desktop, "0.9.0", "aarch64-apple-darwin", url);
         assert_eq!(missing.reason, ManualReason::TargetMissing);
-        assert!(missing.message.contains("aarch64-apple-darwin"));
+        assert_eq!(
+            missing.message,
+            format!(
+                "Shaman 0.9.0 does not include a desktop build for aarch64-apple-darwin yet. Check {url}."
+            )
+        );
+        let bare = target_missing(
+            InstallKind::Bare,
+            "0.9.0",
+            "riscv64gc-unknown-linux-gnu",
+            url,
+        );
+        assert_eq!(
+            bare.message,
+            format!(
+                "Shaman 0.9.0 does not include a build for riscv64gc-unknown-linux-gnu yet. Check {url}."
+            )
+        );
     }
 
     #[test]

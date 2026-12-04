@@ -78,10 +78,7 @@ pub(crate) fn locate(
         (Some(root), None) => root,
         _ => return Err("the archive does not hold one folder".to_owned()),
     };
-    let exe = |name: &str| match platform {
-        Platform::Windows => format!("{name}.exe"),
-        Platform::MacOs | Platform::Linux => name.to_owned(),
-    };
+    let exe = |name: &str| platform.exe(name);
     let (shaman, desktop) = match (kind, platform) {
         (InstallKind::Desktop, Platform::MacOs) => {
             if root.extension().is_none_or(|extension| extension != "app") {
