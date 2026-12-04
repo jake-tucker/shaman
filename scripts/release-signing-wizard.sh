@@ -8,9 +8,13 @@
 #
 #   scripts/release-signing-wizard.sh
 #
-# Needs macOS or Linux, bash, cargo (it runs `cargo run -p shaman-release-manifest -- keygen`), gh logged in as an
-# administrator of the repository, and a password manager. docs/release-signing.md says how the keys are kept,
-# rotated, and replaced after a loss or a compromise.
+# Needs macOS, Linux, or Windows in Git Bash; cargo (it runs `cargo run -p shaman-release-manifest -- keygen`); gh
+# logged in as an administrator of the repository; and a password manager. docs/release-signing.md says how the keys
+# are kept, rotated, and replaced after a loss or a compromise.
+#
+# It uploads no key until the release environment is checked to deploy from main alone. Every key table entry it
+# prints is printed again after its closing summary, and a lost printout is recovered by re-running it and pasting
+# the key from the password manager.
 #
 # Private keys never touch a git-tracked file or .env: they live only in this script's variables and a 0600 scratch
 # directory deleted when it exits, and reach you through the clipboard, which it clears again.
@@ -211,22 +215,23 @@ die() { printf '%s✗ %s%s\n' "$RED" "$1" "$RESET" >&2; exit 1; }
 ok()  { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$1"; }
 
 case "$(uname -s)" in
-  Darwin|Linux) ;;
-  *) die "This wizard runs on macOS or Linux." ;;
+  Darwin|Linux|MINGW*|MSYS*|CYGWIN*) ;;
+  *) die "This wizard runs on macOS, Linux, or Windows in Git Bash." ;;
 esac
 command -v gh >/dev/null 2>&1 || die "This wizard needs the GitHub CLI (gh): https://cli.github.com"
 gh auth status >/dev/null 2>&1 || die "Log in to GitHub first: gh auth login"
 command -v cargo >/dev/null 2>&1 || die "This wizard needs cargo, to run the release manifest tool: https://rustup.rs"
 # gh finds the repository from the checkout this script lives in, and cargo the workspace.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner) || die "gh can't tell which repository this is."
+REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner | tr -d '\r') || die "gh can't tell which repository this is."
 export GH_REPO="$REPO"
 
 # A scratch directory only this user can read, deleted however the wizard ends, along with anything it left on the
-# clipboard.
+# clipboard. On Windows the modes are best-effort: NTFS ignores them, and Git Bash's temporary directory is the
+# user's own %TEMP%, which other users cannot read.
 umask 077
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/shaman-release-signing.XXXXXX")
-chmod 700 "$WORK"
+chmod 700 "$WORK" 2>/dev/null || true
 CLIPBOARD_DIRTY=false
 cleanup() {
   if [[ "$CLIPBOARD_DIRTY" == true ]]; then clear_clipboard || true; fi
@@ -235,12 +240,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# The clipboard tool keys are handed to a password manager through, if any.
+# The clipboard tool keys are handed to a password manager through, if any: Windows' clip.exe serves Git Bash and WSL.
 CLIP_TOOL=""
 if command -v pbcopy >/dev/null 2>&1; then CLIP_TOOL=pbcopy
 elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then CLIP_TOOL=wl-copy
 elif [[ -n "${DISPLAY:-}" ]] && command -v xclip >/dev/null 2>&1; then CLIP_TOOL=xclip
 elif [[ -n "${DISPLAY:-}" ]] && command -v xsel >/dev/null 2>&1; then CLIP_TOOL=xsel
+elif command -v clip.exe >/dev/null 2>&1; then CLIP_TOOL=clip
 fi
 
 copy_to_clipboard() {
@@ -250,6 +256,7 @@ copy_to_clipboard() {
     wl-copy) printf '%s' "$1" | wl-copy ;;
     xclip)   printf '%s' "$1" | xclip -selection clipboard ;;
     xsel)    printf '%s' "$1" | xsel --clipboard --input ;;
+    clip)    printf '%s' "$1" | clip.exe ;;
   esac
 }
 
@@ -259,6 +266,12 @@ clear_clipboard() {
     wl-copy) wl-copy --clear ;;
     xclip)   printf '' | xclip -selection clipboard ;;
     xsel)    xsel --clipboard --clear ;;
+    clip)
+      # clip.exe can't empty the clipboard; Windows PowerShell can. Failing that, overwrite the key with a space.
+      powershell.exe -NoProfile -Sta -Command \
+        'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::Clear()' >/dev/null 2>&1 ||
+        printf ' ' | clip.exe
+      ;;
   esac
   CLIPBOARD_DIRTY=false
 }
@@ -271,13 +284,13 @@ manifest_tool() { cargo run --quiet --locked -p shaman-release-manifest -- "$@";
 KEY_B64=""
 KEY_ID=""
 KEY_ENTRY=""
-# The embedded key table entries for every key this run made or set, in order.
+# The embedded key table entries for every key this run made, set or inspected, in order.
 ENTRIES=()
 
 # read_tool_output FILE sets KEY_ID and KEY_ENTRY from what keygen or inspect-key printed into FILE.
 read_tool_output() {
-  KEY_ID=$(sed -n 's/^key_id: //p' "$1")
-  KEY_ENTRY=$(sed -n '/^Entry for /,$p' "$1" | sed 1d)
+  KEY_ID=$(sed -n 's/^key_id: //p' "$1" | tr -d '\r')
+  KEY_ENTRY=$(sed -n '/^Entry for /,$p' "$1" | sed 1d | tr -d '\r')
   [[ "$KEY_ID" =~ ^[0-9a-f]{16}$ ]] || die "The release manifest tool printed no key_id."
 }
 
@@ -285,7 +298,7 @@ read_tool_output() {
 generate_key() {
   local out="$WORK/$1.key"
   manifest_tool keygen --role "$1" > "$out" || die "The release manifest tool couldn't generate a key."
-  KEY_B64=$(sed -n 's/^pkcs8_base64: //p' "$out")
+  KEY_B64=$(sed -n 's/^pkcs8_base64: //p' "$out" | tr -d '\r')
   read_tool_output "$out"
   rm -f "$out"
   [[ -n "$KEY_B64" ]] || die "The release manifest tool printed no key."
@@ -311,6 +324,7 @@ paste_key() {
     printf '  %sPaste the %s key (base64 PKCS#8, hidden):%s ' "$BOLD" "$1" "$RESET"
     read -rs input || true
     printf '\n'
+    input=${input//$'\r'/}
     if [[ -z "$input" ]]; then
       warn "Nothing was pasted."
       continue
@@ -344,7 +358,7 @@ hand_off() {
     ok "cleared the clipboard"
     note "If a clipboard manager keeps a history, delete the key from it too."
   else
-    warn "No clipboard tool is installed (pbcopy, wl-copy, xclip or xsel)."
+    warn "No clipboard tool is installed (pbcopy, wl-copy, xclip, xsel or clip.exe)."
     confirm "Print the $role key in this terminal to copy it from there?" ||
       die "Install a clipboard tool and re-run. Nothing has been uploaded for the $role key."
     printf '\n    %s\n\n' "$key"
@@ -357,13 +371,28 @@ hand_off() {
   fi
 }
 
-# record_entry keeps KEY_ENTRY for the last stage.
+# record_entry keeps KEY_ENTRY to print at the end.
 record_entry() { ENTRIES+=("$KEY_ENTRY"); }
+
+# embedded_table prints EMBEDDED_PUBLIC_KEYS's part of the checked-out key table, leaving out its tests.
+embedded_table() { sed '/^#\[cfg(test)\]/,$d' "$KEYS_SOURCE"; }
+
+# in_embedded_table KEY_ID succeeds where the checked-out key table holds KEY_ID.
+in_embedded_table() { embedded_table | grep -q "\"$1\""; }
+
+# warn_unless_embedded ROLE asks before uploading the key KEY_ID names where the checked-out table lacks it: signing
+# refuses such a key until main's table holds it, so every release fails to sign in between.
+warn_unless_embedded() {
+  in_embedded_table "$KEY_ID" && return 0
+  warn "$KEYS_SOURCE at this checkout doesn't hold key $KEY_ID. Until main's table holds it, every"
+  warn "release fails to sign: signing refuses a key no build trusts."
+  confirm "Upload the $1 key anyway?"
+}
 
 # env_secrets lists the names of the release environment's secrets.
 env_secrets() {
-  gh secret list --env "$ENVIRONMENT" --json name --jq '.[].name' ||
-    die "gh couldn't list the $ENVIRONMENT environment's secrets on $REPO. Does the environment exist?"
+  gh secret list --env "$ENVIRONMENT" --json name --jq '.[].name' | tr -d '\r' ||
+    die "gh couldn't list the $ENVIRONMENT environment's secrets on $REPO."
 }
 
 # set_env_secret NAME VALUE sets a secret of the release environment, never of the repository.
@@ -380,6 +409,52 @@ delete_env_secret() {
   ok "deleted $1 from the $ENVIRONMENT environment"
 }
 
+# branch_policies lists the release environment's deployment branch and tag rules, one `id<TAB>type<TAB>name` each.
+branch_policies() {
+  gh api "repos/$REPO/environments/$ENVIRONMENT/deployment-branch-policies" \
+    --jq '.branch_policies[] | "\(.id)\t\(.type // "branch")\t\(.name)"' 2>/dev/null | tr -d '\r'
+}
+
+# environment_problems prints, a line each, what keeps the release environment from deploying from main alone with
+# no reviewers or wait; nothing when it does.
+environment_problems() {
+  local settings policies
+  if ! settings=$(gh api "repos/$REPO/environments/$ENVIRONMENT" --jq '[
+      .deployment_branch_policy.protected_branches,
+      .deployment_branch_policy.custom_branch_policies,
+      ([.protection_rules[]? | select(
+        (.type == "required_reviewers" and ((.reviewers // []) | length) > 0)
+        or (.type == "wait_timer" and (.wait_timer // 0) > 0))] | length)
+    ] | map(tostring) | join(" ")' 2>/dev/null | tr -d '\r'); then
+    echo "the $ENVIRONMENT environment doesn't exist, or gh can't read it"
+    return
+  fi
+  case "$settings" in
+    "false true "*) ;;
+    *) echo "it doesn't deploy from selected branches and tags" ;;
+  esac
+  [[ "${settings##* }" == 0 ]] || echo "it has required reviewers or a wait timer"
+  if ! policies=$(branch_policies); then
+    echo "gh can't list its deployment branches"
+    return
+  fi
+  awk -F'\t' '$2 == "branch" && $3 == "main" { found = 1 } END { exit !found }' <<< "$policies" ||
+    echo "main can't deploy to it"
+  awk -F'\t' -v q="'" 'NF && !($2 == "branch" && $3 == "main") { print $2 " " q $3 q " can deploy to it too" }' \
+    <<< "$policies"
+}
+
+# show_environment_steps walks the human through setting the release environment up in the browser.
+show_environment_steps() {
+  say "Set it up in the browser, as an administrator of $REPO:"
+  open_url "https://github.com/$REPO/settings/environments"
+  step "New environment (or the existing '$ENVIRONMENT'), named $ENVIRONMENT, then Configure environment."
+  step "Leave Required reviewers unticked and Wait timer at 0."
+  step "Under Deployment branches and tags, choose Selected branches and tags."
+  step "Add deployment branch or tag rule: Ref type Branch, Name pattern main, then Add rule."
+  step "Remove any other rule, so main is the only one, then Save protection rules."
+}
+
 banner "Shaman release signing for $REPO"
 
 stage "The release environment"
@@ -391,9 +466,7 @@ ENV_SETTINGS='{"wait_timer":0,"reviewers":[],"deployment_branch_policy":{"protec
 if printf '%s' "$ENV_SETTINGS" |
   gh api --method PUT "repos/$REPO/environments/$ENVIRONMENT" --input - >/dev/null 2> "$WORK/api.err"; then
   ok "the $ENVIRONMENT environment deploys from selected branches, with no reviewers or wait"
-  policies=$(gh api "repos/$REPO/environments/$ENVIRONMENT/deployment-branch-policies" \
-    --jq '.branch_policies[] | "\(.id)\t\(.type // "branch")\t\(.name)"') ||
-    die "gh couldn't list the $ENVIRONMENT environment's deployment branches."
+  policies=$(branch_policies) || die "gh couldn't list the $ENVIRONMENT environment's deployment branches."
   if awk -F'\t' '$2 == "branch" && $3 == "main" { found = 1 } END { exit !found }' <<< "$policies"; then
     ok "main may deploy to it"
   else
@@ -409,30 +482,24 @@ if printf '%s' "$ENV_SETTINGS" |
       gh api --method DELETE "repos/$REPO/environments/$ENVIRONMENT/deployment-branch-policies/$policy_id" \
         >/dev/null || die "gh couldn't remove $policy_type '$policy_name'."
       ok "removed $policy_type '$policy_name'"
-    else
-      SKIPPED+=("$policy_type '$policy_name' may still deploy to the $ENVIRONMENT environment")
     fi
   done <<< "$policies"
 else
   warn "gh couldn't configure the environment: $(cat "$WORK/api.err")"
-  say "Set it up in the browser instead, as an administrator of $REPO:"
-  open_url "https://github.com/$REPO/settings/environments"
-  step "New environment (or the existing '$ENVIRONMENT'), named $ENVIRONMENT, then Configure environment."
-  step "Leave Required reviewers unticked and Wait timer at 0."
-  step "Under Deployment branches and tags, choose Selected branches and tags."
-  step "Add deployment branch or tag rule: Ref type Branch, Name pattern main, then Add rule. Add no other."
-  step "Save protection rules."
+  show_environment_steps
   pause "Press Enter once it's saved"
 fi
-policy=$(gh api "repos/$REPO/environments/$ENVIRONMENT" \
-  --jq '"\(.deployment_branch_policy.protected_branches) \(.deployment_branch_policy.custom_branch_policies)"' \
-  2>/dev/null || true)
-if [[ "$policy" == "false true" ]]; then
-  ok "checked: $ENVIRONMENT deploys from selected branches"
-else
-  warn "The $ENVIRONMENT environment doesn't deploy from selected branches yet; re-run once it does."
-  SKIPPED+=("the $ENVIRONMENT environment restricted to main (re-run this wizard)")
-fi
+# No key is uploaded to an environment that other branches, or no rule at all, may deploy from.
+while :; do
+  problems=$(environment_problems)
+  [[ -z "$problems" ]] && break
+  warn "The $ENVIRONMENT environment isn't restricted to main alone yet:"
+  while IFS= read -r problem; do note "    - $problem"; done <<< "$problems"
+  show_environment_steps
+  confirm "Check it again?" ||
+    die "Nothing was uploaded. Re-run once only main can deploy to the $ENVIRONMENT environment."
+done
+ok "checked: only main can deploy to the $ENVIRONMENT environment, with no reviewers or wait"
 pause "Press Enter to continue"
 
 stage "Signing keys"
@@ -456,6 +523,7 @@ if ! has_secret "$PRIMARY_SECRET"; then
   if confirm "Save a recovery copy of the primary key in your password manager too?"; then
     hand_off primary "$PRIMARY_B64" "$PRIMARY_ID"
   fi
+  # The table holds no key yet at first setup, so the key goes up now and its entry is committed after.
   set_env_secret "$PRIMARY_SECRET" "$PRIMARY_B64"
   PRIMARY_B64=""
   existing=$(env_secrets)
@@ -473,41 +541,47 @@ else
       if has_secret "$name"; then step "$name"; else note "    $name (not set)"; fi
     done
     printf '\n'
-    step "1  Keep the keys as they are"
+    step "1  Done: keep the keys as they are"
     step "2  Replace the primary key with one you paste (promote the next key, or the backup after a compromise)"
-    step "3  Generate a new next key, to dual-sign through a rotation"
-    step "4  Set the next key to one you paste"
+    step "3  Generate a new next key for a rotation, into your password manager (uploaded later, with 4)"
+    step "4  Set the next key to one you paste, once main's key table holds it"
     step "5  Delete the next key (a rotation is done)"
     step "6  Generate a new offline backup key"
-    printf '  %sChoose 1-6:%s ' "$BOLD" "$RESET"
+    step "7  Print the key table entry of a key you paste (to recover a lost printout)"
+    step "8  Generate a new primary key (only while no release is signed with the current one)"
+    printf '  %sChoose 1-8:%s ' "$BOLD" "$RESET"
     choice=""
     read -r choice || true
-    case "$choice" in
+    case "${choice//$'\r'/}" in
       1) ok "kept the keys as they are"; break ;;
       2)
         paste_key primary
-        set_env_secret "$PRIMARY_SECRET" "$KEY_B64"
-        KEY_B64=""
-        record_entry
-        if has_secret "$NEXT_SECRET"; then
-          say "If you promoted the next key, it must not stay the next key too: signing refuses one key twice."
-          if confirm "Delete $NEXT_SECRET now?"; then delete_env_secret "$NEXT_SECRET"; fi
+        if warn_unless_embedded primary; then
+          set_env_secret "$PRIMARY_SECRET" "$KEY_B64"
+          record_entry
+          if has_secret "$NEXT_SECRET"; then
+            say "If you promoted the next key, it must not stay the next key too: signing refuses one key twice."
+            if confirm "Delete $NEXT_SECRET now?"; then delete_env_secret "$NEXT_SECRET"; fi
+          fi
         fi
+        KEY_B64=""
         ;;
       3)
-        if has_secret "$NEXT_SECRET" && ! confirm "Replace the next key $NEXT_SECRET already holds?"; then continue; fi
         generate_key next
         record_entry
         hand_off next "$KEY_B64" "$KEY_ID"
-        set_env_secret "$NEXT_SECRET" "$KEY_B64"
         KEY_B64=""
+        say "Commit its entry, printed at the end, into $KEYS_SOURCE and merge it to main. Then re-run this"
+        say "wizard and choose 4 to upload it, pasting it from your password manager."
         ;;
       4)
         if has_secret "$NEXT_SECRET" && ! confirm "Replace the next key $NEXT_SECRET already holds?"; then continue; fi
         paste_key next
-        set_env_secret "$NEXT_SECRET" "$KEY_B64"
+        if warn_unless_embedded next; then
+          set_env_secret "$NEXT_SECRET" "$KEY_B64"
+          record_entry
+        fi
         KEY_B64=""
-        record_entry
         ;;
       5)
         if ! has_secret "$NEXT_SECRET"; then
@@ -522,15 +596,43 @@ else
         hand_off backup "$KEY_B64" "$KEY_ID"
         KEY_B64=""
         ;;
-      *) warn "Choose a number from 1 to 6." ;;
+      7)
+        printf '  %sWhich key is it (primary, backup or next)?%s ' "$BOLD" "$RESET"
+        role=""
+        read -r role || true
+        role=${role//$'\r'/}
+        paste_key "${role:-primary}"
+        record_entry
+        KEY_B64=""
+        ;;
+      8)
+        warn "Builds already trusting the current primary key stop seeing updates signed by a new one, unless the"
+        warn "backup or a rotation's next key signs too. Replace it this way only while no release is signed yet."
+        confirm "Generate a new primary key and replace $PRIMARY_SECRET with it?" || continue
+        generate_key primary
+        record_entry
+        say "A recovery copy of primary lets you restore it if the secret is lost (recommended)."
+        if confirm "Save a recovery copy of the new primary key in your password manager?"; then
+          hand_off primary "$KEY_B64" "$KEY_ID"
+        fi
+        set_env_secret "$PRIMARY_SECRET" "$KEY_B64"
+        KEY_B64=""
+        ;;
+      *) warn "Choose a number from 1 to 8." ;;
     esac
   done
 fi
 pause "Press Enter to continue"
 
+# print_entries prints every entry this run recorded.
+print_entries() {
+  local entry
+  for entry in "${ENTRIES[@]}"; do printf '%s\n' "$entry"; done
+}
+
 stage "Embedded public keys"
 # What the table lists now, leaving out the test module's sample entry.
-current=$(sed '/^#\[cfg(test)\]/,$d' "$KEYS_SOURCE" | sed -n 's/^ *\/\/ \(.*key_id [0-9a-f]\{16\}\)$/\1/p')
+current=$(embedded_table | sed -n 's/^ *\/\/ \(.*key_id [0-9a-f]\{16\}\)$/\1/p')
 if [[ -n "$current" ]]; then
   say "EMBEDDED_PUBLIC_KEYS in $KEYS_SOURCE lists:"
   while IFS= read -r line; do step "$line"; done <<< "$current"
@@ -539,18 +641,25 @@ else
 fi
 printf '\n'
 if (( ${#ENTRIES[@]} )); then
-  say "Add these entries to it, so builds trust the keys this run made or set:"
+  say "Add those of these entries it lacks, so builds trust the keys this run made, set or inspected:"
   printf '\n'
-  for entry in "${ENTRIES[@]}"; do printf '%s\n' "$entry"; done
+  print_entries
   printf '\n'
   note "First setup lists [primary, backup]; a rotation [old, new, backup]; a compromise [backup, primary_2,"
   note "backup_2], dropping the leaked key. See docs/release-signing.md."
   say "This wizard leaves git alone: commit the change and merge it to main before the next release. Signing"
-  say "refuses any key the table lacks at the commit being released."
-  SKIPPED+=("commit the printed entries into $KEYS_SOURCE")
+  say "refuses any key the table lacks at the commit being released. The entries are printed again below."
+  SKIPPED+=("commit the entries printed below into $KEYS_SOURCE")
 else
   say "No key changed, so $KEYS_SOURCE needs no change."
 fi
 pause "Press Enter to finish"
 
 finish
+# finish clears the screen, so the entries go below its summary, where they stay to copy.
+if (( ${#ENTRIES[@]} )); then
+  say "Entries for EMBEDDED_PUBLIC_KEYS in $KEYS_SOURCE:"
+  printf '\n'
+  print_entries
+  printf '\n'
+fi
