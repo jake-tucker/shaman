@@ -925,3 +925,25 @@ fn a_journal_hands_over_only_to_the_build_answering_after_another_and_never_roll
         UpdateHeard::Nothing
     );
 }
+
+#[test]
+fn an_apply_let_go_of_once_handed_over_is_never_watched_or_handed_over_again() {
+    let mut standing = UpdateStanding::default();
+    standing.hear_connected("v1", false);
+    standing.server_lost();
+    standing.hear_connected("v2", true);
+    assert!(matches!(
+        standing.hear_answer(landed_at(ApplyPhase::Starting, "v2")),
+        UpdateHeard::HandedOver(_)
+    ));
+    standing.let_go_of_apply();
+    // The poll the reading asked for answers while the helper still runs.
+    for phase in [ApplyPhase::Committing, ApplyPhase::Relaunching] {
+        assert_eq!(
+            standing.hear_answer(landed_at(phase, "v2")),
+            UpdateHeard::Nothing
+        );
+        assert!(standing.apply().is_none(), "{phase:?}");
+        assert!(standing.applying_overlay().is_none(), "{phase:?}");
+    }
+}

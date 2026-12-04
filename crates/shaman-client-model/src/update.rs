@@ -352,6 +352,10 @@ pub struct UpdateStanding {
     /// Whether this machine's Server has answered as another build than it
     /// first did, which only an update under this Client makes it.
     build_changed: bool,
+    /// The apply this Client let go of once handed over, by the versions it
+    /// moved between, which a journal read since — its helper still running —
+    /// never makes it watch again.
+    let_go: Option<(String, String)>,
     local_work: LocalWork,
     /// Why the last thing this Client asked of the updater was refused.
     refusal: Option<String>,
@@ -1001,6 +1005,8 @@ impl UpdateStanding {
         if self.apply.is_none()
             && helper_running
             && let Some(journal) = &journal
+            && self.let_go.as_ref()
+                != Some(&(journal.from_version.clone(), journal.target_version.clone()))
         {
             self.apply = Some(ApplyProgress {
                 target_version: journal.target_version.clone(),
@@ -1097,9 +1103,12 @@ impl UpdateStanding {
     }
 
     /// Lets go of the apply watched, once Shaman was updated under a Client
-    /// that stays open on the new build rather than hand over to it.
+    /// that stays open on the new build rather than hand over to it: for good,
+    /// so a journal read since never brings it, or its handoff, back.
     pub fn let_go_of_apply(&mut self) {
-        self.apply = None;
+        if let Some(apply) = self.apply.take() {
+            self.let_go = Some((apply.from_version, apply.target_version));
+        }
     }
 
     /// Why the last thing this Client asked of the updater was refused.
