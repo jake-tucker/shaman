@@ -458,11 +458,12 @@ impl UpdateService {
                         continue;
                     }
                     let previous = std::mem::replace(&mut mode, next);
-                    deadline = Some(if self.follow_mode(previous, next) {
-                        Instant::now()
+                    // A check falling due is left to fall due: changing the mode never puts it off.
+                    deadline = if self.follow_mode(previous, next) {
+                        Some(Instant::now())
                     } else {
-                        Instant::now() + self.next_wait(&timings)
-                    });
+                        deadline.or_else(|| Some(Instant::now() + self.next_wait(&timings)))
+                    };
                 }
                 () = self.inner.rescheduled.notified() => {
                     deadline = Some(Instant::now() + self.next_wait(&timings));
@@ -483,13 +484,15 @@ impl UpdateService {
     }
 
     /// Follows `updates.mode` changing from `previous` to `next`, answering whether to check at once: turned on from
-    /// off. Turned to auto from check-only, a release already found is staged; turned from auto, a background
-    /// download stops, keeping an update already staged; turned off, no check or stage goes on in the background and
-    /// nothing found unasked stands to be shown. Any backoff is forgotten.
+    /// off, or changed while backing off after failures, which the change forgets. Turned to auto from check-only, a
+    /// release already found is staged; turned from auto, a background download stops, keeping an update already
+    /// staged; turned off, no check or stage goes on in the background and nothing found unasked stands to be shown.
     fn follow_mode(&self, previous: UpdateMode, next: UpdateMode) -> bool {
-        self.change(|standing| {
+        let backing_off = self.change(|standing| {
+            let backing_off = standing.failures() > 0;
             standing.check_failures = 0;
             standing.stage_failures = 0;
+            backing_off
         });
         match (previous, next) {
             (UpdateMode::Off, _) => return true,
@@ -522,7 +525,8 @@ impl UpdateService {
             }
             _ => {}
         }
-        false
+        // Forgetting a backoff is checking at once, rather than an ordinary interval after the last failure.
+        backing_off && next != UpdateMode::Off
     }
 
     /// After a background stage stops, shows what the last check found: ready where it stands staged, available

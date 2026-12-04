@@ -1070,6 +1070,39 @@ async fn failed_checks_back_off_quietly_and_a_check_asked_for_starts_over() {
 }
 
 #[tokio::test]
+async fn changing_updates_mode_forgets_a_backoff_and_checks_again_at_once() {
+    let releases = ReleaseServer::start().await;
+    releases.set(|served| served.latest_status = Some(StatusCode::SERVICE_UNAVAILABLE));
+    let key = signing_key();
+    let dirs = Dirs::new();
+    // A backoff far longer than the test: only the change of mode brings the next check.
+    let posed = access(&releases, &[&key], dirs.install.path()).with_timings(UpdaterTimings {
+        backoff_initial: Duration::from_secs(60 * 60),
+        backoff_max: Duration::from_secs(60 * 60),
+        ..timings(Duration::from_millis(10))
+    });
+    let running = spawn_in(&dirs, "updates-mode-backoff", posed).await;
+    running
+        .until("a failed check", |snapshot| {
+            matches!(snapshot.state, UpdateState::Failed { .. })
+        })
+        .await;
+    assert_eq!(releases.heads(), 1);
+    releases.set(|served| {
+        served.latest_status = None;
+        served.latest = Some(format!("v{RUNNING}"));
+    });
+    running.set_mode(UpdateMode::CheckOnly).await;
+    running
+        .until("checked again", |snapshot| {
+            matches!(snapshot.state, UpdateState::UpToDate { .. })
+        })
+        .await;
+    assert_eq!(releases.heads(), 2, "the change of mode checked once");
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn turning_updates_off_and_back_on_is_followed_at_once() {
     let releases = ReleaseServer::start().await;
     let key = signing_key();
