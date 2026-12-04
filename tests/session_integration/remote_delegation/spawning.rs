@@ -18,6 +18,10 @@ async fn a_spawn_naming_a_remote_spawns_the_subagent_there_and_stands_a_row_nami
         serde_json::from_value(answer["session_id"].clone()).expect("a session_id");
     assert_eq!(answer["origin"], json!(REMOTE), "{answer}");
     assert!(
+        answer.get("worktree").is_none(),
+        "a spawn naming no worktree answers none: {answer}"
+    );
+    assert!(
         delivered.ends_with("Map the seams of the storage layer."),
         "{delivered}"
     );

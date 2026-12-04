@@ -100,7 +100,7 @@ pub(crate) use remote_subagents::{
 pub(crate) use session_moves::{MoveRefusal, retire_landed_move_intents};
 pub(crate) use settings::{ServingNotAdopted, SettingChanged, SettingsAdoption};
 pub(crate) use subagent_worktrees::{
-    SubagentDirectoryRefusal, SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome,
+    SubagentDirectoryRefusal, SubagentWorktree, SubagentWorktreeRefusal,
 };
 pub(crate) use workspaces::DescriptionRefusal;
 

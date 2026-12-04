@@ -106,6 +106,16 @@ pub(crate) enum WorktreeOutcome {
     Recovered,
 }
 
+impl From<WorktreeOutcome> for crate::protocol::WorktreeOutcome {
+    fn from(outcome: WorktreeOutcome) -> Self {
+        match outcome {
+            WorktreeOutcome::Created => Self::Created,
+            WorktreeOutcome::Reused => Self::Reused,
+            WorktreeOutcome::Recovered => Self::Recovered,
+        }
+    }
+}
+
 /// Why no Worktree was found or made for a brokered Subagent.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum SubagentWorktreeRefusal {

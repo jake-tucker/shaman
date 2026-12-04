@@ -25,11 +25,11 @@ use super::{
     requested_selection, spawn_refusal,
 };
 use crate::{
-    protocol::SessionId,
+    protocol::{SessionId, WorktreeOutcome},
     provider::{BrokeredSpawnRefusal, BrokeredSubagentRequest},
     server::operations::{
         OriginRefusal, RemoteSpawnAsk, RemoteSpawnRefusal, SubagentDirectoryRefusal,
-        SubagentWorktree, SubagentWorktreeRefusal, WorktreeOutcome,
+        SubagentWorktree, SubagentWorktreeRefusal,
     },
     source_control::{BranchClash, NamedCheckoutRefusal},
 };
@@ -301,17 +301,19 @@ impl BrokerTools {
             .await
             .map_err(|refusal| remote_spawn_refusal(origin, refusal))?;
         let response = spawned.response;
-        Ok(json!({
-            "session_id": spawned.session_id,
-            "origin": origin,
-            "directory": response.execution_directory.path,
-            "worktree": response.worktree.map(|worktree| json!({
-                "name": worktree.name,
-                "directory": worktree.directory,
-                "branch": worktree.branch,
-                "outcome": worktree.outcome,
-            })),
-        }))
+        Ok(serde_json::to_value(SpawnAnswer {
+            session_id: spawned.session_id,
+            origin: Some(origin.to_owned()),
+            directory: response.execution_directory.path,
+            worktree: response.worktree.map(|worktree| SpawnedWorktree {
+                name: worktree.name,
+                directory: worktree.directory,
+                // A Remote names no branch as an empty one.
+                branch: Some(worktree.branch).filter(|branch| !branch.is_empty()),
+                outcome: worktree.outcome,
+            }),
+        })
+        .expect("a spawn's answer always serializes"))
     }
 }
 
@@ -379,7 +381,7 @@ impl SpawnedWorktree {
             name,
             directory: found.location.execution_directory.path.clone(),
             branch: found.branch.clone(),
-            outcome: found.outcome,
+            outcome: found.outcome.into(),
         }
     }
 }
@@ -390,7 +392,7 @@ impl SpawnedWorktree {
 fn kept_worktree_refusal(refusal: BrokeredSpawnRefusal, worktree: &SpawnedWorktree) -> ToolRefusal {
     let refused = spawn_refusal(refusal);
     match worktree.outcome {
-        WorktreeOutcome::Reused => refused,
+        WorktreeOutcome::Reused | WorktreeOutcome::Unknown => refused,
         WorktreeOutcome::Created | WorktreeOutcome::Recovered => ToolRefusal::new(format!(
             "{refused} The worktree `{}` stands at {} all the same, and a spawn naming it again \
              works there.",

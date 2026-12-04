@@ -41,7 +41,7 @@ use crate::protocol::{
     UpdateRemoteParentPostureRequest,
 };
 use crate::provider::{BrokeredSendRefusal, BrokeredSpawnRefusal, DeliveryMode, DeliveryOutcome};
-use crate::server::operations::{SubagentWorktree, WorktreeOutcome};
+use crate::server::operations::SubagentWorktree;
 use crate::serving::ForgedAuthor;
 use crate::sessions::{
     ActClaim, ActReservation, MAX_PEER_DELEGATORS_PER_SUBAGENT, PeerAct, PeerAnswer,
@@ -292,11 +292,7 @@ fn spawned_worktree(name: &str, found: &SubagentWorktree<'_>) -> SpawnedWorktree
         name: name.to_owned(),
         directory: found.location.execution_directory.path.clone(),
         branch: found.branch.clone().unwrap_or_default(),
-        outcome: match found.outcome {
-            WorktreeOutcome::Created => crate::protocol::WorktreeOutcome::Created,
-            WorktreeOutcome::Reused => crate::protocol::WorktreeOutcome::Reused,
-            WorktreeOutcome::Recovered => crate::protocol::WorktreeOutcome::Recovered,
-        },
+        outcome: found.outcome.into(),
     }
 }
 
