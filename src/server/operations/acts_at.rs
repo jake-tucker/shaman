@@ -257,13 +257,22 @@ impl SessionOperations {
         submission: QuestionnaireSubmission,
         author: Author,
     ) -> Result<(), ActRefusal<AnswerRefusal>> {
+        // A Sidekick answering in the tree of its own remote brokered
+        // Subagent hears of that work through Subagent Reports alone, so it
+        // is owed no Sidekick Report of the answer (ADR-0095).
+        let own_tree = match (origin, author.sidekick_session()) {
+            (Outlook::Remote(name), Some(sidekick)) => self
+                .sessions
+                .stands_in_own_remote_tree(sidekick, name, session_id),
+            _ => false,
+        };
         self.dispatch(
             origin,
             submission,
             Acting {
                 session_id,
                 author: &author,
-                owes: Some(Owes::Answer(id)),
+                owes: (!own_tree).then_some(Owes::Answer(id)),
             },
             async |submission| {
                 self.answer_questionnaire(session_id, id, submission, Some(author.clone()))

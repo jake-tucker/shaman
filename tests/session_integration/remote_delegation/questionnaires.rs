@@ -146,3 +146,62 @@ async fn a_questionnaire_answered_on_the_remote_before_it_answers_again_is_told_
     );
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_sidekick_answering_in_its_own_remote_subagent_hears_of_it_by_subagent_reports_alone() {
+    let mut paired = PairedServers::start(
+        "remote-delegation-own-answer",
+        ServerTimings {
+            remote_report_read_interval: std::time::Duration::ZERO,
+            remote_report_poll_interval: std::time::Duration::from_millis(50),
+            remote_report_wake_grace: std::time::Duration::from_millis(50),
+            ..timings()
+        },
+    )
+    .await;
+    let mut delegating = sidekick(&mut paired.peer).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    let asked = questionnaire();
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: asked.clone(),
+        })
+        .await;
+    steered_reports(&mut delegating.caller_provider).await;
+
+    let (answered, _) = tokio::join!(
+        delegating.client.call_tool(
+            "answer_questionnaire",
+            json!({
+                "session_id": session_id,
+                "origin": REMOTE,
+                "questionnaire_id": asked.id,
+                "answers": [{ "text": "the storage layer" }],
+            }),
+        ),
+        async {
+            timeout(PROGRESS_DEADLINE, provider.next_questionnaire_submission())
+                .await
+                .expect("the Answer reaches the Subagent's Provider on the Remote")
+        },
+    );
+    assert_ne!(answered["isError"], json!(true), "{answered}");
+    complete(&provider).await;
+
+    let reports = steered_reports(&mut delegating.caller_provider).await;
+    assert!(
+        matches!(reports.as_slice(), [Report::Subagent(_)]),
+        "{reports:?}"
+    );
+    let later = timeout(
+        std::time::Duration::from_millis(500),
+        delegating.caller_provider.next_steer(),
+    )
+    .await;
+    assert!(
+        later.is_err(),
+        "no Sidekick Report follows of its own remote Subagent: {:?}",
+        later.ok().map(|steer| steer.reports().to_vec())
+    );
+    paired.shutdown().await;
+}

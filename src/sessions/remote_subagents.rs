@@ -665,6 +665,33 @@ impl SessionStore {
         state.remote_moved(&self.storage, parent);
     }
 
+    /// Whether `session_id`, on the Remote paired as `remote_name`, is a
+    /// remote brokered Subagent the Agent of `delegating` or a Session
+    /// beneath it spawned, or a Session that Subagent's Remote holds beneath
+    /// it: in `delegating`'s own tree.
+    pub(crate) fn stands_in_own_remote_tree(
+        &self,
+        delegating: SessionId,
+        remote_name: &str,
+        session_id: SessionId,
+    ) -> bool {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state.remote_subagents.links.values().any(|link| {
+            link.remote_name == remote_name
+                && (link.session_id == session_id
+                    || link
+                        .descendants
+                        .iter()
+                        .any(|entry| entry.session_id == session_id))
+                && state
+                    .ancestors(link.parent)
+                    .any(|(ancestor, _)| ancestor == delegating)
+        })
+    }
+
     /// Takes up that the Remote paired by `fingerprint` is paired as `name`
     /// now.
     pub(crate) fn remote_renamed(&self, fingerprint: &str, name: &str) {
