@@ -29,6 +29,7 @@ use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession, as_subagent};
 
+mod caps;
 mod follow_ups;
 mod spawning;
 mod tree;
