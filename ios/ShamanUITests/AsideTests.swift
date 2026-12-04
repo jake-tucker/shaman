@@ -159,10 +159,10 @@ final class AsideTests: TurningTestCase {
   func testTheChoosersOtherSideReadsTheTreesOwnTitle() {
     let app = launched("sidekick", ["--open", "workstation-key/20", "--aside", "work"], turned: true)
     XCTAssertTrue(app.buttons["aside.tree"].waitForExistence(timeout: 10))
-    chooserStands("Sessions", beneath: "work.list", in: app)
+    chooserStands("Subagents", beneath: "work.list", in: app)
     app.buttons["aside.tree"].tap()
-    asideStands(app, at: "Sessions")
-    chooserStands("Sessions", beneath: "tree.list", in: app)
+    asideStands(app, at: "Subagents")
+    chooserStands("Subagents", beneath: "tree.list", in: app)
     attach("The chooser of a Sidekick's tree")
     app.terminate()
     // Also where the tree is not read, or cannot be.
