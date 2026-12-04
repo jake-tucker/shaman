@@ -13,9 +13,10 @@ name: Desktop
 # `shaman-desktop-<tag>-<target>` for each target in a job of its own: takes `shaman` out of the bare archive already
 # attached to the draft release after verifying its `.sha256`, builds `shaman-desktop` with `--profile dist`, calls
 # `scripts/package-desktop.sh` (signing, notarizing and stapling the bundle and `.dmg` on macOS while leaving the
-# nested `shaman` byte-for-byte untouched), attests both the package archive and the packaged app executable, and
-# attaches the asset and its `.sha256` to the draft release. Re-running skips any target whose desktop asset and
-# `.sha256` are already attached.
+# nested `shaman` byte-for-byte untouched), attests the package archives and the packaged app executable, and
+# attaches each archive and its `.sha256` to the draft release. On macOS that is two archives: the `.zip` of the
+# stapled bundle, which the updater installs from (ADR-0098), and the `.dmg` a person drags into Applications.
+# Re-running skips any target whose desktop archives and their `.sha256` files are all attached.
 #
 # It runs on a pull request that touches the app's crate, its App icon, its packaging scripts, a crate it depends on,
 # the workspace's manifest (where Rune's patches are), `Cargo.lock` or the toolchain. Each Shaman crate the app comes
@@ -243,9 +244,9 @@ jobs:
   # Release packaging: runs only for a release tag, called by `release.yml` after `build.yml` has attached the bare
   # `shaman` archives to the draft release. Each target runs in its own job with `fail-fast: false`, takes `shaman`
   # out of the bare archive after verifying its `.sha256`, builds `shaman-desktop` with `--profile dist`, packages via
-  # `scripts/package-desktop.sh`, attests both the package archive and the packaged `shaman-desktop` executable, and
-  # uploads the asset and its `.sha256`. A re-run skips any target whose desktop asset and `.sha256` are already
-  # attached. Nothing starts a packaged app in CI.
+  # `scripts/package-desktop.sh`, attests the package archives and the packaged `shaman-desktop` executable, and
+  # uploads each archive and its `.sha256`. A re-run skips any target whose desktop files are all attached. Nothing
+  # starts a packaged app in CI.
   package:
     name: Package ${{ matrix.target }}
     if: ${{ inputs.tag != '' }}
@@ -260,16 +261,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `desktop_archives` names every archive `scripts/package-desktop.sh` makes for the target: on macOS the
+        # `.dmg` and the `.zip`, of which only the `.zip` is the updater's.
         include:
-          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, bare_archive: tar.gz, desktop_archive: tar.gz, exe: "" }
-          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, bare_archive: tar.gz, desktop_archive: tar.gz, exe: "" }
-          - { target: aarch64-apple-darwin, runner: macos-15, bare_archive: tar.gz, desktop_archive: dmg, exe: "" }
-          - { target: x86_64-pc-windows-msvc, runner: windows-2025, bare_archive: zip, desktop_archive: zip, exe: .exe }
-          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, bare_archive: zip, desktop_archive: zip, exe: .exe }
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, bare_archive: tar.gz, desktop_archives: tar.gz, exe: "" }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, bare_archive: tar.gz, desktop_archives: tar.gz, exe: "" }
+          - { target: aarch64-apple-darwin, runner: macos-15, bare_archive: tar.gz, desktop_archives: "dmg zip", exe: "" }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, bare_archive: zip, desktop_archives: zip, exe: .exe }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm, bare_archive: zip, desktop_archives: zip, exe: .exe }
     env:
       TARGET: ${{ matrix.target }}
       BARE_ARCHIVE: ${{ matrix.bare_archive }}
-      DESKTOP_ARCHIVE: ${{ matrix.desktop_archive }}
+      DESKTOP_ARCHIVES: ${{ matrix.desktop_archives }}
       EXE: ${{ matrix.exe }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -285,21 +288,39 @@ jobs:
             echo "::error::'$RELEASE_TAG' is not a release tag like v1.2.3."
             exit 1
           fi
-          echo "bare_stem=shaman-$RELEASE_TAG-$TARGET" >> "$GITHUB_OUTPUT"
-          echo "bare_file=shaman-$RELEASE_TAG-$TARGET.$BARE_ARCHIVE" >> "$GITHUB_OUTPUT"
-          echo "desktop_stem=shaman-desktop-$RELEASE_TAG-$TARGET" >> "$GITHUB_OUTPUT"
-          echo "desktop_file=shaman-desktop-$RELEASE_TAG-$TARGET.$DESKTOP_ARCHIVE" >> "$GITHUB_OUTPUT"
+          desktop_stem="shaman-desktop-$RELEASE_TAG-$TARGET"
+          # Each desktop archive is attached beside its checksum, and attested together with the packaged executable.
+          read -r -a archives <<< "$DESKTOP_ARCHIVES"
+          files=()
+          subjects=()
+          for archive in "${archives[@]}"; do
+            files+=("$desktop_stem.$archive" "$desktop_stem.$archive.sha256")
+            subjects+=("dist/$desktop_stem.$archive")
+          done
+          subjects+=("dist/attest/shaman-desktop$EXE")
+          {
+            echo "bare_stem=shaman-$RELEASE_TAG-$TARGET"
+            echo "bare_file=shaman-$RELEASE_TAG-$TARGET.$BARE_ARCHIVE"
+            echo "files=${files[*]}"
+            echo "subjects<<SUBJECTS"
+            printf '%s\n' "${subjects[@]}"
+            echo "SUBJECTS"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Check the release for this desktop asset
+      - name: Check the release for these desktop assets
         id: existing
         env:
-          FILE: ${{ steps.asset.outputs.desktop_file }}
+          FILES: ${{ steps.asset.outputs.files }}
         run: |
           set -euo pipefail
-          # The desktop asset and its checksum are attached together, so the target counts as attached only with both.
+          read -r -a files <<< "$FILES"
+          wanted=$(printf '.name == "%s" or ' "${files[@]}")
+          wanted=${wanted% or }
+          # The desktop archives and their checksums are attached together, so the target counts as attached only
+          # with every one of them: on macOS all four of the `.dmg`, the `.zip` and their checksums.
           listing=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq "
             .[] | select(.tag_name == \"$RELEASE_TAG\")
-            | \"release\t\(.draft)\", (.assets[] | select(.name == \"$FILE\" or .name == \"$FILE.sha256\")
+            | \"release\t\(.draft)\", (.assets[] | select($wanted)
               | \"asset\t\(.id)\t\(.state)\t\(.name)\")")
           draft=$(awk -F'\t' '$1 == "release" { print $2 }' <<< "$listing")
           uploaded=$(awk -F'\t' '$1 == "asset" && $3 == "uploaded" { n++ } END { print n + 0 }' <<< "$listing")
@@ -307,17 +328,18 @@ jobs:
             echo "::error::No release exists for $RELEASE_TAG."
             exit 1
           fi
-          if [ "$uploaded" = 2 ]; then
-            echo "::notice::$FILE and its checksum are already attached to $RELEASE_TAG; not rebuilding it."
+          if [ "$uploaded" = "${#files[@]}" ]; then
+            echo "::notice::${files[*]} are already attached to $RELEASE_TAG; not rebuilding them."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ "$draft" != true ]; then
-            echo "::error::$RELEASE_TAG is published, and a published release is immutable: $FILE can no longer be attached."
+            echo "::error::$RELEASE_TAG is published, and a published release is immutable: ${files[*]} can no longer be attached."
             exit 1
           fi
-          # An interrupted upload leaves an unfinished desktop asset holding the name, or the asset without its
-          # checksum; clear only those desktop assets for the rebuilt pair. Never touch the bare `shaman` assets.
+          # An interrupted upload leaves an unfinished desktop asset holding the name, or some of the target's files
+          # without the rest; clear only those desktop assets for the rebuilt set. Never touch the bare `shaman`
+          # assets.
           while IFS=$'\t' read -r _ asset_id asset_state asset_name; do
             [ -n "$asset_id" ] || continue
             echo "Deleting $asset_name ($asset_state)"
@@ -400,7 +422,22 @@ jobs:
 
       - name: Build shaman-desktop
         if: steps.existing.outputs.skip != 'true'
-        run: cargo build --profile dist --locked --target "$TARGET" --package shaman-desktop
+        env:
+          # The Team ID a macOS release verifies an update's Developer ID signature against (ADR-0098), compiled in
+          # from the same repository secret the bundle is signed under.
+          SHAMAN_APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = macOS ]; then
+            if [ -z "$SHAMAN_APPLE_TEAM_ID" ]; then
+              echo "::error::The APPLE_TEAM_ID secret is not set; run scripts/macos-signing-wizard.sh to create it."
+              exit 1
+            fi
+          else
+            # Unset rather than empty, so a build for another platform compiles in no Team ID at all.
+            unset SHAMAN_APPLE_TEAM_ID
+          fi
+          cargo build --profile dist --locked --target "$TARGET" --package shaman-desktop
 
       - name: Import macOS signing identity and notary key
         id: signing
@@ -496,14 +533,16 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          # The packaged app executable (after signing on macOS) as well as the package archive itself, so an
-          # installed app can be verified without its archive.
-          subject-path: |
-            dist/${{ steps.asset.outputs.desktop_file }}
-            dist/attest/shaman-desktop${{ matrix.exe }}
+          # Every package archive (on macOS the `.zip` as well as the `.dmg`) and the packaged app executable (after
+          # signing on macOS), so an installed app can be verified without its archive.
+          subject-path: ${{ steps.asset.outputs.subjects }}
 
       - name: Attach to the release
         if: steps.existing.outputs.skip != 'true'
         env:
-          FILE: ${{ steps.asset.outputs.desktop_file }}
-        run: gh release upload "$RELEASE_TAG" "dist/$FILE" "dist/$FILE.sha256"
+          FILES: ${{ steps.asset.outputs.files }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          read -r -a files <<< "$FILES"
+          gh release upload "$RELEASE_TAG" "${files[@]}"

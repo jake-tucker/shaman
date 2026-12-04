@@ -21,14 +21,18 @@
 #
 # Outputs (in --out):
 #   macOS:   shaman-desktop-<tag>-<target>.dmg    + .sha256  (Shaman.app + Applications symlink)
+#            shaman-desktop-<tag>-<target>.zip    + .sha256  (Shaman.app alone, for the updater)
 #   Windows: shaman-desktop-<tag>-<target>.zip    + .sha256  (shaman-desktop.exe, shaman.exe, app-icon-256.png)
 #   Linux:   shaman-desktop-<tag>-<target>.tar.gz + .sha256  (shaman-desktop, shaman, desktop entry, icons)
 #
 # In every package, the carried `shaman` goes in untouched and is verified byte for byte against the input file.
 # On macOS, when signing, `Shaman.app` alone is signed with hardened runtime and a secure timestamp — NEVER with
 # `--deep` — so the nested `shaman` keeps its release `ai.shaman.cli` signature and byte-for-byte identity
-# (ADR-0050, ADR-0083). When no signing identity is supplied on macOS, the bundle and `.dmg` are left unsigned
-# for local developer packaging.
+# (ADR-0050, ADR-0083). When no signing identity is supplied on macOS, the bundle, `.zip` and `.dmg` are left
+# unsigned for local developer packaging.
+#
+# The macOS `.zip` is what an update installs from (ADR-0098); the `.dmg` stays for a person dragging the app into
+# Applications from a browser.
 #
 # Kept to what macOS's bash 3.2 runs, and to what Git Bash on Windows has.
 
@@ -196,6 +200,25 @@ verify_nested_shaman_untouched() {
     fi
 }
 
+# Unpacks the macOS `.zip` into `dest` as an updater does, and checks it holds the bundle as packaged: `Shaman.app`
+# at its root, still signed and still stapled where it was, carrying the released `shaman` byte for byte.
+verify_macos_zip() {
+    local zip=$1 original_shaman=$2 dest=$3 signed=$4 notarized=$5 unpacked
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    ditto -x -k "$zip" "$dest"
+    unpacked="$dest/$APP_NAME.app"
+    [ -d "$unpacked" ] || fail "$zip does not hold $APP_NAME.app at its root"
+    if [ "$signed" = true ]; then
+        codesign --verify --deep --strict --verbose=2 "$unpacked"
+    fi
+    if [ "$notarized" = true ]; then
+        xcrun stapler validate "$unpacked"
+    fi
+    verify_nested_shaman_untouched "$original_shaman" "$unpacked/Contents/Helpers/shaman" "unpacked from the .zip"
+    rm -rf "$dest"
+}
+
 resolve_copy_dest() {
     local dest=$1 dir base
     dir=$(dirname "$dest")
@@ -353,10 +376,11 @@ main() {
             fi
             minimum=$("$root/crates/shaman-desktop/macos/minimum-version.sh")
 
-            local dmg_stage app file
+            local dmg_stage app file zip_file signed=false notarized=false
             dmg_stage="$work/dmg-stage"
             app="$dmg_stage/$APP_NAME.app"
             file="$stem.dmg"
+            zip_file="$stem.zip"
 
             mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
             cp -p "$app_path" "$app/Contents/MacOS/shaman-desktop"
@@ -369,7 +393,9 @@ main() {
             verify_nested_shaman_untouched "$shaman_path" "$app/Contents/Helpers/shaman" "after staging"
 
             if [ -n "$sign_identity" ]; then
+                signed=true
                 if [ "$skip_notarize" != true ]; then
+                    notarized=true
                     [ -n "$notary_key" ] || fail "--notary-key is required when signing (or pass --skip-notarize)"
                     [ -f "$notary_key" ] || fail "notary key not found: $notary_key"
                     [ -n "$notary_key_id" ] || fail "--notary-key-id is required when signing"
@@ -401,8 +427,16 @@ main() {
                     verify_nested_shaman_untouched "$shaman_path" "$app/Contents/Helpers/shaman" "after stapling bundle"
                 fi
             else
-                printf 'note: no --sign-identity supplied; building unsigned %s for local use.\n' "$file" >&2
+                printf 'note: no --sign-identity supplied; building unsigned %s and %s for local use.\n' \
+                    "$file" "$zip_file" >&2
             fi
+
+            # The updater's archive: the bundle as just stapled, zipped as Apple's notarization guide zips one, so it
+            # carries the bundle's ticket with no second trip to Apple. Made and checked before the `.dmg`, inside
+            # `$work` like it, so neither reaches `--out` unless both are whole.
+            local staged_zip="$work/$zip_file"
+            ditto -c -k --keepParent "$app" "$staged_zip"
+            verify_macos_zip "$staged_zip" "$shaman_path" "$work/zip-check" "$signed" "$notarized"
 
             if [ -n "$copy_dest" ]; then
                 # Copied after signing and stapling so attestation matches the exact executable inside the .dmg.
@@ -444,8 +478,9 @@ main() {
             fi
 
             mv -f "$staged_dmg" "$out_abs/$file"
-            (cd "$out_abs" && write_sha256 "$file")
-            printf 'Packaged %s\n' "$out_abs/$file"
+            mv -f "$staged_zip" "$out_abs/$zip_file"
+            (cd "$out_abs" && write_sha256 "$file" && write_sha256 "$zip_file")
+            printf 'Packaged %s\n' "$out_abs/$file" "$out_abs/$zip_file"
             ;;
 
         x86_64-pc-windows-msvc | aarch64-pc-windows-msvc)

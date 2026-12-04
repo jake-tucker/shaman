@@ -355,7 +355,22 @@ jobs:
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         # Shaman's package alone, so the schema the Pairing wire's guard turns on in the shared crates is never built
         # into the binary that ships.
-        run: cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman
+        env:
+          # The Team ID a macOS release verifies an update's Developer ID signature against (ADR-0098), compiled in
+          # from the same repository secret the binary is signed under. No other build gets it.
+          SHAMAN_APPLE_TEAM_ID: ${{ env.RELEASE_TAG != '' && runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_TAG" ] && [ "$RUNNER_OS" = macOS ]; then
+            if [ -z "$SHAMAN_APPLE_TEAM_ID" ]; then
+              echo "::error::The APPLE_TEAM_ID secret is not set; run scripts/macos-signing-wizard.sh to create it."
+              exit 1
+            fi
+          else
+            # Unset rather than empty, so any other build compiles in no Team ID at all.
+            unset SHAMAN_APPLE_TEAM_ID
+          fi
+          cargo build --profile "$BUILD_PROFILE" --locked --target "$TARGET" --package shaman
 
       # The macOS binary links only what every Mac it runs on already carries, the Secure Enclave bridge's Swift
       # runtime and CryptoKit included, so it runs as a bare executable and inside Shaman.app alike, with no

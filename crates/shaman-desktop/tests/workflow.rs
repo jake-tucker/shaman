@@ -224,6 +224,33 @@ fn workflow_job(workflow: &str, job_name: &str) -> String {
     lines.join("\n")
 }
 
+/// Returns the lines of the step named `name` in a job as [`workflow_job`] returns it.
+fn workflow_step(job: &str, name: &str) -> String {
+    let header = format!("- name: {name}");
+    let mut collecting = None;
+    let mut lines = Vec::new();
+    for line in job.lines() {
+        let indent = line.len() - line.trim_start().len();
+        match collecting {
+            None if line.trim_start() == header => {
+                collecting = Some(indent);
+                lines.push(line);
+            }
+            Some(step_indent) => {
+                let next_step = indent == step_indent && line.trim_start().starts_with("- ");
+                let out_of_steps = !line.trim().is_empty() && indent < step_indent;
+                if next_step || out_of_steps {
+                    break;
+                }
+                lines.push(line);
+            }
+            None => {}
+        }
+    }
+    assert!(!lines.is_empty(), "job has no step named `{name}`");
+    lines.join("\n")
+}
+
 #[test]
 fn release_packaging_workflow_contract() {
     let root = root();
@@ -286,6 +313,25 @@ fn release_packaging_workflow_contract() {
         );
     }
 
+    // Each target's desktop archives: the updater's on every target, and on macOS the `.dmg` a person drags into
+    // Applications beside the `.zip` the updater and `install.sh` take (ADR-0098).
+    for (target, archives) in [
+        ("x86_64-unknown-linux-gnu", "desktop_archives: tar.gz,"),
+        ("aarch64-unknown-linux-gnu", "desktop_archives: tar.gz,"),
+        ("aarch64-apple-darwin", "desktop_archives: \"dmg zip\","),
+        ("x86_64-pc-windows-msvc", "desktop_archives: zip,"),
+        ("aarch64-pc-windows-msvc", "desktop_archives: zip,"),
+    ] {
+        let entry = package_job
+            .lines()
+            .find(|line| line.contains(&format!("target: {target},")))
+            .unwrap_or_else(|| panic!("package job has no matrix entry for {target}"));
+        assert!(
+            entry.contains(archives),
+            "{target}'s matrix entry does not carry `{archives}`: {entry}"
+        );
+    }
+
     // Re-run idempotence, bare archive checksum verification, unified packaging script, attestation before upload.
     for required in [
         "skip=true",
@@ -294,15 +340,38 @@ fn release_packaging_workflow_contract() {
         "scripts/package-desktop.sh",
         "--copy-executable",
         "actions/attest@",
-        "dist/${{ steps.asset.outputs.desktop_file }}",
-        "dist/attest/shaman-desktop${{ matrix.exe }}",
-        "gh release upload \"$RELEASE_TAG\" \"dist/$FILE\" \"dist/$FILE.sha256\"",
+        "gh release upload \"$RELEASE_TAG\" \"${files[@]}\"",
     ] {
         assert!(
             package_job.contains(required),
             "package job is missing `{required}`"
         );
     }
+
+    // A target counts as attached only once every one of its files is: on macOS all four of the `.dmg`, the `.zip`
+    // and their checksums. Each archive is attached beside its checksum, and every archive is attested together with
+    // the packaged executable.
+    let naming = workflow_step(&package_job, "Name the assets");
+    for required in [
+        "files+=(\"$desktop_stem.$archive\" \"$desktop_stem.$archive.sha256\")",
+        "subjects+=(\"dist/$desktop_stem.$archive\")",
+        "subjects+=(\"dist/attest/shaman-desktop$EXE\")",
+    ] {
+        assert!(
+            naming.contains(required),
+            "naming the desktop assets is missing `{required}`"
+        );
+    }
+    let existing = workflow_step(&package_job, "Check the release for these desktop assets");
+    assert!(
+        existing.contains("if [ \"$uploaded\" = \"${#files[@]}\" ]; then"),
+        "a target must count as attached only once every one of its desktop files is uploaded"
+    );
+    let attest = workflow_step(&package_job, "Attest the build provenance");
+    assert!(
+        attest.contains("subject-path: ${{ steps.asset.outputs.subjects }}"),
+        "every desktop archive and the packaged executable must be attested"
+    );
     let attest_pos = package_job.find("actions/attest@").unwrap();
     let upload_pos = package_job.find("gh release upload").unwrap();
     assert!(
@@ -330,6 +399,66 @@ fn release_packaging_workflow_contract() {
             desktop_caller.contains(permission),
             "release.yml's desktop job is missing permission `{permission}`"
         );
+    }
+}
+
+/// A macOS release build of the app compiles in the Team ID an update's Developer ID signature is verified against
+/// (ADR-0098), from the repository's own `APPLE_TEAM_ID` secret; no other build gets it. No build of the app follows
+/// a Release Track until the release keys are provisioned: the cutover that commits them sets `SHAMAN_RELEASE_TRACK`.
+#[test]
+fn a_macos_release_build_compiles_in_the_team_id_and_follows_no_track_yet() {
+    let desktop_yml =
+        std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
+    let package_job = workflow_job(&desktop_yml, "package");
+    let build = workflow_step(&package_job, "Build shaman-desktop");
+    for required in [
+        "SHAMAN_APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}",
+        "cargo build --profile dist --locked --target \"$TARGET\" --package shaman-desktop",
+        "unset SHAMAN_APPLE_TEAM_ID",
+    ] {
+        assert!(
+            build.contains(required),
+            "building shaman-desktop for a release is missing `{required}`"
+        );
+    }
+    for job in ["rune-pins", "desktop"] {
+        assert!(
+            !workflow_job(&desktop_yml, job).contains("SHAMAN_APPLE_TEAM_ID"),
+            "only a release build compiles in the Team ID, not the `{job}` job"
+        );
+    }
+    assert!(
+        !desktop_yml.contains("SHAMAN_RELEASE_TRACK"),
+        "desktop.yml must not build for a Release Track before the release keys are committed"
+    );
+}
+
+/// On macOS the updater's `.zip` is made of the stapled bundle as soon as stapling is validated, so it carries the
+/// notarization ticket with no second trip to Apple, and is checked unpacked before the `.dmg` is made.
+#[test]
+fn the_macos_zip_is_made_from_the_stapled_bundle_and_checked_unpacked() {
+    let package_sh = std::fs::read_to_string(root().join("scripts/package-desktop.sh")).unwrap();
+    let position = |needle: &str| {
+        package_sh
+            .find(needle)
+            .unwrap_or_else(|| panic!("scripts/package-desktop.sh is missing `{needle}`"))
+    };
+    let staple = position("xcrun stapler staple \"$app\"");
+    let zip = position("ditto -c -k --keepParent \"$app\" \"$staged_zip\"");
+    let check = position("verify_macos_zip \"$staged_zip\"");
+    let dmg = position("hdiutil create");
+    assert!(
+        staple < zip && zip < check && check < dmg,
+        "the .zip must be made after stapling, checked, and only then the .dmg made"
+    );
+    for required in [
+        "ditto -x -k \"$zip\" \"$dest\"",
+        "codesign --verify --deep --strict --verbose=2 \"$unpacked\"",
+        "xcrun stapler validate \"$unpacked\"",
+        "verify_nested_shaman_untouched \"$original_shaman\" \"$unpacked/Contents/Helpers/shaman\"",
+        "write_sha256 \"$zip_file\"",
+    ] {
+        position(required);
     }
 }
 
@@ -729,6 +858,46 @@ fn packaging_script_produces_valid_macos_dmg_with_workspace_version() {
     let dmg_name = format!("shaman-desktop-{tag}-{target}.dmg");
     verify_sha256_file(&out_dir, &format!("{dmg_name}.sha256"));
     assert_eq!(std::fs::read(&attest_mac).unwrap(), app_bytes);
+
+    // Beside the `.dmg`, the `.zip` the updater and `install.sh` take: `Shaman.app` alone at its root, unpacked by
+    // `ditto` as an updater unpacks it, carrying the released `shaman` byte for byte.
+    let zip_name = format!("shaman-desktop-{tag}-{target}.zip");
+    verify_sha256_file(&out_dir, &format!("{zip_name}.sha256"));
+    let zip_unpack = tmp.path().join("zip-unpack");
+    let unzip = Command::new("ditto")
+        .args(["-x", "-k"])
+        .arg(out_dir.join(&zip_name))
+        .arg(&zip_unpack)
+        .output()
+        .expect("ditto runs");
+    assert!(
+        unzip.status.success(),
+        "ditto could not unpack the .zip: {}",
+        String::from_utf8_lossy(&unzip.stderr)
+    );
+    let zip_entries: Vec<String> = std::fs::read_dir(&zip_unpack)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        zip_entries,
+        vec!["Shaman.app"],
+        "the .zip must hold Shaman.app alone"
+    );
+    let zipped = zip_unpack.join("Shaman.app");
+    assert_eq!(
+        std::fs::read(zipped.join("Contents/Helpers/shaman")).unwrap(),
+        shaman_bytes,
+        "the .zip's nested shaman must be byte-for-byte identical"
+    );
+    assert_eq!(
+        std::fs::read(zipped.join("Contents/MacOS/shaman-desktop")).unwrap(),
+        app_bytes
+    );
+    assert!(
+        zipped.join("Contents/Info.plist").is_file(),
+        "the .zip's bundle must carry its Info.plist"
+    );
 
     let mount_point = tmp.path().join("mnt");
     std::fs::create_dir_all(&mount_point).unwrap();
