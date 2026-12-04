@@ -80,6 +80,8 @@ use crate::{
 #[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
+mod identity_notice_tests;
+#[cfg(test)]
 mod replacement_tests;
 #[cfg(test)]
 mod tests;

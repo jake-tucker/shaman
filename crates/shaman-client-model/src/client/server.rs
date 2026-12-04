@@ -390,6 +390,7 @@ impl ClientModel {
             // The lifecycle stream is the local Server's, so how its identity
             // key stands is always the Client's own Server's.
             ManagedEvent::IdentityStanding(standing) => {
+                self.notices.receive_identity_standing(standing);
                 self.hear_identity_standing(standing.clone());
             }
             ManagedEvent::SettingsSnapshot(snapshot) => {

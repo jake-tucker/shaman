@@ -1088,6 +1088,28 @@ pub(crate) const SCENES: &[Scene] = &[
         w.model.clear_composer_line();
         w.show_draft();
     }),
+    // This machine's Server keeps its identity key in software where hardware could keep it instead.
+    ("notice-strip-identity", |w| {
+        working(w, Platform::current());
+        let _ = w.apply(ClientEvent::Lifecycle {
+            event: Box::new(shaman_client_model::events::ManagedEvent::IdentityStanding(
+                shaman_protocol::IdentityStanding {
+                    backing: shaman_protocol::IdentityBacking::Software {
+                        tier: shaman_protocol::SoftwareFallbackTier::System,
+                        fingerprint: "sha256:soft".to_owned(),
+                        hardware_available: true,
+                        notice_dismissed: false,
+                    },
+                    allow_software: None,
+                    release_build: true,
+                    blast_radius: shaman_protocol::IdentityBlastRadius::default(),
+                    startup_serving_blocked: None,
+                    runtime_permanent_failure: None,
+                },
+            )),
+            moment: crate::model::moment(),
+        });
+    }),
     // "Restart server" confirmation dialog (idle) with working Sessions that will be interrupted.
     ("restart-confirm", |w| {
         working(w, Platform::current());

@@ -143,8 +143,17 @@ impl NoticeStrip {
             _ => true,
         });
         for notice in active_model {
+            // The detail of the diagnostics, and of the identity key that
+            // stopped Serving or was refused, is in the Log; nothing is of a
+            // software-backed key hardware could keep instead.
             let action = match notice.kind {
-                NoticeKind::SettingsDiagnostics if has_log => Some(NoticeAction::ShowLog),
+                NoticeKind::SettingsDiagnostics
+                | NoticeKind::IdentityStartupBlocked
+                | NoticeKind::IdentityRuntimeFailed
+                    if has_log =>
+                {
+                    Some(NoticeAction::ShowLog)
+                }
                 _ => None,
             };
             self.raise(StripNotice {
@@ -191,10 +200,18 @@ impl Window {
         }
     }
 
-    /// Closes the Notice currently standing in the notice strip.
+    /// Closes the Notice currently standing in the notice strip. One whose
+    /// dismissal this machine's Server keeps — that of a software-backed
+    /// identity key hardware could keep instead — has the Server keep it, so
+    /// it stays closed across Server restarts and on every Client.
     pub(crate) fn dismiss_notice(&mut self) {
         if let Some(StripNoticeId::Model(model_id)) = self.notices.dismiss_current() {
             self.model.notices_mut().dismiss(&model_id);
+            if let Some(dismissal) = model_id.persisted_dismissal() {
+                self.reply(vec![crate::run::Ask::Own(
+                    crate::run::OwnRequest::DismissIdentitySoftwareNotice(dismissal),
+                )]);
+            }
         }
     }
 
@@ -370,6 +387,7 @@ mod tests {
             "notice-strip-shell-failed",
             "notice-strip-pairing-ended",
             "notice-strip-remote-incompatible",
+            "notice-strip-identity",
         ] {
             let Opened { mut rt, .. } = Opening::new().open();
             pose(&mut rt, scene);
@@ -649,6 +667,129 @@ mod tests {
         land(
             &mut rt,
             crate::start::StartEvent::ShellEnvironment(ShellEnvOutcome::Skipped),
+        );
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    fn identity(
+        backing: shaman_protocol::IdentityBacking,
+        problem: Option<&str>,
+    ) -> shaman_protocol::IdentityStanding {
+        let problem = problem.map(|cause| shaman_protocol::IdentityKeyProblem {
+            disposition: shaman_protocol::IdentityProblemDisposition::ConfirmedPermanentLoss,
+            hardware_backend: Some("TPM 2.0".to_owned()),
+            cause: cause.to_owned(),
+            remediation: String::new(),
+            blast_radius: None,
+        });
+        shaman_protocol::IdentityStanding {
+            backing,
+            allow_software: None,
+            release_build: true,
+            blast_radius: shaman_protocol::IdentityBlastRadius::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: problem,
+        }
+    }
+
+    fn software(notice_dismissed: bool) -> shaman_protocol::IdentityBacking {
+        shaman_protocol::IdentityBacking::Software {
+            tier: shaman_protocol::SoftwareFallbackTier::File,
+            fingerprint: "sha256:soft".to_owned(),
+            hardware_available: true,
+            notice_dismissed,
+        }
+    }
+
+    #[test]
+    fn an_identity_key_the_hardware_refused_points_at_serve_in_shaman_and_offers_the_log() {
+        let Opened {
+            mut rt, recorded, ..
+        } = Opening::new().open();
+        let _replies = running(&mut rt);
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                shaman_protocol::IdentityBacking::None,
+                Some("the TPM was cleared"),
+            ))),
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "This server's hardware identity key can no longer sign — run shaman and open /serve \
+             to recover."
+        );
+        assert_eq!(
+            element(&rt, "notice-strip-action").label.as_deref(),
+            Some("Show log")
+        );
+        press(&mut rt, "notice-strip-action");
+        assert!(recorded.revealed.borrow()[0].ends_with("server.log"));
+
+        // Started again with a new identity, the Server says so, and it goes.
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                shaman_protocol::IdentityBacking::None,
+                None,
+            ))),
+        );
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
+    fn closing_the_software_key_notice_asks_the_server_to_keep_it_closed_for_that_key() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let mut replies = running(&mut rt);
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                software(false),
+                None,
+            ))),
+        );
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "This server's identity key is software-backed, and hardware security is available — \
+             run shaman and open /serve to move to hardware."
+        );
+        assert!(
+            find(&rt, "notice-strip-action").is_none(),
+            "nothing of it is in the log"
+        );
+        let _ = asked(&mut replies);
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+        let asks = asked(&mut replies);
+        assert!(
+            asks.iter().any(|ask| matches!(
+                ask,
+                crate::run::Ask::Own(crate::run::OwnRequest::DismissIdentitySoftwareNotice(
+                    shaman_protocol::IdentityNoticeDismissal { fingerprint }
+                )) if fingerprint == "sha256:soft"
+            )),
+            "the dismissal is kept by the server: {asks:?}"
+        );
+    }
+
+    #[test]
+    fn the_software_key_notice_closed_by_another_client_goes_from_the_strip() {
+        let Opened { mut rt, .. } = Opening::new().open();
+        let _replies = running(&mut rt);
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                software(false),
+                None,
+            ))),
+        );
+        assert!(find(&rt, "notice-strip-text").is_some());
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                software(true),
+                None,
+            ))),
         );
         assert!(find(&rt, "notice-strip-text").is_none());
     }

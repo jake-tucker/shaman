@@ -8,7 +8,10 @@
 //! a time — the desktop app in its notice strip across the top of the main
 //! view — and may keep Notices of its own beside these.
 
-use shaman_protocol::{Outlook, SettingsDiagnostic, SettingsDiagnosticSeverity};
+use shaman_protocol::{
+    IdentityBacking, IdentityNoticeDismissal, IdentityStanding, Outlook, SettingsDiagnostic,
+    SettingsDiagnosticSeverity,
+};
 
 use crate::remotes::{RemoteLeftReason, RemoteRenames};
 
@@ -19,6 +22,20 @@ pub const SERVER_RESTARTED: &str = crate::connection::SERVER_RESTARTED;
 /// What the desktop app tells its reader while this machine's Server has not
 /// yet been onboarded in a terminal.
 pub const NOT_ONBOARDED: &str = "Finish setting up Shaman in a terminal: run `shaman`";
+
+/// What the Notice of Serving that could not start, as the Server started,
+/// for want of its identity key says, before where to act on it.
+pub const IDENTITY_STARTUP_BLOCKED: &str =
+    "Serving could not start because hardware identity is unavailable";
+
+/// What the Notice of an identity key the hardware refused for good while the
+/// Server ran says, before where to act on it.
+pub const IDENTITY_RUNTIME_FAILED: &str = "This server's hardware identity key can no longer sign";
+
+/// What the Notice of a software-backed identity key that hardware could keep
+/// instead says, before where to act on it.
+pub const IDENTITY_SOFTWARE_KEY: &str =
+    "This server's identity key is software-backed, and hardware security is available";
 
 /// How loudly a Notice reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +65,34 @@ pub enum NoticeKind {
     /// The Remote the Outlook was turned toward ended its Pairing or could not
     /// be spoken with, turning the Outlook back to this machine's Landing.
     RemoteEnded,
+    /// Serving, asked for as this machine's own Server started, could not
+    /// start for want of its identity key.
+    IdentityStartupBlocked,
+    /// The hardware refused this machine's own Server's identity key for good
+    /// while the Server ran.
+    IdentityRuntimeFailed,
+    /// This machine's own Server's identity key is software-backed where
+    /// hardware could keep it instead.
+    IdentitySoftwareKeyHardwareAvailable,
+}
+
+impl NoticeKind {
+    /// What the reader does at `/serve` about a Notice of this kind, where it
+    /// is one of the Server's identity key: each points there, where its
+    /// reader acts on fallback, replacement or recovery.
+    pub fn identity_act(&self) -> Option<&'static str> {
+        match self {
+            Self::IdentityStartupBlocked => Some("resolve"),
+            Self::IdentityRuntimeFailed => Some("recover"),
+            Self::IdentitySoftwareKeyHardwareAvailable => Some("move to hardware"),
+            Self::ServerRestarted
+            | Self::SettingsDiagnostics
+            | Self::DocumentDiffers
+            | Self::NewerRemote(_)
+            | Self::AttachmentsDemoted
+            | Self::RemoteEnded => None,
+        }
+    }
 }
 
 /// The exact condition a Notice speaks for: once dismissed, that identity
@@ -68,6 +113,30 @@ pub enum NoticeIdentity {
     /// One return to this machine's Landing from an ended or incompatible
     /// Remote, numbered monotonically.
     RemoteEnded(u64),
+    /// Serving could not start for want of the identity key, for this cause.
+    IdentityStartupBlocked(String),
+    /// The hardware refused the identity key for good, for this cause.
+    IdentityRuntimeFailed(String),
+    /// The software-backed identity key of this fingerprint could be kept by
+    /// hardware instead.
+    IdentitySoftwareKeyHardwareAvailable(String),
+}
+
+impl NoticeIdentity {
+    /// What this machine's own Server is asked to keep of this condition's
+    /// dismissal, where it keeps any: only the Notice of a software-backed
+    /// key hardware could keep stays dismissed for that key's fingerprint
+    /// across Server restarts, and for every Client of it.
+    pub fn persisted_dismissal(&self) -> Option<IdentityNoticeDismissal> {
+        match self {
+            Self::IdentitySoftwareKeyHardwareAvailable(fingerprint) => {
+                Some(IdentityNoticeDismissal {
+                    fingerprint: fingerprint.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One Notice held by the model.
@@ -226,6 +295,82 @@ impl ModelNotices {
             identity: NoticeIdentity::RemoteEnded(self.remote_endings),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
+        });
+    }
+
+    /// Takes how this machine's own Server's identity key stands, raising each
+    /// identity Notice its standing calls for and withdrawing each it no
+    /// longer does. A debug build, or one Cargo runs, keeps its key in a file
+    /// and is warned of nothing.
+    pub(crate) fn receive_identity_standing(&mut self, standing: &IdentityStanding) {
+        let release = standing.release_build;
+        let blocked = standing
+            .startup_serving_blocked
+            .as_ref()
+            .filter(|_| release)
+            .map(|problem| {
+                (
+                    NoticeIdentity::IdentityStartupBlocked(problem.cause.clone()),
+                    NoticeSeverity::Warning,
+                )
+            });
+        self.stand(
+            NoticeKind::IdentityStartupBlocked,
+            IDENTITY_STARTUP_BLOCKED,
+            blocked,
+        );
+        let failed = standing
+            .runtime_permanent_failure
+            .as_ref()
+            .filter(|_| release)
+            .map(|problem| {
+                (
+                    NoticeIdentity::IdentityRuntimeFailed(problem.cause.clone()),
+                    NoticeSeverity::Error,
+                )
+            });
+        self.stand(
+            NoticeKind::IdentityRuntimeFailed,
+            IDENTITY_RUNTIME_FAILED,
+            failed,
+        );
+        let software = match &standing.backing {
+            IdentityBacking::Software {
+                fingerprint,
+                hardware_available: true,
+                notice_dismissed: false,
+                ..
+            } if release => Some((
+                NoticeIdentity::IdentitySoftwareKeyHardwareAvailable(fingerprint.clone()),
+                NoticeSeverity::Warning,
+            )),
+            _ => None,
+        };
+        self.stand(
+            NoticeKind::IdentitySoftwareKeyHardwareAvailable,
+            IDENTITY_SOFTWARE_KEY,
+            software,
+        );
+    }
+
+    /// Raises the identity Notice of `kind`, saying `summary`, as `raised`
+    /// names it, or withdraws any of that kind where nothing is.
+    fn stand(
+        &mut self,
+        kind: NoticeKind,
+        summary: &str,
+        raised: Option<(NoticeIdentity, NoticeSeverity)>,
+    ) {
+        let Some((identity, severity)) = raised else {
+            self.withdraw_kind(&kind);
+            return;
+        };
+        let act = kind.identity_act().unwrap_or("resolve");
+        self.raise(ModelNotice {
+            text: format!("{summary} — run `shaman` and open /serve to {act}."),
+            kind,
+            identity,
+            severity,
         });
     }
 
