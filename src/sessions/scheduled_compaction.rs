@@ -36,7 +36,7 @@
 //! judged are the store's to hold ([`ArmedStretches`]) rather than any
 //! actor's, so they outlive the actor that found a stretch: one stopped with
 //! its tree evicted, and the one started for the Session after. They are
-//! held in memory alone (ADR 0074). A stretch is only ever judged at or after its
+//! held in memory alone (ADR 0102). A stretch is only ever judged at or after its
 //! moment, and one first found only after that moment is skipped, so a
 //! Server restarted after a stretch was judged finds it past due and skips
 //! it again with nothing stored to say so.

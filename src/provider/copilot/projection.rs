@@ -61,7 +61,7 @@
 //! to be read against whichever Turn had opened by the time it was projected.
 //!
 //! An idle is not always the Turn's end, though: the Turn holds it, and settles as it said once
-//! nothing holds the Turn open, while Copilot still compacts (ADR 0042) or while a steer Copilot
+//! nothing holds the Turn open, while Copilot still compacts (ADR 0101) or while a steer Copilot
 //! accepted has not been taken up, which Copilot then runs as a run of its own that belongs to the
 //! Turn the steer joined ([`super::steers`]). An idle the reader's interrupt ended in settles the
 //! Turn whatever steer is outstanding.
@@ -90,7 +90,7 @@
 //! Session rather than in a stretch of its loop, so the main conversation's compaction holds the
 //! stretch it fell in open past the loop's idle — a steer meanwhile hands the stretch back to the
 //! loop it wakes — and one reported while no Turn runs begins a Continuation of its own that its
-//! settle settles (ADR 0042, [`CopilotCorrelation::project_compaction`]). Copilot owns any
+//! settle settles (ADR 0101, [`CopilotCorrelation::project_compaction`]). Copilot owns any
 //! Continuation it compacts in, so stopping it — by interrupt or by the next Prompt — cancels the
 //! compaction (`session.history.cancelBackgroundCompaction`), which the loop's abort leaves
 //! running. A cancel that finds nothing to cancel came too late: the compaction had already ended,
@@ -4209,7 +4209,7 @@ impl CopilotCorrelation {
     /// Copilot compacts in the background of the Session, so its loop can go idle while it still
     /// summarises. The stretch is not over until the compaction is — settling it now would fail a
     /// Compaction Copilot is about to complete — so the idle is held, and the compaction settling
-    /// settles the stretch as the idle said (ADR 0042). Nor is it over while a steer Copilot
+    /// settles the stretch as the idle said (ADR 0101). Nor is it over while a steer Copilot
     /// accepted is still to be taken up, which Copilot runs once its loop has gone idle: the idle
     /// is held for the run that steer begins, unless the abort ended in it.
     fn project_loop_idle(&mut self, aborted: bool) -> Vec<ProviderEvent> {

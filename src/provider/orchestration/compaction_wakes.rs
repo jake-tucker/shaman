@@ -1,5 +1,5 @@
 //! Holding the wake of a scheduled Compaction where no Provider actor runs
-//! (ADR 0074). It judges by the rule the Session store holds, as the actor
+//! (ADR 0102). It judges by the rule the Session store holds, as the actor
 //! does.
 //!
 //! A Session's actor holds the wake of its own scheduled Compaction while it
