@@ -1,0 +1,127 @@
+name: Probe 982
+
+# Throwaway CI verification spikes for issue #982 (Map: hardware-backed server identity keys, #974).
+# Orphan branch holding only these probes so no other workflow runs on it.
+on:
+  push:
+    branches:
+      - probe/982-hardware-identity-spikes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-swtpm:
+    name: Linux swtpm (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install swtpm
+        run: sudo apt-get update && sudo apt-get install -y swtpm swtpm-tools
+
+      - name: Verify shaman-macos-enclave is a no-op on Linux
+        run: cargo check --manifest-path probe-macos-enclave/crates/shaman-macos-enclave/Cargo.toml
+
+      - name: Run swtpm framing + tpm2-protocol probe
+        run: |
+          mkdir -p out
+          (
+            echo "runner=${{ matrix.runner }} arch=$(uname -m)"
+            cargo run --manifest-path probe-linux-swtpm/Cargo.toml
+          ) 2>&1 | tee "out/linux-swtpm-${{ matrix.runner }}.txt"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: probe-982-linux-${{ matrix.runner }}
+          path: out/
+          retention-days: 7
+
+  macos-enclave:
+    name: macOS enclave build + Developer ID + notarytool
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Build, verify linkage, sign and notarize
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash probe-macos-enclave/notarize.sh
+
+      - name: Remove signing keychain and keys
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-api-key.p8"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: probe-982-macos
+          path: out/
+          retention-days: 7
+
+  windows-cng-probe:
+    name: Windows CNG probe (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Verify shaman-macos-enclave is a no-op on Windows
+        run: cargo check --manifest-path probe-macos-enclave/crates/shaman-macos-enclave/Cargo.toml
+
+      - name: Run Windows CNG no-vTPM probe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $outFile = "out/windows-cng-${{ matrix.runner }}.txt"
+          "runner=${{ matrix.runner }}" | Tee-Object -FilePath $outFile
+          try {
+            "=== Get-Tpm ===" | Tee-Object -FilePath $outFile -Append
+            Get-Tpm | Out-String | Tee-Object -FilePath $outFile -Append
+          } catch {
+            "Get-Tpm error: $_" | Tee-Object -FilePath $outFile -Append
+          }
+          "=== probe-windows-cng ===" | Tee-Object -FilePath $outFile -Append
+          cargo run --manifest-path probe-windows-cng/Cargo.toml 2>&1 | Tee-Object -FilePath $outFile -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: probe-982-windows-${{ matrix.runner }}
+          path: out/
+          retention-days: 7

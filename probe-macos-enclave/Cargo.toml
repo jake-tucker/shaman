@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/shaman-macos-enclave"]
+
+[package]
+name = "probe-macos-enclave"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ring = "0.17.14"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+shaman-macos-enclave = { path = "crates/shaman-macos-enclave" }
+
+[profile.dist]
+inherits = "release"
+strip = true
+lto = "fat"
+codegen-units = 1
