@@ -194,6 +194,26 @@ async fn a_stop_owed_a_remote_is_owed_it_no_longer_once_the_parents_server_resta
 }
 
 #[tokio::test]
+async fn the_stop_a_restart_owes_a_remote_not_answering_reaches_it_once_it_answers() {
+    let mut paired = PairedServers::start("remote-delegation-restart-stop-owed", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (_session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    drop(delegating);
+    paired.serving.route_mut().set_online(false).await;
+
+    paired.peer = paired.peer.restart().await;
+    // Several retry intervals pass with the Remote not answering the stop.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    paired.serving.route_mut().set_online(true).await;
+
+    timeout(PROGRESS_DEADLINE, provider.next_interrupt())
+        .await
+        .expect("the stop the restart owes reaches the Subagent once its Remote answers")
+        .succeed();
+    paired.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_remote_revoking_this_server_fails_its_working_subagent_tells_the_parent_and_lets_it_go()
 {
     let mut paired = PairedServers::start("remote-delegation-revoked", timings()).await;

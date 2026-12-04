@@ -435,8 +435,8 @@ pub(crate) struct TakenUp {
     pub(crate) orphans: Vec<RemoteSubagentRow>,
     /// Those whose records changed as they were taken up.
     pub(crate) rerecorded: Vec<SessionId>,
-    /// Those whose stretches this restart failed, each asked once to stop
-    /// there.
+    /// Those whose stretches this restart failed, each to be asked to stop
+    /// there until its Remote answers.
     pub(crate) to_stop: Vec<RemoteTarget>,
     /// Those wanted followed: owing more, or standing in a watched tree.
     pub(crate) to_follow: Vec<SessionId>,
@@ -448,7 +448,7 @@ impl SessionStore {
     /// is owed a deletion on its Remote. One whose stretch stood open when
     /// Shaman stopped was told of by no one since, so its row settles as
     /// failed once its Transcript is read (ADR 0029), this Server lets go of
-    /// its work, and its Remote is asked once to stop it; a stop owed from
+    /// its work, and its Remote is to be asked to stop it; a stop owed from
     /// before the restart is owed no longer. Each tree a Client already
     /// watches is told of what it holds.
     pub(crate) fn take_up_remote_subagents(&self, rows: Vec<RemoteSubagentRow>) -> TakenUp {
