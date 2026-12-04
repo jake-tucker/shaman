@@ -26,6 +26,7 @@ use super::super::{
     render::{shimmered_label_spans, working_duration},
     slots::truncate_to_width,
     spinner,
+    subagent_place::Separator,
     transcript::{humanized_duration, subagent_marker},
 };
 use super::{
@@ -46,10 +47,6 @@ const MONITORING: &str = "monitoring";
 /// of its Model and time, which it has nothing current to say of — and in
 /// place of its Title, where the Remote never said one.
 const NOT_ANSWERING: &str = "not answering";
-
-/// What parts a Remote's name from the Workspace after it on an entry's
-/// location line.
-const REMOTE_SEPARATOR: &str = " · ";
 
 impl Section for SubagentsSection {
     fn name(&self) -> &'static str {
@@ -642,13 +639,10 @@ fn location_parts(
 ) -> LocationParts {
     // One whose Remote does not answer keeps the Workspace it was last known
     // by, where it was known by one.
-    let workspace = if location.workspace_path.as_os_str().is_empty() {
-        String::new()
-    } else {
-        context
-            .places
-            .workspace_name(lives_on, &location.workspace_path)
-    };
+    let place = context
+        .places
+        .place(location.remote, lives_on, &location.workspace_path);
+    let workspace = place.workspace;
     let icon = (context.show_icons && !workspace.is_empty()).then(|| {
         location
             .workspace_icon
@@ -658,7 +652,7 @@ fn location_parts(
     });
     LocationParts {
         guides,
-        remote: location.remote,
+        remote: place.remote,
         remote_icon: context
             .show_icons
             .then(|| context.places.remote_glyph(reach)),
@@ -831,15 +825,15 @@ fn location_line(
         // The Remote's name keeps at least a character and the ellipsis
         // where it is cut, its glyph beside it, or gives way altogether.
         Some(remote) => {
-            let room = line
-                .room_beside(&[])
-                .saturating_sub(workspace_width + REMOTE_SEPARATOR.width() + remote_icon_width);
+            let room = line.room_beside(&[]).saturating_sub(
+                workspace_width + Separator::Middot.text().width() + remote_icon_width,
+            );
             if room >= remote.width().min(2) {
                 if let Some(remote_icon) = remote_icon {
                     line.push(remote_icon, theme.text.subdued);
                 }
                 line.push(truncate_to_width(remote, room), theme.text.subdued);
-                line.push(REMOTE_SEPARATOR.to_owned(), theme.text.subdued);
+                line.push(Separator::Middot.text().to_owned(), theme.text.subdued);
             }
         }
         None => {}

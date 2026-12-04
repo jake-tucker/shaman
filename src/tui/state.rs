@@ -3012,10 +3012,11 @@ impl TuiState {
                     catalog: self.model_picker.catalog_names(),
                     outlook: &reference.origin,
                     revision: self.model_picker.catalog_revision(&reference.origin),
-                    places: Some(SpawnPlaces {
-                        pairings: &pairings,
-                        places: self.places(),
-                    }),
+                }),
+                Some(SpawnPlaces {
+                    heading: &reference.origin,
+                    pairings: &pairings,
+                    places: self.places(),
                 }),
             )
         }))
@@ -3718,8 +3719,11 @@ impl TuiState {
                 catalog: self.model_picker.catalog_names(),
                 outlook: self.model.outlook(),
                 revision: self.model_picker.catalog_revision(self.model.outlook()),
-                // A claim has delegated nothing yet.
-                places: None,
+            }),
+            Some(SpawnPlaces {
+                heading: self.model.outlook(),
+                pairings: &self.model.pairings(),
+                places: self.places(),
             }),
         ))
     }

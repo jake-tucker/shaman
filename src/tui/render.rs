@@ -100,6 +100,7 @@ use super::{
         ClaimState, CommandId, ComposerMode, PointableSpan, QueuedPrompt, SessionInteraction,
         TranscriptViewport, TuiState,
     },
+    subagent_place::Separator,
     text_layout::{TextLayout, draw_row, drawn_character},
     theme_picker::ThemePickerRow,
     transcript::{TranscriptModelNames, TranscriptView, client_error_lines, model_display_name},
@@ -6328,14 +6329,16 @@ fn subagent_picker_entries(state: &TuiState) -> Vec<SubagentPickerEntry> {
                 .unwrap_or_default();
             let place = match (not_paired, location) {
                 (Some(not_paired), _) => format!(" · {not_paired}"),
-                (None, Some(location)) => {
-                    let workspace =
-                        places.workspace_name(Some(&row.session.origin), &location.workspace_path);
-                    match location.remote {
-                        Some(remote) => format!(" · {remote} · {workspace}"),
-                        None => format!(" · {workspace}"),
-                    }
-                }
+                (None, Some(location)) => format!(
+                    " · {}",
+                    places
+                        .place(
+                            location.remote,
+                            Some(&row.session.origin),
+                            &location.workspace_path,
+                        )
+                        .joined(Separator::Middot)
+                ),
                 (None, None) => String::new(),
             };
             let interventions = waiting
@@ -7991,7 +7994,6 @@ fn render_session_surface(
                         catalog: state.model_picker.catalog_names(),
                         outlook: &reference.origin,
                         revision: state.model_picker.catalog_revision(&reference.origin),
-                        places: None,
                     };
                     Some(model_display_name(Some(names), provider, model))
                 }),

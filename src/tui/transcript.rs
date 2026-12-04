@@ -216,9 +216,6 @@ pub(super) struct TranscriptModelNames<'a> {
     pub(super) catalog: CatalogNames<'a>,
     pub(super) outlook: &'a Outlook,
     pub(super) revision: u64,
-    /// How a delegation's row names where its Subagent was spawned, where
-    /// the Transcript names it at all.
-    pub(super) places: Option<SpawnPlaces<'a>>,
 }
 
 fn model_name<'a>(
@@ -371,6 +368,7 @@ impl TranscriptCache {
             width,
             hyperlinks,
             None,
+            None,
         )
     }
 
@@ -390,12 +388,14 @@ impl TranscriptCache {
         width: u16,
         hyperlinks: bool,
         model_names: Option<TranscriptModelNames<'_>>,
+        // How a delegation's row names where its Subagent was spawned: every
+        // Client's drawing names them, and only a test drawing none passes
+        // none.
+        places: Option<SpawnPlaces<'_>>,
     ) -> Ref<'_, TranscriptView> {
         let key = ViewKey {
             catalog_revision: model_names.map_or(0, |names| names.revision),
-            places_fingerprint: model_names
-                .and_then(|names| names.places)
-                .map_or(0, |places| places.fingerprint()),
+            places_fingerprint: places.map_or(0, |places| places.fingerprint(snapshot)),
             previews: previews.fingerprint(),
             generation,
             session_id: snapshot.session.id,
@@ -439,6 +439,7 @@ impl TranscriptCache {
                 theme,
                 width,
                 model_names,
+                places,
             );
             let same_layout = previous_key.is_some_and(|old| {
                 old.generation == key.generation
@@ -482,8 +483,9 @@ struct ViewKey {
     width: u16,
     hyperlinks: bool,
     catalog_revision: u64,
-    /// The Pairings a delegation's row names its Subagent's Remote through,
-    /// which may change under a Transcript already on screen.
+    /// What the delegation rows name of their Subagents' places, which a
+    /// Pairing or a Server's spelling of its paths may change under a
+    /// Transcript already on screen.
     places_fingerprint: u64,
     /// Which kinds of Activity are drawn at all, which the Settings decide
     /// rather than the reader's clicks. It is a rendering input outside the
@@ -1222,6 +1224,8 @@ struct UnitRenderContext<'a> {
     hyperlinks: bool,
     workspace: &'a Path,
     model_names: Option<TranscriptModelNames<'a>>,
+    /// How a delegation's row names where its Subagent was spawned.
+    places: Option<SpawnPlaces<'a>>,
 }
 
 /// How the TUI draws a unit the model planned: what its drawing is keyed
@@ -1352,6 +1356,7 @@ impl UnitRendering for TranscriptUnit<'_> {
             hyperlinks,
             workspace,
             model_names,
+            places,
             ..
         } = context;
         match self {
@@ -1385,6 +1390,7 @@ impl UnitRendering for TranscriptUnit<'_> {
                 hyperlinks,
                 workspace,
                 model_names,
+                places,
             ),
             Self::Group {
                 kind,
@@ -1411,6 +1417,7 @@ impl UnitRendering for TranscriptUnit<'_> {
                     hyperlinks,
                     workspace,
                     model_names,
+                    places,
                 );
                 indent_members(&mut projection.lines[start..]);
                 anchor
@@ -1648,6 +1655,7 @@ fn rebuild(
     theme: &Theme,
     width: u16,
     model_names: Option<TranscriptModelNames<'_>>,
+    places: Option<SpawnPlaces<'_>>,
 ) -> TranscriptView {
     let mut reusable: HashMap<UnitKey, UnitView> = previous
         .filter(|view| {
@@ -1675,6 +1683,7 @@ fn rebuild(
         hyperlinks: key.hyperlinks,
         workspace: &snapshot.session.execution_directory.path,
         model_names,
+        places,
     };
     let mut units = planned
         .iter()
@@ -2406,7 +2415,7 @@ fn render_activity(
     workspace: &Path,
 ) -> Option<UnitAnchor> {
     render_activity_with_model_names(
-        projection, activity, step, theme, width, hyperlinks, workspace, None,
+        projection, activity, step, theme, width, hyperlinks, workspace, None, None,
     )
 }
 
@@ -2422,6 +2431,7 @@ fn render_activity_with_model_names(
     hyperlinks: bool,
     workspace: &Path,
     model_names: Option<TranscriptModelNames<'_>>,
+    places: Option<SpawnPlaces<'_>>,
 ) -> Option<UnitAnchor> {
     match activity {
         Activity::Approval {
@@ -2681,7 +2691,7 @@ fn render_activity_with_model_names(
             SubagentRow {
                 status: *status,
                 name,
-                place: model_names.and_then(|names| names.places?.of(names.outlook, activity)),
+                place: places.and_then(|places| places.of(activity)),
                 description,
                 duration_ms: *duration_ms,
             },

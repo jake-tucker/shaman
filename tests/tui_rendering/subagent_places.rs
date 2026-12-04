@@ -1121,3 +1121,46 @@ fn the_aside_and_the_picker_read_one_tree_and_follow_a_remote_renamed_alike() {
         "and the aside opens the very session the picker names"
     );
 }
+
+#[test]
+fn a_delegation_row_is_drawn_again_once_its_remote_says_how_it_spells_its_paths() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let mut application = attached(
+        client(here, false, Some(None)),
+        delegating_session(
+            here,
+            ActivityStatus::Completed,
+            SessionId::new(),
+            Spawned {
+                origin: Some(TREE_NAME),
+                workspace_path: Some(remote_workspace("assistant")),
+            },
+        ),
+    );
+    let drawn = |application: &Application| {
+        rendered_application_rows_at(application, WIDTH, HEIGHT).join("\n")
+    };
+    assert!(
+        drawn(&application).contains("Subagent: Explore · studio › assistant:"),
+        "{}",
+        drawn(&application)
+    );
+
+    // studio answers how it spells its paths: that directory is its Sidekick
+    // Workspace, which goes by Sidekick.
+    let mut listing = crate::tui_rendering::support::workspace_listing(Vec::new());
+    listing.workspace_paths = shaman::protocol::WorkspacePaths::default()
+        .with_sidekick_workspace(&remote_workspace("assistant"));
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: Outlook::Remote(OUR_NAME.to_owned()),
+            event: ManagedEvent::WorkspaceListing(listing),
+        })
+        .expect("hear studio's workspace listing");
+    assert!(
+        drawn(&application).contains("Subagent: Explore · studio › Sidekick:"),
+        "the row already on screen is named in studio's own spelling: {}",
+        drawn(&application)
+    );
+}
