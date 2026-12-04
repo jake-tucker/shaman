@@ -220,10 +220,19 @@ impl TestServer {
         .await
     }
 
-    /// This Server stopped as a replacement and another started in its place on the same Channel, saying it is the
-    /// build `build`, as one an update moved to, whose `shaman` is `carried`: the Server's own user carries it too.
-    async fn replaced_by_build(self, build: String, carried: &Path) -> TestServer {
-        let (state, config_root, data_dir, channel) = self.stop_for_replacement().await;
+    /// A Server started in the place of one [stopped for replacement](Self::stop_for_replacement) on the same
+    /// Channel, saying it is the build `build`, as one an update moved to, whose `shaman` is `carried`: the Server's
+    /// own user carries it too.
+    async fn start_as_build(
+        (state, config_root, data_dir, channel): (
+            tempfile::TempDir,
+            tempfile::TempDir,
+            tempfile::TempDir,
+            &'static str,
+        ),
+        build: String,
+        carried: &Path,
+    ) -> TestServer {
         TestServer::start_with_provider(
             (state, config_root, data_dir),
             channel,

@@ -223,8 +223,14 @@ fn the_window_quits_for_the_build_an_apply_moved_to_once_its_server_answers_as_i
     std::fs::rename(&carried, carrying.path().join("shaman.old")).expect("set the old build aside");
     std::fs::rename(&new_build, &carried).expect("put the new build in place");
 
-    // The old Server stops as the helper stops it, and the new build's starts in its place.
-    let server = runtime.block_on(server.replaced_by_build(build, &carried));
+    // The old Server stops as the helper stops it. The window's loop runs on while no Server answers, so it reads
+    // the journal the helper left and watches the apply before the new build's Server starts in its place: a test
+    // that held the window still across the replacement would land the loss and the new build's answer at once.
+    let stopped = runtime.block_on(server.stop_for_replacement());
+    served.until("the window watches the apply its journal tells of", |rt| {
+        rt.state.model.update().apply().map(|_| ())
+    });
+    let server = runtime.block_on(TestServer::start_as_build(stopped, build, &carried));
     let quits = served.recorded.quits.clone();
     served.until("the window quits for the new build", |_| {
         (*quits.borrow() >= 1).then_some(())
