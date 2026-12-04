@@ -2302,7 +2302,7 @@ fn rekey<T>(held: &StdMutex<HashMap<String, T>>, from: &str, to: &str) {
 fn identity_given_up() -> PairingFailure {
     PairingFailure::new(
         SessionErrorCode::PairingConnectionFailed,
-        "this Server's identity changed while it paired, so the Pairing was not kept; pair again",
+        "this server's identity changed while it paired, so the pairing was not kept; pair again",
     )
 }
 
