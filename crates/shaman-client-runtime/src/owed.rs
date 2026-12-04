@@ -96,3 +96,74 @@ pub fn after_stream_ended<C: Client>(whereabouts: &Whereabouts) -> Option<Ask<C>
         .clone()
         .map(|session| Ask::Runtime(RuntimeRequest::Subscribe(session)))
 }
+
+#[cfg(test)]
+mod tests {
+    use shaman_client_model::{
+        attachments::ClipboardRead,
+        entrance::{Applied, SteppedBack},
+    };
+    use shaman_protocol::{Outlook, SessionId, SessionReference};
+
+    use super::owed;
+    use crate::{Ask, Client, OwnRequestContext, RuntimeRequest};
+
+    /// A Client supplying nothing a test here reaches.
+    struct Nothing;
+
+    impl Client for Nothing {
+        type Request = ();
+        type Answer = ();
+        type DrawnAt = ();
+        type Drawable = ();
+
+        fn carry_out(&mut self, (): (), _: OwnRequestContext<'_, ()>) {}
+
+        fn read_clipboard(&mut self, done: Box<dyn FnOnce(ClipboardRead) + Send>) {
+            done(ClipboardRead::Empty);
+        }
+
+        fn open_link(&mut self, _: &str) {}
+
+        fn drawable(_: &(), _: Vec<u8>) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn requests(asks: Vec<Ask<Nothing>>) -> Vec<RuntimeRequest> {
+        asks.into_iter()
+            .map(|ask| match ask {
+                Ask::Runtime(request) => request,
+                other => panic!("only the runtime is asked: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// A remote Subagent whose Pairing ended, stepped back from: its stream
+    /// ends first, then the Session stepped back to is attached — reported
+    /// Viewed where it is a top-level Session, and not where it is a
+    /// Subagent's own.
+    #[test]
+    fn stepping_back_ends_the_subagents_stream_then_attaches_where_it_stepped() {
+        let ended = SessionReference::new(Outlook::Remote("studio".to_owned()), SessionId::new());
+        let parent = SessionReference::new(Outlook::Local, SessionId::new());
+        for (subagent, attach) in [
+            (false, RuntimeRequest::ViewAndAttach(parent.clone())),
+            (true, RuntimeRequest::Attach(parent.clone())),
+        ] {
+            let applied = Applied {
+                ended: Some(ended.clone()),
+                stepped_back: Some(SteppedBack {
+                    to: parent.clone(),
+                    subagent,
+                }),
+                ..Applied::default()
+            };
+
+            assert_eq!(
+                requests(owed::<Nothing>(applied)),
+                vec![RuntimeRequest::EndSubscription, attach]
+            );
+        }
+    }
+}
