@@ -575,6 +575,37 @@ mod band_and_bar {
     }
 
     #[test]
+    fn trying_its_remote_again_from_the_banner_says_it_is_trying_that_remote() {
+        use crate::unreachable::{TRY_AGAIN, TRYING, UNREACHABLE_ACTION_KEY};
+
+        let tree = tree();
+        let (mut rt, mut replies) = r_open(&tree);
+        rt.update(|window, _| fixtures::mark_unreachable(window, studio()));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(studio()));
+        settle(&mut rt);
+        assert_eq!(text_of(&rt, UNREACHABLE_ACTION_KEY), TRY_AGAIN);
+
+        press(&mut rt, UNREACHABLE_ACTION_KEY);
+        settle(&mut rt);
+
+        let asks = asked(&mut replies);
+        assert!(
+            asks.iter().any(|ask| matches!(
+                ask,
+                Ask::Runtime(RuntimeRequest::RetryCatalogOrigin(request))
+                    if request.outlook() == &studio()
+            )),
+            "Try again retries studio: {asks:?}"
+        );
+        assert_eq!(
+            text_of(&rt, UNREACHABLE_ACTION_KEY),
+            TRYING,
+            "the banner follows the retry of R's Remote, though the Outlook faces this machine"
+        );
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    }
+
+    #[test]
     fn a_subagents_interventions_are_hidden_while_its_remote_does_not_answer() {
         let tree = tree();
         let (mut rt, mut replies) = opened_on_p(&tree);

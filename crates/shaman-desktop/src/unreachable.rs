@@ -70,24 +70,11 @@ struct BannerReading {
     retrying: bool,
 }
 
+/// Banner reading for the Origin the open Session lives on, else the Outlook (the model's `open_origin`): a remote
+/// Subagent opened inside a tree spanning Servers is on another Server than the Outlook faces, and its banner, and the
+/// retry it shows under way, are that Server's.
 fn banner_reading(window: &Window) -> Option<BannerReading> {
-    let remote = window.model.unreachable_remote()?;
-    let outlook = window.model.outlook().clone();
-    let reason = remote.recovery.unreachable.as_ref();
-    let retrying = window.model.is_origin_retrying(&outlook);
-    let summary = summary_text(remote.name, reason);
-    let detail = reason.and_then(unreachable_reason_actionable_in_full);
-    let login_relay = match reason {
-        Some(UnreachableReason::RelayLoginNeeded { relay }) => Some(relay.clone()),
-        _ => None,
-    };
-    Some(BannerReading {
-        origin: outlook,
-        summary,
-        detail,
-        login_relay,
-        retrying,
-    })
+    banner_reading_for_origin(window, window.model.open_origin())
 }
 
 /// Banner reading for an arbitrary `origin` (used by dialogs targeting a
@@ -97,9 +84,6 @@ fn banner_reading_for_origin(
     window: &Window,
     origin: &shaman_protocol::Outlook,
 ) -> Option<BannerReading> {
-    if origin == window.model.outlook() {
-        return banner_reading(window);
-    }
     let name = origin.remote_name()?;
     let recovery = window.model.connection().presented_recovery(origin)?;
     let reason = recovery.unreachable.as_ref();
@@ -119,8 +103,8 @@ fn banner_reading_for_origin(
     })
 }
 
-/// The standing unreachable line over the composer (when the Outlook's Remote is Unreachable past its 1-second grace,
-/// or revealed immediately by a refused act inside the grace): `studio is unreachable · Try again` (or with the brief
+/// The standing unreachable line over the composer or the Subagent bar (when the Remote the open Session lives on, else
+/// the Outlook's, is Unreachable past its 1-second grace, or revealed immediately by a refused act inside the grace): `studio is unreachable · Try again` (or with the brief
 /// reason in between, or `"Copy login command"` when a Relay needs a login), plus the TUI's full sentence wrapped
 /// beneath for the three actionable reasons. No attempt count and no countdown.
 pub(crate) fn composer_banner(window: &Window, kit: &Kit) -> Option<El> {
