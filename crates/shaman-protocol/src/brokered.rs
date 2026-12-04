@@ -328,6 +328,15 @@ pub struct BrokeredSubagentSnapshotEvent {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SequencedBrokeredEvent {
+    /// The event's identity on its Subagent's stream: each event is stamped
+    /// once, later than every one before it, and an event replayed past a
+    /// follower's `after_seq` carries the number it was first told with. A
+    /// follower takes each `seq` once and passes over one it holds already,
+    /// whatever `turn_id` it names, since several events — a Report standing
+    /// alone for dropped Delegations, or one saying nothing more is owed of
+    /// the work — name the Turn an earlier Report already told of. Numbers
+    /// rise across a restart of the Serving Server, which keeps nothing it
+    /// told before it.
     pub seq: u64,
     pub event: BrokeredSubagentEvent,
 }
@@ -418,7 +427,10 @@ pub enum BrokeredSubagentEvent {
     },
     /// A queued Delegation began its Turn.
     DelegationStarted { act_id: ActId, turn_id: TurnId },
-    /// A stretch of its work settled.
+    /// A stretch of its work settled: the Turn `turn_id` names, or — for a
+    /// Report standing alone for Delegations dropped before any began
+    /// ([`SubagentStretch::Unbegun`]) — no stretch at all, `turn_id` naming
+    /// the Subagent's latest Turn as the Report was raised.
     SubagentReport {
         turn_id: TurnId,
         outcome: SubagentReportOutcome,
@@ -432,7 +444,8 @@ pub enum BrokeredSubagentEvent {
         #[serde(default, skip_serializing_if = "is_zero")]
         dropped_queued_delegations: usize,
     },
-    /// Nothing more is owed of the work its latest stretch left running.
+    /// Nothing more is owed of the work its stretches left running,
+    /// `turn_id` naming its latest Turn as that was found.
     SubagentWorkEnded { turn_id: TurnId, ending: WorkEnding },
     /// A Questionnaire was asked somewhere in its tree there.
     QuestionnaireOwed {
