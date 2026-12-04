@@ -256,12 +256,13 @@ impl UpdateService {
         let mut memory = self.inner.memory.lock().expect("the updater's memory");
         let answer = change(&mut memory);
         let snapshot = snapshot_of(&self.inner.install, &self.inner.current_version, &memory);
-        drop(memory);
+        // Told while the memory is still held, so two changes are never told out of order.
         self.inner.snapshot.send_if_modified(|current| {
             let changed = *current != snapshot;
             *current = snapshot;
             changed
         });
+        drop(memory);
         answer
     }
 
@@ -568,13 +569,21 @@ impl UpdateService {
             if release.manual.is_some() {
                 return Err(Refusal::conflict("this update must be installed by hand"));
             }
-            if matches!(memory.state, UpdateState::Ready { .. })
-                && memory
-                    .stored
-                    .staged
-                    .as_ref()
-                    .is_some_and(|staged| staged.version == release.version)
-            {
+            // Already staged — ready, or standing again after an apply that never began — it is not staged twice.
+            let staged = memory
+                .stored
+                .staged
+                .clone()
+                .filter(|staged| staged.version == release.version && staged.shaman.is_file());
+            drop(memory);
+            if let Some(staged) = staged {
+                self.change(|memory| {
+                    memory.state = UpdateState::Ready {
+                        release: staged.release,
+                        staged_at: staged.staged_at,
+                        checks: staged.checks,
+                    };
+                });
                 return Ok(());
             }
             release

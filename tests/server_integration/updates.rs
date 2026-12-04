@@ -1159,6 +1159,20 @@ async fn applying_hands_the_staged_update_over_once() {
             ..
         }
     ));
+    let archives = || {
+        releases
+            .asked()
+            .iter()
+            .filter(|asked| asked.ends_with(".tar.gz"))
+            .count()
+    };
+    let downloaded = archives();
+    let staged: UpdateSnapshot = running.post("/v1/update/stage", json!(null)).await;
+    assert!(
+        is_ready(&staged),
+        "what was staged stands ready again: {staged:?}"
+    );
+    assert_eq!(archives(), downloaded, "and is not downloaded again");
     running.stop().await;
 }
 
