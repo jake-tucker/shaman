@@ -661,12 +661,7 @@ impl IdentityPause {
             .lock()
             .expect("awaiting revocation lock is not poisoned")
             .clear();
-        // CONTEXT.md has a Pairing that ends take with it the brokered
-        // Subagents its Peer owns on this Server. No such Subagent exists yet
-        // — a Broker spawns on its own Server alone — so there is none to stop
-        // here; where they come to be, they are stopped and deleted here, as
-        // their owning Peers' Pairings end.
-        let peers = match controller.change_peers(|peers| Ok(std::mem::take(peers).len())) {
+        let peers = match controller.change_peers(|peers| Ok(std::mem::take(peers))) {
             Ok(peers) => peers,
             Err(failure) => {
                 // The records stand, so their revocations stand again: each
@@ -679,6 +674,13 @@ impl IdentityPause {
                 ));
             }
         };
+        // A Pairing that ends takes with it the remote brokered Subagents its
+        // Peer owns on this Server (ADR-0095): each Peer's is told as gone,
+        // as a revocation tells it, so they are stopped and deleted.
+        for peer in &peers {
+            let _ = controller.gone_peers.send(peer.id.clone());
+        }
+        let peers = peers.len();
         controller
             .persist_revoked_peer_ids()
             .context("clear the peers' tombstones")?;

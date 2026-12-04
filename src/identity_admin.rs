@@ -1107,7 +1107,9 @@ mod tests {
     /// key file and leaves no key until the next use of one makes it:
     /// Serving stays stopped meanwhile, whatever its Settings ask. The
     /// software the machine allows stays allowed, and the notice it
-    /// dismissed is forgotten.
+    /// dismissed is forgotten. Each Peer whose Pairing it ended is told as
+    /// gone, so the remote brokered Subagents it owns here go with it
+    /// (ADR-0095).
     #[tokio::test]
     async fn resetting_ends_every_pairing_and_leaves_no_key_until_the_next_use() {
         let fixture = Fixture::new();
@@ -1126,6 +1128,15 @@ mod tests {
             .adopt(fixture.settings.borrow().settings.serving.clone())
             .await
             .unwrap();
+        let mut gone = admin.0.serving.gone_peers();
+        let mut paired = admin
+            .0
+            .serving
+            .list_peers()
+            .into_iter()
+            .map(|peer| peer.fingerprint)
+            .collect::<Vec<_>>();
+        paired.sort();
 
         let reset = admin.reset().await.unwrap();
         assert_eq!(reset.old_fingerprint, Some(fingerprint(&old_key)));
@@ -1149,6 +1160,10 @@ mod tests {
         assert_eq!(fixture.read("peers.json"), json!([]));
         assert_eq!(fixture.read(RELAYS_FILE)[0]["logged_in"], false);
         assert!(!admin.0.serving.is_serving(), "Serving waits for a key");
+        let mut told = std::iter::from_fn(|| gone.try_recv().ok()).collect::<Vec<_>>();
+        told.sort();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told, paired, "each Peer whose Pairing ended is told gone");
 
         fixture
             .hardware
