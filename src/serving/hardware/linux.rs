@@ -2376,11 +2376,17 @@ mod tests {
 
         use super::*;
         use crate::{
-            pairing::fingerprint,
-            protocol::{IssueInviteRequest, RedeemInviteRequest, ServingSettings, Way},
+            identity_admin::{AdminRun, IdentityAdmin},
+            pairing::{fingerprint, relay::RELAYS_FILE},
+            protocol::{
+                IdentityBacking, IdentityCleared, IssueInviteRequest, RedeemInviteRequest,
+                RemoteStatus, ServingSettings, SettingsSnapshot, Way, WorkspacePaths,
+            },
+            relays::{RelayController, RelayTimings},
             runtime::IdentityStoreChoice,
             serving::{
-                FakeIdentityStore, IdentityKeeping, IdentityKey, Selection, ServingController,
+                FakeIdentityStore, IdentityKeeping, IdentityKey, IdentityPolicy, Selection,
+                ServingController, SoftwareFallbackTier,
             },
         };
 
@@ -2781,6 +2787,270 @@ mod tests {
 
             serving.shutdown().await;
             redeeming.shutdown().await;
+        }
+
+        /// Serving with its listener on loopback at `port`, as Settings ask
+        /// for it.
+        fn serving_on_loopback(port: u16) -> ServingSettings {
+            ServingSettings {
+                enabled: true,
+                listener: true,
+                port,
+                bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            }
+        }
+
+        /// What the JSON file `file` in `directory` holds.
+        fn read(directory: &Path, file: &str) -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(directory.join(file)).unwrap()).unwrap()
+        }
+
+        /// A Server redeeming an Invite `serving` issues, over a real TLS
+        /// 1.3 handshake its TPM signs for: the redeeming Server, its data
+        /// directory, and the Remote it now has.
+        async fn redeemed_from(
+            serving: &ServingController,
+        ) -> (
+            ServingController,
+            tempfile::TempDir,
+            crate::protocol::Remote,
+        ) {
+            let invite = serving
+                .issue_invite(IssueInviteRequest {
+                    ways: vec![Way::Direct(serving.address().unwrap())],
+                })
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message))
+                .invite;
+            let data = tempfile::tempdir().unwrap();
+            let redeeming = ServingController::for_tests(
+                data.path(),
+                IdentityKey::new(data.path()),
+                "http://127.0.0.1:9",
+            );
+            let remote = redeeming
+                .redeemer()
+                .redeem_invite(RedeemInviteRequest {
+                    invite,
+                    name: Some("workstation".to_owned()),
+                    ways: Vec::new(),
+                    pair_back: false,
+                })
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.message));
+            (redeeming, data, remote)
+        }
+
+        /// Asserts that the key `public_key` proves itself to a Relay, as
+        /// `identity` signs.
+        async fn proves_itself_to_a_relay(identity: &IdentityKey, public_key: &[u8]) {
+            let signer = identity.signer().await.unwrap();
+            let relay = "wss://relay.example";
+            let nonce = [9; shaman_relay_protocol::NONCE_LEN];
+            let proof = signer
+                .sign(&shaman_relay_protocol::proof_message(
+                    relay, &nonce, public_key,
+                ))
+                .unwrap();
+            assert_eq!(
+                shaman_relay_protocol::verify_proof(relay, public_key, &nonce, &proof),
+                Ok(())
+            );
+        }
+
+        /// A release build's Server whose identity key its machine kept in
+        /// the owner-only file, before its user could use the TPM, moves it
+        /// into the TPM live, as `shaman server identity rotate --yes` and
+        /// Move to hardware do: the Server goes on running, its Peer is
+        /// revoked, its Relay Login ends while the Relay's entry and the
+        /// choice to Serve through it stay, the file and the file the
+        /// machine allowed go, and Serving starts again under the TPM's key,
+        /// over which a new Peer pairs by a real TLS 1.3 handshake and the
+        /// Server proves itself to a Relay. Starting again without the
+        /// identity then ends that Pairing too, deletes the marker and
+        /// leaves Serving stopped until the next use of a key makes one in
+        /// the TPM. All of it on a runtime with workers to spare, as a
+        /// Server's is.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires swtpm on PATH"]
+        async fn swtpm_takes_a_servers_identity_key_over_live_and_starts_again_without_it() {
+            let swtpm = Swtpm::start();
+            let serving_data = tempfile::tempdir().unwrap();
+            let directory = serving_data.path();
+            let keeping = |selection| IdentityKeeping {
+                store: Arc::new(FakeIdentityStore::default()),
+                hardware: Arc::new(swtpm.store()),
+                selection,
+                channel: "test".to_owned(),
+                store_timeout: Duration::from_secs(10),
+            };
+            let old_key = IdentityKey::kept_in(
+                directory,
+                keeping(Selection::Chosen(IdentityStoreChoice::File)),
+            )
+            .public_key()
+            .await
+            .unwrap();
+            IdentityPolicy {
+                allow_software: Some(SoftwareFallbackTier::File),
+                ..IdentityPolicy::default()
+            }
+            .write(directory)
+            .unwrap();
+            assert_eq!(read(directory, "server-identity.json")["kept_in"], "file");
+            // A Relay this Server is logged in at and Serves through, which
+            // takes connections and never answers.
+            let relay_listener =
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let relay = format!("http://{}", relay_listener.local_addr().unwrap());
+            std::fs::write(
+                directory.join(RELAYS_FILE),
+                serde_json::to_vec(&serde_json::json!([
+                    {"address": relay, "logged_in": true, "serve_through": true},
+                ]))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let identity = IdentityKey::kept_in(directory, keeping(Selection::ReleaseBuild));
+            let serving =
+                ServingController::for_tests(directory, identity.clone(), "http://127.0.0.1:9");
+            let relays = RelayController::new(
+                directory,
+                WorkspacePaths::default(),
+                serving.clone(),
+                RelayTimings {
+                    answer_timeout: Duration::from_secs(30),
+                    retry_initial: Duration::from_secs(30),
+                    retry_max: Duration::from_secs(30),
+                    heartbeat_interval: Duration::from_secs(30),
+                    heartbeat_timeout: Duration::from_secs(30),
+                },
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+            // A port of its own, so a Peer finds Serving there once it
+            // starts again.
+            let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut settings = SettingsSnapshot::default();
+            settings.settings.serving = serving_on_loopback(port);
+            let settings = tokio::sync::watch::Sender::new(settings);
+            let admin = IdentityAdmin::new(
+                identity.clone(),
+                serving.clone(),
+                relays,
+                AdminRun {
+                    settings: Some(settings.subscribe()),
+                    release_build: true,
+                    forget_budget: Duration::from_millis(100),
+                },
+            );
+            serving.adopt(serving_on_loopback(port)).await.unwrap();
+            assert_eq!(identity.public_key().await.unwrap(), old_key);
+            let (old_peer, _old_peer_data, old_remote) = redeemed_from(&serving).await;
+            assert_eq!(old_remote.fingerprint, fingerprint(&old_key));
+            assert_eq!(serving.peer_count(), 1);
+
+            let rotated = admin.rotate().await.unwrap();
+            assert_eq!(rotated.old_fingerprint, Some(fingerprint(&old_key)));
+            assert_eq!(
+                rotated.cleared,
+                IdentityCleared {
+                    peers_cleared: 1,
+                    remotes_cleared: 0,
+                    relay_logins_cleared: 1,
+                    remote_withdrawals_attempted: 0,
+                    relay_forgets_attempted: 1,
+                }
+            );
+            let new_key = identity.public_key().await.unwrap();
+            assert_ne!(new_key, old_key);
+            assert_eq!(
+                rotated.status.backing,
+                IdentityBacking::Hardware {
+                    backend: "TPM 2.0".to_owned(),
+                    fingerprint: fingerprint(&new_key),
+                }
+            );
+            let marker = read(directory, "server-identity.json");
+            assert_eq!(marker["kept_in"], "linux_tpm", "{marker}");
+            assert_eq!(marker["fingerprint"], fingerprint(&new_key));
+            assert!(
+                !directory.join("server-identity.pk8").exists(),
+                "the old key's file is deleted"
+            );
+            assert_eq!(
+                read(directory, "server-identity-policy.json")["allow_software"],
+                serde_json::Value::Null,
+                "the file is no longer allowed"
+            );
+            assert_eq!(read(directory, "peers.json"), serde_json::json!([]));
+            assert_eq!(
+                read(directory, RELAYS_FILE),
+                serde_json::json!([
+                    {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
+                ]),
+                "the Relay's entry stays, Served through, with no Login"
+            );
+            assert!(serving.is_serving(), "Serving starts again by itself");
+            assert_eq!(
+                serving.address().unwrap().port(),
+                port,
+                "on the port it had"
+            );
+            assert_eq!(
+                old_peer
+                    .redeemer()
+                    .probe_remote(&old_remote.name)
+                    .await
+                    .unwrap_or_else(|failure| panic!("{}", failure.message))
+                    .status,
+                RemoteStatus::Revoked,
+                "the Peer paired under the old key is revoked"
+            );
+
+            let (new_peer, _new_peer_data, new_remote) = redeemed_from(&serving).await;
+            assert_eq!(new_remote.fingerprint, fingerprint(&new_key));
+            assert_eq!(serving.peer_count(), 1);
+            proves_itself_to_a_relay(&identity, &new_key).await;
+
+            let reset = admin.reset().await.unwrap();
+            assert_eq!(reset.old_fingerprint, Some(fingerprint(&new_key)));
+            assert_eq!(
+                reset.cleared,
+                IdentityCleared {
+                    peers_cleared: 1,
+                    ..IdentityCleared::default()
+                }
+            );
+            assert_eq!(reset.status.backing, IdentityBacking::None);
+            assert!(!directory.join("server-identity.json").exists());
+            assert!(!directory.join("server-identity.pk8").exists());
+            assert_eq!(read(directory, "peers.json"), serde_json::json!([]));
+            assert_eq!(
+                read(directory, RELAYS_FILE),
+                serde_json::json!([
+                    {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
+                ]),
+            );
+            assert!(!serving.is_serving(), "Serving waits for a key");
+
+            let next_key = identity.public_key().await.unwrap();
+            assert_ne!(next_key, new_key, "the next use makes a new key");
+            assert_eq!(
+                read(directory, "server-identity.json")["kept_in"],
+                "linux_tpm"
+            );
+            proves_itself_to_a_relay(&identity, &next_key).await;
+
+            for server in [serving, old_peer, new_peer] {
+                server.shutdown().await;
+            }
         }
     }
 }
