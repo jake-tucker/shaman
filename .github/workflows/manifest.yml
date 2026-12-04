@@ -1,0 +1,248 @@
+name: Manifest
+
+# Signs a draft release for the updater (ADR-0098). From the archives `build.yml` and `desktop.yml` attached to the
+# draft, it assembles `manifest.json`, which names every archive an updater may install by filename, SHA-256 and size,
+# and `release-notes.json`, the last 20 stable releases' notes, which the manifest pins. It signs the manifest with the
+# keys of the `release` environment into `manifest.json.sig`, attests all three, and attaches them to the draft.
+# docs/release-signing.md is the procedure this is part of: how the keys are kept and rotated, and the pre-publish
+# check (`verify-draft`) every signed draft passes before a person publishes it.
+#
+# Three jobs, so the signing keys never share a job with a token that can change the release: `assemble` reads the
+# draft and writes the two documents, `sign` alone holds the keys and can only read the repository, and `attach`
+# attests and attaches what the other two wrote. No other workflow deploys to the `release` environment, and only
+# `main` may, so no other workflow or branch sees the keys.
+#
+# Re-running is safe while the release is a draft: `assemble` deletes the documents an earlier run attached, and
+# `attach` replaces any it finds. A published release is immutable, so a run for one fails at once.
+#
+# release.yml does not call this yet. Until the release keys are committed to the embedded key table, `sign` refuses
+# every key, so calling it would fail every release; the cutover that commits them makes this release.yml's last job
+# (docs/release-signing.md, "First setup").
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Draft release to sign, e.g. v1.2.3.
+        type: string
+        required: true
+      allow_partial_desktop:
+        description: Leave out a target whose desktop archive is missing. Such a draft never passes verify-draft.
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        description: Draft release to sign.
+        type: string
+        required: true
+      allow_partial_desktop:
+        description: Leave out a target whose desktop archive is missing. Such a draft never passes verify-draft.
+        type: boolean
+        required: false
+        default: false
+
+# One run per release at a time, and never cancelled partway.
+concurrency:
+  group: manifest-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  assemble:
+    name: Assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      # A draft release is visible only to a token that can write to the repository, which also deletes the
+      # documents an earlier run attached.
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Refuse anything but main
+        # Only `main` may deploy to the `release` environment, so a run from anywhere else could never sign.
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Releases are signed from main, not $GITHUB_REF."
+          exit 1
+
+      - name: Check the draft and clear its earlier documents
+        run: |
+          set -euo pipefail
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$RELEASE_TAG' is not a release tag like v1.2.3."
+            exit 1
+          fi
+          listing=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --jq "
+            .[] | select(.tag_name == \"$RELEASE_TAG\")
+            | \"release\t\(.draft)\", (.assets[]
+              | select(.name == \"manifest.json\" or .name == \"manifest.json.sig\" or .name == \"release-notes.json\")
+              | \"asset\t\(.id)\t\(.state)\t\(.name)\")")
+          draft=$(awk -F'\t' '$1 == "release" { print $2 }' <<< "$listing")
+          if [ -z "$draft" ]; then
+            echo "::error::No release exists for $RELEASE_TAG."
+            exit 1
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::$RELEASE_TAG is published, and a published release is immutable: its manifest can no longer be attached."
+            exit 1
+          fi
+          # Documents an earlier run attached name archives as they were then; clear them so the draft never pairs
+          # old documents with new archives, even should this run fail.
+          while IFS=$'\t' read -r _ asset_id asset_state asset_name; do
+            [ -n "$asset_id" ] || continue
+            echo "Deleting $asset_name ($asset_state)"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+          done <<< "$(awk -F'\t' '$1 == "asset"' <<< "$listing")"
+
+      - name: Download the draft's archives
+        run: |
+          set -euo pipefail
+          # Every bare archive, and every desktop archive an updater installs from, each with its `.sha256`; never
+          # the macOS `.dmg`, which no manifest names.
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP/assets" \
+            --pattern "shaman-$RELEASE_TAG-*" \
+            --pattern "shaman-desktop-$RELEASE_TAG-*.zip" \
+            --pattern "shaman-desktop-$RELEASE_TAG-*.zip.sha256" \
+            --pattern "shaman-desktop-$RELEASE_TAG-*.tar.gz" \
+            --pattern "shaman-desktop-$RELEASE_TAG-*.tar.gz.sha256"
+          ls -l "$RUNNER_TEMP/assets"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The release's own commit, whose tags and cliff.toml the notes are rendered from; every tag, for the
+          # last 20 stable releases' notes.
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - run: rustup toolchain install
+
+      - uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        with:
+          tool: git-cliff
+
+      - name: Assemble manifest.json and release-notes.json
+        env:
+          ALLOW_PARTIAL_DESKTOP: ${{ inputs.allow_partial_desktop }}
+        run: |
+          set -euo pipefail
+          partial=()
+          if [ "$ALLOW_PARTIAL_DESKTOP" = true ]; then
+            echo "::warning::A missing desktop archive is left out; this draft cannot pass verify-draft until signed again."
+            partial=(--allow-partial-desktop)
+          fi
+          cargo run --locked -p shaman-release-manifest -- assemble --tag "$RELEASE_TAG" \
+            --assets-dir "$RUNNER_TEMP/assets" --out-dir "$RUNNER_TEMP/documents" "${partial[@]}"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-manifest-documents
+          path: |
+            ${{ runner.temp }}/documents/manifest.json
+            ${{ runner.temp }}/documents/release-notes.json
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    name: Sign
+    needs: assemble
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The one job of any workflow that deploys to the `release` environment, whose secrets hold the signing keys. It
+    # can read the repository and nothing more, and restores no cache another job could have written.
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The release's own commit, whose embedded key table is what `sign` holds every key to.
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      - run: rustup toolchain install
+
+      - name: Build the signing tool
+        # Before any key is in the environment, so no build script runs beside one.
+        run: cargo build --locked -p shaman-release-manifest
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest-documents
+          path: ${{ runner.temp }}/documents
+
+      - name: Sign manifest.json
+        # Signs with the primary key and, while a rotation dual-signs, the next one. It refuses a key the embedded key
+        # table lacks, and verifies what it wrote as a client does, every key's signature included.
+        env:
+          SHAMAN_RELEASE_SIGNING_KEY_PKCS8_B64: ${{ secrets.SHAMAN_RELEASE_SIGNING_KEY_PKCS8_B64 }}
+          SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64: ${{ secrets.SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64 }}
+        run: |
+          cargo run --locked -p shaman-release-manifest -- sign --manifest "$RUNNER_TEMP/documents/manifest.json" \
+            --out "$RUNNER_TEMP/documents/manifest.json.sig"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-manifest-signature
+          path: ${{ runner.temp }}/documents/manifest.json.sig
+          retention-days: 1
+          if-no-files-found: error
+
+  attach:
+    name: Attest and attach
+    needs: [assemble, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      # For attesting the documents: a Sigstore certificate from the run's OIDC token, and the attestation stored
+      # against the repository.
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-manifest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/documents
+
+      - name: Check the release is still a draft
+        run: |
+          set -euo pipefail
+          draft=$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate \
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .draft")
+          if [ -z "$draft" ]; then
+            echo "::error::No release exists for $RELEASE_TAG."
+            exit 1
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::$RELEASE_TAG is published, and a published release is immutable: its manifest can no longer be attached."
+            exit 1
+          fi
+
+      # Attesting comes before attaching, so no document is attached unattested. `verify-draft` checks all three
+      # trace to this run.
+      - name: Attest the build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/documents/manifest.json
+            ${{ runner.temp }}/documents/manifest.json.sig
+            ${{ runner.temp }}/documents/release-notes.json
+
+      - name: Attach to the release
+        working-directory: ${{ runner.temp }}/documents
+        # `--clobber` replaces what an earlier attempt of this job attached, should it be re-run alone.
+        run: gh release upload "$RELEASE_TAG" manifest.json manifest.json.sig release-notes.json --clobber
