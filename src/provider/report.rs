@@ -3,9 +3,12 @@
 //! Continuation, or as a steer of a Turn still working — through the start
 //! and steer every Provider already takes (ADR 0035). There are three: the
 //! Subagent Report a delegating Agent is given when a brokered Subagent's Turn
-//! settles, the Sidekick Report a Sidekick is given of a Session it set to
-//! work (see [`SidekickReport`]), and the note of a Move an Agent is given at
-//! the head of its first Turn after its Session Moved (see [`MoveNote`]).
+//! settles — and a Sidekick besides when a Questionnaire is asked anywhere
+//! beneath a brokered Subagent it delegated to (see
+//! [`SubagentQuestionnaire`]) — the Sidekick Report a Sidekick is given of a
+//! Session it set to work (see [`SidekickReport`]), and the note of a Move an
+//! Agent is given at the head of its first Turn after its Session Moved (see
+//! [`MoveNote`]).
 //!
 //! The Session store builds a Report where what it tells of happens; it is
 //! rendered here, once, into the words every harness sends, so an Agent reads
@@ -14,7 +17,7 @@
 
 use std::fmt;
 
-use crate::protocol::{ExecutionDirectory, SessionId};
+use crate::protocol::{ExecutionDirectory, QuestionnaireId, SessionId};
 
 mod sidekick;
 
@@ -34,6 +37,9 @@ pub enum Report {
     /// That nothing more is owed of a brokered Subagent's delegated work,
     /// to the Agent that delegated it.
     SubagentWorkEnded(SubagentWorkEnded),
+    /// Of a Questionnaire asked beneath a brokered Subagent a Sidekick
+    /// delegated to, to that Sidekick.
+    SubagentQuestionnaire(SubagentQuestionnaire),
     /// Of a Session a Sidekick set to work, to that Sidekick.
     Sidekick(SidekickReport),
     /// Of the Session's own Move, to its Agent, ahead of everything else its
@@ -50,6 +56,12 @@ impl From<SubagentReport> for Report {
 impl From<SubagentWorkEnded> for Report {
     fn from(report: SubagentWorkEnded) -> Self {
         Self::SubagentWorkEnded(report)
+    }
+}
+
+impl From<SubagentQuestionnaire> for Report {
+    fn from(report: SubagentQuestionnaire) -> Self {
+        Self::SubagentQuestionnaire(report)
     }
 }
 
@@ -70,6 +82,7 @@ impl fmt::Display for Report {
         match self {
             Self::Subagent(report) => report.fmt(formatter),
             Self::SubagentWorkEnded(report) => report.fmt(formatter),
+            Self::SubagentQuestionnaire(report) => report.fmt(formatter),
             Self::Sidekick(report) => report.fmt(formatter),
             Self::Move(note) => note.fmt(formatter),
         }
@@ -529,6 +542,69 @@ impl fmt::Display for SubagentWorkEnded {
     }
 }
 
+/// The account a Sidekick is given of a Questionnaire asked anywhere in the
+/// tree beneath a brokered Subagent it delegated to: which of its Subagents
+/// the asking stands beneath, which Session asks, and the Tools that read and
+/// answer it there. Only a Sidekick is given one — an Answer is input a
+/// Sidekick may give for the user — and never of an Approval, which is the
+/// user's alone to decide (CONTEXT.md: Subagent Report).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubagentQuestionnaire {
+    /// The Sidekick's own brokered Subagent the asking Session stands in or
+    /// beneath, by its own Session.
+    pub subagent: SessionId,
+    /// The name that Subagent's row carries, as its spawn gave it.
+    pub name: String,
+    /// The Session the Questionnaire waits in: the Subagent's own, or one
+    /// working beneath it.
+    pub asking: SessionId,
+    pub questionnaire_id: QuestionnaireId,
+    /// The Remote the Subagent lives on, by the name the Sidekick's Server
+    /// knows it by, which the Tools that reach it take as `origin`; `None`
+    /// for one of the Sidekick's own Server.
+    pub origin: Option<String>,
+}
+
+/// The one text it is delivered as, whichever harness carries it.
+impl fmt::Display for SubagentQuestionnaire {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = one_line(&self.name);
+        let remote = self
+            .origin
+            .as_deref()
+            .map(|origin| format!(" on the remote \"{}\"", one_line(origin)))
+            .unwrap_or_default();
+        formatter.write_str("Subagent report from Shaman: ")?;
+        if self.asking == self.subagent {
+            write!(
+                formatter,
+                "the subagent \"{name}\" you delegated to through the broker{remote} asks"
+            )?;
+        } else {
+            write!(
+                formatter,
+                "a subagent working beneath the subagent \"{name}\" you delegated to through the \
+                 broker{remote}, in the session {}, asks",
+                self.asking
+            )?;
+        }
+        let origin = self
+            .origin
+            .as_deref()
+            .map(|origin| format!(", \"origin\": \"{}\"", one_line(origin)))
+            .unwrap_or_default();
+        let asking = self.asking;
+        write!(
+            formatter,
+            " a questionnaire, which waits on an answer. The subagent you delegated to has \
+             session_id {}. Read the questionnaire with read_session, \"session_id\": \
+             \"{asking}\"{origin}, and answer it with answer_questionnaire, \"session_id\": \
+             \"{asking}\"{origin} and \"questionnaire_id\": \"{}\".",
+            self.subagent, self.questionnaire_id
+        )
+    }
+}
+
 /// Writes each of `items`, each held to one line and quoted, after a space
 /// and between semicolons.
 fn quoted(formatter: &mut fmt::Formatter<'_>, items: &[String]) -> fmt::Result {
@@ -569,6 +645,35 @@ fn duration(duration_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Questionnaire asked on a Remote names that Remote, and hands the
+    /// Sidekick the `origin` each Tool reaching it there takes.
+    #[test]
+    fn a_questionnaire_beneath_a_remote_subagent_names_the_remote_and_its_origin() {
+        let subagent = SessionId::new();
+        let asking = SessionId::new();
+        let questionnaire_id = QuestionnaireId::new();
+        let report = SubagentQuestionnaire {
+            subagent,
+            name: "Researcher\nsecond line".to_owned(),
+            asking,
+            questionnaire_id,
+            origin: Some("workstation".to_owned()),
+        };
+        assert_eq!(
+            report.to_string(),
+            format!(
+                "Subagent report from Shaman: a subagent working beneath the subagent \
+                 \"Researcher\" you delegated to through the broker on the remote \
+                 \"workstation\", in the session {asking}, asks a questionnaire, which waits on \
+                 an answer. The subagent you delegated to has session_id {subagent}. Read the \
+                 questionnaire with read_session, \"session_id\": \"{asking}\", \"origin\": \
+                 \"workstation\", and answer it with answer_questionnaire, \"session_id\": \
+                 \"{asking}\", \"origin\": \"workstation\" and \"questionnaire_id\": \
+                 \"{questionnaire_id}\"."
+            )
+        );
+    }
 
     #[test]
     fn a_move_note_names_both_directories_and_the_subagents_left_where_they_were() {

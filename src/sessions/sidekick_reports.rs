@@ -14,7 +14,9 @@
 //! - the Turn that takes such a Prompt, or the Turn an Answer it gave went on
 //!   in — owed once that Answer is delivered, in the same step that records
 //!   it, so an Answer that never reached the Agent is owed nothing — which is
-//!   reported when it settles;
+//!   reported when it settles. An Answer given in a Session standing beneath
+//!   the Sidekick's own — its own tree — owes nothing here: the Subagent
+//!   Reports of the work it delegated already tell it of that Turn;
 //! - and, past that Turn's settling, the branch it set going: the Subagents
 //!   it set working and the Watches that work left running — each a
 //!   Sidekick's where it started while a Turn of the Sidekick's worked in its
@@ -55,15 +57,22 @@
 //! Session is. A Report names the top-level Session it is about, and the
 //! Subagent's Session where what it tells of happened in one.
 //!
+//! A Sidekick is told besides of each Questionnaire asked anywhere beneath a
+//! brokered Subagent it delegated to, once, as it is asked, in a Subagent
+//! Report's voice (see [`SubagentQuestionnaire`]): an Answer is input it may
+//! give, and its own Subagents are its own work. No other delegating Agent is
+//! told of an Intervention, and no Sidekick of an Approval.
+//!
 //! Nothing here reaches a Transcript: a Report stands in none.
 
 use crate::protocol::{
-    Activity, ActivityId, ApprovalOutcome, Outlook, PromptId, PromptStatus, QuestionnaireOutcome,
-    SessionChange, SessionId, SessionReference, SessionSnapshot, SessionTimestamp, Turn, TurnId,
-    TurnStatus,
+    Activity, ActivityId, ApprovalOutcome, Outlook, PromptId, PromptStatus, QuestionnaireId,
+    QuestionnaireOutcome, SessionChange, SessionId, SessionReference, SessionSnapshot,
+    SessionTimestamp, Turn, TurnId, TurnStatus,
 };
 use crate::provider::{
-    SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome, WorkEnding,
+    SidekickIntervention, SidekickReport, SidekickReportSubject, SidekickTurnOutcome,
+    SubagentQuestionnaire, WorkEnding,
 };
 use crate::session_projection::agent_reading;
 
@@ -356,6 +365,11 @@ impl SessionStoreState {
             }
         }
         for (sidekick, activity_id) in delivered_answers(changes) {
+            // An Answer within the Sidekick's own tree went on in work it
+            // delegated, which its Subagent Reports already tell it of.
+            if self.stands_beneath(sidekick, session_id) {
+                continue;
+            }
             let turn_id = SessionTree::snapshot(self, session_id).and_then(|snapshot| {
                 snapshot
                     .activities
@@ -377,6 +391,7 @@ impl SessionStoreState {
                 )));
             }
         }
+        self.report_subtree_questionnaires(session_id, changes);
         for (turn_id, activity_id, intervention) in asked_interventions(changes) {
             owed.extend(intervention_asked(
                 self,
@@ -400,6 +415,58 @@ impl SessionStoreState {
             if let Some(report) = self.local_report(owed) {
                 self.hold_report(owed.sidekick(), report);
             }
+        }
+    }
+
+    /// Whether `session_id` stands beneath `ancestor`, at any depth, read up
+    /// its own line of parents.
+    fn stands_beneath(&self, ancestor: SessionId, session_id: SessionId) -> bool {
+        self.ancestors(session_id)
+            .skip(1)
+            .any(|(above, _)| above == ancestor)
+    }
+
+    /// Tells the Sidekick heading `session_id`'s tree of each Questionnaire
+    /// `changes` newly ask there, where `session_id` is, or stands beneath, a
+    /// brokered Subagent that Sidekick delegated to: once each, as it is
+    /// asked, naming that Subagent and the Session asking. No other
+    /// delegating Agent is told of an Intervention, and no Sidekick of an
+    /// Approval, which is the user's alone to decide.
+    fn report_subtree_questionnaires(&mut self, session_id: SessionId, changes: &[SessionChange]) {
+        let asked = asked_questionnaires(changes);
+        if asked.is_empty() {
+            return;
+        }
+        let Some(sidekick_workspace) = self.sidekick_workspace.as_ref() else {
+            return;
+        };
+        let line = self.ancestors(session_id).collect::<Vec<_>>();
+        // The top-level Session heads the line, the Subagent directly beneath
+        // it next; a line that stops short of a top-level Session is broken.
+        let [.., (subagent, subagent_record), (sidekick, sidekick_record)] = line.as_slice() else {
+            return;
+        };
+        if sidekick_record.snapshot.session.parent.is_some()
+            || !sidekick_workspace.is_sidekicks(&sidekick_record.snapshot.session)
+            || !subagent_record.is_brokered_subagent()
+        {
+            return;
+        }
+        let (subagent, sidekick) = (*subagent, *sidekick);
+        let name = super::subagents::delegator(&self.sessions, subagent)
+            .name
+            .unwrap_or_default();
+        for questionnaire_id in asked {
+            self.hold_report(
+                sidekick,
+                SubagentQuestionnaire {
+                    subagent,
+                    name: name.clone(),
+                    asking: session_id,
+                    questionnaire_id,
+                    origin: None,
+                },
+            );
         }
     }
 
@@ -547,6 +614,24 @@ fn delivered_answers(changes: &[SessionChange]) -> Vec<(SessionId, ActivityId)> 
             } => author
                 .sidekick_session()
                 .map(|sidekick| (sidekick, *activity_id)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each Questionnaire `changes` newly ask, by its own id.
+fn asked_questionnaires(changes: &[SessionChange]) -> Vec<QuestionnaireId> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            SessionChange::ActivityAdded {
+                activity:
+                    Activity::Questionnaire {
+                        questionnaire,
+                        outcome: QuestionnaireOutcome::Pending,
+                        ..
+                    },
+            } => Some(questionnaire.id),
             _ => None,
         })
         .collect()

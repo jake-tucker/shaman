@@ -1179,3 +1179,161 @@ async fn a_sidekick_whose_session_is_deleted_is_told_nothing_more_and_nothing_st
         .await
         .expect("shut down server");
 }
+
+/// The Report a Sidekick is given of `questionnaire_id`, asked beneath its
+/// brokered Subagent "Researcher", `child`: in that Subagent's own Session,
+/// or — where `asking` names another — in a Session working beneath it.
+fn subtree_questionnaire_report(
+    child: SessionId,
+    asking: Option<SessionId>,
+    questionnaire_id: QuestionnaireId,
+) -> String {
+    let (who, asked_in) = match asking {
+        None => (
+            "the subagent \"Researcher\" you delegated to through the broker asks".to_owned(),
+            child,
+        ),
+        Some(asking) => (
+            format!(
+                "a subagent working beneath the subagent \"Researcher\" you delegated to through \
+                 the broker, in the session {asking}, asks"
+            ),
+            asking,
+        ),
+    };
+    format!(
+        "Subagent report from Shaman: {who} a questionnaire, which waits on an answer. The \
+         subagent you delegated to has session_id {child}. Read the questionnaire with \
+         read_session, \"session_id\": \"{asked_in}\", and answer it with answer_questionnaire, \
+         \"session_id\": \"{asked_in}\" and \"questionnaire_id\": \"{questionnaire_id}\"."
+    )
+}
+
+/// A Questionnaire a Sidekick's own brokered Subagent asks is reported to the
+/// Sidekick in a Subagent Report's voice, pointing it to the Tools that read
+/// and answer it; the Sidekick answers it, as it may anything beneath its
+/// own Session, and the Subagent Report of the stretch it answered in is the
+/// one account it is given of it — no Sidekick Report besides.
+#[tokio::test]
+async fn a_sidekicks_subagent_asking_a_questionnaire_is_reported_once_as_its_subagent() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut sidekick = sidekick(state_dir.path(), "sidekick-subtree-questionnaire").await;
+    let descriptor = sidekick.descriptor.clone();
+    let child = sidekick
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (_, mut child_provider) =
+        run_on_codex(&mut sidekick.hosted.codex, codex_selection("high")).await;
+    let questionnaire = where_to_run();
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: questionnaire.clone(),
+        })
+        .await;
+    assert_eq!(
+        sidekick
+            .steered("the Subagent's Questionnaire is reported to the Sidekick")
+            .await,
+        subtree_questionnaire_report(child, None, questionnaire.id)
+    );
+
+    let (answered, _) = tokio::join!(
+        acted(
+            &mut sidekick.client,
+            "answer_questionnaire",
+            json!({
+                "session_id": child,
+                "questionnaire_id": questionnaire.id,
+                "answers": [{ "choices": ["staging"] }],
+            }),
+        ),
+        async {
+            timeout(
+                PROGRESS_DEADLINE,
+                child_provider.next_questionnaire_submission(),
+            )
+            .await
+            .expect("the Answer reaches the Subagent's Provider")
+        },
+    );
+    assert_eq!(answered["answered"], json!(true));
+    write_agent_message(&child_provider, FIXED).await;
+    child_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    latest_turn_settles(&descriptor, child, TurnStatus::Completed).await;
+
+    let report = sidekick
+        .steered("the stretch the Sidekick answered in is reported once")
+        .await;
+    assert!(
+        report.starts_with(
+            "Subagent report from Shaman: the subagent \"Researcher\" you delegated to through \
+             the broker completed"
+        ),
+        "only the Subagent Report tells of it: {report}"
+    );
+    sidekick.handed_nothing("no Sidekick Report follows an Answer within its own tree");
+
+    sidekick
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
+
+/// A Questionnaire asked deeper in a Sidekick's tree is reported to the
+/// Sidekick alone, naming its own Subagent and the Session asking; the
+/// ordinary Agent between them is told of no Intervention, and no Approval
+/// is reported to anyone, being the user's alone to decide.
+#[tokio::test]
+async fn a_questionnaire_asked_deep_in_a_sidekicks_tree_is_reported_to_the_sidekick_alone() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut sidekick = sidekick(state_dir.path(), "sidekick-subtree-nested").await;
+    let child = sidekick
+        .client
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (child_handoff, mut child_provider) =
+        run_on_codex(&mut sidekick.hosted.codex, codex_selection("high")).await;
+    let mut delegating = McpClient::handed(&child_handoff);
+    delegating.initialize().await;
+    let grandchild = delegating
+        .spawn_subagent(researcher("codex", "gpt-5.5", json!({})))
+        .await;
+    let (_, grandchild_provider) =
+        run_on_codex(&mut sidekick.hosted.codex, codex_selection("high")).await;
+
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::ApprovalRequested {
+            approval: run_the_suite(),
+            tool_activity_id: None,
+        })
+        .await;
+    let questionnaire = where_to_run();
+    grandchild_provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: questionnaire.clone(),
+        })
+        .await;
+    assert_eq!(
+        sidekick
+            .steered("only the Questionnaire is reported, never the Approval before it")
+            .await,
+        subtree_questionnaire_report(child, Some(grandchild), questionnaire.id)
+    );
+    assert!(
+        child_provider.try_next_steer().is_none() && child_provider.try_next_turn().is_none(),
+        "the ordinary Agent that delegated the asking Subagent is told of no Intervention"
+    );
+    sidekick.handed_nothing("each Questionnaire is reported once");
+
+    sidekick
+        .hosted
+        .server
+        .shutdown()
+        .await
+        .expect("shut down server");
+}
