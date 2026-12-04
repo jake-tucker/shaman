@@ -1037,6 +1037,71 @@ impl SessionStore {
 #[cfg(test)]
 mod tests {
     use super::ScheduledCompactionSkip as Skip;
+    use crate::protocol::{
+        RemoteParent, Session, SessionId, SessionRevision, SessionSnapshot, Workspace,
+    };
+
+    /// A Session's snapshot with no history, as `session` stands.
+    fn snapshot_of(session: Session) -> SessionSnapshot {
+        SessionSnapshot {
+            title: "Map the seams".to_owned(),
+            title_pending: false,
+            icon: None,
+            session,
+            revision: SessionRevision(0),
+            turns: Vec::new(),
+            prompts: Vec::new(),
+            messages: Vec::new(),
+            activities: Vec::new(),
+            transcript: Vec::new(),
+            subagent_interventions: Vec::new(),
+            pending_approvals: Vec::new(),
+            submitting_approvals: Vec::new(),
+            pending_approvals_revision: SessionRevision(0),
+            watches: Vec::new(),
+            waiting_on_subagents: None,
+            current_model: None,
+            subagent_usage: None,
+            total_cost: None,
+            own_cost: None,
+            attachments: Vec::new(),
+            queued_delegations: 0,
+        }
+    }
+
+    /// A Peer's remote brokered Subagent is a Subagent's Session here, owed
+    /// no scheduled Compaction of its own, though no Session here spawned
+    /// it (ADR-0095).
+    #[test]
+    fn a_peers_subagent_is_owed_no_scheduled_compaction() {
+        let top_level =
+            Session::for_tests(Workspace::directory(std::path::PathBuf::from("studio")));
+        let peers = Session {
+            remote_parent: Some(RemoteParent {
+                peer_fingerprint: "SHA256:laptop".to_owned(),
+                peer_name: "laptop".to_owned(),
+                parent_session_id: SessionId::new(),
+                root_session_id: SessionId::new(),
+                delegator_name: None,
+                subagent_name: None,
+                ancestor_depth: 1,
+                origin_max_depth: 4,
+                origin_max_concurrent: 10,
+            }),
+            ..top_level.clone()
+        };
+        let lead = std::time::Duration::from_secs(1);
+
+        assert_eq!(
+            super::owed_stretch(&snapshot_of(peers), None, lead).err(),
+            Some(Skip::Subagent)
+        );
+        assert_eq!(
+            super::owed_stretch(&snapshot_of(top_level), None, lead).err(),
+            Some(Skip::NoStretch),
+            "a top-level Session is judged on its history"
+        );
+    }
 
     /// A skip leaves the stretch for later only where it is not due yet or
     /// its actor was released; every other judges it.

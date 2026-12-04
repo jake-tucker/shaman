@@ -413,3 +413,90 @@ async fn no_subagent_moves_where_it_could_not_be_spawned() {
 
     hosted.server.shutdown().await.expect("shut down server");
 }
+
+/// A Worktree a Subagent was made of another Repository than its parent
+/// works in is Reclaimed as the parent's deletion takes it, as one of the
+/// parent's own Repository would be: every Repository the deleted tree
+/// worked in is looked at, once what ran there has stopped.
+#[tokio::test]
+async fn deleting_a_session_reclaims_the_worktree_its_subagent_worked_in_of_another_repository() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let fixtures = tempfile::tempdir().expect("create the fixtures' root");
+    let plain = fixtures.path().join("plain");
+    std::fs::create_dir_all(&plain).expect("create a directory in no Repository");
+    let plain = canonical(&plain);
+    let other = fixtures.path().join("other");
+    repository(&other);
+    commit(&other, "the other Repository's own");
+    let other = canonical(&other);
+    // No scheduled pass reclaims anything here: the deletion's own does.
+    let mut hosted = host_providers_with_timings(
+        state_dir.path(),
+        "broker-cross-workspace-reclaim",
+        None,
+        shaman::server::ServerTimings::default().without_scheduled_worktree_reclaim(),
+    )
+    .await;
+    let descriptor = hosted.server.descriptor().clone();
+    let (caller, handoff, mut caller_provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &plain,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+
+    let answer = client
+        .call_tool("spawn_subagent", in_worktree_of(&other, NAME))
+        .await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let worktree = other.join(".worktrees").join(NAME);
+    let start = next_start(&mut hosted.codex).await;
+    let mut child = start.succeed(AgentIdentity {
+        agent: AgentId::new("codex-agent"),
+        selection: default_selection(&codex_models()),
+    });
+    timeout(PROGRESS_DEADLINE, child.next_turn())
+        .await
+        .expect("the Delegation reaches the Subagent's Provider")
+        .succeed();
+    child
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    timeout(PROGRESS_DEADLINE, caller_provider.next_steer())
+        .await
+        .expect("the Subagent's Report reaches the caller's working Turn")
+        .succeed();
+    caller_provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnCompleted)
+        .await;
+    assert!(worktree.is_dir(), "the Subagent works in its Worktree");
+
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let deleted = crate::support::loopback_client()
+                .delete(format!("{}/v1/sessions/{caller}", descriptor.base_url))
+                .bearer_auth(&descriptor.token)
+                .send()
+                .await
+                .expect("ask to delete the Session");
+            if deleted.status() == reqwest::StatusCode::NO_CONTENT {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the settled Session is deleted");
+    timeout(PROGRESS_DEADLINE, async {
+        while worktree.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Subagent's Worktree of the other Repository is reclaimed");
+
+    hosted.server.shutdown().await.expect("shut down server");
+}

@@ -512,10 +512,11 @@ pub(crate) enum DeleteSessionError {
 }
 
 pub(crate) struct DeletedSession {
-    /// The Repository whose orphaned Managed Worktrees may now be Reclaimed.
-    /// A Session outside supported source control has no Repository pass to
-    /// run after deletion.
-    pub(crate) repository: Option<crate::protocol::Repository>,
+    /// The Repositories whose orphaned Managed Worktrees may now be
+    /// Reclaimed: each one a Session of the deleted subtree worked in, the
+    /// deleted Session's first. A Session outside supported source control
+    /// has no Repository pass to run after deletion.
+    pub(crate) repositories: Vec<crate::protocol::Repository>,
     /// Where any Move left pending in the deleted subtree was bound, which
     /// nothing is bound for on its account any longer.
     pub(crate) abandoned: Vec<crate::protocol::ExecutionDirectory>,
@@ -1085,6 +1086,27 @@ impl SessionStore {
             }
             walk += 1;
         }
+        // Every Repository the subtree worked in, since a Subagent may work
+        // in a Worktree of another than its parent's.
+        let mut repositories = Vec::<crate::protocol::Repository>::new();
+        for repository in repository
+            .into_iter()
+            .chain(doomed.iter().filter_map(|doomed_id| {
+                state
+                    .sessions
+                    .get(doomed_id)?
+                    .summary
+                    .session
+                    .workspace
+                    .repository
+                    .as_deref()
+                    .cloned()
+            }))
+        {
+            if !repositories.iter().any(|known| known.id == repository.id) {
+                repositories.push(repository);
+            }
+        }
         if peer.is_none()
             && doomed.iter().any(|doomed_id| {
                 state
@@ -1184,7 +1206,7 @@ impl SessionStore {
         }
         state.subagent_trees.invalidate(session_id);
         Ok(DeletedSession {
-            repository,
+            repositories,
             abandoned,
             actor_owners,
             remote_subagents,

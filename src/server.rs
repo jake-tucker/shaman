@@ -5425,15 +5425,13 @@ async fn delete_session(
     }
 }
 
-/// Lets go of what a deletion left nothing to serve: the Managed Worktrees
-/// of its Repository no Session references now, which are Reclaimed, where
-/// its pending Moves were bound, and the Provider actors it took.
+/// Lets go of what a deletion left nothing to serve: where its pending Moves
+/// were bound, the Provider actors it took, and the Managed Worktrees of its
+/// Repositories no Session references now, which are Reclaimed — looked at
+/// only once those actors are closed, since an actor still running may hold
+/// its Worktree's Repository, and a Repository held is passed over until the
+/// next scheduled pass.
 async fn settle_deletion(state: &AppState, deleted: crate::sessions::DeletedSession) {
-    if let Some(repository) = deleted.repository {
-        state
-            .orphan_checks
-            .spawn(repository, std::future::ready(()));
-    }
     for destination in &deleted.abandoned {
         state
             .operations
@@ -5442,6 +5440,11 @@ async fn settle_deletion(state: &AppState, deleted: crate::sessions::DeletedSess
     }
     for owner in deleted.actor_owners {
         state.providers.close_session(owner).await;
+    }
+    for repository in deleted.repositories {
+        state
+            .orphan_checks
+            .spawn(repository, std::future::ready(()));
     }
     // What the deletion took on Remotes goes there too (ADR-0095).
     state
