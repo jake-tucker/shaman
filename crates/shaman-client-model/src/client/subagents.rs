@@ -1022,4 +1022,92 @@ mod tests {
         assert_eq!(applied.ended, Some(remote));
         assert_eq!(model.outlook(), &Outlook::Local);
     }
+
+    /// Whether the model raised a Notice that a Remote's Pairing ended.
+    fn told_remote_ended(model: &ClientModel) -> bool {
+        model
+            .notices()
+            .active()
+            .iter()
+            .any(|notice| notice.kind == crate::notice::NoticeKind::RemoteEnded)
+    }
+
+    #[test]
+    fn a_remote_subagents_pairing_removed_while_open_steps_back_to_its_parent() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let remote = SessionReference::new(studio(), r);
+        let parent = SessionReference::new(Outlook::Local, p);
+        open_attached(&mut model, remote.clone(), remote_subagent_snapshot(r, p));
+
+        let applied = hear_remotes(&mut model, Vec::new());
+
+        assert_eq!(applied.ended, Some(remote));
+        assert!(
+            !applied.left,
+            "the reader is carried to the parent, not the Landing"
+        );
+        assert_eq!(
+            applied.stepped_back,
+            Some(crate::entrance::SteppedBack {
+                to: parent.clone(),
+                subagent: false,
+            })
+        );
+        assert_eq!(model.open().route(), Some(&parent));
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert!(applied.outlook_left_remote.is_none());
+        assert!(told_remote_ended(&model));
+        assert_eq!(model.subagent_tree_request(), Some(parent));
+    }
+
+    #[test]
+    fn a_remote_subagents_pairing_revoked_or_incompatible_while_open_steps_back_too() {
+        for status in [RemoteStatus::Revoked, RemoteStatus::Behind] {
+            let (mut model, p, r, _) = local_tree_with_remote_subagents();
+            let parent = SessionReference::new(Outlook::Local, p);
+            open_attached(
+                &mut model,
+                SessionReference::new(studio(), r),
+                remote_subagent_snapshot(r, p),
+            );
+
+            let applied = model
+                .apply(ClientEvent::Catalog {
+                    origin: studio(),
+                    event: Box::new(ManagedEvent::RemoteFailed {
+                        status,
+                        message: "studio ended".to_owned(),
+                    }),
+                    moment: Instant::now(),
+                })
+                .unwrap();
+
+            assert_eq!(applied.ended, Some(SessionReference::new(studio(), r)));
+            assert_eq!(
+                applied.stepped_back.map(|back| back.to),
+                Some(parent.clone()),
+                "{status:?}"
+            );
+            assert_eq!(model.open().route(), Some(&parent));
+            assert_eq!(model.outlook(), &Outlook::Local);
+            assert!(told_remote_ended(&model), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_subagent_whose_parent_lives_on_the_same_ended_remote_steps_back_to_the_landing() {
+        let (mut model, _, r, c) = local_tree_with_remote_subagents();
+        let mut child = blank_snapshot(c, "Remote child");
+        child.session.parent = Some(r);
+        open_attached(&mut model, SessionReference::new(studio(), c), child);
+
+        let applied = hear_remotes(&mut model, Vec::new());
+
+        assert_eq!(applied.ended, Some(SessionReference::new(studio(), c)));
+        assert!(applied.left);
+        assert_eq!(applied.stepped_back, None);
+        assert_eq!(model.open().route(), None);
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert!(told_remote_ended(&model));
+    }
 }

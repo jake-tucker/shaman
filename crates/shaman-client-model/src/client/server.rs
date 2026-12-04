@@ -74,7 +74,7 @@ impl ClientModel {
         // Outlook is turned to, and what they changed is the Client's to
         // carry out.
         if let ManagedEvent::Remotes(remotes) = event {
-            return self.hear_remotes(remotes.clone());
+            return self.hear_remotes(remotes.clone(), now);
         }
         if let ManagedEvent::OwnFingerprint(fingerprint) = event {
             self.know_own_fingerprint(fingerprint.clone());
@@ -156,7 +156,7 @@ impl ClientModel {
             // Landing, turn to Local, and raise the Notice; otherwise drop its
             // rows and Notifications silently.
             ManagedEvent::RemoteFailed { status, message } => {
-                return self.take_remote_failed(origin, *status, message);
+                return self.take_remote_failed(origin, *status, message, now);
             }
             _ => {}
         }
@@ -629,6 +629,7 @@ impl ClientModel {
         origin: &Outlook,
         status: RemoteStatus,
         message: &str,
+        now: Instant,
     ) -> Applied {
         let Outlook::Remote(name) = origin else {
             return Applied::default();
@@ -636,11 +637,18 @@ impl ClientModel {
         let Some(reason) = RemoteLeftReason::from_terminal_status(status) else {
             return Applied::default();
         };
+        let step_back = self.step_back_target();
         self.remotes.record_status(name, status);
         self.subagent_tree.know_pairings(self.remotes.pairings());
         let mut applied = Applied::default();
         if self.outlook == *origin {
             self.leave_remote_to_local(origin, name, reason, message.to_owned(), &mut applied);
+        } else if self
+            .open
+            .route()
+            .is_some_and(|route| route.origin == *origin)
+        {
+            self.step_back_from_remote(origin, name, reason, step_back, now, &mut applied);
         }
         if status == RemoteStatus::Revoked {
             applied

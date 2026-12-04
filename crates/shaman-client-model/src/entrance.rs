@@ -617,6 +617,11 @@ pub struct Applied {
     pub left: bool,
     /// The open Session the event ended, where a Server ended one.
     pub ended: Option<SessionReference>,
+    /// Where the model carried the reader in place of the open Session it
+    /// ended, a Remote Subagent whose Pairing ended while the Outlook faced
+    /// another Server: the Session that spawned it, which the Client
+    /// attaches.
+    pub stepped_back: Option<SteppedBack>,
     /// What a lifecycle event said of the Client's own Server.
     pub lifecycle: Option<Lifecycle>,
     /// The route to attach again, where its attach failed while the
@@ -668,6 +673,17 @@ pub struct Applied {
     /// The Transcript row and unit keys to scroll to after
     /// [`ReaderAct::RevealActivity`].
     pub revealed_activity: Option<RevealedActivity>,
+}
+
+/// The Session the model stepped back to from an open remote Subagent whose
+/// Pairing ended, keeping the Outlook where it stood.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SteppedBack {
+    /// The Session now open, its attach still to ask.
+    pub to: SessionReference,
+    /// Whether it is a Subagent's own Session, which is attached without
+    /// being reported Viewed.
+    pub subagent: bool,
 }
 
 /// What an event that may end the open Session came to: the Session it

@@ -818,10 +818,32 @@ impl ClientModel {
     pub(crate) fn hear_remotes(
         &mut self,
         remotes: Vec<shaman_protocol::Remote>,
+        now: Instant,
     ) -> crate::entrance::Applied {
+        let step_back = self.step_back_target();
         let mut changed = self.remotes.hear(remotes);
         self.subagent_tree.know_pairings(self.remotes.pairings());
         let mut applied = crate::entrance::Applied::default();
+        // The open Session lives on a Remote whose Pairing ended while the
+        // Outlook faces another Server, as a remote Subagent opened from its
+        // parent's tree does: the reader steps back, the Outlook staying put.
+        if let Some(Outlook::Remote(open_on)) = self.open.route().map(|route| route.origin.clone())
+            && Outlook::Remote(open_on.clone()) != self.outlook
+        {
+            let reason = if changed.removed.contains(&open_on) {
+                Some(RemoteLeftReason::RemovedFromThisMachine)
+            } else {
+                changed
+                    .status_failed
+                    .iter()
+                    .find(|(failed, _)| *failed == open_on)
+                    .and_then(|(_, status)| RemoteLeftReason::from_terminal_status(*status))
+            };
+            if let Some(reason) = reason {
+                let origin = Outlook::Remote(open_on.clone());
+                self.step_back_from_remote(&origin, &open_on, reason, step_back, now, &mut applied);
+            }
+        }
         if let Outlook::Remote(current) = self.outlook.clone() {
             if changed.removed.iter().any(|removed| removed == &current) {
                 let origin = Outlook::Remote(current.clone());
@@ -890,6 +912,62 @@ impl ClientModel {
         );
         applied.remotes = Some(changed);
         applied
+    }
+
+    /// Where the open Session would step back to were its Remote's Pairing to
+    /// end now: the Session that spawned it, as the followed tree reaches it
+    /// before the Pairings change, and whether that is a Subagent's own.
+    pub(crate) fn step_back_target(&self) -> Option<crate::entrance::SteppedBack> {
+        let parent = self.open_subagent_parent()?;
+        let subagent = self
+            .open
+            .route()
+            .and_then(|open| self.subagent_tree.tree_for(open))
+            .is_some_and(|tree| tree.subagent_entry(&parent).is_some());
+        Some(crate::entrance::SteppedBack {
+            to: parent,
+            subagent,
+        })
+    }
+
+    /// The Pairing of `origin`, which the open Session lives on and the
+    /// Outlook does not face, ended or can no longer be spoken with: the
+    /// open Session ends, and the reader steps back to `back`, the Session
+    /// that spawned it, or to the Landing where that is gone with `origin`
+    /// or unknown, the Outlook staying where it stood, with a Notice saying
+    /// why.
+    pub(crate) fn step_back_from_remote(
+        &mut self,
+        origin: &Outlook,
+        name: &str,
+        reason: RemoteLeftReason,
+        back: Option<crate::entrance::SteppedBack>,
+        now: Instant,
+        applied: &mut crate::entrance::Applied,
+    ) {
+        let message = reason.notice_text(name);
+        let (ended, released) = self.leave_remote(origin, &message);
+        applied.ended = ended;
+        applied.released = released;
+        self.end_recovery(origin);
+        match back.filter(|back| back.to.origin != *origin) {
+            Some(back) => {
+                let released = self.open_session(back.to.clone(), now);
+                self.note_subagent_tree_opened(&back.to, now);
+                if applied.released.is_none() {
+                    applied.released = released;
+                }
+                applied.stepped_back = Some(back);
+            }
+            None => {
+                let (left, released) = self.open_landing();
+                applied.left = left;
+                if applied.released.is_none() {
+                    applied.released = released;
+                }
+            }
+        }
+        self.notices.receive_remote_ended(name, reason);
     }
 
     /// Leaves `origin` for this machine's Landing (`Outlook::Local`): closes
