@@ -29,6 +29,7 @@ use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession, as_subagent};
 
+mod follow_ups;
 mod spawning;
 
 /// The timings every Server below runs by: its streams' keep-alive, its
