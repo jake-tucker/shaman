@@ -8,7 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -96,16 +96,16 @@ impl TreeEntry<'_> {
 /// Workspace, with that Workspace's Icon, preceded by the Remote it lives on
 /// wherever that is another Server than the one heading the tree.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EntryLocation<'a> {
+pub struct EntryLocation {
     /// The Remote it lives on, by the name this Client knows it by — or the
     /// one the tree's Server gives it, where this Client holds no Pairing
     /// with it or it is this machine — where it is not the tree's heading
     /// Server.
     pub remote: Option<String>,
     /// The presented root of the Workspace it works in, on its own Server.
-    pub workspace_path: &'a Path,
+    pub workspace_path: PathBuf,
     /// The Icon Catalog name of that Workspace's Icon, where it has one.
-    pub workspace_icon: Option<&'a str>,
+    pub workspace_icon: Option<String>,
 }
 
 /// One step in the band's trail above an open Subagent's Session: where
@@ -383,7 +383,7 @@ impl SubagentTreeReading {
 
     /// Where `entry` works: its Workspace, and its Remote where that is not
     /// the tree's heading Server.
-    pub fn location_of<'a>(&self, entry: &'a SubagentTreeEntry) -> EntryLocation<'a> {
+    pub fn location_of(&self, entry: &SubagentTreeEntry) -> EntryLocation {
         let remote = entry
             .origin
             .as_deref()
@@ -393,8 +393,8 @@ impl SubagentTreeReading {
             });
         EntryLocation {
             remote,
-            workspace_path: &entry.workspace_path,
-            workspace_icon: entry.workspace_icon.as_deref(),
+            workspace_path: entry.workspace_path.clone(),
+            workspace_icon: entry.workspace_icon.clone(),
         }
     }
 
@@ -417,10 +417,7 @@ impl SubagentTreeReading {
     /// What `entry`'s middle line names, where it has one: its location,
     /// wherever its Server or Workspace differs from its immediate parent's.
     /// An entry where its spawner works says nothing of where.
-    pub fn location_beneath_parent<'a>(
-        &self,
-        entry: &'a SubagentTreeEntry,
-    ) -> Option<EntryLocation<'a>> {
+    pub fn location_beneath_parent(&self, entry: &SubagentTreeEntry) -> Option<EntryLocation> {
         self.differs_from_parent(entry)
             .then(|| self.location_of(entry))
     }
@@ -439,11 +436,11 @@ impl SubagentTreeReading {
     /// Where the top-level Session works, which its entry names where
     /// [`Self::top_level_spans_locations`] says the tree spans more than one
     /// place.
-    pub fn top_level_location(&self) -> EntryLocation<'_> {
+    pub fn top_level_location(&self) -> EntryLocation {
         EntryLocation {
             remote: None,
-            workspace_path: &self.tree.top_level.workspace_path,
-            workspace_icon: self.tree.top_level.workspace_icon.as_deref(),
+            workspace_path: self.tree.top_level.workspace_path.clone(),
+            workspace_icon: self.tree.top_level.workspace_icon.clone(),
         }
     }
 
@@ -793,11 +790,18 @@ impl SubagentTreeFollow {
             if let Activity::Subagent {
                 session_id,
                 brokered: true,
+                origin,
+                origin_fingerprint,
                 ..
             } = activity
+                && let Reach::Paired(lives_on) = self.pairings.reach(
+                    &reference.origin,
+                    origin.as_deref(),
+                    origin_fingerprint.as_deref(),
+                )
             {
                 self.known_brokered
-                    .insert(SessionReference::new(reference.origin.clone(), *session_id));
+                    .insert(SessionReference::new(lives_on, *session_id));
             }
         }
     }
@@ -1590,7 +1594,7 @@ mod tests {
         let place = |id| {
             reading
                 .location_beneath_parent(entry(id))
-                .map(|location| (location.remote, location.workspace_path.to_path_buf()))
+                .map(|location| (location.remote, location.workspace_path))
         };
 
         assert_eq!(place(same), None);
@@ -1613,7 +1617,7 @@ mod tests {
             reading.top_level_location(),
             EntryLocation {
                 remote: None,
-                workspace_path: Path::new("/work"),
+                workspace_path: PathBuf::from("/work"),
                 workspace_icon: None,
             }
         );

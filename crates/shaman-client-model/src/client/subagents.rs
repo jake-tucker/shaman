@@ -317,6 +317,7 @@ impl ClientModel {
                             title: entry.title.clone(),
                             model: entry.model.as_ref().map(|m| model_named(m).to_owned()),
                             waiting,
+                            location: tree.location_beneath_parent(entry),
                             stoppable,
                             stop_disabled,
                         };
@@ -332,19 +333,29 @@ impl ClientModel {
         }
 
         // Fallback before the per-tree subscription arrives: direct working
-        // Subagents read off the open Session's snapshot.
+        // Subagents read off the open Session's snapshot, each on the Server
+        // its row names as this Client reaches it, and none it cannot reach.
         let Some(snapshot) = snapshot else {
             return Vec::new();
         };
         let held = self.interventions_are_held();
-        let working = working_subagents(snapshot);
+        let pairings = self.remotes.pairings();
+        let working = working_subagents(snapshot)
+            .into_iter()
+            .filter_map(|entry| {
+                let lives_on = pairings
+                    .reach(&open.origin, entry.origin, entry.origin_fingerprint)
+                    .origin()?
+                    .clone();
+                Some((SessionReference::new(lives_on, entry.session_id), entry))
+            })
+            .collect::<Vec<_>>();
         let total = working.len();
-        let unreachable = self.connection.is_unreachable(&open.origin);
         working
             .into_iter()
             .enumerate()
-            .map(|(index, entry)| {
-                let reference = SessionReference::new(open.origin.clone(), entry.session_id);
+            .map(|(index, (reference, entry))| {
+                let unreachable = self.connection.is_unreachable(&reference.origin);
                 let offers_stop = entry.brokered
                     || self.subagent_tree.can_stop_entry(
                         &reference,
@@ -369,6 +380,7 @@ impl ClientModel {
                             );
                             (!held && !unreachable && !waiting.is_empty()).then_some(waiting)
                         },
+                        location: None,
                         stoppable,
                         stop_disabled,
                     },
@@ -467,17 +479,36 @@ impl ClientModel {
         {
             return true;
         }
+        self.transcript_subagent_reach(target.session_id)
+            .is_some_and(|reach| reach.origin() == Some(&target.origin))
+    }
+
+    /// Where the Subagent `session_id`, spawned by a row of the open
+    /// Session's Transcript, lives as this Client reaches it: on the open
+    /// Session's own Server, on the Server the row's key names under this
+    /// Client's own name for it, or on one it holds no Pairing with, which
+    /// the row says it cannot open. `None` where no row spawned it.
+    pub fn transcript_subagent_reach(
+        &self,
+        session_id: shaman_protocol::SessionId,
+    ) -> Option<crate::pairings::Reach> {
+        let open = self.open.reference()?;
         self.open
-            .reference()
-            .filter(|open| open.origin == target.origin)
-            .and_then(|_| self.open.snapshot())
-            .is_some_and(|snapshot| {
-                snapshot.activities.iter().any(|activity| {
-                    matches!(
-                        activity,
-                        Activity::Subagent { session_id, .. } if *session_id == target.session_id
-                    )
-                })
+            .snapshot()?
+            .activities
+            .iter()
+            .find_map(|activity| match activity {
+                Activity::Subagent {
+                    session_id: spawned,
+                    origin,
+                    origin_fingerprint,
+                    ..
+                } if *spawned == session_id => Some(self.remotes.pairings().reach(
+                    &open.origin,
+                    origin.as_deref(),
+                    origin_fingerprint.as_deref(),
+                )),
+                _ => None,
             })
     }
 
@@ -521,9 +552,9 @@ mod tests {
     use std::time::Instant;
 
     use shaman_protocol::{
-        ActivityStatus, ExecutionDirectory, ModelAvailability, Outlook, ProviderId, Remote,
-        RemoteStatus, Session, SessionId, SessionReference, SessionRevision, SessionSnapshot,
-        SessionStatus, SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision,
+        Activity, ActivityStatus, ExecutionDirectory, ModelAvailability, Outlook, ProviderId,
+        Remote, RemoteStatus, Session, SessionId, SessionReference, SessionRevision,
+        SessionSnapshot, SessionStatus, SessionTimestamp, SubagentTreeEntry, SubagentTreeRevision,
         SubagentTreeSnapshot, SubagentTreeTopLevel, Workspace,
     };
 
@@ -531,7 +562,9 @@ mod tests {
         client::ClientModel,
         entrance::{ClientEvent, ReaderAct},
         events::{ManagedEvent, SubagentTreeEvent},
-        subagent_picker::AsideItemKey,
+        pairings::Reach,
+        subagent_picker::{AsideItemKey, SubagentPickerRowKind},
+        subagent_tree::EntryLocation,
     };
 
     fn blank_snapshot(session_id: SessionId, title: &str) -> SessionSnapshot {
@@ -1109,5 +1142,154 @@ mod tests {
         assert_eq!(model.open().route(), None);
         assert_eq!(model.outlook(), &Outlook::Local);
         assert!(told_remote_ended(&model));
+    }
+
+    fn picker_rows(
+        model: &ClientModel,
+    ) -> Vec<(SessionReference, usize, Option<EntryLocation>, bool, bool)> {
+        model
+            .subagent_picker_rows()
+            .into_iter()
+            .map(|row| {
+                let SubagentPickerRowKind::Subagent { location, .. } = &row.kind;
+                (
+                    row.session.clone(),
+                    row.depth(),
+                    location.clone(),
+                    row.stoppable(),
+                    row.stop_disabled(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_picker_lists_the_whole_working_tree_across_servers_and_stops_remote_subagents() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        let ids: [SessionId; 7] = std::array::from_fn(|_| SessionId::new());
+        let [p, l, w, r, c, u, n] = ids;
+        let spawned = |mut entry: SubagentTreeEntry, order: u32| {
+            entry.spawn_order = order;
+            entry
+        };
+        let mut settled = spawned(entry(l, p), 0);
+        settled.status = ActivityStatus::Completed;
+        settled.working_since = None;
+        let mut moved = entry(w, l);
+        moved.workspace_path = PathBuf::from("/other");
+        let mut unanswered = spawned(remote_entry(entry(u, p), "studio", "studio-fp", None), 2);
+        unanswered.unanswered = true;
+        open_tree(
+            &mut model,
+            SessionReference::new(Outlook::Local, p),
+            vec![
+                settled,
+                moved,
+                spawned(remote_entry(entry(r, p), "studio", "studio-fp", None), 1),
+                remote_entry(entry(c, r), "studio", "studio-fp", Some("studio")),
+                unanswered,
+                spawned(remote_entry(entry(n, p), "vault", "vault-fp", None), 3),
+            ],
+        );
+        let local = |id| SessionReference::new(Outlook::Local, id);
+        let on_studio = |id| SessionReference::new(studio(), id);
+        let place = |remote: Option<&str>, path: &str| {
+            Some(EntryLocation {
+                remote: remote.map(str::to_owned),
+                workspace_path: PathBuf::from(path),
+                workspace_icon: None,
+            })
+        };
+
+        // The settled Subagent's working child is lifted; the Subagent whose
+        // Remote does not answer, and the one on a Server this Client holds
+        // no Pairing with, are left out.
+        assert_eq!(
+            picker_rows(&model),
+            vec![
+                (local(w), 0, place(None, "/other"), true, false),
+                (on_studio(r), 0, place(Some("studio"), "."), true, false),
+                (on_studio(c), 1, None, true, false),
+            ]
+        );
+        assert!(model.has_subagents_to_browse());
+        assert!(model.open_subagent_picker());
+        assert!(model.move_subagent_picker(1));
+        assert_eq!(model.subagent_picker().selected(), Some(&on_studio(r)));
+        assert!(model.can_stop_entry(&on_studio(r)));
+
+        // While studio does not answer its rows stand with Stop disabled.
+        let _ = model.apply(ClientEvent::Catalog {
+            origin: studio(),
+            event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(5),
+                unreachable: None,
+            })),
+            moment: Instant::now(),
+        });
+        let rows = picker_rows(&model);
+        assert_eq!(
+            rows[1],
+            (on_studio(r), 0, place(Some("studio"), "."), false, true)
+        );
+        assert!(!model.can_stop_entry(&on_studio(r)));
+    }
+
+    #[test]
+    fn before_its_tree_arrives_the_picker_reaches_remote_rows_of_the_open_transcript() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        let p = SessionId::new();
+        let mut snapshot = blank_snapshot(p, "Plan");
+        let row = |session_id, origin: Option<(&str, &str)>| Activity::Subagent {
+            id: shaman_protocol::ActivityId::new(),
+            turn_id: shaman_protocol::TurnId::new(),
+            status: ActivityStatus::Active,
+            name: "Scout".to_owned(),
+            description: "Scouting".to_owned(),
+            model: None,
+            session_id,
+            brokered: true,
+            duration_ms: None,
+            delegated_at: None,
+            origin: origin.map(|(name, _)| name.to_owned()),
+            origin_fingerprint: origin.map(|(_, key)| key.to_owned()),
+            workspace_path: origin.map(|_| PathBuf::from("/s")),
+        };
+        let (here, there, unpaired) = (SessionId::new(), SessionId::new(), SessionId::new());
+        snapshot.activities = vec![
+            row(here, None),
+            row(there, Some(("studio", "studio-fp"))),
+            row(unpaired, Some(("vault", "vault-fp"))),
+        ];
+        open_attached(
+            &mut model,
+            SessionReference::new(Outlook::Local, p),
+            snapshot,
+        );
+
+        assert_eq!(
+            model
+                .subagent_picker_rows()
+                .into_iter()
+                .map(|row| (row.session.clone(), row.stoppable()))
+                .collect::<Vec<_>>(),
+            vec![
+                (SessionReference::new(Outlook::Local, here), true),
+                (SessionReference::new(studio(), there), true),
+            ]
+        );
+        assert_eq!(
+            model.transcript_subagent_reach(unpaired),
+            Some(Reach::NotPaired {
+                origin: "vault".to_owned()
+            })
+        );
+        assert_eq!(
+            model.transcript_subagent_reach(there),
+            Some(Reach::Paired(studio()))
+        );
     }
 }

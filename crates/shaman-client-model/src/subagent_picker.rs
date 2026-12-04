@@ -18,7 +18,7 @@ use shaman_protocol::{
     SessionTimestamp, Waiting,
 };
 
-use crate::{remotes::RemoteRenames, status::WorkStanding};
+use crate::{remotes::RemoteRenames, status::WorkStanding, subagent_tree::EntryLocation};
 
 /// One working Subagent on offer directly from a Session's snapshot: the child
 /// Session its entry opens, the name and description its row is drawn from,
@@ -34,6 +34,10 @@ pub struct WorkingSubagent<'a> {
     pub description: &'a str,
     pub model: Option<&'a ModelId>,
     pub brokered: bool,
+    /// The Remote it was spawned on, by the open Session's Server's name for
+    /// it, and that Remote's key; none for one of that Server's own.
+    pub origin: Option<&'a str>,
+    pub origin_fingerprint: Option<&'a str>,
 }
 
 /// The open Session's direct working Subagents, in the order they spawned.
@@ -51,6 +55,8 @@ pub fn working_subagents(snapshot: &SessionSnapshot) -> Vec<WorkingSubagent<'_>>
                 model,
                 session_id,
                 brokered,
+                origin,
+                origin_fingerprint,
                 ..
             } => Some(WorkingSubagent {
                 pending_questionnaires: snapshot.pending_questionnaires_in_subagent(*session_id),
@@ -60,6 +66,8 @@ pub fn working_subagents(snapshot: &SessionSnapshot) -> Vec<WorkingSubagent<'_>>
                 description,
                 model: model.as_ref(),
                 brokered: *brokered,
+                origin: origin.as_deref(),
+                origin_fingerprint: origin_fingerprint.as_deref(),
             }),
             _ => None,
         })
@@ -219,6 +227,10 @@ pub enum SubagentPickerRowKind {
         /// What waits on the reader in the Subagent's own Session, where
         /// anything does.
         waiting: Option<Waiting>,
+        /// Where it works, only where its Server or Workspace differs from
+        /// its immediate parent's: its Workspace, preceded by its Remote
+        /// where that is not the open tree's heading Server.
+        location: Option<EntryLocation>,
         stoppable: bool,
         stop_disabled: bool,
     },
