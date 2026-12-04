@@ -31,6 +31,7 @@ use crate::support::provider::{ControlledProvider, ControlledProviderSession, as
 
 mod follow_ups;
 mod spawning;
+mod tree;
 
 /// The timings every Server below runs by: its streams' keep-alive, its
 /// retries and its silences at a scale no test waits out.
@@ -276,4 +277,30 @@ async fn steered_reports(caller: &mut ControlledProviderSession) -> Vec<Report> 
 fn the_subagent_report(reports: &[Report]) -> String {
     assert_eq!(reports.len(), 1, "one Report: {reports:?}");
     as_subagent(&reports[0]).to_string()
+}
+
+/// The Subagent's own Provider started on `provider`'s double, its first
+/// Turn taken up, and the MCP client its Agent is on its own Server's
+/// Broker.
+async fn run_spawned_on_broker(
+    provider: &mut ControlledProvider,
+) -> (ControlledProviderSession, McpClient) {
+    let start = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Subagent's Provider is asked to start on the Remote");
+    let handoff = start
+        .broker()
+        .cloned()
+        .expect("a brokered Subagent is handed the Broker");
+    let mut session = start.succeed(AgentIdentity {
+        agent: AgentId::new("claude-agent"),
+        selection: claude("haiku"),
+    });
+    timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("the Delegation reaches the Subagent's Provider")
+        .succeed();
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+    (session, client)
 }
