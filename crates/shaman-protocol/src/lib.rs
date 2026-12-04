@@ -6450,14 +6450,14 @@ pub struct SubagentTreeTopLevel {
     /// row's Monitoring duration rises from; `None` otherwise.
     #[serde(default)]
     pub monitoring_since: Option<SessionTimestamp>,
-    /// The Marker of the top-level Session's own work, as an entry standing
-    /// for it beneath a Sidekick would give it: `Active` while it works, and
-    /// otherwise the outcome its latest Turn settled with. `None` for a
+    /// The Marker of the top-level Session's own work, as the tree's own
+    /// entry for it gives it: `Active` while it works, and otherwise the
+    /// outcome its latest Turn settled with. `None` for a
     /// Session that has neither worked nor is working.
     #[serde(default)]
     pub status: Option<ActivityStatus>,
     /// How long the top-level Session's own settled Turns worked, summed, as
-    /// an entry standing for it beneath a Sidekick counts it.
+    /// the tree's own entry for it counts it.
     #[serde(default)]
     pub worked_ms: Option<u64>,
     /// When the work the top-level Session itself is doing now began, while
