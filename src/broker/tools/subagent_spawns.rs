@@ -477,6 +477,20 @@ fn worktree_refusal(
     })
 }
 
+/// What the delegating Agent on a Peer spawning a remote brokered Subagent
+/// here is told of the directory it named, refused: as this Server's own
+/// Broker tells one of its own (ADR-0095).
+pub(crate) fn refused_directory_words(refusal: SubagentDirectoryRefusal) -> String {
+    directory_refusal(refusal).0
+}
+
+/// What the delegating Agent on a Peer spawning a remote brokered Subagent
+/// here is told of the Worktree `name` it named, refused, having named a
+/// directory beside it.
+pub(crate) fn refused_worktree_words(name: &str, refusal: SubagentWorktreeRefusal) -> String {
+    worktree_refusal(name, refusal, true).0
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

@@ -59,6 +59,7 @@ mod approvals;
 mod attachments;
 mod broker;
 mod questionnaires;
+mod remote_subagents;
 mod repositories;
 
 mod worktree_branch_derivation;

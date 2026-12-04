@@ -55,9 +55,9 @@ pub(crate) struct SubagentTreeFeed {
 /// The tree's reading without a revision, which is what two readings are
 /// compared by.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct SubagentTree {
-    top_level: SubagentTreeTopLevel,
-    subagents: Vec<SubagentTreeEntry>,
+pub(super) struct SubagentTree {
+    pub(super) top_level: SubagentTreeTopLevel,
+    pub(super) subagents: Vec<SubagentTreeEntry>,
 }
 
 /// Every tree some client is subscribed to, keyed by the top-level Session
@@ -146,6 +146,23 @@ impl SessionStore {
             return None;
         }
         let top_level = state.top_level_of(session_id)?;
+        let (snapshot, updates) = state.subscribe_tree_headed_by(top_level)?;
+        Some(SubagentTreeFeed { snapshot, updates })
+    }
+}
+
+impl SessionStoreState {
+    /// Subscribes to the tree the top-level Session `top_level` heads: its
+    /// snapshot, and a receiver opened at its revision. `None` where no such
+    /// Session is held.
+    pub(super) fn subscribe_tree_headed_by(
+        &mut self,
+        top_level: SessionId,
+    ) -> Option<(
+        SubagentTreeSnapshot,
+        broadcast::Receiver<SubagentTreeUpdate>,
+    )> {
+        let state = self;
         let tree = state.read_subagent_tree(top_level)?;
         // An existing subscription is brought up to this reading before
         // another joins it, so the joiner's snapshot and the revision it opens
@@ -160,16 +177,18 @@ impl SessionStore {
                 updates: broadcast::channel(SESSION_UPDATE_CAPACITY).0,
                 announced: tree.clone(),
             });
-        Some(SubagentTreeFeed {
-            snapshot: SubagentTreeSnapshot {
+        Some((
+            SubagentTreeSnapshot {
                 revision: channel.revision,
                 top_level: tree.top_level,
                 subagents: tree.subagents,
             },
-            updates: channel.updates.subscribe(),
-        })
+            channel.updates.subscribe(),
+        ))
     }
+}
 
+impl SessionStore {
     /// Brings into memory what the tree `session_id` belongs to needs to be
     /// drawn: the history of `session_id` itself, which a reader is opening,
     /// and, for each Session of the tree not yet read, the stored rows
@@ -307,7 +326,7 @@ impl SessionStoreState {
     }
 
     /// Reads the tree `top_level` heads, depth-first in spawn order.
-    fn read_subagent_tree(&self, top_level: SessionId) -> Option<SubagentTree> {
+    pub(super) fn read_subagent_tree(&self, top_level: SessionId) -> Option<SubagentTree> {
         let record = self.sessions.get(&top_level)?;
         let mut subagents = Vec::new();
         let mut visited = HashSet::from([top_level]);

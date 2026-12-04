@@ -69,15 +69,16 @@ use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use crate::{
     pairing::{
         Behind, ByteStream, CONNECTION_WINDOW, Carried, EnrollmentPhase, EnrollmentRequest,
-        EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER, GivenRelays, IdentityMaterial,
-        InvitePayload, Keepalive, Liveness, MAX_INVITE_KEY, MAX_PEER_NAME_CHARS, MULTIPLEXED,
-        OFFERED_RELAYS_PATH, OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER,
-        PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth, PairingProtocol,
-        ParsedInvite, Preface, Redeemer, RelayWays, STREAM_WINDOW, STREAMS_IN_ALL, Wanted,
-        author_header, compression, crypto_provider, decode_token, fingerprint,
-        internal_pairing_failure, machine_hostname, new_token, parse_invite, passed_on,
-        public_key_from_certificate, read_records, relay_refusal, remove_hop_by_hop_headers,
-        shown_peer_name, undelivered_or_lost, ways_are_unique_and_nonempty, write_private_json,
+        EnrollmentResponse, FORWARDED_AUTHOR_PROOF_HEADER, FORWARDED_PEER_HEADER, ForwardedPeer,
+        GivenRelays, IdentityMaterial, InvitePayload, Keepalive, Liveness, MAX_INVITE_KEY,
+        MAX_PEER_NAME_CHARS, MULTIPLEXED, OFFERED_RELAYS_PATH, OfferedRelays,
+        PAIRING_ANSWER_BUDGET, PAIRING_PROTOCOL_HEADER, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX,
+        PairingFailure, PairingHealth, PairingProtocol, ParsedInvite, Preface, Redeemer, RelayWays,
+        STREAM_WINDOW, STREAMS_IN_ALL, Wanted, author_header, compression, crypto_provider,
+        decode_token, fingerprint, internal_pairing_failure, machine_hostname, new_token,
+        parse_invite, passed_on, public_key_from_certificate, read_records, relay_refusal,
+        remove_hop_by_hop_headers, shown_peer_name, undelivered_or_lost,
+        ways_are_unique_and_nonempty, write_private_json,
     },
     protocol::{
         ACT_HEADER, AUTHOR_HEADER, ActId, Author, DeliveredInvite, FetchShortInviteRequest,
@@ -1646,7 +1647,33 @@ impl ServingController {
         let Some(named) = headers.get(AUTHOR_HEADER) else {
             return Ok(None);
         };
-        let proven = headers
+        if !self.proven(headers) {
+            return Err(ForgedAuthor);
+        }
+        read_author_header(named).map(Some).ok_or(ForgedAuthor)
+    }
+
+    /// The Peer a request to this Server's own Session API was carried here
+    /// for, where one was: named by the Serving listener as it carried the
+    /// Peer's request, and proven so. A request naming a Peer the listener did
+    /// not name is refused, as one forging its author is; one naming none is
+    /// a local Client's.
+    pub(crate) fn forwarded_peer(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<Option<ForwardedPeer>, ForgedAuthor> {
+        let Some(named) = headers.get(FORWARDED_PEER_HEADER) else {
+            return Ok(None);
+        };
+        if !self.proven(headers) {
+            return Err(ForgedAuthor);
+        }
+        ForwardedPeer::read(named).map(Some).ok_or(ForgedAuthor)
+    }
+
+    /// Whether `headers` carry the proof only the Serving listener sets.
+    fn proven(&self, headers: &HeaderMap) -> bool {
+        headers
             .get(FORWARDED_AUTHOR_PROOF_HEADER)
             .is_some_and(|proof| {
                 bool::from(
@@ -1654,11 +1681,7 @@ impl ServingController {
                         .as_bytes()
                         .ct_eq(self.forwarded_author_proof.as_bytes()),
                 )
-            });
-        if !proven {
-            return Err(ForgedAuthor);
-        }
-        read_author_header(named).map(Some).ok_or(ForgedAuthor)
+            })
     }
 
     fn discard_invites(&self) {
@@ -2169,6 +2192,7 @@ async fn forward_peer_api(
         .and_then(|act| act.to_str().ok()?.parse::<uuid::Uuid>().ok())
         .map(ActId::from_uuid);
     headers.remove(FORWARDED_AUTHOR_PROOF_HEADER);
+    headers.remove(FORWARDED_PEER_HEADER);
     remove_hop_by_hop_headers(headers);
     let Some(local_api) = &state.controller.local_api else {
         return failure_response(PairingFailure::new(
@@ -2180,6 +2204,22 @@ async fn forward_peer_api(
     if let Some(stated) = stated {
         vouched.insert(PAIRING_PROTOCOL_HEADER, stated);
     }
+    // Whichever route it asks, the Peer asking is named, and proven so, for
+    // the routes only the Peer owning a remote brokered Subagent may ask of
+    // it, and those any Peer but not it alone may (ADR-0095).
+    vouched.insert(
+        FORWARDED_PEER_HEADER,
+        ForwardedPeer {
+            fingerprint: fingerprint.clone(),
+            name: peer.clone(),
+        }
+        .header(),
+    );
+    vouched.insert(
+        FORWARDED_AUTHOR_PROOF_HEADER,
+        header::HeaderValue::from_str(&state.controller.forwarded_author_proof)
+            .expect("a base64 proof is a valid header value"),
+    );
     if let Some(claimed) = claimed {
         // Only an act whose operation judges its author takes one: the
         // Sidekick Workspace's refusal stands where every such act passes,
@@ -2203,11 +2243,6 @@ async fn forward_peer_api(
                 fingerprint,
                 act,
             }),
-        );
-        vouched.insert(
-            FORWARDED_AUTHOR_PROOF_HEADER,
-            header::HeaderValue::from_str(&state.controller.forwarded_author_proof)
-                .expect("a base64 proof is a valid header value"),
         );
     }
     match forward_to_local_api(local_api, request, vouched, gzip).await {

@@ -96,8 +96,18 @@ pub(crate) struct SpawnedBrokeredSubagent {
 /// Subagent — by the name its rows carry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DelegatingAgent {
-    Session { title: String },
-    Subagent { name: String },
+    Session {
+        title: String,
+    },
+    Subagent {
+        name: String,
+    },
+    /// An Agent on the Peer `peer` owning a remote brokered Subagent here,
+    /// by the name that Peer gave it, where it gave one (ADR-0095).
+    Peer {
+        name: Option<String>,
+        peer: String,
+    },
 }
 
 /// Why the store could not spawn a brokered Subagent under the caller.
@@ -463,9 +473,7 @@ impl SessionStore {
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        state
-            .sessions
-            .contains_key(&session_id)
+        (state.sessions.contains_key(&session_id) || state.peer_delegator(session_id).is_some())
             .then(|| state.delegating_agent(session_id))
     }
 }
@@ -588,17 +596,26 @@ impl SessionStoreState {
     /// slot even while work it delegated goes on, and that work counts for
     /// itself. A native Subagent is not counted: Shaman cannot refuse its
     /// Provider's spawns, so it cannot hold them to the cap either.
+    ///
+    /// A tree a Peer heads here (ADR-0095) stands below the Sessions above
+    /// it there, and is held to the Peer's caps as well as this Server's, so
+    /// both count as they stand on the Peer: see
+    /// [`SessionStoreState::peer_caps`].
     fn brokered_spawn_cap(
         &self,
         caller: SessionId,
         broker: &BrokerSettings,
     ) -> Option<BrokeredSpawnCap> {
-        let depth = cap_count(self.ancestors(caller).count()).saturating_add(1);
-        if depth > broker.max_depth {
-            return Some(BrokeredSpawnCap::Depth {
-                max_depth: broker.max_depth,
-                depth,
-            });
+        let local_depth = cap_count(self.ancestors(caller).count()).saturating_add(1);
+        let (depth, max_depth) = match self.peer_caps(caller) {
+            Some(caps) => (
+                caps.ancestor_depth.saturating_add(local_depth),
+                broker.max_depth.min(caps.max_depth),
+            ),
+            None => (local_depth, broker.max_depth),
+        };
+        if depth > max_depth {
+            return Some(BrokeredSpawnCap::Depth { max_depth, depth });
         }
         self.brokered_concurrency_cap(caller, None, broker)
     }
@@ -617,8 +634,24 @@ impl SessionStoreState {
         // The line's last Session heads the tree: the top-level Session, or
         // — for a line restoration left broken — the highest Session held.
         let (top_level, _) = self.ancestors(within).last()?;
+        // A tree a Peer heads here is one of the trees its one tree there
+        // spans, each counted with the rest, the Subagents heading them
+        // among them.
+        let (owners, max_concurrent_subagents) = match self.peer_caps(within) {
+            Some(caps) => (
+                caps.heads
+                    .iter()
+                    .flat_map(|head| std::iter::once(*head).chain(self.actor_owners_beneath(*head)))
+                    .collect::<Vec<_>>(),
+                broker.max_concurrent_subagents.min(caps.max_concurrent),
+            ),
+            None => (
+                self.actor_owners_beneath(top_level),
+                broker.max_concurrent_subagents,
+            ),
+        };
         let working = cap_count(
-            self.actor_owners_beneath(top_level)
+            owners
                 .into_iter()
                 .filter(|session_id| {
                     Some(*session_id) != resuming
@@ -628,8 +661,8 @@ impl SessionStoreState {
                 })
                 .count(),
         );
-        (working >= broker.max_concurrent_subagents).then_some(BrokeredSpawnCap::Concurrency {
-            max_concurrent_subagents: broker.max_concurrent_subagents,
+        (working >= max_concurrent_subagents).then_some(BrokeredSpawnCap::Concurrency {
+            max_concurrent_subagents,
             working,
         })
     }
@@ -698,7 +731,14 @@ impl SessionStoreState {
                 }),
             )
             .map_err(|error| BrokeredResumeError::Storage(error.to_string()))?;
-        if let Err(error) = self.stand_brokered_row(storage, caller, name, description, subagent) {
+        // A Peer's delegating Agent keeps its rows on its own Server, which
+        // stands one for this stretch as it hears it began (ADR-0095).
+        let stood = if self.peer_delegator(caller).is_some() {
+            Ok(())
+        } else {
+            self.stand_brokered_row(storage, caller, name, description, subagent)
+        };
+        if let Err(error) = stood {
             // A stretch no row stands for would work where no reader of the
             // delegating Transcript could reach it, and report to no one, so
             // it settles before its Provider ever hears of it.
@@ -786,6 +826,12 @@ impl SessionStoreState {
     /// Delegation it sends names it: by the name its rows carry when it is a
     /// Subagent, and otherwise by its Session's Title.
     fn delegating_agent(&self, session_id: SessionId) -> DelegatingAgent {
+        if let Some(peer) = self.peer_delegator(session_id) {
+            return DelegatingAgent::Peer {
+                name: peer.name.clone(),
+                peer: peer.peer_name.clone(),
+            };
+        }
         match delegator(&self.sessions, session_id).name {
             Some(name) => DelegatingAgent::Subagent { name },
             None => DelegatingAgent::Session {
@@ -803,6 +849,9 @@ impl SessionStoreState {
         caller: SessionId,
         subagent: SessionId,
     ) -> Result<(), BrokeredReadError> {
+        if let Some(reach) = self.peer_reach(caller, subagent) {
+            return reach;
+        }
         if self.is_deferred(caller) || !self.sessions.contains_key(&caller) {
             return Err(BrokeredReadError::CallerNotFound);
         }
@@ -973,7 +1022,7 @@ impl SessionStoreState {
     /// work, so it always has one; were it ever without, it would read by its
     /// latest Turn, and without any, as still owed the work it was spawned
     /// for.
-    fn brokered_subagent_reading(
+    pub(super) fn brokered_subagent_reading(
         &self,
         reader: SessionId,
         subagent: SessionId,

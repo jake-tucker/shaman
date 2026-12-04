@@ -26,6 +26,8 @@ use crate::storage::{
 
 mod actor_owner;
 mod brokered;
+mod brokered_events;
+pub(crate) use brokered_events::BrokeredEventsFeed;
 mod catalog;
 mod checkouts;
 pub(crate) use checkouts::CheckoutActivity;
@@ -45,6 +47,8 @@ mod hydration;
 mod message_pictures;
 mod outline;
 mod output;
+mod peer_owned;
+pub(crate) use peer_owned::{PeerDelegator, PeerSpawn, PeerSpawnError};
 mod owed_output;
 mod posture;
 pub(crate) use posture::ProviderKinds;
@@ -107,7 +111,7 @@ pub(crate) use workspaces::{Rerooting, Sighting};
 
 pub(crate) use brokered::{
     BrokeredLocation, BrokeredReadError, BrokeredResumeError, BrokeredSpawn, BrokeredSpawnCap,
-    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent,
+    BrokeredSpawnError, BrokeredSubagentReading, DelegatingAgent, SpawnedBrokeredSubagent,
 };
 pub(crate) use output::{
     command_output_changes, message_content_changes, reasoning_content_changes,
@@ -305,6 +309,20 @@ struct SessionStoreState {
     /// Where each Agent Message that stops being written goes to have its
     /// pictures read (ADR-0086).
     stopped_messages: message_pictures::StoppedMessages,
+    /// The Sessions on Peers that delegate to remote brokered Subagents
+    /// here, as each Peer named them (ADR-0095). Held in memory alone.
+    peer_delegators: peer_owned::PeerDelegators,
+    /// What each Peer's spawn of a remote brokered Subagent was answered,
+    /// for a retry of it. Held in memory alone.
+    peer_spawn_answers: HashMap<SessionId, crate::protocol::SpawnBrokeredSubagentResponse>,
+    /// The `brokered-events` stream of each remote brokered Subagent a Peer
+    /// owns here that has told or been followed. Held in memory alone.
+    brokered_event_logs: HashMap<SessionId, brokered_events::BrokeredEventLog>,
+    /// What each Peer's Delegation to a remote brokered Subagent here was
+    /// answered, by what the Peer named it, for a retry of it. Held in
+    /// memory alone.
+    peer_delegation_answers:
+        HashMap<crate::protocol::ActId, crate::protocol::SendBrokeredDelegationResponse>,
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
@@ -649,6 +667,10 @@ impl SessionStore {
             scheduled_compaction_rules: None,
             actors_owing_work: Default::default(),
             stopped_messages: Default::default(),
+            peer_delegators: Default::default(),
+            peer_spawn_answers: Default::default(),
+            brokered_event_logs: Default::default(),
+            peer_delegation_answers: Default::default(),
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be
@@ -957,15 +979,48 @@ impl SessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<DeletedSession, DeleteSessionError> {
+        self.delete_tree(session_id, None)
+    }
+
+    /// Deletes the remote brokered Subagent `session_id` the Peer `peer`
+    /// owns here, and everything beneath it, for that Peer (ADR-0095): as
+    /// the user deletes a top-level Session, but whatever still works in it,
+    /// since its Peer no longer wants it — its parent there deleted, or its
+    /// Pairing ended — and whoever deletes it closes the actors working there
+    /// with it. Refused for any Session that Peer does not own here.
+    pub(crate) fn delete_owned_by_peer(
+        &self,
+        session_id: SessionId,
+        peer: &str,
+    ) -> Result<DeletedSession, DeleteSessionError> {
+        self.delete_tree(session_id, Some(peer))
+    }
+
+    /// [`Self::delete`], or for the Peer `peer`, where given,
+    /// [`Self::delete_owned_by_peer`].
+    fn delete_tree(
+        &self,
+        session_id: SessionId,
+        peer: Option<&str>,
+    ) -> Result<DeletedSession, DeleteSessionError> {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
+        if let Some(peer) = peer
+            && state.owning_peer(session_id).as_deref() != Some(peer)
+        {
+            return Err(if state.sessions.contains_key(&session_id) {
+                DeleteSessionError::SubagentSession
+            } else {
+                DeleteSessionError::SessionNotFound
+            });
+        }
         match state.sessions.get(&session_id) {
             None if !state.unreadable_sessions.contains_key(&session_id) => {
                 return Err(DeleteSessionError::SessionNotFound);
             }
-            Some(record) if record.snapshot.session.is_subagent() => {
+            Some(record) if record.snapshot.session.is_subagent() && peer.is_none() => {
                 return Err(DeleteSessionError::SubagentSession);
             }
             _ if state.is_stored_child(session_id) => {
@@ -1021,12 +1076,14 @@ impl SessionStore {
             }
             walk += 1;
         }
-        if doomed.iter().any(|doomed_id| {
-            state
-                .sessions
-                .get(doomed_id)
-                .is_some_and(|record| record.summary.session.working_since.is_some())
-        }) {
+        if peer.is_none()
+            && doomed.iter().any(|doomed_id| {
+                state
+                    .sessions
+                    .get(doomed_id)
+                    .is_some_and(|record| record.summary.session.working_since.is_some())
+            })
+        {
             return Err(DeleteSessionError::WorkingSession);
         }
         let abandoned = doomed
@@ -1109,7 +1166,12 @@ impl SessionStore {
             state.stored_subagent_rows.remove(doomed_id);
         }
         state.forget_sidekicks(&doomed);
-        state.publish_catalog_change(SessionCatalogChange::Deleted { session_id });
+        state.forget_peer_owned(&doomed);
+        state.forget_brokered_events(&doomed);
+        // A Peer's Subagent was never listed, so no listing hears it go.
+        if peer.is_none() {
+            state.publish_catalog_change(SessionCatalogChange::Deleted { session_id });
+        }
         state.subagent_trees.invalidate(session_id);
         Ok(DeletedSession {
             repository,

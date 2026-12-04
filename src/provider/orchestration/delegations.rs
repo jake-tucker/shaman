@@ -43,7 +43,7 @@ use super::{
     begin_delegated_turn, delegated_prompt, delegation_text, release_watch_outcomes,
 };
 use crate::ansi::{NormalizedText, normalize_provider_text};
-use crate::protocol::{ProviderId, SessionId, TurnId};
+use crate::protocol::{ActId, ProviderId, SessionId, TurnId};
 use crate::provider::{ProviderInput, ProviderPrompt, ProviderSession, ProviderSteerInput};
 use crate::sessions::{
     BrokeredReadError, BrokeredResumeError, BrokeredSpawnCap, DeliveredDelegation, QueuedResume,
@@ -99,6 +99,10 @@ pub(super) struct SentDelegation {
     text: NormalizedText,
     summary: Option<String>,
     mode: DeliveryMode,
+    /// What the Peer sending it named it, where a Peer's Agent sent it to a
+    /// remote brokered Subagent here (ADR-0095): told back as a queued one
+    /// begins.
+    act: Option<ActId>,
     /// When it was sent, among every Delegation this Server is sent: what
     /// orders it against those queued in the store, first sent first begun.
     arrived: u64,
@@ -176,6 +180,10 @@ impl ProviderOrchestrator {
     /// brokered Subagent beneath `caller`, an empty message, a resume on a
     /// Provider the user has turned off or past the concurrency cap, and a
     /// Delegation a stop of the Subagent overtook.
+    ///
+    /// A Peer sending a remote brokered Subagent here more work names it
+    /// `act`, which the Subagent's stream tells back once a Delegation it
+    /// queued begins its Turn.
     pub(crate) async fn send_to_brokered_subagent(
         &self,
         caller: SessionId,
@@ -183,6 +191,7 @@ impl ProviderOrchestrator {
         message: &str,
         summary: Option<&str>,
         mode: DeliveryMode,
+        act: Option<ActId>,
     ) -> Result<DeliveryOutcome, BrokeredSendRefusal> {
         self.sessions
             .reach_brokered_subagent(caller, subagent)
@@ -223,6 +232,7 @@ impl ProviderOrchestrator {
                     text,
                     summary,
                     mode,
+                    act,
                     arrived: SENT.fetch_add(1, Ordering::Relaxed),
                 },
                 response,
@@ -484,6 +494,7 @@ pub(super) fn queue_behind(connector: &ProviderConnector<'_>, pending: PendingDe
             delegation.text,
             delegation.summary,
             delegation.arrived,
+            delegation.act,
         )
     });
     let _ = response.send(match queued {

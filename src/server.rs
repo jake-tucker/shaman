@@ -5303,25 +5303,24 @@ async fn delete_session(
     AxumPath(session_id): AxumPath<SessionId>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_authenticated(&headers, &state.descriptor.token) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    match state.sessions.delete(session_id) {
+    let peer = match brokered::asking_peer(&state, &headers) {
+        Ok(peer) => peer,
+        Err(response) => return response,
+    };
+    // A remote brokered Subagent goes with its parent on the Peer that owns
+    // it, so only that Peer deletes it, and whatever works in it with it; to
+    // anyone else here it is a Subagent's Session, deleted with its parent
+    // (ADR-0095).
+    let deleted = match (state.sessions.owning_peer(session_id), peer) {
+        (Some(owner), Some(peer)) if owner == peer.fingerprint => {
+            state.sessions.delete_owned_by_peer(session_id, &owner)
+        }
+        (Some(_), Some(_)) => return brokered::not_owning_peer("delete it"),
+        _ => state.sessions.delete(session_id),
+    };
+    match deleted {
         Ok(deleted) => {
-            if let Some(repository) = deleted.repository {
-                state
-                    .orphan_checks
-                    .spawn(repository, std::future::ready(()));
-            }
-            for destination in &deleted.abandoned {
-                state
-                    .operations
-                    .check_abandoned_destination(destination)
-                    .await;
-            }
-            for owner in deleted.actor_owners {
-                state.providers.close_session(owner).await;
-            }
+            settle_deletion(&state, deleted).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Err(DeleteSessionError::SessionNotFound) => session_error_response(
@@ -5340,6 +5339,26 @@ async fn delete_session(
             "A Working Session or Subagent cannot be deleted",
         ),
         Err(DeleteSessionError::Storage(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Lets go of what a deletion left nothing to serve: the Managed Worktrees
+/// of its Repository no Session references now, which are Reclaimed, where
+/// its pending Moves were bound, and the Provider actors it took.
+async fn settle_deletion(state: &AppState, deleted: crate::sessions::DeletedSession) {
+    if let Some(repository) = deleted.repository {
+        state
+            .orphan_checks
+            .spawn(repository, std::future::ready(()));
+    }
+    for destination in &deleted.abandoned {
+        state
+            .operations
+            .check_abandoned_destination(destination)
+            .await;
+    }
+    for owner in deleted.actor_owners {
+        state.providers.close_session(owner).await;
     }
 }
 
@@ -5474,6 +5493,17 @@ async fn move_session(
         Ok(author) => author,
         Err(response) => return response,
     };
+    // A tree a Peer heads here Moves for that Peer and for this Server's own
+    // user, and for no other Peer (ADR-0095).
+    if let Some(owner) = state.sessions.owning_peer_of_tree(session_id) {
+        match brokered::asking_peer(&state, request.headers()) {
+            Ok(Some(peer)) if peer.fingerprint != owner => {
+                return brokered::not_owning_peer("move it");
+            }
+            Ok(_) => {}
+            Err(response) => return response,
+        }
+    }
     let request =
         match decode_session_command::<MoveSessionRequest>(&state, request, "Session Move").await {
             Ok(request) => request,

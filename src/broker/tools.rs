@@ -28,6 +28,7 @@ mod subagent_spawns;
 mod workspaces;
 
 pub(super) use settings::SIDEKICK_SETTINGS_RULE;
+pub(crate) use subagent_spawns::{refused_directory_words, refused_worktree_words};
 use subagent_spawns::{spawn_subagent_description, spawn_subagent_schema};
 
 use std::borrow::Cow;
@@ -964,6 +965,7 @@ impl BrokerTools {
                         &send.message,
                         send.summary.as_deref(),
                         send.delivery,
+                        None,
                     )
                     .await
                     .map_err(|refusal| send_refusal(refusal, send.id))?;
@@ -1117,6 +1119,13 @@ impl BrokerTools {
 /// What a refused spawn tells the delegating Agent. A cap is named with the
 /// Setting that pins it and what the Agent may do instead, so it waits or
 /// reconsiders rather than believing work has begun.
+/// What the delegating Agent on a Peer spawning a remote brokered Subagent
+/// here is told of its spawn, refused as this Server's own Broker refuses
+/// one of its own (ADR-0095).
+pub(crate) fn refused_spawn_words(refusal: BrokeredSpawnRefusal) -> String {
+    spawn_refusal(refusal).0
+}
+
 fn spawn_refusal(refusal: BrokeredSpawnRefusal) -> ToolRefusal {
     match refusal {
         BrokeredSpawnRefusal::Refused(reason) => ToolRefusal(reason),

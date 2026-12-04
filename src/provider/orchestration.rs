@@ -2,6 +2,8 @@ mod approvals;
 mod compaction_wakes;
 mod compactions;
 mod delegations;
+mod peer_spawns;
+pub(crate) use peer_spawns::{PeerSpawnRefusal, PeerSpawnRequest};
 mod prompt_cache;
 pub(crate) use prompt_cache::HostedCacheDeclarations;
 mod questionnaires;
@@ -2037,7 +2039,18 @@ impl ProviderOrchestrator {
         &self,
         request: &BrokeredSubagentRequest,
     ) -> Result<(Arc<dyn ProviderRuntime>, NormalizedText), BrokeredSpawnRefusal> {
-        let provider = &request.selection.provider;
+        self.spawnable_on(&request.selection, &request.delegation)
+    }
+
+    /// The runtime a spawn on `selection` runs on and the Delegation
+    /// `delegation` it delivers, or why neither may be had: see
+    /// [`Self::spawnable`].
+    fn spawnable_on(
+        &self,
+        selection: &AgentSelection,
+        delegation: &str,
+    ) -> Result<(Arc<dyn ProviderRuntime>, NormalizedText), BrokeredSpawnRefusal> {
+        let provider = &selection.provider;
         let runtime = self.registry.runtime(provider).ok_or_else(|| {
             BrokeredSpawnRefusal::Refused(format!(
                 "Provider `{provider}` is not hosted by this Shaman server."
@@ -2049,7 +2062,7 @@ impl ProviderOrchestrator {
                  `provider.{provider}.enabled` back on, or choose another Provider."
             )));
         }
-        let delegation = delegation_text(&request.delegation).ok_or_else(|| {
+        let delegation = delegation_text(delegation).ok_or_else(|| {
             BrokeredSpawnRefusal::Refused(
                 "The prompt is empty: say what the Subagent is to do.".to_owned(),
             )
@@ -6208,6 +6221,10 @@ fn delegated_prompt(delegator: &DelegatingAgent, delegation: &str) -> ProviderPr
             format!("the Agent working on \"{}\"", one_line(title))
         }
         DelegatingAgent::Subagent { name } => format!("the Subagent \"{}\"", one_line(name)),
+        DelegatingAgent::Peer { name, peer } => match name {
+            Some(name) => format!("the Agent \"{}\" on {}", one_line(name), one_line(peer)),
+            None => format!("an Agent on {}", one_line(peer)),
+        },
     };
     ProviderPrompt::plain(format!(
         "Delegated to you through Shaman by {from}.\n\n{delegation}"

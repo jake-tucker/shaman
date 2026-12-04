@@ -392,6 +392,7 @@ impl SessionStoreState {
             }
         }
         self.report_subtree_questionnaires(session_id, changes);
+        self.tell_peer_questionnaires(session_id, &asked_questionnaires_summarized(changes));
         for (turn_id, activity_id, intervention) in asked_interventions(changes) {
             owed.extend(intervention_asked(
                 self,
@@ -624,6 +625,42 @@ fn asked_questionnaires(changes: &[SessionChange]) -> Vec<QuestionnaireId> {
                         ..
                     },
             } => Some(questionnaire.id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each Questionnaire `changes` newly ask, by its Activity, and its first
+/// question, in a line, for a reader told of it elsewhere.
+fn asked_questionnaires_summarized(
+    changes: &[SessionChange],
+) -> Vec<(ActivityId, QuestionnaireId, String)> {
+    changes
+        .iter()
+        .filter_map(|change| match change {
+            SessionChange::ActivityAdded {
+                activity:
+                    Activity::Questionnaire {
+                        id,
+                        questionnaire,
+                        outcome: QuestionnaireOutcome::Pending,
+                        ..
+                    },
+            } => {
+                let summary = questionnaire
+                    .questions
+                    .first()
+                    .map(|question| {
+                        question
+                            .title
+                            .clone()
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or_else(|| question.text.clone())
+                    })
+                    .and_then(|text| crate::provider::first_line(&text))
+                    .unwrap_or_default();
+                Some((*id, questionnaire.id, summary))
+            }
             _ => None,
         })
         .collect()

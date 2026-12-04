@@ -31,8 +31,11 @@ impl SessionRecord {
 
     /// Whether this is a brokered Subagent's Session (ADR 0035): a Subagent's,
     /// spawned through the Broker rather than by its spawner's own Provider.
+    ///
+    /// A remote brokered Subagent a Peer spawned here is one too, though no
+    /// Session here spawned it (ADR-0095).
     pub(super) fn is_brokered_subagent(&self) -> bool {
-        self.snapshot.session.parent.is_some() && self.brokered
+        self.snapshot.session.is_subagent() && self.brokered
     }
 }
 

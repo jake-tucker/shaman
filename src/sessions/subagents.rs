@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use crate::ansi::NormalizedText;
 use crate::protocol::{
     Activity, ActivityId, ActivityStatus, AgentSelection, Delegator, Message, MessageId,
-    MessageRole, MessageStatus, ModelAvailability, PromptOrder, ProviderId, Session,
+    MessageRole, MessageStatus, ModelAvailability, PromptOrder, ProviderId, RemoteParent, Session,
     SessionApprovalPosture, SessionChange, SessionId, SessionRevision, SessionSnapshot,
     SessionStandingInputs, SessionStatus, SessionSummary, TranscriptItem, Turn, TurnId, TurnStatus,
 };
@@ -157,7 +157,7 @@ impl SessionStore {
         }
         let message = delegation_message(
             turn_id,
-            delegator(&state.sessions, delegation.delegating_session),
+            state.delegator_of(delegation.delegating_session),
             delegation.text,
         );
         state.commit(
@@ -318,6 +318,14 @@ pub(super) struct ChildSession {
     pub(super) location: Option<super::brokered::BrokeredLocation>,
 }
 
+/// What a Subagent's Session is opened beneath: a Session held here, or —
+/// for a remote brokered Subagent a Peer spawned here — the Session on that
+/// Peer it names (ADR-0095).
+pub(super) enum SpawnedUnder {
+    Local(SessionId),
+    Peer(RemoteParent),
+}
+
 /// The row a stretch of a native Subagent's work stands as in the Turn that
 /// delegated it, as the stretch opens — a spawn's or a resume's: working,
 /// leading into the Subagent's own Session, and saying no Model until its
@@ -475,7 +483,7 @@ impl SessionStoreState {
             changes.push(SessionChange::MessageAdded {
                 message: delegation_message(
                     turn_id,
-                    delegator(&self.sessions, delegation.delegating_session),
+                    self.delegator_of(delegation.delegating_session),
                     delegation.text,
                 ),
             });
@@ -498,18 +506,51 @@ impl SessionStoreState {
         parent_id: SessionId,
         child: ChildSession,
     ) -> SpawnedSubagentSession {
-        let session_id = SessionId::new();
+        self.open_subagent_session(
+            storage,
+            SessionId::new(),
+            SpawnedUnder::Local(parent_id),
+            child,
+        )
+    }
+
+    /// Opens a Subagent's Session `session_id` beneath `under`: a Session
+    /// held here, as [`Self::open_child_session`] opens one, or a Session on
+    /// the Peer owning it, whose own Session here heads a tree of its own
+    /// (ADR-0095). A peer-owned one works where its spawn named, since no
+    /// parent of its works here.
+    pub(super) fn open_subagent_session(
+        &mut self,
+        storage: &StorageSink,
+        session_id: SessionId,
+        under: SpawnedUnder,
+        child: ChildSession,
+    ) -> SpawnedSubagentSession {
         let turn_id = TurnId::new();
         let timestamp = self.next_timestamp();
-        let parent_session = &self
-            .sessions
-            .get(&parent_id)
-            .expect("the caller found the parent held under the store lock")
-            .snapshot
-            .session;
+        let (parent, remote_parent, delegator) = match under {
+            SpawnedUnder::Local(parent_id) => {
+                (Some(parent_id), None, delegator(&self.sessions, parent_id))
+            }
+            SpawnedUnder::Peer(remote_parent) => {
+                let delegator = Delegator {
+                    session_id: remote_parent.parent_session_id,
+                    name: remote_parent.delegator_name.clone(),
+                };
+                (None, Some(remote_parent), delegator)
+            }
+        };
+        let parent_session = parent.map(|parent_id| {
+            &self
+                .sessions
+                .get(&parent_id)
+                .expect("the caller found the parent held under the store lock")
+                .snapshot
+                .session
+        });
         let delegation = child
             .delegation
-            .map(|text| delegation_message(turn_id, delegator(&self.sessions, parent_id), text));
+            .map(|text| delegation_message(turn_id, delegator, text));
         let transcript = delegation
             .iter()
             .map(|message| TranscriptItem::Message {
@@ -518,18 +559,22 @@ impl SessionStoreState {
             .collect();
         // A Subagent works where its parent does, unless its spawn named
         // somewhere of its own.
-        let (execution_directory, workspace, checkout) = match child.location {
-            Some(location) => (
+        let (execution_directory, workspace, checkout) = match (child.location, parent_session) {
+            (Some(location), _) => (
                 location.execution_directory,
                 location.workspace,
                 location.checkout,
             ),
-            None => (
+            (None, Some(parent_session)) => (
                 parent_session.execution_directory.clone(),
                 parent_session.workspace.clone(),
                 parent_session.checkout.clone(),
             ),
+            (None, None) => unreachable!("a peer-owned Subagent's spawn names where it works"),
         };
+        let parent_availability = parent_session.map_or(ModelAvailability::Available, |parent| {
+            parent.agent_selection_availability
+        });
         let snapshot = SessionSnapshot {
             title: child.title.clone(),
             title_pending: false,
@@ -548,15 +593,15 @@ impl SessionStoreState {
                 agent_selection_availability: if child.selection.is_some() {
                     ModelAvailability::Available
                 } else {
-                    parent_session.agent_selection_availability
+                    parent_availability
                 },
                 agent_selection: child.selection,
                 approval_posture: child.approval_posture,
                 status: SessionStatus::Active,
                 working_since: Some(timestamp),
                 monitoring_since: None,
-                parent: Some(parent_id),
-                remote_parent: None,
+                parent,
+                remote_parent,
             },
             revision: SessionRevision::INITIAL,
             prompts: Vec::new(),

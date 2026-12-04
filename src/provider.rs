@@ -60,9 +60,9 @@ pub(crate) use orchestration::{
     BrokeredSendRefusal, BrokeredSpawnRefusal, BrokeredStop, BrokeredSubagentRequest,
     ContextBreakdownError, DeliveryMode, DeliveryOutcome, HostedCacheDeclarations,
     MOVE_CONTINUATION_GRACE, MoveSettlement, PROVIDER_IDLE_SHUTDOWN, PROVIDER_STOP_TIMEOUT,
-    ProviderOrchestrator, ProviderUpdateGate, SCHEDULED_COMPACTION_LEAD,
-    SCHEDULED_COMPACTION_MARGIN, SCHEDULED_COMPACTION_WAKE_AHEAD, ScheduledCompactionTimings,
-    SessionInterruption, skill_delivery_failure_message,
+    PeerSpawnRefusal, PeerSpawnRequest, ProviderOrchestrator, ProviderUpdateGate,
+    SCHEDULED_COMPACTION_LEAD, SCHEDULED_COMPACTION_MARGIN, SCHEDULED_COMPACTION_WAKE_AHEAD,
+    ScheduledCompactionTimings, SessionInterruption, skill_delivery_failure_message,
 };
 pub(crate) use registry::same_runtime;
 pub use registry::{AcpRuntimeFactory, HostedProviders, ProviderRegistry, RuntimeLease};

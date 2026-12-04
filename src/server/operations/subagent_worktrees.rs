@@ -225,10 +225,44 @@ impl SessionOperations {
                 (session.execution_directory.path, session.workspace)
             }
         };
+        self.worktree_at(source, workspace, named.is_some(), name)
+            .await
+    }
+
+    /// Finds, makes or recovers the Worktree `name` addresses in the
+    /// Repository the directory `named` lies in, for a remote brokered
+    /// Subagent a Peer spawns here to begin at its root, as
+    /// [`Self::worktree_for_subagent`] does for a local one naming a
+    /// directory (ADR-0095).
+    pub(crate) async fn worktree_for_peer_subagent(
+        &self,
+        named: &SubagentDirectory,
+        name: &str,
+    ) -> Result<SubagentWorktree<'_>, SubagentWorktreeRefusal> {
+        self.worktree_at(
+            named.directory.clone(),
+            named.resolved.workspace.clone(),
+            true,
+            name,
+        )
+        .await
+    }
+
+    /// Finds, makes or recovers the Worktree `name` addresses in the
+    /// Repository of `workspace`, from `source`: a directory named for the
+    /// Subagent where `named`, and otherwise where its caller works.
+    async fn worktree_at(
+        &self,
+        source: PathBuf,
+        workspace: Workspace,
+        named: bool,
+        name: &str,
+    ) -> Result<SubagentWorktree<'_>, SubagentWorktreeRefusal> {
         let Some(repository) = workspace.repository.as_deref() else {
-            return Err(match named {
-                Some(_) => SubagentWorktreeRefusal::NamedOutsideRepository { directory: source },
-                None => SubagentWorktreeRefusal::OutsideRepository { directory: source },
+            return Err(if named {
+                SubagentWorktreeRefusal::NamedOutsideRepository { directory: source }
+            } else {
+                SubagentWorktreeRefusal::OutsideRepository { directory: source }
             });
         };
         if let SourceControlCapability::Unsupported { reason } =
@@ -271,7 +305,6 @@ impl SessionOperations {
                         error,
                     })?;
                 tracing::info!(
-                    %caller,
                     destination = %checkout.root.display(),
                     "Worktree recovered for a brokered Subagent"
                 );
@@ -297,13 +330,11 @@ impl SessionOperations {
                 // spawn, so nothing of its making is left to resume.
                 if let Err(error) = self.preparations.delete_after_admission(&preparation) {
                     tracing::warn!(
-                        %caller,
                         "A brokered Subagent's Worktree preparation intent could not be deleted: \
                          {error}"
                     );
                 }
                 tracing::info!(
-                    %caller,
                     destination = %preparation.destination.path.display(),
                     "Managed Worktree made for a brokered Subagent"
                 );

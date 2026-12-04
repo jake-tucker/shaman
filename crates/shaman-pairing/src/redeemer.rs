@@ -33,10 +33,10 @@ use uuid::Uuid;
 
 use super::{
     Behind, BoxError, EnrollmentPhase, EnrollmentRequest, FORWARDED_AUTHOR_PROOF_HEADER,
-    GivenRelays, Identity, IdentityMaterial, Keepalive, OFFERED_RELAYS_PATH, OfferedRelays,
-    PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure, PairingHealth,
-    PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer, author_header,
-    canonical_relay,
+    FORWARDED_PEER_HEADER, GivenRelays, Identity, IdentityMaterial, Keepalive, OFFERED_RELAYS_PATH,
+    OfferedRelays, PAIRING_ANSWER_BUDGET, PAIRING_WITHDRAWAL_PATH, PEER_API_PREFIX, PairingFailure,
+    PairingHealth, PairingProtocol, ParsedInvite, RelayWays, STREAMS_AT_ONCE, ToldOffer,
+    author_header, canonical_relay,
     client::{
         Answer, AnswerBody, CheckedConnection, DirectProxies, NoAnswer, PairingHttpClient,
         PinnedTls, RequestBody, StrongClient, Unanswered, WayAttempt, WayDialer, dial_enrollment,
@@ -662,6 +662,7 @@ impl Redeemer {
         let headers = request.headers_mut();
         headers.remove(AUTHOR_HEADER);
         headers.remove(FORWARDED_AUTHOR_PROOF_HEADER);
+        headers.remove(FORWARDED_PEER_HEADER);
         remove_hop_by_hop_headers(headers);
         let mut added = self.protocol.stated();
         // What crosses the Pairing is asked for gzipped, whatever the request

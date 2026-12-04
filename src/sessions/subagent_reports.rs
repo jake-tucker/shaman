@@ -119,8 +119,10 @@ impl WorkTree<DelegatingSession> for SessionStoreState {
             .map(|record| &mut record.delegated_work)
     }
 
+    /// A Peer's delegating Agent is held as long as this Server has been
+    /// told of it, since what it is owed is told on the Peer's stream.
     fn recipient_held(&self, delegating: DelegatingSession) -> bool {
-        self.sessions.contains_key(&delegating.0)
+        self.sessions.contains_key(&delegating.0) || self.peer_delegator(delegating.0).is_some()
     }
 
     fn opened_by(&self, session_id: SessionId, turn: &Turn) -> Option<DelegatingSession> {
@@ -355,13 +357,14 @@ impl SessionStoreState {
         repaired: &[TurnId],
     ) {
         for owed in owed {
-            let (recipient, report) = match owed {
+            let (recipient, settled, report) = match owed {
                 Followed::Settled {
                     recipient,
                     session_id,
                     turn_id,
                 } => (
                     recipient,
+                    Some(turn_id),
                     self.settled_report(recipient, session_id, turn_id, repaired)
                         .map(|report| self.fold_dropped_delegations(session_id, recipient, report))
                         .map(Report::from),
@@ -372,6 +375,7 @@ impl SessionStoreState {
                     ending,
                 } => (
                     recipient,
+                    None,
                     Some(Report::from(SubagentWorkEnded {
                         subagent: session_id,
                         name: self.subagent_name(recipient.0, session_id),
@@ -380,7 +384,7 @@ impl SessionStoreState {
                 ),
             };
             if let Some(report) = report {
-                self.hold_report(recipient.0, report);
+                self.hold_or_tell_report(recipient.0, settled, report);
             }
         }
     }
@@ -436,9 +440,25 @@ impl SessionStoreState {
                 } else {
                     SubagentStretch::Delegated
                 },
-                self.still_running(child, &[delegating]).into(),
+                self.still_running(child, &self.reporting_for(child, delegating))
+                    .into(),
             ),
         )
+    }
+
+    /// Whose work in `child` a Report to `delegating` tells of: its own; or,
+    /// for a Peer's delegating Agent, the work of every Agent of that Peer
+    /// delegating there, which that Peer follows as one (ADR-0095).
+    fn reporting_for(
+        &self,
+        child: SessionId,
+        delegating: DelegatingSession,
+    ) -> Vec<DelegatingSession> {
+        if self.peer_delegator(delegating.0).is_some() {
+            self.delegators_read_by(child, child)
+        } else {
+            vec![delegating]
+        }
     }
 
     /// The name `holder`'s rows give the Subagent `subagent`, as its spawn

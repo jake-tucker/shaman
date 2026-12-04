@@ -495,6 +495,40 @@ pub enum OfferAnswer {
 /// redeemer strips it from whatever it carries to a Remote.
 pub const FORWARDED_AUTHOR_PROOF_HEADER: &str = "x-shaman-forwarded-author-proof";
 
+/// The header the Serving listener names the Peer it authenticated in, on
+/// everything it carries to this Server's own Session API, proven as the
+/// author is, by [`FORWARDED_AUTHOR_PROOF_HEADER`] beside it: so what only
+/// the Peer owning a remote brokered Subagent may ask of it is known to be
+/// asked by that Peer, and what any Peer or Client may ask is told apart from
+/// it (ADR-0095). A request without it is a local Client's. A redeemer strips
+/// it from whatever it carries to a Remote.
+pub const FORWARDED_PEER_HEADER: &str = "x-shaman-forwarded-peer";
+
+/// The Peer a Serving listener authenticated, as [`FORWARDED_PEER_HEADER`]
+/// names it: by its key fingerprint, and the name this Server knows it by.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ForwardedPeer {
+    pub fingerprint: String,
+    pub name: String,
+}
+
+impl ForwardedPeer {
+    /// The Peer as [`FORWARDED_PEER_HEADER`] carries it: its JSON, encoded
+    /// so that whatever its name is it stands in a header.
+    pub fn header(&self) -> header::HeaderValue {
+        let json = serde_json::to_vec(self).expect("a forwarded Peer always serializes");
+        header::HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(json))
+            .expect("base64 is a valid header value")
+    }
+
+    /// The Peer `value` names, where it is a [`Self::header`] this build
+    /// reads.
+    pub fn read(value: &header::HeaderValue) -> Option<Self> {
+        let json = URL_SAFE_NO_PAD.decode(value.as_bytes()).ok()?;
+        serde_json::from_slice(&json).ok()
+    }
+}
+
 /// `author` as the [`AUTHOR_HEADER`](crate::protocol::AUTHOR_HEADER)
 /// carries it: its JSON, encoded so that whatever its words are it stands in
 /// a header.

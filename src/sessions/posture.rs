@@ -299,6 +299,60 @@ impl SessionStore {
     }
 }
 
+impl SessionStore {
+    /// Re-derives the Approval Posture of the remote brokered Subagent
+    /// `session_id` a Peer owns here from `spawner`, the posture its spawner
+    /// on that Peer holds now (ADR-0036, ADR-0095), and everything beneath
+    /// it here from it in turn, answering what each Provider actor of that
+    /// tree is owed of it to deliver. A Subagent's posture is never its own
+    /// to set, so this is the one way it moves. `None` for any Session no
+    /// Peer owns here, and where the reading could not be recorded.
+    pub(crate) fn adopt_remote_parent_posture(
+        &self,
+        session_id: SessionId,
+        spawner: Option<crate::protocol::InheritedApprovalPosture>,
+    ) -> Option<Vec<ApprovalPostureUpdate>> {
+        let settings = self.settings.borrow().settings.clone();
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state.owning_peer(session_id)?;
+        let session = &state.sessions.get(&session_id)?.snapshot.session;
+        let provider = session.agent_selection.as_ref()?.provider.clone();
+        let current = session.approval_posture.clone();
+        let spawner = spawner.map(|posture| SessionApprovalPosture {
+            value: posture.value,
+            pinned: posture.pinned,
+            application: ApprovalPostureApplication::Applied,
+        });
+        let own = state.setting_posture(&provider, &settings);
+        if let Some(held) = derived_posture(spawner.as_ref(), &provider, own)
+            && !state.hold_posture(
+                &self.storage,
+                session_id,
+                held.reading(current.as_ref(), PostureDelivery::Owed),
+            )
+        {
+            return None;
+        }
+        if !state.inherit_tree_postures(
+            &self.storage,
+            [session_id],
+            &settings,
+            PostureDelivery::Owed,
+        ) {
+            return None;
+        }
+        let mut updates = state
+            .outstanding_posture_update(session_id)
+            .into_iter()
+            .collect::<Vec<_>>();
+        updates.extend(state.brokered_updates_beneath(session_id));
+        Some(updates)
+    }
+}
+
 /// What kind each Provider the Server hosts declares itself, as it hosts it
 /// at the moment of asking: Providers are attached, edited and removed while
 /// the Server runs, so nothing here is recorded once. Asked under the store's

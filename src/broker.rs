@@ -38,6 +38,8 @@ mod mcp;
 mod tools;
 mod wait;
 
+pub(crate) use tools::{refused_directory_words, refused_spawn_words, refused_worktree_words};
+
 use std::{borrow::Cow, time::Duration};
 
 use serde_json::Value;

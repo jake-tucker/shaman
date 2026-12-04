@@ -36,7 +36,7 @@
 use std::collections::VecDeque;
 
 use crate::ansi::NormalizedText;
-use crate::protocol::{SessionChange, SessionId, TurnId, TurnStatus};
+use crate::protocol::{ActId, SessionChange, SessionId, TurnId, TurnStatus};
 use crate::provider::SubagentReport;
 use crate::storage::StorageSink;
 
@@ -58,6 +58,8 @@ struct QueuedDelegation {
     text: NormalizedText,
     summary: Option<String>,
     arrived: u64,
+    /// What the Peer that sent it named it, where a Peer's Agent sent it.
+    act: Option<ActId>,
 }
 
 /// Why queued Delegations were dropped before they began, as the Agent that
@@ -205,6 +207,7 @@ impl SessionStore {
         text: NormalizedText,
         summary: Option<String>,
         arrived: u64,
+        act: Option<ActId>,
     ) -> Result<(), BrokeredReadError> {
         let mut state = self
             .state
@@ -223,6 +226,7 @@ impl SessionStore {
                 text,
                 summary,
                 arrived,
+                act,
             });
         state.announce_queued_delegations(&self.storage, subagent);
         Ok(())
@@ -289,6 +293,9 @@ impl SessionStore {
                         queued.summary.clone(),
                     ) {
                         Ok(resumed) => {
+                            if let Some(act) = queued.act {
+                                state.tell_delegation_started(subagent, act, resumed.turn_id);
+                            }
                             return Some(QueuedResume {
                                 resumed,
                                 delegation,
@@ -566,7 +573,7 @@ impl SessionStoreState {
                 dropped.count,
                 dropped.cause.words(),
             );
-            self.hold_report(dropped.caller, report);
+            self.hold_or_tell_report(dropped.caller, None, report.into());
         }
     }
 
@@ -732,7 +739,7 @@ mod tests {
     async fn a_queued_delegation_keeps_more_owed_until_its_own_stretch_has_settled() {
         let (writer, store, caller, child, turn_id, _dirs) = working_subagent().await;
         store
-            .queue_delegation(child, caller, text("Now the tests."), None, 0)
+            .queue_delegation(child, caller, text("Now the tests."), None, 0, None)
             .unwrap();
         assert_eq!(store.snapshot(child).unwrap().queued_delegations, 1);
 
@@ -797,6 +804,7 @@ mod tests {
                 text: text("Something else."),
                 summary: None,
                 arrived: 0,
+                act: None,
             });
         completes(&store, child, turn_id);
         let reading = store.read_brokered_subagent(caller, child).unwrap();
@@ -813,7 +821,7 @@ mod tests {
     async fn a_stop_overtaken_by_its_turn_completing_is_told_by_that_turns_report() {
         let (writer, store, caller, child, turn_id, _dirs) = working_subagent().await;
         store
-            .queue_delegation(child, caller, text("Now the tests."), None, 0)
+            .queue_delegation(child, caller, text("Now the tests."), None, 0, None)
             .unwrap();
 
         let (target, _stopped) = store.interrupt_dropping_queues(child, None);
@@ -851,7 +859,7 @@ mod tests {
     async fn a_stop_that_fails_puts_back_what_it_dropped() {
         let (writer, store, caller, child, turn_id, _dirs) = working_subagent().await;
         store
-            .queue_delegation(child, caller, text("Now the tests."), None, 0)
+            .queue_delegation(child, caller, text("Now the tests."), None, 0, None)
             .unwrap();
         let (_, stopped) = store.interrupt_dropping_queues(child, None);
         assert_eq!(store.snapshot(child).unwrap().queued_delegations, 0);
@@ -876,7 +884,7 @@ mod tests {
     async fn a_stop_finding_nothing_at_work_drops_the_queue_and_tells_at_once() {
         let (writer, store, caller, child, turn_id, _dirs) = working_subagent().await;
         store
-            .queue_delegation(child, caller, text("Now the tests."), None, 0)
+            .queue_delegation(child, caller, text("Now the tests."), None, 0, None)
             .unwrap();
         completes(&store, child, turn_id);
         store.take_held_reports(caller);
@@ -891,7 +899,7 @@ mod tests {
         assert!(store.resume_queued_delegation(child).is_none());
 
         store
-            .queue_delegation(child, caller, text("And the docs."), None, 1)
+            .queue_delegation(child, caller, text("And the docs."), None, 1, None)
             .unwrap();
         let _ = store.interrupt_dropping_queues(child, None);
         let reports = store.take_held_reports(caller);
