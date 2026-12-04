@@ -639,10 +639,7 @@ impl SessionStoreState {
         // among them.
         let (owners, max_concurrent_subagents) = match self.peer_caps(within) {
             Some(caps) => (
-                caps.heads
-                    .iter()
-                    .flat_map(|head| std::iter::once(*head).chain(self.actor_owners_beneath(*head)))
-                    .collect::<Vec<_>>(),
+                self.owners_headed_by(&caps.heads),
                 broker.max_concurrent_subagents.min(caps.max_concurrent),
             ),
             None => (
@@ -650,6 +647,18 @@ impl SessionStoreState {
                 broker.max_concurrent_subagents,
             ),
         };
+        self.concurrency_cap_among(owners, resuming, max_concurrent_subagents)
+    }
+
+    /// The concurrency cap of `max_concurrent_subagents`, where as many of
+    /// `owners` as it allows already work as brokered Subagents, `resuming`
+    /// aside: the Subagent a resume would set working again.
+    pub(super) fn concurrency_cap_among(
+        &self,
+        owners: impl IntoIterator<Item = SessionId>,
+        resuming: Option<SessionId>,
+        max_concurrent_subagents: u32,
+    ) -> Option<BrokeredSpawnCap> {
         let working = cap_count(
             owners
                 .into_iter()

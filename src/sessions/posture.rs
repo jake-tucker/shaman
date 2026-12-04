@@ -321,11 +321,7 @@ impl SessionStore {
         let session = &state.sessions.get(&session_id)?.snapshot.session;
         let provider = session.agent_selection.as_ref()?.provider.clone();
         let current = session.approval_posture.clone();
-        let spawner = spawner.map(|posture| SessionApprovalPosture {
-            value: posture.value,
-            pinned: posture.pinned,
-            application: ApprovalPostureApplication::Applied,
-        });
+        let spawner = spawner.map(peer_spawners_posture);
         let own = state.setting_posture(&provider, &settings);
         if let Some(held) = derived_posture(spawner.as_ref(), &provider, own)
             && !state.hold_posture(
@@ -350,6 +346,19 @@ impl SessionStore {
             .collect::<Vec<_>>();
         updates.extend(state.brokered_updates_beneath(session_id));
         Some(updates)
+    }
+}
+
+/// The posture a spawner on a Peer holds, as a Session's posture here reads
+/// it: applied, since how far its own Server has delivered it is that
+/// Server's affair (ADR-0095).
+pub(super) fn peer_spawners_posture(
+    posture: crate::protocol::InheritedApprovalPosture,
+) -> SessionApprovalPosture {
+    SessionApprovalPosture {
+        value: posture.value,
+        pinned: posture.pinned,
+        application: ApprovalPostureApplication::Applied,
     }
 }
 

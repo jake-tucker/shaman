@@ -3,7 +3,6 @@ mod compaction_wakes;
 mod compactions;
 mod delegations;
 mod peer_spawns;
-pub(crate) use peer_spawns::{PeerSpawnRefusal, PeerSpawnRequest};
 mod prompt_cache;
 pub(crate) use prompt_cache::HostedCacheDeclarations;
 mod questionnaires;
@@ -6222,8 +6221,8 @@ fn delegated_prompt(delegator: &DelegatingAgent, delegation: &str) -> ProviderPr
         }
         DelegatingAgent::Subagent { name } => format!("the Subagent \"{}\"", one_line(name)),
         DelegatingAgent::Peer { name, peer } => match name {
-            Some(name) => format!("the Agent \"{}\" on {}", one_line(name), one_line(peer)),
-            None => format!("an Agent on {}", one_line(peer)),
+            Some(name) => format!("the agent \"{}\" on {}", one_line(name), one_line(peer)),
+            None => format!("an agent on {}", one_line(peer)),
         },
     };
     ProviderPrompt::plain(format!(

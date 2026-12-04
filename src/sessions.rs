@@ -48,7 +48,10 @@ mod message_pictures;
 mod outline;
 mod output;
 mod peer_owned;
-pub(crate) use peer_owned::{PeerDelegator, PeerSpawn, PeerSpawnError};
+pub(crate) use peer_owned::{
+    ActClaim, ActReservation, MAX_PEER_DELEGATORS_PER_SUBAGENT, PeerAct, PeerAnswer,
+    PeerDelegatorRefusal, PeerSpawn, PeerSpawnRefusal,
+};
 mod owed_output;
 mod posture;
 pub(crate) use posture::ProviderKinds;
@@ -312,17 +315,12 @@ struct SessionStoreState {
     /// The Sessions on Peers that delegate to remote brokered Subagents
     /// here, as each Peer named them (ADR-0095). Held in memory alone.
     peer_delegators: peer_owned::PeerDelegators,
-    /// What each Peer's spawn of a remote brokered Subagent was answered,
-    /// for a retry of it. Held in memory alone.
-    peer_spawn_answers: HashMap<SessionId, crate::protocol::SpawnBrokeredSubagentResponse>,
     /// The `brokered-events` stream of each remote brokered Subagent a Peer
     /// owns here that has told or been followed. Held in memory alone.
     brokered_event_logs: HashMap<SessionId, brokered_events::BrokeredEventLog>,
-    /// What each Peer's Delegation to a remote brokered Subagent here was
-    /// answered, by what the Peer named it, for a retry of it. Held in
-    /// memory alone.
-    peer_delegation_answers:
-        HashMap<crate::protocol::ActId, crate::protocol::SendBrokeredDelegationResponse>,
+    /// Every Peer's request of a remote brokered Subagent here being
+    /// answered, or answered and kept for its retries. Held in memory alone.
+    peer_acts: peer_owned::PeerActs,
 }
 
 /// A Session's recorded Context Breakdown as held in memory: unloaded until
@@ -668,9 +666,8 @@ impl SessionStore {
             actors_owing_work: Default::default(),
             stopped_messages: Default::default(),
             peer_delegators: Default::default(),
-            peer_spawn_answers: Default::default(),
             brokered_event_logs: Default::default(),
-            peer_delegation_answers: Default::default(),
+            peer_acts: Default::default(),
         };
         state.worked_order = state.worked_order();
         // A history still waiting in storage has nothing a save could be

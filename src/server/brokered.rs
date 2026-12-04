@@ -1,42 +1,52 @@
 //! The routes a Peer owning a remote brokered Subagent asks of the Serving
 //! Server holding it (ADR-0095): spawning it, reading how it stands, sending
 //! it more work, keeping its inherited Approval Posture current, and
-//! following it. Only the Peer that spawned a Subagent is answered on them,
-//! as the Serving listener names and proves that Peer on everything it
-//! carries here; a local Client, or another Peer, is refused.
+//! following it (see `events`). Only the Peer that spawned a Subagent is
+//! answered on them, as the Serving listener names and proves that Peer on
+//! everything it carries here; a local Client, or another Peer, is refused.
+//! What this Server holds for a Peer whose Pairing ends is let go of in
+//! `cleanup`.
+//!
+//! A Peer chooses the ids its requests name — the Subagent's Session, the
+//! Sessions above it on the Peer, the Delegation — so none may name a Session
+//! of this Server's own, and a retry of a spawn or a Delegation, however its
+//! arrivals race, is delivered once and answered alike. What was answered is
+//! known to this process alone: a Delegation the Peer retries after this
+//! Server restarted, having delivered it before, is delivered again, opening
+//! a Turn of its own, since nothing stored ties the Turn it opened to the
+//! name the Peer gave it. A spawn retried after a restart finds its Subagent
+//! standing, and is answered with it.
+
+mod cleanup;
+mod events;
+
+pub(super) use cleanup::forget_gone_peers;
+pub(super) use events::brokered_subagent_events;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, Request, State},
+    extract::{Path as AxumPath, Request, State},
     http::{HeaderMap, StatusCode},
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, stream};
-use tokio::sync::{broadcast, watch};
 
 use super::{
     AppState, decode_session_command, is_authenticated, session_error_response, too_old_for_this,
 };
 use crate::pairing::ForwardedPeer;
 use crate::protocol::{
-    BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BrokeredDelegationDelivery,
-    BrokeredDelegationOutcome, BrokeredEventsQuery, BrokeredSubagentEvent, BrokeredSubagentReading,
-    RemoteParent, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
-    SequencedBrokeredEvent, ServerShutdown, SessionErrorCode, SessionId,
+    BrokeredDelegationDelivery, BrokeredDelegationOutcome, InheritedApprovalPosture, RemoteParent,
+    SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SessionErrorCode, SessionId,
     SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, SpawnedWorktree,
-    SubagentInterventions, SubagentTreeChange, SubagentTreeUpdate,
     UpdateRemoteParentPostureRequest,
 };
-use crate::provider::{
-    BrokeredSendRefusal, BrokeredSpawnRefusal, DeliveryMode, DeliveryOutcome, PeerSpawnRefusal,
-    PeerSpawnRequest,
-};
+use crate::provider::{BrokeredSendRefusal, BrokeredSpawnRefusal, DeliveryMode, DeliveryOutcome};
 use crate::server::operations::{SubagentWorktree, WorktreeOutcome};
 use crate::serving::ForgedAuthor;
-use crate::sessions::{BrokeredEventsFeed, PeerDelegator, SessionStore};
+use crate::sessions::{
+    ActClaim, ActReservation, MAX_PEER_DELEGATORS_PER_SUBAGENT, PeerAct, PeerAnswer,
+    PeerDelegatorRefusal, PeerSpawn, PeerSpawnRefusal,
+};
 
 /// The Peer asking, where the Serving listener carried the request here for
 /// one; `None` for a local Client's. Refused where the request is not
@@ -82,6 +92,45 @@ fn session_not_found() -> Response {
     )
 }
 
+/// What a Peer's request is refused with that names, as one of its own
+/// Sessions on the Peer, `named`: a Session of this Server's own, or one
+/// it may not name so.
+fn names_no_session_of_its_own(named: &str) -> Response {
+    session_error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        SessionErrorCode::InvalidCommand,
+        format!(
+            "The {named} named is a session of this server's own, or one this request may not \
+             name, so nothing was done."
+        ),
+    )
+}
+
+/// What a request carrying an Approval Posture of a kind this Server does
+/// not know is refused with, where it carries one.
+#[allow(clippy::result_large_err)]
+fn posture_known(posture: Option<&InheritedApprovalPosture>) -> Result<(), Response> {
+    match posture {
+        Some(posture) if !posture.value.is_known() => Err(too_old_for_this()),
+        _ => Ok(()),
+    }
+}
+
+/// The Peer's request `act`, claimed for this arrival of it: answered with
+/// what an arrival of it was answered already, or — while another arrival
+/// is being answered — once that one is.
+async fn claim(state: &AppState, act: PeerAct) -> Result<ActReservation, PeerAnswer> {
+    loop {
+        match state.sessions.claim_peer_act(act.clone()) {
+            ActClaim::Answering(reservation) => return Ok(reservation),
+            ActClaim::Answered(answer) => return Err(answer),
+            ActClaim::Waiting(mut answering) => {
+                let _ = answering.changed().await;
+            }
+        }
+    }
+}
+
 /// `POST /v1/brokered-subagents`: spawns a remote brokered Subagent for the
 /// Peer asking, beneath one of its own Sessions (ADR-0095), in the directory
 /// it names read as this Server reads paths, and in the Worktree it names
@@ -107,19 +156,41 @@ pub(super) async fn spawn_brokered_subagent(
         Ok(spawn) => spawn,
         Err(response) => return response,
     };
+    if let Err(response) = posture_known(spawn.spawner_posture.as_ref()) {
+        return response;
+    }
+    // The Sessions above it are the Peer's, never this Server's, nor the
+    // Subagent itself: a Report owed to one of them is told the Peer.
+    if spawn.parent_session_id == spawn.session_id
+        || spawn.root_session_id == spawn.session_id
+        || state.sessions.names_a_session_here(spawn.parent_session_id)
+        || state.sessions.names_a_session_here(spawn.root_session_id)
+    {
+        return names_no_session_of_its_own("parent or root session");
+    }
+    let reservation = match claim(
+        &state,
+        PeerAct::Spawn {
+            peer: peer.fingerprint.clone(),
+            session_id: spawn.session_id,
+        },
+    )
+    .await
+    {
+        Ok(reservation) => reservation,
+        Err(PeerAnswer::Spawn(answer)) => return Json(answer).into_response(),
+        Err(PeerAnswer::Delegation(_)) => unreachable!("a spawn is answered as a spawn"),
+    };
     if let Err(error) = state.sessions.hydrate(spawn.session_id).await {
         tracing::warn!("Session hydration failed: {error}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let retried = match state.sessions.owning_peer(spawn.session_id) {
-        Some(owner) if owner == peer.fingerprint => {
-            if let Some(answer) = state.sessions.peer_spawn_answer(spawn.session_id) {
-                return Json(answer).into_response();
-            }
-            true
-        }
+        Some(owner) if owner == peer.fingerprint => true,
         Some(_) => return not_owning_peer("spawn it"),
-        None if state.sessions.holds(spawn.session_id) => return taken(),
+        None if state.sessions.names_a_session_here(spawn.session_id) => {
+            return session_id_taken();
+        }
         None => false,
     };
     let named = match state
@@ -167,29 +238,36 @@ pub(super) async fn spawn_brokered_subagent(
             None => return session_not_found(),
         }
     } else {
-        let spawned = state.providers.spawn_peer_owned_subagent(PeerSpawnRequest {
-            session_id: spawn.session_id,
-            remote_parent: RemoteParent {
-                peer_fingerprint: peer.fingerprint.clone(),
-                peer_name: peer.name.clone(),
-                parent_session_id: spawn.parent_session_id,
-                root_session_id: spawn.root_session_id,
-                delegator_name: spawn.delegator_name.clone(),
-                ancestor_depth: spawn.ancestor_depth,
-                origin_max_depth: spawn.origin_max_depth,
-                origin_max_concurrent: spawn.origin_max_concurrent,
+        let spawned = state.providers.spawn_peer_owned_subagent(
+            PeerSpawn {
+                session_id: spawn.session_id,
+                remote_parent: RemoteParent {
+                    peer_fingerprint: peer.fingerprint.clone(),
+                    peer_name: peer.name.clone(),
+                    parent_session_id: spawn.parent_session_id,
+                    root_session_id: spawn.root_session_id,
+                    delegator_name: spawn.delegator_name.clone(),
+                    ancestor_depth: spawn.ancestor_depth,
+                    origin_max_depth: spawn.origin_max_depth,
+                    origin_max_concurrent: spawn.origin_max_concurrent,
+                },
+                selection: spawn.selection,
+                name: spawn.name,
+                description: spawn.description,
+                location,
+                spawner_posture: spawn.spawner_posture,
             },
-            selection: spawn.selection,
-            name: spawn.name,
-            description: spawn.description,
-            delegation: spawn.delegation,
-            location,
-            spawner_posture: spawn.spawner_posture,
-        });
+            &spawn.delegation,
+        );
         match spawned {
             Ok(turn_id) => turn_id,
-            Err(PeerSpawnRefusal::Taken) => return taken(),
-            Err(PeerSpawnRefusal::Refused(refusal)) => return spawn_refused(refusal),
+            Err(PeerSpawnRefusal::Taken) => return session_id_taken(),
+            Err(PeerSpawnRefusal::Capped(cap)) => {
+                return spawn_refused(BrokeredSpawnRefusal::Capped(cap));
+            }
+            Err(PeerSpawnRefusal::Refused(words)) => {
+                return spawn_refused(BrokeredSpawnRefusal::Refused(words));
+            }
         }
     };
     let Some(session) = state.sessions.session(spawn.session_id) else {
@@ -203,7 +281,7 @@ pub(super) async fn spawn_brokered_subagent(
         workspace_icon: session.workspace.icon.clone(),
         execution_directory: session.execution_directory,
     };
-    state.sessions.keep_peer_spawn_answer(answer.clone());
+    reservation.answer(PeerAnswer::Spawn(Box::new(answer.clone())));
     Json(answer).into_response()
 }
 
@@ -223,7 +301,7 @@ fn spawned_worktree(name: &str, found: &SubagentWorktree<'_>) -> SpawnedWorktree
 
 /// What a spawn naming a Session id a Session here already goes by, not one
 /// the Peer asking owns, is refused with.
-fn taken() -> Response {
+fn session_id_taken() -> Response {
     session_error_response(
         StatusCode::CONFLICT,
         SessionErrorCode::NotOwningPeer,
@@ -264,15 +342,22 @@ fn spawn_refused(refusal: BrokeredSpawnRefusal) -> Response {
 }
 
 /// The Peer asking, where it is the one owning the remote brokered Subagent
-/// `session_id` here; refused for anyone else, as a request to `what`.
+/// `session_id` here; refused for anyone else, as a request to `what`. The
+/// Subagent's tree is read into memory first, as it may not be after this
+/// Server restarted or let it go unused, so it is answered as it stands
+/// rather than as one gone.
 #[allow(clippy::result_large_err)]
-pub(super) fn owner_asks(
+pub(super) async fn owner_asks(
     state: &AppState,
     headers: &HeaderMap,
     session_id: SessionId,
     what: &str,
 ) -> Result<ForwardedPeer, Response> {
     let peer = asking_peer(state, headers)?.ok_or_else(|| not_owning_peer(what))?;
+    if let Err(error) = state.sessions.prepare_subagent_tree(session_id).await {
+        tracing::warn!("Session hydration failed: {error}");
+        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     match state.sessions.owning_peer(session_id) {
         Some(owner) if owner == peer.fingerprint => Ok(peer),
         None if !state.sessions.holds(session_id) => Err(session_not_found()),
@@ -287,7 +372,7 @@ pub(super) async fn read_brokered_subagent(
     AxumPath(session_id): AxumPath<SessionId>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(response) = owner_asks(&state, &headers, session_id, "read how it stands") {
+    if let Err(response) = owner_asks(&state, &headers, session_id, "read how it stands").await {
         return response;
     }
     match state.sessions.peer_owned_reading(session_id) {
@@ -307,7 +392,7 @@ pub(super) async fn send_brokered_delegation(
     AxumPath(session_id): AxumPath<SessionId>,
     request: Request,
 ) -> Response {
-    let peer = match owner_asks(&state, request.headers(), session_id, "send it work") {
+    let peer = match owner_asks(&state, request.headers(), session_id, "send it work").await {
         Ok(peer) => peer,
         Err(response) => return response,
     };
@@ -321,21 +406,50 @@ pub(super) async fn send_brokered_delegation(
         Ok(sent) => sent,
         Err(response) => return response,
     };
-    if let Some(answer) = state.sessions.peer_delegation_answer(sent.act_id) {
-        return Json(answer).into_response();
-    }
     let mode = match sent.delivery {
         BrokeredDelegationDelivery::Steer => DeliveryMode::Steer,
         BrokeredDelegationDelivery::Queue => DeliveryMode::Queue,
         BrokeredDelegationDelivery::Unknown => return too_old_for_this(),
     };
-    state.sessions.note_peer_delegator(
-        sent.delegator_session_id,
-        PeerDelegator {
-            name: sent.delegator_name.clone(),
-            peer_name: peer.name.clone(),
+    if let Err(response) = posture_known(sent.spawner_posture.as_ref()) {
+        return response;
+    }
+    let reservation = match claim(
+        &state,
+        PeerAct::Delegation {
+            peer: peer.fingerprint.clone(),
+            session_id,
+            act: sent.act_id,
         },
-    );
+    )
+    .await
+    {
+        Ok(reservation) => reservation,
+        Err(PeerAnswer::Delegation(answer)) => return Json(answer).into_response(),
+        Err(PeerAnswer::Spawn(_)) => unreachable!("a Delegation is answered as a Delegation"),
+    };
+    match state.sessions.note_peer_delegator(
+        sent.delegator_session_id,
+        session_id,
+        &peer.fingerprint,
+        &peer.name,
+        sent.delegator_name.clone(),
+    ) {
+        Ok(()) => {}
+        Err(PeerDelegatorRefusal::NotItsOwn) => {
+            return names_no_session_of_its_own("delegating session");
+        }
+        Err(PeerDelegatorRefusal::TooMany) => {
+            return session_error_response(
+                StatusCode::CONFLICT,
+                SessionErrorCode::InvalidCommand,
+                format!(
+                    "At most {MAX_PEER_DELEGATORS_PER_SUBAGENT} sessions may delegate to one \
+                     subagent, so the message was not delivered."
+                ),
+            );
+        }
+    }
     state
         .sessions
         .note_peer_concurrency(session_id, sent.origin_max_concurrent);
@@ -377,9 +491,7 @@ pub(super) async fn send_brokered_delegation(
         },
         Err(refusal) => return send_refused(refusal),
     };
-    state
-        .sessions
-        .keep_peer_delegation_answer(sent.act_id, answer.clone());
+    reservation.answer(PeerAnswer::Delegation(answer.clone()));
     Json(answer).into_response()
 }
 
@@ -419,7 +531,9 @@ pub(super) async fn update_remote_parent_posture(
         request.headers(),
         session_id,
         "set its approval posture",
-    ) {
+    )
+    .await
+    {
         return response;
     }
     let update = match decode_session_command::<UpdateRemoteParentPostureRequest>(
@@ -432,12 +546,8 @@ pub(super) async fn update_remote_parent_posture(
         Ok(update) => update,
         Err(response) => return response,
     };
-    if update
-        .spawner_posture
-        .as_ref()
-        .is_some_and(|posture| !posture.value.is_known())
-    {
-        return too_old_for_this();
+    if let Err(response) = posture_known(update.spawner_posture.as_ref()) {
+        return response;
     }
     match state
         .sessions
@@ -448,213 +558,5 @@ pub(super) async fn update_remote_parent_posture(
             StatusCode::NO_CONTENT.into_response()
         }
         None => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
-/// `GET /v1/sessions/{session_id}/brokered-events`: the remote brokered
-/// Subagent's stream, for the Peer owning it — a snapshot of how it stands,
-/// its tree here, what waits on the user in it and what the stream kept past
-/// `after_seq`, then each change as it happens, every one stamped with the
-/// stream's next sequence number.
-pub(super) async fn brokered_subagent_events(
-    State(state): State<AppState>,
-    AxumPath(session_id): AxumPath<SessionId>,
-    Query(query): Query<BrokeredEventsQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = owner_asks(&state, &headers, session_id, "follow it") {
-        return response;
-    }
-    let Some(shutdown) = state.shutdown.attach_lifecycle_stream() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    if let Err(error) = state.sessions.prepare_subagent_tree(session_id).await {
-        tracing::warn!("Session hydration failed: {error}");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    let Some(feed) = state
-        .sessions
-        .follow_brokered_events(session_id, query.after_seq)
-    else {
-        return session_not_found();
-    };
-    Sse::new(brokered_event_stream(
-        state.sessions.clone(),
-        session_id,
-        feed,
-        shutdown,
-        state.timings.sse_keepalive_interval,
-    ))
-    .into_response()
-}
-
-/// What a `brokered-events` stream has told its follower so far, beyond the
-/// sequence: how the Subagent last stood and what last waited in its tree,
-/// so each changes is told once.
-struct Followed {
-    sessions: SessionStore,
-    session_id: SessionId,
-    reading: BrokeredSubagentReading,
-    interventions: Vec<SubagentInterventions>,
-    told: broadcast::Receiver<SequencedBrokeredEvent>,
-    tree: broadcast::Receiver<SubagentTreeUpdate>,
-    shutdown: watch::Receiver<Option<ServerShutdown>>,
-    keepalive: tokio::time::Interval,
-    /// Events read but not yet sent, oldest first.
-    owed: std::collections::VecDeque<SequencedBrokeredEvent>,
-    ended: bool,
-}
-
-impl Followed {
-    /// What changed of how the Subagent stands and what waits in its tree
-    /// since the follower last heard, each stamped in turn.
-    fn read_again(&mut self) {
-        if let Some(reading) = self.sessions.peer_owned_reading(self.session_id)
-            && reading != self.reading
-        {
-            self.reading = reading.clone();
-            self.owed.push_back(self.sessions.stamp_brokered_event(
-                self.session_id,
-                BrokeredSubagentEvent::ReadingChanged { reading },
-            ));
-        }
-        let interventions = self.sessions.peer_owned_interventions(self.session_id);
-        if interventions != self.interventions {
-            self.interventions = interventions.clone();
-            self.owed.push_back(self.sessions.stamp_brokered_event(
-                self.session_id,
-                BrokeredSubagentEvent::InterventionsChanged { interventions },
-            ));
-        }
-    }
-}
-
-/// The SSE event `event` travels as.
-fn sse_event(name: &'static str, seq: u64, data: &impl serde::Serialize) -> Event {
-    Event::default()
-        .event(name)
-        .id(seq.to_string())
-        .json_data(data)
-        .expect("brokered event payloads always serialize")
-}
-
-/// A `brokered-events` stream: `feed`'s snapshot, then each change to the
-/// Subagent `session_id` as it happens, until Shaman stops, the Subagent's
-/// tree is gone, or the follower falls too far behind to be told all it
-/// missed — which ends the stream, for it to open again past what it heard.
-fn brokered_event_stream(
-    sessions: SessionStore,
-    session_id: SessionId,
-    feed: BrokeredEventsFeed,
-    shutdown: watch::Receiver<Option<ServerShutdown>>,
-    keepalive_interval: std::time::Duration,
-) -> impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>> {
-    let opening = sse_event(
-        BROKERED_SUBAGENT_SNAPSHOT_EVENT,
-        feed.snapshot.seq,
-        &feed.snapshot,
-    );
-    let followed = Followed {
-        sessions,
-        session_id,
-        reading: feed.snapshot.reading.clone(),
-        interventions: feed.snapshot.interventions.clone(),
-        told: feed.told,
-        tree: feed.tree,
-        shutdown,
-        keepalive: tokio::time::interval_at(
-            tokio::time::Instant::now() + keepalive_interval,
-            keepalive_interval,
-        ),
-        owed: Default::default(),
-        ended: false,
-    };
-    stream::once(async move { Ok(opening) }).chain(stream::unfold(
-        followed,
-        |mut followed| async move {
-            loop {
-                // Every event stamped before one this follower stamped was
-                // told as it was stamped, under the same lock, so taking all
-                // told so far and sending in sequence keeps the stream in
-                // order.
-                loop {
-                    match followed.told.try_recv() {
-                        Ok(event) => followed.owed.push_back(event),
-                        Err(broadcast::error::TryRecvError::Empty) => break,
-                        Err(_) => return None,
-                    }
-                }
-                followed
-                    .owed
-                    .make_contiguous()
-                    .sort_unstable_by_key(|event| event.seq);
-                if let Some(event) = followed.owed.pop_front() {
-                    let sent = sse_event(BROKERED_SUBAGENT_EVENT, event.seq, &event);
-                    return Some((Ok(sent), followed));
-                }
-                if followed.ended || followed.shutdown.borrow().is_some() {
-                    return None;
-                }
-                tokio::select! {
-                    biased;
-                    _ = followed.shutdown.changed() => return None,
-                    told = followed.told.recv() => match told {
-                        Ok(event) => {
-                            followed.owed.push_back(event);
-                            followed.read_again();
-                        }
-                        Err(_) => return None,
-                    },
-                    update = followed.tree.recv() => match update {
-                        Ok(update) => {
-                            let deleted = update.change == SubagentTreeChange::TreeDeleted;
-                            let event = followed.sessions.stamp_brokered_event(
-                                followed.session_id,
-                                BrokeredSubagentEvent::TreeChanged { update },
-                            );
-                            followed.owed.push_back(event);
-                            if deleted {
-                                followed.ended = true;
-                            } else {
-                                followed.read_again();
-                            }
-                        }
-                        Err(_) => return None,
-                    },
-                    _ = followed.keepalive.tick() => {
-                        return Some((Ok(Event::default().comment("keep-alive")), followed));
-                    }
-                }
-            }
-        },
-    ))
-}
-
-/// Stops and deletes every remote brokered Subagent each Peer whose Pairing
-/// ends here owns, and everything beneath each, as its Pairing ends: no Peer
-/// is left to follow, delegate to or delete them, so nothing of them is left
-/// working, or lying on this Server's disk, unseen (ADR-0095). Ends with the
-/// Server.
-pub(super) async fn forget_gone_peers(state: AppState, mut gone: broadcast::Receiver<String>) {
-    loop {
-        match gone.recv().await {
-            Ok(peer) => forget_peer(&state, &peer).await,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return,
-        }
-    }
-}
-
-/// Stops and deletes every remote brokered Subagent the Peer `peer` owns
-/// here; see [`forget_gone_peers`].
-async fn forget_peer(state: &AppState, peer: &str) {
-    for session_id in state.sessions.owned_by_peer(peer) {
-        match state.sessions.delete_owned_by_peer(session_id, peer) {
-            Ok(deleted) => super::settle_deletion(state, deleted).await,
-            Err(error) => tracing::warn!(
-                %session_id,
-                "a remote brokered Subagent whose Peer's Pairing ended was not deleted: {error:?}"
-            ),
-        }
     }
 }

@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::protocol::{
     ActId, ActivityId, BrokeredSubagentEvent, BrokeredSubagentSnapshotEvent, LeftRunning,
-    QuestionnaireId, SequencedBrokeredEvent, SessionId, SessionTimestamp, SubagentInterventions,
+    SequencedBrokeredEvent, SessionId, SessionTimestamp, SessionUpdate, SubagentInterventions,
     SubagentReportOutcome, SubagentStretch, SubagentTreeUpdate, TurnId, WorkEnding,
 };
 use crate::provider::{self, Report, SubagentReport, SubagentWorkEnded};
@@ -77,6 +77,9 @@ pub(crate) struct BrokeredEventsFeed {
     pub(crate) told: broadcast::Receiver<SequencedBrokeredEvent>,
     /// How the Subagent's tree here changes.
     pub(crate) tree: broadcast::Receiver<SubagentTreeUpdate>,
+    /// Every change to the Subagent's own Session, which moves its reading
+    /// and, rolled up, what waits on the user in its tree.
+    pub(crate) session: broadcast::Receiver<SessionUpdate>,
 }
 
 impl SessionStore {
@@ -97,6 +100,7 @@ impl SessionStore {
         let reading = state.peer_owned_reading(session_id, SessionTimestamp::now())?;
         let interventions = state.peer_owned_interventions(session_id);
         let (tree, tree_updates) = state.subscribe_tree_headed_by(session_id)?;
+        let session = state.sessions.get(&session_id)?.updates.subscribe();
         let log = state
             .brokered_event_logs
             .entry(session_id)
@@ -117,24 +121,25 @@ impl SessionStore {
             },
             told: log.followers.subscribe(),
             tree: tree_updates,
+            session,
         })
     }
 
     /// `event`, read afresh for one follower of the remote brokered Subagent
     /// `session_id`'s stream, stamped with the stream's next sequence number
-    /// and told to no other follower.
+    /// and told to no other follower. `None` once the Subagent is deleted,
+    /// its stream gone with it.
     pub(crate) fn stamp_brokered_event(
         &self,
         session_id: SessionId,
         event: BrokeredSubagentEvent,
-    ) -> SequencedBrokeredEvent {
+    ) -> Option<SequencedBrokeredEvent> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
             .brokered_event_logs
-            .entry(session_id)
-            .or_insert_with(BrokeredEventLog::new)
-            .stamp(event)
+            .get_mut(&session_id)
+            .map(|log| log.stamp(event))
     }
 
     /// What waits on the user in the tree the remote brokered Subagent
@@ -265,7 +270,7 @@ impl SessionStoreState {
     pub(super) fn tell_peer_questionnaires(
         &mut self,
         session_id: SessionId,
-        asked: &[(ActivityId, QuestionnaireId, String)],
+        asked: &[(ActivityId, String)],
     ) {
         if asked.is_empty() {
             return;
@@ -279,7 +284,7 @@ impl SessionStoreState {
         let asking_name = (session_id != head)
             .then(|| super::subagents::delegator(&self.sessions, session_id).name)
             .flatten();
-        for (activity_id, _, question_summary) in asked {
+        for (activity_id, question_summary) in asked {
             self.tell_owning_peer(
                 head,
                 BrokeredSubagentEvent::QuestionnaireOwed {

@@ -426,6 +426,9 @@ pub struct ServerTimings {
     pub session_idle_eviction: Duration,
     /// How often the store looks for Session trees gone unused that long.
     pub session_eviction_interval: Duration,
+    /// How long after a remote brokered Subagent whose Peer's Pairing ended
+    /// could not be deleted the Server tries again (ADR-0095).
+    pub orphaned_subagent_retry: Duration,
     /// Where the Server reads the time an Attachment's grace and the sweep
     /// interval are measured by, and the moment a Sidekick's listing of
     /// Sessions reads auto-settle against.
@@ -510,6 +513,7 @@ impl Default for ServerTimings {
             save_retry_interval: crate::storage::SAVE_RETRY_INTERVAL,
             session_idle_eviction: crate::sessions::SESSION_IDLE_EVICTION,
             session_eviction_interval: crate::sessions::SESSION_EVICTION_INTERVAL,
+            orphaned_subagent_retry: Duration::from_secs(30),
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
         }

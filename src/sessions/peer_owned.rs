@@ -16,26 +16,37 @@
 //! as deep as the Peer counts above it, and every tree it heads here for the
 //! same tree there together (see [`SessionStoreState::peer_caps`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use tokio::sync::watch;
 
 use crate::protocol::{
-    ActId, AgentSelection, ApprovalPostureApplication, BrokerSettings, BrokeredStillRunning,
-    BrokeredSubagentStatus, InheritedApprovalPosture, RemoteParent, SendBrokeredDelegationResponse,
-    SessionApprovalPosture, SessionId, SessionTimestamp, SpawnBrokeredSubagentResponse, TurnStatus,
+    ActId, AgentSelection, BrokerSettings, BrokeredStillRunning, BrokeredSubagentStatus,
+    InheritedApprovalPosture, RemoteParent, SendBrokeredDelegationResponse, SessionId,
+    SessionTimestamp, SpawnBrokeredSubagentResponse, TurnStatus,
 };
 use crate::storage::WorkspaceProvenance;
 
 use super::{
     BrokeredLocation, BrokeredReadError, BrokeredSpawnCap, DelegatingAgent, SessionStore,
     SessionStoreState, SpawnedBrokeredSubagent,
-    posture::brokered_subagent_posture,
+    posture::{brokered_subagent_posture, peer_spawners_posture},
     subagents::{ChildSession, SpawnedUnder, SubagentRoute, subagent_title},
 };
 use crate::ansi::NormalizedText;
 
+/// How many Sessions on its Peer may delegate to one remote brokered
+/// Subagent here: more than any tree on a Peer delegates from, so a Peer
+/// naming more is refused rather than held.
+pub(crate) const MAX_PEER_DELEGATORS_PER_SUBAGENT: usize = 64;
+
+/// How many answers to Peers' spawns and Delegations are kept for their
+/// retries, the oldest let go first.
+const KEPT_PEER_ANSWERS: usize = 1024;
+
 /// A remote brokered Subagent a Peer asked this Server to spawn, its
-/// directory already read and its Agent Selection checked against this
-/// Server's Model Catalog.
+/// directory already read: everything its spawn fixes but its Delegation,
+/// which whoever spawns it checks and normalizes.
 pub(crate) struct PeerSpawn {
     /// The Subagent's Session, as the Peer chose it ahead of asking.
     pub(crate) session_id: SessionId,
@@ -43,29 +54,44 @@ pub(crate) struct PeerSpawn {
     pub(crate) selection: AgentSelection,
     pub(crate) name: String,
     pub(crate) description: String,
-    pub(crate) delegation: NormalizedText,
     pub(crate) location: BrokeredLocation,
     pub(crate) spawner_posture: Option<InheritedApprovalPosture>,
 }
 
 /// Why a Peer's spawn was refused, nothing of it made.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PeerSpawnError {
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PeerSpawnRefusal {
     /// A Session here already goes by the id the Peer chose, and is not one
     /// that Peer owns.
     Taken,
     /// The spawn would pass a cap the Peer's Broker or this Server's puts on
     /// brokered Subagents.
     Capped(BrokeredSpawnCap),
+    /// Any other reason, already in words the Peer's delegating Agent reads.
+    Refused(String),
 }
 
-/// A Session on a Peer that delegates to a remote brokered Subagent here, as
-/// that Peer named it: by the name its Agent goes by, where it gave one, and
-/// the name this Server knows the Peer by.
+/// A Session on a Peer that delegates to remote brokered Subagents here, as
+/// that Peer named it: by the name its Agent goes by, where it gave one, the
+/// Peer by its fingerprint and the name this Server knows it by, and the
+/// Subagents here it delegates to, which hold it for as long as any stands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PeerDelegator {
     pub(crate) name: Option<String>,
+    pub(crate) peer: String,
     pub(crate) peer_name: String,
+    subagents: HashSet<SessionId>,
+}
+
+/// Why a Peer may not name a Session of its own as delegating here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PeerDelegatorRefusal {
+    /// The id it named is a Session's here, or another Peer's delegator's,
+    /// so it names nothing of its own.
+    NotItsOwn,
+    /// The Subagent already has as many of the Peer's Sessions delegating to
+    /// it as [`MAX_PEER_DELEGATORS_PER_SUBAGENT`] allows.
+    TooMany,
 }
 
 /// The caps a tree a Peer heads here is held to, beside this Server's own,
@@ -85,14 +111,155 @@ pub(super) struct PeerCaps {
 /// delegator again with each Delegation it sends.
 pub(super) type PeerDelegators = HashMap<SessionId, PeerDelegator>;
 
+/// A request a Peer made of a remote brokered Subagent here that a retry of
+/// it is answered alike for, delivering nothing twice: by the Peer, and the
+/// Subagent it spawned or the Delegation it named.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum PeerAct {
+    Spawn {
+        peer: String,
+        session_id: SessionId,
+    },
+    Delegation {
+        peer: String,
+        session_id: SessionId,
+        act: ActId,
+    },
+}
+
+impl PeerAct {
+    fn session_id(&self) -> SessionId {
+        match self {
+            Self::Spawn { session_id, .. } | Self::Delegation { session_id, .. } => *session_id,
+        }
+    }
+}
+
+/// What a Peer's request was answered.
+#[derive(Clone, Debug)]
+pub(crate) enum PeerAnswer {
+    Spawn(Box<SpawnBrokeredSubagentResponse>),
+    Delegation(SendBrokeredDelegationResponse),
+}
+
+/// Where a Peer's request stands among those already made.
+enum ActStanding {
+    /// Being answered now, by a request whose reservation this is the
+    /// other end of: dropped as that request is answered or given up.
+    Answering(watch::Sender<()>),
+    Answered(PeerAnswer),
+}
+
+/// Every request of a Peer's being answered, or answered and kept for a
+/// retry, and the order those answered were kept in.
+#[derive(Default)]
+pub(super) struct PeerActs {
+    standing: HashMap<PeerAct, ActStanding>,
+    kept: VecDeque<PeerAct>,
+}
+
+/// How a Peer's request stands as it arrives.
+pub(crate) enum ActClaim {
+    /// It is this request's to answer, by this reservation.
+    Answering(ActReservation),
+    /// It was answered already, as this.
+    Answered(PeerAnswer),
+    /// Another arrival of it is being answered now; this changes once that
+    /// one has been answered or given up, for this one to be claimed again.
+    Waiting(watch::Receiver<()>),
+}
+
+/// The one request of a Peer's answering it: kept with its answer once
+/// [`Self::answer`]ed, and let go of — for a retry to answer afresh — if
+/// dropped unanswered, as a refused or abandoned one is.
+pub(crate) struct ActReservation {
+    store: SessionStore,
+    act: Option<PeerAct>,
+}
+
+impl ActReservation {
+    /// Keeps `answer` for the request, for its retries.
+    pub(crate) fn answer(mut self, answer: PeerAnswer) {
+        if let Some(act) = self.act.take() {
+            self.store
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned")
+                .peer_acts
+                .keep(act, answer);
+        }
+    }
+}
+
+impl Drop for ActReservation {
+    fn drop(&mut self) {
+        if let Some(act) = self.act.take() {
+            self.store
+                .state
+                .lock()
+                .expect("Session store lock is not poisoned")
+                .peer_acts
+                .standing
+                .remove(&act);
+        }
+    }
+}
+
+impl PeerActs {
+    fn keep(&mut self, act: PeerAct, answer: PeerAnswer) {
+        self.standing
+            .insert(act.clone(), ActStanding::Answered(answer));
+        self.kept.push_back(act);
+        while self.kept.len() > KEPT_PEER_ANSWERS {
+            if let Some(oldest) = self.kept.pop_front() {
+                self.standing.remove(&oldest);
+            }
+        }
+    }
+
+    /// Lets go of every request made of each of `deleted`.
+    fn forget(&mut self, deleted: &[SessionId]) {
+        self.standing
+            .retain(|act, _| !deleted.contains(&act.session_id()));
+        self.kept.retain(|act| !deleted.contains(&act.session_id()));
+    }
+}
+
 impl SessionStore {
+    /// Claims the Peer's request `act` for the request arriving now, unless
+    /// it was answered already or another arrival of it is being answered:
+    /// so a request a Peer retries, however the arrivals race, is delivered
+    /// once and answered alike each time. Only what this process answered
+    /// is known, so a retry arriving after a restart is answered afresh.
+    pub(crate) fn claim_peer_act(&self, act: PeerAct) -> ActClaim {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        match state.peer_acts.standing.get(&act) {
+            Some(ActStanding::Answered(answer)) => ActClaim::Answered(answer.clone()),
+            Some(ActStanding::Answering(answering)) => ActClaim::Waiting(answering.subscribe()),
+            None => {
+                state
+                    .peer_acts
+                    .standing
+                    .insert(act.clone(), ActStanding::Answering(watch::channel(()).0));
+                ActClaim::Answering(ActReservation {
+                    store: self.clone(),
+                    act: Some(act),
+                })
+            }
+        }
+    }
+
     /// Spawns the remote brokered Subagent `spawn` asks for, beneath the
-    /// Session on the Peer its `remote_parent` names: a Session of its own
-    /// on the Agent Selection the Peer chose, in the directory read for it,
-    /// titled from its description or name, and opened with the Turn its
-    /// Delegation heads, under the Approval Posture ADR-0036's table derives
-    /// for its Provider from the spawner's. It heads a tree of its own here,
-    /// listed nowhere (ADR-0095).
+    /// Session on the Peer its `remote_parent` names, opened with
+    /// `delegation`: a Session of its own on the Agent Selection the Peer
+    /// chose, in the directory read for it, titled from its description or
+    /// name, and opened with the Turn its Delegation heads, under the
+    /// Approval Posture ADR-0036's table derives for its Provider from the
+    /// spawner's. It heads a tree of its own here, listed nowhere
+    /// (ADR-0095).
     ///
     /// Refused where a Session already goes by its id — the caller answers
     /// a retry of a spawn the same Peer already made before asking — and
@@ -102,21 +269,29 @@ impl SessionStore {
     pub(crate) fn spawn_peer_owned_subagent(
         &self,
         spawn: PeerSpawn,
-    ) -> Result<SpawnedBrokeredSubagent, PeerSpawnError> {
+        delegation: NormalizedText,
+    ) -> Result<SpawnedBrokeredSubagent, PeerSpawnRefusal> {
         let settings = self.settings.borrow().settings.clone();
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        if state.sessions.contains_key(&spawn.session_id)
-            || state.unreadable_sessions.contains_key(&spawn.session_id)
-            || state.is_deferred(spawn.session_id)
-        {
-            return Err(PeerSpawnError::Taken);
+        if state.names_a_session_here(spawn.session_id) {
+            return Err(PeerSpawnRefusal::Taken);
         }
         if let Some(cap) = state.peer_spawn_cap(&spawn.remote_parent, &settings.broker) {
-            return Err(PeerSpawnError::Capped(cap));
+            return Err(PeerSpawnRefusal::Capped(cap));
         }
+        let remote_parent = spawn.remote_parent;
+        state
+            .note_peer_delegator(
+                remote_parent.parent_session_id,
+                spawn.session_id,
+                &remote_parent.peer_fingerprint,
+                &remote_parent.peer_name,
+                remote_parent.delegator_name.clone(),
+            )
+            .map_err(|_| PeerSpawnRefusal::Taken)?;
         let mut location = spawn.location;
         self.enter_workspace(
             &mut state,
@@ -134,17 +309,9 @@ impl SessionStore {
             .then(|| location.workspace.id.clone());
         state.dress_workspace(&mut location.workspace);
         let approval_posture = brokered_subagent_posture(
-            spawn.spawner_posture.map(spawners_posture),
+            spawn.spawner_posture.map(peer_spawners_posture),
             &spawn.selection.provider,
             state.setting_posture(&spawn.selection.provider, &settings),
-        );
-        let remote_parent = spawn.remote_parent;
-        state.note_peer_delegator(
-            remote_parent.parent_session_id,
-            PeerDelegator {
-                name: remote_parent.delegator_name.clone(),
-                peer_name: remote_parent.peer_name.clone(),
-            },
         );
         let delegator = state.delegating_agent_of_peer(remote_parent.parent_session_id);
         let spawned = state.open_subagent_session(
@@ -155,7 +322,7 @@ impl SessionStore {
                 title: subagent_title(&spawn.name, &spawn.description),
                 selection: Some(spawn.selection),
                 approval_posture,
-                delegation: Some(spawn.delegation),
+                delegation: Some(delegation),
                 route: SubagentRoute::Brokered,
                 location: Some(location),
             },
@@ -171,6 +338,15 @@ impl SessionStore {
         })
     }
 
+    /// Whether `session_id` names a Session this Server holds, its history
+    /// read or not: one a Peer may not name as its own.
+    pub(crate) fn names_a_session_here(&self, session_id: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .names_a_session_here(session_id)
+    }
+
     /// The fingerprint of the Peer owning `session_id`, where it is a remote
     /// brokered Subagent a Peer spawned here; `None` for any other Session,
     /// and for one not held.
@@ -181,9 +357,10 @@ impl SessionStore {
             .owning_peer(session_id)
     }
 
-    /// Every remote brokered Subagent the Peer `peer` owns here, history read
-    /// or not: a restored Session's summary names its Peer from startup.
-    pub(crate) fn owned_by_peer(&self, peer: &str) -> Vec<SessionId> {
+    /// Every remote brokered Subagent a Peer owns here, history read or not —
+    /// a restored Session's summary names its Peer from startup — beside the
+    /// fingerprint of the Peer owning it.
+    pub(crate) fn peer_owned(&self) -> Vec<(SessionId, String)> {
         let state = self
             .state
             .lock()
@@ -191,78 +368,64 @@ impl SessionStore {
         state
             .sessions
             .iter()
-            .filter(|(_, record)| {
-                record
-                    .snapshot
-                    .session
-                    .remote_parent
-                    .as_ref()
-                    .is_some_and(|parent| parent.peer_fingerprint == peer)
+            .filter_map(|(session_id, record)| {
+                let parent = record.snapshot.session.remote_parent.as_ref()?;
+                Some((*session_id, parent.peer_fingerprint.clone()))
             })
-            .map(|(session_id, _)| *session_id)
             .collect()
     }
 
-    /// Notes that the Session `session_id` names on a Peer delegates to a
-    /// remote brokered Subagent here, as `delegator` names it, so the
-    /// Delegations it sends are its own and what it is owed of them reaches
-    /// it.
-    pub(crate) fn note_peer_delegator(&self, session_id: SessionId, delegator: PeerDelegator) {
+    /// Notes that the Session `delegator` names on the Peer `peer` — known
+    /// here as `peer_name` — delegates to the remote brokered Subagent
+    /// `subagent`, as `name` names its Agent, so the Delegations it sends are
+    /// its own and what it is owed of them reaches it. Refused where
+    /// `delegator` names a Session of this Server's own or another Peer's
+    /// delegator, and where the Subagent has as many delegating as it may.
+    pub(crate) fn note_peer_delegator(
+        &self,
+        delegator: SessionId,
+        subagent: SessionId,
+        peer: &str,
+        peer_name: &str,
+        name: Option<String>,
+    ) -> Result<(), PeerDelegatorRefusal> {
         self.state
             .lock()
             .expect("Session store lock is not poisoned")
-            .note_peer_delegator(session_id, delegator);
+            .note_peer_delegator(delegator, subagent, peer, peer_name, name)
     }
 
-    /// Holds the remote brokered Subagent `session_id` to `max_concurrent`
-    /// brokered Subagents working at once in its Peer's tree, as that Peer
-    /// allows now, from its next resume on.
+    /// Holds every remote brokered Subagent the Peer heading `session_id`'s
+    /// tree spawned here for the same tree there to `max_concurrent`
+    /// brokered Subagents working at once, as that Peer allows now, from
+    /// their next resume on; kept with each.
     pub(crate) fn note_peer_concurrency(&self, session_id: SessionId, max_concurrent: u32) {
         let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
-        let Some(record) = state.sessions.get_mut(&session_id) else {
+        let Some(caps) = state.peer_caps(session_id) else {
             return;
         };
-        for parent in [
-            record.snapshot.session.remote_parent.as_mut(),
-            record.summary.session.remote_parent.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            parent.origin_max_concurrent = max_concurrent;
+        for head in caps.heads {
+            let Some(record) = state.sessions.get_mut(&head) else {
+                continue;
+            };
+            let mut moved = false;
+            for parent in [
+                record.snapshot.session.remote_parent.as_mut(),
+                record.summary.session.remote_parent.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                moved |= parent.origin_max_concurrent != max_concurrent;
+                parent.origin_max_concurrent = max_concurrent;
+            }
+            if moved {
+                record.unsaved.note_summary();
+            }
         }
-    }
-
-    /// What `POST /v1/sessions/{session_id}/delegations` answered for the
-    /// Delegation a Peer named `act`, where this process answered it, so a
-    /// retry of it is answered alike and delivered no second time.
-    pub(crate) fn peer_delegation_answer(
-        &self,
-        act: ActId,
-    ) -> Option<SendBrokeredDelegationResponse> {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .peer_delegation_answers
-            .get(&act)
-            .cloned()
-    }
-
-    /// Keeps what a Peer's Delegation `act` was answered; see
-    /// [`Self::peer_delegation_answer`].
-    pub(crate) fn keep_peer_delegation_answer(
-        &self,
-        act: ActId,
-        answer: SendBrokeredDelegationResponse,
-    ) {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .peer_delegation_answers
-            .insert(act, answer);
     }
 
     /// The fingerprint of the Peer heading the tree `session_id` stands in,
@@ -275,33 +438,6 @@ impl SessionStore {
             .owning_peer_of_tree(session_id)
     }
 
-    /// What `POST /v1/brokered-subagents` answered for the spawn of
-    /// `session_id`, where this process answered it, so a retry of it is
-    /// answered alike.
-    pub(crate) fn peer_spawn_answer(
-        &self,
-        session_id: SessionId,
-    ) -> Option<SpawnBrokeredSubagentResponse> {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .peer_spawn_answers
-            .get(&session_id)
-            .cloned()
-    }
-
-    /// Keeps what `POST /v1/brokered-subagents` answered for a spawn, for a
-    /// retry of it; see [`Self::peer_spawn_answer`].
-    pub(crate) fn keep_peer_spawn_answer(&self, answer: SpawnBrokeredSubagentResponse) {
-        self.state
-            .lock()
-            .expect("Session store lock is not poisoned")
-            .peer_spawn_answers
-            .insert(answer.session_id, answer);
-    }
-}
-
-impl SessionStore {
     /// How the remote brokered Subagent `session_id` a Peer owns here
     /// stands, as its owning Peer reads it: its latest stretch of work, what
     /// of the work the Peer delegated still runs, and what its entry in the
@@ -317,23 +453,25 @@ impl SessionStore {
     }
 }
 
-/// The posture a Peer's spawner holds, as a Session's posture reads: applied,
-/// since how far its own Server has delivered it is that Server's affair.
-fn spawners_posture(posture: InheritedApprovalPosture) -> SessionApprovalPosture {
-    SessionApprovalPosture {
-        value: posture.value,
-        pinned: posture.pinned,
-        application: ApprovalPostureApplication::Applied,
-    }
-}
-
 impl SessionStoreState {
     /// Lets go of what was held beside each of `deleted` as a remote brokered
-    /// Subagent, now its Session is gone.
+    /// Subagent, now its Session is gone: what its Peer's requests of it were
+    /// answered, and its Peer's delegators it alone held.
     pub(super) fn forget_peer_owned(&mut self, deleted: &[SessionId]) {
-        for session_id in deleted {
-            self.peer_spawn_answers.remove(session_id);
-        }
+        self.peer_acts.forget(deleted);
+        self.peer_delegators.retain(|_, delegator| {
+            delegator
+                .subagents
+                .retain(|subagent| !deleted.contains(subagent));
+            !delegator.subagents.is_empty()
+        });
+    }
+
+    /// [`SessionStore::names_a_session_here`], under the store's lock.
+    pub(super) fn names_a_session_here(&self, session_id: SessionId) -> bool {
+        self.sessions.contains_key(&session_id)
+            || self.unreadable_sessions.contains_key(&session_id)
+            || self.is_deferred(session_id)
     }
 
     /// [`SessionStore::peer_owned_reading`], under the store's lock, at
@@ -399,8 +537,48 @@ impl SessionStoreState {
     }
 
     /// [`SessionStore::note_peer_delegator`], under the store's lock.
-    pub(super) fn note_peer_delegator(&mut self, session_id: SessionId, delegator: PeerDelegator) {
-        self.peer_delegators.insert(session_id, delegator);
+    pub(super) fn note_peer_delegator(
+        &mut self,
+        delegator: SessionId,
+        subagent: SessionId,
+        peer: &str,
+        peer_name: &str,
+        name: Option<String>,
+    ) -> Result<(), PeerDelegatorRefusal> {
+        if delegator == subagent || self.names_a_session_here(delegator) {
+            return Err(PeerDelegatorRefusal::NotItsOwn);
+        }
+        if let Some(held) = self.peer_delegators.get(&delegator)
+            && held.peer != peer
+        {
+            return Err(PeerDelegatorRefusal::NotItsOwn);
+        }
+        let delegating = self
+            .peer_delegators
+            .values()
+            .filter(|held| held.subagents.contains(&subagent))
+            .count();
+        let held = self
+            .peer_delegators
+            .entry(delegator)
+            .or_insert_with(|| PeerDelegator {
+                name: None,
+                peer: peer.to_owned(),
+                peer_name: peer_name.to_owned(),
+                subagents: HashSet::new(),
+            });
+        if !held.subagents.contains(&subagent) {
+            if delegating >= MAX_PEER_DELEGATORS_PER_SUBAGENT {
+                if held.subagents.is_empty() {
+                    self.peer_delegators.remove(&delegator);
+                }
+                return Err(PeerDelegatorRefusal::TooMany);
+            }
+            held.subagents.insert(subagent);
+        }
+        held.name = name;
+        peer_name.clone_into(&mut held.peer_name);
+        Ok(())
     }
 
     /// The Peer's delegating Agent `session_id` names, where it is one this
@@ -438,19 +616,25 @@ impl SessionStoreState {
     }
 
     /// Whether the Peer's delegating Agent `caller` may reach `subagent`,
-    /// where `caller` is one: only a remote brokered Subagent a Peer owns
-    /// here, the route asked through having held it to its owning Peer. `None`
-    /// for a caller that is a Session held here, which reaches as any does.
+    /// where `caller` is one: only a remote brokered Subagent of the same
+    /// Peer's here that it was noted delegating to. `None` for a caller that
+    /// is a Session held here, which reaches as any does.
     pub(super) fn peer_reach(
         &self,
         caller: SessionId,
         subagent: SessionId,
     ) -> Option<Result<(), BrokeredReadError>> {
-        self.peer_delegator(caller)?;
+        let delegator = self.peer_delegator(caller)?;
         Some(match self.sessions.get(&subagent) {
             None => Err(BrokeredReadError::NoSuchSession),
             Some(record)
-                if record.snapshot.session.remote_parent.is_some()
+                if record
+                    .snapshot
+                    .session
+                    .remote_parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.peer_fingerprint == delegator.peer)
+                    && delegator.subagents.contains(&subagent)
                     && record.is_brokered_subagent()
                     && !self.is_deferred(subagent) =>
             {
@@ -494,6 +678,15 @@ impl SessionStoreState {
             .collect()
     }
 
+    /// Every Session owning a Provider actor in the trees `heads` head here:
+    /// each head, and every owner beneath it.
+    pub(super) fn owners_headed_by(&self, heads: &[SessionId]) -> Vec<SessionId> {
+        heads
+            .iter()
+            .flat_map(|head| std::iter::once(*head).chain(self.actor_owners_beneath(*head)))
+            .collect()
+    }
+
     /// The cap a Peer's spawn beneath `parent` would pass, read against this
     /// Server's Broker Settings `broker` and the Peer's own caps: one placing
     /// the Subagent deeper than either allows, or one made while as many
@@ -509,26 +702,13 @@ impl SessionStoreState {
         if depth > max_depth {
             return Some(BrokeredSpawnCap::Depth { max_depth, depth });
         }
-        let max_concurrent_subagents = broker
-            .max_concurrent_subagents
-            .min(parent.origin_max_concurrent);
-        let working =
-            self.peer_tree_heads(&parent.peer_fingerprint, parent.root_session_id)
-                .into_iter()
-                .flat_map(|head| std::iter::once(head).chain(self.actor_owners_beneath(head)))
-                .filter(|session_id| {
-                    self.sessions.get(session_id).is_some_and(|record| {
-                        record.is_brokered_subagent()
-                            && record.snapshot.turns.last().is_some_and(|turn| {
-                                turn.status == crate::protocol::TurnStatus::Active
-                            })
-                    })
-                })
-                .count();
-        let working = u32::try_from(working).unwrap_or(u32::MAX);
-        (working >= max_concurrent_subagents).then_some(BrokeredSpawnCap::Concurrency {
-            max_concurrent_subagents,
-            working,
-        })
+        let heads = self.peer_tree_heads(&parent.peer_fingerprint, parent.root_session_id);
+        self.concurrency_cap_among(
+            self.owners_headed_by(&heads),
+            None,
+            broker
+                .max_concurrent_subagents
+                .min(parent.origin_max_concurrent),
+        )
     }
 }
