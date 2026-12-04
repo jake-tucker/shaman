@@ -11,7 +11,10 @@
 //! and an Answer it gives say whose words they are wherever they are read —
 //! on a Remote, as a Sidekick's on this Peer — and an act on a Session of the
 //! Sidekick Workspace — the Sidekick's own among them, or a Remote's, which
-//! refuses for itself — is refused where every act is decided (ADR 0043). An
+//! refuses for itself — is refused where every act is decided (ADR 0043),
+//! but for one on a Subagent standing beneath the Sidekick's own Session,
+//! which is its own work wherever it stands. No Subagent's Session is settled
+//! or unsettled, whoever asks, and none takes a Prompt. An
 //! Answer is input rather than consent, so a Sidekick gives one; no Tool
 //! here, or anywhere, decides an Approval.
 //!
@@ -75,7 +78,8 @@ this Shaman server. Answers with JSON of the shape {\"session_id\": \"...\", \
 that Prompt's text, the Session named as its row does, \"origin\" left out \
 for one on this server. A Session with nothing running is \
 refused saying so, as is any Session of the Sidekick Workspace, your own \
-included, and a Remote that does not answer.",
+included, but for a Subagent standing beneath your own Session, which you \
+may interrupt wherever it works, and a Remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -87,9 +91,10 @@ it is listed as settled until work reaches it again or it is unsettled. Takes \
 Remote it lives on as its row gives it, left out for one on this Shaman server. \
 Answers with JSON of the shape {\"session_id\": \"...\", \"origin\": \"...\", \
 \"settled\": true}, the Session named as its row does, \"origin\" left out \
-for one on this server; a Session already settled stays so. Any Session of \
-the Sidekick Workspace, your own included, is refused, as is a Remote that \
-does not answer.",
+for one on this server; a Session already settled stays so. A Subagent's \
+Session is never settled, standing with the Session it works beneath, so it \
+is refused, as is any Session of the Sidekick Workspace, your own included, \
+and a Remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -100,9 +105,9 @@ Bring a settled Session back among the active ones, as the user does. Takes \
 Remote it lives on as its row gives it, left out for one on this Shaman server. \
 Answers with JSON of the shape {\"session_id\": \"...\", \"origin\": \"...\", \
 \"settled\": false}, the Session named as its row does, \"origin\" left out \
-for one on this server; a Session already active stays so. Any Session of the \
-Sidekick Workspace, your own included, is refused, as is a Remote that does \
-not answer.",
+for one on this server; a Session already active stays so. A Subagent's \
+Session is never settled, so it is refused, as is any Session of the Sidekick \
+Workspace, your own included, and a Remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -130,8 +135,11 @@ true} once the Session's Agent has the Answer, the Session named as its row \
 does, \"origin\" left out for one on this server. A Questionnaire already answered or no longer \
 waiting, an Answer for each Question missing, or a choice a Question does not \
 offer is refused saying why, as is any Session of the Sidekick Workspace, \
-your own included, and a Remote that does not answer. An Approval is no \
-Questionnaire: only the user decides one.",
+your own included, but for a Subagent standing beneath your own Session, \
+which you may answer for wherever it works, and a Remote that does not \
+answer. An Answer you give a Subagent beneath your own Session brings no \
+Sidekick Report: its Subagent Reports tell you of the work it goes on with. \
+An Approval is no Questionnaire: only the user decides one.",
     origin_of_a_session_read_named!()
 );
 

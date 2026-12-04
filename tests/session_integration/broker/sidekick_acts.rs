@@ -968,11 +968,19 @@ async fn a_sidekick_prompt_a_restart_withdraws_keeps_its_author_as_does_one_an_i
     server.shutdown().await.expect("shut down server");
 }
 
+/// What a subagent's session is refused when settled or unsettled, by a
+/// Sidekick or a Client alike: it stands with the session it works beneath,
+/// never set aside on its own.
+pub(super) const SUBAGENT_SETTLEMENT_REFUSAL: &str = "A subagent's session is never settled or \
+    unsettled on its own; it stands with the session it works beneath.";
+
 /// A Subagent of a Sidekick works in the Sidekick Workspace, so it is one of
-/// that Workspace's Sessions as surely as the Sidekick's own, and no Sidekick
-/// acts on it — the one that spawned it included.
+/// that Workspace's Sessions as surely as the Sidekick's own, and no other
+/// Sidekick acts on it. The Sidekick that spawned it may interrupt it, as it
+/// may anything standing beneath its own Session, but sends it no Prompt and
+/// never settles or unsettles it, since a Subagent's Session takes neither.
 #[tokio::test]
-async fn no_act_reaches_a_subagent_working_beneath_a_sidekick() {
+async fn only_the_sidekick_above_a_subagent_in_the_sidekick_workspace_interrupts_it() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut hosted = host_providers(state_dir.path(), "sidekick-subagent-refusals", None).await;
     let descriptor = hosted.server.descriptor().clone();
@@ -1000,22 +1008,38 @@ async fn no_act_reaches_a_subagent_working_beneath_a_sidekick() {
         .succeed();
     let before = read_session(&descriptor, subagent).await;
 
-    for client in [&mut spawner, &mut other] {
-        for (tool, arguments) in [
-            (
-                "send_prompt",
-                json!({ "session_id": subagent, "prompt": "Look elsewhere." }),
-            ),
-            ("interrupt_session", json!({ "session_id": subagent })),
-            ("settle_session", json!({ "session_id": subagent })),
-            ("unsettle_session", json!({ "session_id": subagent })),
-        ] {
-            assert_eq!(
-                refused(client, tool, arguments).await,
-                SIDEKICK_WORKSPACE_REFUSAL,
-                "{tool} is refused for a Subagent working in the Sidekick Workspace"
-            );
-        }
+    for (tool, arguments) in [
+        (
+            "send_prompt",
+            json!({ "session_id": subagent, "prompt": "Look elsewhere." }),
+        ),
+        ("interrupt_session", json!({ "session_id": subagent })),
+        ("settle_session", json!({ "session_id": subagent })),
+        ("unsettle_session", json!({ "session_id": subagent })),
+    ] {
+        assert_eq!(
+            refused(&mut other, tool, arguments).await,
+            SIDEKICK_WORKSPACE_REFUSAL,
+            "{tool} is refused another Sidekick's Subagent in the Sidekick Workspace"
+        );
+    }
+    assert_eq!(
+        refused(
+            &mut spawner,
+            "send_prompt",
+            json!({ "session_id": subagent, "prompt": "Look elsewhere." }),
+        )
+        .await,
+        "A Subagent's Session refuses Prompts; it is sent Delegations by the Agent that \
+         delegated to it.",
+        "its own Sidekick is refused a Prompt as a Client is"
+    );
+    for tool in ["settle_session", "unsettle_session"] {
+        assert_eq!(
+            refused(&mut spawner, tool, json!({ "session_id": subagent })).await,
+            SUBAGENT_SETTLEMENT_REFUSAL,
+            "{tool} is refused for any Subagent's Session"
+        );
     }
     assert!(
         timeout(
@@ -1024,7 +1048,7 @@ async fn no_act_reaches_a_subagent_working_beneath_a_sidekick() {
         )
         .await
         .is_err(),
-        "the Subagent's Provider is never told to stop"
+        "no refused act tells the Subagent's Provider to stop"
     );
     let after = read_session(&descriptor, subagent).await;
     assert_eq!(
@@ -1032,6 +1056,73 @@ async fn no_act_reaches_a_subagent_working_beneath_a_sidekick() {
         (before.prompts, before.messages, before.turns),
         "nothing reached the Subagent's Session"
     );
+
+    let (answer, ()) = tokio::join!(
+        acted(
+            &mut spawner,
+            "interrupt_session",
+            json!({ "session_id": subagent }),
+        ),
+        async {
+            timeout(PROGRESS_DEADLINE, subagent_provider.next_interrupt())
+                .await
+                .expect("the interrupt reaches the Subagent's Provider")
+                .succeed();
+        },
+    );
+    assert_eq!(
+        answer,
+        json!({ "session_id": subagent, "outcome": "stopped_work" }),
+        "the Sidekick that spawned it stops its own Subagent's work"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+/// No Session is settled or unsettled while it is a Subagent's, whoever asks:
+/// a Client over the Session API is refused as a Sidekick is.
+#[tokio::test]
+async fn a_subagents_session_is_never_settled_or_unsettled() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut hosted = host_providers(state_dir.path(), "subagent-settlement", None).await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+    let (_sidekick, mut sidekick, _sidekick_provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    let (_parent, parent_handoff, _parent_provider) = start_session(
+        &descriptor,
+        &mut hosted.claude,
+        &workspace,
+        default_selection(&claude_models()),
+    )
+    .await;
+    let mut parent = McpClient::handed(&parent_handoff);
+    parent.initialize().await;
+    let subagent = parent
+        .spawn_subagent(json!({
+            "provider": "codex",
+            "model": "gpt-5.5",
+            "name": "Scout",
+            "description": "Look around",
+            "prompt": "Look around.",
+        }))
+        .await;
+    next_start(&mut hosted.codex).await;
+
+    for (tool, settled) in [("settle_session", true), ("unsettle_session", false)] {
+        assert_eq!(
+            refused(&mut sidekick, tool, json!({ "session_id": subagent })).await,
+            SUBAGENT_SETTLEMENT_REFUSAL,
+            "{tool} is refused for a Subagent's Session"
+        );
+        let response = client_settles(&descriptor, subagent, settled).await;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(
+            refused_over_http(response).await,
+            SUBAGENT_SETTLEMENT_REFUSAL,
+            "a Client is refused in the words a Sidekick is"
+        );
+    }
 
     hosted.server.shutdown().await.expect("shut down server");
 }

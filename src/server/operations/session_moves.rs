@@ -397,9 +397,6 @@ impl SessionOperations {
         self.sessions.may_move(session_id).map_err(store_refusal)?;
         if let MoveAsker::Reaching { author } = asker
             && self.refuses_author(session_id, author)
-            && !author
-                .and_then(Author::sidekick_session)
-                .is_some_and(|sidekick| self.sessions.stands_beneath(sidekick, session_id))
         {
             return Err(MoveRefusal::AnotherSidekicksSubagent);
         }

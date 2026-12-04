@@ -17,11 +17,16 @@
 //! the Sidekick Workspace — its own included — is refused here, where every
 //! act passes, and so is a Sidekick's beginning of a Session there, so no
 //! Sidekick sets another to work however it asks (ADR 0043); reading such a
-//! Session is no act and is never refused. Nothing records that a Sidekick
-//! acted: the Session acted on stands in no tree of the Sidekick's.
+//! Session is no act and is never refused. The one exception is a Session
+//! standing beneath the acting Sidekick's own: one of its Subagents, its own
+//! work wherever it stands, which it may interrupt, answer for and Move. No
+//! Subagent's Session is settled or unsettled, whoever asks. Nothing records
+//! that a Sidekick acted: the Session acted on stands in no tree of the
+//! Sidekick's but where it is the Sidekick's own Subagent.
 //!
 //! A Sidekick that sends a Session a Prompt, or answers its Questionnaire, is
-//! owed Sidekick Reports of the work that act set going: held in memory
+//! owed Sidekick Reports of the work that act set going — but for an Answer
+//! within its own tree, whose work its Subagent Reports tell it of: held in memory
 //! rather than stored, owed for those acts alone and only until their work
 //! settles, and taken by the store in the very step that lands the act — the
 //! admission, the Answer's delivery — so no Turn can settle, nor any
@@ -277,6 +282,9 @@ pub(crate) enum SettleRefusal {
     SessionNotFound,
     /// A Sidekick sent the act to a Session of the Sidekick Workspace.
     SidekickWorkspace,
+    /// The Session is a Subagent's, which stands with the Session it works
+    /// beneath and is never set aside or brought back on its own.
+    SubagentSession,
     /// The Server's own storage failed it; the Log says how.
     Storage,
 }
@@ -286,6 +294,10 @@ impl std::fmt::Display for SettleRefusal {
         formatter.write_str(match self {
             Self::SessionNotFound => SESSION_NOT_FOUND,
             Self::SidekickWorkspace => SIDEKICK_WORKSPACE_REFUSAL,
+            Self::SubagentSession => {
+                "A subagent's session is never settled or unsettled on its own; it stands with \
+                 the session it works beneath."
+            }
             Self::Storage => STORAGE_FAILED,
         })
     }
@@ -1377,7 +1389,9 @@ impl SessionOperations {
     }
 
     /// Sets a Session aside as done for now, or brings it back, for `author`,
-    /// answering the summary the change left standing.
+    /// answering the summary the change left standing. A Subagent's Session
+    /// — a native or brokered Subagent's here, or one a Peer owns — is
+    /// neither, whoever asks: it stands with the Session it works beneath.
     pub(crate) async fn settle_session(
         &self,
         session_id: SessionId,
@@ -1389,6 +1403,13 @@ impl SessionOperations {
             .map_err(|_| SettleRefusal::Storage)?;
         if self.refuses_author(session_id, author) {
             return Err(SettleRefusal::SidekickWorkspace);
+        }
+        if self
+            .sessions
+            .session(session_id)
+            .is_some_and(|session| session.is_subagent())
+        {
+            return Err(SettleRefusal::SubagentSession);
         }
         self.sessions
             .settle(session_id, settled)
@@ -1683,13 +1704,26 @@ impl SessionOperations {
     /// Whether an act `author` performs on `session_id` is refused for its
     /// author: a Sidekick's act on a Session of the Sidekick Workspace, its
     /// own included — whether the Sidekick is this Server's or a Peer's, so
-    /// a Remote refuses for itself what no Sidekick may do. The user's own
-    /// act never is, and nor is any act on a Session this Server does not
-    /// hold, which is refused for that instead.
+    /// a Remote refuses for itself what no Sidekick may do — but for one of
+    /// this Server's Sidekicks acting on a Session standing beneath its own,
+    /// a Subagent of its tree, which is its own work wherever it stands (ADR
+    /// 0043). A Sidekick's own Session, and another Sidekick's Subagents,
+    /// stand beneath no Session of the Sidekick acting, so are refused it.
+    /// The user's own act never is, and nor is any act on a Session this
+    /// Server does not hold, which is refused for that instead.
     fn refuses_author(&self, session_id: SessionId, author: Option<&Author>) -> bool {
         match author {
             None => false,
-            Some(Author::Sidekick { .. } | Author::PeerSidekick { .. }) => self
+            Some(Author::Sidekick {
+                session_id: sidekick,
+                ..
+            }) => {
+                self.sessions
+                    .session(session_id)
+                    .is_some_and(|session| self.sidekick_workspace.holds(&session.workspace))
+                    && !self.sessions.stands_beneath(*sidekick, session_id)
+            }
+            Some(Author::PeerSidekick { .. }) => self
                 .sessions
                 .session(session_id)
                 .is_some_and(|session| self.sidekick_workspace.holds(&session.workspace)),

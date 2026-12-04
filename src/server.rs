@@ -5341,6 +5341,11 @@ async fn settle_session(
             SessionErrorCode::SidekickWorkspaceSession,
             refusal.to_string(),
         ),
+        Err(refusal @ SettleRefusal::SubagentSession) => session_error_response(
+            StatusCode::CONFLICT,
+            SessionErrorCode::SubagentSession,
+            refusal.to_string(),
+        ),
         Err(SettleRefusal::Storage) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

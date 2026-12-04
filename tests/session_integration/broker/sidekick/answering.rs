@@ -1010,10 +1010,11 @@ async fn asking_subagent(
 }
 
 /// A Subagent's Questionnaire is answered in the Subagent's own Session, as a
-/// Client answers it there — unless the Subagent works beneath a Sidekick, in
-/// the Sidekick Workspace, where no Sidekick acts.
+/// Client answers it there. One working beneath a Sidekick, in the Sidekick
+/// Workspace, is answered by that Sidekick alone: it stands beneath the
+/// Sidekick's own Session, and no other Sidekick acts there.
 #[tokio::test]
-async fn a_subagents_questionnaire_is_answered_in_its_own_session_unless_a_sidekick_spawned_it() {
+async fn a_subagents_questionnaire_is_answered_in_its_own_session_by_any_sidekick_it_is_beyond() {
     let state_dir = tempfile::tempdir().expect("create isolated state directory");
     let mut hosted = host_providers(state_dir.path(), "sidekick-answers-subagent", None).await;
     let descriptor = hosted.server.descriptor().clone();
@@ -1065,21 +1066,36 @@ async fn a_subagents_questionnaire_is_answered_in_its_own_session_unless_a_sidek
 
     let (beneath, mut beneath_provider, asked) =
         asking_subagent(&descriptor, &mut hosted.codex, &mut sidekick).await;
+    let (_other, mut other, _other_provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    let answering = json!({
+        "session_id": beneath,
+        "questionnaire_id": asked.id,
+        "answers": [{ "choices": ["staging"] }, {}],
+    });
     assert_eq!(
-        refused(
-            &mut sidekick,
-            "answer_questionnaire",
-            json!({
-                "session_id": beneath,
-                "questionnaire_id": asked.id,
-                "answers": [{ "choices": ["staging"] }, {}],
-            }),
-        )
-        .await,
+        refused(&mut other, "answer_questionnaire", answering.clone()).await,
         SIDEKICK_WORKSPACE_REFUSAL,
-        "a Subagent working in the Sidekick Workspace is one of its Sessions"
+        "a Subagent working in the Sidekick Workspace is one of its Sessions to any other \
+         Sidekick"
     );
     assert!(beneath_provider.try_next_questionnaire_delivery().is_none());
+    let (answered, delivered) = tokio::join!(
+        acted(&mut sidekick, "answer_questionnaire", answering),
+        async {
+            timeout(
+                PROGRESS_DEADLINE,
+                beneath_provider.next_questionnaire_submission(),
+            )
+            .await
+            .expect("the Answer reaches the Subagent's Provider")
+        },
+    );
+    assert_eq!(answered["answered"], json!(true));
+    assert_eq!(
+        delivered.0, asked.id,
+        "the Sidekick that spawned it answers its own Subagent, beneath its own Session"
+    );
 
     hosted.server.shutdown().await.expect("shut down server");
 }
