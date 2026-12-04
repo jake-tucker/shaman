@@ -59,7 +59,11 @@ pub(crate) struct Tree {
     pub(crate) l: SessionId,
     pub(crate) u: SessionId,
     pub(crate) n: SessionId,
+    /// A Subagent `P` spawned where it works, which the tree does not hold.
+    pub(crate) s: SessionId,
     pub(crate) snapshot: SubagentTreeSnapshot,
+    /// The Activity of `P`'s delegation to each Subagent it spawned, by that Subagent's Session.
+    delegations: Vec<(SessionId, shaman_protocol::ActivityId)>,
 }
 
 impl Tree {
@@ -78,11 +82,30 @@ impl Tree {
     pub(crate) fn l_ref(&self) -> SessionReference {
         SessionReference::new(Outlook::Local, self.l)
     }
+
+    /// The Activity of `P`'s delegation to `subagent`.
+    pub(crate) fn delegation(&self, subagent: SessionId) -> shaman_protocol::ActivityId {
+        self.delegations
+            .iter()
+            .find(|(session, _)| *session == subagent)
+            .map(|(_, activity)| *activity)
+            .expect("P delegated to it")
+    }
+
+    /// The key of `P`'s Transcript row for its delegation to `subagent`.
+    pub(crate) fn delegation_key(&self, subagent: SessionId) -> String {
+        shaman_client_model::transcript::UnitKey::Subagent {
+            row: self.delegation(subagent),
+            session_id: subagent,
+        }
+        .to_string()
+    }
 }
 
 pub(crate) fn tree() -> Tree {
     let p = fixtures::session();
-    let (r, c, l, u, n) = (
+    let (r, c, l, u, n, s) = (
+        SessionId::new(),
         SessionId::new(),
         SessionId::new(),
         SessionId::new(),
@@ -173,7 +196,12 @@ pub(crate) fn tree() -> Tree {
         l,
         u,
         n,
+        s,
         snapshot,
+        delegations: [r, l, u, s]
+            .into_iter()
+            .map(|session| (session, shaman_protocol::ActivityId::new()))
+            .collect(),
     }
 }
 
@@ -226,12 +254,64 @@ pub(crate) fn opened_on_p(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::
         let p_ref = p_ref.clone();
         move |window, _| window.open_session(p_ref)
     });
-    let mut p_snapshot = fixtures::snapshot(&tree.p, "Balance the books");
-    p_snapshot.session.status = SessionStatus::Active;
-    hand_attached(&mut rt, p_ref.clone(), p_snapshot);
+    hand_attached(&mut rt, p_ref.clone(), p_snapshot(tree));
     hand_tree(&mut rt, p_ref, tree);
     let _ = asked(&mut replies);
     (rt, replies)
+}
+
+/// `P`'s own Session, working, its Turn's delegations to `R`, `L` and `U` among its rows, each stamped with where its
+/// Subagent was spawned; and to `S`, a Subagent spawned where `P` works, whose row names no place.
+pub(crate) fn p_snapshot(tree: &Tree) -> SessionSnapshot {
+    let mut snapshot = fixtures::snapshot(&tree.p, "Balance the books");
+    snapshot.session.status = SessionStatus::Active;
+    let (turn, _) = fixtures::still_working(&mut snapshot);
+    for delegation in delegations(tree, turn) {
+        fixtures::act(&mut snapshot, delegation);
+    }
+    snapshot
+}
+
+/// The delegations `P`'s Turn `turn` made, in the order it made them: to `R`, `L`, `U` and `S`.
+fn delegations(tree: &Tree, turn: shaman_protocol::TurnId) -> Vec<shaman_protocol::Activity> {
+    let delegation =
+        |session_id, name, description, origin: Option<&str>, workspace: Option<PathBuf>| {
+            let mut activity = fixtures::subagent_activity(
+                turn,
+                session_id,
+                name,
+                description,
+                ActivityStatus::Active,
+                Some("claude-sonnet-4-6"),
+                true,
+            );
+            if let shaman_protocol::Activity::Subagent {
+                id,
+                origin: stamped_origin,
+                origin_fingerprint,
+                workspace_path,
+                ..
+            } = &mut activity
+            {
+                *id = tree.delegation(session_id);
+                *stamped_origin = origin.map(ToOwned::to_owned);
+                *origin_fingerprint = origin.map(|origin| format!("{origin}-fp"));
+                *workspace_path = workspace;
+            }
+            activity
+        };
+    vec![
+        delegation(
+            tree.r,
+            "Scout",
+            "Survey the ledger",
+            Some("studio"),
+            Some(PathBuf::from(LEDGER)),
+        ),
+        delegation(tree.l, "Builder", "Build the api", None, Some(api())),
+        delegation(tree.u, "Archivist", "Dust the attic", Some("attic"), None),
+        delegation(tree.s, "Helper", "Tidy up", None, None),
+    ]
 }
 
 /// `R`'s own Session, working on `studio`, spawned by `P` on this machine.
@@ -424,5 +504,70 @@ mod aside {
 
         press(&mut rt, &entry_key(&n));
         assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));
+    }
+}
+
+mod transcript {
+    use super::*;
+    use crate::testing::{element, said_by, text_of};
+    use crate::transcript::{line_key, text_key};
+
+    #[test]
+    fn a_delegation_names_where_its_subagent_was_spawned_where_that_differs() {
+        let tree = tree();
+        let (rt, _replies) = opened_on_p(&tree);
+        let said = |subagent| text_of(&rt, &text_key(&tree.delegation_key(subagent)));
+
+        assert_eq!(said(tree.r), "Scout · studio › ledger: Survey the ledger");
+        assert_eq!(said(tree.l), "Builder · api: Build the api");
+        assert_eq!(said(tree.u), "Archivist · attic: Dust the attic");
+        assert_eq!(
+            said(tree.s),
+            "Helper: Tidy up",
+            "spawned where P works, it names nowhere"
+        );
+        assert!(
+            said_by(&rt, &line_key(&tree.delegation_key(tree.r)))
+                .is_some_and(|line| line.contains("studio › ledger")),
+            "the place is said in the row's own words too"
+        );
+    }
+
+    #[test]
+    fn a_delegation_opens_its_subagent_where_this_client_reaches_it_and_not_where_it_does_not() {
+        let tree = tree();
+        let (mut rt, mut replies) = opened_on_p(&tree);
+
+        let role = |rt: &Runtime<Window>, subagent| {
+            element(rt, &line_key(&tree.delegation_key(subagent))).role
+        };
+        assert_eq!(role(&rt, tree.r), "button");
+        assert_ne!(
+            role(&rt, tree.u),
+            "button",
+            "a row on an unpaired server opens nothing"
+        );
+        press(&mut rt, &tree.delegation_key(tree.u));
+        assert_eq!(rt.state.model.open().route(), Some(&tree.p_ref()));
+
+        // The Pairing with studio ends: R's row, drawn already, is drawn again as one that opens nothing.
+        land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
+        settle(&mut rt);
+        assert_ne!(role(&rt, tree.r), "button");
+        land(
+            &mut rt,
+            server(ManagedEvent::Remotes(vec![fixtures::remote(
+                "studio",
+                "studio-fp",
+                RemoteStatus::Available,
+            )])),
+        );
+        settle(&mut rt);
+        assert_eq!(role(&rt, tree.r), "button");
+
+        press(&mut rt, &tree.delegation_key(tree.r));
+        assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+        assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
     }
 }

@@ -220,6 +220,7 @@ fn drawing_in(styles: &crate::theme::Styles) -> Drawing {
             shaman_protocol::Outlook::Local,
             shaman_protocol::SessionId::new(),
         ),
+        pairings: shaman_client_model::pairings::Pairings::default(),
     }
 }
 
