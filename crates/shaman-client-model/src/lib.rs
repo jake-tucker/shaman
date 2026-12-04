@@ -95,6 +95,7 @@ pub mod session;
 pub mod sidebar;
 pub mod status;
 pub mod subagent_picker;
+pub mod subagent_place;
 pub mod subagent_tree;
 pub mod submission;
 pub mod text_binding;

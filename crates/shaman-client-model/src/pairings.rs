@@ -90,6 +90,15 @@ impl Reach {
         }
     }
 
+    /// This Client's own name for the Remote the Session lives on, where it
+    /// holds a Pairing with it.
+    pub fn paired_remote(&self) -> Option<&str> {
+        match self {
+            Self::Paired(Outlook::Remote(ours)) => Some(ours),
+            Self::Paired(Outlook::Local) | Self::NotPaired { .. } => None,
+        }
+    }
+
     /// What a Client says, subdued, of a Session it cannot open, where it
     /// cannot.
     pub fn not_paired(&self) -> Option<String> {

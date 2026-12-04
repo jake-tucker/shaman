@@ -389,13 +389,12 @@ impl SubagentTreeReading {
     /// Where `entry` works: its Workspace, and its Remote where that is not
     /// the tree's heading Origin.
     pub fn location_of(&self, entry: &SubagentTreeEntry) -> EntryLocation {
-        let remote = entry
-            .origin
-            .as_deref()
-            .map(|named| match self.entry_reach(entry) {
-                Reach::Paired(Outlook::Remote(ours)) => ours,
-                Reach::Paired(Outlook::Local) | Reach::NotPaired { .. } => named.to_owned(),
-            });
+        let remote = entry.origin.as_deref().map(|named| {
+            self.entry_reach(entry)
+                .paired_remote()
+                .unwrap_or(named)
+                .to_owned()
+        });
         EntryLocation {
             remote,
             workspace_path: entry.workspace_path.clone(),
