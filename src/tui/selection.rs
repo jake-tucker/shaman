@@ -186,6 +186,8 @@ pub(super) enum SelectionSurface {
     IdentityModal,
     /// The Usage Metrics view, which covers the whole frame.
     Metrics,
+    /// `/update`, and the confirmation stacked over it.
+    Update,
 }
 
 /// A prose surface recorded by the draw, before selection highlighting.

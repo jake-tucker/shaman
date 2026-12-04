@@ -439,13 +439,16 @@ impl UpdateStanding {
 
     /// This machine's Server answered as `build`, `replaced` saying whether
     /// as another instance than last heard. Answering as another build than
-    /// before, Shaman was updated under this Client, which hands over; as the
-    /// same build anew, an apply watched was rolled back, and is let go of.
+    /// before while an apply is watched, Shaman was updated under this
+    /// Client, which hands over; as the same build anew, the apply was rolled
+    /// back, and is let go of. A Server of another build answering with no
+    /// apply watched is no update of this Client's to hand over to.
     pub fn hear_connected(&mut self, build: &str, replaced: bool) -> Option<UpdateHandoff> {
         let previous = self.local_build.replace(build.to_owned());
-        if previous
-            .as_deref()
-            .is_some_and(|previous| previous != build)
+        if self.apply.is_some()
+            && previous
+                .as_deref()
+                .is_some_and(|previous| previous != build)
         {
             let initiated = self.apply.as_ref().is_some_and(|apply| apply.initiated);
             if let Some(apply) = &mut self.apply {
@@ -531,4 +534,50 @@ pub fn working_sentence(count: usize) -> String {
             format!("{count} sessions on this machine have a working turn and will be interrupted.")
         }
     }
+}
+
+/// One item of a release's notes as a Client lists it: what changed, and the
+/// kind of change its section says, where it stands under one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseNoteItem {
+    /// `Added`, `Fixed`, or the section's own heading for any other kind.
+    pub tag: Option<String>,
+    pub text: String,
+}
+
+/// The items of a release's notes, read from their Markdown as `git-cliff`
+/// writes it: a `###` heading names the kind of change for the bullets under
+/// it, a heading of features reading as `Added` and one of fixes as `Fixed`;
+/// a line of prose stands as an item of its own, under no kind.
+pub fn release_note_items(markdown: &str) -> Vec<ReleaseNoteItem> {
+    let mut tag: Option<String> = None;
+    let mut items = Vec::new();
+    for line in markdown.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix('#') {
+            let heading = heading.trim_start_matches('#').trim();
+            let lowered = heading.to_lowercase();
+            tag = Some(if lowered.contains("feat") || lowered.contains("add") {
+                "Added".to_owned()
+            } else if lowered.contains("fix") || lowered.contains("bug") {
+                "Fixed".to_owned()
+            } else {
+                heading.to_owned()
+            });
+            continue;
+        }
+        match line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            Some(bullet) => items.push(ReleaseNoteItem {
+                tag: tag.clone(),
+                text: bullet.trim().to_owned(),
+            }),
+            None => items.push(ReleaseNoteItem {
+                tag: None,
+                text: line.to_owned(),
+            }),
+        }
+    }
+    items
 }

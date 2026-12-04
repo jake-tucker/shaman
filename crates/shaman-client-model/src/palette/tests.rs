@@ -53,7 +53,10 @@ fn empty_query_lists_all_five_groups_in_order_excluding_palette_itself_and_tui_c
         })
         .collect();
     let expected: Vec<SemanticCommandId> = listed_commands()
-        .filter(|cmd| cmd.id != SemanticCommandId::CommandPaletteOpen)
+        .filter(|cmd| {
+            cmd.id != SemanticCommandId::CommandPaletteOpen
+                && cmd.offered_to(shaman_protocol::ClientKind::Desktop)
+        })
         .map(|cmd| cmd.id)
         .collect();
     assert_eq!(ids, expected);

@@ -3440,7 +3440,9 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         // through whichever way the Outlook is turned.
         reach: SemanticReach::Client,
         description: "Review and install Shaman updates",
-        only: None,
+        // The desktop app presents updates its own way, and offers these
+        // once it carries them out (#1002).
+        only: Some(ClientKind::Tui),
         listed: Some(ListedCommand::in_group(CommandGroup::App).opens_picker()),
         slash: Some(SlashCommand {
             name: "update",
@@ -3455,7 +3457,7 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         title: "Check for updates",
         reach: SemanticReach::Client,
         description: "Ask GitHub Releases for a newer Shaman now",
-        only: None,
+        only: Some(ClientKind::Tui),
         listed: Some(ListedCommand::in_group(CommandGroup::App)),
         slash: None,
         terminal: None,

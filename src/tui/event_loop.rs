@@ -91,7 +91,13 @@ type TuiRuntime = Runtime<TuiClient>;
 type TuiAsk = Ask<TuiClient>;
 type TuiEvent = Event<TuiClient>;
 
-pub async fn run(client: ManagedClient) -> Result<()> {
+/// Runs the TUI over `client` until its reader leaves, or until Shaman was
+/// updated under it, which it ends with an [`UpdatedHandoff`] for its caller
+/// to act on. `updates_dir` is where this machine's updater keeps an apply
+/// helper's journal, which the TUI follows an apply through.
+///
+/// [`UpdatedHandoff`]: crate::tui::UpdatedHandoff
+pub async fn run(client: ManagedClient, updates_dir: Option<PathBuf>) -> Result<()> {
     let workspace =
         std::env::current_dir().map_err(|error| anyhow!("read current workspace: {error}"))?;
     let mut session = TerminalSession::enter()?;
@@ -116,6 +122,7 @@ pub async fn run(client: ManagedClient) -> Result<()> {
         workspace,
         terminal_facts,
         input,
+        updates_dir,
     )
     .await
 }
@@ -166,6 +173,7 @@ async fn run_loop(
     workspace: PathBuf,
     terminal_facts: TerminalFacts,
     mut input: TerminalEvents,
+    updates_dir: Option<PathBuf>,
 ) -> Result<()> {
     let config_root = client.config_dir().map(PathBuf::from);
     let application = Application::new(workspace, terminal_facts);
@@ -173,12 +181,17 @@ async fn run_loop(
         Some(config_root) => application.with_config_root(config_root),
         None => application,
     };
-    let mut run = RunLoop::new(application, client);
+    let mut run = RunLoop::with_own(
+        application,
+        client,
+        TuiClient::new().with_updates_dir(updates_dir),
+    );
     let mut clipboard = clipboard_thread::ClipboardThread::new(native_clipboard);
     let mut delivery = ClipboardDelivery::default();
     loop {
         run.sync_move_follow();
         run.sync_title_proposal();
+        run.sync_update();
         // Before the frame, so a line the wall clock has moved past while no
         // wakeup came — as across a suspend — is drawn by this frame.
         run.redraw_passed_composer_top_change();
@@ -297,13 +310,20 @@ fn draw_frame<B: Backend + std::io::Write>(
 }
 
 impl RunLoop {
+    #[cfg(test)]
     fn new(application: Application, client: ManagedClient) -> Self {
+        Self::with_own(application, client, TuiClient::new())
+    }
+
+    /// The run loop over `client`, carrying out the TUI's own requests with
+    /// `own`.
+    fn with_own(application: Application, client: ManagedClient, own: TuiClient) -> Self {
         let whereabouts = whereabouts_of(&application);
         Self {
             application,
             runtime: Runtime::new(
                 client,
-                TuiClient::new(),
+                own,
                 whereabouts,
                 RuntimeTimings {
                     reconnect_grace: RECONNECT_GRACE_PERIOD,
@@ -879,6 +899,22 @@ impl RunLoop {
     fn sync_title_proposal(&mut self) {
         let awaited = self.application.awaited_title_proposal();
         let _ = self.carry_out(vec![Ask::Own(TuiRequest::KeepTitleProposal(awaited))]);
+    }
+
+    /// Carries out what the software update asked of this machine's Server's
+    /// updater since the last iteration, each once: whatever event, key or
+    /// answer asked it, and a rollback's Notice claimed once the last frame
+    /// could show it. Called once per loop iteration, so none is left unasked.
+    fn sync_update(&mut self) {
+        let asks: Vec<_> = self
+            .application
+            .take_update_asks()
+            .into_iter()
+            .map(|ask| Ask::Own(TuiRequest::Update(ask)))
+            .collect();
+        if !asks.is_empty() {
+            let _ = self.carry_out(asks);
+        }
     }
 
     /// Asks for a frame where the moment the line above the composer was
@@ -1521,7 +1557,8 @@ impl RunLoop {
             }
             TuiAnswer::Renamed(answer)
             | TuiAnswer::Providers(answer)
-            | TuiAnswer::Identity(answer) => {
+            | TuiAnswer::Identity(answer)
+            | TuiAnswer::Update(answer) => {
                 self.needs_redraw = true;
                 self.apply(answer, asks)
             }

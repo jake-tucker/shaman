@@ -64,6 +64,7 @@ mod text_layout;
 mod theme_picker;
 mod transcript;
 mod unreachable_reason;
+mod update;
 mod usage;
 mod workspace_picker;
 mod worktree_picker;
@@ -101,3 +102,4 @@ pub use state::{
     ScrollDirection, SettingRequest, TerminalEventTaken, TuiState, WorkspaceListRequest,
     WorkspaceResolutionSurface,
 };
+pub use update::{UPDATED, UpdateAnswer, UpdateAsk, UpdatedHandoff};

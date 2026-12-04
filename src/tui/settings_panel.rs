@@ -69,7 +69,7 @@ use crate::protocol::{
     RegistryCatalog, SettingMutation,
     settings::{
         AcpProviderSetting, NumericSettingChoice, SCHEMA, SettingChoiceSurface, SettingDescriptor,
-        SettingGroup, TextListSettingChoice, provider_enablement, provider_settings,
+        SettingGroup, TextListSettingChoice, keys, provider_enablement, provider_settings,
     },
 };
 
@@ -165,9 +165,33 @@ impl SettingsTab {
 
 /// Where the panel is and what it last heard, which is all the state an edit
 /// needs: the values themselves live in the snapshot.
+/// What the row heading General is called.
+const SOFTWARE_UPDATE: &str = "Software update";
+
+/// What the row heading General says of how the software update stands, as
+/// last heard.
+#[derive(Clone, Debug)]
+pub(super) struct SoftwareUpdateRow {
+    /// Its value column.
+    pub(super) status: String,
+    /// What the Details pane says of it.
+    pub(super) details: String,
+}
+
+impl Default for SoftwareUpdateRow {
+    fn default() -> Self {
+        Self {
+            status: "not checked yet".to_owned(),
+            details: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SettingsPanel {
     open: bool,
+    /// How the software update stands, for the row heading General.
+    software_update: SoftwareUpdateRow,
     /// The tab the panel is showing.
     tab: SettingsTab,
     /// Where the reader stands on each tab, kept apart so hopping to the
@@ -453,6 +477,10 @@ pub(super) enum RowOpened {
     /// under `request`: an update reads it first to learn whether what it
     /// installs is quarantined.
     ReadRegistry(ProviderRequest),
+    /// Open `/update`, from the row heading General.
+    SoftwareUpdate,
+    /// Cycle the focused Setting's value, as Space does.
+    Cycle,
     /// Ask the Server to act on a Provider under `request`.
     Act {
         request: ProviderRequest,
@@ -953,6 +981,9 @@ enum PanelEntry {
     Heading(&'static str),
     /// A way to add or update Providers, at the foot of the tab.
     Action(ProvidersAction),
+    /// How this machine's software update stands, at the head of General,
+    /// leading into `/update`.
+    SoftwareUpdate,
 }
 
 impl PanelEntry {
@@ -980,7 +1011,7 @@ impl PanelEntry {
             Self::Provider(provider) if !provider.own_items().is_empty() => {
                 RowOpens::ProviderSettings
             }
-            Self::Action(_) => RowOpens::Act,
+            Self::Action(_) | Self::SoftwareUpdate => RowOpens::Act,
             Self::Setting(_) if self.choice_surface().is_some() => RowOpens::Choice,
             Self::Provider(_) | Self::Setting(_) | Self::Heading(_) => RowOpens::Nothing,
         }
@@ -991,7 +1022,7 @@ impl PanelEntry {
         match self {
             Self::Provider(provider) => Some(Anchor::Provider(provider.id().clone())),
             Self::Action(action) => Some(Anchor::Action(*action)),
-            Self::Setting(_) | Self::Heading(_) => None,
+            Self::Setting(_) | Self::Heading(_) | Self::SoftwareUpdate => None,
         }
     }
 
@@ -1001,7 +1032,7 @@ impl PanelEntry {
         match self {
             Self::Setting(descriptor) => Some(descriptor.key.to_owned()),
             Self::Provider(provider) => Some(provider.enablement_key()),
-            Self::Heading(_) | Self::Action(_) => None,
+            Self::Heading(_) | Self::Action(_) | Self::SoftwareUpdate => None,
         }
     }
 }
@@ -1017,9 +1048,12 @@ impl SettingsPanel {
     /// Opens the panel fresh every time: the first tab, its top row, and no
     /// complaint carried over from the last time the reader was here.
     pub(super) fn open(&mut self) {
+        // How the software update stands is heard while the panel is closed,
+        // and outlasts it.
         *self = Self {
             open: true,
             provider_place: ProviderPlace::fresh(),
+            software_update: std::mem::take(&mut self.software_update),
             ..Self::default()
         };
         for place in &self.places {
@@ -1028,7 +1062,10 @@ impl SettingsPanel {
     }
 
     pub(super) fn close(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            software_update: std::mem::take(&mut self.software_update),
+            ..Self::default()
+        };
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -1039,6 +1076,23 @@ impl SettingsPanel {
     /// Server's inventory and answer the keys that add Providers.
     pub(super) fn lists_providers(&self) -> bool {
         self.open && self.tab == SettingsTab::Providers
+    }
+
+    /// Whether the keys stand on the row heading General, which answers `c`
+    /// by checking for an update.
+    pub(super) fn software_update_focused(&self, inventory: &InventoryHold) -> bool {
+        self.open
+            && self.tab == SettingsTab::General
+            && self.keys() == PanelKeys::Rows
+            && matches!(
+                self.selected(inventory),
+                Some(Selected::Row(PanelEntry::SoftwareUpdate))
+            )
+    }
+
+    /// Takes how the software update stands, for the row heading General.
+    pub(super) fn hear_software_update(&mut self, row: SoftwareUpdateRow) {
+        self.software_update = row;
     }
 
     /// Says what an act on a Provider came to, as an edit's failure is said.
@@ -1636,6 +1690,14 @@ impl SettingsPanel {
                 },
                 None,
             ),
+            Selected::Row(PanelEntry::SoftwareUpdate) => (
+                FocusSubject::Described {
+                    title: SOFTWARE_UPDATE.to_owned(),
+                    key: None,
+                    description: Cow::Owned(self.software_update.details.clone()),
+                },
+                None,
+            ),
             Selected::Row(PanelEntry::Action(action)) => (
                 FocusSubject::Described {
                     title: action.label().to_owned(),
@@ -1808,6 +1870,12 @@ impl SettingsPanel {
                 RowValue::Heading,
                 RowAvailability::Quiet,
             ),
+            PanelEntry::SoftwareUpdate => (
+                SOFTWARE_UPDATE.to_owned(),
+                None,
+                RowValue::Choice(Cow::Owned(self.software_update.status.clone())),
+                RowAvailability::Quiet,
+            ),
             PanelEntry::Action(action) => (
                 action.label().to_owned(),
                 None,
@@ -1911,7 +1979,14 @@ impl SettingsPanel {
         // reader is reading.
         match self.selected(inventory)? {
             Selected::Row(entry) => match entry.opens() {
-                RowOpens::Nothing => None,
+                // `updates.mode` is cycled by Enter as by Space, standing
+                // beneath the row that leads into `/update`.
+                RowOpens::Nothing => match entry {
+                    PanelEntry::Setting(descriptor) if descriptor.key == keys::UPDATES_MODE => {
+                        Some(RowOpened::Cycle)
+                    }
+                    _ => None,
+                },
                 RowOpens::Choice => {
                     self.forget_said();
                     entry.choice_surface().map(RowOpened::Choice)
@@ -1927,6 +2002,7 @@ impl SettingsPanel {
                         self.forget_said();
                         Some(RowOpened::Providers(action))
                     }
+                    PanelEntry::SoftwareUpdate => Some(RowOpened::SoftwareUpdate),
                     _ => None,
                 },
             },
@@ -2070,7 +2146,9 @@ impl SettingsPanel {
                 provider.id(),
                 next_acp_permissions(settings.acp_permissions(provider.id())),
             )),
-            Selected::Row(PanelEntry::Heading(_) | PanelEntry::Action(_))
+            Selected::Row(
+                PanelEntry::Heading(_) | PanelEntry::Action(_) | PanelEntry::SoftwareUpdate,
+            )
             | Selected::Own(_, OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck) => None,
         }
     }
@@ -2106,7 +2184,9 @@ impl SettingsPanel {
             Selected::Own(provider, OwnItem::AcpPermissions) => {
                 Some(acp_permissions_reset(provider.id()))
             }
-            Selected::Row(PanelEntry::Heading(_) | PanelEntry::Action(_))
+            Selected::Row(
+                PanelEntry::Heading(_) | PanelEntry::Action(_) | PanelEntry::SoftwareUpdate,
+            )
             | Selected::Own(_, OwnItem::Act(_) | OwnItem::Edit | OwnItem::Recheck) => None,
         }
     }
@@ -2124,13 +2204,22 @@ impl SettingsPanel {
             | SettingsTab::Transcript
             | SettingsTab::SourceControl
             | SettingsTab::Orchestration
-            | SettingsTab::Experimental => SCHEMA
-                .iter()
-                .filter(|descriptor| {
+            | SettingsTab::Experimental => {
+                let offered = SCHEMA.iter().filter(|descriptor| {
                     descriptor.group == tab.group() && descriptor.scope.offered_to(ClientKind::Tui)
-                })
-                .map(PanelEntry::Setting)
-                .collect(),
+                });
+                if tab != SettingsTab::General {
+                    return offered.map(PanelEntry::Setting).collect();
+                }
+                // General is headed by how the software update stands, with
+                // `updates.mode` directly beneath it and the rest after.
+                let (updates, rest): (Vec<_>, Vec<_>) =
+                    offered.partition(|descriptor| descriptor.key == keys::UPDATES_MODE);
+                std::iter::once(PanelEntry::SoftwareUpdate)
+                    .chain(updates.into_iter().map(PanelEntry::Setting))
+                    .chain(rest.into_iter().map(PanelEntry::Setting))
+                    .collect()
+            }
             SettingsTab::Providers => {
                 let listed = listed_providers(inventory);
                 let headed = listed
@@ -2697,9 +2786,11 @@ mod tests {
     fn only_a_provider_is_stepped_into() {
         let mut panel = SettingsPanel::default();
         panel.open();
-        let before = editing(&panel);
+        // General opens on the row heading it with the software update, which
+        // stands for no Setting.
+        let before = panel.selected_key(&EMPTY);
         panel.leave_provider();
-        assert_eq!(editing(&panel), before);
+        assert_eq!(panel.selected_key(&EMPTY), before);
         for _ in SCHEMA
             .iter()
             .filter(|descriptor| descriptor.group == SettingGroup::General)

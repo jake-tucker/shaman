@@ -370,6 +370,14 @@ fn a_server_answering_as_another_build_hands_over_and_as_the_same_ends_the_watch
         Some(UpdateHandoff { initiated: false })
     );
 
+    let mut unwatched = UpdateStanding::default();
+    unwatched.hear_connected("v1", false);
+    assert_eq!(
+        unwatched.hear_connected("v2", true),
+        None,
+        "another build with no apply watched is none of this Client's update"
+    );
+
     let mut rolled_back = UpdateStanding::default();
     rolled_back.hear_connected("v1", false);
     rolled_back.hear(snapshot(UpdateState::Applying {
@@ -434,4 +442,25 @@ fn local_work_is_read_afresh_after_a_reconnect() {
     );
     standing.hear_connected("v1", false);
     assert_eq!(standing.local_work(), &LocalWork::Unread);
+}
+
+#[test]
+fn release_notes_read_as_tagged_items() {
+    let items = release_note_items(
+        "### Features\n\n- Automated updates\n- Usage metrics\n\n### Bug Fixes\n* Keep the aside steady\n\n### Performance\n- Faster\nA closing line.",
+    );
+    let tagged: Vec<(Option<&str>, &str)> = items
+        .iter()
+        .map(|item| (item.tag.as_deref(), item.text.as_str()))
+        .collect();
+    assert_eq!(
+        tagged,
+        [
+            (Some("Added"), "Automated updates"),
+            (Some("Added"), "Usage metrics"),
+            (Some("Fixed"), "Keep the aside steady"),
+            (Some("Performance"), "Faster"),
+            (None, "A closing line."),
+        ]
+    );
 }

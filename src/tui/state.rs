@@ -533,7 +533,7 @@ pub struct TuiState {
     /// What the Landing has to say about the configuration problems startup
     /// found. It is a Notice, not state the run depends on: the reader's next
     /// interaction takes it away for good.
-    application_notice: ApplicationNotice,
+    pub(super) application_notice: ApplicationNotice,
     /// The lapses of a Relay's Login this Client has heard the Server ask a
     /// Notice of, by the Relay and the lapse, so each is claimed once however
     /// often it is pushed before the Server has given it.
@@ -681,6 +681,9 @@ pub struct TuiState {
     pub(super) offers: crate::protocol::PairBackOffers,
     pub(super) relay_overlay: RelayOverlay,
     pub(super) context_overlay: ContextOverlay,
+    /// `/update`, the confirmation over it, and what they ask of this
+    /// machine's Server's updater.
+    pub(super) update: super::update::UpdateSurface,
     /// The Usage Metrics view, drawn over the whole frame while it is open.
     pub(super) metrics_view: MetricsView,
     /// Onboarding, open over whatever is on screen while the reader takes it.
@@ -815,6 +818,7 @@ impl TuiState {
             offers: crate::protocol::PairBackOffers::default(),
             relay_overlay: RelayOverlay::default(),
             context_overlay: ContextOverlay::default(),
+            update: super::update::UpdateSurface::default(),
             metrics_view: MetricsView::default(),
             onboarding: Onboarding::default(),
             local_onboarded: None,
@@ -2291,7 +2295,9 @@ impl TuiState {
     /// Whether the whole-frame modal stands. Only this machine's own Server
     /// going away raises it; a Remote that stops answering is scoped to itself.
     pub(super) fn reconnect_overlay_visible(&self) -> bool {
-        self.model.connection().local_loss_presented()
+        // An apply stops this machine's Server on purpose, and its own
+        // overlay says what is happening instead.
+        self.model.connection().local_loss_presented() && self.model.update().apply().is_none()
     }
 
     /// Applies an event of the catalog the Outlook is turned toward, or of
@@ -2426,8 +2432,9 @@ impl TuiState {
             // The model reaches Sessions another Server names on this one
             // by it, and the Aside follows the model's Pairings.
             ManagedEvent::OwnFingerprint(_) => {}
-            // How the updater stands is not yet surfaced in the TUI.
-            ManagedEvent::UpdateStatus(_) => {}
+            // The model took how the updater stands; what `/update` wants of
+            // it, and an apply it began, are asked for here.
+            ManagedEvent::UpdateStatus(_) => self.after_update_standing(),
             // What a shutdown stops of an opening is the model's.
             ManagedEvent::ServerShutdown(_) => {}
             // A creation says an id and nothing a row is drawn from, so there
@@ -3431,6 +3438,8 @@ impl TuiState {
             Some(SelectionSurface::Metrics)
         } else if self.identity_modal.is_open() {
             Some(SelectionSurface::IdentityModal)
+        } else if self.update.is_open() {
+            Some(SelectionSurface::Update)
         } else if self.rename_dialog.is_open() {
             Some(SelectionSurface::RenameDialog)
         } else if self.icon_picker.is_open() {
@@ -3513,6 +3522,7 @@ impl TuiState {
     pub(super) fn overlay_owns_input(&self) -> bool {
         self.metrics_view.is_open()
             || self.identity_modal.is_open()
+            || self.update.is_open()
             || self.rename_dialog.is_open()
             || self.icon_picker.is_open()
             || self.theme_picker.is_open()
@@ -4219,6 +4229,8 @@ pub enum ApplicationEvent {
         lapse: uuid::Uuid,
         claimed: bool,
     },
+    /// What one of the TUI's asks of this machine's Server's updater came to.
+    Update(super::update::UpdateAnswer),
     /// The Server answered this Client's claim of the Notice of the offer `id`:
     /// `claimed` where it gave this Client that Notice, which it then raises.
     OfferNoticeClaimed {
@@ -5304,6 +5316,10 @@ impl Application {
     fn handle_event_inner(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
         match event {
             ApplicationEvent::Command(command) => self.handle_command(command),
+            ApplicationEvent::Update(answer) => {
+                self.hear_update_answer(answer);
+                Ok(ApplicationTransition::Continue)
+            }
             ApplicationEvent::SpinnerTick => {
                 self.advance_spinner();
                 Ok(ApplicationTransition::Continue)
@@ -7357,6 +7373,15 @@ impl Application {
     /// order they were drawn: the Sidebar owns the columns it drew, and a
     /// click it does not claim reaches the composer or Transcript beside it.
     fn handle_click(&mut self, position: Position) -> Result<ApplicationTransition> {
+        // `/update` stands over everything but the Usage Metrics view: a press
+        // on one of its actions, or on a button of the confirmation, runs
+        // what its key does, and one anywhere else inside it moves nothing.
+        if self.state.update.is_open() && !self.state.metrics_view.is_open() {
+            return match self.state.update.targets.at(position) {
+                Some(command) => self.invoke_semantic(command),
+                None => Ok(ApplicationTransition::Continue),
+            };
+        }
         if let Some(pressed) = self.press_pointer_list(position) {
             return pressed;
         }
@@ -9588,6 +9613,19 @@ impl Application {
     fn handle_managed_event(&mut self, event: ManagedEvent) -> Result<ApplicationTransition> {
         match event {
             ManagedEvent::Fatal(error) => Err(anyhow!(error)),
+            // The `shaman` on disk is the Server's new build: Shaman was
+            // updated under this Client, which hands over to it.
+            ManagedEvent::AnotherRelease(
+                shaman_client_model::another_release::AnotherRelease::Updated,
+            ) => Err(super::update::UpdatedHandoff {
+                initiated: self
+                    .state
+                    .model
+                    .update()
+                    .apply()
+                    .is_some_and(|apply| apply.initiated),
+            }
+            .into()),
             ManagedEvent::AnotherRelease(release) => Err(anyhow!(release.in_a_terminal())),
             event @ ManagedEvent::ServerShutdown(_) => {
                 self.state.apply(event);
@@ -9599,7 +9637,17 @@ impl Application {
                     && !self.state.initial_context_resolved
                     && *self.state.model.outlook() == Outlook::Local;
                 let had_session = self.state.model.open().projection().is_some();
+                let connected = matches!(&event, ManagedEvent::Connected(_));
                 let applied = self.state.apply(event);
+                // Answering as another build, the Server was updated under
+                // this Client, which hands over to the new one; answering at
+                // all, how its updater stands is read afresh.
+                if let Some(handoff) = applied.update_handoff.clone() {
+                    return Err(super::update::UpdatedHandoff::from(handoff).into());
+                }
+                if connected {
+                    self.update_server_answered();
+                }
                 // What a Server answering asks again of what its loss cut
                 // off goes beside whatever this event's own transition is,
                 // for the Client to take after it.
@@ -10385,6 +10433,9 @@ impl Application {
         ) {
             return Ok(ApplicationTransition::Continue);
         }
+        if let Some(transition) = self.invoke_update_command(command) {
+            return Ok(transition);
+        }
         // What the model says acts on a Session is the model's to carry out.
         if SemanticSessionCommand::acts_on_session(command) {
             return Ok(self.take_session_command(invocation));
@@ -10394,6 +10445,24 @@ impl Application {
             // change: a thumbnail's click target reaches it, and it does
             // nothing yet.
             SemanticCommandId::AttachmentOpen => Ok(ApplicationTransition::Continue),
+            // Carried out above, by `/update`'s own surface.
+            SemanticCommandId::UpdateOpen
+            | SemanticCommandId::UpdateCheck
+            | SemanticCommandId::UpdateClose
+            | SemanticCommandId::UpdateActionPrevious
+            | SemanticCommandId::UpdateActionNext
+            | SemanticCommandId::UpdateActionRun
+            | SemanticCommandId::UpdateNotesScrollUp
+            | SemanticCommandId::UpdateNotesScrollDown
+            | SemanticCommandId::UpdateNotesPageUp
+            | SemanticCommandId::UpdateNotesPageDown
+            | SemanticCommandId::UpdateSnooze
+            | SemanticCommandId::UpdateStage
+            | SemanticCommandId::UpdateApplyConfirm
+            | SemanticCommandId::UpdateApply
+            | SemanticCommandId::UpdateApplyCancel
+            | SemanticCommandId::UpdateCopyCommand
+            | SemanticCommandId::UpdateCopyReleaseUrl => Ok(ApplicationTransition::Continue),
             SemanticCommandId::HyperlinkOpen => {
                 let SemanticSubject::Hyperlink(target) = invocation.subject else {
                     return Ok(ApplicationTransition::Continue);
@@ -12087,6 +12156,21 @@ impl Application {
                     Some(RowOpened::Providers(action)) => {
                         return self.take_providers_action(action);
                     }
+                    Some(RowOpened::SoftwareUpdate) => {
+                        return self
+                            .invoke_update_command(SemanticCommandId::UpdateOpen)
+                            .unwrap_or(ApplicationTransition::Continue);
+                    }
+                    Some(RowOpened::Cycle) => {
+                        return self
+                            .state
+                            .settings_panel
+                            .cycle(self.state.model.settings(), &self.state.provider_inventory)
+                            .map_or(
+                                ApplicationTransition::Continue,
+                                ApplicationTransition::mutate_setting,
+                            );
+                    }
                     Some(opened @ (RowOpened::Act { .. } | RowOpened::ReadRegistry(_))) => {
                         return self.carry_out_provider_act(opened);
                     }
@@ -13232,6 +13316,11 @@ impl Application {
     /// Translates a terminal event through the active input mode. `None` means
     /// the event changes nothing, so callers can skip redrawing.
     pub fn command_for_terminal_input(&self, event: InputEvent) -> Option<CommandId> {
+        // While an apply is watched its overlay covers the whole frame, and
+        // only leaving reaches past it.
+        if self.state.model.update().apply().is_some() {
+            return super::keymap::command_for_applying_overlay_event(event);
+        }
         self.refresh_text_selection();
         if self.state.has_text_selection() {
             match &event {
@@ -13327,6 +13416,12 @@ impl Application {
                     );
                 }
                 SelectionSurface::Context => return command_for_context_overlay_event(event),
+                SelectionSurface::Update => {
+                    return super::keymap::command_for_update_event(
+                        event,
+                        self.state.update.confirming(),
+                    );
+                }
                 SelectionSurface::Metrics => {
                     let view = &self.state.metrics_view;
                     let keys = MetricsKeys {
@@ -13358,6 +13453,9 @@ impl Application {
                         event,
                         self.state.settings_panel.keys(),
                         self.state.settings_panel.lists_providers(),
+                        self.state
+                            .settings_panel
+                            .software_update_focused(&self.state.provider_inventory),
                     );
                 }
                 SelectionSurface::RegistryBrowser => {
@@ -13760,9 +13858,12 @@ impl Application {
     /// ticks only while animation can be drawn and animation costs an idle
     /// TUI no wakeups.
     pub fn wants_spinner(&self) -> bool {
-        // A Provider's Availability being read is live work like any other, and
-        // the row showing it animates only while the tick is armed.
-        self.state
+        // The updater checking, downloading or applying moves the footer's
+        // indicator and the overlay an apply is watched through.
+        self.state.model.update().animates()
+            // A Provider's Availability being read is live work like any other, and
+            // the row showing it animates only while the tick is armed.
+            || self.state
             .settings_panel
             .is_reading(self.state.model.settings(), &self.state.provider_inventory)
             // So is an install from the ACP Registry, wearing a Spinner of its

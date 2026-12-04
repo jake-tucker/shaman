@@ -22,7 +22,12 @@ impl<'a> CompletionDetails<'a> {
     /// The pane detailing `row`, `width` columns wide. Only a slash command
     /// or a Skill that can be chosen is detailed: the keys never stand on
     /// any other row.
-    pub(super) fn of(row: CompletionRow<'a>, width: u16, theme: &Theme) -> Option<Self> {
+    pub(super) fn of(
+        row: CompletionRow<'a>,
+        width: u16,
+        update: Option<&'a str>,
+        theme: &Theme,
+    ) -> Option<Self> {
         let heading = theme.text.primary.add_modifier(Modifier::BOLD);
         let mut pane = DrawnPane::default();
         let description = match row {
@@ -49,7 +54,16 @@ impl<'a> CompletionDetails<'a> {
                         theme.text.subdued,
                     );
                 }
-                command.description
+                // `/update` says what the updater stands at, where it has
+                // anything to say.
+                match update {
+                    Some(update)
+                        if command.id == super::commands::SemanticCommandId::UpdateOpen =>
+                    {
+                        update
+                    }
+                    _ => command.description,
+                }
             }
             CompletionRow::Skill(skill) => {
                 pane.line(&format!("${}", skill.name), width, heading);

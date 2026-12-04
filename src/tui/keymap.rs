@@ -284,6 +284,60 @@ pub(super) fn command_for_context_overlay_event(event: InputEvent) -> Option<Com
     Some(CommandId::InvokeSemantic(command))
 }
 
+/// `/update` owns the keys while it is open: the arrows walk its actions,
+/// Enter runs the focused one, the page keys scroll the release notes, `s`
+/// snoozes and `c` checks, and Esc closes it. Its confirmation, stacked over
+/// it, takes Enter to apply and Esc to cancel, and nothing else.
+pub(super) fn command_for_update_event(event: InputEvent, confirming: bool) -> Option<CommandId> {
+    let InputEvent::Key(key) = event else {
+        return None;
+    };
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    let command = if confirming {
+        match (key.code, key.modifiers) {
+            (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::UpdateApply,
+            (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::UpdateApplyCancel,
+            _ => return None,
+        }
+    } else {
+        match (key.code, key.modifiers) {
+            (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
+                SemanticCommandId::UpdateActionPrevious
+            }
+            (KeyCode::Down, KeyModifiers::NONE) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                SemanticCommandId::UpdateActionNext
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => SemanticCommandId::UpdateActionRun,
+            (KeyCode::PageUp, KeyModifiers::NONE) => SemanticCommandId::UpdateNotesPageUp,
+            (KeyCode::PageDown, KeyModifiers::NONE) => SemanticCommandId::UpdateNotesPageDown,
+            (KeyCode::Char('s'), KeyModifiers::NONE) => SemanticCommandId::UpdateSnooze,
+            (KeyCode::Char('c'), KeyModifiers::NONE) => SemanticCommandId::UpdateCheck,
+            (KeyCode::Esc, KeyModifiers::NONE) => SemanticCommandId::UpdateClose,
+            _ => return None,
+        }
+    };
+    Some(CommandId::InvokeSemantic(command))
+}
+
+/// The overlay an apply is watched through covers the whole frame and takes
+/// no key, save Ctrl+C, which leaves.
+pub(super) fn command_for_applying_overlay_event(event: InputEvent) -> Option<CommandId> {
+    match event {
+        InputEvent::Key(key)
+            if key.kind == KeyEventKind::Press
+                && key.code == KeyCode::Char('c')
+                && key.modifiers == KeyModifiers::CONTROL =>
+        {
+            Some(CommandId::InvokeSemantic(
+                SemanticCommandId::ApplicationExit,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// What the Usage Metrics view's keys act on, beside the key itself.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MetricsKeys {
@@ -1416,6 +1470,7 @@ pub(super) fn command_for_settings_panel_event(
     event: InputEvent,
     keys: PanelKeys,
     lists_providers: bool,
+    software_update_focused: bool,
 ) -> Option<CommandId> {
     if let InputEvent::Mouse(mouse) = &event {
         return matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)).then_some(
@@ -1461,6 +1516,10 @@ pub(super) fn command_for_settings_panel_event(
         }
         (KeyCode::Char('r'), KeyModifiers::NONE) if lists_providers && !within => {
             SemanticCommandId::SettingsProvidersRecheck
+        }
+        // The row heading General checks for an update, as `/update` does.
+        (KeyCode::Char('c'), KeyModifiers::NONE) if software_update_focused => {
+            SemanticCommandId::UpdateCheck
         }
         _ => return None,
     };
@@ -2042,6 +2101,7 @@ mod tests {
             InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)),
             keys,
             true,
+            false,
         )
     }
 

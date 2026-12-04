@@ -165,6 +165,8 @@ impl ResponsiveDetail {
     }
 }
 
+mod update;
+
 pub(super) fn render_with_slots(
     frame: &mut Frame<'_>,
     state: &TuiState,
@@ -501,6 +503,11 @@ pub(super) fn render_with_slots(
     if state.relay_overlay.is_open() && !state.reconnect_overlay_visible() {
         render_relay_overlay(frame, state, main, theme);
     }
+    // `/update` may be opened from the settings panel, and stands over it as
+    // over everything else the reader opened.
+    if state.update.is_open() && !state.reconnect_overlay_visible() {
+        update::render_inspector(frame, state, main, theme);
+    }
     // Drawn last among the overlays, so it stands over every one of them —
     // matching how [`TuiState::top_selection_overlay`] and `handle_click`
     // already answer for it first.
@@ -542,6 +549,8 @@ pub(super) fn render_with_slots(
         && !state.icon_picker.is_open()
         && !state.rename_dialog.is_open()
         && !state.identity_modal.is_open()
+        && !state.update.is_open()
+        && state.model.update().apply().is_none()
         && state.composer_focused()
         && matches!(state.model.composer_mode(), ComposerMode::Draft)
         // The frame may have drawn no composer at all — a Subagent's Session
@@ -555,6 +564,9 @@ pub(super) fn render_with_slots(
         frame.set_cursor_position(caret);
         state.caret.place(caret);
     }
+    // An apply covers the whole frame until the TUI hands over or is told
+    // of a rollback.
+    update::render_applying(frame, state, theme);
     if let Some(selection) = state.text_selection.get()
         && selection.surface != SelectionSurface::Transcript
     {
@@ -4864,7 +4876,13 @@ fn render_settings_panel(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
         .then(|| settings_tab_bar(state, content_left, content_top, content_width, theme));
     let footer_rows = usize::from(content_height >= 3);
     let footer = Line::styled(
-        settings_footer(&rows, provider, panel.lists_providers(), content_width),
+        settings_footer(
+            &rows,
+            provider,
+            panel.lists_providers(),
+            panel.software_update_focused(inventory),
+            content_width,
+        ),
         theme.text.subdued,
     );
     if split {
@@ -4992,6 +5010,7 @@ fn settings_footer(
     rows: &[SettingRow],
     provider: Option<&ProviderFocus>,
     lists_providers: bool,
+    software_update: bool,
     width: usize,
 ) -> String {
     // Enter is taught only where it does something, so a reader focused on a
@@ -5041,6 +5060,9 @@ fn settings_footer(
                 }
                 RowOpens::Act => {
                     hints.push(Cow::Borrowed("Enter open"));
+                    if software_update {
+                        hints.push(Cow::Borrowed("c check"));
+                    }
                     hints.push(Cow::Borrowed("Left/Right tabs"));
                 }
                 RowOpens::Nothing | RowOpens::ProviderSettings => {
@@ -5984,6 +6006,7 @@ fn render_composer_completion(
     } else {
         area
     };
+    let live = state.model.update().command_description();
     let rows = state
         .composer_completion
         .visible_rows(usize::from(row_capacity))
@@ -6002,6 +6025,7 @@ fn render_composer_completion(
                 shown.selected,
                 usize::from(content_width),
                 true,
+                live.as_deref(),
                 theme,
             )
         })
@@ -6052,10 +6076,11 @@ fn render_split_composer_completion(
     // measured on a box of the dock's width before the dock is stood up.
     let pane_width = split(Rect::new(0, 0, width, 3)).0.pane_content().width;
     let rows = completion.rows();
+    let live = state.model.update().command_description();
     let Some(selected) = rows
         .iter()
         .find_map(|(selected, row)| selected.then_some(*row))
-        .and_then(|row| CompletionDetails::of(row, pane_width, theme))
+        .and_then(|row| CompletionDetails::of(row, pane_width, live.as_deref(), theme))
     else {
         return false;
     };
@@ -6063,7 +6088,7 @@ fn render_split_composer_completion(
     // holds it still as the selection moves.
     let details = rows
         .iter()
-        .filter_map(|(_, row)| CompletionDetails::of(*row, pane_width, theme))
+        .filter_map(|(_, row)| CompletionDetails::of(*row, pane_width, live.as_deref(), theme))
         .collect::<Vec<_>>();
     let pane_rows = details
         .iter()
@@ -6098,7 +6123,7 @@ fn render_split_composer_completion(
                     candidate,
                 );
             }
-            completion_row_line(shown.row, shown.selected, list_width, false, theme)
+            completion_row_line(shown.row, shown.selected, list_width, false, None, theme)
         })
         .collect::<Vec<_>>();
     let mut pane = selected.pane;
@@ -6114,6 +6139,7 @@ fn render_split_composer_completion(
                 false,
                 usize::from(message_area.width),
                 false,
+                None,
                 theme,
             )),
             message_area,
@@ -6132,6 +6158,18 @@ fn render_split_composer_completion(
     true
 }
 
+/// What `command` says of itself where it is listed: `/update` what the
+/// updater stands at, as `update` says, and every other its catalog words.
+fn live_description<'a>(
+    command: &'a super::commands::SemanticCommandDescriptor,
+    update: Option<&'a str>,
+) -> &'a str {
+    match update {
+        Some(update) if command.id == SemanticCommandId::UpdateOpen => update,
+        _ => command.description,
+    }
+}
+
 /// A completion row on one line `width` columns wide, cut short where it is
 /// wider. A row that is `described` carries its description and scope beside
 /// its name; one whose details stand in a pane beside the list leaves them to
@@ -6141,6 +6179,7 @@ fn completion_row_line(
     selected: bool,
     width: usize,
     described: bool,
+    update: Option<&str>,
     theme: &Theme,
 ) -> Line<'static> {
     let describe = |description: &str, scope: Option<&str>| {
@@ -6156,7 +6195,7 @@ fn completion_row_line(
                 .slash
                 .expect("Command completion only contains slash-enabled commands");
             let description = if described {
-                format!(" · {}", command.description)
+                format!(" · {}", live_description(command, update))
             } else {
                 String::new()
             };
@@ -7491,6 +7530,7 @@ fn render_landing(
             connection_status_text(state, footer_detail),
             status_style(state, theme),
         ),
+        update: update::indicator(state, theme),
     });
     let [main, footer_area] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(footer.height())]).areas(area);
@@ -8046,6 +8086,7 @@ fn render_session_surface(
             session_id,
             agent,
             usage,
+            update: update::indicator(state, theme),
         },
     );
     // The execution line the Landing drew stays drawn, one row above the footer
@@ -10151,6 +10192,7 @@ mod tests {
                 session_id,
                 agent: Vec::new(),
                 usage: None,
+                update: None,
             },
         );
         assert_eq!(footer.height(), 0);

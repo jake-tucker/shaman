@@ -28,7 +28,7 @@ use super::super::provider_management::{
 use super::super::state::{
     ApplicationEvent, ApplicationTransition, ModelListRequest, SettingRequest,
 };
-use super::super::{ClipboardRead, EverywhereListRequest};
+use super::super::{ClipboardRead, EverywhereListRequest, UpdateAnswer, UpdateAsk};
 use super::clipboard_reader::{ClipboardReader, native_clipboard_source};
 
 /// What the TUI draws an Attachment's thumbnail at: the terminal's cell and
@@ -55,6 +55,10 @@ pub(super) struct TuiClient {
     /// answers, so stopping the wait abandons the request — and the Errand
     /// behind it — rather than letting it run on unheard.
     title_proposal: Option<(uuid::Uuid, JoinHandle<()>)>,
+    /// Where this machine's updater keeps an apply helper's journal, which
+    /// an apply is followed through while the Server is down; none where the
+    /// Client cannot say, and the journal is never read.
+    updates_dir: Option<std::path::PathBuf>,
 }
 
 impl TuiClient {
@@ -65,7 +69,14 @@ impl TuiClient {
             relay_followers: HashMap::new(),
             notice_claimant: uuid::Uuid::new_v4(),
             title_proposal: None,
+            updates_dir: None,
         }
+    }
+
+    /// The client, reading an apply helper's journal beneath `updates_dir`.
+    pub(super) fn with_updates_dir(mut self, updates_dir: Option<std::path::PathBuf>) -> Self {
+        self.updates_dir = updates_dir;
+        self
     }
 }
 
@@ -87,6 +98,8 @@ pub(super) enum TuiRequest {
     /// The rename dialog waits on the Title proposal `awaited`, or on none:
     /// one held for any other is abandoned, and the Errand behind it with it.
     KeepTitleProposal(Option<uuid::Uuid>),
+    /// What the software update asks of this machine's Server's updater.
+    Update(UpdateAsk),
 }
 
 /// What one of the TUI's own requests answered.
@@ -104,6 +117,8 @@ pub(super) enum TuiAnswer {
     Providers(ApplicationEvent),
     /// What the Client's own Server answered an act on its identity key.
     Identity(ApplicationEvent),
+    /// What the Client's own Server's updater answered.
+    Update(ApplicationEvent),
 }
 
 /// Where one kind of the TUI's own answers is sent, as the answer it is.
@@ -156,6 +171,14 @@ impl Client for TuiClient {
                 lapse,
                 self.notice_claimant,
                 Answers::to(&context, TuiAnswer::Relay),
+            ),
+            TuiRequest::Update(ask) => spawn_update_ask(
+                context.managed.administration(),
+                context.managed.session_commands_for(Outlook::Local),
+                ask,
+                self.notice_claimant,
+                self.updates_dir.clone(),
+                Answers::to(&context, TuiAnswer::Update),
             ),
             TuiRequest::KeepTitleProposal(awaited) => {
                 if let Some((_, task)) = self
@@ -1222,6 +1245,126 @@ fn spawn_offer_act(
         let error = act.await.err().map(|error| error.to_string());
         let _ = answers.send(answered(error));
     });
+}
+
+/// Carries out what the software update asks of this machine's Server's
+/// updater, or of its apply helper's journal beneath `updates_dir`, answering
+/// on `answers`. A rollback's Notice is claimed as the Client run `claimant`,
+/// again and again while it is not heard, as a Relay's is.
+fn spawn_update_ask(
+    commands: Administration,
+    local: SessionCommands,
+    ask: UpdateAsk,
+    claimant: uuid::Uuid,
+    updates_dir: Option<std::path::PathBuf>,
+    answers: Answers<ApplicationEvent>,
+) {
+    if let UpdateAsk::ClaimRollback(notice) = ask {
+        tokio::spawn(tell_until_heard(
+            move || {
+                let commands = commands.clone();
+                let answers = answers.clone();
+                async move {
+                    let claim = commands.claim_rollback_notice(notice, claimant).await;
+                    if let Ok(claimed) = claim {
+                        let _ =
+                            answers.send(ApplicationEvent::Update(UpdateAnswer::RollbackClaimed {
+                                notice,
+                                claimed,
+                            }));
+                    }
+                    Told::of(&claim)
+                }
+            },
+            TELLING_PACE,
+        ));
+        return;
+    }
+    tokio::spawn(async move {
+        let standing = |answer: Result<crate::protocol::update::UpdateSnapshot>, ask: UpdateAsk| {
+            match answer {
+                Ok(snapshot) => UpdateAnswer::Standing(Box::new(snapshot)),
+                Err(error) => UpdateAnswer::Refused {
+                    ask,
+                    message: error.to_string(),
+                },
+            }
+        };
+        let answer = match ask.clone() {
+            UpdateAsk::Read => standing(commands.update().await, ask),
+            UpdateAsk::Check => standing(commands.check_for_update().await, ask),
+            UpdateAsk::Stage => standing(commands.stage_update().await, ask),
+            UpdateAsk::Snooze(version) => standing(commands.snooze_update(version).await, ask),
+            UpdateAsk::ReleaseNotes(target) => UpdateAnswer::ReleaseNotes {
+                target,
+                notes: commands
+                    .update_release_notes()
+                    .await
+                    .map_err(|error| error.to_string()),
+            },
+            UpdateAsk::Apply => match commands
+                .apply_update(crate::protocol::update::ApplyUpdateRequest {
+                    caller_spawn: false,
+                    gui_env: graphical_environment(),
+                })
+                .await
+            {
+                Ok(_) => UpdateAnswer::Applying,
+                Err(error) => UpdateAnswer::Refused {
+                    ask,
+                    message: error.to_string(),
+                },
+            },
+            UpdateAsk::ReadLocalWork => {
+                UpdateAnswer::LocalWork(local.list_sessions(None).await.ok().map(|listing| {
+                    listing
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            crate::protocol::SessionListItem::Readable(summary)
+                                if summary.session.working_since.is_some() =>
+                            {
+                                Some(summary.title)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                }))
+            }
+            UpdateAsk::ReadJournal => {
+                tokio::time::sleep(shaman_client_model::update::APPLY_JOURNAL_POLL).await;
+                let journal = match &updates_dir {
+                    Some(dir) => {
+                        tokio::fs::read(dir.join(crate::protocol::update::APPLY_JOURNAL_FILE))
+                            .await
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                            .map(Box::new)
+                    }
+                    None => None,
+                };
+                UpdateAnswer::Journal(journal)
+            }
+            UpdateAsk::ClaimRollback(_) => return,
+        };
+        let _ = answers.send(ApplicationEvent::Update(answer));
+    });
+}
+
+/// What the apply helper relaunches the desktop app into on Linux, where it
+/// was open: this terminal's graphical session, where it has one.
+fn graphical_environment() -> HashMap<String, String> {
+    if !cfg!(target_os = "linux") {
+        return HashMap::new();
+    }
+    [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+    .collect()
 }
 
 /// Claims of the Client's own Server, as the Client run `claimant`, the

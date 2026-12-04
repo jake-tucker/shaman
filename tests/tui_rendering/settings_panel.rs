@@ -311,6 +311,13 @@ fn focus_setting_labelled(application: &mut Application, label: &str) {
 /// The Setting the panel says it would edit: the focused row is the only one
 /// whose key the panel spells, in its headline.
 fn focused_key(application: &Application) -> String {
+    focused_key_if_any(application)
+        .unwrap_or_else(|| panic!("the settings panel named no focused setting"))
+}
+
+/// [`focused_key`], or none where the focused row is no Setting, as the row
+/// heading General with the software update is not.
+fn focused_key_if_any(application: &Application) -> Option<String> {
     let panel = rendered_application_rows(application).join("\n");
     let named = shaman::settings::SCHEMA
         .iter()
@@ -318,7 +325,8 @@ fn focused_key(application: &Application) -> String {
         .filter(|key| panel.contains(key))
         .collect::<Vec<_>>();
     match named.as_slice() {
-        [key] => (*key).to_owned(),
+        [] => None,
+        [key] => Some((*key).to_owned()),
         _ => panic!("the settings panel named {named:?} rather than one focused setting"),
     }
 }
@@ -439,6 +447,13 @@ fn the_leader_key_and_the_slash_command_both_open_the_panel_and_escape_closes_it
         panel.contains("Settings"),
         "leader+, opens the settings panel"
     );
+    // General is headed by the software update, which opens `/update`.
+    assert!(
+        panel.contains("Enter open · c check"),
+        "the row heading General teaches its own keys: {panel}"
+    );
+    focus_setting(&mut application, "session.contentWidth");
+    let panel = rendered_application_rows(&application).join("\n");
     assert!(
         panel.contains("Enter choose · Left/Right tabs · Space change · Ctrl+D reset · Esc close"),
         "the footer teaches the keys the panel answers to, tab switching included: {panel}"
@@ -585,7 +600,7 @@ fn the_panel_lists_no_desktop_setting_and_every_setting_governing_the_tui_alone(
         click_tab(&mut application, tab);
         for _ in 0..shaman::settings::SCHEMA.len() {
             drawn.push_str(&rendered_application_rows(&application).join("\n"));
-            listed.insert(focused_key(&application));
+            listed.extend(focused_key_if_any(&application));
             press(&mut application, KeyCode::Down, KeyModifiers::NONE);
         }
     }
@@ -3500,9 +3515,10 @@ fn reopening_the_panel_starts_at_the_first_tab_and_its_top_row() {
     press(&mut application, KeyCode::Esc, KeyModifiers::NONE);
 
     open_panel(&mut application);
-    assert_eq!(
-        focused_key(&application),
-        "session.contentWidth",
+    assert!(
+        rendered_application_rows(&application)
+            .join("\n")
+            .contains("› Software update"),
         "the panel opens on the first tab's top row, remembering nothing"
     );
     let reopened = rendered_application_buffer(&application, 80, 15);

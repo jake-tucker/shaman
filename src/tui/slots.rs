@@ -74,6 +74,10 @@ pub(super) struct LandingFooterSlotContext {
     /// answers a press on its own.
     pub(super) context: Vec<SlotText>,
     pub(super) connection: SlotText,
+    /// The software update indicator, where the updater has anything to
+    /// tell: kept at the right edge, beside the connection, which a narrow
+    /// footer gives up first.
+    pub(super) update: Option<SlotText>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +170,9 @@ pub(super) struct PromptContextSlotContext {
     /// carries it.
     pub(super) agent: Vec<SlotText>,
     pub(super) usage: Option<SlotText>,
+    /// The software update indicator, at the right edge beside the usage,
+    /// which a narrow footer gives up first.
+    pub(super) update: Option<SlotText>,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +305,9 @@ enum FooterSide {
 struct FooterItem {
     side: FooterSide,
     content: Vec<SlotText>,
+    /// Whether the item stays where the footer is too narrow for all of its
+    /// right side, the rest given up first.
+    kept: bool,
 }
 
 pub(super) struct RenderSlots {
@@ -343,10 +353,26 @@ impl RenderSlots {
         &self,
         context: &LandingFooterSlotContext,
     ) -> RenderedSlot<Line<'static>> {
-        let (line, presses) = spread_slot_text(
+        let (line, presses) = spread_footer_items(
             context.width,
-            context.context.clone(),
-            vec![context.connection.clone()],
+            [
+                FooterItem {
+                    side: FooterSide::Left,
+                    content: context.context.clone(),
+                    kept: false,
+                },
+                FooterItem {
+                    side: FooterSide::Right,
+                    content: vec![context.connection.clone()],
+                    kept: false,
+                },
+            ]
+            .into_iter()
+            .chain(context.update.clone().map(|update| FooterItem {
+                side: FooterSide::Right,
+                content: vec![update],
+                kept: true,
+            })),
         );
         self.landing_footer
             .compose_pressable(context, vec![line], on_line(0, presses))
@@ -388,10 +414,17 @@ impl RenderSlots {
             std::iter::once(FooterItem {
                 side: FooterSide::Left,
                 content: context.agent.clone(),
+                kept: false,
             })
             .chain(context.usage.clone().map(|content| FooterItem {
                 side: FooterSide::Right,
                 content: vec![content],
+                kept: false,
+            }))
+            .chain(context.update.clone().map(|content| FooterItem {
+                side: FooterSide::Right,
+                content: vec![content],
+                kept: true,
             }))
             .collect(),
         );
@@ -441,6 +474,10 @@ fn on_line(
         .collect()
 }
 
+/// The fewest columns a footer's left side keeps before its right side gives
+/// up what it does not keep.
+const FOOTER_LEFT_KEPT: usize = 16;
+
 fn spread_footer_items(
     width: u16,
     items: impl IntoIterator<Item = FooterItem>,
@@ -453,10 +490,29 @@ fn spread_footer_items(
     for item in items {
         match item.side {
             FooterSide::Left => left.push(item.content),
-            FooterSide::Right => right.push(item.content),
+            FooterSide::Right => right.push((item.content, item.kept)),
         }
     }
-    spread_slot_text(width, join_slot_text(left), join_slot_text(right))
+    let left = join_slot_text(left);
+    // Too narrow for the whole of the right side beside a little of the
+    // left, the right gives up whatever it does not keep, so the item it
+    // keeps stays whole at the edge.
+    let joined = join_slot_text(right.iter().map(|(content, _)| content.clone()).collect());
+    let left_kept = slot_text_width(&left).min(FOOTER_LEFT_KEPT);
+    let crowded = right.iter().any(|(_, kept)| *kept)
+        && slot_text_width(&joined) + 2 + left_kept > usize::from(width);
+    let right = if crowded {
+        join_slot_text(
+            right
+                .into_iter()
+                .filter(|(_, kept)| *kept)
+                .map(|(content, _)| content)
+                .collect(),
+        )
+    } else {
+        joined
+    };
+    spread_slot_text(width, left, right)
 }
 
 fn join_slot_text(items: Vec<Vec<SlotText>>) -> Vec<SlotText> {
@@ -778,6 +834,7 @@ impl RenderSlots {
                             Ok(text) => Ok(vec![FooterItem {
                                 side: FooterSide::Left,
                                 content: vec![SlotText::new(text, style)],
+                                kept: false,
                             }]),
                             Err(message) => Err(message.to_owned()),
                         })
@@ -825,6 +882,7 @@ mod tests {
                     .pressing(Some(SemanticCommandId::ModelOptions.into())),
             ],
             connection: SlotText::new("Connected", Style::default()),
+            update: None,
         }
     }
 

@@ -36,6 +36,10 @@
 //! model withdraws it. Put away as any Notice is, it stays away for the run
 //! alone: only `/serve`'s own key has the Server keep the software-backed
 //! key's Notice dismissed for good.
+//!
+//! An update that failed and was rolled back says so once, on the one Client
+//! the Server gives its Notice to; an update merely available or ready is
+//! never a Notice, but the footer's quiet indicator.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -227,6 +231,18 @@ impl ApplicationNotice {
                 "{} runs a newer Shaman; some things may not show",
                 shown(remote, 40)
             ),
+        );
+    }
+
+    /// Reports that an update failed and was rolled back, in the rollback
+    /// `notice`, whose Notice the Server gave this Client; `text` says which
+    /// versions, in the shared model's words. The update's log says why, so
+    /// the Notice points there.
+    pub(super) fn receive_update_rolled_back(&mut self, notice: Uuid, text: &str) {
+        self.raise(
+            NoticeIdentity::UpdateRolledBack(notice),
+            SettingsDiagnosticSeverity::Error,
+            format!("{text} · {LOG_POINTER}"),
         );
     }
 
@@ -479,6 +495,9 @@ pub(super) enum NoticeIdentity {
         identity: shaman_client_model::notice::NoticeIdentity,
         act: &'static str,
     },
+    /// An update was rolled back, in the rollback so named, whose Notice the
+    /// Server gave this Client.
+    UpdateRolledBack(Uuid),
 }
 
 impl NoticeIdentity {

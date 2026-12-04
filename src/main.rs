@@ -370,13 +370,50 @@ async fn main() -> Result<ExitCode> {
             );
             let _log_guard = logging::init(config.runtime(), logging::Role::Client)
                 .context("initialize client logging")?;
+            // Read before anything is replaced: once an update swaps the
+            // install, this process's own path may name what was set aside.
+            let installed = std::env::current_exe().ok();
+            let updates_dir = config.data_dir().join("updates");
             let client = ManagedClient::connect(config)
                 .await
                 .context("prepare the managed Shaman server connection")?;
-            tui::run(client).await
+            let finished = tui::run(client, Some(updates_dir)).await;
+            let handoff = finished
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<tui::UpdatedHandoff>())
+                .copied();
+            match handoff {
+                Some(handoff) => {
+                    hand_over_to_the_update(handoff, installed.as_deref());
+                    Ok(())
+                }
+                None => finished,
+            }
         }
     };
     finished.map(|()| ExitCode::SUCCESS)
+}
+
+/// Leaves for the build Shaman was updated to, the terminal already given
+/// back: the TUI that asked for the update starts the installed `shaman` in
+/// its place where it can — on Unix, replacing this process in the same
+/// directory with the same arguments — and every other, or one whose start
+/// fails, says to run `shaman` again.
+fn hand_over_to_the_update(handoff: tui::UpdatedHandoff, installed: Option<&std::path::Path>) {
+    #[cfg(unix)]
+    if handoff.initiated
+        && let Some(installed) = installed
+    {
+        use std::os::unix::process::CommandExt as _;
+        let failed = std::process::Command::new(installed)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        tracing::warn!(%failed, "could not start the updated shaman in this terminal");
+    }
+    #[cfg(not(unix))]
+    let _ = (handoff, installed);
+    println!("{}", tui::UPDATED);
 }
 
 fn default_client_config() -> Result<ManagedClientConfig> {
