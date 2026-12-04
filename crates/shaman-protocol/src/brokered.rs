@@ -357,6 +357,10 @@ pub enum SubagentStretch {
     Delegated,
     /// A Continuation of the work it set going.
     Continuation,
+    /// No stretch at all: Delegations the delegating Agent queued behind its
+    /// work that were dropped before any began, which a Report standing
+    /// alone tells, so the Agent waiting on them is not left waiting.
+    Unbegun,
     /// A kind this build does not know, from a side newer than it.
     #[serde(other)]
     Unknown,

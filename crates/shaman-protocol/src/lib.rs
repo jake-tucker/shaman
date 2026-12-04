@@ -8744,6 +8744,17 @@ pub enum SessionErrorCode {
     /// own, or a native Subagent's, which no Move reaches since it runs in
     /// its parent's Provider process.
     SubagentSession,
+    /// The request is one only the Peer that spawned a remote brokered
+    /// Subagent may make of it — spawning, following, delegating to, moving
+    /// or deleting it — and came from another Peer, or from a Client where
+    /// only a Peer spawns one (ADR-0095).
+    NotOwningPeer,
+    /// A brokered Subagent was not spawned, or not set working again, because
+    /// it would pass a cap on how deep brokered Subagents nest or how many
+    /// work at once in one tree: the Serving Server's own, or the one the
+    /// Peer asking passed on. Nothing of it was made, and nothing waits for
+    /// room.
+    SubagentCapReached,
     /// The request needs the Session idle — deleting it, or compacting its
     /// context — and it or a Subagent below it is still Working: running a
     /// Turn, owing one to a Prompt it admitted, or waiting on Subagents.

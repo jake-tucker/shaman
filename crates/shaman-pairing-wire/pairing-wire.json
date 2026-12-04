@@ -10407,6 +10407,14 @@
         },
         {
           "type": "string",
+          "const": "not_owning_peer"
+        },
+        {
+          "type": "string",
+          "const": "subagent_cap_reached"
+        },
+        {
+          "type": "string",
           "const": "working_session"
         },
         {
@@ -12120,6 +12128,10 @@
         {
           "type": "string",
           "const": "continuation"
+        },
+        {
+          "type": "string",
+          "const": "unbegun"
         },
         {
           "type": "string",
