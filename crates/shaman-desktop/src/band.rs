@@ -40,6 +40,12 @@ pub(crate) const HIDE_ASIDE: &str = "Hide aside";
 /// between steps in a Subagent's trail.
 const REMOTE_SEPARATOR: &str = "›";
 
+/// What leads the name of the Peer a peer-owned Subagent opened apart from its parent's tree belongs to.
+pub(crate) const FROM: &str = "from";
+
+/// The key of the crumb naming the Peer a peer-owned Subagent opened apart from its parent's tree belongs to.
+pub(crate) const BAND_FROM_PEER_KEY: &str = "band-from-peer";
+
 /// The key of the trail container drawn in the band while a Subagent's Session
 /// is open.
 pub(crate) const BAND_TRAIL_KEY: &str = "band-trail";
@@ -214,7 +220,11 @@ fn unreachable_badge(kit: &Kit) -> El {
 }
 
 /// The band while a Subagent's Session is open: the trail of Sessions above it,
-/// each a way back, ending in the Subagent's own Title.
+/// each a way back, ending in the Subagent's own Title, then where the
+/// Subagent works and the branch it stands on, as any Session's header names
+/// them. A peer-owned Subagent opened apart from its parent's tree has no
+/// trail this Client reaches: a crumb saying whose it is, which opens nothing,
+/// stands in its place.
 fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &Kit) -> El {
     let c = &kit.c;
     let crumbs: Vec<TrailCrumb> = window.model.band_trail();
@@ -224,6 +234,24 @@ fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &K
         .center_y()
         .min_w(0.0)
         .shrink();
+    if crumbs.is_empty()
+        && let Some(peer) = window.model.subagent_from_peer()
+    {
+        trail = trail.child(
+            text(format!("{FROM} {peer}"))
+                .key(BAND_FROM_PEER_KEY)
+                .font(kit.ty.body)
+                .color(c.text_faint)
+                .truncate()
+                .min_w(0.0),
+        );
+        trail = trail.child(
+            text(REMOTE_SEPARATOR)
+                .font(kit.ty.small)
+                .color(c.text_faint)
+                .a11y_hidden(),
+        );
+    }
     for (index, crumb) in crumbs.into_iter().enumerate() {
         let target = crumb.reference;
         let label = format!("Back to {}", crumb.title);
@@ -267,11 +295,9 @@ fn subagent_trail(window: &Window, line: El, header: &SessionHeader<'_>, kit: &K
             .unwrap_or_else(|| "Subagent".to_owned())
     };
     trail = trail.child(title(own_title, kit));
-    let mut line = line.child(trail);
-    if window.model.unreachable_remote().is_some() {
-        line = line.child(unreachable_badge(kit));
-    }
-    line
+    line.child(trail)
+        .child(place(window, header, kit))
+        .children(checkout(header, kit))
 }
 
 /// What the band names the main view by: a Session's Title, or "New session" on the Landing, cut to the room it has.
@@ -395,6 +421,14 @@ fn session(
             line = line.child(title(header.title.clone(), kit));
         }
     }
+    line.child(place(window, header, kit))
+        .children(checkout(header, kit))
+}
+
+/// Where the open Session works, as its header names it: its Workspace beside its Icon, preceded by its Remote beside
+/// the Icon the user chose for it, and `unreachable` after the Remote while it does not answer.
+fn place(window: &Window, header: &SessionHeader<'_>, kit: &Kit) -> El {
+    let c = &kit.c;
     let mut place = row()
         .key("band-place")
         .gap(6.0)
@@ -422,7 +456,7 @@ fn session(
                 .a11y_hidden(),
         );
     }
-    place = place
+    place
         .child(icons::glyph(header.workspace_icon, 13.0, c.icon_muted))
         .child(
             text(header.workspace_name.clone())
@@ -431,8 +465,7 @@ fn session(
                 .color(c.text_muted)
                 .truncate()
                 .min_w(0.0),
-        );
-    line.child(place).children(checkout(header, kit))
+        )
 }
 
 /// The branch the open Session's Worktree stands on, led by its glyph, where the model's reading names one.

@@ -4,9 +4,12 @@
 //! Session is open, a Sidekick's included).
 //!
 //! Both read directly from `shaman-client-model` (ADR-0084):
-//! - [`bar_view`] draws the Subagent's Marker, name, confirmed Model, standing,
-//!   `"Subagents"` while any beneath it work, `"Stop"` while it works and may
-//!   be stopped, and `"Back"`.
+//! - [`bar_view`] draws the Subagent's Marker, name, confirmed Model, standing
+//!   (with how many Delegations wait queued behind its work, where any do),
+//!   the Approval Posture it inherited, read and never chosen, `"Subagents"`
+//!   while any beneath it work, `"Stop"` while it works and may be stopped,
+//!   and `"Back"` where there is a parent this Client reaches to return to.
+//!   Where it works is the band's to say, never the bar's.
 //! - [`picker_view`] docks over the composer/bar listing working entries as the
 //!   tree they spawned in, each opened by a press or `Return` and stopped from
 //!   its row or `X` without asking first.
@@ -41,6 +44,7 @@ pub(crate) const SUBAGENT_BAR_MARKER_KEY: &str = "subagent-bar-marker";
 pub(crate) const SUBAGENT_BAR_NAME_KEY: &str = "subagent-bar-name";
 pub(crate) const SUBAGENT_BAR_MODEL_KEY: &str = "subagent-bar-model";
 pub(crate) const SUBAGENT_BAR_STANDING_KEY: &str = "subagent-bar-standing";
+pub(crate) const SUBAGENT_BAR_POSTURE_KEY: &str = "subagent-bar-posture";
 pub(crate) const SUBAGENT_BAR_SUBAGENTS_KEY: &str = "subagent-bar-subagents";
 pub(crate) const SUBAGENT_BAR_STOP_KEY: &str = "subagent-bar-stop";
 pub(crate) const SUBAGENT_BAR_BACK_KEY: &str = "subagent-bar-back";
@@ -119,6 +123,11 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
         }
         other => other.label().to_owned(),
     };
+    let standing_text = if bar.queued > 0 {
+        format!("{standing_text} · {} queued", bar.queued)
+    } else {
+        standing_text
+    };
     let standing_color = match bar.standing {
         SubagentBarStanding::Working { .. } | SubagentBarStanding::Monitoring => {
             theme::role(kit, StatusRole::Info)
@@ -173,6 +182,29 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .font(kit.ty.small_medium)
                 .color(standing_color),
         );
+    // A Subagent's Approval Posture is its parent's, which it cannot be given another of: read, never a way to choose.
+    if let Some(posture) = &bar.posture {
+        info = info
+            .child(
+                text("·")
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .a11y_hidden(),
+            )
+            .child(crate::icons::glyph(
+                shaman_icons::activity::APPROVAL,
+                12.0,
+                c.icon_faint,
+            ))
+            .child(
+                text(posture.clone())
+                    .key(SUBAGENT_BAR_POSTURE_KEY)
+                    .font(kit.ty.small)
+                    .color(c.text_faint)
+                    .truncate()
+                    .min_w(0.0),
+            );
+    }
 
     let mut actions = row().gap(6.0).center_y();
     if bar.has_working_subagents {
@@ -207,18 +239,22 @@ pub(crate) fn bar_view(window: &Window, kit: &Kit) -> El {
                 .key(SUBAGENT_BAR_STOP_KEY),
         );
     }
-    let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
-    actions = actions.child(
-        Button::new(BACK_LABEL)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .label_with(button_label_with_key(BACK_LABEL, esc_hint))
-            .on_press(|window: &mut Window| {
-                window.leave_subagent();
-            })
-            .build(kit)
-            .key(SUBAGENT_BAR_BACK_KEY),
-    );
+    // A peer-owned Subagent opened apart from its parent's tree has no parent this Client reaches: nowhere to go back
+    // to, and Esc goes nowhere either.
+    if bar.parent.is_some() {
+        let esc_hint = format_chord(window.platform, bare_chord(ModelKey::Esc));
+        actions = actions.child(
+            Button::new(BACK_LABEL)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .label_with(button_label_with_key(BACK_LABEL, esc_hint))
+                .on_press(|window: &mut Window| {
+                    window.leave_subagent();
+                })
+                .build(kit)
+                .key(SUBAGENT_BAR_BACK_KEY),
+        );
+    }
 
     row()
         .key(SUBAGENT_BAR_KEY)

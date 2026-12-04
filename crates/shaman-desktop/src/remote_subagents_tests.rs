@@ -323,11 +323,17 @@ pub(crate) fn r_snapshot(tree: &Tree) -> SessionSnapshot {
         path: PathBuf::from(LEDGER),
     };
     r.remote_parent = Some(remote_parent("laptop", tree.p.id));
+    r.checkout = Some(r_worktree());
     r.status = SessionStatus::Active;
     r.working_since = Some(SessionTimestamp(crate::testing::NOW - 20_000));
     let mut snapshot = fixtures::snapshot(&r, "Survey the ledger");
     fixtures::still_working(&mut snapshot);
     snapshot
+}
+
+/// The linked Worktree `R` works in on `studio`.
+pub(crate) fn r_worktree() -> shaman_protocol::CheckoutAssociation {
+    fixtures::worktree(PathBuf::from(LEDGER), shaman_protocol::CheckoutKind::Linked)
 }
 
 /// What `studio` keeps of the Peer `peer_name` that spawned a Subagent there
@@ -569,5 +575,185 @@ mod transcript {
         assert_eq!(rt.state.model.open().route(), Some(&tree.r_ref()));
         assert_eq!(rt.state.model.outlook(), &Outlook::Local);
         assert_eq!(attaches(&mut replies), vec![tree.r_ref()]);
+    }
+}
+
+mod band_and_bar {
+    use rune::{Key, KeyEvent, Mods};
+    use shaman_protocol::{
+        ApprovalPosture, ApprovalPostureApplication, ClaudePermissionMode, SessionApprovalPosture,
+    };
+
+    use super::*;
+    use crate::subagent::{
+        SUBAGENT_BAR_BACK_KEY, SUBAGENT_BAR_KEY, SUBAGENT_BAR_NAME_KEY, SUBAGENT_BAR_POSTURE_KEY,
+        SUBAGENT_BAR_STANDING_KEY, SUBAGENT_BAR_STOP_KEY, SUBAGENT_BAR_SUBAGENTS_KEY,
+    };
+    use crate::testing::{element, find, text_of};
+    use crate::unreachable::UNREACHABLE_LINE_TEXT_KEY;
+
+    fn left(rt: &Runtime<Window>, key: &str) -> f32 {
+        element(rt, key).rect[0]
+    }
+
+    fn in_order(rt: &Runtime<Window>, keys: &[&str]) {
+        for pair in keys.windows(2) {
+            assert!(
+                left(rt, pair[0]) < left(rt, pair[1]),
+                "{} before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// `R` opened from P's tree, its branch read by studio.
+    fn r_open(tree: &Tree) -> (Runtime<Window>, Replies<crate::run::Desktop>) {
+        let (mut rt, mut replies) = opened_on_p(tree);
+        press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
+        rt.update(|window, _| {
+            fixtures::reads_branch(window, &studio(), &r_worktree(), "ledger-audit");
+        });
+        let mut snapshot = r_snapshot(tree);
+        snapshot.queued_delegations = 2;
+        snapshot.session.approval_posture = Some(SessionApprovalPosture {
+            value: ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            },
+            pinned: false,
+            application: ApprovalPostureApplication::Applied,
+        });
+        hand_attached(&mut rt, tree.r_ref(), snapshot);
+        let _ = asked(&mut replies);
+        (rt, replies)
+    }
+
+    #[test]
+    fn the_band_follows_a_subagents_trail_with_where_it_works_and_its_branch() {
+        let tree = tree();
+        let (rt, _replies) = r_open(&tree);
+
+        assert_eq!(text_of(&rt, "band-trail-0"), "Balance the books");
+        assert_eq!(text_of(&rt, "band-title"), "Survey the ledger");
+        assert_eq!(text_of(&rt, "band-remote"), "studio");
+        assert_eq!(text_of(&rt, "band-workspace"), "ledger");
+        assert_eq!(
+            text_of(&rt, "band-checkout-state"),
+            "ledger-audit (worktree)"
+        );
+        assert!(find(&rt, "band-unreachable").is_none());
+        in_order(
+            &rt,
+            &[
+                "band-trail-0",
+                "band-title",
+                "band-remote",
+                "band-workspace",
+                "band-checkout",
+            ],
+        );
+    }
+
+    #[test]
+    fn the_subagent_bar_keeps_its_place_out_reads_its_posture_and_counts_what_is_queued() {
+        let tree = tree();
+        let (rt, _replies) = r_open(&tree);
+
+        assert_eq!(text_of(&rt, SUBAGENT_BAR_NAME_KEY), "Scout");
+        let standing = text_of(&rt, SUBAGENT_BAR_STANDING_KEY);
+        assert!(
+            standing.starts_with("Working · ") && standing.ends_with(" · 2 queued"),
+            "standing: {standing:?}"
+        );
+        assert_eq!(
+            text_of(&rt, SUBAGENT_BAR_POSTURE_KEY),
+            shaman_client_model::model_picker::posture_plain_words(&ApprovalPosture::Claude {
+                permission_mode: ClaudePermissionMode::AcceptEdits,
+            })
+        );
+        let posture = element(&rt, SUBAGENT_BAR_POSTURE_KEY);
+        assert_ne!(posture.role, "button", "the inherited posture is only read");
+        let bar_texts: Vec<String> = crate::testing::within(&rt, SUBAGENT_BAR_KEY)
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect();
+        assert!(
+            !bar_texts
+                .iter()
+                .any(|text| text.contains("ledger") || text.contains("studio")),
+            "the bar names no place: {bar_texts:?}"
+        );
+        assert!(find(&rt, SUBAGENT_BAR_STOP_KEY).is_some());
+        assert!(find(&rt, SUBAGENT_BAR_BACK_KEY).is_some());
+    }
+
+    #[test]
+    fn while_its_remote_does_not_answer_the_band_says_so_and_the_bar_stills() {
+        let tree = tree();
+        let (mut rt, _replies) = r_open(&tree);
+        rt.update(|window, _| fixtures::mark_unreachable(window, studio()));
+        hand(&mut rt, RuntimeEvent::GraceElapsed(studio()));
+        settle(&mut rt);
+
+        assert_eq!(text_of(&rt, "band-unreachable"), "unreachable");
+        in_order(&rt, &["band-remote", "band-unreachable", "band-workspace"]);
+        assert!(
+            text_of(&rt, UNREACHABLE_LINE_TEXT_KEY).starts_with("studio"),
+            "the banner stands above the bar"
+        );
+        assert_eq!(
+            text_of(&rt, SUBAGENT_BAR_STANDING_KEY),
+            "Working · 2 queued",
+            "its timer stops"
+        );
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(SUBAGENT_BAR_STOP_KEY))
+                .is_some_and(|(_, node)| node.is_disabled()),
+            "Stop stands disabled"
+        );
+        // P, on this machine, stays live: the Outlook and the Sidebar's row are this machine's.
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    }
+
+    #[test]
+    fn a_peer_owned_subagent_opened_directly_says_whose_it_is_and_offers_no_way_back() {
+        let tree = tree();
+        let Opened { mut rt, .. } = Opening::new().open();
+        let mut replies = running(&mut rt);
+        // On the Server serving it, studio's own window, R is a Session of this machine's.
+        let here = SessionReference::new(Outlook::Local, tree.r);
+        rt.update({
+            let here = here.clone();
+            move |window, _| window.open_tree_entry(here)
+        });
+        let mut snapshot = r_snapshot(&tree);
+        snapshot.session.checkout = None;
+        hand_attached(&mut rt, here.clone(), snapshot);
+        let _ = asked(&mut replies);
+
+        assert_eq!(text_of(&rt, "band-from-peer"), "from laptop");
+        let crumb = element(&rt, "band-from-peer");
+        assert_ne!(crumb.role, "button", "the crumb opens nothing");
+        assert!(find(&rt, "band-trail-0").is_none());
+        in_order(&rt, &["band-from-peer", "band-title", "band-workspace"]);
+
+        assert!(find(&rt, SUBAGENT_BAR_KEY).is_some());
+        assert_eq!(text_of(&rt, SUBAGENT_BAR_NAME_KEY), "Subagent");
+        assert!(text_of(&rt, SUBAGENT_BAR_STANDING_KEY).starts_with("Working"));
+        assert!(find(&rt, SUBAGENT_BAR_STOP_KEY).is_some());
+        assert!(find(&rt, SUBAGENT_BAR_BACK_KEY).is_none(), "no Back");
+        assert!(find(&rt, SUBAGENT_BAR_SUBAGENTS_KEY).is_none());
+        assert!(find(&rt, "composer").is_none());
+
+        // Esc goes nowhere.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.model.open().route(), Some(&here));
     }
 }
