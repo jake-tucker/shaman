@@ -30,7 +30,7 @@ the draft about to be published.
 | --- | --- | --- | --- |
 | 1 | The draft verifies | `cargo run -p shaman-release-manifest -- verify-draft vX.Y.Z`: all ten archives, `manifest.json`, `manifest.json.sig` and `release-notes.json` are there, the manifest verifies against the embedded keys and names all ten, every digest matches, and every attestation traces to the release's run | not yet performed |
 | 2 | The macOS `.zip` is the stapled app | On a Mac, `gh release download` the `.zip`, `ditto -x -k --noqtn` it into an empty directory, then `codesign --verify --deep --strict`, `xcrun stapler validate` and `spctl --assess --type execute -vvv` on the unpacked `Shaman.app` all pass, and `codesign -dv` names `ai.shaman.desktop` and the release's Team ID | not yet performed |
-| 3 | Live dry run over local HTTP, macOS | Build with `SHAMAN_APPLE_TEAM_ID=<team id> cargo build --release --features updater-test-override`, serve the draft's downloaded assets from a local HTTP server, and point the build at it with `SHAMAN_TEST_UPDATE_CONFIG`: it finds the release, verifies the signed manifest, digest-checks the `.zip`, accepts its Developer ID signature and Team ID, and stages it | not yet performed |
+| 3 | Live dry run over local HTTP, macOS | As [The live dry run](../release-signing.md#the-live-dry-run) does, from a desktop install's layout: built with `SHAMAN_APPLE_TEAM_ID=<team id> cargo build --release --features updater-test-override`, served the draft's downloaded assets, and pointed at them with `SHAMAN_TEST_UPDATE_CONFIG`, it finds the release, verifies the signed manifest against the keys it embeds, digest-checks the `.zip`, accepts its Developer ID signature and Team ID, and stages it | not yet performed |
 | 4 | Live dry run over local HTTP, Windows | As above, without `SHAMAN_APPLE_TEAM_ID`: it stages the Windows `.zip` and its staged `shaman.exe --version` runs | not yet performed |
 | 5 | Live dry run over local HTTP, Linux | As above: it stages the Linux `.tar.gz` and its staged `shaman --version` runs | not yet performed |
 | 6 | A tampered archive is refused | Change one byte of the served archive and check again: the update fails verification, nothing is staged, and the release is not retried until a newer one appears | not yet performed |
@@ -104,8 +104,9 @@ paths, and serve the other over local HTTP as the update. On macOS, either sign 
 or build both without `SHAMAN_APPLE_TEAM_ID`, which leaves the signature check out. Record each installed binary's
 SHA-256 before updating.
 
-In `SHAMAN_TEST_UPDATE_CONFIG`, give the target binary's build identity the `fault_mode` `hang_before_health`, then
-`migrate_then_crash`. These are the faults the spec names for this test seam (#996, Part 4), and #999 implements
+In `SHAMAN_TEST_UPDATE_CONFIG`, shaped as [The live dry run](../release-signing.md#the-live-dry-run) documents, give
+the target binary's build identity the `fault_mode` `hang_before_health`, then `migrate_then_crash`. Print that
+identity with `shaman __build-identity <path to the target binary>`, run by either override build. These are the faults the spec names for this test seam (#996, Part 4), and #999 implements
 them. Have the desktop app and a TUI open on the same Server while it happens.
 
 | # | Check | How | Result |

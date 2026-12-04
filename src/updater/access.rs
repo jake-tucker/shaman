@@ -382,11 +382,15 @@ impl UpdaterAccess {
 
 /// The test override, as `SHAMAN_TEST_UPDATE_CONFIG` names it: where releases are served and the keys they are
 /// trusted by, timings at a test's scale, and the version each binary a test runs reports, by its build identity.
+/// `docs/release-signing.md` documents its shape for the dry run of a release.
 #[cfg(shaman_updater_test_override)]
 #[derive(Debug, Deserialize)]
 struct TestOverride {
     base_url: String,
-    trusted_keys_hex: Vec<String>,
+    /// The public keys releases are trusted by, as hex; omitted, the keys this build embeds, so a dry run verifies a
+    /// release as an installed build would.
+    #[serde(default)]
+    trusted_keys_hex: Option<Vec<String>>,
     #[serde(default)]
     allow_non_release_channel: bool,
     #[serde(default)]
@@ -491,19 +495,21 @@ impl TestOverride {
     }
 
     fn access(self) -> UpdaterAccess {
-        let keys = self
-            .trusted_keys_hex
-            .iter()
-            .filter_map(|hex| {
-                let key = TrustedKey::parse_public_key_hex(hex);
-                if key.is_none() {
-                    tracing::warn!(
-                        "the updater's test override names a key that is not one: {hex}"
-                    );
-                }
-                key
-            })
-            .collect();
+        let keys = match &self.trusted_keys_hex {
+            Some(given) => given
+                .iter()
+                .filter_map(|hex| {
+                    let key = TrustedKey::parse_public_key_hex(hex);
+                    if key.is_none() {
+                        tracing::warn!(
+                            "the updater's test override names a key that is not one: {hex}"
+                        );
+                    }
+                    key
+                })
+                .collect(),
+            None => EMBEDDED_PUBLIC_KEYS.to_vec(),
+        };
         let mut timings = UpdaterTimings::default();
         let millis = Duration::from_millis;
         if let Some(initial) = self.timings_ms.initial_check {
@@ -672,5 +678,63 @@ mod tests {
         assert_eq!(access.timings.initial_check, Duration::from_millis(10));
         assert_eq!(access.timings.poll_interval, Duration::from_millis(200));
         assert_eq!(access.timings.backoff_initial, Duration::from_millis(20));
+    }
+
+    #[cfg(shaman_updater_test_override)]
+    #[test]
+    fn a_dry_run_naming_no_keys_trusts_the_keys_this_build_embeds() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), r#"{ "base_url": "http://127.0.0.1:4000" }"#).unwrap();
+        let access = TestOverride::read(file.path()).unwrap().access();
+        let source = access.source_for(true).expect("follows the release served");
+        assert_eq!(&*source.trusted_keys, EMBEDDED_PUBLIC_KEYS);
+        assert!(
+            access.source_for(false).is_none(),
+            "on the release channel alone"
+        );
+        assert_eq!(access.running_version, this_version());
+    }
+
+    /// The configuration `docs/release-signing.md` gives the live dry run, read as the client reads it.
+    #[cfg(shaman_updater_test_override)]
+    #[test]
+    fn the_dry_run_documented_is_read_as_the_runbook_says() {
+        let runbook = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/release-signing.md"),
+        )
+        .unwrap();
+        let dry_run = &runbook[runbook
+            .find("### The live dry run")
+            .expect("the runbook documents the dry run")..];
+        let json = dry_run
+            .split("```json")
+            .nth(1)
+            .and_then(|block| block.split("```").next())
+            .expect("the dry run's configuration");
+        let config: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert!(
+            config.get("trusted_keys_hex").is_none(),
+            "the dry run trusts the keys the build embeds"
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), json).unwrap();
+        let overridden = TestOverride::read(file.path()).unwrap();
+        assert_eq!(
+            overridden.binaries["<build identity>"].version,
+            Version::new(0, 0, 1)
+        );
+        let access = overridden.access();
+        let source = access
+            .source_for(false)
+            .expect("followed on the dry run's own channel");
+        assert_eq!(&*source.trusted_keys, EMBEDDED_PUBLIC_KEYS);
+        assert!(source.on_loopback());
+        for route in [
+            "HEAD <base>/releases/latest",
+            "GET <base>/releases/download/vX.Y.Z/<file>",
+            "__build-identity",
+        ] {
+            assert!(dry_run.contains(route), "the dry run names {route}");
+        }
     }
 }

@@ -170,19 +170,125 @@ A published release is immutable. Check every signed draft before you click Publ
      `.zip` to the workflow run that built them.
 
    If anything fails, fix the draft and re-run its workflow. Do not publish it.
-2. **Before the first signed release only, do a live client dry run over local HTTP.** Build a client that can be
-   pointed at a mock release server instead of GitHub:
+2. **Before the first signed release only, do a live client dry run over local HTTP.** A client built from the
+   release's commit, pointed at the draft served on this machine instead of GitHub, finds the release, verifies the
+   signed manifest against the keys it embeds, downloads and digest-checks the archive, checks the notarized `.zip`'s
+   Developer ID and Team ID on macOS, smoke-checks the staged `shaman`, and stages the update.
+   [The live dry run](#the-live-dry-run) below is the procedure, and `docs/validation/0996-auto-update.md` records each
+   platform's result. Do it again whenever signing, key rotation or packaging changes.
+3. **Publish.**
+
+### The live dry run
+
+Run it on each platform, from a checkout of the commit being released, after `verify-draft` passes.
+
+1. **Build the client.** On macOS, name the Team the release is signed by, so the build checks the update's
+   Developer ID signature as a release build does:
 
    ```sh
    SHAMAN_APPLE_TEAM_ID=<team id> cargo build --release --features updater-test-override
    ```
 
-   Serve the draft's downloaded assets from a local HTTP server and point that build at it with
-   `SHAMAN_TEST_UPDATE_CONFIG`. Confirm that it discovers the release, verifies the signed manifest, downloads and
-   digest-checks the archive, checks the notarized `.zip`'s Developer ID and Team ID on macOS, and stages the update.
-   `docs/validation/0996-auto-update.md` records each platform's result. Do this again whenever signing, key rotation
-   or packaging changes.
-3. **Publish.**
+   On Windows and Linux, leave `SHAMAN_APPLE_TEAM_ID` out. Leave `SHAMAN_RELEASE_TRACK` unset: a build stamped with it
+   refuses the `updater-test-override` feature, which is what lets `SHAMAN_TEST_UPDATE_CONFIG` point the build at a
+   release served locally. The client is `target/release/shaman` (`shaman.exe` on Windows). It embeds the commit's
+   `EMBEDDED_PUBLIC_KEYS`, so it trusts exactly the keys every release build of that commit trusts.
+2. **Put it where an install would be.** Copy it into an empty directory outside any temporary directory, such as
+   `~/shaman-dry-run`, so the update it applies replaces only that copy; a client running from a temporary directory
+   does not update itself. To check the desktop archive instead of the bare one, give the copy a desktop install's layout: on
+   macOS, put it at `<dir>/Shaman.app/Contents/Helpers/shaman` with any file at
+   `<dir>/Shaman.app/Contents/MacOS/shaman-desktop`; on Windows and Linux, put any file named `shaman-desktop.exe` or
+   `shaman-desktop` beside it.
+3. **Download the draft** into its own empty directory:
+   `gh release download vX.Y.Z --dir <assets>`.
+4. **Serve it.** The client asks two routes of its base URL, `<base>` below, and never follows a redirect:
+
+   - `HEAD <base>/releases/latest` must answer a redirect, `302 Found`, whose `Location` ends
+     `/releases/tag/vX.Y.Z`. The client reads the release's tag from it.
+   - `GET <base>/releases/download/vX.Y.Z/<file>` must answer each file of the draft: `manifest.json`,
+     `manifest.json.sig`, `release-notes.json` and the archives the manifest names.
+
+   A plain static file server cannot answer the redirect. This script answers both routes; keep it outside the
+   assets directory and run it with `python3 -I serve-release.py <assets> vX.Y.Z 8765`:
+
+   ```python
+   import http.server, pathlib, sys
+
+   assets, tag, port = pathlib.Path(sys.argv[1]).resolve(), sys.argv[2], int(sys.argv[3])
+   download = f"/releases/download/{tag}/"
+
+   class Release(http.server.BaseHTTPRequestHandler):
+       def answer(self, body):
+           if self.path == "/releases/latest":
+               self.send_response(302)
+               self.send_header("Location", f"/releases/tag/{tag}")
+               self.send_header("Content-Length", "0")
+               self.end_headers()
+               return
+           name = self.path[len(download):] if self.path.startswith(download) else ""
+           file = assets / name
+           if not name or "/" in name or not file.is_file():
+               self.send_error(404)
+               return
+           data = file.read_bytes()
+           self.send_response(200)
+           self.send_header("Content-Length", str(len(data)))
+           self.end_headers()
+           if body:
+               self.wfile.write(data)
+
+       def do_HEAD(self):
+           self.answer(False)
+
+       def do_GET(self):
+           self.answer(True)
+
+   http.server.ThreadingHTTPServer(("127.0.0.1", port), Release).serve_forever()
+   ```
+
+5. **Point the client at it.** Print the client's build identity with `<copy> __build-identity`, which an override
+   build alone answers, then write this to a file outside the assets directory, as `<config>.json`, with that identity
+   in place of `<build identity>`:
+
+   ```json
+   {
+     "base_url": "http://127.0.0.1:8765",
+     "allow_non_release_channel": true,
+     "binaries": { "<build identity>": { "version": "0.0.1" } },
+     "timings_ms": { "initial_check": 1000 }
+   }
+   ```
+
+   - `base_url` is the server above. Only a server on this machine is reached over plain HTTP.
+   - `trusted_keys_hex` is left out, so the client verifies the manifest against the keys it embeds, as an installed
+     release would. Give it a list of hex public keys only to trust other keys instead; never for this dry run.
+   - `binaries` has the client report itself as `0.0.1`, older than the draft, since it was built from the release's
+     own commit and would otherwise find itself up to date. Every other binary reports its own version, so the staged
+     `shaman`'s smoke check is held to the release's. Each entry, keyed by a build identity, may also give a `role`
+     (`shaman` or `standin_desktop`) and a `fault_mode` (`healthy`, `migrate_then_crash`, `hang_before_health`,
+     `fail_smoke_check` or `refuse_close`), as the rollback check of `docs/validation/0996-auto-update.md` does.
+   - `default_version`, left out, is the version any binary `binaries` does not name reports instead of its own.
+   - `allow_non_release_channel` lets the client follow the served release on a Channel other than `release`, so the
+     dry run runs on a Channel of its own and leaves this machine's own Shaman and its data alone.
+   - `timings_ms` holds the Server's timings in milliseconds: `initial_check` and `poll` (between background
+     checks), `backoff_base`, `health_timeout`, `stop_timeout`, `election_handoff`, `desktop_exit_wait`,
+     `desktop_close_wait` and `desktop_quit_script_timeout`. Any left out keeps its default.
+   - `apply_faults` names faults an apply meets on its disk, for tests. Leave it out.
+
+6. **Check, then stage, then apply**, with the copy of the client from step 2:
+
+   ```sh
+   export SHAMAN_TEST_UPDATE_CONFIG=<config>.json SHAMAN_CHANNEL=dry-run
+   <copy> update --check            # finds vX.Y.Z, verifies the manifest, prints its notes
+   <copy> server start              # its updater stages the release in the background a second after it starts
+   <copy> update --check --json     # "staged": true once it is downloaded, verified and smoke-checked
+   <copy> update --yes              # applies it; <copy> --version then names vX.Y.Z
+   <copy> server stop
+   ```
+
+   On Windows, set the two variables with `$env:SHAMAN_TEST_UPDATE_CONFIG = "<config>.json"` and
+   `$env:SHAMAN_CHANNEL = "dry-run"`. A check or a stage that fails says why; `<state_dir>/update.log` says how an
+   apply went.
 
 ## Reference
 

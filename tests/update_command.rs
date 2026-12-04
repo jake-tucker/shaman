@@ -183,6 +183,20 @@ impl Drop for Terminal {
     }
 }
 
+#[test]
+fn an_override_build_prints_the_build_identity_its_test_override_keys_a_binary_by() {
+    let printed = std::process::Command::new(original())
+        .args(["__build-identity"])
+        .arg(original())
+        .output()
+        .unwrap();
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&printed.stdout).trim(),
+        build_identity::for_executable(original()).unwrap()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_help_documents_the_exit_statuses_and_a_bad_command_line_exits_2() {
     let servers = DetachedServers::new();

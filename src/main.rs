@@ -108,6 +108,11 @@ enum CliCommand {
         #[arg(long)]
         handoff: PathBuf,
     },
+    /// Prints the build identity of the executable at `path`, or of this one, which the updater's test override keys
+    /// each binary by: for a dry run of a release, and the rollback check of `docs/validation/0996-auto-update.md`.
+    #[cfg(shaman_updater_test_override)]
+    #[command(name = "__build-identity", hide = true)]
+    BuildIdentity { path: Option<PathBuf> },
     /// The Broker over stdio, as an ACP Provider reaching MCP servers no other way launches it,
     /// its endpoint and token in its environment.
     #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
@@ -172,6 +177,15 @@ async fn main() -> Result<ExitCode> {
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
         Some(CliCommand::ApplyUpdate { handoff }) => {
             return Ok(shaman::updater::run_from_handoff(&handoff).await);
+        }
+        #[cfg(shaman_updater_test_override)]
+        Some(CliCommand::BuildIdentity { path }) => {
+            let identity = match path {
+                Some(path) => shaman::build_identity::for_executable(path)?,
+                None => shaman::build_identity::for_current_executable()?,
+            };
+            println!("{identity}");
+            return Ok(ExitCode::SUCCESS);
         }
         Some(CliCommand::Relay { command }) => {
             return Ok(ExitCode::from(
