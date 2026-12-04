@@ -32,6 +32,7 @@ use crate::support::provider::{ControlledProvider, ControlledProviderSession, as
 mod caps;
 mod failures;
 mod follow_ups;
+mod metering;
 mod posture;
 mod questionnaires;
 mod spawning;

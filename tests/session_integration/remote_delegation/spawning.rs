@@ -101,3 +101,30 @@ async fn a_remote_subagents_settled_stretch_settles_its_row_and_reports_naming_t
     );
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_spawn_the_remote_refuses_is_refused_in_its_words_and_stands_no_row() {
+    let mut paired = PairedServers::start("remote-delegation-spawn-refused", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let missing = paired.serving.workspace().join("missing");
+
+    let refused = delegating
+        .client
+        .refusal("spawn_subagent", remote_researcher(&missing))
+        .await;
+
+    assert!(
+        refused.contains("No directory Shaman can read"),
+        "{refused}"
+    );
+    assert!(refused.contains("Nothing was spawned."), "{refused}");
+    let parent = read_session(&paired.peer, delegating.caller).await;
+    assert!(
+        !parent
+            .activities
+            .iter()
+            .any(|activity| matches!(activity, Activity::Subagent { .. })),
+        "a refused spawn stands no row"
+    );
+    paired.shutdown().await;
+}

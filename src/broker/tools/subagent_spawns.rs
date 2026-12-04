@@ -14,7 +14,8 @@
 //! What a caller may name is its profile's (ADR 0042, ADR 0095): a
 //! `directory` where it reaches other directories, and an `origin` where it
 //! reaches Remotes, which is checked against that Remote's own Providers and
-//! carried no further here.
+//! spawns the Subagent there, its Remote reading the directory it names
+//! (ADR-0095).
 
 use serde::Serialize;
 use serde_json::{Value, json};

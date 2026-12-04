@@ -337,3 +337,55 @@ async fn removing_the_remote_fails_its_working_subagent_tells_the_parent_and_let
     assert!(refused.contains(&session_id.to_string()), "{refused}");
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_wait_on_a_remote_subagent_is_refused_at_once_as_its_pairing_ends() {
+    let mut paired = PairedServers::start("remote-delegation-unpaired-wait", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, _provider) = working_remote(&mut paired, &mut delegating).await;
+    let remove_path = format!("/v1/pairing/remotes/{REMOTE}");
+
+    let (waited, removed) = tokio::join!(
+        delegating.client.call_tool(
+            "wait_subagents",
+            json!({ "ids": [session_id], "timeout_seconds": 600 }),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            paired.peer.ask(Method::DELETE, &remove_path, None).await
+        },
+    );
+    assert!(removed.status().is_success());
+    assert_eq!(waited["isError"], json!(true), "{waited}");
+    let refused = waited["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(refused.contains("pairing"), "{refused}");
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_parents_tree_still_names_its_remote_subagent_after_the_parents_server_restarts() {
+    let mut paired = PairedServers::start("remote-delegation-restart-tree", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    let caller = delegating.caller;
+    drop(delegating);
+
+    paired.peer = paired.peer.restart().await;
+    timeout(PROGRESS_DEADLINE, provider.next_interrupt())
+        .await
+        .expect("the restarted Server stops the remote Subagent")
+        .succeed();
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
+        .await;
+
+    let descriptor = paired.peer.descriptor();
+    let (tree, _) = open_tree(&descriptor, caller).await;
+    let [entry] = tree.subagents.as_slice() else {
+        panic!("one entry: {:?}", tree.subagents);
+    };
+    assert_eq!(entry.session_id, session_id);
+    assert_eq!(entry.origin.as_deref(), Some(REMOTE));
+    assert_eq!(entry.name, "Researcher");
+    paired.shutdown().await;
+}
