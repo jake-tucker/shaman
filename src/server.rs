@@ -2713,9 +2713,10 @@ struct EventStreamState {
     /// The Remotes this stream last pushed, so a change that leaves what a
     /// Client is told as it already has it is not pushed again.
     pushed_remotes: Vec<crate::protocol::Remote>,
-    /// Whether the stream has told the Server's own key, which it tells once,
-    /// as soon as the Server has made it.
-    told_own_key: bool,
+    /// The Server's own key as the stream last told it: told as soon as the
+    /// Server has made it, and again whenever replacing the identity makes
+    /// another.
+    told_own_key: Option<String>,
     identity: watch::Receiver<crate::protocol::IdentityStanding>,
     keepalive: tokio::time::Interval,
     finished: bool,
@@ -2847,12 +2848,10 @@ fn event_stream(
     // knows a Session there is on its own Server. A Server makes its key
     // when it first Serves, redeems an Invite or logs in at a Relay, each of
     // which this stream tells of: where it has none yet, the stream tells
-    // its key on the turn after it is made.
-    let own_key = remotes
-        .own_fingerprint()
-        .ok()
-        .map(|fingerprint| own_key_event(&fingerprint));
-    let told_own_key = own_key.is_some();
+    // its key on the turn after it is made, as it does a key that replacing
+    // the identity makes in place of the last.
+    let told_own_key = remotes.own_fingerprint().ok();
+    let own_key = told_own_key.as_deref().map(own_key_event);
     // The Remotes it is paired with follow, and then each change of them,
     // so a Remote gained, renamed or removed by any Client or command shows
     // in every Client at once. The change watch is read first, so a change
@@ -2926,14 +2925,12 @@ fn event_stream(
         if state.finished {
             return None;
         }
-        if !state.told_own_key
-            && let Ok(fingerprint) = state.remotes.own_fingerprint()
+        if let Ok(fingerprint) = state.remotes.own_fingerprint()
+            && state.told_own_key.as_ref() != Some(&fingerprint)
         {
-            state.told_own_key = true;
-            return Some((
-                Ok::<_, std::convert::Infallible>(own_key_event(&fingerprint)),
-                state,
-            ));
+            let event = own_key_event(&fingerprint);
+            state.told_own_key = Some(fingerprint);
+            return Some((Ok::<_, std::convert::Infallible>(event), state));
         }
         loop {
             tokio::select! {
@@ -6437,7 +6434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_tells_its_own_key_once_it_has_made_one() {
+    async fn a_server_tells_its_own_key_once_it_has_made_one_and_again_once_replaced() {
         let (shutdown, _) = watch::channel(None);
         let (settings, _) = watch::channel(SettingsSnapshot::default());
         let model_catalog = ModelCatalogService::new(
@@ -6531,6 +6528,21 @@ mod tests {
         assert!(names(&next().await, SERVING_LISTENER_EVENT));
         listener.send_replace(ListenerState::Off);
         assert!(names(&next().await, SERVING_LISTENER_EVENT));
+
+        // Replacing the identity makes another key, and how the identity
+        // stands moves with it: the stream's next turn tells the new key,
+        // ahead of the standing that woke it, so a Client names its own
+        // Server by the key it now has.
+        let replaced = identity.make();
+        assert_ne!(replaced, fingerprint);
+        standing.send_modify(|standing| standing.release_build = true);
+        let told = next().await;
+        assert!(names(&told, crate::protocol::OWN_KEY_EVENT), "{told:?}");
+        assert!(format!("{told:?}").contains(&replaced), "{told:?}");
+        assert!(names(
+            &next().await,
+            crate::protocol::IDENTITY_STANDING_EVENT
+        ));
     }
 
     #[tokio::test]
