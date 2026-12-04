@@ -12,11 +12,13 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::protocol::{
-    ActivityStatus, ModelId, ProviderId, SessionReference, SessionTimestamp, SubagentTreeEntry,
-    Waiting,
+    ActivityStatus, ModelId, Outlook, ProviderId, SessionReference, SessionTimestamp,
+    SubagentTreeEntry, Waiting,
 };
 use crate::theme::Theme;
-use shaman_client_model::providers::name_without_catalog;
+use shaman_client_model::{
+    pairings::Reach, providers::name_without_catalog, subagent_tree::EntryLocation,
+};
 
 use super::super::{
     commands::{SemanticCommandId, SemanticInvocation},
@@ -44,6 +46,10 @@ const MONITORING: &str = "monitoring";
 /// of its Model and time, which it has nothing current to say of — and in
 /// place of its Title, where the Remote never said one.
 const NOT_ANSWERING: &str = "not answering";
+
+/// What parts a Remote's name from the Workspace after it on an entry's
+/// location line.
+const REMOTE_SEPARATOR: &str = " · ";
 
 impl Section for SubagentsSection {
     fn name(&self) -> &'static str {
@@ -141,10 +147,12 @@ impl Section for SubagentsSection {
     }
 }
 
-/// A Subagent's entry, and whether it works. It takes two lines: its Marker
-/// and Title, then its name and time beneath, so the Title has the width to
-/// say what the Subagent was asked and the name still says which kind of
-/// agent it was.
+/// A Subagent's entry, and whether it works. It takes two lines where it
+/// works where its spawner does: its Marker and Title, then its name and time
+/// beneath, so the Title has the width to say what the Subagent was asked and
+/// the name still says which kind of agent it was. Where it lives on another
+/// Server or works in another Workspace than its spawner, a third line
+/// between them names where, dimmed.
 fn subagent_row(
     tree: &SubagentTreeReading,
     entry: &TreeEntry<'_>,
@@ -153,8 +161,12 @@ fn subagent_row(
 ) -> (SectionRow, bool) {
     let theme = context.theme;
     let width = usize::from(context.width);
+    let reach = tree.entry_reach(subagent);
     let reference = tree.reference_to(subagent.origin.as_deref(), subagent.session_id);
     let open = reference.as_ref() == Some(context.open);
+    // One on a Server this Client holds no Pairing with says so in its
+    // Model's place, and opens nothing.
+    let not_paired = reach.not_paired();
     let (marker, marker_style) = subagent_marker(subagent.status, theme);
     // One whose Remote does not answer names itself, dimmed, and says nothing
     // of its work: no Marker, outcome, time or Intervention.
@@ -188,42 +200,59 @@ fn subagent_row(
             context,
         )
     };
-    let row = SectionRow {
-        lines: vec![
-            title,
-            detail_line(
-                DetailParts {
-                    guides: entry.continuation_guides(),
-                    name: &subagent.name,
-                    model: if subagent.unanswered {
-                        Some(NOT_ANSWERING)
-                    } else {
-                        // Named as its own Server's catalog names it, where
-                        // the client has heard that catalog.
-                        subagent.model.as_ref().map(|model| {
-                            reference
-                                .as_ref()
-                                .and_then(|reference| {
-                                    context.catalog_names.model(&reference.origin, None, model)
-                                })
-                                .unwrap_or(model.as_str())
-                        })
-                    },
-                    outcome: (!subagent.unanswered)
-                        .then(|| outcome_word(subagent.status).map(|word| (word, marker_style)))
-                        .flatten(),
-                    right: (!subagent.unanswered)
-                        .then(|| right_slot(subagent.waits(), time, theme))
-                        .flatten(),
-                },
-                width,
+    let location = tree.location_beneath_parent(subagent).map(|location| {
+        location_line(
+            location_parts(
+                entry.continuation_guides(),
+                location,
+                reach.origin().or(Some(tree.origin())),
+                &reach,
                 context,
             ),
-        ],
-        // One on a Remote is opened there, turning the Outlook toward it.
+            width,
+            context,
+        )
+    });
+    let mut lines = vec![title];
+    lines.extend(location);
+    lines.push(detail_line(
+        DetailParts {
+            guides: entry.continuation_guides(),
+            name: &subagent.name,
+            model: if subagent.unanswered {
+                Some(NOT_ANSWERING)
+            } else if let Some(not_paired) = not_paired.as_deref() {
+                Some(not_paired)
+            } else {
+                // Named as its own Server's catalog names it, where the
+                // client has heard that catalog.
+                subagent.model.as_ref().map(|model| {
+                    reference
+                        .as_ref()
+                        .and_then(|reference| {
+                            context.catalog_names.model(&reference.origin, None, model)
+                        })
+                        .unwrap_or(model.as_str())
+                })
+            },
+            outcome: (!subagent.unanswered)
+                .then(|| outcome_word(subagent.status).map(|word| (word, marker_style)))
+                .flatten(),
+            right: (!subagent.unanswered)
+                .then(|| right_slot(subagent.waits(), time, theme))
+                .flatten(),
+        },
+        width,
+        context,
+    ));
+    let row = SectionRow {
+        lines,
+        // One on a Remote is opened there, inside this tree. One whose Remote
+        // does not answer opens nothing until it answers again, and one on a
+        // Server this Client holds no Pairing with has nothing to open.
         invocation: reference
             .as_ref()
-            .filter(|reference| *reference != context.open)
+            .filter(|reference| *reference != context.open && !subagent.unanswered)
             .map(|reference| SemanticCommandId::SubagentOpen.on_session(reference.clone())),
         key: Some(SectionRowKey::Session(reference.unwrap_or_else(|| {
             SessionReference::new(tree.origin().clone(), subagent.session_id)
@@ -233,7 +262,8 @@ fn subagent_row(
 }
 
 /// The top-level Session's entry, and whether it works: its own Marker and
-/// Title, and the Provider and Model its Agent Selection names, with the
+/// Title, where any Subagent of the tree works elsewhere the Workspace it
+/// works in, and the Provider and Model its Agent Selection names, with the
 /// time its own Turns took. The rule the entries beneath it hang from begins
 /// beneath its Marker.
 fn top_level_row(
@@ -243,7 +273,7 @@ fn top_level_row(
 ) -> (SectionRow, bool) {
     let top_level = tree.top_level();
     let reference = tree.reference_to(None, top_level.session_id);
-    let (lines, working) = session_lines(
+    let (mut lines, working) = session_lines(
         &SessionParts {
             title: if top_level.title_pending {
                 shaman_client_model::header::INITIALISING_TITLE
@@ -264,6 +294,22 @@ fn top_level_row(
         open,
         context,
     );
+    // Where any Subagent of the tree works elsewhere, the top-level entry
+    // names where it works itself, between its Title and its Selection.
+    if tree.top_level_spans_locations() {
+        let line = location_line(
+            location_parts(
+                tree.top_level_continuation_guides(),
+                tree.top_level_location(),
+                Some(tree.origin()),
+                &Reach::Paired(tree.origin().clone()),
+                context,
+            ),
+            usize::from(context.width),
+            context,
+        );
+        lines.insert(1, line);
+    }
     let row = SectionRow {
         lines,
         invocation: open_invocation(
@@ -561,6 +607,57 @@ struct DetailParts<'a> {
     right: Option<(String, Style)>,
 }
 
+struct LocationParts {
+    guides: String,
+    /// The Remote the Session lives on, where that is not the tree's heading
+    /// Origin.
+    remote: Option<String>,
+    /// The glyph the Remote is named beside, where Icons are drawn.
+    remote_icon: Option<char>,
+    /// The glyph the Workspace is named beside, where Icons are drawn.
+    icon: Option<char>,
+    /// The Workspace's name.
+    workspace: String,
+}
+
+/// What an entry's location line says of `location`, a Session's place on
+/// the Server `lives_on` names — where this Client reaches it — reached as
+/// `reach` says: its Workspace named in that Server's own spelling beside
+/// its Icon, and its Remote beside the Icon the user chose for it.
+fn location_parts(
+    guides: String,
+    location: EntryLocation,
+    lives_on: Option<&Outlook>,
+    reach: &Reach,
+    context: &SectionContext<'_>,
+) -> LocationParts {
+    // One whose Remote does not answer keeps the Workspace it was last known
+    // by, where it was known by one.
+    let workspace = if location.workspace_path.as_os_str().is_empty() {
+        String::new()
+    } else {
+        context
+            .places
+            .workspace_name(lives_on, &location.workspace_path)
+    };
+    let icon = (context.show_icons && !workspace.is_empty()).then(|| {
+        location
+            .workspace_icon
+            .as_deref()
+            .and_then(shaman_icons::glyph)
+            .unwrap_or(shaman_icons::FOLDER)
+    });
+    LocationParts {
+        guides,
+        remote: location.remote,
+        remote_icon: context
+            .show_icons
+            .then(|| context.places.remote_glyph(reach)),
+        icon,
+        workspace,
+    }
+}
+
 struct SelectionParts<'a> {
     guides: String,
     /// The Provider of the Session's Agent Selection, where it has one.
@@ -673,6 +770,64 @@ fn detail_line(
         line.push(word, style);
     }
     line.finish_with(parts.right, width, theme);
+    Line::from(line.spans)
+}
+
+/// An entry's location line, dimmed: the guides carried on beneath its first
+/// line, the Remote the Session lives on beside its glyph where that is not
+/// the tree's heading Origin, and the Workspace it works in beside its Icon.
+/// Where the line runs short the Remote's name gives way first — cut short
+/// with an ellipsis, its glyph kept, then left out with its glyph and what
+/// parts it from the Workspace — and only then is the Workspace's name cut
+/// short, its Icon kept.
+fn location_line(
+    parts: LocationParts,
+    width: usize,
+    context: &SectionContext<'_>,
+) -> Line<'static> {
+    let theme = context.theme;
+    let mut line = Pieces::beside(width, None);
+    line.push_within(&parts.guides, theme.text.subdued);
+    let icon = parts.icon.map(|icon| format!("{icon} "));
+    let workspace_width = icon.as_ref().map_or(0, |icon| icon.width()) + parts.workspace.width();
+    let remote_icon = parts.remote_icon.map(|icon| format!("{icon} "));
+    let remote_icon_width = remote_icon.as_ref().map_or(0, |icon| icon.width());
+    match parts.remote.as_deref() {
+        // A Session with nothing current to say of its Workspace is named by
+        // its Remote alone.
+        Some(remote) if workspace_width == 0 => {
+            let room = line.room_beside(&[]).saturating_sub(remote_icon_width);
+            if room >= remote.width().min(2) {
+                if let Some(remote_icon) = remote_icon {
+                    line.push(remote_icon, theme.text.subdued);
+                }
+                line.push(truncate_to_width(remote, room), theme.text.subdued);
+            }
+        }
+        // The Remote's name keeps at least a character and the ellipsis
+        // where it is cut, its glyph beside it, or gives way altogether.
+        Some(remote) => {
+            let room = line
+                .room_beside(&[])
+                .saturating_sub(workspace_width + REMOTE_SEPARATOR.width() + remote_icon_width);
+            if room >= remote.width().min(2) {
+                if let Some(remote_icon) = remote_icon {
+                    line.push(remote_icon, theme.text.subdued);
+                }
+                line.push(truncate_to_width(remote, room), theme.text.subdued);
+                line.push(REMOTE_SEPARATOR.to_owned(), theme.text.subdued);
+            }
+        }
+        None => {}
+    }
+    if let Some(icon) = icon {
+        line.push_within(&icon, theme.text.subdued);
+    }
+    let room = line.room_beside(&[]);
+    line.push(
+        truncate_to_width(&parts.workspace, room),
+        theme.text.subdued,
+    );
     Line::from(line.spans)
 }
 

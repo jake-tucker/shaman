@@ -296,6 +296,7 @@ pub(super) fn render_with_slots(
                 session_now: state.session_now(),
                 show_icons: state.settings().appearance.show_icons,
                 catalog_names: state.model_picker.catalog_names(),
+                places: state.places(),
             },
         );
     }

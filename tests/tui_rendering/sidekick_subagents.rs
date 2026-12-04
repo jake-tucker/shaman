@@ -47,7 +47,7 @@ impl Sidekick {
     }
 
     fn snapshot(&self) -> SubagentTreeSnapshot {
-        SubagentTreeSnapshot {
+        let mut snapshot = SubagentTreeSnapshot {
             revision: SubagentTreeRevision::INITIAL,
             top_level: SubagentTreeTopLevel {
                 own_working_since: None,
@@ -80,7 +80,12 @@ impl Sidekick {
                     ActivityStatus::Active,
                 ),
             ],
+        };
+        // A Sidekick's Subagents work in the Sidekick Workspace beside it.
+        for subagent in &mut snapshot.subagents {
+            subagent.workspace_path = self.root.join("sidekick");
         }
+        snapshot
     }
 }
 

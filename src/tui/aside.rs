@@ -40,6 +40,7 @@ use super::{
     shimmer,
     side_column::{Side, SideColumn, ToggleStep},
     slots::truncate_to_width,
+    subagent_place::Places,
 };
 
 mod section;
@@ -366,6 +367,7 @@ impl Aside {
             now: presentation.session_now,
             show_icons: presentation.show_icons,
             catalog_names: presentation.catalog_names,
+            places: presentation.places,
         };
         built_in_sections()
             .into_iter()
@@ -844,6 +846,8 @@ pub(super) struct AsidePresentation<'a> {
     pub(super) show_icons: bool,
     /// How each Server's latest catalog names its Providers and Models.
     pub(super) catalog_names: CatalogNames<'a>,
+    /// How the client names where a Session works.
+    pub(super) places: Places<'a>,
 }
 
 fn focus_at(entries: &[FocusEntry], position: usize) -> AsideFocus {

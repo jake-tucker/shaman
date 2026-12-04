@@ -1674,6 +1674,15 @@ impl TuiState {
             .and_then(|icon| shaman_icons::glyph(icon))
     }
 
+    /// What the client names where a Session works by: each Server's
+    /// Workspace paths and the Icons chosen for the Remotes.
+    pub(super) fn places(&self) -> super::subagent_place::Places<'_> {
+        super::subagent_place::Places {
+            paths: self.model.checkouts_and_paths(),
+            remote_icons: &self.remote_icons,
+        }
+    }
+
     /// Takes the Icons a listing of the Remotes says they carry as the ones
     /// they now have. A listing names every Remote paired, so one it names
     /// with no Icon has none, and one it does not name is paired no longer.
@@ -13496,6 +13505,7 @@ impl Application {
                 session_now: self.state.session_now(),
                 show_icons: self.state.settings().appearance.show_icons,
                 catalog_names: self.state.model_picker.catalog_names(),
+                places: self.state.places(),
             },
         )
     }

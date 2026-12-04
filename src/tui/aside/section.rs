@@ -14,7 +14,9 @@ use ratatui::text::Line;
 use crate::protocol::{SessionReference, SessionTimestamp};
 use crate::theme::Theme;
 
-use super::super::{commands::SemanticInvocation, model_picker::CatalogNames, shimmer};
+use super::super::{
+    commands::SemanticInvocation, model_picker::CatalogNames, shimmer, subagent_place::Places,
+};
 use super::SubagentTreeReading;
 
 /// What a Section is told about the open Session. Every field is a reading
@@ -41,6 +43,9 @@ pub(in crate::tui) struct SectionContext<'a> {
     /// Providers and Models, for naming a Session's Agent Selection as its
     /// own Server does.
     pub(in crate::tui) catalog_names: CatalogNames<'a>,
+    /// How the client names where a Session works: its Workspace in its own
+    /// Server's spelling, and its Remote beside the Icon chosen for it.
+    pub(in crate::tui) places: Places<'a>,
 }
 
 /// The tree the open Session belongs to, as far as the Aside knows it.

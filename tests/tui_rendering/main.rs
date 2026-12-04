@@ -55,6 +55,7 @@ mod sidebar;
 mod sidekick;
 mod sidekick_subagents;
 mod subagent_picker;
+mod subagent_places;
 mod subagent_view;
 mod subagent_wait;
 mod support;
