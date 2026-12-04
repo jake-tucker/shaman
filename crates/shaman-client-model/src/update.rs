@@ -336,6 +336,9 @@ pub struct UpdateStanding {
     rollback_claims: Vec<Uuid>,
     /// The rollbacks heard and claimed, until the claim is answered.
     rollbacks_claiming: Vec<RollbackNotice>,
+    /// The last rollback the Server gave this Client the Notice of, whose log
+    /// stays to be found once the Notice is gone.
+    rolled_back: Option<RollbackNotice>,
     apply: Option<ApplyProgress>,
     /// The build this machine's Server answered as last.
     local_build: Option<String>,
@@ -932,6 +935,7 @@ impl UpdateStanding {
                 };
                 let held = self.rollbacks_claiming.remove(position);
                 if claimed {
+                    self.rolled_back = Some(held.clone());
                     return UpdateHeard::RolledBack(held);
                 }
             }
@@ -1059,6 +1063,12 @@ impl UpdateStanding {
         self.refusal.as_deref()
     }
 
+    /// The last rollback this Client was given the Notice of, its log among
+    /// it.
+    pub fn rolled_back(&self) -> Option<&RollbackNotice> {
+        self.rolled_back.as_ref()
+    }
+
     /// The Sessions working on this machine, as last read.
     pub fn local_work(&self) -> &LocalWork {
         &self.local_work
@@ -1090,8 +1100,8 @@ pub fn track_words(track: ReleaseTrack) -> &'static str {
 /// at the handoff, which each Client words as it hands over its own way.
 pub fn apply_step_words(step: ApplyStep, target: &str) -> Option<String> {
     Some(match step {
-        ApplyStep::Stopping => "Stopping the local server…".to_owned(),
-        ApplyStep::Snapshotting => "Snapshotting the session database…".to_owned(),
+        ApplyStep::Stopping => "Stopping local server…".to_owned(),
+        ApplyStep::Snapshotting => "Snapshotting session database…".to_owned(),
         ApplyStep::Replacing => "Replacing installed binaries…".to_owned(),
         ApplyStep::Starting => format!("Starting v{target} and verifying /health…"),
         ApplyStep::Handoff => return None,

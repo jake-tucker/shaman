@@ -588,8 +588,8 @@ fn an_apply_steps_through_the_helpers_journal_over_the_whole_frame() {
     let shown = screen(&application, 120, 30);
     for said in [
         " Updating Shaman to v0.6.0 ",
-        "✓ Stopping the local server…",
-        "✓ Snapshotting the session database…",
+        "✓ Stopping local server…",
+        "✓ Snapshotting session database…",
         "Replacing installed binaries…",
         "· Starting v0.6.0 and verifying /health…",
         "If v0.6.0 fails to start, Shaman restores v0.5.3",
@@ -876,10 +876,19 @@ fn a_rollback_clears_the_overlay_and_is_told_once_given() {
     );
     let shown = screen(&application, 120, 30);
     assert!(
-        shown.contains(&format!(
-            "× Update to v0.6.0 failed and was rolled back to v0.5.3 · see {}",
-            PathBuf::from("state").join("update.log").display()
-        )),
+        shown.contains("× Update to v0.6.0 failed and was rolled back to v0.5.3 · see the log"),
+        "{shown}"
+    );
+    // The log it points at is named in `/update`.
+    open_update(&mut application);
+    let shown = screen(&application, 140, 32);
+    assert!(
+        shown.contains(
+            &PathBuf::from("state")
+                .join("update.log")
+                .display()
+                .to_string()
+        ),
         "{shown}"
     );
 }

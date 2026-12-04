@@ -236,7 +236,8 @@ impl ApplicationNotice {
 
     /// Reports that an update failed and was rolled back, in the rollback
     /// `notice`, whose Notice the Server gave this Client: which versions, in
-    /// the shared model's words, and the update's log, which says why.
+    /// the shared model's words, and that the update's log says why — which
+    /// log `/update` names.
     pub(super) fn receive_update_rolled_back(
         &mut self,
         notice: &crate::protocol::update::RollbackNotice,
@@ -245,9 +246,8 @@ impl ApplicationNotice {
             NoticeIdentity::UpdateRolledBack(notice.id),
             SettingsDiagnosticSeverity::Error,
             format!(
-                "{} · see {}",
+                "{} · {LOG_POINTER}",
                 shaman_client_model::update::rollback_notice_text(notice),
-                notice.log_path.display()
             ),
         );
     }
@@ -812,7 +812,7 @@ impl Notice {
                     | NoticeIdentity::NewerRemote(_)
                     | NoticeIdentity::InstallFailed(_)
                     | NoticeIdentity::Identity { .. }
-                    // It names the update's own log, not the Client's.
+                    // It points at the update's own log, which `/update` names, not the Client's.
                     | NoticeIdentity::UpdateRolledBack(_)
             )
         });

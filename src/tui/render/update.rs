@@ -336,6 +336,22 @@ fn rail_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>>
     if let Some(refusal) = standing.refusal() {
         lines.extend(wrap(refusal, width, theme.feedback.error));
     }
+    // Where the rollback's Notice pointed its reader, "the log", is named here.
+    if let Some(rolled_back) = standing.rolled_back() {
+        lines.push(Line::default());
+        lines.extend(wrap(
+            &format!(
+                "Update to v{} was rolled back. Log:",
+                rolled_back.attempted_version
+            ),
+            width,
+            theme.text.subdued,
+        ));
+        lines.push(Line::styled(
+            truncate_middle_to_width(&rolled_back.log_path.display().to_string(), width),
+            theme.text.subdued,
+        ));
+    }
     lines
 }
 
