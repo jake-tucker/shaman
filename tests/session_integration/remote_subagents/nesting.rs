@@ -3,8 +3,6 @@
 //! as well as the Serving Server's, counting as deep as the Peer counts
 //! above it — and never anything on another Remote (ADR-0044, ADR-0095).
 
-use crate::support::broker::McpClient;
-
 use super::*;
 
 #[tokio::test]

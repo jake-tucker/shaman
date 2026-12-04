@@ -27,7 +27,7 @@ async fn a_peer_spawns_a_subagent_that_lives_here_as_its_own_listed_nowhere() {
     assert_eq!(
         delegated,
         format!(
-            "Delegated to you through Shaman by the Agent \"planner\" on {peer_name}.\n\n\
+            "Delegated to you through Shaman by the agent \"planner\" on {peer_name}.\n\n\
              Map the seams of the storage layer."
         ),
         "the Delegation reaches the Subagent's Provider naming who sent it, and from where"
@@ -215,6 +215,88 @@ async fn a_spawn_naming_a_worktree_begins_at_its_root_in_the_named_directorys_re
         shaman::paths::canonical(start.execution_directory()).unwrap(),
         shaman::paths::canonical(&worktree.directory).unwrap(),
         "the Subagent begins at the Worktree's root"
+    );
+
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_spawn_into_the_sidekick_workspace_or_a_bare_repositorys_root_is_refused() {
+    use crate::session_integration::repositories::git;
+
+    let paired = PairedServers::start("remote-spawn-refused-places", timings()).await;
+    let sidekick: Value = paired
+        .serving
+        .ask(Method::POST, "/v1/workspaces/sidekick", None)
+        .await
+        .json()
+        .await
+        .expect("decode the Sidekick Workspace");
+    let sidekick = std::path::PathBuf::from(
+        sidekick["workspace"]["path"]
+            .as_str()
+            .expect("the Sidekick Workspace has a path"),
+    );
+    let within = sidekick.join("notes");
+    std::fs::create_dir_all(&within).expect("make a directory within the Sidekick Workspace");
+    for directory in [&sidekick, &within] {
+        let request = spawn_request(
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            directory,
+        );
+        assert_eq!(
+            refused_with(spawn(&paired.peer, &request).await).await,
+            (
+                StatusCode::CONFLICT,
+                SessionErrorCode::SidekickWorkspaceSession
+            ),
+            "{}",
+            directory.display()
+        );
+    }
+
+    let bare = paired.serving.workspace().join("atlas.git");
+    std::fs::create_dir_all(&bare).expect("create a bare Repository");
+    git(&bare, &["init", "--bare"]);
+    let request = spawn_request(SessionId::new(), SessionId::new(), SessionId::new(), &bare);
+    assert_eq!(
+        refused_with(spawn(&paired.peer, &request).await).await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            SessionErrorCode::InvalidWorkspace
+        ),
+        "a bare Repository's root is no place to work without a Worktree"
+    );
+
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn retries_of_one_spawn_racing_each_other_spawn_it_once_and_are_answered_alike() {
+    let mut paired = PairedServers::start("remote-spawn-race", timings()).await;
+    let request = spawn_request(
+        SessionId::new(),
+        SessionId::new(),
+        SessionId::new(),
+        paired.serving.workspace(),
+    );
+    let (first, second) =
+        tokio::join!(spawn(&paired.peer, &request), spawn(&paired.peer, &request));
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK, "{:?}", second.text().await);
+    let first: SpawnBrokeredSubagentResponse = first.json().await.expect("decode the answer");
+    let second: SpawnBrokeredSubagentResponse = spawn(&paired.peer, &request)
+        .await
+        .json()
+        .await
+        .expect("decode the answer");
+    assert_eq!(first, second);
+    run_spawned(&mut paired.serving.provider).await;
+    assert!(
+        paired.serving.provider.try_next_start().is_none(),
+        "it was spawned once"
     );
 
     paired.shutdown().await;

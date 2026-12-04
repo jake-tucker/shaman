@@ -5,23 +5,6 @@
 
 use super::*;
 
-/// Reads `session_id` on `server` until it is gone.
-async fn until_gone(server: &HostedServer, session_id: SessionId, what: &str) {
-    timeout(PROGRESS_DEADLINE, async {
-        loop {
-            let response = server
-                .ask(Method::GET, &format!("/v1/sessions/{session_id}"), None)
-                .await;
-            if response.status() == StatusCode::NOT_FOUND {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what}"));
-}
-
 #[tokio::test]
 async fn revoking_a_peer_stops_and_deletes_every_subagent_it_owns() {
     let mut paired = PairedServers::start("remote-revoked", timings()).await;

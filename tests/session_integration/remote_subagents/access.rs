@@ -160,3 +160,216 @@ async fn first_tree_snapshot(response: reqwest::Response) -> SubagentTreeSnapsho
         .expect("the event reads");
     serde_json::from_str(&event.data).expect("the stream opens with the tree")
 }
+
+#[tokio::test]
+async fn another_peer_answers_what_a_subagent_it_does_not_own_asks() {
+    use shaman::protocol::{
+        Approval, ApprovalId, ApprovalSubject, Decision, Question, Questionnaire, QuestionnaireId,
+    };
+
+    let mut paired = PairedServers::start("remote-access-answers", timings()).await;
+    let (session_id, mut provider) = working_subagent(&mut paired).await;
+    let (other, _) = paired
+        .another_peer("remote-access-answers", timings())
+        .await;
+    let approval = Approval {
+        id: ApprovalId::new(),
+        subject: ApprovalSubject::Command {
+            command: "cargo nextest run".into(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        reason: None,
+    };
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::ApprovalRequested {
+            approval: approval.clone(),
+            tool_activity_id: None,
+        })
+        .await;
+    let decided = other
+        .ask_remote(
+            REMOTE,
+            Method::POST,
+            &format!(
+                "/v1/sessions/{session_id}/approvals/{}/decision",
+                approval.id
+            ),
+            Some(&serde_json::to_value(Decision::Accept).unwrap()),
+        )
+        .await;
+    assert_eq!(decided.status(), StatusCode::NO_CONTENT);
+    let (decided_id, decision) = timeout(PROGRESS_DEADLINE, provider.next_decision())
+        .await
+        .expect("another Peer's Decision reaches the Subagent's Provider");
+    assert_eq!((decided_id, decision), (approval.id, Decision::Accept));
+
+    let questionnaire = Questionnaire {
+        id: QuestionnaireId::new(),
+        questions: vec![Question {
+            id: "target".into(),
+            title: None,
+            text: "Which target?".into(),
+            choices: Vec::new(),
+            multiple: false,
+            freeform: true,
+            combine_freeform: false,
+            secret: false,
+            required: false,
+        }],
+    };
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::QuestionnaireRequested {
+            questionnaire: questionnaire.clone(),
+        })
+        .await;
+    let answered = other
+        .ask_remote(
+            REMOTE,
+            Method::POST,
+            &format!(
+                "/v1/sessions/{session_id}/questionnaires/{}",
+                questionnaire.id
+            ),
+            Some(&json!({ "kind": "decline" })),
+        )
+        .await;
+    assert!(answered.status().is_success(), "{:?}", answered.status());
+    let (answered_id, _) = timeout(PROGRESS_DEADLINE, provider.next_questionnaire_submission())
+        .await
+        .expect("another Peer's answer reaches the Subagent's Provider");
+    assert_eq!(answered_id, questionnaire.id);
+
+    other.shutdown().await;
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_serving_servers_own_user_moves_a_subagent_but_neither_prompts_nor_settles_it() {
+    use shaman::protocol::{MoveDestination, MoveSessionRequest, PromptDelivery};
+
+    let mut paired = PairedServers::start("remote-access-local", timings()).await;
+    let (session_id, _provider) = working_subagent(&mut paired).await;
+    let elsewhere = paired.serving.workspace().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("make another directory");
+
+    let moved = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/move"),
+            Some(
+                &serde_json::to_value(MoveSessionRequest {
+                    destination: MoveDestination::Directory { path: elsewhere },
+                })
+                .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(
+        moved.status(),
+        StatusCode::OK,
+        "the Serving Server's own user Moves it: {:?}",
+        moved.text().await
+    );
+
+    let prompted = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&json!({
+                "prompt": {
+                    "id": shaman::protocol::PromptId::new(),
+                    "text": "Do something else.",
+                    "skill_invocations": [],
+                },
+                "delivery": PromptDelivery::Queue,
+            })),
+        )
+        .await;
+    assert_eq!(
+        refused_with(prompted).await,
+        (StatusCode::CONFLICT, SessionErrorCode::SubagentSession),
+        "a Subagent takes no Prompt of its own"
+    );
+    let settled = paired
+        .serving
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/settlement"),
+            Some(&json!({ "settled": true })),
+        )
+        .await;
+    assert_eq!(
+        refused_with(settled).await,
+        (StatusCode::CONFLICT, SessionErrorCode::SubagentSession),
+        "nor is it set aside on its own"
+    );
+
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_owning_peers_delete_takes_the_tree_beneath_and_reclaims_its_managed_worktree() {
+    use crate::session_integration::repositories::git;
+
+    let mut paired = PairedServers::start("remote-access-cascade", timings()).await;
+    let repository = paired.serving.workspace().join("atlas");
+    std::fs::create_dir_all(&repository).expect("create a Repository");
+    git(&repository, &["init", "-b", "main"]);
+    git(
+        &repository,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    );
+    let session_id = SessionId::new();
+    let request = spawn_request(session_id, SessionId::new(), SessionId::new(), &repository);
+    let (_provider, mut client) = handed_subagent(&mut paired, &request).await;
+    let mut spawn = local_spawn("reader");
+    spawn["worktree"] = json!("read-tests");
+    let answer = client.call_tool("spawn_subagent", spawn).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let child: SessionId =
+        serde_json::from_value(answer["structuredContent"]["session_id"].clone())
+            .expect("the answer names the Subagent");
+    let worktree = std::path::PathBuf::from(
+        answer["structuredContent"]["worktree"]["directory"]
+            .as_str()
+            .expect("the answer names the Worktree"),
+    );
+    let (_child_provider, _) = started_on_broker(&mut paired.serving.provider).await;
+    assert!(worktree.exists());
+
+    let deleted = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::DELETE,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    until_gone(
+        &paired.serving,
+        child,
+        "the Subagent beneath it goes with it",
+    )
+    .await;
+    timeout(PROGRESS_DEADLINE, async {
+        while worktree.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Managed Worktree no Session references now is reclaimed");
+
+    paired.shutdown().await;
+}

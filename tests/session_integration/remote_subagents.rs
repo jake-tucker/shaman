@@ -24,17 +24,20 @@ use shaman::server::ServerTimings;
 use tokio::time::timeout;
 
 use crate::support::PROGRESS_DEADLINE;
+use crate::support::broker::McpClient;
 use crate::support::paired_servers::{HostedServer, PairedServers, REMOTE};
 use crate::support::provider::{ControlledProvider, ControlledProviderSession};
 
 mod access;
 mod delegations;
 mod events;
+mod ids;
 mod metering;
 mod nesting;
 mod pairing_ends;
 mod posture;
 mod readings;
+mod restarts;
 mod spawning;
 
 /// The timings every Server below runs by: its streams' keep-alive and the
@@ -42,6 +45,7 @@ mod spawning;
 fn timings() -> ServerTimings {
     ServerTimings {
         sse_keepalive_interval: std::time::Duration::from_millis(50),
+        orphaned_subagent_retry: std::time::Duration::from_millis(50),
         ..ServerTimings::default()
     }
 }
@@ -242,7 +246,7 @@ fn delegation(act: shaman::protocol::ActId, message: &str, delivery: &str) -> Va
 /// The Delegation `message` as the Subagent's Provider receives it from
 /// the Peer's Agent `planner` on the Peer `peer_name`.
 fn delegated(peer_name: &str, message: &str) -> String {
-    format!("Delegated to you through Shaman by the Agent \"planner\" on {peer_name}.\n\n{message}")
+    format!("Delegated to you through Shaman by the agent \"planner\" on {peer_name}.\n\n{message}")
 }
 
 /// The name the Serving Server of `paired` knows its Peer by.
@@ -255,4 +259,69 @@ async fn peer_name(paired: &PairedServers) -> String {
         .find(|peer| peer.fingerprint == paired.peer_fingerprint)
         .expect("the Serving Server lists its Peer")
         .name
+}
+
+/// Reads `session_id` on `server` until it is gone.
+async fn until_gone(server: &HostedServer, session_id: SessionId, what: &str) {
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let response = server
+                .ask(Method::GET, &format!("/v1/sessions/{session_id}"), None)
+                .await;
+            if response.status() == StatusCode::NOT_FOUND {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A remote brokered Subagent spawned for the Peer of `paired` as
+/// `request` asks, its first Turn under way, and the MCP client its own
+/// Agent is on the Serving Server's Broker.
+async fn handed_subagent(
+    paired: &mut PairedServers,
+    request: &Value,
+) -> (ControlledProviderSession, McpClient) {
+    spawned(&paired.peer, request).await;
+    started_on_broker(&mut paired.serving.provider).await
+}
+
+/// The next brokered Subagent's Provider started on `provider`'s double, its
+/// first Turn taken up, and the MCP client its Agent is.
+async fn started_on_broker(
+    provider: &mut ControlledProvider,
+) -> (ControlledProviderSession, McpClient) {
+    let start = timeout(PROGRESS_DEADLINE, provider.next_start())
+        .await
+        .expect("the Subagent's Provider is asked to start");
+    let handoff = start
+        .broker()
+        .cloned()
+        .expect("a brokered Subagent is handed the Broker");
+    let mut session = start.succeed(AgentIdentity {
+        agent: AgentId::new("claude-agent"),
+        selection: haiku(),
+    });
+    timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("the Delegation reaches the Subagent's Provider")
+        .succeed();
+    let mut client = McpClient::handed(&handoff);
+    client.initialize().await;
+    (session, client)
+}
+
+/// What a Subagent's Agent asks `spawn_subagent` to spawn on the Serving
+/// Server, named `name`.
+fn local_spawn(name: &str) -> Value {
+    json!({
+        "provider": "claude",
+        "model": "haiku",
+        "name": name,
+        "description": "Read the tests",
+        "prompt": "Read the tests.",
+    })
 }

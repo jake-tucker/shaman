@@ -264,3 +264,147 @@ async fn a_questionnaire_asked_in_its_tree_is_owed_to_the_peer() {
     other.shutdown().await;
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn the_stream_tells_its_reading_moving_with_nothing_else_to_tell_it() {
+    let mut paired = PairedServers::start("remote-events-reading", timings()).await;
+    let (session_id, provider) = working_subagent(&mut paired).await;
+    let (_, mut events) = follow(&paired.peer, session_id, None).await;
+
+    delegate(
+        &paired.peer,
+        session_id,
+        &delegation(ActId::new(), "Then the changelog.", "queue"),
+    )
+    .await;
+    let told = events_until(&mut events, |event| {
+        matches!(
+            event,
+            BrokeredSubagentEvent::ReadingChanged { reading } if reading.queued_delegations == 1
+        )
+    })
+    .await;
+    assert!(
+        told.iter()
+            .all(|event| !matches!(event.event, BrokeredSubagentEvent::SubagentReport { .. })),
+        "a Delegation queued moves the reading alone: {told:?}"
+    );
+
+    write_agent_message(&provider, "Halfway there.").await;
+    events_until(&mut events, |event| {
+        matches!(
+            event,
+            BrokeredSubagentEvent::ReadingChanged { reading }
+                if reading.message.as_deref() == Some("Halfway there.")
+        )
+    })
+    .await;
+
+    drop(events);
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_stream_tells_its_tree_growing_and_its_work_ending_with_nothing_more_to_come() {
+    use shaman::provider::{ProviderWatchId, ProviderWatchOutcome};
+
+    let mut paired = PairedServers::start("remote-events-tree", timings()).await;
+    let session_id = SessionId::new();
+    let request = spawn_request(
+        session_id,
+        SessionId::new(),
+        SessionId::new(),
+        paired.serving.workspace(),
+    );
+    let (provider, mut client) = handed_subagent(&mut paired, &request).await;
+    let (_, mut events) = follow(&paired.peer, session_id, None).await;
+
+    let child = client.spawn_subagent(local_spawn("reader")).await;
+    let (_child_provider, _) = started_on_broker(&mut paired.serving.provider).await;
+    let told = events_until(&mut events, |event| {
+        matches!(
+            event,
+            BrokeredSubagentEvent::TreeChanged { update }
+                if matches!(
+                    &update.change,
+                    shaman::protocol::SubagentTreeChange::SubagentSpawned { entry }
+                        if entry.session_id == child
+                )
+        )
+    })
+    .await;
+    assert!(!told.is_empty());
+
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::WatchStarted {
+            watch_id: ProviderWatchId::new("ci"),
+            description: "Watching CI".to_owned(),
+        })
+        .await;
+    complete(&provider).await;
+    let report = events_until(&mut events, |event| {
+        matches!(event, BrokeredSubagentEvent::SubagentReport { .. })
+    })
+    .await;
+    let Some(BrokeredSubagentEvent::SubagentReport { left_running, .. }) =
+        report.last().map(|event| &event.event)
+    else {
+        unreachable!()
+    };
+    assert_eq!(left_running.watches, vec!["Watching CI".to_owned()]);
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::WatchSettled {
+            watch_id: ProviderWatchId::new("ci"),
+            outcome: ProviderWatchOutcome::Stopped,
+            summary: None,
+            woke_agent: false,
+        })
+        .await;
+    let ended = events_until(&mut events, |event| {
+        matches!(event, BrokeredSubagentEvent::SubagentWorkEnded { .. })
+    })
+    .await;
+    assert!(matches!(
+        ended.last().map(|event| &event.event),
+        Some(BrokeredSubagentEvent::SubagentWorkEnded {
+            ending: shaman::protocol::WorkEnding::WatchesWokeNoOne,
+            ..
+        })
+    ));
+
+    drop(events);
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_stream_ends_telling_its_tree_deleted_as_its_peer_deletes_it() {
+    let mut paired = PairedServers::start("remote-events-deleted", timings()).await;
+    let (session_id, _provider) = working_subagent(&mut paired).await;
+    let (snapshot, mut events) = follow(&paired.peer, session_id, None).await;
+
+    let deleted = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::DELETE,
+            &format!("/v1/sessions/{session_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let told = events_until(&mut events, |event| {
+        matches!(
+            event,
+            BrokeredSubagentEvent::TreeChanged { update }
+                if update.change == shaman::protocol::SubagentTreeChange::TreeDeleted
+        )
+    })
+    .await;
+    assert!(told.last().is_some_and(|event| event.seq > snapshot.seq));
+    let after = timeout(PROGRESS_DEADLINE, events.next())
+        .await
+        .expect("the stream ends");
+    assert!(after.is_none(), "nothing follows its deletion: {after:?}");
+
+    paired.shutdown().await;
+}

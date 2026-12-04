@@ -113,3 +113,123 @@ async fn another_peer_sends_no_work_to_a_subagent_it_does_not_own() {
     other.shutdown().await;
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn retries_of_one_delegation_racing_each_other_deliver_it_once() {
+    let mut paired = PairedServers::start("remote-delegate-race", timings()).await;
+    let (session_id, mut provider) = working_subagent(&mut paired).await;
+    complete(&provider).await;
+    read_until(
+        &paired.serving,
+        session_id,
+        "its stretch settles",
+        |snapshot| snapshot.session.working_since.is_none(),
+    )
+    .await;
+
+    let request = delegation(ActId::new(), "Now the tests.", "steer");
+    let (first, second, ()) = tokio::join!(
+        delegate(&paired.peer, session_id, &request),
+        delegate(&paired.peer, session_id, &request),
+        async {
+            timeout(PROGRESS_DEADLINE, provider.next_turn())
+                .await
+                .expect("the Delegation resumes the Subagent")
+                .succeed();
+        }
+    );
+    let first: SendBrokeredDelegationResponse = first.json().await.expect("decode the answer");
+    let second: SendBrokeredDelegationResponse = second.json().await.expect("decode the answer");
+    assert_eq!(first, second, "both arrivals are answered alike");
+    assert_eq!(
+        read_session(&paired.serving, session_id).await.turns.len(),
+        2,
+        "and it was delivered once"
+    );
+
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_peers_concurrency_cap_holds_a_resume_and_a_queued_delegations_turn_coming() {
+    use shaman::protocol::{BrokeredSubagentEvent, SubagentReportOutcome, SubagentStretch};
+
+    let mut paired = PairedServers::start("remote-delegate-capped", timings()).await;
+    let root = SessionId::new();
+    let workspace = paired.serving.workspace().to_owned();
+    let first = SessionId::new();
+    spawned(
+        &paired.peer,
+        &spawn_request(first, SessionId::new(), root, &workspace),
+    )
+    .await;
+    let (first_provider, _) = run_spawned(&mut paired.serving.provider).await;
+    let second = SessionId::new();
+    spawned(
+        &paired.peer,
+        &spawn_request(second, SessionId::new(), root, &workspace),
+    )
+    .await;
+    let (_second_provider, _) = run_spawned(&mut paired.serving.provider).await;
+
+    // The Peer lowers its cap to one Subagent at work in its tree, with two
+    // at work here: what is queued behind the first cannot begin as it ends.
+    let mut queued = delegation(ActId::new(), "Then the changelog.", "queue");
+    queued["origin_max_concurrent"] = json!(1);
+    let queued: SendBrokeredDelegationResponse = delegate(&paired.peer, first, &queued)
+        .await
+        .json()
+        .await
+        .expect("decode the queued answer");
+    assert_eq!(queued.delivered, BrokeredDelegationOutcome::Queued);
+    let followed = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::GET,
+            &format!("/v1/sessions/{first}/brokered-events"),
+            None,
+        )
+        .await;
+    use eventsource_stream::Eventsource;
+    use futures_util::StreamExt;
+    let mut events = followed.bytes_stream().eventsource();
+    complete(&first_provider).await;
+    let dropped = timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let event = events
+                .next()
+                .await
+                .expect("the stream stays open")
+                .expect("the event reads");
+            let Ok(event) =
+                serde_json::from_str::<shaman::protocol::SequencedBrokeredEvent>(&event.data)
+            else {
+                continue;
+            };
+            if let BrokeredSubagentEvent::SubagentReport {
+                stretch: SubagentStretch::Unbegun,
+                outcome,
+                dropped_queued_delegations,
+                ..
+            } = event.event
+            {
+                return (outcome, dropped_queued_delegations);
+            }
+        }
+    })
+    .await
+    .expect("the Delegation that could not begin is reported standing alone");
+    assert_eq!(dropped, (SubagentReportOutcome::Failed, 1));
+    drop(events);
+
+    let mut resumed = delegation(ActId::new(), "Now the tests.", "steer");
+    resumed["origin_max_concurrent"] = json!(1);
+    assert_eq!(
+        refused_with(delegate(&paired.peer, first, &resumed).await).await,
+        (StatusCode::CONFLICT, SessionErrorCode::SubagentCapReached),
+        "nor may it be resumed while the other works"
+    );
+
+    paired.shutdown().await;
+}

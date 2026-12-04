@@ -283,6 +283,12 @@ impl HostedServer {
     /// timings it ran by, Serving again where it Served, reached by way of
     /// the route it was.
     pub async fn restart(self) -> Self {
+        self.restart_with(|_| {}).await
+    }
+
+    /// The same Server stopped, its data directory `meanwhile` handed while
+    /// it is stopped, and started again as [`Self::restart`] starts it.
+    pub async fn restart_with(self, meanwhile: impl FnOnce(&std::path::Path)) -> Self {
         let Self {
             server,
             config,
@@ -293,6 +299,7 @@ impl HostedServer {
             ..
         } = self;
         server.shutdown().await.expect("stop the Server");
+        meanwhile(config.data_dir());
         let (server, provider, runtime) = Self::spawn(&config, &timings, &hosted).await;
         let restarted = Self {
             server,

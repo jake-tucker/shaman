@@ -96,3 +96,107 @@ async fn a_subagent_takes_its_spawners_posture_as_it_spawns_and_as_its_peer_chan
     other.shutdown().await;
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_posture_the_peer_sets_reaches_the_subagents_own_subagents_here() {
+    let mut paired = PairedServers::start("remote-posture-cascade", timings()).await;
+    let session_id = SessionId::new();
+    let mut request = spawn_request(
+        session_id,
+        SessionId::new(),
+        SessionId::new(),
+        paired.serving.workspace(),
+    );
+    request["spawner_posture"] = json!({
+        "value": claude(ClaudePermissionMode::AcceptEdits),
+        "pinned": true,
+    });
+    let (_provider, mut client) = handed_subagent(&mut paired, &request).await;
+    let child = client.spawn_subagent(local_spawn("reader")).await;
+    let (_child_provider, _) = started_on_broker(&mut paired.serving.provider).await;
+    read_until(
+        &paired.serving,
+        child,
+        "its Subagent inherits its posture",
+        |snapshot| {
+            snapshot
+                .session
+                .approval_posture
+                .as_ref()
+                .map(|posture| &posture.value)
+                == Some(&claude(ClaudePermissionMode::AcceptEdits))
+        },
+    )
+    .await;
+
+    let updated = paired
+        .peer
+        .ask_remote(
+            REMOTE,
+            Method::PUT,
+            &format!("/v1/sessions/{session_id}/remote-parent-posture"),
+            Some(&json!({
+                "spawner_posture": {
+                    "value": claude(ClaudePermissionMode::DontAsk),
+                    "pinned": true,
+                }
+            })),
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+    read_until(
+        &paired.serving,
+        child,
+        "the new posture reaches its Subagent",
+        |snapshot| {
+            snapshot
+                .session
+                .approval_posture
+                .as_ref()
+                .map(|posture| &posture.value)
+                == Some(&claude(ClaudePermissionMode::DontAsk))
+        },
+    )
+    .await;
+
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_idle_subagent_resumed_takes_the_posture_its_spawner_holds_now() {
+    let mut paired = PairedServers::start("remote-posture-resume", timings()).await;
+    let (session_id, mut provider) = working_subagent(&mut paired).await;
+    complete(&provider).await;
+    read_until(
+        &paired.serving,
+        session_id,
+        "its stretch settles",
+        |snapshot| snapshot.session.working_since.is_none(),
+    )
+    .await;
+
+    let mut request = delegation(shaman::protocol::ActId::new(), "Now the tests.", "steer");
+    request["spawner_posture"] = json!({
+        "value": claude(ClaudePermissionMode::BypassPermissions),
+        "pinned": false,
+    });
+    let (answer, ()) = tokio::join!(delegate(&paired.peer, session_id, &request), async {
+        timeout(PROGRESS_DEADLINE, provider.next_turn())
+            .await
+            .expect("the Delegation resumes the Subagent")
+            .succeed();
+    });
+    assert_eq!(answer.status(), StatusCode::OK);
+    let snapshot = read_session(&paired.serving, session_id).await;
+    let posture = snapshot
+        .session
+        .approval_posture
+        .expect("it holds a posture");
+    assert_eq!(
+        posture.value,
+        claude(ClaudePermissionMode::BypassPermissions)
+    );
+    assert!(!posture.pinned);
+
+    paired.shutdown().await;
+}
