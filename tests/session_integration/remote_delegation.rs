@@ -32,6 +32,7 @@ use crate::support::provider::{ControlledProvider, ControlledProviderSession, as
 mod caps;
 mod follow_ups;
 mod posture;
+mod questionnaires;
 mod spawning;
 mod standing;
 mod tree;
@@ -71,13 +72,36 @@ struct Delegating {
 /// A Session on `server`, its first Turn working on its Provider double, and
 /// the MCP client its Agent is.
 async fn delegating(server: &mut HostedServer) -> Delegating {
+    let directory = server.workspace().to_owned();
+    delegating_in(server, &directory).await
+}
+
+/// A Sidekick's Session on `server`, begun in its Sidekick Workspace, its
+/// first Turn working, and the MCP client its Agent is.
+async fn sidekick(server: &mut HostedServer) -> Delegating {
+    let resolved: shaman::protocol::ResolvedWorkspace = server
+        .ask(Method::POST, "/v1/workspaces/sidekick", None)
+        .await
+        .json()
+        .await
+        .expect("decode the Sidekick Workspace");
+    let directory = resolved
+        .execution_directory
+        .expect("the Sidekick Workspace is somewhere a Session can work")
+        .path;
+    delegating_in(server, &directory).await
+}
+
+/// A Session on `server` working in `directory`, its first Turn working on
+/// its Provider double, and the MCP client its Agent is.
+async fn delegating_in(server: &mut HostedServer, directory: &std::path::Path) -> Delegating {
     let descriptor = server.descriptor();
     let request = CreateSessionRequest {
         session_id: None,
         preparation_id: None,
         agent_selection: Some(claude("opus")),
         execution_directory: ExecutionDirectory {
-            path: server.workspace().to_owned(),
+            path: directory.to_owned(),
         },
         prompt: InitialPrompt {
             id: PromptId::new(),
