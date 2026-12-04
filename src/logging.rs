@@ -189,6 +189,17 @@ fn log_file_name(role: Role, at: time::OffsetDateTime, pid: u32) -> String {
     format!("{timestamp}-{}-{pid}.log", role.as_str())
 }
 
+/// Whether the process `pid` has begun its Log as `role` in the Channel's `state_dir`: a Server does so just before
+/// it enters the Channel's election.
+pub(crate) fn has_begun_log(state_dir: &Path, role: Role, pid: u32) -> bool {
+    let suffix = format!("-{}-{pid}.log", role.as_str());
+    fs::read_dir(state_dir.join(LOG_DIR))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
+}
+
 /// Best-effort removal of the oldest Log files beyond `keep`, and of the oldest
 /// Keeper's beyond [`RETAINED_KEEPER_LOG_FILES`]; the timestamped names make
 /// lexicographic order chronological.

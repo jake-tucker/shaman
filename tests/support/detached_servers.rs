@@ -368,15 +368,20 @@ fn is_uncollected_group_leader(pid: libc::pid_t) -> bool {
 mod watcher;
 
 /// Whether `process` was launched against `state_dir`: a server is handed it
-/// as an argument, and a CLI or TUI finds it in `SHAMAN_STATE_DIR`, which the
-/// servers they launch inherit as well.
+/// as an argument, an update's helper a file beneath it, and a CLI or TUI
+/// finds it in `SHAMAN_STATE_DIR`, which the servers they launch inherit as
+/// well.
 fn launched_against(process: &sysinfo::Process, state_dir: &OsStr) -> bool {
     if process.pid() == Pid::from_u32(std::process::id()) {
         return false;
     }
     let mut variable = OsString::from("SHAMAN_STATE_DIR=");
     variable.push(state_dir);
-    process.cmd().iter().any(|argument| argument == state_dir)
+    // An update's helper is handed a file beneath the directory rather than the directory itself.
+    process
+        .cmd()
+        .iter()
+        .any(|argument| argument == state_dir || Path::new(argument).starts_with(state_dir))
         || process.environ().contains(&variable)
 }
 

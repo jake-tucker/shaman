@@ -395,12 +395,60 @@ struct TestTimings {
     initial_check: Option<u64>,
     poll: Option<u64>,
     backoff_base: Option<u64>,
+    /// How long an apply waits for the new Server to be ready, and for the old one to stop.
+    health_timeout: Option<u64>,
+    /// How long an apply gives the desktop app to close of itself, and then once asked.
+    desktop_exit_wait: Option<u64>,
 }
 
 #[cfg(shaman_updater_test_override)]
 #[derive(Debug, Deserialize)]
 struct TestBinary {
     version: Version,
+    #[serde(default)]
+    role: TestRole,
+    #[serde(default)]
+    fault_mode: FaultMode,
+}
+
+/// What a binary a test patches apart runs as.
+#[cfg(shaman_updater_test_override)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestRole {
+    /// Shaman itself.
+    #[default]
+    Shaman,
+    /// A stand-in for the desktop app, which an apply closes and opens again (`updater::standin`).
+    StandinDesktop,
+}
+
+/// How a binary a test patches apart fails, to show an apply recovers.
+#[cfg(shaman_updater_test_override)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultMode {
+    #[default]
+    Healthy,
+    /// As a Server, migrates the Session database past any schema an older build reads, then crashes before it is
+    /// ready, leaving the migration in the WAL.
+    MigrateThenCrash,
+    /// As a Server, never becomes ready.
+    HangBeforeHealth,
+    /// Fails `shaman --version`, so the update's smoke check refuses it.
+    FailSmokeCheck,
+    /// As the stand-in desktop app, refuses every request to close.
+    RefuseClose,
+}
+
+/// What the test override says of this binary, where the override is in force and names it: its role and how it
+/// fails.
+#[cfg(shaman_updater_test_override)]
+pub fn this_test_binary() -> Option<(TestRole, FaultMode)> {
+    let path = std::env::var_os(TEST_CONFIG_VARIABLE)?;
+    let overridden = TestOverride::read(std::path::Path::new(&path)).ok()?;
+    let binary = overridden.this_binary()?;
+    Some((binary.role, binary.fault_mode))
 }
 
 #[cfg(shaman_updater_test_override)]
@@ -408,6 +456,17 @@ impl TestOverride {
     fn read(path: &std::path::Path) -> anyhow::Result<Self> {
         let text = std::fs::read(path)?;
         Ok(serde_json::from_slice(&text)?)
+    }
+
+    /// What the override says of this binary, named by its build identity whole or by its marker's hex alone.
+    fn this_binary(&self) -> Option<&TestBinary> {
+        let identity = crate::build_identity::for_current_executable().ok()?;
+        let hex = identity
+            .strip_prefix("shaman-build-v1:")
+            .unwrap_or(&identity);
+        self.binaries
+            .get(&identity)
+            .or_else(|| self.binaries.get(hex))
     }
 
     fn access(self) -> UpdaterAccess {
@@ -436,9 +495,17 @@ impl TestOverride {
             timings.backoff_initial = millis(base);
             timings.backoff_max = millis(base.saturating_mul(16));
         }
-        let identity = crate::build_identity::for_current_executable().ok();
-        let running_version = identity
-            .and_then(|identity| self.binaries.get(&identity).map(|binary| binary.version))
+        if let Some(health) = self.timings_ms.health_timeout {
+            timings.health_timeout = millis(health);
+            timings.stop_timeout = millis(health);
+        }
+        if let Some(wait) = self.timings_ms.desktop_exit_wait {
+            timings.desktop_exit_wait = millis(wait);
+            timings.desktop_close_wait = millis(wait);
+        }
+        let running_version = self
+            .this_binary()
+            .map(|binary| binary.version)
             .or(self.default_version)
             .unwrap_or_else(this_version);
         UpdaterAccess {

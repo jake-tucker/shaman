@@ -312,8 +312,10 @@ fn is_zombie(pid: libc::pid_t) -> bool {
                 size,
             )
         };
+        // A process of this user's that answers a signal but tells nothing of itself has exited, and waits only to be
+        // collected.
         if read != size {
-            return false;
+            return true;
         }
         // SAFETY: filled whole above.
         let info = unsafe { info.assume_init() };

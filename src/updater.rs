@@ -11,6 +11,8 @@ mod codesign;
 mod fetch;
 mod install;
 mod store;
+#[cfg(shaman_updater_test_override)]
+pub mod test_seam;
 mod unpack;
 
 use std::path::{Path, PathBuf};
@@ -21,13 +23,13 @@ use shaman_release_manifest::{
     Version,
 };
 
-#[cfg(shaman_updater_test_override)]
-pub use access::TEST_CONFIG_VARIABLE;
 pub use access::{
     ApplyLauncher, CodeRequirements, HelperExit, InstallSource, InstallTarget, LaunchHelper,
     PayloadChecks, ReleaseSource, SmokeCheck, TARGET_TRIPLE, UpdaterAccess, UpdaterTimings,
     reported_version, this_version,
 };
+#[cfg(shaman_updater_test_override)]
+pub use access::{FaultMode, TEST_CONFIG_VARIABLE, TestRole, this_test_binary};
 pub use apply::{ApplyOutcome, UPDATE_LOG_FILE, apply, run_from_handoff};
 pub(crate) use apply::{sweep_unfinished_apply, take_apply_failure};
 pub(crate) use fetch::FetchError;

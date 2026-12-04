@@ -1855,6 +1855,8 @@ async fn start(
         .with_attachment_sweep_interval(timings.attachment_sweep_interval)
         .with_save_retry_interval(timings.save_retry_interval)
         .with_clock(timings.clock.clone());
+    #[cfg(shaman_updater_test_override)]
+    crate::updater::test_seam::fault_once_elected(config.data_dir()).await;
     let persisted_sessions = repository
         .load_sessions()
         .await

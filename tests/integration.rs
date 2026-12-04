@@ -19,6 +19,9 @@ mod build_id;
 #[allow(dead_code)]
 mod support;
 
+#[path = "apply_update.rs"]
+mod apply_update;
+
 #[path = "broker_smoke.rs"]
 mod broker_smoke;
 

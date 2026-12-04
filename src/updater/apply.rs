@@ -196,7 +196,11 @@ pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutc
         }
     };
     let config = match channel_config(handoff) {
-        Ok(config) => config.with_stop_timeout(timings.stop_timeout),
+        // A Server launched here may find the election still held, for as long as this helper waits on it to start;
+        // it is told to wait as long as the new version is given to be ready.
+        Ok(config) => config
+            .with_stop_timeout(timings.stop_timeout)
+            .with_election_handoff(timings.health_timeout),
         Err(error) => {
             return ApplyOutcome::NotApplied(format!("could not name the channel: {error:#}"));
         }
@@ -263,6 +267,7 @@ pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutc
             Ok(copy) => copy,
             Err(failure) => {
                 plan.unstage(&fs, &staged);
+                drop_database_copy(&fs, &backup_dir);
                 journal.remove();
                 leave_failure(&updates_dir, handoff, &failure.0);
                 restart(&config, election, timings).await;
@@ -281,7 +286,7 @@ pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutc
         Err(failure) => {
             // What the swap put back consumed its replacements, so the update is staged no longer.
             plan.unstage(&fs, &staged);
-            let _ = fs.remove(&backup_dir);
+            drop_database_copy(&fs, &backup_dir);
             journal.remove();
             forget_staged(&store, handoff);
             leave_failure(&updates_dir, handoff, &failure.0);
@@ -314,6 +319,9 @@ pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutc
         shaman_managed_client::build_identity::for_executable(installed_shaman(handoff, platform))
             .unwrap_or_default();
     let started = launch_server(&config);
+    if let Ok(server) = &started {
+        await_election_entry(&config, server, timings).await;
+    }
     drop(election);
     let gate = match started {
         Ok(mut server) => {
@@ -362,7 +370,7 @@ pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutc
                 timings,
             )
             .await;
-            let _ = fs.remove(&backup_dir);
+            drop_database_copy(&fs, &backup_dir);
             journal.remove();
             ApplyOutcome::RolledBack(reason)
         }
@@ -557,7 +565,7 @@ fn commit(
     if !left.is_empty() {
         tracing::info!("left for a later start to remove: {left:?}");
     }
-    let _ = fs.remove(backup_dir);
+    drop_database_copy(fs, backup_dir);
     if let Some(app) = app
         && !desktop_pids.is_empty()
     {
@@ -665,10 +673,35 @@ async fn take_election_back(
     }
 }
 
+/// Waits, holding the election, for the Server just launched to come as far as entering it — it begins its Log just
+/// before — so the election is free for no longer than that Server takes to see it let go, too short a moment for a
+/// Keeper to take for a crash, however long its executable took to start. The Server was told to wait on the
+/// election as long as the health timeout, so this waits half that at most, and no longer than the Server runs; one
+/// that names its Log otherwise is let have the election once that passes, as it would be without this wait.
+async fn await_election_entry(
+    config: &ManagedClientConfig,
+    server: &LaunchedServer,
+    timings: UpdaterTimings,
+) {
+    let Some(pid) = server.id() else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + timings.health_timeout / 2;
+    while tokio::time::Instant::now() < deadline && os::is_running(pid) {
+        if crate::logging::has_begun_log(config.state_dir(), crate::logging::Role::Server, pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Starts the Channel's Server again from the installed `shaman`, then lets `election` go, and waits on it to be
 /// ready, as far as the health timeout.
 async fn restart(config: &ManagedClientConfig, election: Election, timings: UpdaterTimings) {
     let started = launch_server(config);
+    if let Ok(server) = &started {
+        await_election_entry(config, server, timings).await;
+    }
     drop(election);
     match started {
         Ok(_server) => {
@@ -683,6 +716,14 @@ async fn restart(config: &ManagedClientConfig, election: Election, timings: Upda
             tracing::warn!("the server was started again but not yet ready");
         }
         Err(error) => tracing::error!("could not start the server again: {error:#}"),
+    }
+}
+
+/// Lets go of the Session database's copy in `backup_dir`, and of the folder of copies once it holds no other.
+fn drop_database_copy(fs: &dyn ApplyFs, backup_dir: &Path) {
+    let _ = fs.remove(backup_dir);
+    if let Some(copies) = backup_dir.parent() {
+        let _ = std::fs::remove_dir(copies);
     }
 }
 

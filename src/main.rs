@@ -158,6 +158,11 @@ fn parse_cli() -> Cli {
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     std::hint::black_box(&BUILD_ID);
+    // A binary a test patched apart may be the desktop app's stand-in, or fail as a broken release would.
+    #[cfg(shaman_updater_test_override)]
+    if let Some(code) = shaman::updater::test_seam::instead() {
+        return Ok(code);
+    }
     let finished: Result<()> = match parse_cli().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),

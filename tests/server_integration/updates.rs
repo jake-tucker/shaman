@@ -1318,6 +1318,103 @@ async fn applying_hands_the_staged_update_over_once_and_fails_only_once_its_help
 }
 
 #[tokio::test]
+async fn a_helper_that_failed_before_stopping_the_server_says_why_and_is_handed_the_servers_environment()
+ {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let helper = PosedHelper::default();
+    let posed = access(&releases, &[&key], dirs.install.path()).with_launcher(helper.launcher());
+    let running = spawn_in(&dirs, "updates-helper-failed", posed).await;
+    running.check().await;
+    running.until("a staged update", is_ready).await;
+    let _: ApplyUpdateResponse = running
+        .post("/v1/update/apply", json!({ "caller_spawn": false }))
+        .await;
+    let (_, handoff_path) = helper.launches().remove(0);
+    let handoff: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&handoff_path).unwrap()).unwrap();
+    assert_eq!(handoff["server_instance"].as_str().map(str::len), Some(36));
+    let environment = handoff["server_env"].as_array().unwrap();
+    assert!(
+        environment.iter().any(|pair| pair[0]
+            .as_str()
+            .is_some_and(|name| std::env::var_os(name).is_some())),
+        "the Server's own environment is handed over: {environment:?}"
+    );
+    // The helper failed before it stopped the Server, leaving why beside its handoff.
+    std::fs::write(
+        handoff_path.parent().unwrap().join("apply-failure.json"),
+        serde_json::to_vec(&json!({
+            "target_version": "0.2.0",
+            "message": "the update needs 300 MB free beside the install",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    helper.exit();
+    let failed = running
+        .until("the apply failed", |snapshot| {
+            matches!(snapshot.state, UpdateState::Failed { .. })
+        })
+        .await;
+    let UpdateState::Failed { message, .. } = &failed.state else {
+        unreachable!()
+    };
+    assert_eq!(message, "the update needs 300 MB free beside the install");
+    assert!(
+        !handoff_path
+            .parent()
+            .unwrap()
+            .join("apply-failure.json")
+            .exists(),
+        "what the helper left is told once"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_server_started_again_after_an_apply_that_replaced_nothing_says_why_it_failed() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let config = dirs.config("updates-restarted-after-failure");
+    let updates = config.data_dir().join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(
+        updates.join("apply-failure.json"),
+        serde_json::to_vec(&json!({
+            "target_version": "0.2.0",
+            "message": "could not copy the session database: disk full",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let running = spawn_in(
+        &dirs,
+        "updates-restarted-after-failure",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let snapshot: UpdateSnapshot = running.get("/v1/update").await;
+    let UpdateState::Failed {
+        phase,
+        message,
+        user_initiated,
+        ..
+    } = &snapshot.state
+    else {
+        panic!("expected the apply's failure: {snapshot:?}");
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Apply);
+    assert!(*user_initiated);
+    assert_eq!(message, "could not copy the session database: disk full");
+    assert!(!updates.join("apply-failure.json").exists());
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn a_client_spawning_the_helper_itself_is_told_where_it_is_and_held_to_the_watchdog() {
     let releases = ReleaseServer::start().await;
     let key = signing_key();
