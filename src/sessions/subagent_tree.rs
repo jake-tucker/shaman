@@ -114,6 +114,30 @@ impl TreeChannel {
 }
 
 impl SessionStore {
+    /// Tells the subscribers of the tree `session_id` belongs to `change`, at
+    /// the revision after the last, as each change to it is told. Whether
+    /// any Client is subscribed to it, so as to hear it.
+    pub(crate) fn announce_tree_change(
+        &self,
+        session_id: SessionId,
+        change: SubagentTreeChange,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let Some(top_level) = state.top_level_of(session_id) else {
+            return false;
+        };
+        match state.subagent_trees.trees.get_mut(&top_level) {
+            Some(channel) if channel.updates.receiver_count() > 0 => {
+                channel.announce_change(change);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `session_id` stands in a tree a Peer heads here: it is a
     /// Subagent a Peer spawned on this Server, or stands beneath one (ADR
     /// 0095). A Session not held, or whose line up is broken, stands in no

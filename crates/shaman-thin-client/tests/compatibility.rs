@@ -2,8 +2,10 @@
 //! Serving Servers in process whose stated protocol is injected (ADR-0078):
 //! across a gap that cannot be bridged the listing names the side to update
 //! where an Unreachable Remote's row would stand, and the Pairing is kept, so
-//! updating that side heals it; a Server merely newer is worked with as ever;
-//! a Server hosting an ACP Provider is worked with as its catalog says, and
+//! updating that side heals it; a Server merely newer is worked with as ever,
+//! a change it sends of a kind this build does not know, to a Session or to
+//! its tree, passed over and said once, and an Activity of one holding its
+//! place among its Turn's work; a Server hosting an ACP Provider is worked with as its catalog says, and
 //! answers a Peer at the floor by refusing what that Provider does not take;
 //! and "This device" shows the protocol the core states.
 
@@ -17,8 +19,8 @@ use shaman::{
     server::PairingProtocol,
 };
 use shaman_thin_client::{
-    ActError, ConversationItem, ItemKind, Listing, PairingOutcome, TryInstead, UnreachableHint,
-    UnreachableRow,
+    ActError, ConversationItem, ItemKind, Listing, PairingOutcome, Tone, TryInstead,
+    UnreachableHint, UnreachableRow, WorkKind,
 };
 
 use support::{Phone, SCRIPTED, ServingServer};
@@ -504,6 +506,129 @@ async fn a_server_sending_what_this_build_does_not_know_is_said_once_to_be_newer
         read_into(&reading.conversation_now().items, "Map the workspace"),
         "the Session reads on"
     );
+
+    phone.shutdown();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_a_newer_server_sent_holds_its_place_among_its_turns_work() {
+    let server = ServingServer::start("thin-compat-unknown-activity").await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
+    let server = server.restarted_speaking(NEWER_SPEAKING).await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let session = server
+        .begin(&workspace(&holder, SCRIPTED), "Map the workspace")
+        .await;
+    let placeholder = server
+        .send_unknown_activity(session, "deploy_preview")
+        .await;
+
+    let listing = phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    let reading = phone.open(&listing.active[0].session);
+    let conversation = reading
+        .conversation_until(|items| {
+            items
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::Turn { .. }))
+        })
+        .await;
+    let turn = conversation
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Turn { card } => Some(card.work.clone()),
+            _ => None,
+        })
+        .expect("a card");
+    let work = reading
+        .work(&turn)
+        .until(|work| {
+            work.items.iter().any(
+                |item| matches!(&item.kind, WorkKind::Row { row } if row.tone == Tone::Unknown),
+            )
+        })
+        .await;
+    let row = work
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            WorkKind::Row { row } if row.tone == Tone::Unknown => Some(row),
+            _ => None,
+        })
+        .expect("the placeholder's row");
+    assert_eq!(row.title, "Not shown: deploy preview, from a newer Shaman");
+    assert!(plain(&row.title));
+    assert!(
+        read_into(&reading.conversation_now().items, "Map the workspace"),
+        "the Session reads on"
+    );
+
+    // This build stands in for the newer Server, so it holds the placeholder
+    // it was handed but never stores it, and says so as it stops.
+    phone.shutdown();
+    let stopped = server.stopped().await;
+    let refused = format!(
+        "{:#}",
+        stopped.expect_err("the placeholder is never stored")
+    );
+    assert!(
+        refused.contains(&format!(
+            "Activity {placeholder} is of a kind this build does not know, and is never stored"
+        )),
+        "{refused}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tree_change_a_newer_server_sent_is_passed_over_said_once_and_the_tree_follows_on() {
+    let server = ServingServer::start_offering_a_model("thin-compat-unknown-tree-change").await;
+    let phone = Phone::new();
+    pair(&phone, &server, "desk").await;
+    let server = server.restarted_speaking(NEWER_SPEAKING).await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let session = server
+        .begin(&workspace(&holder, SCRIPTED), "Plan the week")
+        .await;
+    let listing = phone
+        .listing_until(|listing| listing.active.len() == 1)
+        .await;
+    let reading = phone.open(&listing.active[0].session);
+    let tree = reading.tree();
+    tree.until(|tree| tree.loading.is_none() && tree.failed.is_none())
+        .await;
+
+    server.send_unknown_tree_change(session);
+    server.send_unknown_tree_change(session);
+    let said = phone.notice_until(Option::is_some).await.expect("said");
+    assert_eq!(
+        said.words,
+        "The server runs a newer Shaman; some things may not show"
+    );
+    assert!(plain(&said.words));
+
+    // The tree follows on past it: a Subagent spawned after stands in it.
+    server
+        .broker()
+        .await
+        .call(
+            "spawn_subagent",
+            serde_json::json!({
+                "provider": "none",
+                "model": "scripted",
+                "name": "Explorer",
+                "description": "Map the seams",
+                "prompt": "Map the seams.",
+            }),
+        )
+        .await;
+    let followed = tree
+        .until(|tree| tree.rows.iter().any(|row| row.title == "Map the seams"))
+        .await;
+    assert_eq!(followed.failed, None);
 
     phone.shutdown();
     server.shutdown().await;

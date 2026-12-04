@@ -604,6 +604,58 @@ impl ServingServer {
             .expect("publish a change of a kind no build knows");
     }
 
+    /// Has this Server tell the Clients following the tree `session` stands
+    /// in a change of a kind no build knows, as a Server newer than the
+    /// phone tells one.
+    pub fn send_unknown_tree_change(&self, session: SessionId) {
+        self.server
+            .session_event_sink()
+            .announce_tree_change(session, shaman::protocol::SubagentTreeChange::Unknown)
+            .expect("tell a tree change of a kind no build knows");
+    }
+
+    /// Has this Server add to the latest Turn of the Session `session`, once
+    /// it has one, an Activity of the kind `kind`, which no build knows, as a
+    /// Server newer than the phone sends one; and answers the Activity's id.
+    pub async fn send_unknown_activity(
+        &self,
+        session: SessionId,
+        kind: &str,
+    ) -> shaman::protocol::ActivityId {
+        let turn_id = timeout(PROGRESS_DEADLINE, async {
+            loop {
+                if let Some(turn) = self.read(session).await.turns.last() {
+                    return turn.id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the Session has a Turn");
+        let id = shaman::protocol::ActivityId::new();
+        self.server
+            .session_event_sink()
+            .publish(
+                session,
+                vec![shaman::protocol::SessionChange::ActivityAdded {
+                    activity: shaman::protocol::Activity::Unknown {
+                        id,
+                        turn_id: Some(turn_id),
+                        kind: kind.to_owned(),
+                    },
+                }],
+            )
+            .await
+            .expect("add an Activity of a kind no build knows");
+        id
+    }
+
+    /// Stops this Server, answering how its stop went rather than requiring
+    /// it went cleanly.
+    pub async fn stopped(self) -> anyhow::Result<()> {
+        self.server.shutdown().await
+    }
+
     /// This Server stopped and started again on the address it Serves on,
     /// keeping its records and so every Pairing, speaking `protocol` to its
     /// Peers: as it would after an update to another release.

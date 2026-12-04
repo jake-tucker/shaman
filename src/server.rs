@@ -1103,6 +1103,25 @@ impl SessionEventSink {
         );
         Ok(())
     }
+
+    /// Tells the Clients subscribed to the tree `session_id` belongs to
+    /// `change`, at its next revision, as this Server tells them each change
+    /// to it; so a test stands this Server in for one newer than its
+    /// Clients, telling a change of a kind they do not know.
+    pub fn announce_tree_change(
+        &self,
+        session_id: SessionId,
+        change: crate::protocol::SubagentTreeChange,
+    ) -> Result<()> {
+        if *self.lifecycle.borrow() != LifecycleState::Ready {
+            anyhow::bail!("server is not accepting Session updates");
+        }
+        anyhow::ensure!(
+            self.sessions.announce_tree_change(session_id, change),
+            "no Client follows the tree of the Session {session_id}"
+        );
+        Ok(())
+    }
 }
 
 impl RunningServer {
