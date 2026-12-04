@@ -57,6 +57,9 @@ const APPLY_DEADLINE: Duration = Duration::from_secs(120);
 /// A variable of the v1 Server's environment that its successor must be launched with.
 const SHELL_MARK: (&str, &str) = ("SHAMAN_E2E_SHELL_MARK", "carried-from-the-old-server");
 
+#[path = "update_command.rs"]
+mod update_command;
+
 // ── Binaries ────────────────────────────────────────────────────────────────
 
 /// The 16 bytes of the build marker the executable at `path` carries.
