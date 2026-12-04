@@ -219,7 +219,14 @@ pub fn model_named(model: &ModelId) -> &str {
 pub fn watching_subject(watches: &[WatchSummary]) -> Option<String> {
     match watches {
         [] => None,
-        [watch] => Some(watch.description.clone()),
+        [watch] => {
+            let description = watch
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!description.is_empty()).then_some(description)
+        }
         several => Some(format!("{} watches", several.len())),
     }
 }
@@ -427,6 +434,18 @@ mod tests {
         assert_eq!(
             stilled.label(),
             "Monitoring 3 watches when studio last answered"
+        );
+    }
+
+    #[test]
+    fn watching_subject_collapses_a_multiline_watch_description_onto_one_line() {
+        let watches = [WatchSummary {
+            description: "python3 - <<'EOF'\n  print(1)\nEOF".to_owned(),
+            started_at: SessionTimestamp(5_000),
+        }];
+        assert_eq!(
+            watching_subject(&watches).as_deref(),
+            Some("python3 - <<'EOF' print(1) EOF")
         );
     }
 }

@@ -139,7 +139,9 @@ pub fn move_activity_line(
 /// What a Watch Outcome's row says in both Clients: the Provider's own account
 /// of how the Watch settled where it gave one, and otherwise what the Watch was
 /// doing and how it ended, so the row never stands as a Marker with nothing
-/// beside it.
+/// beside it. Every run of whitespace — line breaks included — is collapsed to
+/// one space so a multiline command summary stays on the single line the row
+/// stands for.
 pub fn watch_outcome_line(
     status: WatchOutcomeStatus,
     description: &str,
@@ -151,12 +153,13 @@ pub fn watch_outcome_line(
         WatchOutcomeStatus::Stopped => "stopped",
         WatchOutcomeStatus::Unknown => "ended",
     };
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     match (
-        summary.filter(|summary| !summary.trim().is_empty()),
-        description.trim(),
+        summary.map(one_line).filter(|summary| !summary.is_empty()),
+        one_line(description),
     ) {
-        (Some(summary), _) => summary.to_owned(),
-        (None, "") => format!("Watch {ended}"),
+        (Some(summary), _) => summary,
+        (None, description) if description.is_empty() => format!("Watch {ended}"),
         (None, description) => format!("\"{description}\" {ended}"),
     }
 }
@@ -826,6 +829,28 @@ mod tests {
                 None
             ),
             "Compaction stopped"
+        );
+    }
+
+    #[test]
+    fn watch_outcome_line_collapses_multiline_summary_and_description_onto_one_line() {
+        assert_eq!(
+            watch_outcome_line(
+                WatchOutcomeStatus::Completed,
+                "python3",
+                Some(
+                    "Background command \"python3 - <<'EOF'\np='a.rs'\nEOF\" completed (exit code 0)"
+                ),
+            ),
+            "Background command \"python3 - <<'EOF' p='a.rs' EOF\" completed (exit code 0)"
+        );
+        assert_eq!(
+            watch_outcome_line(
+                WatchOutcomeStatus::Failed,
+                "python3 - <<'EOF'\n  print(1)\nEOF",
+                None,
+            ),
+            "\"python3 - <<'EOF' print(1) EOF\" failed"
         );
     }
 }

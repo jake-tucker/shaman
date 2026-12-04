@@ -4906,6 +4906,49 @@ fn watch_outcome_rows_wear_the_outcome_marker_for_each_status_beside_the_provide
     }
 }
 
+#[test]
+fn multiline_watch_outcome_is_clamped_to_a_single_row() {
+    let workspace = workspace_dir();
+    let script = (0..30)
+        .map(|index| format!("line_{index} = 'payload_{index}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summary =
+        format!("Background command \"python3 - <<'EOF'\n{script}\nEOF\" completed (exit code 0)");
+    let snapshot = watch_outcome_session(
+        workspace.path(),
+        WatchOutcomeStatus::Completed,
+        "python3",
+        Some(&summary),
+    );
+    let mut application = connected_application(workspace.path());
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("attach session with a multiline watch outcome");
+
+    let buffer = rendered_application_buffer(&application, 80, 22);
+    let rows = buffer_rows(&buffer);
+    let text = rows.join("\n");
+    let matching = rows
+        .iter()
+        .filter(|row| row.contains("Background command") || row.contains("line_"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        matching.len(),
+        1,
+        "a multiline watch outcome should occupy only one row:\n{text}"
+    );
+    assert!(
+        matching[0].trim_end().ends_with('…'),
+        "an overlong watch outcome row should end with an ellipsis: {:?}",
+        matching[0]
+    );
+    assert!(
+        !text.contains("line_29"),
+        "lines past the single-row clamp should not spill onto subsequent rows:\n{text}"
+    );
+}
+
 /// A Session whose single Activity is a Compaction in its working Turn.
 fn compaction_session(
     workspace: &std::path::Path,

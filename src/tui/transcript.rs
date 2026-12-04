@@ -2688,6 +2688,7 @@ fn render_activity_with_model_names(
                 description,
                 summary.as_deref(),
                 theme,
+                width,
             );
             None
         }
@@ -3939,13 +3940,16 @@ fn push_move_activity(
 /// settled Subagent wears for the same result, and like a Status it is already
 /// the whole of what it says, so there is nothing to fold. A Provider that gave
 /// no summary still leaves the reader the Watch's description and how it
-/// ended, rather than a Marker with nothing beside it.
+/// ended, rather than a Marker with nothing beside it. The row is kept to one
+/// line, end-clamped to `width` with an ellipsis where a long background
+/// command summary would otherwise wrap across rows.
 fn push_watch_outcome_activity(
     lines: &mut Vec<StyledLine>,
     status: crate::protocol::WatchOutcomeStatus,
     description: &str,
     summary: Option<&str>,
     theme: &Theme,
+    width: u16,
 ) {
     use crate::protocol::{ActivityStatus, WatchOutcomeStatus};
 
@@ -3956,8 +3960,16 @@ fn push_watch_outcome_activity(
         WatchOutcomeStatus::Unknown => ActivityStatus::Unknown,
     };
     let (marker, style) = subagent_marker(settled, theme);
+    let prefix = format!("  {marker}");
     let text = shaman_client_model::transcript::watch_outcome_line(status, description, summary);
-    push_prefixed_lines_with_indent(lines, &format!("  {marker}"), "    ", &text, style);
+    let budget = usize::from(width).saturating_sub(prefix.width());
+    let (text, _) = clamp_to_one_row(&sanitize_content(&text), budget);
+    let mut spans = vec![
+        StyledSpan::chrome(prefix, style),
+        StyledSpan::text(text, style),
+    ];
+    super::hyperlink::link_bare_urls(&mut spans);
+    lines.push(StyledLine::from(spans));
 }
 
 /// A Compaction as its row reads it.

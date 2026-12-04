@@ -1032,6 +1032,14 @@ fn a_watch_outcome_says_how_its_watch_settled_beside_its_glyph() {
         &mut snapshot,
         outcome(WatchOutcomeStatus::Stopped, "  ", Some(" ")),
     );
+    let multiline = fixtures::act(
+        &mut snapshot,
+        outcome(
+            WatchOutcomeStatus::Completed,
+            "python3",
+            Some("Background command \"python3 - <<'EOF'\np='a.rs'\nEOF\" completed (exit code 0)"),
+        ),
+    );
 
     let (rt, _replies) = reading(&snapshot);
 
@@ -1039,6 +1047,10 @@ fn a_watch_outcome_says_how_its_watch_settled_beside_its_glyph() {
     assert_eq!(line(described), "\"cargo check\" completed");
     assert_eq!(line(summarised), "Exit code 101");
     assert_eq!(line(bare), "Watch stopped");
+    assert_eq!(
+        line(multiline),
+        "Background command \"python3 - <<'EOF' p='a.rs' EOF\" completed (exit code 0)"
+    );
 }
 
 /// A Session holding one settled Turn whose Prompt invokes [`fixtures::INVOKING`]'s Skills, and that Prompt's id.

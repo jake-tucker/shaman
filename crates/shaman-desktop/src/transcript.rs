@@ -2084,7 +2084,7 @@ fn activity_line_named(
             .to_owned()
     };
     let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
-    match activity {
+    let line = match activity {
         Activity::Command { .. } | Activity::ToolCall { .. } | Activity::FileChange { .. } => {
             MemberSummary::of(activity, workspace).line()
         }
@@ -2175,6 +2175,13 @@ fn activity_line_named(
         Activity::Unknown { kind, .. } => unknown_activity(kind),
         // Never drawn as a row of its own: the Transcript leaves Model Calls out.
         Activity::ModelCalls { .. } => String::new(),
+    };
+    // Every Activity row is drawn at a fixed single-line height (`MARKER_HEIGHT`), so a hard
+    // line break in its label would wrap out of the row and overlap its neighbours.
+    if line.contains(['\n', '\r']) {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        line
     }
 }
 
