@@ -865,3 +865,63 @@ fn the_verification_checklist_names_the_developer_id_check_where_macos_makes_it(
         (true, "Pre-swap --version smoke test")
     );
 }
+
+/// A journal reading naming `target` as the apply's new build, its helper running, at `phase`.
+fn landed_at(phase: ApplyPhase, target: &str) -> UpdateAnswer {
+    UpdateAnswer::Journal(Box::new(JournalReading {
+        journal: Some(ApplyJournal {
+            target_identity: Some(target.to_owned()),
+            install_kind: InstallKind::Desktop,
+            ..journal(phase)
+        }),
+        helper_running: true,
+    }))
+}
+
+#[test]
+fn a_journal_read_after_the_new_build_answered_hands_over_once() {
+    // Lost and answering as the new build before the journal its loss asked for arrives: nothing is watched yet.
+    let mut standing = UpdateStanding::default();
+    assert_eq!(standing.hear_connected("v1", false), None);
+    standing.server_lost();
+    assert_eq!(standing.hear_connected("v2", true), None);
+    assert_eq!(
+        standing.hear_answer(landed_at(ApplyPhase::Committing, "v2")),
+        UpdateHeard::HandedOver(UpdateHandoff {
+            origin: ApplyOrigin::Heard,
+            install_kind: InstallKind::Desktop,
+        })
+    );
+    assert_eq!(
+        standing.hear_answer(landed_at(ApplyPhase::Relaunching, "v2")),
+        UpdateHeard::Nothing,
+        "once"
+    );
+}
+
+#[test]
+fn a_journal_hands_over_only_to_the_build_answering_after_another_and_never_rolling_back() {
+    // Its target is not the build answering.
+    let mut elsewhere = UpdateStanding::default();
+    elsewhere.hear_connected("v1", false);
+    elsewhere.hear_connected("v2", true);
+    assert_eq!(
+        elsewhere.hear_answer(landed_at(ApplyPhase::Starting, "v3")),
+        UpdateHeard::Nothing
+    );
+    // Rolling back from it.
+    let mut rolling_back = UpdateStanding::default();
+    rolling_back.hear_connected("v1", false);
+    rolling_back.hear_connected("v2", true);
+    assert_eq!(
+        rolling_back.hear_answer(landed_at(ApplyPhase::RollingBack, "v2")),
+        UpdateHeard::Nothing
+    );
+    // A Client that started on the new build, as the app the helper opens again does, saw no update under it.
+    let mut reopened = UpdateStanding::default();
+    reopened.hear_connected("v2", false);
+    assert_eq!(
+        reopened.hear_answer(landed_at(ApplyPhase::Relaunching, "v2")),
+        UpdateHeard::Nothing
+    );
+}

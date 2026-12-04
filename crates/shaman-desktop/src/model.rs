@@ -531,7 +531,9 @@ impl Window {
             // The shared model holds what the updater answered, and raises a
             // rollback's Notice where this app was given it.
             RuntimeEvent::Update(answer) => {
-                self.take_update_answer(answer);
+                if let Some(handoff) = self.take_update_answer(answer) {
+                    self.follow_update(tx, handoff);
+                }
                 return Vec::new();
             }
             RuntimeEvent::InsightsRead { request_id, result } => {

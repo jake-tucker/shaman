@@ -5321,10 +5321,7 @@ impl Application {
     fn handle_event_inner(&mut self, event: ApplicationEvent) -> Result<ApplicationTransition> {
         match event {
             ApplicationEvent::Command(command) => self.handle_command(command),
-            ApplicationEvent::Update(answer) => {
-                self.hear_update_answer(answer);
-                Ok(ApplicationTransition::Continue)
-            }
+            ApplicationEvent::Update(answer) => Ok(self.hear_update_answer(answer)),
             ApplicationEvent::SpinnerTick => {
                 self.advance_spinner();
                 Ok(ApplicationTransition::Continue)

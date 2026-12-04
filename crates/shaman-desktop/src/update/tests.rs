@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rune::{Key as RuneKey, KeyEvent, Mods, Runtime};
 use shaman_client_model::commands::SemanticCommandId;
-use shaman_client_model::events::ManagedEvent;
+use shaman_client_model::events::{ManagedEvent, RecoveryStatus};
 use shaman_client_model::update::{JournalReading, UpdateAnswer, UpdateAsk};
 use shaman_client_runtime::{Replies, RuntimeEvent, RuntimeRequest};
 use shaman_managed_client::AnotherRelease;
@@ -531,6 +531,54 @@ fn the_window_still_open_names_the_version_it_quit_for_whatever_the_new_build_sa
         said.contains(&format!("Shaman {TARGET} is installed")),
         "{said}"
     );
+}
+
+#[test]
+fn the_new_build_answering_before_the_journal_is_read_hands_over_once_it_is() {
+    for (kind, quits) in [(InstallKind::Desktop, 1), (InstallKind::Bare, 0)] {
+        let mut window = attached();
+        window.stands(UpdateSnapshot {
+            install_kind: kind,
+            ..snapshot(ready())
+        });
+        land(
+            &mut window.rt,
+            answered_as_build(uuid::Uuid::new_v4(), "shaman-build-v1:test"),
+        );
+        // The Server is lost and answers as the new build, both heard before the journal is read.
+        land(
+            &mut window.rt,
+            server(ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::ZERO,
+                unreachable: None,
+            })),
+        );
+        land(
+            &mut window.rt,
+            answered_as_build(uuid::Uuid::new_v4(), "shaman-build-v2:test"),
+        );
+        assert_eq!(
+            window.quits(),
+            0,
+            "{kind:?}: no apply was watched to hand over from"
+        );
+        window.answer(UpdateAnswer::Journal(Box::new(JournalReading {
+            journal: Some(ApplyJournal {
+                install_kind: kind,
+                target_identity: Some("shaman-build-v2:test".to_owned()),
+                ..fixture::journal(ApplyPhase::Starting)
+            }),
+            helper_running: true,
+        })));
+        window.rt.frame(0.0);
+        assert_eq!(window.quits(), quits, "{kind:?}");
+        assert_eq!(
+            window.rt.state.model.update().apply().is_none(),
+            kind == InstallKind::Bare,
+            "{kind:?}: a bare install's apply is let go, the window staying on the new build"
+        );
+    }
 }
 
 #[test]

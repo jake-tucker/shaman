@@ -715,6 +715,43 @@ fn a_peer_tui_leaves_cleanly_once_the_server_is_another_build() {
 }
 
 #[test]
+fn a_tui_that_hears_the_new_build_before_the_journal_hands_over_once_the_journal_names_it() {
+    // The Server's loss and its answering as the new build are heard before the journal its loss asked for.
+    let (mut application, _workspace) = connected();
+    push(&mut application, snapshot(ready()));
+    server_goes(&mut application);
+    assert_eq!(application.take_update_asks(), vec![UpdateAsk::ReadJournal]);
+    assert_eq!(
+        answers_as(&mut application, "shaman@v2").expect("the new build answers"),
+        ApplicationTransition::Continue,
+        "with no apply watched yet, nothing is handed over"
+    );
+    assert_eq!(handed_over(&application), None);
+    let landed = |target: &str| {
+        ApplicationEvent::Update(UpdateAnswer::Journal(Box::new(JournalReading {
+            journal: Some(ApplyJournal {
+                target_identity: Some(target.to_owned()),
+                ..journal(ApplyPhase::Starting)
+            }),
+            helper_running: true,
+        })))
+    };
+    assert_eq!(
+        application
+            .handle_event(landed("shaman@v3"))
+            .expect("a journal naming another build"),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        application
+            .handle_event(landed("shaman@v2"))
+            .expect("the journal naming the build answering"),
+        ApplicationTransition::Exit
+    );
+    assert_eq!(handed_over(&application), Some(ApplyOrigin::Heard));
+}
+
+#[test]
 fn a_peer_that_missed_the_apply_finds_it_in_the_journal_and_leaves_cleanly() {
     let (mut application, _workspace) = connected();
     push(&mut application, snapshot(ready()));

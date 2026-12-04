@@ -523,8 +523,10 @@ impl Application {
 
     /// Takes what an [`UpdateAsk`] came to: a rollback's Notice raised where
     /// the Server gave this TUI it, and an apply refused said in `/update`,
-    /// opened again over the overlay it took down.
-    pub(super) fn hear_update_answer(&mut self, answer: UpdateAnswer) {
+    /// opened again over the overlay it took down. A journal read only once
+    /// this machine's Server answered as the apply's new build leaves to hand
+    /// over to it, as hearing the Server answer so does.
+    pub(super) fn hear_update_answer(&mut self, answer: UpdateAnswer) -> ApplicationTransition {
         let state = &mut self.state;
         match state.model.hear_update_answer(answer) {
             UpdateHeard::Nothing => {}
@@ -535,8 +537,13 @@ impl Application {
                 state.update.view = View::Inspecting;
                 state.update.said = None;
             }
+            UpdateHeard::HandedOver(handoff) => {
+                state.update_handoff = Some(handoff);
+                return ApplicationTransition::Exit;
+            }
         }
         state.after_update_standing();
+        ApplicationTransition::Continue
     }
 }
 

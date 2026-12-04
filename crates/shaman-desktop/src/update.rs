@@ -93,11 +93,15 @@ impl Window {
     }
 
     /// Takes what one of the model's asks of the updater came to: an apply refused stands the sheet again, saying
-    /// why. A rollback the Server gave this window the Notice of is the model's to raise, with its log.
-    pub(crate) fn take_update_answer(&mut self, answer: UpdateAnswer) {
-        if let UpdateHeard::ApplyRefused(_) = self.model.hear_update_answer(answer) {
-            self.open_update_sheet();
+    /// why. A rollback the Server gave this window the Notice of is the model's to raise, with its log. A journal
+    /// read only once this machine's Server answered as the apply's new build answers the handoff to follow.
+    pub(crate) fn take_update_answer(&mut self, answer: UpdateAnswer) -> Option<UpdateHandoff> {
+        match self.model.hear_update_answer(answer) {
+            UpdateHeard::ApplyRefused(_) => self.open_update_sheet(),
+            UpdateHeard::HandedOver(handoff) => return Some(handoff),
+            UpdateHeard::Nothing | UpdateHeard::RolledBack(_) => {}
         }
+        None
     }
 
     /// Whether the applying overlay stands over the window: Shaman updated under the window, whatever the window

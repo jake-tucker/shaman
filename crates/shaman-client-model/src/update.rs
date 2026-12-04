@@ -160,6 +160,10 @@ pub enum UpdateHeard {
     RolledBack(RollbackNotice),
     /// The apply this Client asked for was refused, for this reason.
     ApplyRefused(String),
+    /// The helper's journal, read only once this machine's Server already
+    /// answered as the build the apply moved to, says Shaman was updated
+    /// under this Client, which hands over as on hearing it answer so.
+    HandedOver(UpdateHandoff),
 }
 
 /// What this Client asked of the updater and awaits the answer to.
@@ -269,6 +273,9 @@ pub struct ApplyProgress {
     /// What the apply replaces, as the updater, and then the helper's
     /// journal, says.
     pub install_kind: InstallKind,
+    /// Whether this Client was handed over to the new build, which it is
+    /// once alone.
+    handed_over: bool,
 }
 
 impl ApplyProgress {
@@ -342,6 +349,9 @@ pub struct UpdateStanding {
     apply: Option<ApplyProgress>,
     /// The build this machine's Server answered as last.
     local_build: Option<String>,
+    /// Whether this machine's Server has answered as another build than it
+    /// first did, which only an update under this Client makes it.
+    build_changed: bool,
     local_work: LocalWork,
     /// Why the last thing this Client asked of the updater was refused.
     refusal: Option<String>,
@@ -381,6 +391,7 @@ impl UpdateStanding {
                     helper: HelperSeen::NotYet,
                     confirmed: true,
                     install_kind: snapshot.install_kind,
+                    handed_over: false,
                 });
                 watched.confirmed = true;
                 if begun {
@@ -867,6 +878,7 @@ impl UpdateStanding {
             helper: HelperSeen::NotYet,
             confirmed: false,
             install_kind: snapshot.install_kind,
+            handed_over: false,
         });
         self.refusal = None;
         self.ask(UpdateAsk::Apply);
@@ -944,7 +956,11 @@ impl UpdateStanding {
                     self.local_work = working.map_or(LocalWork::Failed, LocalWork::Read);
                 }
             }
-            UpdateAnswer::Journal(reading) => self.hear_journal(*reading),
+            UpdateAnswer::Journal(reading) => {
+                if let Some(handoff) = self.hear_journal(*reading) {
+                    return UpdateHeard::HandedOver(handoff);
+                }
+            }
         }
         UpdateHeard::Nothing
     }
@@ -968,7 +984,15 @@ impl UpdateStanding {
     /// Client never heard of, found under way, is watched from now; and a
     /// helper seen running and then gone with no Server back ends the
     /// overlay, so the Client's own recovery stands instead.
-    fn hear_journal(&mut self, reading: JournalReading) {
+    ///
+    /// This machine's Server may have answered as the apply's new build
+    /// before the journal was read — its loss and its answering heard
+    /// together, before the reading its loss asked for — when no apply was
+    /// watched to hand over from. Read now, a journal naming that very build
+    /// as its target hands over, as hearing the Server answer so would have:
+    /// answered, where this Client saw its Server answer as another build
+    /// first, so a Client started on the new build hands over to nothing.
+    fn hear_journal(&mut self, reading: JournalReading) -> Option<UpdateHandoff> {
         self.reading_journal = false;
         let JournalReading {
             journal,
@@ -987,11 +1011,13 @@ impl UpdateStanding {
                 helper: HelperSeen::NotYet,
                 confirmed: true,
                 install_kind: journal.install_kind,
+                handed_over: false,
             });
         }
         let Some(apply) = &mut self.apply else {
-            return;
+            return None;
         };
+        let mut handoff = None;
         if let Some(journal) = &journal
             && journal.target_version == apply.target_version
         {
@@ -1000,6 +1026,19 @@ impl UpdateStanding {
             apply.rolling_back = journal.phase == ApplyPhase::RollingBack;
             if let Some(step) = ApplyStep::of(journal.phase) {
                 apply.step = apply.step.max(step);
+            }
+            let landed = self.build_changed
+                && journal.phase != ApplyPhase::RollingBack
+                && journal.target_identity.is_some()
+                && journal.target_identity == self.local_build;
+            if landed && !apply.handed_over {
+                apply.handed_over = true;
+                apply.step = ApplyStep::Handoff;
+                apply.rolling_back = false;
+                handoff = Some(UpdateHandoff {
+                    origin: apply.origin,
+                    install_kind: apply.install_kind,
+                });
             }
         }
         apply.helper = match (apply.helper, helper_running) {
@@ -1010,6 +1049,7 @@ impl UpdateStanding {
         if apply.helper != HelperSeen::Gone && !std::mem::replace(&mut self.reading_journal, true) {
             self.ask(UpdateAsk::PollJournal);
         }
+        handoff
     }
 
     /// This machine's Server answered as `build`, `replaced` saying whether
@@ -1020,6 +1060,9 @@ impl UpdateStanding {
     /// apply watched is no update of this Client's to hand over to.
     pub fn hear_connected(&mut self, build: &str, replaced: bool) -> Option<UpdateHandoff> {
         let previous = self.local_build.replace(build.to_owned());
+        self.build_changed |= previous
+            .as_deref()
+            .is_some_and(|previous| previous != build);
         if let Some(apply) = &mut self.apply
             && previous
                 .as_deref()
@@ -1027,6 +1070,7 @@ impl UpdateStanding {
         {
             apply.step = ApplyStep::Handoff;
             apply.rolling_back = false;
+            apply.handed_over = true;
             return Some(UpdateHandoff {
                 origin: apply.origin,
                 install_kind: apply.install_kind,
