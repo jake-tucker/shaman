@@ -72,6 +72,13 @@ pub use shaman_client_model::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The longest a client waits on an update's apply helper it sees at work
+/// once its Server was stopped for it: the helper's own budgets, as the
+/// updater's defaults give them (ADR-0100) — 30 s for the Server it replaces
+/// to stop, 60 s for the new one to be ready, and as long again to stop that
+/// one and start the old one where it rolls back.
+const APPLY_WAIT: Duration = Duration::from_secs(30 + 60 + 30 + 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const INITIAL_RECOVERY_BACKOFF: Duration = Duration::from_millis(50);
@@ -107,6 +114,9 @@ pub struct ManagedClientConfig {
     server_environment: Vec<(OsString, OsString)>,
     server_environment_source: Option<EnvSource>,
     startup_timeout: Duration,
+    /// How long, at most, waiting for a Server goes on past
+    /// [`Self::with_startup_timeout`] while an update's helper is at work.
+    apply_wait: Duration,
     stop_timeout: Duration,
     health_check_timeout: Duration,
     initial_readiness_interval: Duration,
@@ -131,6 +141,7 @@ impl ManagedClientConfig {
             server_environment: Vec::new(),
             server_environment_source: None,
             startup_timeout: STARTUP_TIMEOUT,
+            apply_wait: APPLY_WAIT,
             stop_timeout: STOP_TIMEOUT,
             health_check_timeout: HEALTH_CHECK_TIMEOUT,
             initial_readiness_interval: Duration::from_millis(5),
@@ -231,6 +242,14 @@ impl ManagedClientConfig {
     /// so tests can exercise the deadline without waiting out the default.
     pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
+        self
+    }
+
+    /// Bounds how long waiting for a Server goes on, past the startup timeout,
+    /// while an update's apply helper is seen at work; injectable so tests can
+    /// exercise the bound without waiting out the helper's own budgets.
+    pub fn with_apply_wait(mut self, wait: Duration) -> Self {
+        self.apply_wait = wait;
         self
     }
 

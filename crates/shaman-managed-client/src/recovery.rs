@@ -428,13 +428,27 @@ async fn run_managed_client(
                     return;
                 }
                 ConnectionWait::TimedOut => {
-                    let message = format!(
-                        "replacement Shaman server did not become ready within {:?}",
-                        config.startup_timeout
+                    // An update's helper stopped the Server and left without
+                    // a Server back, as one that died would: recovery brings
+                    // one back, which sweeps what it left.
+                    let data_dir = config.data_dir().to_path_buf();
+                    let updated = tokio::task::spawn_blocking(move || {
+                        crate::update_leftovers::applying(&data_dir)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !updated {
+                        let message = format!(
+                            "replacement Shaman server did not become ready within {:?}",
+                            config.startup_timeout
+                        );
+                        tracing::error!("{message}");
+                        let _ = events.send(ManagedEvent::Fatal(message)).await;
+                        return;
+                    }
+                    tracing::warn!(
+                        "an update's helper left no Shaman server ready; recovering one"
                     );
-                    tracing::error!("{message}");
-                    let _ = events.send(ManagedEvent::Fatal(message)).await;
-                    return;
                 }
             }
         }
@@ -644,8 +658,8 @@ async fn wait_for_protocol_compatible_connection(
     mut deadline: tokio::time::Instant,
     baseline: launcher::StopBaseline,
 ) -> ConnectionWait {
+    let began = tokio::time::Instant::now();
     loop {
-        deadline = while_applying(config, deadline, tokio::time::Instant::now());
         match probe_protocol_compatible_connection(
             config,
             http,
@@ -664,29 +678,37 @@ async fn wait_for_protocol_compatible_connection(
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return ConnectionWait::TimedOut;
+            // Looked at only once the wait would end, so a helper at work is
+            // probed once a startup's length at most.
+            let updates = config.data_dir().join("updates");
+            let running = tokio::task::spawn_blocking(move || {
+                crate::update_leftovers::helper_running(&updates)
+            })
+            .await
+            .unwrap_or(false);
+            match apply_extension(config, began, now, running) {
+                Some(extended) => deadline = extended,
+                None => return ConnectionWait::TimedOut,
+            }
         }
         tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline)).await;
     }
 }
 
-/// `deadline`, put off to a startup's length from `now` where an update's
-/// helper is at work, past it, on this Channel's install: an apply stops the
-/// Server and holds the election for as long as it stops, copies, swaps and
-/// waits on the new Server's health, or puts the old one back (ADR-0100), and
-/// the client waits for whichever answers rather than giving up on it.
-fn while_applying(
+/// Where a wait for a Server begun at `began` reached its deadline at `now`:
+/// a deadline a startup's length on where an update's helper is `running` —
+/// it stopped the Server, and holds the election for as long as it copies,
+/// swaps and waits on the new Server's health, or puts the old one back
+/// (ADR-0100) — and none where none runs, or the helper's own budgets have
+/// passed, so the client's recovery brings a Server back to sweep what a
+/// helper that died left.
+fn apply_extension(
     config: &ManagedClientConfig,
-    deadline: tokio::time::Instant,
+    began: tokio::time::Instant,
     now: tokio::time::Instant,
-) -> tokio::time::Instant {
-    if now + config.startup_timeout / 2 >= deadline
-        && crate::update_leftovers::applying(config.data_dir())
-    {
-        deadline.max(now + config.startup_timeout)
-    } else {
-        deadline
-    }
+    running: bool,
+) -> Option<tokio::time::Instant> {
+    (running && now < began + config.apply_wait).then(|| now + config.startup_timeout)
 }
 
 async fn probe_protocol_compatible_connection(
@@ -783,36 +805,57 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_is_waited_on_for_as_long_as_an_update_is_applied() {
+    fn a_replacement_is_waited_on_while_a_helper_runs_and_no_longer_than_its_budgets() {
         let state = tempfile::tempdir().unwrap();
         let config = ManagedClientConfig::new(state.path(), "stable")
             .unwrap()
-            .with_startup_timeout(Duration::from_millis(100));
-        let now = tokio::time::Instant::now();
-        let deadline = now + Duration::from_millis(10);
+            .with_startup_timeout(Duration::from_millis(100))
+            .with_apply_wait(Duration::from_millis(1_000));
+        let began = tokio::time::Instant::now();
+        let now = began + Duration::from_millis(100);
         assert_eq!(
-            while_applying(&config, deadline, now),
-            deadline,
-            "with no update being applied, the wait ends when it would"
+            apply_extension(&config, began, now, false),
+            None,
+            "with no helper running, a journal or none, the wait ends when it would"
         );
-        let updates = config.data_dir().join("updates");
-        std::fs::create_dir_all(&updates).unwrap();
+        assert_eq!(
+            apply_extension(&config, began, now, true),
+            Some(now + Duration::from_millis(100)),
+            "while a helper runs, the wait goes on a startup's length"
+        );
+        assert_eq!(
+            apply_extension(&config, began, began + Duration::from_millis(1_000), true),
+            None,
+            "past the helper's budgets, the wait ends and recovery takes over"
+        );
+    }
+
+    #[test]
+    fn a_helper_is_seen_running_by_the_lock_it_holds_and_not_by_its_journal() {
+        use fs2::FileExt as _;
+        let updates = tempfile::tempdir().unwrap();
+        assert!(!crate::update_leftovers::helper_running(updates.path()));
         std::fs::write(
-            updates.join(crate::protocol::update::APPLY_JOURNAL_FILE),
+            updates
+                .path()
+                .join(crate::protocol::update::APPLY_JOURNAL_FILE),
             b"{}",
         )
         .unwrap();
-        assert_eq!(
-            while_applying(&config, deadline, now),
-            now + Duration::from_millis(100),
-            "while a helper's journal stands, the wait goes on a startup's length"
+        assert!(
+            !crate::update_leftovers::helper_running(updates.path()),
+            "a journal a dead helper left is no helper"
         );
-        let far = now + Duration::from_secs(10);
-        assert_eq!(
-            while_applying(&config, far, now),
-            far,
-            "a deadline well ahead is left as it is"
-        );
+        let held = std::fs::File::create(
+            updates
+                .path()
+                .join(crate::protocol::update::APPLY_LOCK_FILE),
+        )
+        .unwrap();
+        held.try_lock_exclusive().unwrap();
+        assert!(crate::update_leftovers::helper_running(updates.path()));
+        drop(held);
+        assert!(!crate::update_leftovers::helper_running(updates.path()));
     }
 
     #[test]

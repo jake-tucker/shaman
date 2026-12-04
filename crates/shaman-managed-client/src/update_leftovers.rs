@@ -105,12 +105,11 @@ pub fn sweep_set_aside(install_dir: &Path, data_dir: &Path) -> usize {
     removed
 }
 
-/// Whether an update is being applied under `data_dir`: its journal stands, or its helper holds the apply lock.
-pub(crate) fn applying(data_dir: &Path) -> bool {
-    let updates = data_dir.join("updates");
-    if updates.join(APPLY_JOURNAL_FILE).exists() {
-        return true;
-    }
+/// Whether an update's apply helper runs over the updates directory `updates`: it holds the apply lock for as long as
+/// it runs, and the system lets go of it as the helper ends, however it ends. There is no looking at a lock without
+/// taking it, so this takes it for a moment where it is free: a helper beginning meanwhile waits a second for it, and
+/// it is let go at once. Blocking I/O: an async caller runs it on a blocking thread.
+pub fn helper_running(updates: &Path) -> bool {
     match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -119,6 +118,12 @@ pub(crate) fn applying(data_dir: &Path) -> bool {
         Ok(lock) => lock.try_lock_exclusive().is_err(),
         Err(_) => false,
     }
+}
+
+/// Whether an update is being applied under `data_dir`: its journal stands, or its helper holds the apply lock.
+pub(crate) fn applying(data_dir: &Path) -> bool {
+    let updates = data_dir.join("updates");
+    updates.join(APPLY_JOURNAL_FILE).exists() || helper_running(&updates)
 }
 
 #[cfg(test)]
