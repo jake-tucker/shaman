@@ -1036,6 +1036,31 @@ mod tests {
     }
 
     #[test]
+    fn a_change_an_open_remote_subagents_server_sends_unknown_says_that_server_is_newer() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let snapshot = remote_subagent_snapshot(r, p);
+        let revision = snapshot.revision;
+        open_attached(&mut model, SessionReference::new(studio(), r), snapshot);
+        assert!(model.notices().showing().is_none());
+
+        let _ = model.apply(ClientEvent::Session {
+            event: crate::events::SessionEvent::Updated(shaman_protocol::SessionUpdate {
+                session_id: r,
+                revision,
+                changes: vec![shaman_protocol::SessionChange::Unknown],
+            }),
+            moment: Instant::now(),
+        });
+
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(
+            model.notices().showing().map(|notice| notice.kind.clone()),
+            Some(crate::notice::NoticeKind::NewerRemote("studio".to_owned())),
+            "the open subagent's server is the newer one, though the outlook faces this machine"
+        );
+    }
+
+    #[test]
     fn stepping_back_walks_the_followed_tree_across_servers() {
         let (mut model, p, r, c) = local_tree_with_remote_subagents();
         let mut child = blank_snapshot(c, "Remote child");

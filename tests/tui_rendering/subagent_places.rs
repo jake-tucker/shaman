@@ -1278,6 +1278,33 @@ fn a_remote_subagent_open_beside_the_outlook_is_named_by_its_own_servers_catalog
 }
 
 #[test]
+fn a_change_an_open_remote_subagents_server_sends_unknown_says_that_server_is_newer() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let mut application = client(here, false, Some(None));
+    let snapshot = peer_owned_subagent(ledger, top, "laptop");
+    let revision = snapshot.revision;
+    opened_remote_subagent(&mut application, here, top, ledger, snapshot);
+
+    application
+        .handle_event(ApplicationEvent::Session(
+            shaman::managed_client::SessionEvent::Updated(shaman::protocol::SessionUpdate {
+                session_id: ledger,
+                revision,
+                changes: vec![shaman::protocol::SessionChange::Unknown],
+            }),
+        ))
+        .expect("pass over the change");
+
+    let text = main_rows(&application).join("\n");
+    assert!(
+        text.contains("studio runs a newer Shaman"),
+        "the open subagent's server is the newer one, though the outlook faces this machine: {text}"
+    );
+}
+
+#[test]
 fn a_subagents_icon_in_the_header_is_no_way_into_choosing_it() {
     let workspace = workspace_dir();
     let here = workspace.path();

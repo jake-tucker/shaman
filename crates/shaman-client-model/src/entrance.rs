@@ -807,11 +807,13 @@ impl ClientModel {
                     .then(|| self.provisional().cloned())
                     .flatten();
                 let taken = self.take_landing(event)?;
-                // The open Session is on the Server the Outlook names; an
-                // update passing over an unknown change says that Server is
-                // newer than this build, whether or not the rest of it lands.
+                // The update came from the Server the open Session lives on,
+                // which a remote Subagent opened inside a tree spanning
+                // Servers keeps apart from the Outlook; passing over an
+                // unknown change says that Server is newer than this build,
+                // whether or not the rest of it lands.
                 if taken.passed_over_a_change
-                    && let Outlook::Remote(name) = self.outlook().clone()
+                    && let Outlook::Remote(name) = self.open_origin().clone()
                 {
                     self.notices_mut().receive_newer_remote(&name);
                 }

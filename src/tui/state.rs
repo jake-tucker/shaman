@@ -2688,13 +2688,13 @@ impl TuiState {
         self.sync_composer_completion();
     }
 
-    /// Says, once for each Remote, that the Remote `outlook` names is newer
+    /// Says, once for each Remote, that the Remote `origin` names is newer
     /// than this Client and some things may not show: one of its streams
     /// sent a change this Client does not know, which was passed over
     /// (ADR-0078). The local Server says nothing: the wire to it matches
     /// this Client's exactly, so it is never newer.
-    pub(super) fn note_newer_server(&mut self, outlook: &Outlook) {
-        if let Outlook::Remote(name) = outlook {
+    pub(super) fn note_newer_server(&mut self, origin: &Outlook) {
+        if let Outlook::Remote(name) = origin {
             self.application_notice.receive_newer_remote(name);
         }
     }
@@ -2718,12 +2718,13 @@ impl TuiState {
     /// What the TUI does between the model's two steps of a landing, and the
     /// second step.
     fn finish_landing(&mut self, taken: SessionEventTaken) -> Result<SessionEventTaken> {
-        // The open Session is on the Server the Outlook names, and an update
-        // passing over a change says that Server is newer, whether or not
-        // the rest of it lands.
+        // The update came from the Server the open Session lives on, which a
+        // remote Subagent opened inside a tree spanning Servers keeps apart
+        // from the Outlook; passing over a change says that Server is newer,
+        // whether or not the rest of it lands.
         if taken.passed_over_a_change {
-            let outlook = self.model.outlook().clone();
-            self.note_newer_server(&outlook);
+            let origin = self.model.open_origin().clone();
+            self.note_newer_server(&origin);
         }
         if !taken.landed {
             return Ok(taken);
