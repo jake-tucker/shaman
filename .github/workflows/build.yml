@@ -232,11 +232,12 @@ jobs:
           rustup target add "$TARGET"
 
       - name: Install Linux build dependencies
-        # The Copilot SDK links OpenSSL through native-tls on Linux, with no feature to opt out of it.
+        # The Copilot SDK links OpenSSL through native-tls on Linux, with no feature to opt out of it. swtpm is the TPM 2.0
+        # the Linux TPM's tests run against.
         if: steps.existing.outputs.skip != 'true' && contains(matrix.target, 'linux')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev pkg-config lld
+          sudo apt-get install -y libssl-dev pkg-config lld swtpm
           # x86_64 already links with Rust's bundled lld; elsewhere the system linker is much slower
           # at the large debug test binaries.
           if [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
@@ -274,6 +275,12 @@ jobs:
         if: env.RELEASE_TAG == ''
         # Every failure in one run, rather than only the first.
         run: cargo nextest run --locked --no-fail-fast --target "$TARGET"
+
+      # The Linux TPM's tests are ignored where they run by default, as they need swtpm on PATH (ADR-0097); each starts an
+      # swtpm of its own over a state directory of its own, which nothing outlives, so they run side by side.
+      - name: Test Linux TPM (swtpm)
+        if: env.RELEASE_TAG == '' && runner.os == 'Linux'
+        run: cargo nextest run --locked --no-fail-fast --target "$TARGET" --run-ignored only -E 'test(swtpm)'
 
       # The Secure Enclave's tests are ignored where they run by default, as a Mac may have no chip to run them on
       # (ADR-0097); each makes its keys afresh and keeps nothing in any keychain. Hosted macos-15 runners are virtual
