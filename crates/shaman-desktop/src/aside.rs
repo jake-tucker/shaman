@@ -5,7 +5,10 @@
 //! Session's own entry, the Provisional Session's until the Server answers and then the Session's, under one key
 //! ([`OWN_ENTRY`]), until its per-tree subscription delivers the full tree. Once the tree arrives, the Section lists
 //! the top-level Session first, then every Subagent depth-first — a Sidekick's as any Session's — highlighting the
-//! open Session and offering a direct Stop control on every working stoppable entry.
+//! open Session and offering a direct Stop control on every working stoppable entry. An entry living on another Server
+//! or working in another Workspace than its spawner names where on a line of its own, `[Remote · ]Workspace`, and the
+//! top-level entry names its own Workspace wherever any Subagent of the tree works elsewhere. One on a Server this
+//! Client holds no Pairing with says so and opens nothing; one whose Remote does not answer is dimmed and inert.
 //!
 //! The Aside is one unified list across its Sections: when it holds focus, list keys (`↑`/`↓`, plus `⌃N`/`⌃P` on a
 //! Mac alone) walk every entry across both Sections, `Return` opens, `X` stops a working stoppable entry without
