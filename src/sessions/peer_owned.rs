@@ -181,6 +181,28 @@ impl SessionStore {
             .owning_peer(session_id)
     }
 
+    /// Every remote brokered Subagent the Peer `peer` owns here, history read
+    /// or not: a restored Session's summary names its Peer from startup.
+    pub(crate) fn owned_by_peer(&self, peer: &str) -> Vec<SessionId> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state
+            .sessions
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .snapshot
+                    .session
+                    .remote_parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.peer_fingerprint == peer)
+            })
+            .map(|(session_id, _)| *session_id)
+            .collect()
+    }
+
     /// Notes that the Session `session_id` names on a Peer delegates to a
     /// remote brokered Subagent here, as `delegator` names it, so the
     /// Delegations it sends are its own and what it is owed of them reaches

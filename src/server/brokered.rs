@@ -629,3 +629,32 @@ fn brokered_event_stream(
         },
     ))
 }
+
+/// Stops and deletes every remote brokered Subagent each Peer whose Pairing
+/// ends here owns, and everything beneath each, as its Pairing ends: no Peer
+/// is left to follow, delegate to or delete them, so nothing of them is left
+/// working, or lying on this Server's disk, unseen (ADR-0095). Ends with the
+/// Server.
+pub(super) async fn forget_gone_peers(state: AppState, mut gone: broadcast::Receiver<String>) {
+    loop {
+        match gone.recv().await {
+            Ok(peer) => forget_peer(&state, &peer).await,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Stops and deletes every remote brokered Subagent the Peer `peer` owns
+/// here; see [`forget_gone_peers`].
+async fn forget_peer(state: &AppState, peer: &str) {
+    for session_id in state.sessions.owned_by_peer(peer) {
+        match state.sessions.delete_owned_by_peer(session_id, peer) {
+            Ok(deleted) => super::settle_deletion(state, deleted).await,
+            Err(error) => tracing::warn!(
+                %session_id,
+                "a remote brokered Subagent whose Peer's Pairing ended was not deleted: {error:?}"
+            ),
+        }
+    }
+}

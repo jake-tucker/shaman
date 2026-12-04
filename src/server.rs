@@ -2324,6 +2324,10 @@ async fn start(
         cache_rates: crate::provider::HostedCacheRates::new(registry.clone()),
     };
     let outlines_served = state.outlines_served.clone();
+    tokio::spawn(brokered::forget_gone_peers(
+        state.clone(),
+        state.serving.gone_peers(),
+    ));
     let (app, _) = served_routes(Some(&state)).into_parts();
     let app = app
         .layer(DefaultBodyLimit::max(COMMAND_BODY_LIMIT))

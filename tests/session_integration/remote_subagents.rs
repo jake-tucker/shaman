@@ -31,6 +31,7 @@ mod access;
 mod delegations;
 mod events;
 mod nesting;
+mod pairing_ends;
 mod posture;
 mod readings;
 mod spawning;

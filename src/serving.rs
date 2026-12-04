@@ -61,7 +61,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
-    sync::{Mutex, mpsc, watch},
+    sync::{Mutex, broadcast, mpsc, watch},
     task::JoinHandle,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -87,6 +87,10 @@ use crate::{
         ShortCodeStanding, Way,
     },
 };
+
+/// How many Peers whose Pairing ended are held for whoever lets go of what
+/// is held for them, before the oldest is passed over.
+const GONE_PEERS_HELD: usize = 64;
 
 #[cfg(test)]
 mod client_command_routes;
@@ -211,6 +215,10 @@ pub(crate) struct ServingController {
     pair_back: Arc<PairBack>,
     /// Whether a listener bound to a loopback address counts as a way to offer.
     offers_loopback: bool,
+    /// Tells the fingerprint of each Peer whose Pairing ended here — revoked
+    /// by this Server's user, or withdrawn by the Peer — so what this Server
+    /// holds for it is let go (ADR-0095).
+    gone_peers: broadcast::Sender<String>,
 }
 
 /// The Peers' records, kept in `peers.json`: the one way they are written
@@ -832,6 +840,7 @@ impl ServingController {
             pair_back,
             offers_loopback: false,
             data_dir,
+            gone_peers: broadcast::channel(GONE_PEERS_HELD).0,
         };
         controller.attach_pair_back();
         Ok(controller)
@@ -1229,7 +1238,14 @@ impl ServingController {
         }
         self.persist_revoked_peer_ids()
             .map_err(internal_pairing_failure)?;
+        let _ = self.gone_peers.send(id.to_owned());
         Ok(())
+    }
+
+    /// Hears the fingerprint of each Peer whose Pairing ends here from now
+    /// on, revoked or withdrawn.
+    pub(crate) fn gone_peers(&self) -> broadcast::Receiver<String> {
+        self.gone_peers.subscribe()
     }
 
     /// Drops the calling Peer's own record. Withdrawal is not revocation: the
@@ -1245,7 +1261,9 @@ impl ServingController {
             };
             peers.remove(index);
             Ok(())
-        })
+        })?;
+        let _ = self.gone_peers.send(id);
+        Ok(())
     }
 
     /// Changes the Peers' records as `change` says, stored whole or not at all
