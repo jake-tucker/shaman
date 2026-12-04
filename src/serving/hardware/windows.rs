@@ -99,9 +99,11 @@ const TPM_20_E_RETRY: SecurityStatus = SecurityStatus::of(0x8028_0922);
 const TPM_20_E_TESTING: SecurityStatus = SecurityStatus::of(0x8028_090A);
 /// The TPM has no room for the object now (`TPM_RC_OBJECT_MEMORY`).
 const TPM_20_E_OBJECT_MEMORY: SecurityStatus = SecurityStatus::of(0x8028_0902);
+/// The call takes none of the flags it was given.
+const NTE_BAD_FLAGS: SecurityStatus = SecurityStatus::of(0x8009_0009);
 
 /// Each status this store acts on, by the name Windows gives it.
-const NAMED: [(SecurityStatus, &str); 15] = [
+const NAMED: [(SecurityStatus, &str); 16] = [
     (NTE_DEVICE_NOT_READY, "NTE_DEVICE_NOT_READY"),
     (NTE_NOT_SUPPORTED, "NTE_NOT_SUPPORTED"),
     (TBS_E_TPM_NOT_FOUND, "TBS_E_TPM_NOT_FOUND"),
@@ -117,6 +119,7 @@ const NAMED: [(SecurityStatus, &str); 15] = [
     (TPM_20_E_RETRY, "TPM_20_E_RETRY"),
     (TPM_20_E_TESTING, "TPM_20_E_TESTING"),
     (TPM_20_E_OBJECT_MEMORY, "TPM_20_E_OBJECT_MEMORY"),
+    (NTE_BAD_FLAGS, "NTE_BAD_FLAGS"),
 ];
 
 // The statuses above are Windows's own.
@@ -141,13 +144,17 @@ const _: () = {
     assert!(TPM_20_E_RETRY.0 == F::TPM_20_E_RETRY);
     assert!(TPM_20_E_TESTING.0 == F::TPM_20_E_TESTING);
     assert!(TPM_20_E_OBJECT_MEMORY.0 == F::TPM_20_E_OBJECT_MEMORY);
+    assert!(NTE_BAD_FLAGS.0 == F::NTE_BAD_FLAGS);
 };
 
 /// What a CNG handle is: a provider's, a key's, or any object's.
 pub(crate) type RawHandle = usize;
 
 /// Asks the provider not to show its user anything, as an unattended Server
-/// never can: passed to every call that takes it.
+/// never can: passed to every call that could, so to every call but
+/// `NCryptIsAlgSupported`, which shows nothing and takes no flags, and
+/// `NCryptCreatePersistedKey` where the provider refuses it there (see
+/// [`ProviderHandle::create_key`]).
 const NCRYPT_SILENT_FLAG: u32 = 0x40;
 /// Makes a key for the machine rather than for the user: never passed, so
 /// every key is the CurrentUser's, made without elevation.
@@ -278,9 +285,9 @@ impl<N: NCrypt> Drop for Handle<N> {
 struct ProviderHandle<N: NCrypt>(Handle<N>);
 
 impl<N: NCrypt> ProviderHandle<N> {
-    /// The provider `provider`, as `ncrypt` reaches it.
-    fn open(ncrypt: &'static N, provider: &Wide) -> Result<Self, SecurityStatus> {
-        let raw = ncrypt.open_storage_provider(provider)?;
+    /// The Platform Crypto Provider, as `ncrypt` reaches it.
+    fn open(ncrypt: &'static N) -> Result<Self, SecurityStatus> {
+        let raw = ncrypt.open_storage_provider(&Wide::new(PLATFORM_PROVIDER))?;
         Ok(Self(Handle { raw, ncrypt }))
     }
 
@@ -315,17 +322,63 @@ const ECDSA_P256: &str = "ECDSA_P256";
 /// `BCRYPT_ECCPUBLIC_BLOB`.
 const ECC_PUBLIC_BLOB: &str = "ECCPUBLICBLOB";
 
-/// The hardware error CNG's answer `status` to an attempt to `doing` is,
-/// by its kind alone.
-fn hardware_error(status: SecurityStatus, doing: &str) -> HardwareError {
+/// What the store asked of CNG, which some of CNG's answers mean
+/// something only of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doing {
+    OpenProvider,
+    ProbeP256,
+    MakeKey,
+    OpenKey,
+    ExportKey,
+    Sign,
+    DeleteKey,
+}
+
+impl Doing {
+    /// What was asked, as its user is told: "the TPM 2.0 could not ...".
+    fn told(self) -> &'static str {
+        match self {
+            Self::OpenProvider => "open the Microsoft Platform Crypto Provider",
+            Self::ProbeP256 => "make P-256 keys",
+            Self::MakeKey => "make a key",
+            Self::OpenKey => "open the key",
+            Self::ExportKey => "give the key's public key",
+            Self::Sign => "sign",
+            Self::DeleteKey => "delete the key",
+        }
+    }
+
+    /// Whether a key a marker names was asked for, so CNG answering it
+    /// keeps no such key, or the TPM refusing it, means the key is lost.
+    fn names_a_key(self) -> bool {
+        matches!(
+            self,
+            Self::OpenKey | Self::ExportKey | Self::Sign | Self::DeleteKey
+        )
+    }
+
+    /// Whether the provider was asked what it can do, so its answering it
+    /// cannot means there is no hardware here to keep a key in.
+    fn asks_what_it_can_do(self) -> bool {
+        matches!(self, Self::OpenProvider | Self::ProbeP256 | Self::MakeKey)
+    }
+}
+
+/// The hardware error CNG's answer `status` to `doing` is: by its kind,
+/// and, for a key it keeps no longer or an algorithm it cannot do, by what
+/// was asked, as either means something else of anything else.
+fn hardware_error(status: SecurityStatus, doing: Doing) -> HardwareError {
     let no_hardware = |plainly: &str| {
         HardwareError::Unavailable(HardwareCause::NoHardware(format!("{plainly}: {status}")))
     };
     match status {
         NTE_DEVICE_NOT_READY => no_hardware("Windows finds no TPM 2.0 ready to use"),
-        NTE_NOT_SUPPORTED => no_hardware("the TPM here makes no P-256 keys, as a TPM 1.2 does not"),
+        NTE_NOT_SUPPORTED if doing.asks_what_it_can_do() => {
+            no_hardware("the TPM here makes no P-256 keys, as a TPM 1.2 does not")
+        }
         TBS_E_TPM_NOT_FOUND => no_hardware("Windows finds no TPM"),
-        NTE_BAD_KEYSET | NTE_NO_KEY | TPM_20_E_INTEGRITY => {
+        NTE_BAD_KEYSET | NTE_NO_KEY | TPM_20_E_INTEGRITY if doing.names_a_key() => {
             HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
         }
         ERROR_NO_SUCH_LOGON_SESSION => {
@@ -334,7 +387,8 @@ fn hardware_error(status: SecurityStatus, doing: &str) -> HardwareError {
         NTE_SILENT_CONTEXT => HardwareError::FixableBlock(HardwareCause::WindowsSilentContext),
         TPM_20_E_LOCKOUT => HardwareError::FixableBlock(HardwareCause::TpmLockout),
         _ => HardwareError::Transient(anyhow!(
-            "the TPM 2.0 could not {doing}: CNG answered {status}"
+            "the TPM 2.0 could not {}: CNG answered {status}",
+            doing.told()
         )),
     }
 }
@@ -350,14 +404,12 @@ fn handle_failure(status: SecurityStatus) -> HandleFailure {
         TPM_20_E_RETRY | TPM_20_E_TESTING | TPM_20_E_OBJECT_MEMORY => {
             HandleFailure::Busy(anyhow!("CNG answered {status}"))
         }
-        _ => HandleFailure::Failed(hardware_error(status, "sign")),
+        _ => HandleFailure::Failed(failed(Doing::Sign)(status)),
     }
 }
 
 /// What each key's name starts with, before the item its marker names.
 const KEY_NAME_PREFIX: &str = "ai.shaman.server-identity/";
-/// What a probe and every key opened or made opens first.
-const OPEN_PROVIDER: &str = "open the Microsoft Platform Crypto Provider";
 /// `BCRYPT_ECDSA_PUBLIC_P256_MAGIC`: what a `BCRYPT_ECCKEY_BLOB` of a P-256
 /// public key starts with.
 const P256_PUBLIC_MAGIC: u32 = 0x3153_4345;
@@ -377,13 +429,23 @@ fn key_name(item: &ItemId) -> String {
     format!("{KEY_NAME_PREFIX}{item}")
 }
 
-/// What turns CNG's answer to an attempt to `doing` into a hardware error,
-/// Logging what CNG answered where it is not left in the error's words.
-fn failed(doing: &'static str) -> impl Fn(SecurityStatus) -> HardwareError {
+/// What turns CNG's answer to `doing` into a hardware error, logging CNG's
+/// answer where the error's words leave it out: a refusal for good as a
+/// warning, as the Secure Enclave's is.
+fn failed(doing: Doing) -> impl Fn(SecurityStatus) -> HardwareError {
     move |status| {
         let error = hardware_error(status, doing);
-        if !matches!(error, HardwareError::Transient(_)) {
-            tracing::info!("the TPM 2.0 could not {doing}: CNG answered {status}");
+        match &error {
+            HardwareError::PermanentRefusal(_) => tracing::warn!(
+                "the TPM 2.0 refuses the key for good, asked to {}: CNG answered {status}",
+                doing.told()
+            ),
+            HardwareError::FixableBlock(_) => tracing::info!(
+                "the TPM 2.0 could not {}: CNG answered {status}",
+                doing.told()
+            ),
+            // Their words say what CNG answered already.
+            HardwareError::Unavailable(_) | HardwareError::Transient(_) => {}
         }
         error
     }
@@ -429,13 +491,23 @@ impl<N: NCrypt> ProviderHandle<N> {
 
     /// A new P-256 ECDSA key of the user's, named `name`, which the provider
     /// keeps only once it is finalized.
+    ///
+    /// It is asked silently, as everything is. Windows documents no silent
+    /// flag for `NCryptCreatePersistedKey`, though, and a provider that
+    /// answers so (`NTE_BAD_FLAGS`) is asked once more without it: nothing
+    /// is made, so nothing shown, until the key is finalized, which is
+    /// asked silently all the same.
     fn create_key(&self, name: &str) -> Result<KeyHandle<N>, SecurityStatus> {
-        let raw = self.0.ncrypt.create_persisted_key(
-            self.0.raw,
-            &Wide::new(ECDSA_P256),
-            &Wide::new(name),
-            NCRYPT_SILENT_FLAG,
-        )?;
+        let (algorithm, name) = (Wide::new(ECDSA_P256), Wide::new(name));
+        let create = |flags| {
+            self.0
+                .ncrypt
+                .create_persisted_key(self.0.raw, &algorithm, &name, flags)
+        };
+        let raw = match create(NCRYPT_SILENT_FLAG) {
+            Err(NTE_BAD_FLAGS) => create(0)?,
+            made => made?,
+        };
         Ok(self.key(raw))
     }
 
@@ -457,16 +529,15 @@ impl<N: NCrypt> KeyHandle<N> {
 
     /// The key, as a DER SubjectPublicKeyInfo.
     fn public_key(&self) -> Result<[u8; 91], HardwareError> {
-        const DOING: &str = "give the key's public key";
         let blob_type = Wide::new(ECC_PUBLIC_BLOB);
         let ncrypt = self.0.ncrypt;
         let length = ncrypt
             .export_key(self.0.raw, &blob_type, None, NCRYPT_SILENT_FLAG)
-            .map_err(failed(DOING))?;
+            .map_err(failed(Doing::ExportKey))?;
         let mut blob = vec![0; length];
         let written = ncrypt
             .export_key(self.0.raw, &blob_type, Some(&mut blob), NCRYPT_SILENT_FLAG)
-            .map_err(failed(DOING))?;
+            .map_err(failed(Doing::ExportKey))?;
         blob.truncate(written);
         spki_from_ecc_public_blob(&blob).map_err(HardwareError::Transient)
     }
@@ -513,9 +584,8 @@ fn open_named<N: NCrypt>(
     ncrypt: &'static N,
     name: &str,
 ) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError> {
-    let provider = ProviderHandle::open(ncrypt, &Wide::new(PLATFORM_PROVIDER))
-        .map_err(failed(OPEN_PROVIDER))?;
-    let key = provider.open_key(name).map_err(failed("open the key"))?;
+    let provider = ProviderHandle::open(ncrypt).map_err(failed(Doing::OpenProvider))?;
+    let key = provider.open_key(name).map_err(failed(Doing::OpenKey))?;
     let public_key = key.public_key()?;
     Ok((
         OpenedKey {
@@ -532,12 +602,11 @@ fn create_named<N: NCrypt>(
     ncrypt: &'static N,
     name: &str,
 ) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError> {
-    let provider = ProviderHandle::open(ncrypt, &Wide::new(PLATFORM_PROVIDER))
-        .map_err(failed(OPEN_PROVIDER))?;
-    let key = provider.create_key(name).map_err(failed("make a key"))?;
+    let provider = ProviderHandle::open(ncrypt).map_err(failed(Doing::OpenProvider))?;
+    let key = provider.create_key(name).map_err(failed(Doing::MakeKey))?;
     let made = key
         .finalize()
-        .map_err(failed("make a key"))
+        .map_err(failed(Doing::MakeKey))
         .and_then(|()| key.public_key());
     match made {
         Ok(public_key) => Ok((
@@ -597,6 +666,9 @@ fn item_of(key_ref: &HardwareKeyRef) -> Result<&ItemId, HardwareError> {
     }
 }
 
+/// What makes or opens a key by its name, and gives its public key.
+type OpensKey<N> = fn(&'static N, &str) -> Result<(OpenedKey<N>, [u8; 91]), HardwareError>;
+
 /// This PC's TPM 2.0, through CNG's Platform Crypto Provider: the hardware
 /// a Server on Windows keeps its identity key in.
 pub(crate) struct WindowsTpmKeyStore<N: NCrypt> {
@@ -610,17 +682,13 @@ impl<N: NCrypt> WindowsTpmKeyStore<N> {
         Self { ncrypt, signing }
     }
 
-    /// What signs with the key named `name`, made afresh where `make` says,
-    /// and otherwise opened, on its signing thread.
-    fn signer(&self, name: String, make: bool) -> Result<HardwareSigner, HardwareError> {
+    /// What signs with the key named `name`, as `open` makes or opens it on
+    /// its signing thread: [`create_named`] or [`open_named`].
+    fn signer(&self, name: String, open: OpensKey<N>) -> Result<HardwareSigner, HardwareError> {
         let ncrypt = self.ncrypt;
         HardwareSigner::spawn(
             move || {
-                let (opened, public_key) = if make {
-                    create_named(ncrypt, &name)?
-                } else {
-                    open_named(ncrypt, &name)?
-                };
+                let (opened, public_key) = open(ncrypt, &name)?;
                 let handle = CngHandle {
                     opened,
                     ncrypt,
@@ -635,12 +703,17 @@ impl<N: NCrypt> WindowsTpmKeyStore<N> {
 
     /// Deletes the key named `name`, which may be gone already.
     fn delete_named(&self, name: &str) -> Result<(), HardwareError> {
-        let provider = ProviderHandle::open(self.ncrypt, &Wide::new(PLATFORM_PROVIDER))
-            .map_err(failed(OPEN_PROVIDER))?;
+        let provider = ProviderHandle::open(self.ncrypt).map_err(failed(Doing::OpenProvider))?;
         match provider.open_key(name) {
-            Ok(key) => key.delete().map_err(failed("delete the key")),
+            Ok(key) => key.delete().map_err(failed(Doing::DeleteKey)),
             Err(NTE_BAD_KEYSET | NTE_NO_KEY) => Ok(()),
-            Err(status) => Err(failed("open the key")(status)),
+            // A key the TPM refuses (`TPM_20_E_INTEGRITY`, as after
+            // `Clear-Tpm`) cannot be opened, so CNG cannot delete it: its
+            // file under PCPKSP is left. That is answered as the refusal it
+            // is rather than as a key gone, so whatever deletes it (a reset
+            // giving the key up) logs what is left. The file is a blob no
+            // TPM will load again, so leaving it costs only its space.
+            Err(status) => Err(failed(Doing::OpenKey)(status)),
         }
     }
 }
@@ -651,9 +724,9 @@ impl<N: NCrypt> HardwareKeyStore for WindowsTpmKeyStore<N> {
     }
 
     fn probe(&self) -> HardwareProbe {
-        let probed = ProviderHandle::open(self.ncrypt, &Wide::new(PLATFORM_PROVIDER))
-            .map_err(failed(OPEN_PROVIDER))
-            .and_then(|provider| provider.supports_p256().map_err(failed("make P-256 keys")));
+        let probed = ProviderHandle::open(self.ncrypt)
+            .map_err(failed(Doing::OpenProvider))
+            .and_then(|provider| provider.supports_p256().map_err(failed(Doing::ProbeP256)));
         match probed {
             Ok(()) => HardwareProbe::Available,
             Err(HardwareError::Unavailable(cause)) => HardwareProbe::Unavailable(cause),
@@ -667,7 +740,7 @@ impl<N: NCrypt> HardwareKeyStore for WindowsTpmKeyStore<N> {
     fn create(&self, _label: &str) -> Result<(HardwareKeyRef, IdentitySigner), HardwareError> {
         let item = ItemId::random();
         let name = key_name(&item);
-        let signer = self.signer(name.clone(), true)?;
+        let signer = self.signer(name.clone(), create_named)?;
         // A signer refused is dropped, its handle closed, before the key is
         // deleted.
         match IdentitySigner::new(signer) {
@@ -685,7 +758,7 @@ impl<N: NCrypt> HardwareKeyStore for WindowsTpmKeyStore<N> {
 
     fn open(&self, key_ref: &HardwareKeyRef) -> Result<IdentitySigner, HardwareError> {
         let name = key_name(item_of(key_ref)?);
-        IdentitySigner::new(self.signer(name, false)?).map_err(HardwareError::Transient)
+        IdentitySigner::new(self.signer(name, open_named)?).map_err(HardwareError::Transient)
     }
 
     fn delete(&self, key_ref: &HardwareKeyRef) -> Result<(), HardwareError> {
@@ -936,6 +1009,9 @@ mod tests {
         /// How many frees came of a handle not open: freed already, or
         /// freed by a delete.
         bad_frees: usize,
+        /// Whether `NCryptCreatePersistedKey` refuses the silent flag, as
+        /// Windows documents no such flag for it.
+        refusing_silent_create: bool,
     }
 
     /// CNG's Platform Crypto Provider held in memory for tests: each key a
@@ -1005,6 +1081,20 @@ mod tests {
         /// Forgets every key it keeps, as a cleared TPM does.
         fn clear(&self) {
             self.state().kept.clear();
+        }
+
+        /// Has `NCryptCreatePersistedKey` refuse the silent flag
+        /// (`NTE_BAD_FLAGS`).
+        fn refuse_silent_create(&self) {
+            self.state().refusing_silent_create = true;
+        }
+
+        /// Keeps another key by each name it keeps a key by, as another
+        /// program making one in its place would.
+        fn replace_keys(&self) {
+            for key in self.state().kept.values_mut() {
+                *key = rcgen::KeyPair::generate().unwrap().serialize_der();
+            }
         }
 
         /// The call `call`, given `flags`, answering a failure queued for
@@ -1088,6 +1178,9 @@ mod tests {
         ) -> Result<RawHandle, SecurityStatus> {
             self.called(Call::CreatePersistedKey, Some(flags))?;
             let mut state = self.state();
+            if state.refusing_silent_create && flags & NCRYPT_SILENT_FLAG != 0 {
+                return Err(NTE_BAD_FLAGS);
+            }
             Self::provider_of(&state, provider)?;
             assert_eq!(algorithm.text(), "ECDSA_P256");
             let key = rcgen::KeyPair::generate().unwrap().serialize_der();
@@ -1211,7 +1304,7 @@ mod tests {
         ncrypt: &'static FakeNCrypt,
         name: &str,
     ) -> (ProviderHandle<FakeNCrypt>, KeyHandle<FakeNCrypt>) {
-        let provider = ProviderHandle::open(ncrypt, &Wide::new(PLATFORM_PROVIDER)).unwrap();
+        let provider = ProviderHandle::open(ncrypt).unwrap();
         let name = Wide::new(name);
         let raw = ncrypt
             .create_persisted_key(provider.0.raw, &Wide::new(ECDSA_P256), &name, 0)
@@ -1259,7 +1352,7 @@ mod tests {
             (0x8009_0029, "NTE_NOT_SUPPORTED"),
             (0x8028_400F, "TBS_E_TPM_NOT_FOUND"),
         ] {
-            let error = hardware_error(status(code), "open the provider");
+            let error = hardware_error(status(code), Doing::OpenProvider);
             let HardwareError::Unavailable(HardwareCause::NoHardware(detail)) = &error else {
                 panic!("{unavailable} is no TPM: {error:?}");
             };
@@ -1268,7 +1361,7 @@ mod tests {
         for code in [0x8009_0016_u32, 0x8009_000D, 0x8028_009F] {
             assert!(
                 matches!(
-                    hardware_error(status(code), "open the key"),
+                    hardware_error(status(code), Doing::OpenKey),
                     HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
                 ),
                 "{code:#x}"
@@ -1279,13 +1372,13 @@ mod tests {
             (0x8009_0022, HardwareCause::WindowsSilentContext),
             (0x8028_0921, HardwareCause::TpmLockout),
         ] {
-            let error = hardware_error(status(code), "open the key");
+            let error = hardware_error(status(code), Doing::OpenKey);
             assert!(
                 matches!(&error, HardwareError::FixableBlock(blocked) if *blocked == cause),
                 "{code:#x}: {error:?}"
             );
         }
-        let error = hardware_error(status(0x8009_0026), "sign");
+        let error = hardware_error(status(0x8009_0026), Doing::Sign);
         let HardwareError::Transient(transient) = &error else {
             panic!("anything else may pass: {error:?}");
         };
@@ -1294,9 +1387,58 @@ mod tests {
             "the TPM 2.0 could not sign: CNG answered NTE_INVALID_HANDLE (0x80090026)"
         );
         assert_eq!(
-            hardware_error(status(0x8009_ABCD), "sign").to_string(),
+            hardware_error(status(0x8009_ABCD), Doing::Sign).to_string(),
             "the TPM 2.0 could not sign: CNG answered 0x8009ABCD"
         );
+    }
+
+    /// A key CNG keeps no longer is lost only where a key was asked for,
+    /// and an algorithm CNG cannot do is missing hardware only where it was
+    /// asked what it can do: either may pass where anything else was.
+    #[test]
+    fn what_some_answers_mean_hangs_on_what_was_asked() {
+        let lost = |doing| {
+            matches!(
+                hardware_error(NTE_BAD_KEYSET, doing),
+                HardwareError::PermanentRefusal(PermanentLossReason::WindowsKeyLost)
+            )
+        };
+        let no_hardware = |doing| {
+            matches!(
+                hardware_error(NTE_NOT_SUPPORTED, doing),
+                HardwareError::Unavailable(HardwareCause::NoHardware(_))
+            )
+        };
+        for doing in [
+            Doing::OpenProvider,
+            Doing::ProbeP256,
+            Doing::MakeKey,
+            Doing::OpenKey,
+            Doing::ExportKey,
+            Doing::Sign,
+            Doing::DeleteKey,
+        ] {
+            let names_a_key = matches!(
+                doing,
+                Doing::OpenKey | Doing::ExportKey | Doing::Sign | Doing::DeleteKey
+            );
+            assert_eq!(lost(doing), names_a_key, "{doing:?}");
+            assert_eq!(no_hardware(doing), !names_a_key, "{doing:?}");
+            for passing in [
+                (NTE_BAD_KEYSET, !names_a_key),
+                (NTE_NO_KEY, !names_a_key),
+                (TPM_20_E_INTEGRITY, !names_a_key),
+                (NTE_NOT_SUPPORTED, names_a_key),
+            ]
+            .into_iter()
+            .filter_map(|(status, passes)| passes.then_some(status))
+            {
+                assert!(
+                    matches!(hardware_error(passing, doing), HardwareError::Transient(_)),
+                    "{passing} to {doing:?}"
+                );
+            }
+        }
     }
 
     /// A signature CNG answers its handle is stale for is asked again of
@@ -1443,8 +1585,10 @@ mod tests {
         );
 
         drop((signer, opened));
+        store.delete(&key_ref).unwrap();
         assert_eq!(ncrypt.open_handles(), 0, "every handle is freed");
         assert_eq!(ncrypt.bad_frees(), 0);
+        assert_eq!(ncrypt.calls(Call::DeleteKey), 1);
         for (call, flags) in ncrypt.flags() {
             if call == Call::IsAlgSupported {
                 continue;
@@ -1460,6 +1604,62 @@ mod tests {
                 "{call:?} makes no machine key, and replaces none"
             );
         }
+    }
+
+    /// A provider that refuses the silent flag to make a key with, as
+    /// Windows documents none for it, is asked once more without; the key
+    /// is finalized silently all the same. Any other refusal is not asked
+    /// again.
+    #[test]
+    fn a_provider_refusing_to_make_a_key_silently_is_asked_without() {
+        let ncrypt = FakeNCrypt::leaked();
+        let store = store_over(ncrypt);
+        ncrypt.refuse_silent_create();
+        let (_, signer) = store.create("label").unwrap();
+        let made = ncrypt
+            .flags()
+            .into_iter()
+            .filter(|(call, _)| matches!(call, Call::CreatePersistedKey | Call::FinalizeKey))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            made,
+            [
+                (Call::CreatePersistedKey, NCRYPT_SILENT_FLAG),
+                (Call::CreatePersistedKey, 0),
+                (Call::FinalizeKey, NCRYPT_SILENT_FLAG),
+            ]
+        );
+        drop(signer);
+
+        let ncrypt = FakeNCrypt::leaked();
+        let store = store_over(ncrypt);
+        ncrypt.fail_next(Call::CreatePersistedKey, TPM_20_E_LOCKOUT);
+        assert!(matches!(
+            store.create("label"),
+            Err(HardwareError::FixableBlock(HardwareCause::TpmLockout))
+        ));
+        assert_eq!(ncrypt.calls(Call::CreatePersistedKey), 1);
+        assert_eq!(ncrypt.open_handles(), 0);
+    }
+
+    /// A key opened again, its handle stale, that is not the key it was,
+    /// as one another program made by its name is, is refused for good:
+    /// nothing signs with another key in its place.
+    #[test]
+    fn a_key_opened_again_as_another_is_refused_for_good() {
+        let ncrypt = FakeNCrypt::leaked();
+        let store = store_over(ncrypt);
+        let (_, signer) = store.create("label").unwrap();
+        ncrypt.replace_keys();
+        ncrypt.invalidate_handles();
+        assert!(matches!(
+            refused(&signer.sign(b"message").unwrap_err()),
+            HardwareError::PermanentRefusal(PermanentLossReason::FingerprintMismatch)
+        ));
+        assert_eq!(ncrypt.calls(Call::OpenKey), 1);
+        drop(signer);
+        assert_eq!(ncrypt.open_handles(), 0);
+        assert_eq!(ncrypt.bad_frees(), 0);
     }
 
     /// A key CNG makes but does not finalize, or whose public key it does
@@ -1668,16 +1868,16 @@ mod tests {
             }
         }
 
-        /// A probe of this PC's TPM 2.0 answers cleanly, changing nothing:
-        /// on a CI runner, which has none, CNG answers
-        /// `NTE_DEVICE_NOT_READY` at once (#982).
+        /// A probe of this PC's TPM 2.0 answers, changing nothing: on a CI
+        /// runner, which has none, CNG answers `NTE_DEVICE_NOT_READY` at
+        /// once (#982).
         #[test]
         fn windows_tpm_probe_answers_cleanly_and_finds_none_in_ci() {
             let store = WindowsTpmKeyStore::new(&NCRYPT, HardwareSigning::default());
             let probed = store.probe();
             if std::env::var("CI").is_ok_and(|ci| ci == "true") {
-                let answered = ProviderHandle::open(&NCRYPT, &Wide::new(PLATFORM_PROVIDER))
-                    .and_then(|provider| provider.supports_p256());
+                let answered =
+                    ProviderHandle::open(&NCRYPT).and_then(|provider| provider.supports_p256());
                 assert_eq!(answered, Err(NTE_DEVICE_NOT_READY));
                 assert!(
                     matches!(
@@ -1687,13 +1887,9 @@ mod tests {
                     "{probed:?}"
                 );
             } else {
-                assert!(
-                    matches!(
-                        probed,
-                        HardwareProbe::Available | HardwareProbe::Unavailable(_)
-                    ),
-                    "{probed:?}"
-                );
+                // A developer's PC may answer anything: a TPM, none, or one
+                // a network logon over SSH cannot reach.
+                eprintln!("this PC's TPM 2.0 probes as {probed:?}");
             }
         }
 
@@ -1746,7 +1942,7 @@ mod tests {
             crate::pairing::IdentityMaterial::minted(opened).unwrap();
 
             store.delete(&key_ref).unwrap();
-            let reopened = ProviderHandle::open(&NCRYPT, &Wide::new(PLATFORM_PROVIDER))
+            let reopened = ProviderHandle::open(&NCRYPT)
                 .unwrap()
                 .open_key(&key_name(&item_named(&key_ref)))
                 .err();

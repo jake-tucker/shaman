@@ -303,7 +303,7 @@ pub(crate) enum PermanentLossReason {
     /// The key was wrapped under the persistent SRK `0x81000001`, which is
     /// gone or no longer that key.
     LinuxPersistentSrkMismatch,
-    /// The TPM no longer keeps the key (`NTE_BAD_KEYSET`,
+    /// The TPM no longer keeps the key (`NTE_BAD_KEYSET`, `NTE_NO_KEY`,
     /// `TPM_20_E_INTEGRITY`).
     WindowsKeyLost,
     /// The marker names hardware of another platform, as a data directory
