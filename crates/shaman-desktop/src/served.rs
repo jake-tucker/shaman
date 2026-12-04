@@ -42,6 +42,8 @@ use crate::testing::{Opening, find, land, press, text_of};
 use crate::whole_window::STOPPED;
 use crate::window::Window;
 
+mod updates;
+
 /// The marker `src/main.rs` gives Shaman's executable, so the Server this test runs in process identifies its
 /// executable, this one, without hashing the whole of it.
 #[used]
@@ -60,6 +62,8 @@ pub(crate) struct TestServer {
     state: tempfile::TempDir,
     config_root: tempfile::TempDir,
     _data_dir: tempfile::TempDir,
+    /// The Server's own data directory, its Channel's beneath the one it was given.
+    data: PathBuf,
     channel: &'static str,
     pub(crate) server: RunningServer,
     provider: Arc<Scripted>,
@@ -80,12 +84,12 @@ impl TestServer {
         let config_root = tempfile::tempdir().expect("the Server's config root");
         let data_dir = tempfile::tempdir().expect("the Server's data directory");
         TestServer::start_with_provider(
-            state,
-            config_root,
-            data_dir,
+            (state, config_root, data_dir),
             channel,
             Arc::new(Scripted::claude()),
             false,
+            |_, _| {},
+            None,
         )
         .await
     }
@@ -95,12 +99,12 @@ impl TestServer {
         let config_root = tempfile::tempdir().expect("the Server's config root");
         let data_dir = tempfile::tempdir().expect("the Server's data directory");
         TestServer::start_with_provider(
-            state,
-            config_root,
-            data_dir,
+            (state, config_root, data_dir),
             channel,
             Arc::new(Scripted::claude()),
             true,
+            |_, _| {},
+            None,
         )
         .await
     }
@@ -112,23 +116,25 @@ impl TestServer {
         channel: &'static str,
     ) -> TestServer {
         TestServer::start_with_provider(
-            state,
-            config_root,
-            data_dir,
+            (state, config_root, data_dir),
             channel,
             Arc::new(Scripted::default()),
             true,
+            |_, _| {},
+            None,
         )
         .await
     }
 
+    /// A Server of `channel` in its state directory, config root and data directory, its timings as `adjust` leaves
+    /// them, handed the Server's own data directory before it starts, whose own user carries `carried` where given.
     async fn start_with_provider(
-        state: tempfile::TempDir,
-        config_root: tempfile::TempDir,
-        data_dir: tempfile::TempDir,
+        (state, config_root, data_dir): (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir),
         channel: &'static str,
         provider: Arc<Scripted>,
         onboard: bool,
+        adjust: impl FnOnce(&Path, &mut ServerTimings),
+        carried: Option<&Path>,
     ) -> TestServer {
         // It stands in the OS's temporary directory rather than this process's, which is the
         // developer's checkout: the window's Landing, given no base, is resolved there.
@@ -137,15 +143,21 @@ impl TestServer {
             .with_config_dir(config_root.path())
             .with_data_dir(data_dir.path())
             .with_current_dir(std::env::temp_dir());
-        let timings = ServerTimings {
+        let mut timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             ..ServerTimings::default()
         }
         .without_scheduled_worktree_reclaim();
+        let data = config.data_dir().to_owned();
+        adjust(&data, &mut timings);
         let server = server::spawn_with_provider_and_timings(config, provider.clone(), timings)
             .await
             .expect("spawn the Server");
-        let user = ManagedClient::connect(client_config(&state, &config_root, channel))
+        let mut user_config = client_config(&state, &config_root, channel);
+        if let Some(carried) = carried {
+            user_config = user_config.with_server_executable(carried);
+        }
+        let user = ManagedClient::connect(user_config)
             .await
             .expect("attach the Server's own user");
         if onboard {
@@ -177,10 +189,50 @@ impl TestServer {
             state,
             config_root,
             _data_dir: data_dir,
+            data,
             channel,
             server,
             provider,
         }
+    }
+
+    /// A Server whose updater is handed `updates`, `prepare` handed its data directory before it starts.
+    async fn start_updating(
+        channel: &'static str,
+        updates: shaman::updater::UpdaterAccess,
+        prepare: impl FnOnce(&Path),
+    ) -> TestServer {
+        TestServer::start_with_provider(
+            (
+                tempfile::tempdir().expect("the Server's state directory"),
+                tempfile::tempdir().expect("the Server's config root"),
+                tempfile::tempdir().expect("the Server's data directory"),
+            ),
+            channel,
+            Arc::new(Scripted::default()),
+            true,
+            |data, timings| {
+                prepare(data);
+                timings.updates = updates;
+            },
+            None,
+        )
+        .await
+    }
+
+    /// This Server stopped as a replacement and another started in its place on the same Channel, saying it is the
+    /// build `build`, as one an update moved to, whose `shaman` is `carried`: the Server's own user carries it too.
+    async fn replaced_by_build(self, build: String, carried: &Path) -> TestServer {
+        let (state, config_root, data_dir, channel) = self.stop_for_replacement().await;
+        TestServer::start_with_provider(
+            (state, config_root, data_dir),
+            channel,
+            Arc::new(Scripted::default()),
+            true,
+            |_, timings| timings.build_identity = Some(build),
+            Some(carried),
+        )
+        .await
     }
 
     /// Enables Serving on loopback with an OS-chosen port, returning the address a Peer dials.
@@ -636,16 +688,29 @@ impl Served {
         opened: crate::testing::Opened,
         reconnect_grace: Duration,
     ) -> Served {
-        let (to_window, landed) = mpsc::channel();
-        let to_window = Mutex::new(to_window);
-        let config = StartConfig::new(
-            server.client_config(),
+        Self::carrying(
+            server,
+            opened,
+            reconnect_grace,
             std::env::current_exe().expect("this executable"),
         )
-        .with_runtime_timings(RuntimeTimings {
-            reconnect_grace,
-            tick: Duration::from_millis(5),
-        });
+    }
+
+    /// A window on `server` whose start carries the `shaman` at `carried`.
+    fn carrying(
+        server: &TestServer,
+        opened: crate::testing::Opened,
+        reconnect_grace: Duration,
+        carried: PathBuf,
+    ) -> Served {
+        let (to_window, landed) = mpsc::channel();
+        let to_window = Mutex::new(to_window);
+        let config = StartConfig::new(server.client_config(), carried)
+            .with_journal_poll(Duration::from_millis(10))
+            .with_runtime_timings(RuntimeTimings {
+                reconnect_grace,
+                tick: Duration::from_millis(5),
+            });
         let start = ServerStart::spawn(
             Ok(config),
             opened.requests,

@@ -49,13 +49,15 @@ use shaman_client_model::{
     notice::SERVER_RESTARTED,
 };
 use shaman_client_runtime::{
-    Event, Reply, RuntimeEvent, RuntimeRequest, RuntimeTimings, Wants, Whereabouts, owed, taking,
+    Event, Reply, RuntimeEvent, RuntimeTimings, Wants, Whereabouts, owed, taking,
 };
 use shaman_desktop::run::{Ask, Desktop, Replier};
 use shaman_desktop::start::{
     Cause, ServerStart, StartConfig, StartEvent, StartRequest, StartRequests,
 };
 
+#[path = "support/release.rs"]
+mod release;
 #[path = "server/updates.rs"]
 mod updates;
 
@@ -134,14 +136,6 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it",
         updates::an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it,
-    ),
-    (
-        "a_rollback_left_for_the_app_is_claimed_once_and_raised_as_its_notice",
-        updates::a_rollback_left_for_the_app_is_claimed_once_and_raised_as_its_notice,
-    ),
-    (
-        "the_app_hands_over_once_the_server_answers_as_the_build_an_apply_moved_to",
-        updates::the_app_hands_over_once_the_server_answers_as_the_build_an_apply_moved_to,
     ),
 ];
 
@@ -870,8 +864,6 @@ struct DrivenModel {
     connected_healths: Vec<Health>,
     restart_stages: Vec<RestartStage>,
     shell_env_outcomes: Vec<shaman_desktop::shell_env::ShellEnvOutcome>,
-    /// Each time this machine's Server answered as the build an apply the model watched moved to.
-    update_handoffs: Vec<shaman_client_model::update::UpdateHandoff>,
     trace: Vec<String>,
 }
 
@@ -908,7 +900,6 @@ impl DrivenModel {
             connected_healths: Vec::new(),
             restart_stages: Vec::new(),
             shell_env_outcomes: Vec::new(),
-            update_handoffs: Vec::new(),
             trace: Vec::new(),
         }
     }
@@ -929,14 +920,10 @@ impl DrivenModel {
         }
     }
 
-    /// What the model asks of this machine's Server's updater, as the window asks it on every reply.
+    /// What the model asks of this machine's Server's updater, as the window asks it on every reply once attached.
     fn update_asks(&mut self) -> Vec<Ask> {
-        self.model
-            .update_mut()
-            .take_asks(true)
-            .into_iter()
-            .map(|ask| Ask::Runtime(RuntimeRequest::Update(ask)))
-            .collect()
+        let presentable = self.model.settings_received();
+        owed::update_asks(&mut self.model, presentable)
     }
 
     fn reply(&mut self, mut asks: Vec<Ask>) {
@@ -1045,10 +1032,7 @@ impl DrivenModel {
             self.trace.push(format!("{label} -> ignored"));
             return Vec::new();
         };
-        let mut applied = self.model.apply(model_event).unwrap_or_default();
-        if let Some(handoff) = applied.update_handoff.take() {
-            self.update_handoffs.push(handoff);
-        }
+        let applied = self.model.apply(model_event).unwrap_or_default();
         let reattach = applied.reattach.is_some();
         let ended = applied.ended.is_some();
         let mut asks = owed::owed(applied);
