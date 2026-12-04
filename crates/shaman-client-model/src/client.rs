@@ -414,10 +414,11 @@ impl ClientModel {
     }
 
     /// The concrete `ModelDescriptor` for the current Agent Selection (or the
-    /// unique default Model when none is chosen yet), from the cached catalog.
+    /// unique default Model when none is chosen yet), from the catalog cached
+    /// for the Origin the open Session lives on, else the Outlook's.
     pub fn current_model_descriptor(&self) -> Option<&ModelDescriptor> {
         self.model_picker
-            .current_model_descriptor(self.agent_selection())
+            .current_model_descriptor_on(self.open_origin(), self.agent_selection())
     }
 
     /// The one-Session Approval Posture override chosen on the current
@@ -443,7 +444,7 @@ impl ClientModel {
             .or_else(|| self.worktree_provider())
             .or_else(|| {
                 self.model_picker
-                    .current_model_descriptor(None)
+                    .current_model_descriptor_on(&self.outlook, None)
                     .map(|model| model.provider.clone())
             })
     }
@@ -643,17 +644,14 @@ impl ClientModel {
     pub fn composer_agent_reading(&self) -> ComposerAgentReading {
         let selection = self.agent_selection();
         let provider = selection.map(|sel| sel.provider.clone());
-        let origin = self
-            .open
-            .route()
-            .map_or(&self.outlook, |route| &route.origin);
+        let origin = self.open_origin();
         let provider_glyph = provider
             .as_ref()
             .and_then(|provider| self.model_picker.glyph_on(origin, provider));
         let selection_parts = match selection {
             Some(sel) => self
                 .model_picker
-                .selection_readings(sel, true)
+                .selection_readings_on(origin, sel, true)
                 .into_iter()
                 .map(|reading| reading.text)
                 .collect(),

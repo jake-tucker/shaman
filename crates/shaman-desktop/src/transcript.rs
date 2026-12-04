@@ -493,10 +493,11 @@ fn transcript(
     if let Some(indicator) = working_indicator {
         let show_subagents = window.model.has_subagents_to_browse();
         let model_name = indicator.model.as_ref().map(|(provider, model)| {
-            window
-                .model
-                .model_picker()
-                .actual_model_display_name(provider, model)
+            window.model.model_picker().actual_model_display_name_on(
+                &session.origin,
+                provider,
+                model,
+            )
         });
         let indicator_selected = selected_stop.as_deref() == Some(WORKING_INDICATOR);
         column = column.child(working_indicator_row(
@@ -715,19 +716,20 @@ fn prompt_spoken(said: &str, attachments: usize, pending: bool) -> String {
     }
 }
 
-/// Accessible name for an Agent Message row (spec E16): the Agent's name, then its text, capped
-/// at Rune's 400 bytes (past which a screen reader steps into the row's Markdown children).
-fn agent_message_spoken(message: &Message, window: &Window) -> String {
+/// Accessible name for an Agent Message row (spec E16): the Agent's name, as the catalog of `origin`, the Server the
+/// Session lives on, names it, then its text, capped at Rune's 400 bytes (past which a screen reader steps into the
+/// row's Markdown children).
+fn agent_message_spoken(message: &Message, origin: &Outlook, window: &Window) -> String {
     let picker = window.model.model_picker();
     let agent_name = if let Some(attribution) = &message.model {
-        picker.actual_model_display_name(&attribution.provider, &attribution.actual)
+        picker.actual_model_display_name_on(origin, &attribution.provider, &attribution.actual)
     } else if let Some(selection) = window
         .model
         .open()
         .snapshot()
         .and_then(|snapshot| snapshot.session.agent_selection.as_ref())
     {
-        picker.model_display_name(&selection.provider, &selection.model)
+        picker.model_display_name_on(origin, &selection.provider, &selection.model)
     } else {
         "Agent".to_owned()
     };
@@ -969,13 +971,19 @@ fn drawn_unit(
                 .then_some(message.model.as_ref())
                 .flatten()
                 .and_then(|attribution| {
-                    let selected =
-                        picker.model_display_name(&attribution.provider, &attribution.selected);
-                    let actual = picker
-                        .actual_model_display_name(&attribution.provider, &attribution.actual);
+                    let selected = picker.model_display_name_on(
+                        &drawing.origin,
+                        &attribution.provider,
+                        &attribution.selected,
+                    );
+                    let actual = picker.actual_model_display_name_on(
+                        &drawing.origin,
+                        &attribution.provider,
+                        &attribution.actual,
+                    );
                     (selected != actual).then(|| format!("{selected} · {actual}"))
                 });
-            let spoken = agent_message_spoken(message, window);
+            let spoken = agent_message_spoken(message, &drawing.origin, window);
             let focus_key = message_focus_key(key);
             let stop_selected = selected == Some(focus_key.as_str());
             // Workaround over Rune at rev `07bf8c5`: `rune_kit::Markdown` calls `El::link`, which
@@ -1405,7 +1413,7 @@ fn activity_row(
     let what = activity_line_named(
         activity,
         &drawing.workspace,
-        Some(window.model.model_picker()),
+        Some((window.model.model_picker(), &drawing.origin)),
     );
     // A delegation names, subdued, where its Subagent was spawned, after its name, where that is not where this Session
     // works.
@@ -2079,16 +2087,18 @@ pub(crate) fn activity_line(activity: &Activity, workspace: &std::path::Path) ->
     activity_line_named(activity, workspace, None)
 }
 
+/// [`activity_line`], naming Providers and Models as `catalog`'s picker holds them for the Origin beside it, the
+/// Server the Session lives on.
 fn activity_line_named(
     activity: &Activity,
     workspace: &std::path::Path,
-    picker: Option<&ModelPicker>,
+    catalog: Option<(&ModelPicker, &Outlook)>,
 ) -> String {
     let provider_name = |provider: &shaman_protocol::ProviderId| {
-        picker
+        catalog
             .map_or_else(
                 || shaman_client_model::providers::name_without_catalog(provider),
-                |picker| picker.provider_display_name(provider),
+                |(picker, origin)| picker.display_name_on(origin, provider),
             )
             .to_owned()
     };
@@ -2106,8 +2116,10 @@ fn activity_line_named(
             crate::questionnaire::transcript_row_text(activity, workspace)
         }
         Activity::Reroute { reroute, .. } => reroute.sentence(provider_name, |model| {
-            picker
-                .map(|picker| picker.actual_model_display_name(&reroute.provider, model))
+            catalog
+                .map(|(picker, origin)| {
+                    picker.actual_model_display_name_on(origin, &reroute.provider, model)
+                })
                 .unwrap_or_else(|| model_named(model).to_owned())
         }),
         Activity::Route { decision, .. } => {

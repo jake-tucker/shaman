@@ -265,6 +265,65 @@ mod transcript {
     }
 
     #[test]
+    fn an_open_remote_subagents_model_is_named_by_its_own_servers_catalog() {
+        use shaman_protocol::{
+            AgentId, AgentIdentity, AgentSelection, ModelAvailability, ModelCatalog,
+            ModelDescriptor, ModelId, ProviderCatalogStatus, ProviderId, ProviderModelCatalog,
+        };
+
+        let tree = tree();
+        let (mut rt, _replies) = opened_on_p(&tree);
+        // A Provider only studio hosts, which this machine's catalog never names.
+        hand(
+            &mut rt,
+            RuntimeEvent::Catalog {
+                origin: studio(),
+                event: ManagedEvent::ModelCatalog(ModelCatalog {
+                    providers: vec![ProviderModelCatalog {
+                        provider: ProviderId::new("kiro"),
+                        display_name: "Kiro".to_owned(),
+                        models: vec![ModelDescriptor {
+                            provider: ProviderId::new("kiro"),
+                            id: ModelId::new("kiro-sonnet"),
+                            display_name: "Kiro Sonnet".to_owned(),
+                            description: String::new(),
+                            is_default: true,
+                            availability: ModelAvailability::Available,
+                            options: Vec::new(),
+                            details: Default::default(),
+                        }],
+                        status: ProviderCatalogStatus::Fresh,
+                        approval_posture: None,
+                        kind: None,
+                        capabilities: None,
+                    }],
+                }),
+            },
+        );
+        press(&mut rt, &crate::aside::entry_key(&tree.r_ref()));
+        let mut working = r_snapshot(&tree, SessionTimestamp(crate::testing::NOW));
+        working.turns.last_mut().expect("R works in a Turn").agent = Some(AgentIdentity {
+            agent: AgentId::new("kiro-agent"),
+            selection: AgentSelection {
+                provider: ProviderId::new("kiro"),
+                model: ModelId::new("kiro-sonnet"),
+                options: Vec::new(),
+            },
+        });
+        hand_attached(&mut rt, tree.r_ref(), working);
+        assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+
+        let detail = text_of(
+            &rt,
+            &format!("{}-detail", crate::transcript::WORKING_INDICATOR),
+        );
+        assert!(
+            detail.starts_with("Kiro Sonnet · "),
+            "R's Model is named as studio's catalog names it, though the Outlook faces this machine: {detail:?}"
+        );
+    }
+
+    #[test]
     fn a_delegation_names_its_place_after_its_name_whatever_else_it_says() {
         let tree = tree();
         let (mut rt, _replies) = opened_on_p(&tree);

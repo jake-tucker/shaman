@@ -406,7 +406,7 @@ fn routing_tier_default_names_none_and_non_default_reads_in_summary() {
         options: Vec::new(),
     };
     let readings: Vec<_> = picker
-        .selection_readings(&auto, true)
+        .selection_readings_on(&Outlook::Local, &auto, true)
         .into_iter()
         .map(|r| r.text)
         .collect();
@@ -421,7 +421,7 @@ fn routing_tier_default_names_none_and_non_default_reads_in_summary() {
         Some("hydrafusion")
     );
     let readings: Vec<_> = picker
-        .selection_readings(&chosen, true)
+        .selection_readings_on(&Outlook::Local, &chosen, true)
         .into_iter()
         .map(|r| r.text)
         .collect();

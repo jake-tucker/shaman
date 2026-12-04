@@ -1382,8 +1382,15 @@ impl ModelPicker {
 
     // ---- Catalog lookup & readings ----
 
-    pub fn cached_model(&self, provider: &ProviderId, model: &ModelId) -> Option<&ModelDescriptor> {
-        self.cache()
+    /// `model` of `provider` as the catalog last heard from `origin` describes
+    /// it.
+    pub fn cached_model_on(
+        &self,
+        origin: &Outlook,
+        provider: &ProviderId,
+        model: &ModelId,
+    ) -> Option<&ModelDescriptor> {
+        self.catalog_for(origin)
             .iter()
             .find(|catalog| &catalog.provider == provider)?
             .models
@@ -1391,17 +1398,18 @@ impl ModelPicker {
             .find(|descriptor| &descriptor.id == model)
     }
 
-    /// The concrete `ModelDescriptor` for `current` (or the unique default Model
-    /// when `current` is `None`), used by `AvailabilityContext::current_model`
-    /// and reasoning-effort cycling.
-    pub fn current_model_descriptor(
+    /// The concrete `ModelDescriptor` on `origin` for `current` (or that
+    /// Origin's unique default Model when `current` is `None`), used by
+    /// `AvailabilityContext::current_model` and reasoning-effort cycling.
+    pub fn current_model_descriptor_on(
         &self,
+        origin: &Outlook,
         current: Option<&AgentSelection>,
     ) -> Option<&ModelDescriptor> {
         if let Some(current) = current {
-            return self.cached_model(&current.provider, &current.model);
+            return self.cached_model_on(origin, &current.provider, &current.model);
         }
-        let mut defaults = self.cache().iter().filter_map(default_model);
+        let mut defaults = self.catalog_for(origin).iter().filter_map(default_model);
         let model = defaults.next()?;
         defaults.next().is_none().then_some(model)
     }
@@ -1412,8 +1420,15 @@ impl ModelPicker {
         self.display_name_on(&self.outlook, provider)
     }
 
-    pub fn model_display_name(&self, provider: &ProviderId, model: &ModelId) -> String {
-        self.listed_provider(provider)
+    /// What `origin`'s catalog calls `model` of `provider`, else its
+    /// identifier as [`model_named`] gives it.
+    pub fn model_display_name_on(
+        &self,
+        origin: &Outlook,
+        provider: &ProviderId,
+        model: &ModelId,
+    ) -> String {
+        self.listed_on(origin, provider)
             .and_then(|catalog| {
                 catalog
                     .models
@@ -1424,11 +1439,17 @@ impl ModelPicker {
             .unwrap_or_else(|| model_named(model).to_owned())
     }
 
-    /// Names an Actual Model under `provider` using the shared
-    /// [`actual_model_row`] rule, falling back to [`model_named`].
-    pub fn actual_model_display_name(&self, provider: &ProviderId, model: &ModelId) -> String {
+    /// Names an Actual Model under `provider` on `origin` from that Origin's
+    /// catalog using the shared [`actual_model_row`] rule, falling back to
+    /// [`model_named`].
+    pub fn actual_model_display_name_on(
+        &self,
+        origin: &Outlook,
+        provider: &ProviderId,
+        model: &ModelId,
+    ) -> String {
         let rows = self
-            .cache()
+            .catalog_for(origin)
             .iter()
             .filter(|catalog| &catalog.provider == provider)
             .flat_map(|catalog| &catalog.models);
@@ -1479,18 +1500,21 @@ impl ModelPicker {
         }
     }
 
-    /// Parts of an Agent Selection's summary, matching the TUI's
-    /// `ModelPicker::selection_readings`: Provider, Model, and each non-omitted
-    /// Model Option in role order (ReasoningEffort, Context, Speed, RoutingTier).
-    pub fn selection_readings(
+    /// Parts of the summary of an Agent Selection on `origin`, as that Origin's
+    /// catalog names them, matching the TUI's
+    /// `ModelPicker::selection_readings_on`: Provider, Model, and each
+    /// non-omitted Model Option in role order (ReasoningEffort, Context, Speed,
+    /// RoutingTier).
+    pub fn selection_readings_on(
         &self,
+        origin: &Outlook,
         selection: &AgentSelection,
         detailed: bool,
     ) -> Vec<SelectionReading> {
         let presentation = self.selection_presentations.iter().find(|presentation| {
-            presentation.outlook == self.outlook && presentation.selection == *selection
+            presentation.outlook == *origin && presentation.selection == *selection
         });
-        let listed = self.listed_provider(&selection.provider);
+        let listed = self.listed_on(origin, &selection.provider);
         let provider_display_name = listed
             .map(|provider| provider.display_name.as_str())
             .or_else(|| {
