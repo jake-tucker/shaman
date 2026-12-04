@@ -35,8 +35,8 @@ const ACTING_TOOLS: [&str; 4] = [
 /// What every act a Sidekick sends to a Session of the Sidekick Workspace is
 /// refused with.
 pub(super) const SIDEKICK_WORKSPACE_REFUSAL: &str = "The session belongs to the sidekick \
-    workspace, where a sidekick acts only on the subagents beneath its own session, though it may \
-    read any session there.";
+    workspace or stands beneath another sidekick, and a sidekick acts on such a session only where \
+    it stands beneath its own, though it may read any session.";
 
 /// The answer a Tool gave the Sidekick, read from the structured content the
 /// call carries, having checked it is no refusal.
@@ -1042,6 +1042,111 @@ async fn only_the_sidekick_above_a_subagent_in_the_sidekick_workspace_interrupts
             "{tool} is refused for any Subagent's Session"
         );
     }
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            subagent_provider.next_interrupt()
+        )
+        .await
+        .is_err(),
+        "no refused act tells the Subagent's Provider to stop"
+    );
+    let after = read_session(&descriptor, subagent).await;
+    assert_eq!(
+        (after.prompts, after.messages, after.turns),
+        (before.prompts, before.messages, before.turns),
+        "nothing reached the Subagent's Session"
+    );
+
+    let (answer, ()) = tokio::join!(
+        acted(
+            &mut spawner,
+            "interrupt_session",
+            json!({ "session_id": subagent }),
+        ),
+        async {
+            timeout(PROGRESS_DEADLINE, subagent_provider.next_interrupt())
+                .await
+                .expect("the interrupt reaches the Subagent's Provider")
+                .succeed();
+        },
+    );
+    assert_eq!(
+        answer,
+        json!({ "session_id": subagent, "outcome": "stopped_work" }),
+        "the Sidekick that spawned it stops its own Subagent's work"
+    );
+
+    hosted.server.shutdown().await.expect("shut down server");
+}
+
+/// A Sidekick's Subagent working outside the Sidekick Workspace is still that
+/// Sidekick's: no other Sidekick acts on it, wherever it works, while the
+/// Sidekick above it still may.
+#[tokio::test]
+async fn no_sidekick_acts_on_another_sidekicks_subagent_working_outside_the_sidekick_workspace() {
+    let state_dir = tempfile::tempdir().expect("create isolated state directory");
+    let mut hosted = host_providers(state_dir.path(), "sidekick-subagent-elsewhere", None).await;
+    let descriptor = hosted.server.descriptor().clone();
+    let workspace = hosted.workspace.path().to_owned();
+    let (_spawner, mut spawner, _spawner_provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    let (_other, mut other, _other_provider) =
+        start_sidekick(&descriptor, &mut hosted.claude).await;
+    let subagent = spawner
+        .spawn_subagent(json!({
+            "provider": "codex",
+            "model": "gpt-5.5",
+            "name": "Scout",
+            "description": "Look around",
+            "prompt": "Look around the project.",
+            "directory": workspace,
+        }))
+        .await;
+    let start = next_start(&mut hosted.codex).await;
+    let mut subagent_provider = start.succeed(AgentIdentity {
+        agent: AgentId::new("codex-agent"),
+        selection: default_selection(&codex_models()),
+    });
+    timeout(PROGRESS_DEADLINE, subagent_provider.next_turn())
+        .await
+        .expect("the Subagent's Turn reaches its Provider")
+        .succeed();
+    let before = read_session(&descriptor, subagent).await;
+
+    for (tool, arguments) in [
+        (
+            "send_prompt",
+            json!({ "session_id": subagent, "prompt": "Look elsewhere." }),
+        ),
+        ("interrupt_session", json!({ "session_id": subagent })),
+        ("settle_session", json!({ "session_id": subagent })),
+        ("unsettle_session", json!({ "session_id": subagent })),
+        (
+            "answer_questionnaire",
+            json!({
+                "session_id": subagent,
+                "questionnaire_id": shaman::protocol::QuestionnaireId::new(),
+                "answers": [{ "choices": ["staging"] }],
+            }),
+        ),
+    ] {
+        assert_eq!(
+            refused(&mut other, tool, arguments).await,
+            SIDEKICK_WORKSPACE_REFUSAL,
+            "{tool} is refused another Sidekick's Subagent working outside the Sidekick Workspace"
+        );
+    }
+    assert_eq!(
+        refused(
+            &mut other,
+            "move_session",
+            json!({ "session_id": subagent, "directory": workspace }),
+        )
+        .await,
+        "The session is a subagent beneath another sidekick, whose to move it is, so it stays \
+         where it is.",
+    );
     assert!(
         timeout(
             Duration::from_millis(50),

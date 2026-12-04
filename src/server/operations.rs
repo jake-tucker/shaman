@@ -107,9 +107,9 @@ pub(crate) use workspaces::DescriptionRefusal;
 /// What a Sidekick is told, and a Client's reader would be, of an act it sent
 /// to a Session of the Sidekick Workspace that it may not perform: one on a
 /// Session not standing beneath its own.
-const SIDEKICK_WORKSPACE_REFUSAL: &str = "The session belongs to the sidekick workspace, where a \
-     sidekick acts only on the subagents beneath its own session, though it may read any session \
-     there.";
+const SIDEKICK_WORKSPACE_REFUSAL: &str = "The session belongs to the sidekick workspace or stands \
+     beneath another sidekick, and a sidekick acts on such a session only where it stands beneath \
+     its own, though it may read any session.";
 
 /// What every refusal says of a Session this Server does not hold.
 const SESSION_NOT_FOUND: &str = "The Session does not exist on this Shaman server.";
@@ -1676,31 +1676,35 @@ impl SessionOperations {
     }
 
     /// Whether an act `author` performs on `session_id` is refused for its
-    /// author: a Sidekick's act on a Session of the Sidekick Workspace, its
-    /// own included — whether the Sidekick is this Server's or a Peer's, so
-    /// a Remote refuses for itself what no Sidekick may do — but for one of
-    /// this Server's Sidekicks acting on a Session standing beneath its own,
-    /// a Subagent of its tree, which is its own work wherever it stands (ADR
-    /// 0043). A Sidekick's own Session, and another Sidekick's Subagents,
-    /// stand beneath no Session of the Sidekick acting, so are refused it.
-    /// The user's own act never is, and nor is any act on a Session this
+    /// author: a Sidekick's act on a Sidekick's Session — a Session of the
+    /// Sidekick Workspace, its own included, or one standing in a tree a
+    /// Sidekick heads, wherever it works — whether the Sidekick acting is
+    /// this Server's or a Peer's, so a Remote refuses for itself what no
+    /// Sidekick may do; but for one of this Server's Sidekicks acting on a
+    /// Session standing beneath its own, a Subagent of its tree, which is its
+    /// own work wherever it stands (ADR 0043). A Sidekick's own Session, and
+    /// another Sidekick's Subagents, stand beneath no Session of the
+    /// Sidekick acting, so are refused it; a Peer's Sidekick heads no tree
+    /// here but those its Peer owns, which that Peer bounds for itself. The
+    /// user's own act never is refused, and nor is any act on a Session this
     /// Server does not hold, which is refused for that instead.
     fn refuses_author(&self, session_id: SessionId, author: Option<&Author>) -> bool {
+        let sidekicks = || {
+            self.sessions.session(session_id).is_some_and(|session| {
+                self.sidekick_workspace.holds(&session.workspace)
+                    || self
+                        .sessions
+                        .tree_head(session_id)
+                        .is_some_and(|head| self.sidekick_workspace.is_sidekicks(&head))
+            })
+        };
         match author {
             None => false,
             Some(Author::Sidekick {
                 session_id: sidekick,
                 ..
-            }) => {
-                self.sessions
-                    .session(session_id)
-                    .is_some_and(|session| self.sidekick_workspace.holds(&session.workspace))
-                    && !self.sessions.stands_beneath(*sidekick, session_id)
-            }
-            Some(Author::PeerSidekick { .. }) => self
-                .sessions
-                .session(session_id)
-                .is_some_and(|session| self.sidekick_workspace.holds(&session.workspace)),
+            }) => sidekicks() && !self.sessions.stands_beneath(*sidekick, session_id),
+            Some(Author::PeerSidekick { .. }) => sidekicks(),
             // An author of a kind this Server does not know is held to a Sidekick's bounds.
             Some(Author::Unknown) => true,
         }

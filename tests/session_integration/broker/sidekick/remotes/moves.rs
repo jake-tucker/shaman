@@ -287,8 +287,8 @@ async fn a_remote_refuses_a_move_in_its_own_words() {
         ),
         (
             json!({ "session_id": their_subagent, "origin": REMOTE, "directory": there }),
-            "The Session is a Subagent working in the Sidekick Workspace beneath another \
-             Sidekick, whose to Move it is, so it stays where it is.",
+            "The session is a subagent beneath another sidekick, whose to move it is, so it \
+             stays where it is.",
         ),
         (
             json!({ "session_id": target, "origin": REMOTE, "directory": their_directory }),

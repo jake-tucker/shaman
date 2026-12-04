@@ -118,9 +118,9 @@ pub(crate) enum MoveRefusal {
     /// whoever asks, a Sidekick included. Its Subagents are no Sidekicks, and
     /// are refused nothing by this.
     SidekickSession,
-    /// A Sidekick, on this Server or a Peer, asked for a Subagent working in
-    /// the Sidekick Workspace beneath another Sidekick, in which no Sidekick
-    /// acts on a Session but to Move its own Subagents (ADR 0043).
+    /// A Sidekick, on this Server or a Peer, asked for a Subagent beneath
+    /// another Sidekick — working in the Sidekick Workspace or anywhere else
+    /// — which no Sidekick Moves but the one above it (ADR 0043).
     AnotherSidekicksSubagent,
     /// The destination lies in the Sidekick Workspace, where any Agent at
     /// work is a Sidekick.
@@ -161,8 +161,8 @@ impl fmt::Display for MoveRefusal {
                  it never Moves.",
             ),
             Self::AnotherSidekicksSubagent => formatter.write_str(
-                "The Session is a Subagent working in the Sidekick Workspace beneath another \
-                 Sidekick, whose to Move it is, so it stays where it is.",
+                "The session is a subagent beneath another sidekick, whose to move it is, so it \
+                 stays where it is.",
             ),
             Self::SidekickDestination => formatter.write_str(
                 "The destination is in the Sidekick Workspace, where any Agent at work is a \
@@ -344,7 +344,7 @@ impl SessionOperations {
     /// Moves a Session to `destination` for `author`, answering what came of
     /// it. Refused, leaving the Session where it was, for a Session this
     /// Server does not hold, a native Subagent's or a Sidekick's, one a Sidekick
-    /// reaches into the Sidekick Workspace for beneath another Sidekick, and for
+    /// reaches for beneath another Sidekick, and for
     /// a destination that names no directory an Agent can work in, one in the
     /// Sidekick Workspace, or a new Worktree that could not be made. A Turn of
     /// the Session's own, or a native Subagent at work beneath it, holds the Move

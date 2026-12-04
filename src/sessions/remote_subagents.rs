@@ -810,6 +810,36 @@ impl SessionStore {
         })
     }
 
+    /// The Sidekick heading, on this Server, the tree `session_id` on the
+    /// Remote paired as `remote_name` stands in — as a remote brokered
+    /// Subagent a Session of that tree spawned, or a Session its Remote holds
+    /// beneath one — where a Sidekick heads it.
+    pub(crate) fn remote_tree_sidekick(
+        &self,
+        remote_name: &str,
+        session_id: SessionId,
+    ) -> Option<SessionId> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let sidekick_workspace = state.sidekick_workspace.as_ref()?;
+        let link = state.remote_subagents.links.values().find(|link| {
+            link.remote_name == remote_name
+                && (link.session_id == session_id
+                    || link
+                        .descendants
+                        .iter()
+                        .any(|entry| entry.session_id == session_id))
+        })?;
+        let head = state.top_level_of(link.parent)?;
+        state
+            .sessions
+            .get(&head)
+            .is_some_and(|record| sidekick_workspace.is_sidekicks(&record.snapshot.session))
+            .then_some(head)
+    }
+
     /// Takes up that the Remote paired by `fingerprint` is paired as `name`
     /// now, answering each remote brokered Subagent renamed so.
     pub(crate) fn remote_renamed(&self, fingerprint: &str, name: &str) -> Vec<SessionId> {

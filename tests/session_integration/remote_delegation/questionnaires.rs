@@ -205,3 +205,47 @@ async fn a_sidekick_answering_in_its_own_remote_subagent_hears_of_it_by_subagent
     );
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn another_sidekick_here_is_refused_acts_on_a_sidekicks_remote_subagent() {
+    let mut paired = PairedServers::start("remote-delegation-another-sidekick", timings()).await;
+    let mut owner = sidekick(&mut paired.peer).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut owner).await;
+    let mut other = sidekick(&mut paired.peer).await;
+
+    for (tool, arguments) in [
+        (
+            "interrupt_session",
+            json!({ "session_id": session_id, "origin": REMOTE }),
+        ),
+        (
+            "answer_questionnaire",
+            json!({
+                "session_id": session_id,
+                "origin": REMOTE,
+                "questionnaire_id": QuestionnaireId::new(),
+                "answers": [{ "text": "the storage layer" }],
+            }),
+        ),
+        (
+            "settle_session",
+            json!({ "session_id": session_id, "origin": REMOTE }),
+        ),
+    ] {
+        let refused = other.client.refusal(tool, arguments).await;
+        assert!(
+            refused.contains("stands beneath another sidekick"),
+            "{tool} is refused another Sidekick's remote Subagent: {refused}"
+        );
+    }
+    assert!(
+        timeout(
+            std::time::Duration::from_millis(200),
+            provider.next_interrupt()
+        )
+        .await
+        .is_err(),
+        "no refused act reaches the Subagent on the Remote"
+    );
+    paired.shutdown().await;
+}

@@ -461,9 +461,8 @@ async fn a_sidekick_reaches_its_own_subagent_and_no_other_sidekicks_or_any_nativ
         agent: AgentId::new("claude-agent"),
         selection: default_selection(&claude_models()),
     });
-    const ANOTHER_SIDEKICKS: &str = "The Session is a Subagent working in the Sidekick Workspace \
-                                     beneath another Sidekick, whose to Move it is, so it stays \
-                                     where it is.";
+    const ANOTHER_SIDEKICKS: &str = "The session is a subagent beneath another sidekick, whose to \
+                                     move it is, so it stays where it is.";
     assert_eq!(
         refused(
             &mut second,

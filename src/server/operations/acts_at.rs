@@ -31,15 +31,16 @@ use std::path::PathBuf;
 use axum::http::Method;
 
 use super::{
-    AnswerRefusal, InterruptRefusal, MoveRefusal, PromptRefusal, SessionOperations, SettleRefusal,
-    origins::{RemoteActRefusal, SESSIONS_PATH, WORKSPACES_PATH},
+    AnswerRefusal, InterruptRefusal, MoveRefusal, PromptRefusal, SIDEKICK_WORKSPACE_REFUSAL,
+    SessionOperations, SettleRefusal,
+    origins::{Refusal, RemoteActRefusal, SESSIONS_PATH, WORKSPACES_PATH},
 };
 use crate::protocol::{
     ActId, AdmitPromptRequest, Author, InterruptOutcome, MoveDestination, MoveOutcome,
     MoveSessionRequest, Outlook, PROMPT_ADMISSION_HEADER, PromptAdmission, PromptId,
     QuestionnaireId, QuestionnaireSubmission, ResolveWorkspaceRequest, ResolvedWorkspace,
-    SessionId, SessionSummary, SetWorkspaceDescriptionRequest, SettleSessionRequest,
-    WorkspaceListing,
+    SessionErrorCode, SessionId, SessionSummary, SetWorkspaceDescriptionRequest,
+    SettleSessionRequest, WorkspaceListing,
 };
 use crate::sessions::{Pairing, RemoteContribution, RemoteOwing, StoreOutcome};
 
@@ -85,7 +86,11 @@ impl SessionOperations {
     /// Server, refused in its own words, or as `there` carries it to the
     /// Remote `origin` names — and, where it sets work going there, Reports
     /// owed of it. A Remote that says it holds no such Session has
-    /// everything owed of it let go of.
+    /// everything owed of it let go of. A Session there standing in a tree
+    /// another of this Server's Sidekicks heads here is that Sidekick's, so
+    /// a Sidekick's act on it is refused before anything is asked, as the
+    /// Remote — which cannot tell this Server's Sidekicks apart — would
+    /// refuse it for a Sidekick of its own (ADR 0043).
     async fn dispatch<A, T, R>(
         &self,
         origin: &Outlook,
@@ -97,6 +102,18 @@ impl SessionOperations {
         match origin {
             Outlook::Local => here(act).await.map_err(ActRefusal::Here),
             Outlook::Remote(name) => {
+                if let Some(sidekick) = acting.author.sidekick_session()
+                    && self
+                        .sessions
+                        .remote_tree_sidekick(name, acting.session_id)
+                        .is_some_and(|head| head != sidekick)
+                {
+                    return Err(ActRefusal::There(RemoteActRefusal::Refused {
+                        remote: name.clone(),
+                        reason: Refusal::Said(SIDEKICK_WORKSPACE_REFUSAL.to_owned()),
+                        code: Some(SessionErrorCode::SidekickWorkspaceSession),
+                    }));
+                }
                 let pairing = self.pairing_of(name);
                 // Named so, what the act leaves there is told for its own.
                 let act_id = ActId::new();

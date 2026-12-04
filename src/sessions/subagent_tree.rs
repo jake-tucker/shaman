@@ -26,9 +26,9 @@ use std::collections::{HashMap, HashSet};
 use tokio::sync::broadcast;
 
 use crate::protocol::{
-    Activity, ActivityStatus, SessionChange, SessionId, SessionTimestamp, SubagentTreeChange,
-    SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel,
-    SubagentTreeUpdate, Turn, TurnStatus, Waiting,
+    Activity, ActivityStatus, Session, SessionChange, SessionId, SessionTimestamp,
+    SubagentTreeChange, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
+    SubagentTreeTopLevel, SubagentTreeUpdate, Turn, TurnStatus, Waiting,
 };
 
 use crate::storage::StorageError;
@@ -136,6 +136,21 @@ impl SessionStore {
             }
             _ => false,
         }
+    }
+
+    /// The top-level Session heading the tree `session_id` stands in, itself
+    /// where it is one. `None` where it is not held, or its line up is
+    /// broken.
+    pub(crate) fn tree_head(&self, session_id: SessionId) -> Option<Session> {
+        let state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        let top_level = state.top_level_of(session_id)?;
+        state
+            .sessions
+            .get(&top_level)
+            .map(|record| record.snapshot.session.clone())
     }
 
     /// Whether `session_id` stands in a tree a Peer heads here: it is a
