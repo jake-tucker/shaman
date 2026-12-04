@@ -47,34 +47,49 @@ fails the release instead of shipping a release no build trusts.
 
 ## First setup
 
-1. Run `scripts/release-signing-wizard.sh`. It creates the `release` environment, generates `primary` and `backup`,
-   hands `backup` (and, if you choose, a recovery copy of `primary`) to your password manager, uploads `primary`, and
-   prints both keys' `keys.rs` entries.
+1. Run `scripts/release-signing-wizard.sh` on macOS, Linux, or Windows in Git Bash. It first creates the `release`
+   environment and checks that only `main` may deploy to it, with no reviewers or wait. It uploads no key until that
+   check passes. Then it generates `primary` and `backup` and hands `backup` (and, if you choose, a recovery copy of
+   `primary`) to your password manager. Finally it uploads `primary` and prints both keys' `keys.rs` entries.
 2. Paste the entries into `EMBEDDED_PUBLIC_KEYS` as `[primary, backup]`. Commit the change and merge it to `main`.
    The wizard does not touch git.
 3. Cut a release. Its draft is signed by `primary`. Every build from that release onward trusts both keys.
 
+First setup is the one time a key is uploaded before the table holds it. Until step 2 is merged, `sign` refuses
+`primary`, so no release can be signed in between.
+
 Re-running the wizard is safe. It checks the environment again and lists which signing secrets are set. Then it
-offers to keep them, replace the primary key, set or delete the next key, or generate a new backup key.
+offers to keep them, replace the primary key, generate or set or delete the next key, generate a new backup key, or
+print the table entry of a key you paste.
+
+### Lost printout
+
+The wizard prints every table entry twice: in its last stage, and again below its closing summary. If you lose
+both, re-run the wizard and choose *Print the key table entry of a key you paste*. Paste each key from the password
+manager to print its entry again. If `primary` has no recovery copy and no release has been signed with it yet,
+choose *Generate a new primary key* instead, and commit the new key's entry.
 
 ## (a) Planned rotation
 
 Rotate `primary` about every 90 days. The new key signs beside the old one for an overlap of about 90 days, which
 covers at least two or three stable releases.
 
-1. **Generate `K_new`.** Run the wizard and choose *Generate a new next key*. The wizard hands a recovery copy of
-   `K_new` to your password manager, uploads `K_new` as `SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64`, and prints its
-   entry.
+1. **Generate `K_new`.** Run the wizard and choose *Generate a new next key*. The wizard hands `K_new` to your
+   password manager and prints its entry. It does not upload `K_new` yet.
 2. **Commit `[K_old, K_new, backup]`.** Add `K_new`'s entry to `EMBEDDED_PUBLIC_KEYS`, keep `K_old` and `backup`, and
-   merge to `main`. Cut no release between steps 1 and 2. If one is cut anyway, `sign` refuses `K_new` because the
-   table lacks it, and the release waits. Nothing untrusted ships.
-3. **Dual-sign through the overlap.** Every release now carries signatures by `K_old` and `K_new`. Call the first
+   merge to `main`.
+3. **Set `_NEXT_`.** Run the wizard again, choose *Set the next key to one you paste*, and paste `K_new` from the
+   password manager. It becomes `SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64`. The wizard checks that the checked-out
+   `keys.rs` holds `K_new`, and asks before uploading a key it lacks. `sign` refuses a key that the table at the
+   release's commit lacks, so setting `_NEXT_` before step 2 is merged would make every release fail to sign until it
+   is. That would be safe, but needless.
+4. **Dual-sign through the overlap.** Every release now carries signatures by `K_old` and `K_new`. Call the first
    release that embeds `K_new` `vA`. Installs older than `vA` trust `K_old`, and `vA` and later trust both. Keep
    dual-signing until most installs have updated past `vA`: at least two or three stable releases, about 90 days.
-4. **Promote `K_new`.** Run the wizard and choose *Replace the primary key*. Paste `K_new` from the password manager,
+5. **Promote `K_new`.** Run the wizard and choose *Replace the primary key*. Paste `K_new` from the password manager,
    then let the wizard delete `SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64`. `sign` refuses one key configured twice,
    so `K_new` must not stay as the next key too.
-5. **Retire `K_old`.** Drop `K_old` from `EMBEDDED_PUBLIC_KEYS`, which leaves `[K_new, backup]`, and merge to
+6. **Retire `K_old`.** Drop `K_old` from `EMBEDDED_PUBLIC_KEYS`, which leaves `[K_new, backup]`, and merge to
    `main`. Delete `K_old`'s recovery copy from the password manager.
 
 > **Verify-before-parse and ancient installs.** A client checks signatures before it reads anything in the manifest.
@@ -99,9 +114,8 @@ If in doubt, treat it as a compromise.
 
 1. Run the wizard, choose *Replace the primary key*, and paste `primary` from its recovery copy in the password
    manager. The public key, the `key_id` and `keys.rs` all stay the same.
-2. If there is no recovery copy, do a planned rotation from `backup` instead. Run the wizard, choose *Replace the
-   primary key*, and paste `backup`, so `backup` signs. Then follow the compromise steps from step 2 onward, without
-   the urgency. The lost key cannot sign, but it cannot be recovered either.
+2. If there is no recovery copy, fail over to `backup` instead. Follow the compromise steps below, without the
+   urgency. The lost key cannot sign, but it cannot be recovered either.
 
 Losing `backup` (the password-manager item) while `primary` is healthy is not urgent. Generate a new backup with the
 wizard's *Generate a new offline backup key*, add its entry to `keys.rs`, and keep the old `backup` in the table
@@ -115,21 +129,23 @@ Rotate any GitHub credential that might also be exposed, and then:
 
 1. **Stop signing with the leaked key.** Run the wizard, choose *Replace the primary key*, and paste `backup`. From
    now on, releases are signed by `backup`, which every install already trusts.
-2. **Generate `primary_2` and `backup_2`.** In the same wizard run, choose *Generate a new next key* (`primary_2`,
-   uploaded as `SHAMAN_RELEASE_SIGNING_KEY_NEXT_PKCS8_B64`) and *Generate a new offline backup key* (`backup_2`,
-   password manager only).
+2. **Generate `primary_2` and `backup_2`.** In the same wizard run, choose *Generate a new next key* (`primary_2`)
+   and *Generate a new offline backup key* (`backup_2`). Both go to the password manager only.
 3. **Commit `[backup, primary_2, backup_2]`.** Drop the compromised `primary` from `EMBEDDED_PUBLIC_KEYS` and merge
    to `main`.
-4. **Publish an emergency release, `vE`, at once.** It is dual-signed by `backup` and `primary_2`. Once `vE` is
+4. **Set `_NEXT_` to `primary_2`.** Re-run the wizard, choose *Set the next key to one you paste*, and paste
+   `primary_2`. The spec lists this step before the commit. The order makes no difference to safety: before the
+   commit lands, `sign` refuses `primary_2` and no release is signed at all.
+5. **Publish an emergency release, `vE`, at once.** It is dual-signed by `backup` and `primary_2`. Once `vE` is
    published, `/releases/latest` points past every release the leaked key could have signed, and installs that
    update to `vE` stop trusting the leaked key.
-5. **Dual-sign through the normal overlap.** Keep `backup` as primary and `primary_2` as next for about 90 days, or
+6. **Dual-sign through the normal overlap.** Keep `backup` as primary and `primary_2` as next for about 90 days, or
    two or three stable releases.
-6. **Promote `primary_2` and retire `backup`.** Run the wizard, choose *Replace the primary key*, paste `primary_2`,
+7. **Promote `primary_2` and retire `backup`.** Run the wizard, choose *Replace the primary key*, paste `primary_2`,
    and delete the next key. Drop `backup` from `EMBEDDED_PUBLIC_KEYS`, which leaves `[primary_2, backup_2]`, and
    delete the old `backup` item. `backup_2` is the offline backup from now on.
 
-Installs older than `vE` stop trusting new releases once `backup` stops signing in step 6, as in a planned rotation.
+Installs older than `vE` stop trusting new releases once `backup` stops signing in step 7, as in a planned rotation.
 They upgrade manually.
 
 ## (c) Pre-publish checklist
@@ -147,7 +163,8 @@ A published release is immutable. Check every signed draft before you click Publ
 
    - The draft has all ten archives (five bare, five desktop), `manifest.json`, `manifest.json.sig` and
      `release-notes.json`.
-   - The manifest verifies against `EMBEDDED_PUBLIC_KEYS` exactly as a client verifies it.
+   - The manifest verifies against `EMBEDDED_PUBLIC_KEYS` exactly as a client verifies it, and names all ten
+     archives. A manifest assembled with `--allow-partial-desktop` names fewer, so it is never ready to publish.
    - Every archive and `release-notes.json` matches its pinned SHA-256 and size.
    - `gh attestation verify` traces `manifest.json`, `manifest.json.sig`, `release-notes.json` and the macOS desktop
      `.zip` to the workflow run that built them.
@@ -176,5 +193,5 @@ A published release is immutable. Check every signed draft before you click Publ
 | `cargo run -p shaman-release-manifest -- inspect-key [--role <role>] < key` | Prints a key's `key_id` and `keys.rs` entry |
 | `cargo run -p shaman-release-manifest -- assemble --tag <tag> --assets-dir <dir> --out-dir <dir> [--allow-partial-desktop]` | Writes `manifest.json` and `release-notes.json` from a draft's archives |
 | `cargo run -p shaman-release-manifest -- sign --manifest <path> --out <sig-path>` | Signs with the configured keys and verifies the result |
-| `cargo run -p shaman-release-manifest -- verify --manifest <path> --sig <path> [--assets-dir <dir>]` | Verifies as a client does, plus every file's digest |
+| `cargo run -p shaman-release-manifest -- verify --manifest <path> --sig <path> [--assets-dir <dir>] [--running-version <version>]` | Verifies as a client does, plus every file's digest; holds the release to a running build's version only when given one |
 | `cargo run -p shaman-release-manifest -- verify-draft <tag>` | Runs the pre-publish check of a draft release |
