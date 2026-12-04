@@ -1109,6 +1109,15 @@ async fn a_new_version_that_migrates_and_crashes_is_rolled_back_with_the_session
         "the failed release is not offered again: {:?}",
         snapshot.state
     );
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(rig.updates_dir().join("state.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["failed_version"], V2, "{stored}");
+    assert!(
+        stored["failed_reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
     let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     assert!(claim(&rig, notice.id, first).await);
     assert!(

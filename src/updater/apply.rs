@@ -561,10 +561,7 @@ fn commit(
     desktop_pids: &[u32],
     timings: UpdaterTimings,
 ) {
-    let left = plan.commit(fs);
-    if !left.is_empty() {
-        tracing::info!("left for a later start to remove: {left:?}");
-    }
+    let mut left = plan.commit(fs);
     drop_database_copy(fs, backup_dir);
     if let Some(app) = app
         && !desktop_pids.is_empty()
@@ -577,6 +574,13 @@ fn commit(
         let reopened =
             desktop::close_and_reopen(app, desktop_pids, waits, &handoff.gui_env, &relaunch_env());
         tracing::info!("desktop app: {reopened:?}");
+        // On Windows the old app's executable is let go once it has closed.
+        if !left.is_empty() {
+            left = plan.commit(fs);
+        }
+    }
+    if !left.is_empty() {
+        tracing::info!("left for a later start to remove: {left:?}");
     }
     journal.remove();
 }
