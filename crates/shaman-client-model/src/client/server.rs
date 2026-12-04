@@ -621,6 +621,7 @@ impl ClientModel {
             return Applied::default();
         };
         self.remotes.record_status(name, status);
+        self.subagent_tree.know_pairings(self.remotes.pairings());
         let mut applied = Applied::default();
         if self.outlook == *origin {
             self.leave_remote_to_local(origin, name, reason, message.to_owned(), &mut applied);

@@ -39,7 +39,9 @@
 //! moved: which side to update where a Server is of another release, with the
 //! words each Client says it in ([`another_release`]), why a promotion to steer was
 //! refused ([`promotion`]), and the Remotes the Client's own Server is paired
-//! with, with what each listing it pushes changed ([`remotes`]).
+//! with, with what each listing it pushes changed ([`remotes`]), and which
+//! Server a Session another Server names lives on, as this Client reaches it
+//! ([`pairings`]).
 //!
 //! What a Server says, and what a reader does to a Session or to where the
 //! main view stands, comes in through one entrance,
@@ -80,6 +82,7 @@ pub mod model_picker;
 pub mod moves;
 pub mod notice;
 pub mod notifications;
+pub mod pairings;
 pub mod palette;
 pub mod pictures;
 pub mod promotion;

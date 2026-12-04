@@ -795,6 +795,20 @@ impl ClientModel {
         &self.remotes
     }
 
+    /// The Servers this Client reaches, by their keys, which a Session
+    /// another Server names on its Remote is matched against.
+    pub fn pairings(&self) -> crate::pairings::Pairings {
+        self.remotes.pairings()
+    }
+
+    /// Takes the fingerprint of the Client's own Server's key, as that Server
+    /// gives it, so a Session another Server names on this machine is
+    /// reached here.
+    pub fn know_own_fingerprint(&mut self, fingerprint: impl Into<String>) {
+        self.remotes.know_own_fingerprint(fingerprint.into());
+        self.subagent_tree.know_pairings(self.remotes.pairings());
+    }
+
     /// Takes the Client's own Server's listing of its Remotes: settles and
     /// purges every removed Remote FIRST (returning to this machine's Landing
     /// with the removal message if the Outlook was turned toward one), and
@@ -806,6 +820,7 @@ impl ClientModel {
         remotes: Vec<shaman_protocol::Remote>,
     ) -> crate::entrance::Applied {
         let mut changed = self.remotes.hear(remotes);
+        self.subagent_tree.know_pairings(self.remotes.pairings());
         let mut applied = crate::entrance::Applied::default();
         if let Outlook::Remote(current) = self.outlook.clone() {
             if changed.removed.iter().any(|removed| removed == &current) {

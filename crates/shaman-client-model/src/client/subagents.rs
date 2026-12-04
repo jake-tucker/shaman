@@ -501,6 +501,7 @@ fn latest_turn_activity_status(snapshot: &SessionSnapshot) -> Option<ActivitySta
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -657,5 +658,179 @@ mod tests {
         assert!(!model.subagent_picker().is_open());
         assert!(model.aside_focus().focused().is_none());
         assert!(model.subagent_tree().catalog_origins().is_empty());
+    }
+
+    fn remote(name: &str, fingerprint: &str) -> Remote {
+        Remote {
+            name: name.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            ways: Vec::new(),
+            status: RemoteStatus::Available,
+            icon: None,
+        }
+    }
+
+    fn hear_remotes(model: &mut ClientModel, remotes: Vec<Remote>) -> crate::entrance::Applied {
+        model
+            .apply(ClientEvent::Lifecycle {
+                event: Box::new(ManagedEvent::Remotes(remotes)),
+                moment: Instant::now(),
+            })
+            .unwrap()
+    }
+
+    fn entry(session_id: SessionId, parent: SessionId) -> SubagentTreeEntry {
+        SubagentTreeEntry {
+            session_id,
+            origin: None,
+            origin_fingerprint: None,
+            unanswered: false,
+            parent_session_id: parent,
+            spawn_order: 0,
+            name: "Scout".to_owned(),
+            title: "Scouting".to_owned(),
+            model: None,
+            status: ActivityStatus::Active,
+            worked_ms: None,
+            working_since: Some(SessionTimestamp(1_000)),
+            monitoring_since: None,
+            needs_intervention: false,
+            waiting: Default::default(),
+            brokered: true,
+            parent_origin: None,
+            provider: None,
+            queued_delegations: 0,
+            workspace_icon: None,
+            workspace_path: PathBuf::from("."),
+        }
+    }
+
+    /// `entry` living on the Remote the tree's Server calls `origin`, whose
+    /// key is `fingerprint`, spawned there where `parent_origin` says so.
+    fn remote_entry(
+        mut entry: SubagentTreeEntry,
+        origin: &str,
+        fingerprint: &str,
+        parent_origin: Option<&str>,
+    ) -> SubagentTreeEntry {
+        entry.origin = Some(origin.to_owned());
+        entry.origin_fingerprint = Some(fingerprint.to_owned());
+        entry.parent_origin = parent_origin.map(str::to_owned);
+        entry
+    }
+
+    fn top_level(session_id: SessionId) -> SubagentTreeTopLevel {
+        SubagentTreeTopLevel {
+            session_id,
+            title: "Plan".to_owned(),
+            title_pending: false,
+            working_since: Some(SessionTimestamp(1_000)),
+            monitoring_since: None,
+            status: Some(ActivityStatus::Active),
+            worked_ms: None,
+            own_working_since: Some(SessionTimestamp(1_000)),
+            needs_intervention: false,
+            waiting: Default::default(),
+            workspace_path: PathBuf::from("."),
+            workspace_icon: None,
+            provider: Some(ProviderId::new("claude")),
+            model: None,
+            remote_parent: None,
+        }
+    }
+
+    /// Opens `top` on `origin` and hands the model its tree of `subagents`.
+    fn open_tree(
+        model: &mut ClientModel,
+        top: SessionReference,
+        subagents: Vec<SubagentTreeEntry>,
+    ) {
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            top.clone(),
+            Instant::now(),
+        )));
+        let _ = model.apply(ClientEvent::SessionAttached {
+            snapshot: Box::new(blank_snapshot(top.session_id, "Plan")),
+            moment: Instant::now(),
+        });
+        let _ = model.apply(ClientEvent::SubagentTree {
+            through: top.clone(),
+            event: SubagentTreeEvent::Snapshot(SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: top_level(top.session_id),
+                subagents,
+            }),
+        });
+    }
+
+    #[test]
+    fn the_followed_tree_reaches_remote_entries_through_the_clients_own_pairings() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        hear_remotes(&mut model, vec![remote("studio", "studio-fp")]);
+        model.know_own_fingerprint("own-fp");
+        let (p, r, m) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let a = Outlook::Remote("a".to_owned());
+        hear_remotes(
+            &mut model,
+            vec![remote("studio", "studio-fp"), remote("a", "a-fp")],
+        );
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::TurnOutlook(a.clone())));
+        open_tree(
+            &mut model,
+            SessionReference::new(a.clone(), p),
+            vec![
+                // `a` calls studio `workshop`, and this machine `laptop`.
+                remote_entry(entry(r, p), "workshop", "studio-fp", None),
+                remote_entry(entry(m, p), "laptop", "own-fp", None),
+            ],
+        );
+        let tree = model
+            .subagent_tree()
+            .tree_for(&SessionReference::new(a.clone(), p))
+            .expect("the tree is in hand");
+        assert_eq!(
+            tree.reference_to(Some("workshop"), r),
+            Some(SessionReference::new(
+                Outlook::Remote("studio".to_owned()),
+                r
+            ))
+        );
+        assert_eq!(
+            tree.reference_to(Some("laptop"), m),
+            Some(SessionReference::new(Outlook::Local, m))
+        );
+
+        // Renaming studio here reaches the same entry under its new name.
+        hear_remotes(
+            &mut model,
+            vec![remote("atelier", "studio-fp"), remote("a", "a-fp")],
+        );
+        let tree = model
+            .subagent_tree()
+            .tree_for(&SessionReference::new(a.clone(), p))
+            .expect("the tree is in hand");
+        assert_eq!(
+            tree.reference_to(Some("workshop"), r),
+            Some(SessionReference::new(
+                Outlook::Remote("atelier".to_owned()),
+                r
+            ))
+        );
+        assert_eq!(
+            model.subagent_tree().catalog_origins(),
+            HashSet::from([Outlook::Remote("atelier".to_owned())])
+        );
+
+        // Removing it leaves the entry standing, not paired.
+        hear_remotes(&mut model, vec![remote("a", "a-fp")]);
+        let tree = model
+            .subagent_tree()
+            .tree_for(&SessionReference::new(a, p))
+            .expect("the tree is in hand");
+        let workshop = &tree.snapshot().subagents[0];
+        assert_eq!(
+            tree.entry_reach(workshop).not_paired().as_deref(),
+            Some("Not paired with workshop")
+        );
     }
 }

@@ -9578,6 +9578,8 @@ impl Application {
     /// whatever lists Everywhere; nothing is said of either.
     fn follow_remotes(&mut self, remotes: Vec<crate::protocol::Remote>) -> ApplicationTransition {
         let applied = self.state.apply(ManagedEvent::Remotes(remotes.clone()));
+        let pairings = self.state.model.pairings();
+        self.state.aside.know_pairings(pairings);
         self.state.know_remote_icons(&remotes);
         let changed = applied.remotes.unwrap_or_default();
         self.state

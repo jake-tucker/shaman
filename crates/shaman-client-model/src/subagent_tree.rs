@@ -16,7 +16,10 @@ use shaman_protocol::{
     SubagentTreeChange, SubagentTreeEntry, SubagentTreeSnapshot, SubagentTreeTopLevel,
 };
 
-use crate::remotes::RemoteRenames;
+use crate::{
+    pairings::{Pairings, Reach},
+    remotes::RemoteRenames,
+};
 
 /// How long a tree not yet in hand is drawn blank before it says Loading: the
 /// same quiet period a Session still opening keeps, so a fast arrival never
@@ -130,19 +133,46 @@ impl WorkingTreeItem<'_> {
 /// One tree as the per-tree subscription has described it: its snapshot with
 /// every change since applied. Its Subagents stand in the order the
 /// subscription announced them, the tree order read from each entry's parent,
-/// status, and spawn order.
+/// status, and spawn order. An entry on another Server is reached through
+/// the Client's own [`Pairings`], by the key its entry gives.
 #[derive(Clone, Debug)]
 pub struct SubagentTreeReading {
     origin: Outlook,
     tree: SubagentTreeSnapshot,
+    pairings: Pairings,
 }
 
 impl SubagentTreeReading {
+    /// The tree `snapshot` describes, headed on `origin`, reaching no Server
+    /// but `origin` until it is told the Client's [`Pairings`].
     pub fn new(origin: Outlook, snapshot: SubagentTreeSnapshot) -> Self {
         Self {
             origin,
             tree: snapshot,
+            pairings: Pairings::default(),
         }
+    }
+
+    /// This tree, reaching other Servers through `pairings`.
+    #[must_use]
+    pub fn with_pairings(mut self, pairings: Pairings) -> Self {
+        self.pairings = pairings;
+        self
+    }
+
+    /// Reaches other Servers through `pairings` from now on.
+    pub fn set_pairings(&mut self, pairings: Pairings) {
+        self.pairings = pairings;
+    }
+
+    /// Where `entry` lives, as this Client reaches it: its Origin, or the
+    /// Server it cannot be opened on.
+    pub fn entry_reach(&self, entry: &SubagentTreeEntry) -> Reach {
+        self.pairings.reach(
+            &self.origin,
+            entry.origin.as_deref(),
+            entry.origin_fingerprint.as_deref(),
+        )
     }
 
     pub const fn origin(&self) -> &Outlook {
@@ -171,22 +201,26 @@ impl SubagentTreeReading {
 
     /// The Session an entry of this tree stands for, as this Client reaches it
     /// — `origin` being the Remote the tree's Server names, if any: on the
-    /// tree's own Server, or on that Remote, which opening it turns the Outlook
-    /// toward. A Session on a Remote of a Remote is nothing this Client can
-    /// reach, since a Pairing is one-way and goes no further.
+    /// tree's own Server, or on the Server the key its entries give for
+    /// `origin` names, which this Client knows by a name of its own. A
+    /// Session on a Server this Client holds no Pairing with is nothing it
+    /// can reach.
     pub fn reference_to(
         &self,
         origin: Option<&str>,
         session_id: SessionId,
     ) -> Option<SessionReference> {
-        match (origin, &self.origin) {
-            (None, outlook) => Some(SessionReference::new(outlook.clone(), session_id)),
-            (Some(remote), Outlook::Local) => Some(SessionReference::new(
-                Outlook::Remote(remote.to_owned()),
-                session_id,
-            )),
-            (Some(_), Outlook::Remote(_)) => None,
-        }
+        let fingerprint = origin.and_then(|origin| {
+            self.tree
+                .subagents
+                .iter()
+                .find(|entry| entry.origin.as_deref() == Some(origin))
+                .and_then(|entry| entry.origin_fingerprint.as_deref())
+        });
+        self.pairings
+            .reach(&self.origin, origin, fingerprint)
+            .origin()
+            .map(|reached| SessionReference::new(reached.clone(), session_id))
     }
 
     /// Whether `reference` names a Session whose tree this is: the top-level
@@ -228,14 +262,10 @@ impl SubagentTreeReading {
     /// The name the tree's Server gives the Server this Client reaches as
     /// `origin`, where any entry of the tree lives there.
     fn tree_name_of(&self, origin: &Outlook) -> Option<&str> {
-        let remote = origin.remote_name()?;
-        if self.origin != Outlook::Local {
-            return None;
-        }
-        self.tree
-            .subagents
-            .iter()
-            .find_map(|entry| entry.origin.as_deref().filter(|name| *name == remote))
+        self.tree.subagents.iter().find_map(|entry| {
+            let name = entry.origin.as_deref()?;
+            (self.entry_reach(entry).origin() == Some(origin)).then_some(name)
+        })
     }
 
     /// Whether `key` names the top-level Session.
@@ -334,9 +364,16 @@ impl SubagentTreeReading {
         self.tree.apply(change);
     }
 
-    /// Re-keys the tree's Origin and any Remote entry names in one atomic pass.
+    /// Re-keys the tree's Origin in one atomic pass, and the names its
+    /// entries give their Remotes where those are this Client's own: the
+    /// names of this machine's own Server's tree. Another Server's names for
+    /// its Remotes are its own, and stay.
     pub fn rename_origins(&mut self, renames: &RemoteRenames) {
+        let names_are_ours = self.origin == Outlook::Local;
         renames.apply_origin(&mut self.origin);
+        if !names_are_ours {
+            return;
+        }
         for entry in &mut self.tree.subagents {
             for origin in [&mut entry.origin, &mut entry.parent_origin] {
                 if let Some(old_name) = origin.as_deref()
@@ -571,9 +608,24 @@ pub struct SubagentTreeFollow {
     /// Providers seen on opened Sessions, for deciding whether a native
     /// Subagent may be stopped alone.
     known_providers: HashMap<SessionReference, ProviderId>,
+    /// The Client's own Pairings, which every tree in hand reaches other
+    /// Servers through.
+    pairings: Pairings,
 }
 
 impl SubagentTreeFollow {
+    /// Takes the Client's own Pairings, which every tree in hand reaches
+    /// other Servers through from now on.
+    pub fn know_pairings(&mut self, pairings: Pairings) {
+        if let Some(reading) = &mut self.reading {
+            reading.set_pairings(pairings.clone());
+        }
+        if let Some(reading) = self.ended.as_mut().and_then(|end| end.tree.as_mut()) {
+            reading.set_pairings(pairings.clone());
+        }
+        self.pairings = pairings;
+    }
+
     /// The Session the per-tree subscription should be asked through, or `None`
     /// when no Session is open. Moving between Sessions of the tree already in
     /// hand keeps the subscription it came from, so the Section stands as it
@@ -723,7 +775,10 @@ impl SubagentTreeFollow {
         }
         match event {
             crate::events::SubagentTreeEvent::Snapshot(snapshot) => {
-                self.reading = Some(SubagentTreeReading::new(through.origin.clone(), snapshot));
+                self.reading = Some(
+                    SubagentTreeReading::new(through.origin.clone(), snapshot)
+                        .with_pairings(self.pairings.clone()),
+                );
                 self.through = Some(through);
                 self.waiting = None;
                 true
@@ -800,16 +855,17 @@ impl SubagentTreeFollow {
             .tree
             .subagents
             .iter()
-            .map(|entry| (entry.origin.as_deref(), entry.session_id))
-            .filter(|(origin, _)| origin.is_some())
-            .filter_map(|(origin, session_id)| reading.reference_to(origin, session_id))
-            .map(|reference| reference.origin)
+            .filter(|entry| entry.origin.is_some())
+            .filter_map(|entry| reading.entry_reach(entry).origin().cloned())
+            .filter(|origin| matches!(origin, Outlook::Remote(_)) && *origin != reading.origin)
             .collect()
     }
 
     /// Whether `target`, a working Subagent, may be stopped on its own.
     ///
-    /// - A brokered Subagent may always be stopped.
+    /// - One whose Remote does not answer, or that lives on a Server this
+    ///   Client holds no Pairing with, may not.
+    /// - A brokered Subagent may always be stopped, on whichever Server.
     /// - A native Subagent may be stopped where `stops_alone` says its
     ///   Provider, on the Origin named, stops one Subagent on its own.
     pub fn can_stop_entry(
@@ -821,12 +877,13 @@ impl SubagentTreeFollow {
     ) -> bool {
         if let Some(reading) = &self.reading
             && let Some(entry) = reading.subagent_entry(target)
-            && (entry.unanswered
-                || reading
-                    .reference_to(entry.origin.as_deref(), entry.session_id)
-                    .is_none())
         {
-            return false;
+            if entry.unanswered || reading.entry_reach(entry).origin().is_none() {
+                return false;
+            }
+            if entry.brokered {
+                return true;
+            }
         }
         if self.known_brokered.contains(target) {
             return true;
@@ -878,9 +935,9 @@ impl SubagentTreeFollow {
     }
 
     /// Drops every tree, pending wait, ended marker, and cached Provider /
-    /// brokered record belonging to a removed Remote `origin`. Within a Local
-    /// tree, also drops the Subagents hosted on `origin` so
-    /// [`Self::catalog_origins`] no longer follows it.
+    /// brokered record belonging to a removed Remote `origin`. A tree headed
+    /// elsewhere keeps its Subagents on `origin`, which the Pairings it is
+    /// told next no longer reach: its Server says when they leave it.
     pub fn forget_origin(&mut self, origin: &Outlook) {
         if self.through.as_ref().is_some_and(|r| r.origin == *origin) {
             self.through = None;
@@ -888,13 +945,6 @@ impl SubagentTreeFollow {
         if self.reading.as_ref().is_some_and(|r| r.origin == *origin) {
             self.reading = None;
             self.through = None;
-        } else if let Some(reading) = &mut self.reading
-            && let Outlook::Remote(remote_name) = origin
-        {
-            reading
-                .tree
-                .subagents
-                .retain(|entry| entry.origin.as_deref() != Some(remote_name.as_str()));
         }
         if self.ended.as_ref().is_some_and(|end| {
             end.through.origin == *origin
@@ -937,6 +987,7 @@ mod tests {
     use shaman_protocol::SubagentTreeRevision;
 
     use super::*;
+    use crate::pairings::{Pairings, Reach};
 
     fn top(session_id: SessionId, title: &str) -> SubagentTreeTopLevel {
         SubagentTreeTopLevel {
@@ -1096,7 +1147,17 @@ mod tests {
                     ),
                 ],
             },
-        );
+        )
+        .with_pairings(Pairings::new(
+            None,
+            &[shaman_protocol::Remote {
+                name: "studio".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+            }],
+        ));
         CrossServer {
             reading,
             p,
@@ -1241,5 +1302,138 @@ mod tests {
             [(studio.clone(), ProviderId::new("gemini"))]
         );
         assert!(!follow.can_stop_entry(&r(child), None, None, |_: &Outlook, _: &ProviderId| false));
+    }
+
+    /// A tree headed on the Remote `a`: `P` heading it, `R` on a Remote `a`
+    /// calls `workshop` (this Client's `desk`), `C` that `R` spawned there,
+    /// `U` on a Remote this Client holds no Pairing with, and `M` on this
+    /// machine's own Server, which `a` calls `laptop`.
+    fn headed_on_a() -> (SubagentTreeReading, [SessionId; 5]) {
+        let ids = [
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+        ];
+        let [p, r, c, u, m] = ids;
+        let on = |entry, origin: &str, fingerprint: &str, parent_origin| {
+            let mut entry = on_remote(entry, origin, parent_origin);
+            entry.origin_fingerprint = Some(fingerprint.to_owned());
+            entry
+        };
+        let snapshot = SubagentTreeSnapshot {
+            revision: SubagentTreeRevision::INITIAL,
+            top_level: top(p, "Plan"),
+            subagents: vec![
+                on(
+                    subagent(r, p, 0, "Build", "Remote work", ActivityStatus::Active),
+                    "workshop",
+                    "desk-fp",
+                    None,
+                ),
+                on(
+                    subagent(c, r, 0, "Test", "Remote child", ActivityStatus::Active),
+                    "workshop",
+                    "desk-fp",
+                    Some("workshop"),
+                ),
+                on(
+                    subagent(u, p, 1, "Scout", "Unpaired", ActivityStatus::Active),
+                    "vault",
+                    "vault-fp",
+                    None,
+                ),
+                on(
+                    subagent(m, p, 2, "Home", "Here", ActivityStatus::Active),
+                    "laptop",
+                    "own-fp",
+                    None,
+                ),
+            ],
+        };
+        let reading = SubagentTreeReading::new(Outlook::Remote("a".to_owned()), snapshot)
+            .with_pairings(pairings());
+        (reading, ids)
+    }
+
+    fn pairings() -> Pairings {
+        Pairings::new(
+            Some("own-fp".to_owned()),
+            &[shaman_protocol::Remote {
+                name: "desk".to_owned(),
+                fingerprint: "desk-fp".to_owned(),
+                ways: Vec::new(),
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+            }],
+        )
+    }
+
+    #[test]
+    fn an_entry_on_another_server_is_reached_by_its_key_under_this_clients_own_name() {
+        let (reading, [p, r, c, u, m]) = headed_on_a();
+        let a = |id| SessionReference::new(Outlook::Remote("a".to_owned()), id);
+        let desk = |id| SessionReference::new(Outlook::Remote("desk".to_owned()), id);
+
+        assert_eq!(reading.reference_to(Some("workshop"), r), Some(desk(r)));
+        assert_eq!(
+            reading.reference_to(Some("laptop"), m),
+            Some(SessionReference::new(Outlook::Local, m))
+        );
+        assert!(reading.contains(&desk(c)));
+        assert!(reading.contains(&SessionReference::new(Outlook::Local, m)));
+        assert_eq!(reading.parent_reference_of(&desk(c)), Some(desk(r)));
+        assert_eq!(reading.parent_reference_of(&desk(r)), Some(a(p)));
+
+        let unpaired = reading
+            .snapshot()
+            .subagents
+            .iter()
+            .find(|entry| entry.session_id == u)
+            .unwrap();
+        assert_eq!(
+            reading.entry_reach(unpaired),
+            Reach::NotPaired {
+                origin: "vault".to_owned()
+            }
+        );
+        assert_eq!(reading.reference_to(Some("vault"), u), None);
+    }
+
+    #[test]
+    fn a_followed_tree_reaches_its_remote_entries_through_the_pairings_it_is_told() {
+        let (reading, [p, r, _, u, _]) = headed_on_a();
+        let a = |id| SessionReference::new(Outlook::Remote("a".to_owned()), id);
+        let desk = |id| SessionReference::new(Outlook::Remote("desk".to_owned()), id);
+        let mut follow = SubagentTreeFollow::default();
+        follow.know_pairings(pairings());
+        follow.note_opened(&a(p), Instant::now());
+        follow.receive(
+            a(p),
+            crate::events::SubagentTreeEvent::Snapshot(reading.snapshot().clone()),
+            Some(&a(p)),
+        );
+
+        assert_eq!(
+            follow.catalog_origins(),
+            HashSet::from([Outlook::Remote("desk".to_owned())])
+        );
+        // A brokered Subagent on a paired Remote may be stopped, whatever its
+        // Provider; one on a Remote this Client cannot reach may not.
+        let never = |_: &Outlook, _: &ProviderId| false;
+        assert!(follow.can_stop_entry(&desk(r), None, None, never));
+        assert!(!follow.can_stop_entry(
+            &SessionReference::new(Outlook::Remote("vault".to_owned()), u),
+            None,
+            None,
+            never
+        ));
+
+        // Losing the Pairing leaves the entry standing, no longer reached.
+        follow.know_pairings(Pairings::new(Some("own-fp".to_owned()), &[]));
+        let tree = follow.tree_for(&a(p)).unwrap();
+        assert_eq!(tree.reference_to(Some("workshop"), r), None);
+        assert!(follow.catalog_origins().is_empty());
     }
 }

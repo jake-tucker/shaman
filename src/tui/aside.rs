@@ -27,6 +27,7 @@ use crate::protocol::{
     AsideVisibility, EffectiveSettings, Outlook, SessionReference, SessionTimestamp,
 };
 use crate::theme::Theme;
+use shaman_client_model::pairings::Pairings;
 pub(super) use shaman_client_model::subagent_tree::{
     SubagentTreeReading, TREE_LOADING_DELAY, TreeEntry,
 };
@@ -562,8 +563,10 @@ impl Aside {
         }
         match event {
             SubagentTreeEvent::Snapshot(snapshot) => {
-                self.tree.reading =
-                    Some(SubagentTreeReading::new(through.origin.clone(), snapshot));
+                self.tree.reading = Some(
+                    SubagentTreeReading::new(through.origin.clone(), snapshot)
+                        .with_pairings(self.tree.pairings.clone()),
+                );
                 self.tree.through = Some(through);
                 // The tree has landed, replacing any stand-in in place.
                 self.stand_in = None;
@@ -610,6 +613,18 @@ impl Aside {
             tree,
             failure,
         });
+    }
+
+    /// Takes the Client's own Pairings, which every tree the Aside holds
+    /// reaches its entries on other Servers through from now on.
+    pub(super) fn know_pairings(&mut self, pairings: Pairings) {
+        if let Some(reading) = &mut self.tree.reading {
+            reading.set_pairings(pairings.clone());
+        }
+        if let Some(reading) = self.tree.ended.as_mut().and_then(|end| end.tree.as_mut()) {
+            reading.set_pairings(pairings.clone());
+        }
+        self.tree.pairings = pairings;
     }
 
     /// Re-keys the Aside's followed tree, stand-in, and waiting target in one
@@ -887,6 +902,9 @@ struct TreeFollow {
     reading: Option<SubagentTreeReading>,
     /// The subscription that ended without a tree to go on showing.
     ended: Option<TreeEnd>,
+    /// The Client's own Pairings, which a tree reaches its entries on other
+    /// Servers through.
+    pairings: Pairings,
 }
 
 /// A subscription that ended, and what it answered for.

@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use shaman_protocol::{Outlook, Remote, RemoteStatus, SessionReference};
 
+use crate::pairings::Pairings;
+
 /// An atomic batch of Remote renames applied in a single pass so coalesced
 /// chains (e.g. `b -> a, a -> c`) and swaps (`a <-> b`) never clobber one
 /// another.
@@ -144,6 +146,9 @@ pub struct KnownRemotes {
     /// before the rename still lands on the right Remote. Cleared whenever a
     /// name is gained anew or the target Remote is removed.
     renamed_from: HashMap<String, String>,
+    /// The fingerprint of the Client's own Server's key, once a Client has
+    /// told it, by which another Server's naming of this machine is known.
+    own_fingerprint: Option<String>,
 }
 
 /// What one listing of the Remotes changed of the one before it.
@@ -256,6 +261,17 @@ pub struct RemoteRenamed {
 }
 
 impl KnownRemotes {
+    /// The Servers this Client reaches, by their keys: its own Server's,
+    /// where known, and every Remote listed but a revoked one.
+    pub fn pairings(&self) -> Pairings {
+        Pairings::new(self.own_fingerprint.clone(), self.listed())
+    }
+
+    /// Takes the fingerprint of the Client's own Server's key.
+    pub(crate) fn know_own_fingerprint(&mut self, fingerprint: String) {
+        self.own_fingerprint = Some(fingerprint);
+    }
+
     /// The Remotes as the Server last listed them, none until it has.
     pub fn listed(&self) -> &[Remote] {
         self.listed.as_deref().unwrap_or_default()
