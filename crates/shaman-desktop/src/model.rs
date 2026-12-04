@@ -42,7 +42,7 @@ use shaman_client_model::{
     events::{ManagedEvent, SessionEvent},
     landing::ResolvedCheckout,
     listing::{SessionListSurface, listed_context},
-    notifications::NotificationChange,
+    notifications::{NotificationCall, NotificationChange},
     remotes::{OutlookLeftRemote, RemoteRenames, RemotesChanged},
     sidebar::{SidebarListingScope, shelves::SETTLED_SHELF_OPENING},
 };
@@ -1219,23 +1219,37 @@ impl Window {
     /// from an Everywhere listing), the Outlook turns toward its Origin first, remembering its Workspace or adopting
     /// the opened Session's own while keeping Everywhere chosen.
     pub(crate) fn open_session(&mut self, session: SessionReference) {
-        self.open_session_inner(session, false, None);
+        let toward = (session.origin != *self.model.outlook()).then(|| Toward {
+            listed: session.clone(),
+            workspace: None,
+        });
+        self.open_session_inner(session.clone(), false, toward, |moment| {
+            ReaderAct::OpenSession(session, moment)
+        });
     }
 
     /// Opens `session` from the Subagents Section, Subagent Picker, band trail,
-    /// or a Transcript Subagent row. Subagent Sessions attach
-    /// without being reported Viewed (`owed::opening_subagent`); top-level
-    /// Sessions attach as themselves (`owed::opening`).
+    /// or a Transcript Subagent row: a Session of the tree the reader is in, on
+    /// whichever Server it lives. The Outlook stays on the tree's heading
+    /// Origin, so the Sidebar stays put and New Session keeps its target.
+    /// Subagent Sessions attach without being reported Viewed
+    /// (`owed::opening_subagent`); top-level Sessions attach as themselves
+    /// (`owed::opening`).
     pub(crate) fn open_tree_entry(&mut self, session: SessionReference) {
         let is_subagent = self.model.is_subagent_in_tree(&session);
-        self.open_session_inner(session, is_subagent, None);
+        self.open_session_inner(session.clone(), is_subagent, None, |moment| {
+            ReaderAct::OpenSession(session, moment)
+        });
     }
 
+    /// Carries the main view into `session`, attaching it as a Subagent's where `as_subagent` says so, turning the
+    /// Outlook first where `toward` says to, and asking the model to open it as `act` says at the moment it opens.
     fn open_session_inner(
         &mut self,
         session: SessionReference,
         as_subagent: bool,
-        fallback_workspace: Option<Workspace>,
+        toward: Option<Toward>,
+        act: impl FnOnce(Instant) -> ReaderAct,
     ) {
         self.withdrawn_on_focus = None;
         self.close_metrics_quietly();
@@ -1246,14 +1260,16 @@ impl Window {
         }
         self.dialogs.context.close();
         let mut asks = self.close_move_pickers();
-        if session.origin != *self.model.outlook() {
-            let origin = session.origin.clone();
+        if let Some(Toward { listed, workspace }) = toward
+            && listed.origin != *self.model.outlook()
+        {
+            let origin = listed.origin.clone();
             let context = self
                 .model
                 .sidebar()
-                .listed_session(&session)
+                .listed_session(&listed)
                 .and_then(|listed| listed.readable())
-                .or_else(|| self.model.notifications().listing().readable(&session))
+                .or_else(|| self.model.notifications().listing().readable(&listed))
                 .map(listed_context);
             let remembers = self.model.landing().remembers(&origin);
             let (fallback, remember_checkout) = if let Some(context) = context {
@@ -1265,7 +1281,7 @@ impl Window {
                     ),
                     checkout,
                 )
-            } else if let Some(workspace) = fallback_workspace {
+            } else if let Some(workspace) = workspace {
                 let path = workspace.path.clone();
                 ((workspace, Some(path)), None)
             } else {
@@ -1290,10 +1306,9 @@ impl Window {
         } else {
             asks.extend(self.cancel_route_resolutions());
         }
-        let now = Instant::now();
-        asks.extend(owed::owed(self.apply(ClientEvent::Reader(
-            ReaderAct::OpenSession(session.clone(), now),
-        ))));
+        asks.extend(owed::owed(
+            self.apply(ClientEvent::Reader(act(Instant::now()))),
+        ));
         if self.model.open().waiting_for_remote().is_none() {
             if as_subagent {
                 asks.push(owed::opening_subagent(session));
@@ -1609,8 +1624,10 @@ impl Window {
     /// press on macOS triggers `App::on_focus(true)` ahead of the click callback for the already-open Session, the
     /// focus-withdrawal cache still allows the press to close any standing sheet or picker. Otherwise brings the
     /// window forward, restores it if minimised, and when attached without the reconnect overlay or a busy restart
-    /// dialog standing, closes any sheet or picker as Esc would and opens the Session that owes the reader (a
-    /// Subagent's own Session for its Intervention, the top-level Session otherwise, turning the Outlook for a Remote).
+    /// dialog standing, closes any sheet or picker as Esc would and opens the Session that owes the reader: a
+    /// Subagent's own Session for its Intervention, inside the top-level Session's tree wherever the Subagent lives,
+    /// and the top-level Session otherwise. The Outlook turns toward the top-level Session's Origin where it faces
+    /// another, never toward a remote Subagent's.
     pub(crate) fn notification_pressed(&mut self, press: NotificationPress) {
         let call = if let Some(call) = self.services.notifications.standing_by_id(&press.id) {
             self.withdrawn_on_focus = None;
@@ -1625,28 +1642,25 @@ impl Window {
         } else {
             return;
         };
-        self.open_from_notification(
-            call.target().clone(),
-            call.is_subagent(),
-            Some(call.workspace),
-            press.activation_token.as_deref(),
-        );
+        self.open_from_notification(call, press.activation_token.as_deref());
     }
 
     /// Handles a direct notification click in tests that exercise the reconnect/whole-window guard without raising
     /// through the poster first.
     #[cfg(test)]
     pub(crate) fn notification_clicked(&mut self, session: SessionReference) {
-        self.open_from_notification(session, false, None, None);
+        self.open_from_notification(
+            NotificationCall {
+                session,
+                title: String::new(),
+                workspace: Workspace::directory(PathBuf::from(".")),
+                kind: shaman_client_model::notifications::NotificationKind::Finished,
+            },
+            None,
+        );
     }
 
-    fn open_from_notification(
-        &mut self,
-        target: SessionReference,
-        as_subagent: bool,
-        fallback_workspace: Option<Workspace>,
-        activation_token: Option<&str>,
-    ) {
+    fn open_from_notification(&mut self, call: NotificationCall, activation_token: Option<&str>) {
         self.services.window.bring_forward(activation_token);
         if !matches!(self.server, crate::whole_window::ServerStanding::Attached)
             || self.reconnect_overlay_open()
@@ -1659,8 +1673,25 @@ impl Window {
             return;
         }
         self.close_sheets_and_pickers();
-        self.open_session_inner(target, as_subagent, fallback_workspace);
+        let toward = Toward {
+            listed: call.session.clone(),
+            workspace: Some(call.workspace.clone()),
+        };
+        self.open_session_inner(
+            call.target().clone(),
+            call.is_subagent(),
+            Some(toward),
+            |moment| call.open_act(moment),
+        );
     }
+}
+
+/// The Session whose Server an opening turns the Outlook toward, where it faces another: a Session the reader chose
+/// from a listing, or the top-level Session a Notification speaks for. The Workspace it is listed in, where no listing
+/// names it, is where the Landing stands there.
+struct Toward {
+    listed: SessionReference,
+    workspace: Option<Workspace>,
 }
 
 /// The span of `was` an edit that left `is` changed, and what it wrote there: the longest run the two begin with alike

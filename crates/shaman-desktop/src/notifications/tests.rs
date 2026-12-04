@@ -1484,3 +1484,207 @@ fn pressing_notification_closes_command_palette_and_opens_target_session() {
         "composer must hold focus on the opened target Session after closing the palette"
     );
 }
+
+/// What `parent`'s Server says waits in its tree: an Approval its Subagent `subagent` asks for on the Remote it
+/// names `origin`, keyed by `fingerprint`.
+fn remote_subagent_approval(
+    parent: SessionId,
+    subagent: SessionId,
+    origin: &str,
+    fingerprint: &str,
+) -> ManagedEvent {
+    let mut intervention = subagent_intervention(subagent, vec![ApprovalId::new()], Vec::new());
+    intervention.origin = Some(origin.to_owned());
+    intervention.origin_fingerprint = Some(fingerprint.to_owned());
+    intervention.via_origin = Some(origin.to_owned());
+    standing_event(
+        parent,
+        SessionStandingInputs {
+            subagent_interventions: vec![intervention],
+            ..SessionStandingInputs::default()
+        },
+    )
+}
+
+fn press_notification(rt: &mut Runtime<Window>, id: String) {
+    rt.update(move |window, _| {
+        window.notification_pressed(NotificationPress {
+            id,
+            activation_token: None,
+        });
+    });
+    rt.frame(0.0);
+}
+
+#[test]
+fn a_remote_subagents_intervention_opens_it_inside_its_parents_tree_with_the_outlook_on_the_parents_origin()
+ {
+    let parent = session_in("shaman");
+    let subagent = SessionId::new();
+    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
+    let studio = Outlook::Remote("studio".to_owned());
+    let subagent_ref = SessionReference::new(studio.clone(), subagent);
+    let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
+        &parent,
+        "Parent session",
+        SessionTimestamp(NOW),
+    )]);
+    land(
+        &mut rt,
+        server(ManagedEvent::Remotes(vec![fixtures::remote(
+            "studio",
+            "studio-fp",
+            RemoteStatus::Available,
+        )])),
+    );
+    // The reader looks into studio, away from the parent's Origin.
+    rt.update({
+        let studio = studio.clone();
+        move |window, _| window.turn_outlook(studio)
+    });
+    rt.frame(0.0);
+    let _ = asked(&mut replies);
+
+    land(
+        &mut rt,
+        server(remote_subagent_approval(
+            parent.id,
+            subagent,
+            "studio",
+            "studio-fp",
+        )),
+    );
+    let id = notification_id(&parent_ref);
+    assert_eq!(
+        recorded.notifications.standing_by_id(&id).unwrap().body,
+        "A subagent needs approval\nshaman",
+        "raised under the parent on this machine, never under studio"
+    );
+
+    press_notification(&mut rt, id);
+
+    assert_eq!(
+        rt.state.model.outlook(),
+        &Outlook::Local,
+        "the Outlook turns to the parent's Origin, not the subagent's"
+    );
+    assert_eq!(rt.state.model.open().route(), Some(&subagent_ref));
+    assert_eq!(
+        rt.state.model.subagent_tree_request(),
+        Some(parent_ref),
+        "the subagent opens inside its parent's tree"
+    );
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::Attach(reference)) if *reference == subagent_ref
+        )),
+        "the subagent is attached where it lives: {asks:?}"
+    );
+}
+
+#[test]
+fn an_unpaired_remote_subagents_intervention_opens_its_parent() {
+    let parent = session_in("shaman");
+    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
+    let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
+        &parent,
+        "Parent session",
+        SessionTimestamp(NOW),
+    )]);
+
+    land(
+        &mut rt,
+        server(remote_subagent_approval(
+            parent.id,
+            SessionId::new(),
+            "attic",
+            "attic-fp",
+        )),
+    );
+    let id = notification_id(&parent_ref);
+    assert_eq!(
+        recorded.notifications.standing_by_id(&id).unwrap().body,
+        "A subagent needs approval\nshaman"
+    );
+
+    press_notification(&mut rt, id);
+
+    assert_eq!(rt.state.model.outlook(), &Outlook::Local);
+    assert_eq!(rt.state.model.open().route(), Some(&parent_ref));
+    let asks = asked(&mut replies);
+    assert!(
+        asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Runtime(RuntimeRequest::ViewAndAttach(reference)) if *reference == parent_ref
+        )),
+        "the parent opens as itself: {asks:?}"
+    );
+}
+
+#[test]
+fn a_remote_subagents_notification_is_withdrawn_while_its_remote_is_unreachable_and_retargeted_quietly_when_its_pairing_ends()
+ {
+    let parent = session_in("shaman");
+    let subagent = SessionId::new();
+    let parent_ref = SessionReference::new(Outlook::Local, parent.id);
+    let studio = Outlook::Remote("studio".to_owned());
+    let (mut rt, mut replies, recorded) = attached_window(vec![fixtures::listed_at(
+        &parent,
+        "Parent session",
+        SessionTimestamp(NOW),
+    )]);
+    let paired = ManagedEvent::Remotes(vec![fixtures::remote(
+        "studio",
+        "studio-fp",
+        RemoteStatus::Available,
+    )]);
+    land(&mut rt, server(paired));
+    let raised = remote_subagent_approval(parent.id, subagent, "studio", "studio-fp");
+    land(&mut rt, server(raised.clone()));
+    let id = notification_id(&parent_ref);
+    assert!(recorded.notifications.standing_by_id(&id).is_some());
+
+    // studio stops answering: the Notification is withdrawn until it answers again.
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: ManagedEvent::Recovering(RecoveryStatus {
+                attempt: 1,
+                retry_in: Duration::from_millis(50),
+                unreachable: None,
+            }),
+        },
+    );
+    assert!(
+        recorded.notifications.standing_by_id(&id).is_none(),
+        "withdrawn while studio does not answer"
+    );
+    hand(
+        &mut rt,
+        RuntimeEvent::Catalog {
+            origin: studio.clone(),
+            event: ManagedEvent::RemoteRecovered,
+        },
+    );
+    assert!(
+        recorded.notifications.standing_by_id(&id).is_some(),
+        "raised again once studio answers"
+    );
+    let _ = asked(&mut replies);
+
+    // The Pairing with studio ends: the call standing for its Subagent opens the parent instead, without alerting the
+    // reader a second time.
+    let posted_before = recorded.notifications.events().len();
+    land(&mut rt, server(ManagedEvent::Remotes(Vec::new())));
+    assert_eq!(
+        recorded.notifications.events().len(),
+        posted_before,
+        "nothing is posted again for the same words"
+    );
+    assert!(recorded.notifications.standing_by_id(&id).is_some());
+    press_notification(&mut rt, id);
+    assert_eq!(rt.state.model.open().route(), Some(&parent_ref));
+}
