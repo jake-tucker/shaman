@@ -39,7 +39,7 @@ use shaman_client_model::{
     entrance::{
         Applied, ClientEvent, CommandContext, CommandSubject, ReaderAct, SemanticSessionCommand,
     },
-    events::ManagedEvent,
+    events::{ManagedEvent, SessionEvent},
     keys::Moment,
     landing::ResolvedCheckout,
     listing::{SessionListSurface, listed_context},
@@ -50,7 +50,10 @@ use shaman_client_model::{
 use shaman_client_runtime::{
     Event, Reply, RuntimeEvent, RuntimeRequest, Wants, Whereabouts, owed, taking,
 };
-use shaman_protocol::{Outlook, PromptDelivery, SessionReference, Workspace};
+use shaman_protocol::{
+    Message, MessageRole, MessageStatus, Outlook, PromptDelivery, SessionChange, SessionReference,
+    Workspace,
+};
 
 use crate::os::NotificationPress;
 use crate::run::{Ask, Desktop, Handed, Replier};
@@ -594,11 +597,48 @@ impl Window {
             event => event,
         };
         // What no surface of the first window asks for, or is still the TUI's to take, the model does not take.
+        // Streaming Agent Message updates arrive unprompted from the Server; ask Rune to animate the
+        // commit so growth rows glide open under `FAST_FEATHER` without enabling `El::streaming`
+        // (whose `stream_height_lag` clips and fades a short final line while the Message stays open).
+        let streamed_for_open = match &event {
+            RuntimeEvent::Session(SessionEvent::Updated(update))
+                if self
+                    .model
+                    .open()
+                    .reference()
+                    .is_some_and(|open| open.session_id == update.session_id)
+                    && update.changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            SessionChange::MessageContentAppended { .. }
+                                | SessionChange::MessageAdded {
+                                    message: Message {
+                                        role: MessageRole::Agent,
+                                        status: MessageStatus::Streaming,
+                                        ..
+                                    },
+                                }
+                        )
+                    }) =>
+            {
+                Some(update.revision)
+            }
+            _ => None,
+        };
         let before_origins = self.catalog_origins();
         let Ok(event) = taking::model_event(event, self.window_moment()) else {
             return Vec::new();
         };
         let mut applied = self.apply(event);
+        if let Some(revision) = streamed_for_open
+            && self
+                .model
+                .open()
+                .snapshot()
+                .is_some_and(|snapshot| snapshot.revision == revision)
+        {
+            tx.animated();
+        }
         let outlook_left_remote = applied.outlook_left_remote.take();
         let left_workspace = applied
             .taken

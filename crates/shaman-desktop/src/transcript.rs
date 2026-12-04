@@ -77,7 +77,7 @@ use shaman_client_model::working::{
 };
 use shaman_protocol::{
     Activity, ActivityId, ActivityStatus, AttachmentBinding, Message, MessageId, MessageRole,
-    MessageStatus, Outlook, SessionReference, SessionTimestamp, TurnId,
+    Outlook, SessionReference, SessionTimestamp, TurnId,
 };
 
 use crate::diff_sheet;
@@ -728,13 +728,13 @@ fn drawn_row(
         [TranscriptUnit::TurnFold(marker), work @ ..] => {
             turn_fold(key, *marker, work, drawing, window, selected)
         }
-        [unit, ..] => {
-            let streaming = matches!(
-                unit,
-                TranscriptUnit::Message(message, _) if message.status == MessageStatus::Streaming
-            );
-            drawn_unit(key, unit, drawing, window, selected, row_place).streaming(streaming)
-        }
+        // Keep growth-row `.streaming(false)` even while `Markdown::streaming(true)` parses a live
+        // Message: Rune's `.streaming(true)` withholds up to 82% of an unfilled final line via
+        // `stream_height_lag`, which leaves `FAST_FEATHER`'s clip and bottom fade cutting across
+        // the last line whenever streaming pauses or a Provider leaves a Message open while
+        // working. Without it, newly wrapped lines still glide in under `FAST_FEATHER` and settle
+        // cleanly at full unclipped height.
+        [unit, ..] => drawn_unit(key, unit, drawing, window, selected, row_place),
         [] => el(),
     };
     if let Some((position, total)) = row_set {

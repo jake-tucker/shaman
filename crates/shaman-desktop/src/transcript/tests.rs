@@ -284,6 +284,119 @@ fn a_turn_streams_in_at_the_foot() {
 }
 
 #[test]
+fn a_streaming_message_with_a_short_last_line_settles_without_clipping_or_fading_the_last_line() {
+    let faded_in_row = |rt: &Runtime<Window>, row_key: &str| {
+        let drawn = element(rt, row_key);
+        let scale = rt.env.scale;
+        let row_top = drawn.rect[1] * scale;
+        let row_bottom = (drawn.rect[1] + drawn.rect[3]) * scale;
+        rt.instances
+            .iter()
+            .filter(|inst| {
+                inst.rect[1] >= row_top - 1.0
+                    && inst.rect[1] + inst.rect[3] <= row_bottom + 1.0
+                    && rune::render::unpack_fade(inst.fade).0[3].abs() > 0.01
+            })
+            .count()
+    };
+
+    let (mut snapshot, answer) = conversation("Working", 2);
+    snapshot.session.working_since = Some(shaman_protocol::SessionTimestamp(1_000));
+    let (mut rt, _replies) = reading(&snapshot);
+    let row_key = message_key(answer);
+
+    // Append enough prose to wrap onto a second line with a short tail, while the Message remains
+    // `MessageStatus::Streaming` (as while a Turn is still working or waiting on background work).
+    let tail = ", and now waiting for the TUI (`integration`) and `shaman-desktop` watch outcome tests to build and run.";
+    let mut revision = snapshot.revision.0 + 1;
+    stream(&mut rt, &snapshot, revision, vec![appended(answer, tail)]);
+    rt.frame(1.0 / 60.0);
+
+    // Right after growing, the row glides smoothly into its new height under the feather edge.
+    let growing = element(&rt, &row_key);
+    assert!(
+        growing.rect[3] < growing.target[3],
+        "newly wrapped streaming text eases open instead of snapping: rect={:?}, target={:?}",
+        growing.rect,
+        growing.target
+    );
+    assert!(
+        faded_in_row(&rt, &row_key) > 0,
+        "FAST_FEATHER still softens the growing edge while new lines enter"
+    );
+
+    // Once frames settle naturally (without `tx.settle()` or completing the Message), the entire
+    // last line must stand at full height with no bottom fade clipping it.
+    frames(&mut rt, 120);
+    let settled = element(&rt, &row_key);
+    assert!(
+        (settled.rect[3] - settled.target[3]).abs() <= 0.5,
+        "a paused streaming Message must not withhold part of its last line: rect={:?}, target={:?}",
+        settled.rect,
+        settled.target
+    );
+    assert_eq!(
+        faded_in_row(&rt, &row_key),
+        0,
+        "no bottom fade should remain over a settled streaming Message"
+    );
+
+    // A second streaming Message added mid-turn (e.g. while waiting on background commands) with a
+    // short final line also glides in and settles at full height above the Working Indicator.
+    let follow_up = MessageId::new();
+    revision += 1;
+    stream(
+        &mut rt,
+        &snapshot,
+        revision,
+        vec![SessionChange::MessageAdded {
+            message: shaman_protocol::Message {
+                id: follow_up,
+                turn_id: snapshot.turns.last().unwrap().id,
+                role: MessageRole::Agent,
+                status: MessageStatus::Streaming,
+                content: "`shaman-client-model` tests passed. Now waiting for the TUI (`integration`) and `shaman-desktop` watch outcome tests to build and run.".to_owned(),
+                model: None,
+                skill_invocations: Vec::new(),
+                attachments: Vec::new(),
+                truncated: false,
+                pictures: Vec::new(),
+                author: None,
+            },
+        }],
+    );
+    rt.frame(1.0 / 60.0);
+    let follow_key = message_key(follow_up);
+    let follow_growing = element(&rt, &follow_key);
+    assert!(
+        follow_growing.rect[3] < follow_growing.target[3],
+        "a newly added streaming Message eases open: rect={:?}, target={:?}",
+        follow_growing.rect,
+        follow_growing.target
+    );
+    frames(&mut rt, 120);
+    let follow_settled = element(&rt, &follow_key);
+    assert!(
+        (follow_settled.rect[3] - follow_settled.target[3]).abs() <= 0.5,
+        "a newly added paused streaming Message must not clip its last line: rect={:?}, target={:?}",
+        follow_settled.rect,
+        follow_settled.target
+    );
+    assert_eq!(
+        faded_in_row(&rt, &follow_key),
+        0,
+        "no bottom fade should remain over a newly added settled streaming Message"
+    );
+    let indicator = element(&rt, WORKING_INDICATOR);
+    assert!(
+        indicator.rect[1] >= follow_settled.rect[1] + follow_settled.rect[3] - 0.5,
+        "Working Indicator stays cleanly below the settled streaming Message: message={:?}, indicator={:?}",
+        follow_settled.rect,
+        indicator.rect
+    );
+}
+
+#[test]
 fn scrolled_back_the_readers_place_holds_while_a_message_streams_in_below() {
     let (snapshot, answer) = conversation("Scrolled back", 40);
     let (mut rt, _replies) = reading(&snapshot);
