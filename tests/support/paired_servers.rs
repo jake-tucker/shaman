@@ -25,7 +25,7 @@ use shaman::protocol::{
     ProviderId, RedeemInviteRequest, Remote, RuntimeDescriptor, SettingMutation, Way,
 };
 
-use super::enabled_server::{RunningServer, ServerConfig, ServerTimings};
+use super::enabled_server::{PairingProtocol, RunningServer, ServerConfig, ServerTimings};
 use super::observed_tcp_proxy::ObservedTcpProxy;
 use super::provider::{ControlledProvider, ControlledProviderRuntime};
 
@@ -289,6 +289,14 @@ impl HostedServer {
     /// the route it was.
     pub async fn restart(self) -> Self {
         self.restart_with(|_| {}).await
+    }
+
+    /// The same Server stopped and started again as [`Self::restart`] starts
+    /// it, speaking `protocol` across its Pairings from then on: as it would
+    /// once updated to, or taken back to, another release.
+    pub async fn restart_speaking(mut self, protocol: PairingProtocol) -> Self {
+        self.timings.pairing_protocol = protocol;
+        self.restart().await
     }
 
     /// The same Server stopped, its data directory `meanwhile` handed while

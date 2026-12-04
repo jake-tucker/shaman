@@ -1084,6 +1084,25 @@ impl SessionEventSink {
         }
         self.sessions.publish(session_id, changes)
     }
+
+    /// Tells the Peer owning the remote brokered Subagent `session_id` here
+    /// `event` on its `brokered-events` stream, as this Server tells it what
+    /// it raises there; so a test stands this Server in for one newer than
+    /// its Peer, telling an event of a kind the Peer does not know.
+    pub fn tell_owning_peer(
+        &self,
+        session_id: SessionId,
+        event: crate::protocol::BrokeredSubagentEvent,
+    ) -> Result<()> {
+        if *self.lifecycle.borrow() != LifecycleState::Ready {
+            anyhow::bail!("server is not accepting Session updates");
+        }
+        anyhow::ensure!(
+            self.sessions.tell_owning_peer(session_id, event),
+            "no Peer owns the Session {session_id} here"
+        );
+        Ok(())
+    }
 }
 
 impl RunningServer {

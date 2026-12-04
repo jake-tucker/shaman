@@ -125,6 +125,20 @@ impl SessionStore {
         })
     }
 
+    /// Tells the Peer owning the remote brokered Subagent `session_id` here
+    /// `event` on its stream, as each Report is told it: stamped, kept, and
+    /// sent to every follower. Whether a Peer owns `session_id` here.
+    pub(crate) fn tell_owning_peer(
+        &self,
+        session_id: SessionId,
+        event: BrokeredSubagentEvent,
+    ) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .tell_owning_peer(session_id, event)
+    }
+
     /// `event`, read afresh for one follower of the remote brokered Subagent
     /// `session_id`'s stream, stamped with the stream's next sequence number
     /// and told to no other follower. `None` once the Subagent is deleted,
@@ -158,15 +172,20 @@ impl SessionStore {
 
 impl SessionStoreState {
     /// Tells the Peer owning the remote brokered Subagent `session_id` here
-    /// `event` on its stream, where a Peer owns it.
-    pub(super) fn tell_owning_peer(&mut self, session_id: SessionId, event: BrokeredSubagentEvent) {
+    /// `event` on its stream, where a Peer owns it, saying whether one does.
+    pub(super) fn tell_owning_peer(
+        &mut self,
+        session_id: SessionId,
+        event: BrokeredSubagentEvent,
+    ) -> bool {
         if self.owning_peer(session_id).is_none() {
-            return;
+            return false;
         }
         self.brokered_event_logs
             .entry(session_id)
             .or_insert_with(BrokeredEventLog::new)
             .tell(event);
+        true
     }
 
     /// Lets go of the streams of each of `deleted`, now its Session is gone.
