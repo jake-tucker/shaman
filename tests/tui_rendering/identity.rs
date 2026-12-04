@@ -204,6 +204,25 @@ fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
     );
 }
 
+#[test]
+fn serving_blocked_at_startup_by_a_software_key_lost_for_good_says_it_is_lost() {
+    let mut application = Application::default();
+    let mut blocked = standing(IdentityBacking::None);
+    let mut lost = problem(IdentityProblemDisposition::ConfirmedPermanentLoss);
+    lost.hardware_backend = None;
+    blocked.startup_serving_blocked = Some(lost);
+    hear(&mut application, blocked);
+    let frame = shown(&application);
+    assert!(
+        frame.contains(
+            "! Serving could not start because this server's identity key is lost — open /serve \
+             to resolve."
+        ),
+        "{frame}"
+    );
+    assert!(!frame.contains("hardware identity"), "{frame}");
+}
+
 /// A shipped Server whose `SHAMAN_IDENTITY_STORE` chooses software tells
 /// its key as one hardware could not keep instead, whatever the hardware
 /// says, since replacing it would keep another in software: nothing points

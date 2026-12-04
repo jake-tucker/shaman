@@ -249,7 +249,7 @@ impl ApplicationNotice {
     pub(super) fn receive_identity_notices(&mut self, active: &[ModelNotice]) {
         let identity_notices = active
             .iter()
-            .filter_map(|notice| Some((notice, notice.kind.identity_words()?)))
+            .filter_map(|notice| Some((notice, notice.identity.identity_words()?)))
             .collect::<Vec<_>>();
         if let Some(notice) = self.showing.as_mut() {
             notice.parts.retain(|part| {

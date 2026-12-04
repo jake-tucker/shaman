@@ -297,13 +297,22 @@ impl IdentityAdmin {
     }
 
     /// Notes that Serving, asked for as the Server started, could not start
-    /// as `failed` says: where that was for want of the key, its Clients are
-    /// told why until Serving starts or the identity is started again.
+    /// as `failed` says: where that was for want of hardware, or of a key
+    /// lost for good, its Clients are told why until Serving starts or the
+    /// identity is started again. A software-kept key that can be put right
+    /// — a locked keychain, a key file gone — is left to the Log.
     pub(crate) fn note_startup_failure(&self, failed: &anyhow::Error) {
-        let Some(unavailable) = IdentityKeyUnavailable::within(failed) else {
+        let Some(problem) = IdentityKeyUnavailable::within(failed)
+            .map(IdentityKeyUnavailable::problem)
+            .filter(|problem| {
+                problem.hardware_backend.is_some()
+                    || problem.disposition
+                        == protocol::IdentityProblemDisposition::ConfirmedPermanentLoss
+            })
+        else {
             return;
         };
-        *self.0.startup_blocked() = Some(unavailable.problem());
+        *self.0.startup_blocked() = Some(problem);
         self.refresh();
     }
 
@@ -1306,6 +1315,53 @@ mod tests {
         assert!(
             matches!(status.backing, protocol::IdentityBacking::Software { .. }),
             "the key kept in software already stays"
+        );
+    }
+
+    /// Serving asked for as the Server starts is told as blocked only for
+    /// want of hardware, or of a key lost for good: a software-kept key that
+    /// can be put right — its file gone, say — is no such thing, and is
+    /// left to the Log; one that is not this Server's key at all is lost
+    /// for good, and told.
+    #[tokio::test]
+    async fn only_want_of_hardware_or_a_key_lost_for_good_is_told_as_blocked_serving() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        fs::remove_file(fixture.path().join("server-identity.pk8")).unwrap();
+        fixture.serve();
+        let admin = fixture.admin(true, true);
+        let failed = admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap_err();
+        assert!(IdentityKeyUnavailable::within(&failed).is_some());
+        admin.note_startup_failure(&failed);
+        assert_eq!(admin.standing().borrow().startup_serving_blocked, None);
+
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let another = Fixture::new();
+        another.key_in_file().await;
+        fs::copy(
+            another.path().join("server-identity.pk8"),
+            fixture.path().join("server-identity.pk8"),
+        )
+        .unwrap();
+        fixture.serve();
+        let admin = fixture.admin(true, true);
+        let failed = admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap_err();
+        admin.note_startup_failure(&failed);
+        let blocked = admin.standing().borrow().startup_serving_blocked.clone();
+        assert_eq!(
+            blocked.map(|problem| (problem.disposition, problem.hardware_backend)),
+            Some((IdentityProblemDisposition::ConfirmedPermanentLoss, None))
         );
     }
 

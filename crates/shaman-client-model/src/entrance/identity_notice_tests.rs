@@ -149,6 +149,30 @@ fn serving_blocked_at_startup_warns_until_it_clears() {
 }
 
 #[test]
+fn serving_blocked_at_startup_by_a_software_key_lost_for_good_says_it_is_lost() {
+    let mut model = model();
+    let mut blocked = standing(IdentityBacking::None);
+    let mut lost = problem(
+        IdentityProblemDisposition::ConfirmedPermanentLoss,
+        "the key kept in the file is not this server's identity key",
+    );
+    lost.hardware_backend = None;
+    blocked.startup_serving_blocked = Some(lost);
+    hear(&mut model, blocked);
+    let notice = model.notices().showing().expect("a notice of serving");
+    assert_eq!(notice.kind, NoticeKind::IdentityStartupBlocked);
+    assert_eq!(
+        notice.text,
+        "Serving could not start because this server's identity key is lost — run `shaman` and \
+         open /serve to resolve."
+    );
+    assert!(
+        !notice.text.contains("hardware"),
+        "nothing of it is hardware"
+    );
+}
+
+#[test]
 fn a_key_refused_for_good_while_running_is_an_error_until_the_identity_is_replaced() {
     let mut model = model();
     let mut refused = standing(IdentityBacking::Hardware {

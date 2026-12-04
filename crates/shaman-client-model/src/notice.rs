@@ -28,6 +28,12 @@ pub const NOT_ONBOARDED: &str = "Finish setting up Shaman in a terminal: run `sh
 pub const IDENTITY_STARTUP_BLOCKED: &str =
     "Serving could not start because hardware identity is unavailable";
 
+/// What the Notice of Serving that could not start, as the Server started,
+/// for an identity key software keeps that is lost for good says, before
+/// where to act on it.
+pub const IDENTITY_STARTUP_KEY_LOST: &str =
+    "Serving could not start because this server's identity key is lost";
+
 /// What the Notice of an identity key the hardware refused for good while the
 /// Server ran says, before where to act on it.
 pub const IDENTITY_RUNTIME_FAILED: &str = "This server's hardware identity key can no longer sign";
@@ -76,28 +82,6 @@ pub enum NoticeKind {
     IdentitySoftwareKeyHardwareAvailable,
 }
 
-impl NoticeKind {
-    /// What a Notice of this kind says and what its reader does about it at
-    /// `/serve`, where it is one of the Server's identity key: each points
-    /// there, where its reader acts on fallback, replacement or recovery.
-    pub fn identity_words(&self) -> Option<IdentityNoticeWords> {
-        let (summary, act) = match self {
-            Self::IdentityStartupBlocked => (IDENTITY_STARTUP_BLOCKED, "resolve"),
-            Self::IdentityRuntimeFailed => (IDENTITY_RUNTIME_FAILED, "recover"),
-            Self::IdentitySoftwareKeyHardwareAvailable => {
-                (IDENTITY_SOFTWARE_KEY, "move to hardware")
-            }
-            Self::ServerRestarted
-            | Self::SettingsDiagnostics
-            | Self::DocumentDiffers
-            | Self::NewerRemote(_)
-            | Self::AttachmentsDemoted
-            | Self::RemoteEnded => return None,
-        };
-        Some(IdentityNoticeWords { summary, act })
-    }
-}
-
 /// What an identity Notice says, and what its reader does about it at
 /// `/serve`, apart, for each Client to point there in its own way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,8 +108,12 @@ pub enum NoticeIdentity {
     /// One return to this machine's Landing from an ended or incompatible
     /// Remote, numbered monotonically.
     RemoteEnded(u64),
-    /// Serving could not start for want of the identity key, for this cause.
+    /// Serving could not start for want of hardware to keep the identity
+    /// key, or of a hardware-backed key lost for good, for this cause.
     IdentityStartupBlocked(String),
+    /// Serving could not start for want of an identity key software keeps,
+    /// lost for good, for this cause.
+    IdentityStartupKeyLost(String),
     /// The hardware refused the identity key for good, for this cause.
     IdentityRuntimeFailed(String),
     /// The software-backed identity key of this fingerprint could be kept by
@@ -134,6 +122,28 @@ pub enum NoticeIdentity {
 }
 
 impl NoticeIdentity {
+    /// What a Notice of this condition says and what its reader does about
+    /// it at `/serve`, where it is one of the Server's identity key: each
+    /// points there, where its reader acts on fallback, replacement or
+    /// recovery.
+    pub fn identity_words(&self) -> Option<IdentityNoticeWords> {
+        let (summary, act) = match self {
+            Self::IdentityStartupBlocked(_) => (IDENTITY_STARTUP_BLOCKED, "resolve"),
+            Self::IdentityStartupKeyLost(_) => (IDENTITY_STARTUP_KEY_LOST, "resolve"),
+            Self::IdentityRuntimeFailed(_) => (IDENTITY_RUNTIME_FAILED, "recover"),
+            Self::IdentitySoftwareKeyHardwareAvailable(_) => {
+                (IDENTITY_SOFTWARE_KEY, "move to hardware")
+            }
+            Self::ServerRestarted(_)
+            | Self::StartupDiagnostics(_)
+            | Self::DocumentDiffers(_)
+            | Self::NewerRemote(_)
+            | Self::AttachmentsDemoted(_)
+            | Self::RemoteEnded(_) => return None,
+        };
+        Some(IdentityNoticeWords { summary, act })
+    }
+
     /// What this machine's own Server is asked to keep of this condition's
     /// dismissal, where it keeps any: only the Notice of a software-backed
     /// key hardware could keep stays dismissed for that key's fingerprint
@@ -320,8 +330,15 @@ impl ModelNotices {
             .as_ref()
             .filter(|_| release)
             .map(|problem| {
+                let cause = problem.cause.clone();
                 (
-                    NoticeIdentity::IdentityStartupBlocked(problem.cause.clone()),
+                    // A key software keeps is told as blocking Serving only
+                    // where it is lost for good.
+                    if problem.hardware_backend.is_some() {
+                        NoticeIdentity::IdentityStartupBlocked(cause)
+                    } else {
+                        NoticeIdentity::IdentityStartupKeyLost(cause)
+                    },
                     NoticeSeverity::Warning,
                 )
             });
@@ -356,7 +373,10 @@ impl ModelNotices {
     /// withdraws any of that kind where nothing is. The desktop app shows
     /// it as said here, pointing at `/serve` in `shaman`.
     fn stand(&mut self, kind: NoticeKind, raised: Option<(NoticeIdentity, NoticeSeverity)>) {
-        let (Some((identity, severity)), Some(words)) = (raised, kind.identity_words()) else {
+        let Some((identity, severity, words)) = raised.and_then(|(identity, severity)| {
+            let words = identity.identity_words()?;
+            Some((identity, severity, words))
+        }) else {
             self.withdraw_kind(&kind);
             return;
         };
