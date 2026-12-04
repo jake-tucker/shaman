@@ -104,9 +104,9 @@ impl IdentityMaterial {
         let certificate = signer
             .self_signed(
                 CertificateParams::new(vec![SERVING_IDENTITY_NAME.to_owned()])
-                    .context("describe Server identity certificate")?,
+                    .context("describe server identity certificate")?,
             )
-            .context("mint Server identity certificate")?;
+            .context("mint server identity certificate")?;
         Ok(Self {
             signer,
             certificate,

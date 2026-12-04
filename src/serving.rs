@@ -1081,7 +1081,7 @@ impl ServingController {
         let Some(relays) = self.relays.get() else {
             return Err(PairingFailure::new(
                 SessionErrorCode::PairingConnectionFailed,
-                "this Server reaches no Relay",
+                "this server reaches no relay",
             ));
         };
         let own_key = self.identity.public_key().await.map_err(identity_failure)?;
@@ -2173,7 +2173,7 @@ async fn forward_peer_api(
     let Some(local_api) = &state.controller.local_api else {
         return failure_response(PairingFailure::new(
             SessionErrorCode::PairingConnectionFailed,
-            "this Server Serves no Peer",
+            "this server serves no peer",
         ));
     };
     let mut vouched = local_forward_headers(&local_api.token);

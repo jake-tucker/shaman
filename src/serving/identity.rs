@@ -325,7 +325,7 @@ impl IdentityKey {
         if let Some(material) = self.0.read_held().material.clone() {
             return Ok(material);
         }
-        self.off_workers("get Server identity key", |kept| kept.get())
+        self.off_workers("get server identity key", |kept| kept.get())
             .await?
     }
 
@@ -469,7 +469,7 @@ impl IdentityKey {
     /// cannot be made or will not sign, nothing is left of it, and the key
     /// it would replace stands. Done off the async workers.
     pub(crate) async fn make_replacement(&self) -> Result<Replacement> {
-        self.off_workers("make a replacement Server identity key", |kept| {
+        self.off_workers("make a replacement server identity key", |kept| {
             kept.make_replacement()
         })
         .await?
@@ -479,12 +479,12 @@ impl IdentityKey {
     /// replacement given up on is. Done off the async workers.
     pub(crate) async fn discard(&self, replacement: Replacement) {
         let discarded = self
-            .off_workers("discard a replacement Server identity key", |kept| {
+            .off_workers("discard a replacement server identity key", |kept| {
                 kept.discard(replacement);
             })
             .await;
         if let Err(left) = discarded {
-            tracing::warn!("a replacement Server identity key may be left: {left:#}");
+            tracing::warn!("a replacement server identity key may be left: {left:#}");
         }
     }
 
@@ -498,7 +498,7 @@ impl IdentityKey {
     /// would replace stands, and nothing marks the replacement, which is
     /// deleted. Done off the async workers.
     pub(crate) async fn take_up(&self, replacement: Replacement) -> Result<Replaced> {
-        self.off_workers("take up a replacement Server identity key", |kept| {
+        self.off_workers("take up a replacement server identity key", |kept| {
             kept.take_up(replacement)
         })
         .await?
@@ -511,7 +511,7 @@ impl IdentityKey {
     /// held, in a new generation. A marker that cannot be read is deleted
     /// all the same. Done off the async workers.
     pub(crate) async fn let_go(&self) -> Result<Replaced> {
-        self.off_workers("let go of the Server identity key", |kept| kept.let_go())
+        self.off_workers("let go of the server identity key", |kept| kept.let_go())
             .await?
     }
 
@@ -875,7 +875,7 @@ impl KeptKey {
             Ok(watched) => Some(watched),
             Err(unwatched) => {
                 tracing::warn!(
-                    "the replacement Server identity key is got afresh at its next use: \
+                    "the replacement server identity key is got afresh at its next use: \
                      {unwatched:#}"
                 );
                 None
@@ -938,7 +938,7 @@ impl KeptKey {
             });
             if let Err(unrestored) = restored {
                 tracing::warn!(
-                    "the Server identity key replaced could not be put back as it was, and is \
+                    "the server identity key replaced could not be put back as it was, and is \
                      taken up unmarked, or as the key file then holds, at the next load: \
                      {unrestored:#}"
                 );
@@ -954,7 +954,7 @@ impl KeptKey {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error)
-                .with_context(|| format!("delete Server identity marker {:?}", self.marker)),
+                .with_context(|| format!("delete server identity marker {:?}", self.marker)),
         }
     }
 
@@ -1037,7 +1037,7 @@ impl KeptKey {
         };
         if let Some(left) = left {
             tracing::warn!(
-                "a Server identity key {why} is left in {}: {left}",
+                "a server identity key {why} is left in {}: {left}",
                 marker.place()
             );
         }
@@ -1046,7 +1046,7 @@ impl KeptKey {
     /// Deletes the key file, or Logs that it is left.
     fn delete_key_file(&self) {
         if let Err(left) = self.file.delete() {
-            tracing::warn!("a Server identity key file replaced is left: {left:#}");
+            tracing::warn!("a server identity key file replaced is left: {left:#}");
         }
     }
 
@@ -1061,7 +1061,7 @@ impl KeptKey {
     /// The material of the software key `key`, once it has signed.
     fn software(&self, key: &[u8]) -> Result<IdentityMaterial> {
         let signer = IdentitySigner::new(
-            SoftwareSigner::from_pkcs8(key).context("read Server identity key")?,
+            SoftwareSigner::from_pkcs8(key).context("read server identity key")?,
         )?;
         IdentityMaterial::minted(signer)
     }
@@ -1287,7 +1287,7 @@ impl KeptKey {
         };
         match deleted {
             Ok(()) => tracing::info!(
-                "the owner-only file in the data directory the Server identity key was moved out \
+                "the owner-only file in the data directory the server identity key was moved out \
                  of is deleted"
             ),
             Err(left) => moved_file_left(&left),
@@ -1561,16 +1561,16 @@ impl KeptKey {
     /// all, and for good.
     fn keep_in_file(&self, key: &[u8]) -> Result<()> {
         (self.write_file)(&self.file.path, key)
-            .with_context(|| format!("publish Server identity {:?}", self.file.path))
+            .with_context(|| format!("publish server identity {:?}", self.file.path))
     }
 
     /// Stores `marker`, replacing what was there whole or not at all,
     /// owner-only, and for good.
     fn mark(&self, marker: &Marker) -> Result<()> {
-        let mut encoded = serde_json::to_vec(marker).context("encode Server identity marker")?;
+        let mut encoded = serde_json::to_vec(marker).context("encode server identity marker")?;
         encoded.push(b'\n');
         (self.write_file)(&self.marker, &encoded)
-            .with_context(|| format!("write Server identity marker {:?}", self.marker))
+            .with_context(|| format!("write server identity marker {:?}", self.marker))
     }
 
     /// Keeps `key` in the platform credential store as a new item, and reads
@@ -1610,7 +1610,7 @@ fn fingerprint_known(marker: &Result<Option<Marker>>, file: Option<&[u8]>) -> Op
 fn new_software_key() -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(
         KeyPair::generate()
-            .context("generate Server identity")?
+            .context("generate server identity")?
             .serialize_der(),
     ))
 }
@@ -1618,7 +1618,7 @@ fn new_software_key() -> Result<Zeroizing<Vec<u8>>> {
 /// The fingerprint of the PKCS#8 private key `key`, as a Peer's name uses
 /// it.
 fn fingerprint_of(key: &[u8]) -> Result<String> {
-    let key = KeyPair::try_from(key).context("read Server identity key")?;
+    let key = KeyPair::try_from(key).context("read server identity key")?;
     Ok(fingerprint(&key.subject_public_key_info()))
 }
 
@@ -1750,11 +1750,11 @@ impl Marker {
                 protect_current_user_file(path)?;
                 serde_json::from_slice(&marker)
                     .map(Some)
-                    .with_context(|| format!("read Server identity marker {path:?}"))
+                    .with_context(|| format!("read server identity marker {path:?}"))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => {
-                Err(error).with_context(|| format!("read Server identity marker {path:?}"))
+                Err(error).with_context(|| format!("read server identity marker {path:?}"))
             }
         }
     }
@@ -1814,7 +1814,7 @@ impl MarkingLeft {
 /// for the next load that gets the key to delete.
 fn moved_file_left(why: &anyhow::Error) {
     tracing::warn!(
-        "the owner-only file in the data directory the Server identity key was moved out of is \
+        "the owner-only file in the data directory the server identity key was moved out of is \
          left, and is deleted at its next load: {why:#}"
     );
 }
@@ -1835,7 +1835,7 @@ impl KeyFile {
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => {
-                Err(error).with_context(|| format!("read Server identity {:?}", self.path))
+                Err(error).with_context(|| format!("read server identity {:?}", self.path))
             }
         }
     }
@@ -1846,7 +1846,7 @@ impl KeyFile {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => {
-                Err(error).with_context(|| format!("delete Server identity {:?}", self.path))
+                Err(error).with_context(|| format!("delete server identity {:?}", self.path))
             }
         }
     }
@@ -2838,7 +2838,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("read Server identity"),
+            format!("{error:#}").starts_with("read server identity"),
             "{error:#}"
         );
         assert!(path.is_dir(), "nothing is written in its place");
@@ -3125,7 +3125,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("read Server identity marker"),
+            format!("{error:#}").starts_with("read server identity marker"),
             "{error:#}"
         );
         assert_eq!(fs::read(&marker_path).unwrap(), b"not a marker");
@@ -3248,7 +3248,7 @@ mod tests {
 
         let error = identity.public_key().await.unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("write Server identity marker"),
+            format!("{error:#}").starts_with("write server identity marker"),
             "{error:#}"
         );
         assert!(store.contents().is_empty(), "the key is taken out again");
@@ -3337,7 +3337,7 @@ mod tests {
                     }
                     Err(error) => {
                         assert!(
-                            format!("{error:#}").starts_with("write Server identity marker"),
+                            format!("{error:#}").starts_with("write server identity marker"),
                             "{error:#}"
                         );
                         let kept = store.contents();
@@ -4237,7 +4237,7 @@ mod tests {
                         }
                         Err(error) => {
                             assert!(
-                                format!("{error:#}").starts_with("write Server identity marker"),
+                                format!("{error:#}").starts_with("write server identity marker"),
                                 "{error:#}"
                             );
                             assert_eq!(hardware.key_count(), 1, "no key is made beside the first");
@@ -4269,7 +4269,7 @@ mod tests {
         let identity = IdentityKey::kept_in(&data_dir, hardware_first(&store, &hardware));
         let error = identity.public_key().await.unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("write Server identity marker"),
+            format!("{error:#}").starts_with("write server identity marker"),
             "{error:#}"
         );
         assert_eq!(hardware.key_count(), 0, "the key is deleted");
@@ -4326,7 +4326,7 @@ mod tests {
             disk.fail_flushing(&marker_path, 1);
             let error = identity().public_key().await.unwrap_err();
             assert!(
-                format!("{error:#}").starts_with("write Server identity marker"),
+                format!("{error:#}").starts_with("write server identity marker"),
                 "{error:#}"
             );
             assert_eq!(identity().public_key().await.unwrap(), public_key);
@@ -4512,7 +4512,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("read Server identity marker"),
+            format!("{error:#}").starts_with("read server identity marker"),
             "{error:#}"
         );
         assert_eq!(fs::read(&marker_path).unwrap(), written);

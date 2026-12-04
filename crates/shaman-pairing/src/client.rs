@@ -246,7 +246,7 @@ pub async fn open_connection(
             }
             None => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "this Server reaches no Relay",
+                "this server reaches no relay",
             )),
         },
         Way::Unknown => Err(std::io::Error::other(

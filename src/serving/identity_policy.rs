@@ -94,11 +94,11 @@ impl IdentityPolicy {
             Ok(policy) => {
                 protect_current_user_file(&path)?;
                 serde_json::from_slice(&policy)
-                    .with_context(|| format!("read Server identity policy {path:?}"))
+                    .with_context(|| format!("read server identity policy {path:?}"))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => {
-                Err(error).with_context(|| format!("read Server identity policy {path:?}"))
+                Err(error).with_context(|| format!("read server identity policy {path:?}"))
             }
         }
     }
@@ -116,10 +116,10 @@ impl IdentityPolicy {
     pub(crate) fn write(&self, data_dir: &Path) -> Result<()> {
         let path = Self::path(data_dir);
         let mut encoded =
-            serde_json::to_vec_pretty(self).context("encode Server identity policy")?;
+            serde_json::to_vec_pretty(self).context("encode server identity policy")?;
         encoded.push(b'\n');
         replace_private_file(&path, &encoded)
-            .with_context(|| format!("write Server identity policy {path:?}"))
+            .with_context(|| format!("write server identity policy {path:?}"))
     }
 }
 
@@ -210,7 +210,7 @@ mod tests {
         .unwrap();
         let error = IdentityPolicy::read(directory.path()).unwrap_err();
         assert!(
-            format!("{error:#}").starts_with("read Server identity policy"),
+            format!("{error:#}").starts_with("read server identity policy"),
             "{error:#}"
         );
     }

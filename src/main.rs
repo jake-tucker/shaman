@@ -31,19 +31,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
-    /// Starts and stops this Channel's Server, and says how it stands.
+    /// Starts and stops this channel's server, and says how it stands.
     Server {
         #[command(subcommand)]
         command: ServerCommand,
     },
-    /// Manages this Server's Relays, as `/relay` does, for a machine with no one
+    /// Manages this server's relays, as `/relay` does, for a machine with no one
     /// at its screen.
     #[command(after_help = cli::exit_status_help())]
     Relay {
         #[command(subcommand)]
         command: RelayCommand,
     },
-    /// Issues Invites to this Server, as `/serve` does, for a machine with no one
+    /// Issues invites to this server, as `/serve` does, for a machine with no one
     /// at its screen.
     #[command(after_help = cli::exit_status_help())]
     Serve {
@@ -121,18 +121,18 @@ enum ServerCommand {
         #[arg(long, hide = true)]
         health_check_timeout_ms: Option<u64>,
     },
-    /// Start this Channel's Server whenever this user logs in.
+    /// Start this channel's server whenever this user logs in.
     Install {
         #[command(flatten)]
         stand_in: ServiceManagerStandIn,
     },
-    /// Stop starting this Channel's Server at login. A Server running now is left running.
+    /// Stop starting this channel's server at login. A server running now is left running.
     Uninstall {
         #[command(flatten)]
         stand_in: ServiceManagerStandIn,
     },
-    /// Says where this Server's identity key is kept, and replaces it or starts again without it.
-    /// It asks the running Server, or works on its data directory where none runs.
+    /// Says where this server's identity key is kept, and replaces it or starts again without it.
+    /// It asks the running server, or works on its data directory where none runs.
     Identity {
         #[command(subcommand)]
         command: Option<IdentityCommand>,
