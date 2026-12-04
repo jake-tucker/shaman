@@ -68,8 +68,8 @@ Answers with JSON of the shape {\"session_id\", \"origin\", \"title\", \
 \"questionnaires\", \"approvals\", \"subagent_interventions\", \
 \"transcript\", \"before\", \"earlier\"}: \"origin\" is left out for a \
 Session on this server; \"parent\" is the Session a Subagent's Session works \
-beneath, or null; \"remote_parent\", given only for a Subagent a Session on \
-another server spawned, whose \"parent\" is null, says which Session that is \
+beneath, or null; \"remote_parent\", given only for a subagent a session on \
+another server spawned, whose \"parent\" is null, says which session that is \
 and where it lives as you reach it; \"status\" is \"active\" while the \
 Session works or owes a Turn to a Prompt, and \"idle\" otherwise; \"standing\" \
 is as list_sessions gives it; \"questionnaires\" lists each Questionnaire \

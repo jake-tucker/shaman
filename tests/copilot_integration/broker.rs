@@ -339,7 +339,7 @@ async fn a_sidekicks_session_is_handed_its_own_tools_and_note_and_another_sessio
         "a Sidekick is told it is one, and of its own Tools as Copilot names them: {sidekick_note:?}"
     );
     assert!(
-        sidekick_note.contains("You cannot delete a Session"),
+        sidekick_note.contains("You cannot delete a session"),
         "and of what it may not do: {sidekick_note:?}"
     );
     assert!(tools.contains(&"list_sessions".to_owned()), "{tools:?}");

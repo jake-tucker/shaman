@@ -66,8 +66,8 @@ Shaman's Broker offers Tools for working across every Provider Shaman hosts, \
 beside the Tools your own Provider gives you. Call list_providers to learn \
 which Providers, Models and Model Options may be chosen, and spawn_subagent to \
 delegate a piece of work to a Subagent on any of them. \
-Each Tool's description says where it reaches: which Workspaces and machines \
-a Subagent may work in, and how a message reaches one at work. \
+Each tool's description says where it reaches: which workspaces and machines \
+a subagent may work in, and how a message reaches one at work. \
 Call read_subagent with the session_id spawn_subagent answered with to learn \
 how that Subagent is doing and read what it last wrote, send_to_subagent to \
 send it more work, and stop_subagent to stop one whose work you no longer need. \
@@ -76,9 +76,9 @@ if your turn has ended, and reports again each further stretch of that work its 
 watches or its own subagents wake it into, until nothing of it still runs, so \
 once you have nothing left to do but wait on one, end your turn. Call \
 wait_subagents only when you must have a subagent's result before your turn ends. \
-Call list_workspaces to learn where the user's other work lives: the Workspaces \
+Call list_workspaces to learn where the user's other work lives: the workspaces \
 they work in, each with what it is for. Call move_session to change where a \
-Session works; its description says which Sessions and directories you reach.";
+session works; its description says which sessions and directories you reach.";
 
 type Transport = StreamableHttpService<BrokerServer, NeverSessionManager>;
 

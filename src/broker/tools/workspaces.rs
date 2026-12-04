@@ -100,16 +100,16 @@ macro_rules! list_workspaces_description {
              path. ",
             $takes,
             " Answers with JSON of the shape {\"workspaces\": [row, ...]}. Each \
-             row has \"workspace_id\", the Workspace's identity; ",
+             row has \"workspace_id\", the workspace's identity; ",
             $row_origin,
             "\"name\", the name the user knows it by; \"path\", the path it is \
              presented by",
             $path_used,
             "; \"description\", what it is for, as {\"text\": \"...\", \"set\": \
-             true} where the user or a Sidekick set it, \"set\": false where Shaman \
+             true} where the user or a sidekick set it, \"set\": false where Shaman \
              derived it, or null where it has none; \"icon\", the name of its Icon \
              in Shaman's Icon Catalog, or null; \"sidekick\": true, only for a \
-             server's own Sidekick Workspace, where no Subagent may be sent to work; \
+             server's own sidekick workspace, where no subagent may be sent to work; \
              and, only where Shaman cannot read its \
              directory now, \"unavailable\", saying why in plain words — its \
              directory gone, or it or the directory holding it unreadable, as on a \
@@ -143,19 +143,19 @@ pub(super) const LIST_WORKSPACES_DESCRIPTION: &str = list_workspaces_description
 /// gives, and nothing of the Tools it is not offered.
 pub(super) const LIST_ANY_WORKSPACES_DESCRIPTION: &str = list_workspaces_description!(
     purpose: "know where the user's other work lives, here or on their other machines, and \
-        may read it where your own tools reach or send a Subagent to work there",
-    takes: "Takes one optional argument, \"origin\": the name of a Remote, as \
-        list_remotes gives it, to list the Workspaces that Remote knows instead, or \
-        \"everywhere\" to list this server's and then each Remote's in turn.",
-    row_origin: "\"origin\", the name of the Remote that knows it, left out for one \
+        may read it where your own tools reach or send a subagent to work there",
+    takes: "Takes one optional argument, \"origin\": the name of a remote, as \
+        list_remotes gives it, to list the workspaces that remote knows instead, or \
+        \"everywhere\" to list this server's and then each remote's in turn.",
+    row_origin: "\"origin\", the name of the remote that knows it, left out for one \
         on this server; ",
     path_used: ", which spawn_subagent takes as its \"directory\" beside the same \
         \"origin\"",
-    then: "Shaman's own Workspace, the Sidekick Workspace, is among them. A listing \
+    then: "Shaman's own workspace, the sidekick workspace, is among them. A listing \
         \"everywhere\" lists only what each server answered with now: one with a \
-        Remote that did not answer also has \"unanswered\", a list naming each such \
-        Remote as \"origin\" with a \"reason\" saying why, and none of its \
-        Workspaces. An \"origin\" naming a Remote this server is not paired with, \
+        remote that did not answer also has \"unanswered\", a list naming each such \
+        remote as \"origin\" with a \"reason\" saying why, and none of its \
+        workspaces. An \"origin\" naming a remote this server is not paired with, \
         or one that does not answer, is refused saying so.",
 );
 

@@ -254,7 +254,7 @@ async fn a_sidekicks_launch_is_handed_its_own_tools_and_note_and_another_session
         "a Sidekick is told it is one, and of its own Tools: {note:?}"
     );
     assert!(
-        note.contains("You cannot delete a Session"),
+        note.contains("You cannot delete a session"),
         "and of what it may not do: {note:?}"
     );
     let config = claude.mcp_config_of(&launch);

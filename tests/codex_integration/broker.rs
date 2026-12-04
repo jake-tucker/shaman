@@ -515,7 +515,7 @@ async fn a_sidekicks_thread_is_handed_its_own_tools_and_note_and_another_session
         "a Sidekick is told it is one, and of its own Tools as Codex names them: {note:?}"
     );
     assert!(
-        note.contains("You cannot delete a Session"),
+        note.contains("You cannot delete a session"),
         "and of what it may not do: {note:?}"
     );
     assert!(tools.contains(&"list_sessions".to_owned()), "{tools:?}");

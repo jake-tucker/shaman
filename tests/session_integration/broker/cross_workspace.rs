@@ -234,7 +234,7 @@ async fn a_worktree_named_beside_a_directory_is_one_of_that_directorys_repositor
         .refusal("spawn_subagent", in_directory(&bare))
         .await;
     assert!(
-        refused.contains("bare Repository") && refused.ends_with("Nothing was spawned."),
+        refused.contains("bare repository") && refused.ends_with("Nothing was spawned."),
         "{refused}"
     );
     let answer = spawning
@@ -302,7 +302,7 @@ async fn no_directory_a_subagent_cannot_work_in_is_taken() {
             .refusal("spawn_subagent", in_directory(&directory))
             .await;
         assert!(
-            refused.contains("lies within the Sidekick Workspace")
+            refused.contains("lies within the sidekick workspace")
                 && refused.ends_with("Nothing was spawned."),
             "{} is refused: {refused}",
             directory.display()
@@ -341,7 +341,7 @@ async fn a_sidekick_names_a_worktree_of_a_repository_through_its_directory() {
     let refused = sidekick.refusal("spawn_subagent", in_worktree(NAME)).await;
     assert!(
         refused.contains(
-            "give `directory`, a directory of the Repository the Worktree is to be \
+            "give `directory`, a directory of the repository the worktree is to be \
              made in, beside `worktree`"
         ),
         "{refused}"

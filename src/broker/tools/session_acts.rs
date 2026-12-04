@@ -76,10 +76,10 @@ this Shaman server. Answers with JSON of the shape {\"session_id\": \"...\", \
 {\"session_id\": \"...\", \"origin\": \"...\", \"outcome\": \
 \"withdrew_prompt\", \"prompt\": \"...\"} when it withdrew a Prompt, giving \
 that Prompt's text, the Session named as its row does, \"origin\" left out \
-for one on this server. A Session with nothing running is \
-refused saying so, as is any Session of the Sidekick Workspace, your own \
-included, but for a Subagent standing beneath your own Session, which you \
-may interrupt wherever it works, and a Remote that does not answer.",
+for one on this server. A session with nothing running is \
+refused saying so, as is any session of the sidekick workspace, your own \
+included, but for a subagent standing beneath your own session, which you \
+may interrupt wherever it works, and a remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -91,10 +91,10 @@ it is listed as settled until work reaches it again or it is unsettled. Takes \
 Remote it lives on as its row gives it, left out for one on this Shaman server. \
 Answers with JSON of the shape {\"session_id\": \"...\", \"origin\": \"...\", \
 \"settled\": true}, the Session named as its row does, \"origin\" left out \
-for one on this server; a Session already settled stays so. A Subagent's \
-Session is never settled, standing with the Session it works beneath, so it \
-is refused, as is any Session of the Sidekick Workspace, your own included, \
-and a Remote that does not answer.",
+for one on this server; a Session already settled stays so. A subagent's \
+session is never settled, standing with the session it works beneath, so it \
+is refused, as is any session of the sidekick workspace, your own included, \
+and a remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -105,9 +105,9 @@ Bring a settled Session back among the active ones, as the user does. Takes \
 Remote it lives on as its row gives it, left out for one on this Shaman server. \
 Answers with JSON of the shape {\"session_id\": \"...\", \"origin\": \"...\", \
 \"settled\": false}, the Session named as its row does, \"origin\" left out \
-for one on this server; a Session already active stays so. A Subagent's \
-Session is never settled, so it is refused, as is any Session of the Sidekick \
-Workspace, your own included, and a Remote that does not answer.",
+for one on this server; a Session already active stays so. A subagent's \
+session is never settled, so it is refused, as is any session of the sidekick \
+workspace, your own included, and a remote that does not answer.",
     origin_of_a_session_read_named!()
 );
 
@@ -132,13 +132,13 @@ Questionnaire it answered and how many Answers it gave, never what they said. \
 Answers with JSON of the shape {\"session_id\": \
 \"...\", \"origin\": \"...\", \"questionnaire_id\": \"...\", \"answered\": \
 true} once the Session's Agent has the Answer, the Session named as its row \
-does, \"origin\" left out for one on this server. A Questionnaire already answered or no longer \
-waiting, an Answer for each Question missing, or a choice a Question does not \
-offer is refused saying why, as is any Session of the Sidekick Workspace, \
-your own included, but for a Subagent standing beneath your own Session, \
-which you may answer for wherever it works, and a Remote that does not \
-answer. An Answer you give a Subagent beneath your own Session brings no \
-Sidekick Report: its Subagent Reports tell you of the work it goes on with. \
+does, \"origin\" left out for one on this server. A questionnaire already answered or no longer \
+waiting, an answer for each question missing, or a choice a question does not \
+offer is refused saying why, as is any session of the sidekick workspace, \
+your own included, but for a subagent standing beneath your own session, \
+which you may answer for wherever it works, and a remote that does not \
+answer. An answer you give a subagent beneath your own session brings no \
+sidekick report: its subagent reports tell you of the work it goes on with. \
 An Approval is no Questionnaire: only the user decides one.",
     origin_of_a_session_read_named!()
 );
@@ -784,8 +784,12 @@ mod tests {
             assert!(
                 description.contains("\"session_id\"")
                     && description.contains("\"origin\"")
-                    && description.contains("Sidekick Workspace, your own included")
-                    && description.contains("Remote that does not answer"),
+                    && description
+                        .to_lowercase()
+                        .contains("sidekick workspace, your own included")
+                    && description
+                        .to_lowercase()
+                        .contains("remote that does not answer"),
                 "each description says what it takes and what it refuses: {description}"
             );
             assert!(

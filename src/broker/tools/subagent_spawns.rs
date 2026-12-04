@@ -39,73 +39,73 @@ pub(super) fn spawn_subagent_description(profile: BrokerProfile) -> String {
     let directories = profile.reaches_directories();
     let remotes = BrokerTool::SpawnSubagent.takes_origin_from(profile);
     let directory = if directories {
-        " Optionally \"directory\", the directory the Subagent is to work in instead of \
+        " Optionally \"directory\", the directory the subagent is to work in instead of \
          where you work: an absolute path, or one beginning with ~ for the home of the \
-         machine it is on, such as a Workspace's \"path\" as list_workspaces gives it. A \
+         machine it is on, such as a workspace's \"path\" as list_workspaces gives it. A \
          relative path is refused, as is a directory that cannot be read, one within a \
-         Sidekick Workspace, and a bare Repository's root unless \"worktree\" is given."
+         sidekick workspace, and a bare repository's root unless \"worktree\" is given."
     } else {
         ""
     };
     let origin = if remotes {
-        " Optionally \"origin\", the name of a Remote as list_remotes gives it, to spawn the \
-         Subagent on that machine instead, on a Provider and Model list_providers with the \
+        " Optionally \"origin\", the name of a remote as list_remotes gives it, to spawn the \
+         subagent on that machine instead, on a provider and model list_providers with the \
          same \"origin\" offers; \"directory\" must be given beside it, written as that \
-         machine writes paths, and \"everywhere\" is refused, since a Subagent works on one \
-         server. A Remote this server is not paired with, or one that does not answer, is \
+         machine writes paths, and \"everywhere\" is refused, since a subagent works on one \
+         server. A remote this server is not paired with, or one that does not answer, is \
          refused saying so."
     } else {
         ""
     };
     let (repository, head) = if directories {
         (
-            "the Repository the Subagent works in — yours, or the one \"directory\" lies in —",
+            "the repository the subagent works in — yours, or the one \"directory\" lies in —",
             "the commit that directory, or your HEAD where none is given, stands at",
         )
     } else {
-        ("your Repository", "the commit your HEAD stands at")
+        ("your repository", "the commit your HEAD stands at")
     };
     let answer_directory = if remotes {
-        "{\"session_id\": \"...\", \"directory\": \"...\"}: the id of the Subagent's own \
-         Session and the directory it works in, beside \"origin\", the Remote it works on, \
+        "{\"session_id\": \"...\", \"directory\": \"...\"}: the id of the subagent's own \
+         session and the directory it works in, beside \"origin\", the remote it works on, \
          where it works on one,"
     } else {
-        "{\"session_id\": \"...\", \"directory\": \"...\"}: the id of the Subagent's own \
-         Session and the directory it works in,"
+        "{\"session_id\": \"...\", \"directory\": \"...\"}: the id of the subagent's own \
+         session and the directory it works in,"
     };
     let outside = if directories {
-        "where the Subagent would work outside a Repository"
+        "where the subagent would work outside a repository"
     } else {
-        "where you work outside a Repository"
+        "where you work outside a repository"
     };
     format!(
-        "Spawn a Subagent on any Provider Shaman hosts, your own or another, to do a piece of \
-         work for you; it answers at once while the Subagent works on its own. Call \
-         list_providers first to learn which Providers, Models and Model Options may be chosen. \
+        "Spawn a subagent on any provider Shaman hosts, your own or another, to do a piece of \
+         work for you; it answers at once while the subagent works on its own. Call \
+         list_providers first to learn which providers, models and model options may be chosen. \
          Takes \"provider\" and \"model\", ids as list_providers gives them; \"options\", an \
-         object from Model Option id to a choice id for a \"select\" option or true or false \
-         for a \"toggle\" option, where any option left out takes the Model's default; \
-         \"name\", a short name for the Subagent, such as the kind of work it does; \
-         \"description\", a few words on what it is asked to do, which titles its Session; and \
+         object from model option id to a choice id for a \"select\" option or true or false \
+         for a \"toggle\" option, where any option left out takes the model's default; \
+         \"name\", a short name for the subagent, such as the kind of work it does; \
+         \"description\", a few words on what it is asked to do, which titles its session; and \
          \"prompt\", everything it needs to do the work, since it sees none of your \
-         conversation.{directory}{origin} Optionally \"worktree\", the name of a Worktree of \
-         {repository} for the Subagent to work in, at its root. Given, Shaman makes it now on a \
-         new branch from {head}, without uncommitted changes, unless a Worktree of that name \
-         stands already, which the Subagent then shares as it stands, uncommitted changes and \
+         conversation.{directory}{origin} Optionally \"worktree\", the name of a worktree of \
+         {repository} for the subagent to work in, at its root. Given, Shaman makes it now on a \
+         new branch from {head}, without uncommitted changes, unless a worktree of that name \
+         stands already, which the subagent then shares as it stands, uncommitted changes and \
          all, or its branch survives without one, which Shaman checks out there again. A name \
          is lowercase words joined by hyphens, at most five words and 32 characters; another is \
-         refused, naming the shape it would take. Left out, the Subagent works in the same \
+         refused, naming the shape it would take. Left out, the subagent works in the same \
          directory and checkout as you, or in the directory given. Answers with JSON of the \
          shape {answer_directory} and, given \"worktree\", \"worktree\": {{\"name\": \"...\", \
          \"directory\": \"...\", \"branch\": \"...\", \"outcome\": \"...\"}}: \"outcome\" is \
-         \"created\", \"reused\" or \"recovered\", and \"branch\" is null where the Worktree \
-         stands at no branch. If you meant a fresh Worktree and \"outcome\" is not \
-         \"created\", the name was taken, so choose another. The Subagent stands as a row in \
-         your Transcript while it works and once it settles. A Provider that is turned off or \
-         cannot be used now, a Model it does not offer, or an option value the Model does not \
+         \"created\", \"reused\" or \"recovered\", and \"branch\" is null where the worktree \
+         stands at no branch. If you meant a fresh worktree and \"outcome\" is not \
+         \"created\", the name was taken, so choose another. The subagent stands as a row in \
+         your transcript while it works and once it settles. A provider that is turned off or \
+         cannot be used now, a model it does not offer, or an option value the model does not \
          take is refused, saying what was wrong. So is a spawn that would pass the user's \
-         limits on how deep Subagents spawned this way nest or how many work at once beneath \
-         the top-level Session; it is never queued. A \"worktree\" is refused {outside}, and \
+         limits on how deep subagents spawned this way nest or how many work at once beneath \
+         the top-level session; it is never queued. A \"worktree\" is refused {outside}, and \
          where its branch is checked out elsewhere, saying where."
     )
 }
@@ -116,38 +116,38 @@ pub(super) fn spawn_subagent_schema(profile: BrokerProfile) -> Value {
     let mut properties = json!({
         "provider": {
             "type": "string",
-            "description": "The id of the Provider to run the Subagent on, as list_providers \
+            "description": "The id of the provider to run the subagent on, as list_providers \
                 gives it.",
         },
         "model": {
             "type": "string",
-            "description": "The id of one of that Provider's Models, as list_providers gives it.",
+            "description": "The id of one of that provider's models, as list_providers gives it.",
         },
         "options": {
             "type": "object",
-            "description": "Model Option id to value: a choice id for a select option, true or \
-                false for a toggle. Options left out take the Model's defaults.",
+            "description": "Model option id to value: a choice id for a select option, true or \
+                false for a toggle. Options left out take the model's defaults.",
             "additionalProperties": { "type": ["string", "boolean"] },
         },
         "name": {
             "type": "string",
-            "description": "A short name for the Subagent, such as the kind of work it does.",
+            "description": "A short name for the subagent, such as the kind of work it does.",
         },
         "description": {
             "type": "string",
-            "description": "A few words on what the Subagent is asked to do.",
+            "description": "A few words on what the subagent is asked to do.",
         },
         "prompt": {
             "type": "string",
-            "description": "Everything the Subagent needs to do the work; it sees none of your \
+            "description": "Everything the subagent needs to do the work; it sees none of your \
                 conversation.",
         },
         "worktree": {
             "type": "string",
-            "description": "Optionally, the name of a Worktree of the Repository the Subagent \
+            "description": "Optionally, the name of a worktree of the repository the subagent \
                 works in for it to work in, at its root: lowercase words joined by hyphens, at \
                 most five words and 32 characters. Shaman makes it, or reuses or recovers the \
-                one of that name. Left out, the Subagent works where you do, or in the \
+                one of that name. Left out, the subagent works where you do, or in the \
                 directory given.",
         },
     });
@@ -159,10 +159,10 @@ pub(super) fn spawn_subagent_schema(profile: BrokerProfile) -> Value {
             "directory".to_owned(),
             json!({
                 "type": "string",
-                "description": "Optionally, the directory for the Subagent to work in instead \
+                "description": "Optionally, the directory for the subagent to work in instead \
                     of where you work: an absolute path, or one beginning with ~, such as a \
-                    Workspace's path as list_workspaces gives it. Never a relative path, nor \
-                    within a Sidekick Workspace.",
+                    workspace's path as list_workspaces gives it. Never a relative path, nor \
+                    within a sidekick workspace.",
             }),
         );
     }
@@ -170,7 +170,7 @@ pub(super) fn spawn_subagent_schema(profile: BrokerProfile) -> Value {
         listed.insert(
             "origin".to_owned(),
             origins::remote_property(
-                "to spawn the Subagent on, with \"directory\" written as that machine writes \
+                "to spawn the subagent on, with \"directory\" written as that machine writes \
                  paths",
             ),
         );
@@ -281,7 +281,7 @@ impl BrokerTools {
             .map_err(|refusal| origins::origin_refusal(refusal, "Nothing was spawned."))?;
         requested_selection(&catalog, &spawn.provider, &spawn.model, &spawn.options)?;
         Err(ToolRefusal::new(format!(
-            "This Shaman server cannot yet spawn a Subagent on the Remote `{origin}`, so nothing \
+            "This Shaman server cannot yet spawn a subagent on the remote `{origin}`, so nothing \
              was spawned; spawn it on this server instead, leaving `origin` out."
         )))
     }
@@ -330,7 +330,7 @@ fn kept_worktree_refusal(refusal: BrokeredSpawnRefusal, worktree: &SpawnedWorktr
     match worktree.outcome {
         WorktreeOutcome::Reused => refused,
         WorktreeOutcome::Created | WorktreeOutcome::Recovered => ToolRefusal::new(format!(
-            "{refused} The Worktree `{}` stands at {} all the same, and a spawn naming it again \
+            "{refused} The worktree `{}` stands at {} all the same, and a spawn naming it again \
              works there.",
             worktree.name,
             worktree.directory.display()
@@ -357,13 +357,13 @@ fn directory_refusal(refusal: SubagentDirectoryRefusal) -> ToolRefusal {
             reason.trim_end_matches('.')
         ),
         SubagentDirectoryRefusal::SidekickWorkspace { directory } => format!(
-            "{} lies within the Sidekick Workspace, where no Subagent is sent to work; choose \
+            "{} lies within the sidekick workspace, where no subagent is sent to work; choose \
              a directory outside it. Nothing was spawned.",
             directory.display()
         ),
         SubagentDirectoryRefusal::BareRepository { directory } => format!(
-            "{} is the root of a bare Repository, where nothing works but in a Worktree; give \
-             `worktree` beside it for the Subagent to work in a Worktree of that Repository. \
+            "{} is the root of a bare repository, where nothing works but in a worktree; give \
+             `worktree` beside it for the subagent to work in a worktree of that repository. \
              Nothing was spawned.",
             directory.display()
         ),
@@ -376,15 +376,15 @@ fn directory_refusal(refusal: SubagentDirectoryRefusal) -> ToolRefusal {
 fn in_the_sidekick_workspace(name: &str, offers_directory: bool) -> String {
     if offers_directory {
         format!(
-            "You work in the Sidekick Workspace, which is in no Repository, so it has no \
-             Worktree `{name}` for a Subagent to work in; give `directory`, a directory of the \
-             Repository the Worktree is to be made in, beside `worktree`, or leave `worktree` \
-             out for the Subagent to work where you do."
+            "You work in the sidekick workspace, which is in no repository, so it has no \
+             worktree `{name}` for a subagent to work in; give `directory`, a directory of the \
+             repository the worktree is to be made in, beside `worktree`, or leave `worktree` \
+             out for the subagent to work where you do."
         )
     } else {
         format!(
-            "You work in the Sidekick Workspace, which is in no Repository, so it has no \
-             Worktree `{name}` for a Subagent to work in; leave `worktree` out for the Subagent \
+            "You work in the sidekick workspace, which is in no repository, so it has no \
+             worktree `{name}` for a subagent to work in; leave `worktree` out for the subagent \
              to work where you do."
         )
     }
@@ -401,7 +401,7 @@ fn worktree_refusal(
     const NOT_SPAWNED: &str = "Nothing was spawned.";
     ToolRefusal::new(match refusal {
         SubagentWorktreeRefusal::CallerNotFound => format!(
-            "Shaman holds your Session no longer, so no Worktree `{name}` was made. {NOT_SPAWNED}"
+            "Shaman holds your session no longer, so no worktree `{name}` was made. {NOT_SPAWNED}"
         ),
         SubagentWorktreeRefusal::Sidekick | SubagentWorktreeRefusal::SidekicksSubagent => {
             format!(
@@ -410,21 +410,21 @@ fn worktree_refusal(
             )
         }
         SubagentWorktreeRefusal::OutsideRepository { directory } => format!(
-            "You work in {}, which is in no Repository, so it has no Worktree `{name}` for a \
-             Subagent to work in; leave `worktree` out for the Subagent to work where you do. \
+            "You work in {}, which is in no repository, so it has no worktree `{name}` for a \
+             subagent to work in; leave `worktree` out for the subagent to work where you do. \
              {NOT_SPAWNED}",
             directory.display()
         ),
         SubagentWorktreeRefusal::NamedOutsideRepository { directory } => format!(
-            "{} is in no Repository, so it has no Worktree `{name}` for a Subagent to work in; \
-             leave `worktree` out for the Subagent to work in that directory itself. \
+            "{} is in no repository, so it has no worktree `{name}` for a subagent to work in; \
+             leave `worktree` out for the subagent to work in that directory itself. \
              {NOT_SPAWNED}",
             directory.display()
         ),
         SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::NotAWorktree { location }) => {
             format!(
-                "Something stands at {} that is not a Worktree of your Repository, so no \
-                 Worktree `{name}` can be made there; choose another name. {NOT_SPAWNED}",
+                "Something stands at {} that is not a worktree of your repository, so no \
+                 worktree `{name}` can be made there; choose another name. {NOT_SPAWNED}",
                 location.display()
             )
         }
@@ -433,8 +433,8 @@ fn worktree_refusal(
             location,
             at,
         }) => format!(
-            "Branch `{branch}`, which the Worktree `{name}` would be recovered on at {}, is \
-             checked out in the Worktree at {}, and Git checks a branch out in only one Worktree \
+            "Branch `{branch}`, which the worktree `{name}` would be recovered on at {}, is \
+             checked out in the worktree at {}, and Git checks a branch out in only one worktree \
              at once; choose another name, or work there yourself. {NOT_SPAWNED}",
             location.display(),
             at.display()
@@ -450,27 +450,27 @@ fn worktree_refusal(
                 BranchClash::Encloses => "which it needs to stand as a directory",
             };
             format!(
-                "Git would refuse the branch `{branch}` the Worktree `{name}` takes beside the \
+                "Git would refuse the branch `{branch}` the worktree `{name}` takes beside the \
                  existing branch `{existing}`, {why}; choose another name. {NOT_SPAWNED}"
             )
         }
         SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::Reserved { location }) => format!(
-            "An unfinished Worktree preparation means to make its Worktree at {}, so the \
-             Worktree `{name}` cannot be made there; choose another name. {NOT_SPAWNED}",
+            "An unfinished worktree preparation means to make its worktree at {}, so the \
+             worktree `{name}` cannot be made there; choose another name. {NOT_SPAWNED}",
             location.display()
         ),
         SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::Unavailable(reason)) => {
-            format!("No Worktree `{name}` can be made in that Repository: {reason}. {NOT_SPAWNED}")
+            format!("No worktree `{name}` can be made in that repository: {reason}. {NOT_SPAWNED}")
         }
         SubagentWorktreeRefusal::NotMade(error) => {
-            format!("The Worktree `{name}` could not be made: {error}. {NOT_SPAWNED}")
+            format!("The worktree `{name}` could not be made: {error}. {NOT_SPAWNED}")
         }
         SubagentWorktreeRefusal::NotRecovered {
             location,
             branch,
             error,
         } => format!(
-            "The Worktree `{name}` could not be recovered at {} from branch `{branch}`: {error}. \
+            "The worktree `{name}` could not be recovered at {} from branch `{branch}`: {error}. \
              {NOT_SPAWNED}",
             location.display()
         ),
@@ -501,17 +501,17 @@ mod tests {
                 SubagentWorktreeRefusal::OutsideRepository {
                     directory: rooted("notes"),
                 },
-                vec!["which is in no Repository", "leave `worktree` out"],
+                vec!["which is in no repository", "leave `worktree` out"],
             ),
             (
                 SubagentWorktreeRefusal::Sidekick,
-                vec!["Sidekick Workspace"],
+                vec!["sidekick workspace"],
             ),
             (
                 SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::NotAWorktree {
                     location: location.clone(),
                 }),
-                vec!["not a Worktree of your Repository", "choose another name"],
+                vec!["not a worktree of your repository", "choose another name"],
             ),
             (
                 SubagentWorktreeRefusal::Named(NamedCheckoutRefusal::CheckedOutElsewhere {
@@ -521,7 +521,7 @@ mod tests {
                 }),
                 vec![
                     "Branch `feature/impl-936`",
-                    "is checked out in the Worktree at",
+                    "is checked out in the worktree at",
                     "work there yourself",
                 ],
             ),

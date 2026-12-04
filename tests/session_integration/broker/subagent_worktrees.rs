@@ -372,7 +372,7 @@ async fn a_worktree_name_is_refused_where_it_addresses_nothing_the_subagent_can_
     std::fs::create_dir_all(spawning.location("occupied")).expect("create a plain directory");
     let refused = spawning.refused_in("occupied").await;
     assert!(
-        refused.contains("that is not a Worktree of your Repository"),
+        refused.contains("that is not a worktree of your repository"),
         "{refused}"
     );
 
@@ -381,8 +381,8 @@ async fn a_worktree_name_is_refused_where_it_addresses_nothing_the_subagent_can_
     let refused = spawning.refused_in("checked-out").await;
     assert!(
         refused.contains(&format!(
-            "Branch `feature/checked-out`, which the Worktree `checked-out` would be recovered \
-             on at {}, is checked out in the Worktree at {}",
+            "Branch `feature/checked-out`, which the worktree `checked-out` would be recovered \
+             on at {}, is checked out in the worktree at {}",
             canonical(&main)
                 .join(".worktrees")
                 .join("checked-out")
@@ -452,8 +452,8 @@ async fn a_worktree_is_refused_to_an_agent_working_outside_a_repository() {
     assert_eq!(
         refused,
         format!(
-            "You work in {}, which is in no Repository, so it has no Worktree `impl-936` for a \
-             Subagent to work in; leave `worktree` out for the Subagent to work where you do. \
+            "You work in {}, which is in no repository, so it has no worktree `impl-936` for a \
+             subagent to work in; leave `worktree` out for the subagent to work where you do. \
              Nothing was spawned.",
             workspace.display()
         )
@@ -467,7 +467,7 @@ async fn a_worktree_is_refused_to_an_agent_working_outside_a_repository() {
             .await;
     let refused = sidekick.refusal("spawn_subagent", in_worktree(NAME)).await;
     assert!(
-        refused.contains("You work in the Sidekick Workspace"),
+        refused.contains("You work in the sidekick workspace"),
         "{refused}"
     );
 

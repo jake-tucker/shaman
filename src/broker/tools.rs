@@ -676,13 +676,13 @@ const LIST_PROVIDERS_DESCRIPTION: &str = list_providers_description!(
 /// `list_providers` as a caller reaching Remotes reads it: this server's
 /// Providers, or a Remote's.
 const LIST_PROVIDERS_ANYWHERE_DESCRIPTION: &str = list_providers_description!(
-    takes: "Takes one optional argument, \"origin\": the name of a Remote, as list_remotes \
-        gives it, to list the Providers that Remote hosts instead, which a Subagent \
+    takes: "Takes one optional argument, \"origin\": the name of a remote, as list_remotes \
+        gives it, to list the providers that remote hosts instead, which a subagent \
         spawn_subagent spawns there with the same \"origin\" runs on; \"everywhere\" is \
-        refused, since a Subagent runs on one server. A Remote this server is not paired \
+        refused, since a subagent runs on one server. A remote this server is not paired \
         with, or one that does not answer, is refused saying so.",
     answers: "{\"providers\": [provider, ...], \"origin\": \"...\"}, \"origin\" naming the \
-        Remote listed and left out for this server",
+        remote listed and left out for this server",
 );
 
 /// `read_subagent`'s description, `$more` saying what a caller reaching
@@ -724,8 +724,8 @@ const READ_SUBAGENT_DESCRIPTION: &str = read_subagent_description!();
 /// `read_subagent` as a caller reaching Remotes reads it: a Subagent working
 /// on one is named by its `origin` besides.
 const READ_ANY_SUBAGENT_DESCRIPTION: &str = read_subagent_description!(
-    " A subagent working on a Remote is answered with \"origin\" besides, the name \
-     of the Remote it works on; its id alone names it to every Tool here."
+    " A subagent working on a remote is answered with \"origin\" besides, the name \
+     of the remote it works on; its id alone names it to every tool here."
 );
 
 const SEND_TO_SUBAGENT_DESCRIPTION: &str = "\
@@ -811,8 +811,8 @@ const WAIT_SUBAGENTS_DESCRIPTION: &str = wait_subagents_description!();
 /// `wait_subagents` as a caller reaching Remotes reads it: a settled
 /// Subagent that worked on one is named by its `origin` besides.
 const WAIT_ANY_SUBAGENTS_DESCRIPTION: &str = wait_subagents_description!(
-    " A settled subagent that works on a Remote is answered with \"origin\" besides, \
-     the name of the Remote it works on, as read_subagent answers it."
+    " A settled subagent that works on a remote is answered with \"origin\" besides, \
+     the name of the remote it works on, as read_subagent answers it."
 );
 
 const STOP_SUBAGENT_DESCRIPTION: &str = "\
@@ -1036,7 +1036,7 @@ impl BrokerTools {
                     .remote_model_catalog(&name)
                     .await
                     .map_err(|refusal| {
-                        origins::origin_refusal(refusal, "Its Providers were not listed.")
+                        origins::origin_refusal(refusal, "Its providers were not listed.")
                     })?,
                 Some(name),
             ),
@@ -1045,7 +1045,7 @@ impl BrokerTools {
             origin,
             ..provider_listing(catalog)
         })
-        .expect("a Provider listing always serializes"))
+        .expect("a provider listing always serializes"))
     }
 
     /// Answers `read_subagent`: how the brokered Subagent the call names
@@ -1679,10 +1679,10 @@ impl SpawnArguments {
     fn read(profile: BrokerProfile, arguments: &Map<String, Value>) -> Result<Self, ToolRefusal> {
         if !profile.reaches_directories() && arguments.contains_key("directory") {
             return Err(ToolRefusal::new(
-                "spawn_subagent takes no `directory` from you: the Subagents you spawn work in \
-                 your own Workspace, as the user's broker.crossWorkspaceSubagents Setting keeps \
+                "spawn_subagent takes no `directory` from you: the subagents you spawn work in \
+                 your own workspace, as the user's broker.crossWorkspaceSubagents setting keeps \
                  them; call it again without `directory`, or name a `worktree` of your \
-                 Repository. Nothing was spawned.",
+                 repository. Nothing was spawned.",
             ));
         }
         if !BrokerTool::SpawnSubagent.takes_origin_from(profile) && arguments.contains_key("origin")
@@ -1690,12 +1690,12 @@ impl SpawnArguments {
             return Err(ToolRefusal::new(match profile.role() {
                 BrokerRole::PeersSubagent => {
                     "spawn_subagent takes no `origin` from you: you were spawned from another \
-                     machine, and the Subagents you spawn work on this one alone; call it again \
+                     machine, and the subagents you spawn work on this one alone; call it again \
                      without `origin`. Nothing was spawned."
                 }
                 BrokerRole::Agent | BrokerRole::Sidekick => {
-                    "spawn_subagent takes no `origin` from you: the Subagents you spawn work on \
-                     this machine, as the user's broker.crossWorkspaceSubagents Setting keeps \
+                    "spawn_subagent takes no `origin` from you: the subagents you spawn work on \
+                     this machine, as the user's broker.crossWorkspaceSubagents setting keeps \
                      them; call it again without `origin`. Nothing was spawned."
                 }
             }));
@@ -1715,7 +1715,7 @@ impl SpawnArguments {
             Some(Value::Object(options)) => options.clone(),
             Some(_) => {
                 return Err(ToolRefusal::new(
-                    "spawn_subagent's `options` must be an object from Model Option id to value.",
+                    "spawn_subagent's `options` must be an object from model option id to value.",
                 ));
             }
         };
@@ -1724,7 +1724,7 @@ impl SpawnArguments {
             Some(Value::String(name)) => Some(worktree_name(name)?),
             Some(_) => {
                 return Err(ToolRefusal::new(
-                    "spawn_subagent's `worktree` must be a string, the name of a Worktree.",
+                    "spawn_subagent's `worktree` must be a string, the name of a worktree.",
                 ));
             }
         };
@@ -1745,9 +1745,9 @@ impl SpawnArguments {
         if origin.is_some() && directory.is_none() {
             return Err(ToolRefusal::new(
                 "spawn_subagent needs `directory` beside `origin`: the absolute path of the \
-                 directory on that Remote for the Subagent to work in, as that machine writes \
+                 directory on that remote for the subagent to work in, as that machine writes \
                  paths, or one beginning with ~ for its user's home; list_workspaces with the \
-                 same `origin` names its Workspaces. Nothing was spawned.",
+                 same `origin` names its workspaces. Nothing was spawned.",
             ));
         }
         let read = Self {
@@ -1763,12 +1763,12 @@ impl SpawnArguments {
         };
         if read.name.trim().is_empty() {
             return Err(ToolRefusal::new(
-                "spawn_subagent's `name` is empty; give the Subagent a short name.",
+                "spawn_subagent's `name` is empty; give the subagent a short name.",
             ));
         }
         if read.prompt.trim().is_empty() {
             return Err(ToolRefusal::new(
-                "spawn_subagent's `prompt` is empty; say what the Subagent is to do.",
+                "spawn_subagent's `prompt` is empty; say what the subagent is to do.",
             ));
         }
         Ok(read)
@@ -1784,7 +1784,7 @@ fn spawn_directory(written: &str) -> Result<String, ToolRefusal> {
     if written.trim().is_empty() {
         return Err(ToolRefusal::new(
             "spawn_subagent's `directory` is empty; name a directory, or leave it out for the \
-             Subagent to work where you do.",
+             subagent to work where you do.",
         ));
     }
     if written.starts_with('~') || is_absolute_anywhere(written) {
@@ -1793,7 +1793,7 @@ fn spawn_directory(written: &str) -> Result<String, ToolRefusal> {
     Err(ToolRefusal::new(format!(
         "spawn_subagent's `directory` must be an absolute path, or one beginning with ~ for the \
          home of the machine it names, and `{written}` is relative; give the whole path, as \
-         list_workspaces gives a Workspace's. Nothing was spawned."
+         list_workspaces gives a workspace's. Nothing was spawned."
     )))
 }
 
@@ -1816,8 +1816,8 @@ fn is_absolute_anywhere(written: &str) -> bool {
 fn worktree_name(name: &str) -> Result<String, ToolRefusal> {
     if name.trim().is_empty() {
         return Err(ToolRefusal::new(
-            "spawn_subagent's `worktree` is empty; name the Worktree, or leave it out for the \
-             Subagent to work where you do.",
+            "spawn_subagent's `worktree` is empty; name the worktree, or leave it out for the \
+             subagent to work where you do.",
         ));
     }
     match crate::source_control::naming::shape_it_would_take(name) {
@@ -3385,7 +3385,7 @@ mod tests {
             assert_eq!(
                 schema["required"],
                 json!(["provider", "model", "name", "description", "prompt"]),
-                "a Worktree, a directory and an origin are the spawn's to name or leave out"
+                "a worktree, a directory and an origin are the spawn's to name or leave out"
             );
             assert!(
                 properties["worktree"]["description"]
@@ -3395,12 +3395,12 @@ mod tests {
             );
             for said in [
                 "Optionally \"worktree\"",
-                "which the Subagent then shares as it stands",
+                "which the subagent then shares as it stands",
                 "which Shaman checks out there again",
-                "Left out, the Subagent works in the same directory and checkout as you",
+                "Left out, the subagent works in the same directory and checkout as you",
                 "\"outcome\" is \"created\", \"reused\" or \"recovered\"",
-                "\"branch\" is null where the Worktree stands at no branch",
-                "If you meant a fresh Worktree and \"outcome\" is not \"created\", the name was \
+                "\"branch\" is null where the worktree stands at no branch",
+                "If you meant a fresh worktree and \"outcome\" is not \"created\", the name was \
                  taken",
                 "where its branch is checked out elsewhere, saying where",
             ] {
