@@ -163,6 +163,24 @@ fn only_manifest_yml_signs_and_only_in_its_signing_job() {
         "the `sign` job must sign with the crate's own tool, which verifies what it signs"
     );
 
+    // The environment admits a run from `main` whatever tag it was given, so the job refuses a tag off `main`'s
+    // history before it builds that tag's code, let alone runs it beside the keys.
+    let position = |needle: &str| {
+        sign.find(needle)
+            .unwrap_or_else(|| panic!("the `sign` job is missing `{needle}`"))
+    };
+    let refuse = position("git merge-base --is-ancestor \"$commit\" refs/remotes/origin/main");
+    assert!(
+        position("ref: refs/tags/${{ inputs.tag }}") < refuse
+            && position("fetch-depth: 0") < refuse,
+        "the `sign` job must check out the tag itself, with main's history to judge it by"
+    );
+    assert!(
+        refuse < position("cargo build --locked -p shaman-release-manifest")
+            && refuse < position("SHAMAN_RELEASE_SIGNING_KEY_PKCS8_B64"),
+        "the `sign` job must refuse a tag off main before building it or reading a key"
+    );
+
     for entry in std::fs::read_dir(workflows_dir()).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -212,7 +230,6 @@ fn manifest_yml_assembles_signs_attests_and_attaches_to_a_draft_alone() {
     for required in [
         "needs: [assemble, sign]",
         "actions/attest@",
-        "manifest.json",
         "manifest.json.sig",
         "release-notes.json",
         "is published, and a published release is immutable",
@@ -235,6 +252,47 @@ fn manifest_yml_assembles_signs_attests_and_attaches_to_a_draft_alone() {
         job(&manifest_yml, "sign").contains("needs: assemble"),
         "manifest.yml signs what `assemble` wrote"
     );
+}
+
+/// The repository's write token reaches only the steps that run `gh`: never a job's whole environment, where a build
+/// script or a third-party action would see it.
+#[test]
+fn manifest_yml_hands_its_write_token_to_gh_alone() {
+    let manifest_yml = workflow("manifest.yml");
+    for (name, lines) in jobs(&manifest_yml) {
+        let mut step = String::new();
+        let mut steps: Vec<String> = Vec::new();
+        let mut in_steps = false;
+        for line in lines.lines() {
+            if line == "    steps:" {
+                in_steps = true;
+                continue;
+            }
+            if !in_steps {
+                assert!(
+                    !line.contains("GH_TOKEN"),
+                    "manifest.yml's `{name}` job hands GH_TOKEN to every step: {line}"
+                );
+            } else if line.starts_with("      - ") {
+                steps.push(std::mem::take(&mut step));
+                step = format!("{line}\n");
+            } else {
+                step.push_str(line);
+                step.push('\n');
+            }
+        }
+        steps.push(step);
+        for step in steps.iter().filter(|step| step.contains("GH_TOKEN")) {
+            assert!(
+                step.contains("gh api") || step.contains("gh release"),
+                "manifest.yml's `{name}` job hands GH_TOKEN to a step that runs no gh: {step}"
+            );
+            assert!(
+                !step.contains("cargo ") && !step.contains("uses:"),
+                "manifest.yml's `{name}` job hands GH_TOKEN to a build or an action: {step}"
+            );
+        }
+    }
 }
 
 #[test]
