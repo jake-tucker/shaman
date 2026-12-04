@@ -153,6 +153,14 @@ async fn a_stretch_settling_while_the_remote_is_not_heard_is_reported_once_it_an
         .await;
     assert_eq!(waited["timed_out"], json!(true), "{waited}");
     assert_eq!(waited["unreachable"], json!([session_id]), "{waited}");
+    let read = timeout(
+        std::time::Duration::from_secs(1),
+        delegating.client.read_subagent(session_id),
+    )
+    .await
+    .expect("a Remote not answering is read as it last stood, at once");
+    assert_eq!(read["status"], json!("working"), "{read}");
+    assert_eq!(read["origin"], json!(REMOTE), "{read}");
 
     paired.serving.route_mut().set_online(true).await;
     let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);

@@ -363,12 +363,19 @@ impl SessionOperations {
             Ok(target) => target,
             Err(error) => return Some(Err(error)),
         };
+        // A Remote known not to answer is read as it last stood, without
+        // waiting on it again.
+        let unanswered = self
+            .sessions
+            .remote_subagent_reading(subagent)
+            .is_some_and(|reading| reading.unanswered);
         let path =
             crate::protocol::BROKERED_READING_PATH.replace("{session_id}", &subagent.to_string());
-        if let Ok(read) = self
-            .remotes
-            .get::<BrokeredSubagentReading>(&target.remote_name, &path)
-            .await
+        if !unanswered
+            && let Ok(read) = self
+                .remotes
+                .get::<BrokeredSubagentReading>(&target.remote_name, &path)
+                .await
         {
             self.sessions.take_up_remote_reading(subagent, read);
         }
