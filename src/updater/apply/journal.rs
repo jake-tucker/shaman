@@ -54,7 +54,7 @@ impl Journal {
         let bytes = serde_json::to_vec_pretty(&self.entry).expect("a journal serializes");
         disk.write_private(&self.path, &bytes).map_err(|error| {
             tracing::error!("could not write the apply journal: {error:#}");
-            ApplyFailure(format!("could not write the update's journal: {error}"))
+            ApplyFailure::from(format!("could not write the update's journal: {error}"))
         })
     }
 

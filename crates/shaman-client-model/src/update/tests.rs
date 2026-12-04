@@ -66,6 +66,7 @@ fn failed(user_initiated: bool) -> UpdateState {
         retry_at: None,
         release: None,
         user_initiated,
+        manual: None,
     }
 }
 
@@ -560,6 +561,7 @@ fn a_watched_apply_the_server_says_is_over_is_let_go_of() {
         retry_at: None,
         release: Some(release("0.6.0")),
         user_initiated: true,
+        manual: None,
     }));
     assert!(standing.apply().is_none());
 }
@@ -630,6 +632,7 @@ fn failed_at(phase: UpdateFailurePhase, release: Option<ReleaseSummary>) -> Upda
         retry_at: None,
         release,
         user_initiated: true,
+        manual: None,
     }
 }
 
@@ -781,4 +784,25 @@ fn only_a_release_newer_than_the_one_running_is_one_to_update_to() {
             .map(|release| release.version.as_str()),
         Some("0.6.0")
     );
+}
+
+#[test]
+fn an_apply_macos_refused_offers_its_guidance_and_the_command_to_copy() {
+    let guidance = ManualGuidance {
+        reason: ManualReason::AppManagementDenied,
+        message: "macOS blocked modifying Shaman.app from this terminal.".to_owned(),
+        suggested_command: Some("curl … | bash".to_owned()),
+        release_url: None,
+    };
+    let standing = heard(UpdateState::Failed {
+        phase: UpdateFailurePhase::Apply,
+        message: "macOS blocked modifying Shaman.app from this terminal.".to_owned(),
+        retry_at: None,
+        release: None,
+        user_initiated: true,
+        manual: Some(guidance.clone()),
+    });
+    assert_eq!(standing.manual_guidance(), Some(&guidance));
+    assert!(standing.offers().contains(&UpdateOffer::CopyCommand));
+    assert_eq!(heard(failed(true)).manual_guidance(), None);
 }

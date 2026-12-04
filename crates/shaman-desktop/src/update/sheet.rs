@@ -256,10 +256,16 @@ fn actions(window: &Window, target: Option<&str>, kit: &Kit) -> El {
         );
     }
     match state {
-        Some(UpdateState::Available {
-            manual_only: Some(guidance),
-            ..
-        }) => {
+        Some(
+            UpdateState::Available {
+                manual_only: Some(guidance),
+                ..
+            }
+            | UpdateState::Failed {
+                manual: Some(guidance),
+                ..
+            },
+        ) => {
             actions = actions.child(parts::manual_guidance(guidance, window.update.copied, kit));
         }
         Some(UpdateState::Downloading {

@@ -192,6 +192,11 @@ pub enum UpdateState {
         /// than the updater working in the background, which a Client keeps
         /// quiet about.
         user_initiated: bool,
+        /// How to install the release by hand, where what failed says this
+        /// install cannot update itself from where it was asked: macOS's App
+        /// Management refusing an update asked for from a terminal.
+        #[serde(default)]
+        manual: Option<ManualGuidance>,
     },
 }
 

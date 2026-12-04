@@ -422,6 +422,10 @@ fn status_lines(
         UpdateState::Available {
             manual_only: Some(guidance),
             ..
+        }
+        | UpdateState::Failed {
+            manual: Some(guidance),
+            ..
         } => {
             let badge = manual_reason_words(guidance.reason);
             let mut lines = vec![Line::styled(

@@ -485,6 +485,7 @@ async fn a_failed_check_or_download_fails() {
         retry_at: None,
         release: None,
         user_initiated: true,
+        manual: None,
     });
     let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
@@ -630,6 +631,48 @@ async fn the_log_is_named_after_the_rollback_it_explains() {
     let error = ran.err.find("Error: The update to v0.2.0").unwrap();
     let log = ran.err.find("See the log: update.log").unwrap();
     assert!(error < log, "{}", ran.err);
+}
+
+#[tokio::test]
+async fn an_apply_macos_refused_from_this_terminal_says_how_to_install_it_by_hand() {
+    let mut updater = Posed::found(ready());
+    updater.applied = Some(Applied::Manual(
+        crate::updater::apply_guidance(
+            ManualReason::AppManagementDenied,
+            Some("https://example.invalid/releases/tag/v0.2.0".to_owned()),
+        )
+        .unwrap(),
+    ));
+    let ran = run_with(
+        &mut updater,
+        UpdateArguments {
+            json: true,
+            ..apply()
+        },
+        Asking::NotInteractive,
+    )
+    .await;
+    assert_eq!(ran.status, NOT_UPDATED, "{}", ran.err);
+    let json = ran.json();
+    assert_eq!(json["outcome"], "manual_only");
+    assert_eq!(json["manual_guidance"]["reason"], "app_management_denied");
+    assert!(
+        json["manual_guidance"]["suggested_command"]
+            .as_str()
+            .is_some_and(|command| command.contains("install.sh"))
+    );
+
+    let mut updater = Posed::found(ready());
+    updater.applied = Some(Applied::Manual(
+        crate::updater::apply_guidance(ManualReason::AppManagementDenied, None).unwrap(),
+    ));
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
+    assert_eq!(ran.status, NOT_UPDATED, "{}", ran.err);
+    assert!(
+        ran.out.contains("macOS blocked modifying Shaman.app"),
+        "{}",
+        ran.out
+    );
 }
 
 /// Standard output and standard error written into one stream, as a terminal shows them.

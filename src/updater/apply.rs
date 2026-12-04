@@ -59,7 +59,9 @@ use self::{
 use super::{
     ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings, install::installed_shaman,
 };
-use crate::protocol::update::{ApplyJournal, ApplyPhase, InstallKind, NewServer, RollbackNotice};
+use crate::protocol::update::{
+    ApplyJournal, ApplyPhase, InstallKind, ManualReason, NewServer, RollbackNotice,
+};
 
 /// The log an apply writes, in the Channel's state directory.
 pub const UPDATE_LOG_FILE: &str = "update.log";
@@ -83,6 +85,9 @@ pub(crate) struct ApplyFailureRecord {
     pub(crate) from_version: String,
     pub(crate) target_version: String,
     pub(crate) message: String,
+    /// Why the update must be installed by hand, where that is why it failed.
+    #[serde(default)]
+    pub(crate) manual: Option<ManualReason>,
     /// Whether the staged update was consumed, so it must be staged afresh before it is applied again.
     pub(crate) payload_lost: bool,
 }
@@ -92,8 +97,8 @@ pub(crate) struct ApplyFailureRecord {
 pub enum ApplyOutcome {
     /// The update is in place, and the new Server, where one was started, is ready.
     Committed,
-    /// The update failed with the install as it was.
-    NotApplied(String),
+    /// The update failed with the install as it was: where it must be installed by hand, saying why.
+    NotApplied(String, Option<ManualReason>),
     /// The new Server failed, and the install and the Session database were put back.
     RolledBack(String),
     /// The update could not be committed nor wholly put back: every copy is kept, with the journal, for the next
@@ -121,9 +126,9 @@ pub async fn run_from_handoff(handoff_path: &Path) -> ExitCode {
     };
     match apply_logged(&handoff).await {
         ApplyOutcome::Committed => ExitCode::SUCCESS,
-        ApplyOutcome::NotApplied(_) | ApplyOutcome::RolledBack(_) | ApplyOutcome::Unresolved(_) => {
-            ExitCode::FAILURE
-        }
+        ApplyOutcome::NotApplied(..)
+        | ApplyOutcome::RolledBack(_)
+        | ApplyOutcome::Unresolved(_) => ExitCode::FAILURE,
     }
 }
 
@@ -134,7 +139,7 @@ pub(crate) async fn apply_logged(handoff: &ApplyHandoff) -> ApplyOutcome {
     let _logging = start_log(handoff);
     let timings = UpdaterAccess::for_this_build().timings;
     let outcome = apply_on(&*helper_disk(), handoff, timings).await;
-    if let ApplyOutcome::NotApplied(reason)
+    if let ApplyOutcome::NotApplied(reason, _)
     | ApplyOutcome::RolledBack(reason)
     | ApplyOutcome::Unresolved(reason) = &outcome
     {
@@ -314,7 +319,7 @@ impl<'a> Apply<'a> {
         handoff: &'a ApplyHandoff,
         timings: UpdaterTimings,
     ) -> Result<Self, ApplyOutcome> {
-        let not_applied = |message: String| ApplyOutcome::NotApplied(message);
+        let not_applied = |message: String| ApplyOutcome::NotApplied(message, None);
         let platform = Platform::this();
         let store = UpdateStore::open(&handoff.data_dir)
             .map_err(|error| not_applied(format!("could not open the update's store: {error}")))?;
@@ -342,7 +347,12 @@ impl<'a> Apply<'a> {
         )
         .map_err(|error| {
             let message = format!("could not identify the update's shaman: {error:#}");
-            leave_failure(&updates_dir, handoff, &message, false);
+            leave_failure(
+                &updates_dir,
+                handoff,
+                &ApplyFailure::from(message.clone()),
+                false,
+            );
             not_applied(message)
         })?;
         let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
@@ -556,8 +566,8 @@ impl<'a> Apply<'a> {
         if payload_lost {
             let _ = self.store.clear_staged(self.handoff.target_version);
         }
-        leave_failure(&self.updates_dir, self.handoff, &failure.0, payload_lost);
-        ApplyOutcome::NotApplied(failure.0.clone())
+        leave_failure(&self.updates_dir, self.handoff, failure, payload_lost);
+        ApplyOutcome::NotApplied(failure.message.clone(), failure.manual)
     }
 
     /// Resolves a swap that failed and could not put the install back itself, as the next start would: by what the
@@ -575,7 +585,12 @@ impl<'a> Apply<'a> {
                     "{failure}; and the install could not be put back, so it is left for the next start: {why}"
                 );
                 tracing::error!("{message}");
-                leave_failure(&self.updates_dir, self.handoff, &message, true);
+                leave_failure(
+                    &self.updates_dir,
+                    self.handoff,
+                    &ApplyFailure::from(message.clone()),
+                    true,
+                );
                 drop(election);
                 ApplyOutcome::Unresolved(message)
             }
@@ -913,7 +928,7 @@ async fn stop_and_hold(
     timings: UpdaterTimings,
 ) -> Result<Election, StopRefused> {
     let refused = |message: String, asked| StopRefused {
-        failure: ApplyFailure(message),
+        failure: ApplyFailure::from(message),
         asked,
     };
     let lock =
@@ -1023,13 +1038,19 @@ fn relaunch_env() -> Vec<(String, String)> {
 }
 
 /// Leaves why the apply of `handoff` failed, having replaced nothing, for the Server to tell its Clients.
-fn leave_failure(updates_dir: &Path, handoff: &ApplyHandoff, message: &str, payload_lost: bool) {
-    tracing::error!("the update failed: {message}");
+fn leave_failure(
+    updates_dir: &Path,
+    handoff: &ApplyHandoff,
+    failure: &ApplyFailure,
+    payload_lost: bool,
+) {
+    tracing::error!("the update failed: {failure}");
     let record = ApplyFailureRecord {
         apply_id: handoff.apply_id,
         from_version: handoff.from_version.to_string(),
         target_version: handoff.target_version.to_string(),
-        message: message.to_owned(),
+        message: failure.message.clone(),
+        manual: failure.manual,
         payload_lost,
     };
     let bytes = serde_json::to_vec_pretty(&record).expect("a failure serializes");
@@ -1171,7 +1192,7 @@ mod tests {
         );
         let outcome = apply_on(&disk, &at.handoff, timings()).await;
         assert!(
-            matches!(outcome, ApplyOutcome::NotApplied(_)),
+            matches!(outcome, ApplyOutcome::NotApplied(..)),
             "{outcome:?}"
         );
         assert_eq!(
@@ -1211,7 +1232,7 @@ mod tests {
             );
             let outcome = apply_on(&disk, &at.handoff, timings()).await;
             match &outcome {
-                ApplyOutcome::NotApplied(why) => {
+                ApplyOutcome::NotApplied(why, _) => {
                     assert!(why.contains("journal"), "{phase}: {why}");
                 }
                 outcome => panic!("{phase}: {outcome:?}"),
@@ -1259,7 +1280,7 @@ mod tests {
         let at = standalone();
         std::fs::remove_file(&at.handoff.staged_shaman).unwrap();
         let outcome = apply_on(&OsFs, &at.handoff, timings()).await;
-        let ApplyOutcome::NotApplied(message) = outcome else {
+        let ApplyOutcome::NotApplied(message, _) = outcome else {
             panic!("{outcome:?}");
         };
         assert!(message.contains("could not identify"), "{message}");
@@ -1280,7 +1301,7 @@ mod tests {
         std::fs::remove_file(&at.handoff.staged_shaman).unwrap();
         let outcome = begun.run().await;
         assert!(
-            matches!(outcome, ApplyOutcome::NotApplied(_)),
+            matches!(outcome, ApplyOutcome::NotApplied(..)),
             "{outcome:?}"
         );
         assert!(take_apply_failure(&at.updates).unwrap().payload_lost);
@@ -1368,7 +1389,7 @@ mod tests {
         .unwrap();
 
         let outcome = apply_on(&OsFs, &at.handoff, timings()).await;
-        let ApplyOutcome::NotApplied(message) = outcome else {
+        let ApplyOutcome::NotApplied(message, _) = outcome else {
             panic!("{outcome:?}");
         };
         assert!(message.contains("could not stop"), "{message}");

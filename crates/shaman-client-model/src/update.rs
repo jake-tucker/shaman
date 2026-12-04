@@ -438,10 +438,12 @@ impl UpdateStanding {
     }
 
     /// The manual guidance for an update this install must have installed by
-    /// hand.
+    /// hand: one found so, or one whose apply macOS refused from where it was
+    /// asked.
     pub fn manual_guidance(&self) -> Option<&ManualGuidance> {
         match &self.snapshot.as_ref()?.state {
             UpdateState::Available { manual_only, .. } => manual_only.as_ref(),
+            UpdateState::Failed { manual, .. } => manual.as_ref(),
             _ => None,
         }
     }
@@ -568,11 +570,19 @@ impl UpdateStanding {
                 offered.extend(snooze);
                 offered.extend([UpdateOffer::Check, UpdateOffer::CopyReleaseUrl]);
             }
-            UpdateState::Failed { release, .. } => {
+            UpdateState::Failed {
+                release, manual, ..
+            } => {
                 offered.push(match self.retry() {
                     Some(Retry::Download) => UpdateOffer::RetryDownload,
                     _ => UpdateOffer::RetryCheck,
                 });
+                if manual
+                    .as_ref()
+                    .is_some_and(|guidance| guidance.suggested_command.is_some())
+                {
+                    offered.push(UpdateOffer::CopyCommand);
+                }
                 if release.is_some() {
                     offered.push(UpdateOffer::CopyReleaseUrl);
                 }

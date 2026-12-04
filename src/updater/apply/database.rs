@@ -49,7 +49,7 @@ pub(crate) fn snapshot(
         return Ok(None);
     }
     let fail = |doing: &str, error: &dyn std::fmt::Display| {
-        ApplyFailure(format!("could not {doing} the session database: {error}"))
+        ApplyFailure::from(format!("could not {doing} the session database: {error}"))
     };
     checkpoint(&database).map_err(|error| fail("checkpoint", &error))?;
     let _ = disk.remove(backup_dir);
@@ -93,7 +93,7 @@ pub(crate) fn restore(
 ) -> Result<(), ApplyFailure> {
     let database = data_dir.join(DATABASE_FILE);
     let fail = |doing: &str, error: std::io::Error| {
-        ApplyFailure(format!("could not {doing} the session database: {error}"))
+        ApplyFailure::from(format!("could not {doing} the session database: {error}"))
     };
     // A Server just ended may hold these a moment longer on Windows.
     for companion in companions(&database) {
@@ -221,7 +221,9 @@ mod tests {
         }));
         let failure = snapshot(&disk, data.path(), &backup_dir).unwrap_err();
         assert!(
-            failure.0.contains("could not copy the session database"),
+            failure
+                .message
+                .contains("could not copy the session database"),
             "{failure}"
         );
         assert!(!backup_dir.exists());

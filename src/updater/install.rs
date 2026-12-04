@@ -22,6 +22,26 @@ pub(crate) const INSTALL_PS1: &str =
 pub(crate) const APP_MANAGEMENT_BLOCKED: &str = "macOS blocked modifying Shaman.app from this terminal. Update from \
      inside the Shaman desktop app, grant App Management access in System Settings, or re-run install.sh.";
 
+/// The guidance for an update macOS's App Management kept from changing the desktop app: the one-line installer, which
+/// replaces the app as a download would, or `release_url`, where the release is to be had by hand.
+pub(crate) fn app_management_guidance(release_url: Option<String>) -> ManualGuidance {
+    ManualGuidance {
+        reason: ManualReason::AppManagementDenied,
+        message: APP_MANAGEMENT_BLOCKED.to_owned(),
+        suggested_command: Some(INSTALL_SH.to_owned()),
+        release_url,
+    }
+}
+
+/// The guidance for an apply that failed for `reason`, which only App Management gives: every other reason is known
+/// before an apply is let begin.
+pub(crate) fn apply_guidance(
+    reason: ManualReason,
+    release_url: Option<String>,
+) -> Option<ManualGuidance> {
+    (reason == ManualReason::AppManagementDenied).then(|| app_management_guidance(release_url))
+}
+
 /// The platform an install is classified on, so every platform's rules are tested on every machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Platform {

@@ -169,6 +169,7 @@ impl Updating for Standalone {
                 retry_at: None,
                 release: None,
                 user_initiated: true,
+                manual: None,
             },
         };
         Ok(Checked::of(self.snapshot(state)))
@@ -275,7 +276,14 @@ impl Updating for Standalone {
                 }
                 Applied::Updated
             }
-            ApplyOutcome::NotApplied(reason) => Applied::Failed(reason),
+            ApplyOutcome::NotApplied(reason, manual) => {
+                match manual.and_then(|manual| {
+                    crate::updater::apply_guidance(manual, Some(staged.release.release_url.clone()))
+                }) {
+                    Some(guidance) => Applied::Manual(guidance),
+                    None => Applied::Failed(reason),
+                }
+            }
             ApplyOutcome::RolledBack(reason) => Applied::RolledBack {
                 reason,
                 log: update_log(&self.config),

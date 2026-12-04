@@ -98,6 +98,29 @@ fn failed(user_initiated: bool) -> UpdateState {
         retry_at: None,
         release: None,
         user_initiated,
+        manual: None,
+    }
+}
+
+/// An apply macOS's App Management refused from the terminal that asked for it.
+fn refused_by_app_management() -> UpdateState {
+    UpdateState::Failed {
+        phase: UpdateFailurePhase::Apply,
+        message: "macOS blocked modifying Shaman.app from this terminal.".to_owned(),
+        retry_at: None,
+        release: Some(release()),
+        user_initiated: true,
+        manual: Some(ManualGuidance {
+            reason: ManualReason::AppManagementDenied,
+            message: "macOS blocked modifying Shaman.app from this terminal. Update from inside the \
+                      Shaman desktop app, grant App Management access in System Settings, or re-run \
+                      install.sh."
+                .to_owned(),
+            suggested_command: Some(
+                "curl -fsSL https://example.invalid/install.sh | bash".to_owned(),
+            ),
+            release_url: Some(RELEASE_URL.to_owned()),
+        }),
     }
 }
 
@@ -395,6 +418,16 @@ fn update_offers_what_each_standing_allows() {
         (
             failed(true),
             vec!["Retry check now", "GitHub Releases did not answer"],
+            vec!["Snooze"],
+        ),
+        (
+            refused_by_app_management(),
+            vec![
+                "Blocked by macOS",
+                "macOS blocked modifying Shaman.app",
+                "Copy upgrade command",
+                "$ curl -fsSL",
+            ],
             vec!["Snooze"],
         ),
     ] {

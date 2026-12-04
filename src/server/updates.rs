@@ -45,9 +45,10 @@ use crate::{
     protocol::{
         SettingsSnapshot, UpdateMode,
         update::{
-            ApplyUpdateRequest, ApplyUpdateResponse, ReleaseNotesResponse, ReleaseTrack,
-            RollbackNoticeClaim, RollbackNoticeClaimRequest, SnoozeRequest, UpdateEligibility,
-            UpdateFailurePhase, UpdateRefusal, UpdateRefusalCode, UpdateSnapshot, UpdateState,
+            ApplyUpdateRequest, ApplyUpdateResponse, ManualGuidance, ManualReason,
+            ReleaseNotesResponse, ReleaseSummary, ReleaseTrack, RollbackNoticeClaim,
+            RollbackNoticeClaimRequest, SnoozeRequest, UpdateEligibility, UpdateFailurePhase,
+            UpdateRefusal, UpdateRefusalCode, UpdateSnapshot, UpdateState,
         },
     },
     provider::wait_for_shutdown,
@@ -706,6 +707,7 @@ impl UpdateService {
                                 .as_ref()
                                 .map(|release| release.summary.clone()),
                             user_initiated: asked,
+                            manual: None,
                         };
                     }
                     Some(false)
@@ -906,6 +908,7 @@ impl UpdateService {
                         retry_at,
                         release: Some(release.summary.clone()),
                         user_initiated: asked,
+                        manual: None,
                     },
                 };
                 Some(Err(transient))
@@ -1088,7 +1091,7 @@ impl UpdateService {
             }
             Err(error) => {
                 let message = format!("the update could not be started: {error}");
-                self.fail_apply(message.clone(), &staged);
+                self.fail_apply(message.clone(), None, &staged);
                 Err(refuse(message))
             }
         }
@@ -1128,8 +1131,9 @@ impl UpdateService {
                         }
                         .filter(|left| left.apply_id == apply_id);
                         let payload_lost = left.as_ref().is_some_and(|left| left.payload_lost);
+                        let manual = left.as_ref().and_then(|left| left.manual);
                         let message = left.map_or_else(|| message.to_owned(), |left| left.message);
-                        service.fail_apply(message, &staged);
+                        service.fail_apply(message, manual, &staged);
                         if payload_lost {
                             service.change(|standing| standing.stored.staged = None);
                             service.persist().await;
@@ -1141,7 +1145,7 @@ impl UpdateService {
         });
     }
 
-    fn fail_apply(&self, message: String, staged: &StagedRelease) {
+    fn fail_apply(&self, message: String, manual: Option<ManualReason>, staged: &StagedRelease) {
         tracing::warn!("applying Shaman {} failed: {message}", staged.version);
         self.change(|standing| {
             standing.state = UpdateState::Failed {
@@ -1150,6 +1154,7 @@ impl UpdateService {
                 retry_at: None,
                 release: Some(staged.release.clone()),
                 user_initiated: true,
+                manual: apply_guidance(manual, Some(&staged.release)),
             };
         });
     }
@@ -1181,6 +1186,14 @@ impl UpdateService {
         }
         claimed
     }
+}
+
+/// How to install `release` by hand where an apply failed for `manual`.
+fn apply_guidance(
+    manual: Option<ManualReason>,
+    release: Option<&ReleaseSummary>,
+) -> Option<ManualGuidance> {
+    crate::updater::apply_guidance(manual?, release.map(|release| release.release_url.clone()))
 }
 
 /// What the updater opens with: what it stored, swept of what a newer running build made moot and of every staged
@@ -1235,13 +1248,17 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
         }
     };
     let state = match failed_apply {
-        Some(failed) => UpdateState::Failed {
-            phase: UpdateFailurePhase::Apply,
-            message: failed.message,
-            retry_at: None,
-            release: stored.staged.as_ref().map(|staged| staged.release.clone()),
-            user_initiated: true,
-        },
+        Some(failed) => {
+            let release = stored.staged.as_ref().map(|staged| staged.release.clone());
+            UpdateState::Failed {
+                phase: UpdateFailurePhase::Apply,
+                message: failed.message,
+                retry_at: None,
+                manual: apply_guidance(failed.manual, release.as_ref()),
+                release,
+                user_initiated: true,
+            }
+        }
         None => state,
     };
     let keep: Vec<Version> = stored.staged.iter().map(|staged| staged.version).collect();

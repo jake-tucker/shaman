@@ -1454,6 +1454,60 @@ async fn a_server_started_again_after_an_apply_that_replaced_nothing_says_why_it
 }
 
 #[tokio::test]
+async fn an_apply_macos_app_management_refused_is_told_with_how_to_install_it_by_hand() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let config = dirs.config("updates-app-management");
+    let updates = config.data_dir().join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(
+        updates.join("apply-failure.json"),
+        serde_json::to_vec(&json!({
+            "apply_id": "6f1c1b2e-6a87-4d55-9a3e-2f61b8c0a002",
+            "from_version": RUNNING,
+            "target_version": "0.2.0",
+            "message": "macOS blocked modifying Shaman.app from this terminal.",
+            "manual": "app_management_denied",
+            "payload_lost": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let running = spawn_in(
+        &dirs,
+        "updates-app-management",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let snapshot: UpdateSnapshot = running.get("/v1/update").await;
+    let UpdateState::Failed {
+        phase,
+        manual: Some(guidance),
+        ..
+    } = &snapshot.state
+    else {
+        panic!("expected the apply's failure, with guidance: {snapshot:?}");
+    };
+    assert_eq!(*phase, UpdateFailurePhase::Apply);
+    assert_eq!(guidance.reason, ManualReason::AppManagementDenied);
+    assert!(
+        guidance
+            .message
+            .starts_with("macOS blocked modifying Shaman.app"),
+        "{guidance:?}"
+    );
+    assert!(
+        guidance
+            .suggested_command
+            .as_deref()
+            .is_some_and(|command| command.contains("install.sh")),
+        "{guidance:?}"
+    );
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn a_failure_left_by_an_apply_over_another_version_is_stale_and_let_go() {
     let releases = ReleaseServer::start().await;
     let key = signing_key();

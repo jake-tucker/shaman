@@ -36,7 +36,7 @@ pub(crate) use apply::{
 };
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
-pub(crate) use install::{Platform, installed_shaman};
+pub(crate) use install::{Platform, apply_guidance, installed_shaman};
 pub use store::ApplyHandoff;
 pub(crate) use store::{GivenNotice, StagedRelease, StoredState, UpdateStore};
 pub use unpack::smoke_check;

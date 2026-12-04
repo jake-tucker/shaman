@@ -96,10 +96,14 @@ impl Attached {
                                 UpdateState::Failed {
                                     phase: UpdateFailurePhase::Apply,
                                     message,
+                                    manual,
                                     ..
                                 },
                             ..
-                        }) => Some(Applied::Failed(message)),
+                        }) => Some(match manual {
+                            Some(guidance) => Applied::Manual(guidance),
+                            None => Applied::Failed(message),
+                        }),
                         _ => None,
                     },
                     _ => None,

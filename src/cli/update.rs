@@ -227,6 +227,8 @@ enum Applied {
     /// An apply was already under way.
     InProgress(UnderWay),
     Failed(String),
+    /// It could not be installed from here, and must be by hand as the guidance says.
+    Manual(ManualGuidance),
     /// The new version failed and the install was put back.
     RolledBack {
         reason: String,
@@ -967,6 +969,18 @@ async fn run(
             FAILED,
             format!("The update failed: {message}"),
         ),
+        Applied::Manual(guidance) => {
+            report.say("");
+            for line in guidance_lines(&guidance) {
+                report.say(line);
+            }
+            report.manual = Some(guidance);
+            report.failing(
+                Outcome::ManualOnly,
+                NOT_UPDATED,
+                "Shaman cannot install this update itself.".to_owned(),
+            )
+        }
         Applied::RolledBack { reason, log } => {
             report.afterword = Some(format!("See the log: {}", log.display()));
             report.failing(

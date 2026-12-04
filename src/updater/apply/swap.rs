@@ -21,7 +21,7 @@ use std::{
 
 use super::disk::{ApplyFs, retrying, sibling};
 use crate::{
-    protocol::update::{InstallKind, JournalReplacement},
+    protocol::update::{InstallKind, JournalReplacement, ManualReason},
     updater::Platform,
 };
 
@@ -51,13 +51,25 @@ pub(crate) struct SwapItem {
     pub(crate) optional: bool,
 }
 
-/// Why an apply could not go on, as its reader is told.
+/// Why an apply could not go on, as its reader is told, and why it must be installed by hand where that is why.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApplyFailure(pub(crate) String);
+pub(crate) struct ApplyFailure {
+    pub(crate) message: String,
+    pub(crate) manual: Option<ManualReason>,
+}
+
+impl From<String> for ApplyFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            manual: None,
+        }
+    }
+}
 
 impl std::fmt::Display for ApplyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -257,7 +269,7 @@ impl SwapPlan {
             .find(|item| !item.optional && !disk.exists(&item.source))
         {
             return Err(StageRefused {
-                failure: ApplyFailure(format!(
+                failure: ApplyFailure::from(format!(
                     "the staged update is missing {}",
                     missing.source.display()
                 )),
@@ -285,7 +297,7 @@ impl SwapPlan {
                 ))
             })?;
             if room < room_needed {
-                return Err(refused(ApplyFailure(format!(
+                return Err(refused(ApplyFailure::from(format!(
                     "the update needs {} MB free beside the install at {}, and only {} MB is",
                     room_needed.div_ceil(1_000_000),
                     directory.display(),
@@ -373,10 +385,16 @@ impl SwapPlan {
                     let install_restored = refused.restored && reversed.is_ok();
                     let failure = match reversed {
                         Ok(()) if refused.restored => failure,
-                        Ok(()) => ApplyFailure(format!(
-                            "{failure}; and it could not be put back as installed"
-                        )),
-                        Err(reversal) => ApplyFailure(format!("{failure}; {reversal}")),
+                        Ok(()) => ApplyFailure {
+                            message: format!(
+                                "{failure}; and it could not be put back as installed"
+                            ),
+                            manual: failure.manual,
+                        },
+                        Err(reversal) => ApplyFailure {
+                            message: format!("{failure}; {reversal}"),
+                            manual: failure.manual,
+                        },
                     };
                     return Err(SwapRefused {
                         failure,
@@ -469,7 +487,7 @@ impl SwapPlan {
         if failures.is_empty() {
             Ok(())
         } else {
-            Err(ApplyFailure(failures.join("; ")))
+            Err(ApplyFailure::from(failures.join("; ")))
         }
     }
 
@@ -534,9 +552,12 @@ impl SwapPlan {
             && self.kind == InstallKind::Desktop
             && error.raw_os_error() == Some(EPERM)
         {
-            return ApplyFailure(crate::updater::install::APP_MANAGEMENT_BLOCKED.to_owned());
+            return ApplyFailure {
+                message: crate::updater::install::APP_MANAGEMENT_BLOCKED.to_owned(),
+                manual: Some(ManualReason::AppManagementDenied),
+            };
         }
-        ApplyFailure(format!("{doing}: {error}"))
+        ApplyFailure::from(format!("{doing}: {error}"))
     }
 }
 
@@ -747,7 +768,7 @@ mod tests {
         let staged = fixture.plan.stage(&OsFs, 0).unwrap();
         let refused = fixture.plan.swap(&disk, &staged).unwrap_err();
         assert!(
-            refused.failure.0.contains("shaman-desktop"),
+            refused.failure.message.contains("shaman-desktop"),
             "{}",
             refused.failure
         );
@@ -840,7 +861,7 @@ mod tests {
         let disk = FaultyFs::new().with_space(10);
         let refused = fixture.plan.stage(&disk, 50_000_000).unwrap_err();
         assert!(
-            refused.failure.0.contains("needs 50 MB free"),
+            refused.failure.message.contains("needs 50 MB free"),
             "{}",
             refused.failure
         );
@@ -865,7 +886,7 @@ mod tests {
             );
         let refused = fixture.plan.stage(&disk, 0).unwrap_err();
         assert!(
-            refused.failure.0.contains("could not stage"),
+            refused.failure.message.contains("could not stage"),
             "{}",
             refused.failure
         );
@@ -879,7 +900,11 @@ mod tests {
         let fixture = fixture(InstallKind::Desktop, Platform::Linux);
         std::fs::remove_file(&fixture.plan.items[1].source).unwrap();
         let refused = fixture.plan.stage(&OsFs, 0).unwrap_err();
-        assert!(refused.failure.0.contains("missing"), "{}", refused.failure);
+        assert!(
+            refused.failure.message.contains("missing"),
+            "{}",
+            refused.failure
+        );
         assert!(!refused.payload_intact);
         assert!(!fixture.plan.items[0].staged.exists());
         assert_eq!(
@@ -896,8 +921,12 @@ mod tests {
         );
         let refused = fixture.plan.stage(&disk, 0).unwrap_err();
         assert_eq!(
-            refused.failure.0,
+            refused.failure.message,
             crate::updater::install::APP_MANAGEMENT_BLOCKED
+        );
+        assert_eq!(
+            refused.failure.manual,
+            Some(ManualReason::AppManagementDenied)
         );
         assert!(refused.payload_intact);
         let bare = fixture_failure(InstallKind::Bare, Platform::MacOs);
@@ -909,7 +938,7 @@ mod tests {
         let disk = FaultyFs::new().failing(Fault::on(Op::ProbeWrite, || {
             io::Error::from_raw_os_error(EPERM)
         }));
-        fixture.plan.stage(&disk, 0).unwrap_err().failure.0
+        fixture.plan.stage(&disk, 0).unwrap_err().failure.message
     }
 
     #[test]
@@ -920,8 +949,12 @@ mod tests {
         let staged = fixture.plan.stage(&disk, 0).unwrap();
         let refused = fixture.plan.swap(&disk, &staged).unwrap_err();
         assert_eq!(
-            refused.failure.0,
+            refused.failure.message,
             crate::updater::install::APP_MANAGEMENT_BLOCKED
+        );
+        assert_eq!(
+            refused.failure.manual,
+            Some(ManualReason::AppManagementDenied)
         );
         assert!(refused.install_restored);
         assert!(

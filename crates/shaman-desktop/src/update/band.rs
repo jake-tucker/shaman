@@ -156,10 +156,16 @@ pub(crate) fn popover(window: &Window, kit: &Kit, layer: &mut Vec<El>) {
     let state = standing.snapshot().map(|snapshot| &snapshot.state);
     let mut body = col().w_full().px(14.0).py(12.0).gap(10.0);
     match state {
-        Some(UpdateState::Available {
-            manual_only: Some(guidance),
-            ..
-        }) => {
+        Some(
+            UpdateState::Available {
+                manual_only: Some(guidance),
+                ..
+            }
+            | UpdateState::Failed {
+                manual: Some(guidance),
+                ..
+            },
+        ) => {
             body = body.child(parts::manual_guidance(guidance, window.update.copied, kit));
         }
         Some(UpdateState::Downloading {

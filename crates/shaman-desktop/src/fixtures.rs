@@ -1617,6 +1617,7 @@ pub(crate) mod update {
             retry_at: None,
             release: Some(release()),
             user_initiated: true,
+            manual: None,
         }
     }
 

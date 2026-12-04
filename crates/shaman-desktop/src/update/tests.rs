@@ -692,6 +692,7 @@ fn failed_check() -> UpdateState {
         retry_at: None,
         release: None,
         user_initiated: true,
+        manual: None,
     }
 }
 
