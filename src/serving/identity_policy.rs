@@ -29,6 +29,15 @@ pub(crate) enum SoftwareFallbackTier {
     File,
 }
 
+impl From<SoftwareFallbackTier> for crate::protocol::SoftwareFallbackTier {
+    fn from(tier: SoftwareFallbackTier) -> Self {
+        match tier {
+            SoftwareFallbackTier::System => Self::System,
+            SoftwareFallbackTier::File => Self::File,
+        }
+    }
+}
+
 impl std::fmt::Display for SoftwareFallbackTier {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -82,10 +91,6 @@ impl IdentityPolicy {
 
     /// Keeps the policy in `data_dir`, owner-only, replacing what was there
     /// whole or not at all, and for good.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`shaman server identity` writes it")
-    )]
     pub(crate) fn write(&self, data_dir: &Path) -> Result<()> {
         let path = Self::path(data_dir);
         let mut encoded =

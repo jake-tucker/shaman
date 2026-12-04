@@ -14,13 +14,14 @@ use shaman::{
     protocol::{
         AdmitPromptRequest, AgentId, AgentIdentity, ApprovalPosture, AttachmentBinding,
         AttachmentDescriptor, AttachmentId, AttachmentKind, CodexApprovalPolicy, CodexSandboxMode,
-        CreateSessionRequest, Health, InitialPrompt, IssueInviteRequest, LifecycleState,
-        ListenerState, ModelAvailability, ModelDescriptor, ModelId, Outlook, PROTOCOL_VERSION,
-        PromptDelivery, PromptId, ProviderId, RedeemInviteRequest, RemoteRemoval, RemoteStatus,
-        ResolveWorkspaceRequest, SERVER_SHUTDOWN_EVENT, SESSION_SNAPSHOT_EVENT,
-        SESSION_UPDATED_EVENT, ServerIdentity, ServerShutdown, SessionError, SessionErrorCode,
-        SessionSnapshot, SessionUpdate, SettingMutation, ShutdownReason, TextSpan,
-        UpdateApprovalPostureRequest, Way, WorkspaceDescription,
+        CreateSessionRequest, Health, IdentityBacking, IdentityStanding, InitialPrompt,
+        IssueInviteRequest, LifecycleState, ListenerState, ModelAvailability, ModelDescriptor,
+        ModelId, Outlook, PROTOCOL_VERSION, PromptDelivery, PromptId, ProviderId,
+        RedeemInviteRequest, RemoteRemoval, RemoteStatus, ResolveWorkspaceRequest,
+        SERVER_SHUTDOWN_EVENT, SESSION_SNAPSHOT_EVENT, SESSION_UPDATED_EVENT, ServerIdentity,
+        ServerShutdown, SessionError, SessionErrorCode, SessionSnapshot, SessionUpdate,
+        SettingMutation, ShutdownReason, TextSpan, UpdateApprovalPostureRequest, Way,
+        WorkspaceDescription,
     },
     provider::ProviderEvent,
 };
@@ -1622,6 +1623,7 @@ async fn remote_proxy_uploads_fetches_and_binds_attachments_on_the_serving_serve
             message: "Prompt admission command is 97 KiB; the most a command may be is 64 KiB"
                 .to_owned(),
             unreachable: None,
+            identity_problem: None,
         }
     );
 
@@ -6426,7 +6428,7 @@ async fn managed_client_connects_without_periodic_domain_events() {
     // events, in their order, and — anywhere among them — the one Workspace
     // listing the Session catalog's snapshot carries.
     let mut told = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..8 {
         told.push(
             timeout(PROGRESS_DEADLINE, client.next())
                 .await
@@ -6452,11 +6454,15 @@ async fn managed_client_connects_without_periodic_domain_events() {
                 ManagedEvent::ServingListener(ListenerState::Off),
                 ManagedEvent::Onboarded(true),
                 ManagedEvent::Remotes(remotes),
+                ManagedEvent::IdentityStanding(IdentityStanding {
+                    backing: IdentityBacking::None,
+                    ..
+                }),
             ] if remotes.is_empty()
         ),
         "the one-time settings snapshot, then the Model Catalog, the Server's Relays, how its \
-         Serving listener stands, whether it has been onboarded, and the Remotes it is paired \
-         with: {lifecycle:?}"
+         Serving listener stands, whether it has been onboarded, the Remotes it is paired with, \
+         and how its identity key stands, none made yet: {lifecycle:?}"
     );
     assert!(
         timeout(Duration::from_millis(1_100), client.next())

@@ -513,6 +513,9 @@ pub struct PairingFailure {
     /// Whether the Server asked is who said this, its code among it, rather
     /// than this one having judged it for itself.
     pub said_by_the_other: bool,
+    /// Why this Server's identity key, which what failed needed, could not
+    /// be got, where that is why it failed.
+    pub identity_problem: Option<Box<protocol::IdentityKeyProblem>>,
 }
 
 impl PairingFailure {
@@ -522,7 +525,16 @@ impl PairingFailure {
             message: message.into(),
             unreachable: None,
             said_by_the_other: false,
+            identity_problem: None,
         }
+    }
+
+    /// This failure, which this Server's identity key not being got, as
+    /// `problem` says, is why of.
+    #[must_use]
+    pub fn with_identity_problem(mut self, problem: protocol::IdentityKeyProblem) -> Self {
+        self.identity_problem = Some(Box::new(problem));
+        self
     }
 
     /// The failure the Server asked said, as it said it.
@@ -540,6 +552,7 @@ impl PairingFailure {
             message: refusal.message,
             unreachable: refusal.unreachable,
             said_by_the_other: false,
+            identity_problem: None,
         }
     }
 }

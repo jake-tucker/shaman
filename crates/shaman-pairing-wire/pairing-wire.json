@@ -1,5 +1,5 @@
 {
-  "protocol_version": 134,
+  "protocol_version": 135,
   "protocol_floor": 117,
   "headers": {
     "accept-encoding": {
@@ -3998,6 +3998,137 @@
         "new_session_agent_selection",
         "onboarded"
       ]
+    },
+    "IdentityBlastRadius": {
+      "type": "object",
+      "properties": {
+        "peers": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "remotes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        },
+        "relay_logins": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "x-always-written": [
+        "peers",
+        "remotes",
+        "relay_logins"
+      ]
+    },
+    "IdentityKeyProblem": {
+      "type": "object",
+      "properties": {
+        "disposition": {
+          "$ref": "#/$defs/IdentityProblemDisposition"
+        },
+        "hardware_backend": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cause": {
+          "type": "string"
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "blast_radius": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdentityBlastRadius"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "disposition",
+        "cause"
+      ]
+    },
+    "IdentityProblemDisposition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "strongest_software_tier": {
+              "$ref": "#/$defs/SoftwareFallbackTier"
+            },
+            "kind": {
+              "type": "string",
+              "const": "fallback_eligible"
+            }
+          },
+          "required": [
+            "kind",
+            "strongest_software_tier"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fixable_unlock"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "confirmed_permanent_loss"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "remediation_only"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "InitialPrompt": {
       "type": "object",
@@ -9577,6 +9708,16 @@
               "type": "null"
             }
           ]
+        },
+        "identity_problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdentityKeyProblem"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -9824,6 +9965,10 @@
         {
           "type": "string",
           "const": "identity_key_unavailable"
+        },
+        {
+          "type": "string",
+          "const": "identity_unchanged"
         },
         {
           "type": "string",
@@ -10966,6 +11111,23 @@
         "snapshot",
         "summary"
       ]
+    },
+    "SoftwareFallbackTier": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "type": "string",
+          "const": "file"
+        },
+        {
+          "type": "string",
+          "const": "unknown"
+        }
+      ],
+      "x-unknown-kinds": "tolerated"
     },
     "SourceControlAvailability": {
       "oneOf": [

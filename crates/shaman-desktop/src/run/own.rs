@@ -301,6 +301,7 @@ mod tests {
             code: SessionErrorCode::Other,
             message: "every provider is being read already".to_owned(),
             unreachable: None,
+            identity_problem: None,
         })
         .context("refreshing models");
         assert_eq!(

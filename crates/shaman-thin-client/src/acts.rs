@@ -287,6 +287,7 @@ mod tests {
             code,
             message: message.to_owned(),
             unreachable: None,
+            identity_problem: None,
         }
     }
 

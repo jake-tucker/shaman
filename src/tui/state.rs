@@ -2328,6 +2328,8 @@ impl TuiState {
             ManagedEvent::WorkspaceListing(_) => {}
             ManagedEvent::Relays(listing) => self.receive_relays(listing),
             ManagedEvent::ServingListener(state) => self.serving_listener = state,
+            // How the identity key stands is the model's to hold.
+            ManagedEvent::IdentityStanding(_) => {}
             ManagedEvent::ShortCode(standing) => self.receive_short_code(standing),
             ManagedEvent::InviteStanding(standing) => {
                 self.serve_overlay.hear_invite_standing(&standing);

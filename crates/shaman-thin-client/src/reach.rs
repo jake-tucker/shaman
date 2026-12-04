@@ -297,6 +297,7 @@ impl Transport for Reaching {
                 code: SessionErrorCode::PairingConnectionFailed,
                 message: NO_NETWORK.to_owned(),
                 unreachable: None,
+                identity_problem: None,
             });
         }
         let sent = self.reach.sent();
@@ -444,11 +445,13 @@ mod tests {
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: "unknown peer".to_owned(),
             unreachable: None,
+            identity_problem: None,
         };
         let undelivered = SessionError {
             code: SessionErrorCode::PairingConnectionFailed,
             message: "could not reach Remote at any paired address".to_owned(),
             unreachable: None,
+            identity_problem: None,
         };
         let network = Network::default();
         let reach = reach(&network);

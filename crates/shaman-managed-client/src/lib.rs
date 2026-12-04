@@ -1524,6 +1524,40 @@ pub async fn server_status(config: &ManagedClientConfig) -> Result<ServerStatus>
     })
 }
 
+/// How this Channel's Server stands, as [`server_status`] says, and, where
+/// it is ready, the administration of it: reached without starting a Server
+/// where none runs, as a command that works on the data directory itself
+/// where none does needs.
+pub async fn running_administration(
+    config: &ManagedClientConfig,
+) -> Result<(ServerStatus, Option<Administration>)> {
+    let registration = match lifecycle::inspect_registration(config).await? {
+        lifecycle::RegistrationInspection::Live(registration) => registration,
+        lifecycle::RegistrationInspection::Missing => return Ok((ServerStatus::Missing, None)),
+        lifecycle::RegistrationInspection::Stale(reason) => {
+            return Ok((ServerStatus::Stale(reason), None));
+        }
+        lifecycle::RegistrationInspection::Unreachable(reason) => {
+            return Ok((ServerStatus::Unreachable(reason), None));
+        }
+    };
+    let lifecycle::Registration { descriptor, health } = *registration;
+    Ok(match health.lifecycle {
+        LifecycleState::Ready => (
+            ServerStatus::Ready(health),
+            Some(Administration::new(
+                loopback_http_client(),
+                watch::channel(descriptor).1,
+            )),
+        ),
+        LifecycleState::Starting | LifecycleState::Unknown => {
+            (ServerStatus::Starting(health), None)
+        }
+        LifecycleState::Stopping => (ServerStatus::Stopping(health), None),
+        LifecycleState::Failed => (ServerStatus::Failed(health), None),
+    })
+}
+
 /// What came of a `shaman server stop`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServerStop {

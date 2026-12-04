@@ -810,6 +810,47 @@ impl Redeemer {
         })
     }
 
+    /// Asks every Remote this Server is paired with to drop its Peer record
+    /// of this Server, all at once and all within `budget`, as a Server
+    /// about to give up its identity key does while the Pairings that
+    /// authenticate the asking still stand. Nothing here changes, whatever
+    /// they answer. Answers how many were asked.
+    pub async fn ask_every_remote_to_withdraw(&self, budget: tokio::time::Duration) -> usize {
+        let remotes = self
+            .remotes
+            .read()
+            .expect("Remote record lock is not poisoned")
+            .iter()
+            .filter(|stored| !stored.uncommitted)
+            .cloned()
+            .collect::<Vec<_>>();
+        let asking = futures_util::future::join_all(
+            remotes
+                .iter()
+                .map(|remote| self.ask_remote_to_withdraw(remote)),
+        );
+        let _ = tokio::time::timeout(budget, asking).await;
+        remotes.len()
+    }
+
+    /// Forgets every Remote here, asking nothing of any, as a Server giving
+    /// up its identity key does: each record goes, stored whole or not at
+    /// all, and so does the client each was asked through. Answers how many
+    /// of them a reader was told of.
+    pub fn forget_every_remote(&self) -> std::result::Result<usize, PairingFailure> {
+        let removed = self.change_remotes(|remotes| Ok(std::mem::take(remotes)))?;
+        for stored in &removed {
+            self.forget_client(&stored.remote.name);
+        }
+        if !removed.is_empty() {
+            self.note_pairing_change();
+        }
+        for stored in &removed {
+            self.hooked(|hooks| hooks.forgotten(self, stored));
+        }
+        Ok(removed.iter().filter(|stored| !stored.uncommitted).count())
+    }
+
     /// Dials the Remote over the Pairing listener and asks it to withdraw this
     /// Server's Peer record, within the withdrawal budget. Every dial,
     /// authentication, protocol, and timeout failure alike simply leaves the
@@ -2186,6 +2227,7 @@ where
                 message: refusal.message,
                 unreachable: refusal.unreachable,
                 said_by_the_other: false,
+                identity_problem: None,
             })
         }
         Err(NoAnswer::Unreached { .. }) => Err(PairingFailure::new(
@@ -2944,6 +2986,7 @@ mod tests {
             code: SessionErrorCode::PairingPeerBehind,
             message: "Update Shaman here".to_owned(),
             unreachable: None,
+            identity_problem: None,
         })
         .expect("encode a refusal");
         let remote = StoredRemote {
@@ -3085,6 +3128,7 @@ mod tests {
                                                 code: SessionErrorCode::PairingServerBehind,
                                                 message: "Update Shaman on this Server".to_owned(),
                                                 unreachable: None,
+                                                identity_problem: None,
                                             })
                                             .unwrap(),
                                         ),

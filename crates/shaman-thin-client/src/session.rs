@@ -2274,6 +2274,7 @@ mod tests {
             code: SessionErrorCode::PairingAuthenticationFailed,
             message: "unknown peer".to_owned(),
             unreachable: None,
+            identity_problem: None,
         };
         let transport = Arc::new(ScriptedTransport::new(vec![Ok(
             shaman_client::testing::refusal(http::StatusCode::FORBIDDEN, &revoked),
@@ -2321,6 +2322,7 @@ mod tests {
                 code,
                 message: "update Shaman somewhere".to_owned(),
                 unreachable: None,
+                identity_problem: None,
             };
             let transport = Arc::new(ScriptedTransport::new(vec![
                 Ok(shaman_client::testing::refusal(
@@ -3204,6 +3206,7 @@ mod tests {
                             code: SessionErrorCode::SessionNotFound,
                             message: "No such session".to_owned(),
                             unreachable: None,
+                            identity_problem: None,
                         },
                     ))
                 })
@@ -3232,6 +3235,7 @@ mod tests {
                                 code: SessionErrorCode::SubagentStopUnsupported,
                                 message: "This provider cannot stop one subagent alone".to_owned(),
                                 unreachable: None,
+                                identity_problem: None,
                             },
                         ))
                     });
@@ -3354,6 +3358,7 @@ mod tests {
                             message: "Remote API request was delivered, and its answer was lost"
                                 .to_owned(),
                             unreachable: None,
+                            identity_problem: None,
                         })
                     });
                 }

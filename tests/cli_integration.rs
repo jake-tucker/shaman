@@ -1330,6 +1330,288 @@ async fn shaman_identity_store_hardware_is_accepted_and_names_that_store_alone()
     );
 }
 
+/// `shaman server identity <arguments>` on `channel`, as [`server_cli`] has
+/// it.
+fn identity_cli(
+    servers: &DetachedServers,
+    channel: &str,
+    arguments: &[&str],
+) -> tokio::process::Command {
+    let mut process = server_cli(servers, channel, "identity");
+    process.args(arguments);
+    process
+}
+
+/// Runs `process`, failing the test should it wedge.
+async fn settled(mut process: tokio::process::Command) -> std::process::Output {
+    timeout(SERVER_CLI_PROCESS_TIMEOUT, process.output())
+        .await
+        .expect("the identity command settles")
+        .expect("run the identity command")
+}
+
+/// What `shaman server identity status --json` prints of `channel`.
+async fn identity_status_json(servers: &DetachedServers, channel: &str) -> serde_json::Value {
+    let status = settled(identity_cli(servers, channel, &["status", "--json"])).await;
+    assert!(
+        status.status.success(),
+        "identity status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    serde_json::from_slice(&status.stdout).expect("identity status prints JSON")
+}
+
+/// `shaman server identity` refuses, before doing anything, what it cannot
+/// read of its command line or of `SHAMAN_IDENTITY_STORE`.
+#[tokio::test]
+async fn server_identity_refuses_a_command_line_it_cannot_read() {
+    let servers = DetachedServers::new();
+    let channel = "identity-cli-parse";
+    for arguments in [
+        &["allow-software", "keychain"][..],
+        &["frobnicate"],
+        &["rotate", "--force"],
+    ] {
+        let refused = settled(identity_cli(&servers, channel, arguments)).await;
+        assert_eq!(
+            refused.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+
+    let mut process = identity_cli(&servers, channel, &["status"]);
+    process.env("SHAMAN_IDENTITY_STORE", "keychain");
+    let refused = settled(process).await;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("the identity store is `hardware`, `system` or `file`, not \"keychain\""),
+        "{stderr}"
+    );
+}
+
+/// With no Server running, `shaman server identity` works on the data
+/// directory itself, and starts none: it says no key has been made, as JSON
+/// too; `allow-software` warns of the tier's risk on standard error and
+/// records it for this machine alone, and `require-hardware` takes it back.
+#[tokio::test]
+async fn server_identity_works_on_the_data_directory_where_no_server_runs() {
+    let servers = DetachedServers::new();
+    let channel = "identity-cli-at-rest";
+    let data_dir = servers.state_dir().join(channel);
+
+    let status = settled(identity_cli(&servers, channel, &[])).await;
+    assert!(
+        status.status.success(),
+        "identity status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        stdout.starts_with("Identity: not created yet\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Replacing it would end: 0 peers, 0 remotes and 0 relay logins"),
+        "{stdout}"
+    );
+    let json = identity_status_json(&servers, channel).await;
+    assert_eq!(json["backing"]["kind"], "none");
+    assert_eq!(json["allow_software"], serde_json::Value::Null);
+
+    let allowed = settled(identity_cli(&servers, channel, &["allow-software", "file"])).await;
+    assert!(allowed.status.success());
+    let stderr = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        stderr.starts_with("Warning: ") && stderr.contains("plaintext private key"),
+        "{stderr}"
+    );
+    assert!(allowed.stdout.is_empty());
+    let policy: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data_dir.join("server-identity-policy.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(policy["allow_software"], "file");
+    assert_eq!(
+        identity_status_json(&servers, channel).await["allow_software"],
+        "file"
+    );
+
+    let required = settled(identity_cli(&servers, channel, &["require-hardware"])).await;
+    assert!(required.status.success());
+    assert_eq!(
+        identity_status_json(&servers, channel).await["allow_software"],
+        serde_json::Value::Null
+    );
+    assert!(
+        !servers
+            .state_dir()
+            .join(channel)
+            .join("runtime.json")
+            .exists(),
+        "no server is started"
+    );
+}
+
+/// `rotate` and `reset` say what they would end and do nothing without
+/// `--yes`; with it, where no Server runs, they work on the data directory:
+/// `rotate` makes a key where `SHAMAN_IDENTITY_STORE` names, and `reset`
+/// ends every Pairing and leaves no key at all.
+#[tokio::test]
+async fn server_identity_rotate_and_reset_do_nothing_without_yes() {
+    let servers = DetachedServers::new();
+    let channel = "identity-cli-yes";
+    let data_dir = servers.state_dir().join(channel);
+
+    let mut process = identity_cli(&servers, channel, &["rotate", "--yes"]);
+    process.env("SHAMAN_IDENTITY_STORE", "file");
+    let rotated = settled(process).await;
+    assert!(
+        rotated.status.success(),
+        "rotate failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rotated.stderr).contains("no remote or relay was told"),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let marker = std::fs::read(data_dir.join("server-identity.json")).unwrap();
+    assert!(data_dir.join("server-identity.pk8").exists());
+    let status = settled(identity_cli(&servers, channel, &["status"])).await;
+    assert!(
+        String::from_utf8_lossy(&status.stdout)
+            .starts_with("Identity: software-backed (owner-only file — not hardware-backed)\n"),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let peers = r#"[{"id":"one","public_key":[1]},{"id":"two","public_key":[2]}]"#;
+    std::fs::write(data_dir.join("peers.json"), peers).unwrap();
+    for command in ["rotate", "reset"] {
+        let unconfirmed = settled(identity_cli(&servers, channel, &[command])).await;
+        assert_eq!(unconfirmed.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&unconfirmed.stderr);
+        assert!(
+            stderr.contains("2 peers, 0 remotes and 0 relay logins")
+                && stderr.contains(&format!("shaman server identity {command} --yes")),
+            "{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("server-identity.json")).unwrap(),
+            marker
+        );
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("peers.json")).unwrap(),
+            peers
+        );
+    }
+
+    let reset = settled(identity_cli(&servers, channel, &["reset", "--yes"])).await;
+    assert!(
+        reset.status.success(),
+        "reset failed: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&reset.stderr)
+            .contains("Ended 2 peers, 0 remotes and 0 relay logins")
+    );
+    assert!(!data_dir.join("server-identity.json").exists());
+    assert!(!data_dir.join("server-identity.pk8").exists());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(data_dir.join("peers.json")).unwrap()
+        )
+        .unwrap(),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        identity_status_json(&servers, channel).await["backing"]["kind"],
+        "none"
+    );
+}
+
+/// With a Server running, `shaman server status` says where its identity key
+/// is kept, and `shaman server identity` asks that Server: it replaces the key
+/// the Server holds, and starting again lets go of it, after which the Server
+/// says none is made yet.
+#[tokio::test]
+async fn server_identity_asks_the_running_server() {
+    let servers = DetachedServers::new();
+    let channel = "identity-cli-online";
+    let data_dir = servers.state_dir().join(channel);
+    std::fs::write(
+        servers.state_dir().join("shaman.jsonc"),
+        r#"{ "serving": { "enabled": true, "port": 0, "bindAddress": "127.0.0.1" } }"#,
+    )
+    .expect("write a serving config document");
+    let started = run_server_cli(&servers, channel, "start").await;
+    assert!(
+        started.status.success(),
+        "server start failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        data_dir.join("server-identity.json").exists(),
+        "Serving made a key"
+    );
+
+    let ready = run_server_cli(&servers, channel, "status").await;
+    assert!(ready.status.success());
+    let stdout = String::from_utf8_lossy(&ready.stdout);
+    assert!(
+        stdout.contains("Identity: software-backed (owner-only file — not hardware-backed)"),
+        "{stdout}"
+    );
+
+    let marker = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(data_dir.join("server-identity.json")).unwrap())
+            .unwrap()
+    };
+    let before = marker()["fingerprint"].clone();
+    let rotated = settled(identity_cli(&servers, channel, &["rotate", "--yes"])).await;
+    assert!(
+        rotated.status.success(),
+        "rotate failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&rotated.stderr);
+    assert!(
+        stderr.contains("Replaced this server's identity key"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no remote or relay was told"), "{stderr}");
+    assert_ne!(marker()["fingerprint"], before, "a new key is in place");
+
+    let reset = settled(identity_cli(&servers, channel, &["reset", "--yes"])).await;
+    assert!(
+        reset.status.success(),
+        "reset failed: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert!(!data_dir.join("server-identity.json").exists());
+    let ready = run_server_cli(&servers, channel, "status").await;
+    assert!(
+        String::from_utf8_lossy(&ready.stdout).contains("Identity: not created yet"),
+        "{}",
+        String::from_utf8_lossy(&ready.stdout)
+    );
+    assert_eq!(
+        identity_status_json(&servers, channel).await["backing"]["kind"],
+        "none"
+    );
+
+    let stopped = run_server_cli(&servers, channel, "stop").await;
+    assert!(
+        stopped.status.success(),
+        "server stop failed: {}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+}
+
 #[tokio::test]
 async fn server_status_reports_authenticated_ready_and_missing_states() {
     let servers = DetachedServers::new();

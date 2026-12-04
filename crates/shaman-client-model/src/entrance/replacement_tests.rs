@@ -1086,6 +1086,54 @@ fn local_onboarded_tracks_health_and_is_monotonic_within_a_connection() {
     assert_eq!(model.local_onboarded(), Some(false));
 }
 
+/// How this machine's own Server's identity key stands is held as its
+/// lifecycle stream last said, whichever Outlook is on screen, and is none
+/// before it has said.
+#[test]
+fn the_own_servers_identity_standing_is_held_as_last_told() {
+    let mut model = model();
+    assert_eq!(model.identity_standing(), None);
+    let standing = shaman_protocol::IdentityStanding {
+        backing: shaman_protocol::IdentityBacking::Software {
+            tier: shaman_protocol::SoftwareFallbackTier::File,
+            fingerprint: "sha256:aa".to_owned(),
+            hardware_available: true,
+            notice_dismissed: false,
+        },
+        allow_software: None,
+        release_build: true,
+        blast_radius: shaman_protocol::IdentityBlastRadius {
+            peers: 1,
+            remotes: 2,
+            relay_logins: 3,
+        },
+        startup_serving_blocked: None,
+        runtime_permanent_failure: None,
+    };
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::IdentityStanding(standing.clone())),
+            moment: moment(),
+        },
+    );
+    assert_eq!(model.identity_standing(), Some(&standing));
+
+    let reset = shaman_protocol::IdentityStanding {
+        backing: shaman_protocol::IdentityBacking::None,
+        blast_radius: shaman_protocol::IdentityBlastRadius::default(),
+        ..standing
+    };
+    apply(
+        &mut model,
+        ClientEvent::Lifecycle {
+            event: Box::new(ManagedEvent::IdentityStanding(reset.clone())),
+            moment: moment(),
+        },
+    );
+    assert_eq!(model.identity_standing(), Some(&reset));
+}
+
 #[test]
 fn a_remote_session_update_skipping_an_unknown_change_raises_the_newer_remote_notice() {
     let mut model = turned_to_studio(SessionId::new());

@@ -23,6 +23,7 @@ fn refused(code: SessionErrorCode) -> anyhow::Error {
         code,
         message: "the server's own words".to_owned(),
         unreachable: None,
+        identity_problem: None,
     })
 }
 
@@ -79,6 +80,7 @@ async fn a_refused_upload_is_worded_as_the_server_refused_it_and_any_other_failu
         code: SessionErrorCode::UnsupportedAttachment,
         message: "Only PNG, JPEG, GIF, and WebP images can be attached".to_owned(),
         unreachable: None,
+        identity_problem: None,
     })
     .context("Attachment upload");
     assert_eq!(
@@ -194,6 +196,7 @@ fn an_unavailable_context_breakdown_maps_to_unavailable_not_failed() {
         code: shaman_protocol::SessionErrorCode::ContextBreakdownUnavailable,
         message: "This session's provider is not running".to_owned(),
         unreachable: None,
+        identity_problem: None,
     });
     assert_eq!(
         context_breakdown_refusal(&error),
@@ -352,6 +355,7 @@ async fn a_refused_promotion_says_why() {
                                   queue this Prompt instead"
                             .to_owned(),
                         unreachable: None,
+                        identity_problem: None,
                     },
                 ))
             }),

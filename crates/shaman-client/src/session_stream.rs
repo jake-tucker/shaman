@@ -636,6 +636,7 @@ mod tests {
                 code: SessionErrorCode::ServerReplaced,
                 message: "replaced".to_owned(),
                 unreachable: None,
+                identity_problem: None,
             }),
         ]));
         let backoff = Duration::from_millis(1);
@@ -710,6 +711,7 @@ mod tests {
                     code: SessionErrorCode::SessionNotFound,
                     message: "Session does not exist on this server instance".to_owned(),
                     unreachable: None,
+                    identity_problem: None,
                 },
             )),
         ]));
@@ -804,6 +806,7 @@ mod tests {
                     code: SessionErrorCode::RemoteNotFound,
                     message: "Remote not found".to_owned(),
                     unreachable: None,
+                    identity_problem: None,
                 },
             )),
         ]));

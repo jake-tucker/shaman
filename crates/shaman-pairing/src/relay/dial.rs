@@ -50,13 +50,21 @@ pub enum DialFailure {
     Mismatch { behind: Side, message: String },
     /// The Relay refused the Server, saying why.
     Refused(String),
+    /// The Server's identity key could not be got, as `message` says and
+    /// `problem` tells, so nothing was proven to the Relay.
+    IdentityUnavailable {
+        message: String,
+        problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
+    },
 }
 
 impl DialFailure {
     /// Why the Relay reads Unreachable, failing so.
     pub fn unreachable(self) -> RelayUnreachable {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) => RelayUnreachable {
+            Self::Unreachable(message)
+            | Self::Refused(message)
+            | Self::IdentityUnavailable { message, .. } => RelayUnreachable {
                 behind: None,
                 message,
             },
@@ -83,6 +91,10 @@ impl DialFailure {
                 ..RelayFailure::new(SessionErrorCode::RelayProtocolMismatch, message)
             },
             Self::Refused(message) => RelayFailure::new(SessionErrorCode::RelayRefused, message),
+            Self::IdentityUnavailable { message, problem } => RelayFailure {
+                identity_problem: problem,
+                ..RelayFailure::new(SessionErrorCode::RelayRefused, message)
+            },
         }
     }
 }
@@ -117,7 +129,10 @@ impl Dialer {
         let signer = match identity.material().await {
             Ok(material) => material.signer,
             Err(failure) if failure.code == SessionErrorCode::IdentityKeyUnavailable => {
-                return Err(DialFailure::Refused(failure.message));
+                return Err(DialFailure::IdentityUnavailable {
+                    message: failure.message,
+                    problem: failure.identity_problem,
+                });
             }
             Err(_) => return Err(unusable()),
         };

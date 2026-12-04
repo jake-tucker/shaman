@@ -1125,6 +1125,7 @@ mod tests {
                 code: crate::protocol::SessionErrorCode::PairingAuthenticationFailed,
                 message: "refused".to_owned(),
                 unreachable: None,
+                identity_problem: None,
             },
         )]));
         let backoff = Duration::from_millis(1);
@@ -1159,6 +1160,7 @@ mod tests {
                 code: crate::protocol::SessionErrorCode::RemoteNotFound,
                 message: "Remote not found".to_owned(),
                 unreachable: None,
+                identity_problem: None,
             },
         )]));
         let backoff = Duration::from_millis(1);

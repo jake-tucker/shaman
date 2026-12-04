@@ -1874,3 +1874,64 @@ async fn a_client_is_told_of_an_invite_spent_or_discarded() {
     laptop.shutdown().await;
     workstation.shutdown().await;
 }
+
+/// A machine whose identity key is refused for good — its marker naming
+/// another platform's hardware, as a data directory copied from another
+/// machine does — says so in each command that needs the key, on standard
+/// error, with what starting again would end and the command that does it,
+/// asking nothing.
+#[tokio::test]
+async fn commands_needing_a_key_refused_for_good_say_how_to_start_again() {
+    let relay = TestRelay::start().await;
+    let other = TestRelay::start().await;
+    let (address, other_address) = (relay.address(), other.address());
+    let machine = Machine::new("refused-key");
+    machine.log_in(&relay, &address).await;
+    machine
+        .succeed(&["relay", "serve-through", &address, "on"])
+        .await;
+    machine.succeed(&["relay", "add", &other_address]).await;
+    machine.succeed(&["server", "stop"]).await;
+    let data_dir = machine.servers.state_dir().join(machine.channel);
+    std::fs::remove_file(data_dir.join("server-identity.pk8")).expect("a key was made in the file");
+    let foreign = if cfg!(windows) {
+        "macos_secure_enclave"
+    } else {
+        "windows_tpm"
+    };
+    std::fs::write(
+        data_dir.join("server-identity.json"),
+        json!({
+            "kept_in": foreign,
+            "item": "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "fingerprint": "copied",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let refused = machine
+        .exits(FAILED, &["serve", "invite", "--no-addresses"])
+        .await;
+    let told = said(&refused.stderr);
+    assert_eq!(said(&refused.stdout), "", "no invite is printed");
+    assert!(
+        told.contains("Error: This server's identity key is kept in")
+            && told.contains(
+                "To start again with a new identity, ending 0 peers, 0 remotes and 1 relay \
+                 login: `shaman server identity reset --yes`"
+            ),
+        "{told}"
+    );
+
+    let refused = machine
+        .exits(FAILED, &["relay", "login", &other_address])
+        .await;
+    let told = said(&refused.stderr);
+    assert!(
+        told.contains(&format!(
+            "Error: Could not begin a login at {other_address}"
+        )) && told.contains("`shaman server identity reset --yes`"),
+        "{told}"
+    );
+}

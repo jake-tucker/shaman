@@ -3651,6 +3651,7 @@ fn session_delta_status_and_error_contracts_use_stable_provider_neutral_shapes()
             code: SessionErrorCode::InvalidWorkspace,
             message: "Workspace must be an existing local directory".to_owned(),
             unreachable: None,
+            identity_problem: None,
         })
         .expect("encode Session error"),
         json!({
@@ -4435,6 +4436,7 @@ fn an_unreachable_reason_a_newer_server_added_reads_as_none_and_keeps_its_error(
             code: SessionErrorCode::PairingConnectionFailed,
             message: "The Remote could not be reached".to_owned(),
             unreachable: None,
+            identity_problem: None,
         }
     );
 }

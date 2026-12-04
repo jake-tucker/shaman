@@ -131,6 +131,11 @@ pub enum ManagedEvent {
     /// How the Server's latest short code stands, as it connects and again
     /// whenever that changes. Never the code.
     ShortCode(shaman_protocol::ShortCodeStanding),
+    /// How the Server's identity key stands: pushed last on every connect,
+    /// and again whenever that changes — where it is kept, what replacing
+    /// it would end, and why it could not be used, where it could not.
+    /// The lifecycle stream is the local Server's, so it is always its own.
+    IdentityStanding(shaman_protocol::IdentityStanding),
     /// How the Server's latest Invite stands, as it connects, once one has been
     /// issued, and again as that changes.
     InviteStanding(shaman_protocol::InviteStanding),

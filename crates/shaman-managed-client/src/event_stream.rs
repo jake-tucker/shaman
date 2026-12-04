@@ -104,6 +104,11 @@ fn decode_event(event: Event, expected_instance_id: uuid::Uuid) -> Result<Manage
                 serde_json::from_str(&event.data).context("decode Remotes")?;
             Ok(ManagedEvent::Remotes(remotes))
         }
+        crate::protocol::IDENTITY_STANDING_EVENT => {
+            let standing: crate::protocol::IdentityStanding = serde_json::from_str(&event.data)
+                .context("decode how the server's identity key stands")?;
+            Ok(ManagedEvent::IdentityStanding(standing))
+        }
         ONBOARDED_EVENT => {
             let onboarded: bool = serde_json::from_str(&event.data)
                 .context("decode whether the server has been onboarded")?;

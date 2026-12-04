@@ -81,6 +81,7 @@ macro_rules! travels_as {
 
 pub mod approval;
 mod file_change_diffs;
+mod identity;
 pub mod questionnaire;
 pub mod session_projection;
 pub mod settings;
@@ -91,7 +92,7 @@ pub use workspace_paths::{MANAGED_WORKTREE_DIRECTORY, PathStyle, WorkspacePaths}
 /// The protocol version this build speaks: stated on every request a Peer
 /// makes of a Serving Server and on every answer that Server gives, and
 /// moved with every change to the wire (ADR-0078).
-pub const PROTOCOL_VERSION: u32 = 134;
+pub const PROTOCOL_VERSION: u32 = 135;
 
 /// The oldest protocol version this build still speaks with across a
 /// Pairing: a Peer or a Serving Server stating one at or above it is
@@ -146,6 +147,7 @@ pub use acp_registry::*;
 pub use attachment::*;
 pub use divided_usage::DividedUsage;
 pub use file_change_diffs::*;
+pub use identity::*;
 pub use pair_back::*;
 pub use pictures::*;
 pub use provider_inventory::*;
@@ -3155,6 +3157,10 @@ pub enum InviteOfferAnswer {
     Failed {
         serving: Option<ServingChange>,
         message: String,
+        /// Why this Server's identity key could not be got, where that is
+        /// why it failed (ADR-0096).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity_problem: Option<Box<IdentityKeyProblem>>,
     },
 }
 
@@ -8903,6 +8909,10 @@ pub enum SessionErrorCode {
     /// the key was done; none was made in its place, and the next use tries
     /// again.
     IdentityKeyUnavailable,
+    /// The Server's identity, or what its machine allows of it, could not be
+    /// changed as asked — what records it could not be written, say. The
+    /// message says how far it got.
+    IdentityUnchanged,
     /// The Server a request was for could not be reached: nothing answered
     /// where it was looked for, or the connection to it broke before it
     /// answered. No Server sends it; a Client's transport answers it in the
@@ -8947,6 +8957,25 @@ pub struct SessionError {
         deserialize_with = "known_unreachable_reason"
     )]
     pub unreachable: Option<UnreachableReason>,
+    /// Why this Server's identity key, which what was asked needed, could
+    /// not be got, and what can be done about it (ADR-0096). One this reader
+    /// cannot read reads as none, so the error is still read and its message
+    /// shown (ADR-0078).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "readable_identity_problem"
+    )]
+    pub identity_problem: Option<Box<IdentityKeyProblem>>,
+}
+
+/// An [`IdentityKeyProblem`] where this reader can read it, and `None` where
+/// a newer Server gave one in a shape this reader was built without.
+fn readable_identity_problem<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<IdentityKeyProblem>>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(deserializer)?
+        .and_then(|problem| serde_json::from_value(problem).ok()))
 }
 
 /// An [`UnreachableReason`] where it is one this reader knows, and `None`

@@ -103,6 +103,7 @@ fn too_large(upload: bool) -> TransportResponse {
                 MAX_ATTACHMENT_BYTES / (1024 * 1024)
             ),
             unreachable: None,
+            identity_problem: None,
         };
         transport::full_body(serde_json::to_vec(&refusal).expect("a Session error encodes"))
     } else {
@@ -121,6 +122,7 @@ fn unreached(failure: PairingFailure) -> SessionError {
         code: failure.code,
         message: failure.message,
         unreachable: failure.unreachable,
+        identity_problem: failure.identity_problem,
     }
 }
 
@@ -161,6 +163,7 @@ mod tests {
                 unreachable: Some(UnreachableReason::RelayLoginNeeded {
                     relay: "https://relay.example.com".to_owned(),
                 }),
+                identity_problem: None,
             }
         );
     }

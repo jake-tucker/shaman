@@ -21,7 +21,7 @@ use axum::{
 use futures_util::{Stream, stream};
 use tokio::sync::watch;
 
-use super::{AppState, decode_session_command, is_authenticated, session_error_response};
+use super::{AppState, decode_session_command, is_authenticated};
 use crate::{
     pairing::relay::RelayFailure,
     protocol::{
@@ -217,5 +217,14 @@ fn login_events(
 }
 
 fn failure_response(failure: RelayFailure) -> Response {
-    session_error_response(failure_status(&failure), failure.code, failure.message)
+    let status = failure_status(&failure);
+    super::error_response(
+        status,
+        crate::protocol::SessionError {
+            code: failure.code,
+            message: failure.message,
+            unreachable: None,
+            identity_problem: failure.identity_problem,
+        },
+    )
 }

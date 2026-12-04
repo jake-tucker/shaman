@@ -169,6 +169,7 @@ pub fn unreachable() -> SessionError {
         code: crate::protocol::SessionErrorCode::ServerUnreachable,
         message: "nothing answered".to_owned(),
         unreachable: None,
+        identity_problem: None,
     }
 }
 

@@ -1,0 +1,1258 @@
+//! Administering a Server's identity key (ADR-0096): how it stands, where a
+//! new one may be kept, replacing it (`rotate`) and starting again without
+//! it (`reset`). Both end every Pairing and Relay Login the Server has, and
+//! run inside a running Server — holding Serving still, never stopping the
+//! Server, its attached Clients or its Turns — or on a data directory no
+//! Server runs over.
+//!
+//! What a Pairing or a Login was made under is cleared before the marker
+//! saying which key the Server has is written anew or deleted, so however
+//! far either gets before it stops, no record outlives the key it was made
+//! under. A replacement is made, and signs, before anything else changes,
+//! so one that cannot be made changes nothing at all.
+//!
+//! This is server administration: refused to Peers, and offered to no
+//! Sidekick.
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex, Weak},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use tokio::sync::watch;
+
+use crate::{
+    protocol::{
+        self, HardwareProbeOutcome, HardwareProbeStatus, IdentityBlastRadius, IdentityCleared,
+        IdentityKeyProblem, IdentityResetAnswer, IdentityRotateAnswer, IdentityStanding,
+        IdentityStatus, ServingSettings, SettingsSnapshot,
+    },
+    relays::RelayController,
+    serving::{
+        HardwareProbe, IdentityBacking, IdentityKey, IdentityKeyUnavailable, IdentityPause,
+        IdentityPolicy, ServingController, SoftwareFallbackTier,
+    },
+};
+
+/// How long the Remotes and Relays a Server is about to give up its
+/// identity key before are given, all at once, to hear it forget them.
+pub(crate) const FORGET_BUDGET: Duration = Duration::from_secs(2);
+
+/// What a Server's identity is administered alongside, as it runs or as it
+/// rests.
+pub(crate) struct AdminRun {
+    /// The Settings in force, where a Server runs: what Serving is started
+    /// under again once a key is replaced. None, over a data directory no
+    /// Server runs over, where nothing is asked of a Remote or a Relay.
+    pub(crate) settings: Option<watch::Receiver<SettingsSnapshot>>,
+    /// Whether this is a release build, as it ships.
+    pub(crate) release_build: bool,
+    /// How long the Remotes and Relays are given to hear the Server forget
+    /// them, as [`FORGET_BUDGET`] is.
+    pub(crate) forget_budget: Duration,
+}
+
+/// A Server's identity, administered. Cloning it shares the one.
+#[derive(Clone)]
+pub(crate) struct IdentityAdmin(Arc<Inner>);
+
+struct Inner {
+    identity: IdentityKey,
+    serving: ServingController,
+    relays: RelayController,
+    data_dir: PathBuf,
+    run: AdminRun,
+    /// How the identity stands, as the Server's Clients are told.
+    standing: watch::Sender<IdentityStanding>,
+    /// Whether the hardware was found able to keep a key, and for which
+    /// software-backed key's fingerprint it was asked.
+    hardware_available: StdMutex<Option<(String, bool)>>,
+    /// Why Serving, asked for as the Server started, could not start for
+    /// want of the key, until it starts or the identity is started again.
+    startup_blocked: StdMutex<Option<IdentityKeyProblem>>,
+    /// Held across whatever changes the identity or its policy, so one runs
+    /// at a time.
+    changing: tokio::sync::Mutex<()>,
+}
+
+impl IdentityAdmin {
+    /// The identity `identity` of the Server Serving as `serving`, with its
+    /// Relays `relays`, administered alongside `run`.
+    pub(crate) fn new(
+        identity: IdentityKey,
+        serving: ServingController,
+        relays: RelayController,
+        run: AdminRun,
+    ) -> Self {
+        let data_dir = serving.redeemer().data_dir().to_owned();
+        let admin = Self(Arc::new(Inner {
+            identity,
+            serving,
+            relays,
+            data_dir,
+            run,
+            standing: watch::Sender::new(IdentityStanding {
+                backing: protocol::IdentityBacking::None,
+                allow_software: None,
+                release_build: false,
+                blast_radius: IdentityBlastRadius::default(),
+                startup_serving_blocked: None,
+                runtime_permanent_failure: None,
+            }),
+            hardware_available: StdMutex::default(),
+            startup_blocked: StdMutex::default(),
+            changing: tokio::sync::Mutex::default(),
+        }));
+        admin.refresh();
+        admin
+    }
+
+    /// The identity of the Server of `config`'s channel, administered over
+    /// its data directory where no Server runs over it: as that Server would
+    /// keep its key, asking no Remote or Relay anything and starting no
+    /// Serving. Whoever asks for it holds the channel's election lock, so no
+    /// Server starts over the directory meanwhile.
+    pub(crate) fn at_rest(config: &crate::RuntimeConfig) -> Result<Self> {
+        let data_dir = config.data_dir();
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("create the data directory {data_dir:?}"))?;
+        let timings = crate::server::ServerTimings::default();
+        let identity = IdentityKey::kept_in(
+            data_dir,
+            crate::serving::IdentityKeeping::for_this_machine(
+                config.channel(),
+                config.identity_store(),
+                timings.identity_store_timeout,
+                timings.identity_sign_timeout,
+            ),
+        );
+        let serving = ServingController::new(
+            identity.clone(),
+            |identity| {
+                crate::pairing::Redeemer::new(
+                    data_dir,
+                    timings.pairing_protocol,
+                    identity,
+                    crate::pairing::RedeemerTimings::default(),
+                )
+            },
+            timings.invite_ttl,
+            // Nothing is Served, so nothing is carried on to a Session API.
+            "http://127.0.0.1:9".to_owned(),
+            String::new(),
+        )?;
+        let relays = RelayController::new(
+            data_dir,
+            protocol::WorkspacePaths::default(),
+            serving.clone(),
+            crate::relays::RelayTimings {
+                answer_timeout: timings.relay_answer_timeout,
+                retry_initial: timings.relay_retry_initial,
+                retry_max: timings.relay_retry_max,
+                heartbeat_interval: timings.relay_heartbeat_interval,
+                heartbeat_timeout: timings.relay_heartbeat_timeout,
+            },
+            uuid::Uuid::new_v4(),
+        )?;
+        Ok(Self::new(
+            identity,
+            serving,
+            relays,
+            AdminRun {
+                settings: None,
+                release_build: crate::serving::this_build_ships(),
+                forget_budget: FORGET_BUDGET,
+            },
+        ))
+    }
+
+    /// Follows what changes how the identity stands for as long as the
+    /// Server runs, telling its Clients; and, where a release build keeps
+    /// its key in software already, asks the hardware once, off the async
+    /// workers, whether it could keep one instead. Nothing else asks the
+    /// hardware anything until a use of the key does.
+    pub(crate) fn start(&self) {
+        let inner = &self.0;
+        if inner.run.release_build
+            && matches!(
+                inner.identity.inspect().map(|inspected| inspected.backing),
+                Ok(IdentityBacking::Software { .. })
+            )
+        {
+            let admin = self.clone();
+            tokio::spawn(async move {
+                let (_, probed) = admin.0.identity.probe_hardware().await;
+                admin.note_probe(&probed);
+                admin.refresh();
+            });
+        }
+        let followed = Arc::downgrade(&self.0);
+        let mut peers = inner.serving.peer_changes();
+        let mut remotes = inner.serving.redeemer().listing_changes();
+        let mut relays = inner.relays.subscribe();
+        let mut refusals = inner.identity.refusals();
+        let mut serving = inner.serving.serving();
+        tokio::spawn(async move {
+            loop {
+                let changed = tokio::select! {
+                    changed = peers.changed() => changed.is_ok(),
+                    changed = remotes.changed() => changed.is_ok(),
+                    changed = relays.changed() => changed.is_ok(),
+                    changed = refusals.changed() => changed.is_ok(),
+                    changed = serving.changed() => changed.is_ok(),
+                };
+                let Some(inner) = Weak::upgrade(&followed) else {
+                    break;
+                };
+                if !changed {
+                    break;
+                }
+                if serving.borrow_and_update().serving {
+                    *inner.startup_blocked() = None;
+                }
+                IdentityAdmin(inner).refresh();
+            }
+        });
+    }
+
+    /// How the identity stands, as the Server's Clients are told, moving on
+    /// as that changes.
+    pub(crate) fn standing(&self) -> watch::Receiver<IdentityStanding> {
+        self.0.standing.subscribe()
+    }
+
+    /// Notes that Serving, asked for as the Server started, could not start
+    /// as `failed` says: where that was for want of the key, its Clients are
+    /// told why until Serving starts or the identity is started again.
+    pub(crate) fn note_startup_failure(&self, failed: &anyhow::Error) {
+        let Some(unavailable) = failed
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<IdentityKeyUnavailable>())
+        else {
+            return;
+        };
+        *self.0.startup_blocked() = Some(unavailable.problem());
+        self.refresh();
+    }
+
+    /// How the identity stands now: asking the hardware whether it could
+    /// keep a key only where `probe` says, and nothing else of any store.
+    pub(crate) async fn status(&self, probe: bool) -> Result<IdentityStatus> {
+        let inner = &self.0;
+        let hardware_probe = if probe {
+            let (backend, probed) = inner.identity.probe_hardware().await;
+            self.note_probe(&probed);
+            Some(probe_status(backend, &probed))
+        } else {
+            None
+        };
+        let inspected = inner.identity.inspect()?;
+        Ok(IdentityStatus {
+            backing: self.backing(&inspected.backing, &inspected.policy),
+            allow_software: inspected.policy.allow_software.map(Into::into),
+            dismissed_software_notice_fingerprint: inspected
+                .policy
+                .dismissed_software_notice_fingerprint,
+            blast_radius: self.blast_radius(),
+            identity_store_override: inner
+                .identity
+                .chosen_store()
+                .map(|chosen| chosen.to_string()),
+            hardware_probe,
+            release_build: inner.run.release_build,
+        })
+    }
+
+    /// Allows a new key to be kept in the software `tier` where no hardware
+    /// can keep it, on this machine alone; Serving its Settings ask for that
+    /// could not start for want of a key tries again at once.
+    pub(crate) async fn allow_software(
+        &self,
+        tier: protocol::SoftwareFallbackTier,
+    ) -> Result<IdentityStatus> {
+        let tier = match tier {
+            protocol::SoftwareFallbackTier::System => SoftwareFallbackTier::System,
+            protocol::SoftwareFallbackTier::File => SoftwareFallbackTier::File,
+            protocol::SoftwareFallbackTier::Unknown => {
+                return Err(anyhow!(
+                    "this server knows no such software to keep a key in"
+                ));
+            }
+        };
+        self.change_policy(|policy| policy.allow_software = Some(tier))
+            .await?;
+        self.retry_unstarted_serving().await;
+        self.status(false).await
+    }
+
+    /// Allows no software to keep a new key: hardware alone, or none. A key
+    /// kept in software already stays as it is.
+    pub(crate) async fn require_hardware(&self) -> Result<IdentityStatus> {
+        self.change_policy(|policy| policy.allow_software = None)
+            .await?;
+        self.status(false).await
+    }
+
+    /// Dismisses, for good, the notice that hardware could keep the
+    /// software-backed key whose fingerprint is `fingerprint` instead.
+    pub(crate) async fn dismiss_software_notice(&self, fingerprint: String) -> Result<()> {
+        self.change_policy(|policy| {
+            policy.dismissed_software_notice_fingerprint = Some(fingerprint);
+        })
+        .await
+    }
+
+    /// Replaces the identity key with a new one, kept as
+    /// [`IdentityKey::make_replacement`] keeps it, ending every Pairing and
+    /// Relay Login: the replacement made and signing first, so failing that
+    /// changes nothing; then, where a Server runs, every Remote and Relay
+    /// asked under the old key to forget it, all within the budget; then
+    /// every record of a Pairing or a Login cleared, and only then the
+    /// marker written, naming the new key. The old key is deleted after,
+    /// the software this machine allowed forgotten, and Serving, where its
+    /// Settings ask for it, started again under the new key.
+    pub(crate) async fn rotate(&self) -> Result<IdentityRotateAnswer> {
+        let inner = &self.0;
+        let changing = inner.changing.lock().await;
+        let replacement = inner.identity.make_replacement().await?;
+        let mut pause = inner.serving.pause_for_identity().await;
+        let (remote_withdrawals_attempted, relay_forgets_attempted) =
+            if inner.run.settings.is_some() {
+                let budget = inner.run.forget_budget;
+                tokio::join!(
+                    inner
+                        .serving
+                        .redeemer()
+                        .ask_every_remote_to_withdraw(budget),
+                    inner.relays.ask_every_relay_to_forget(budget),
+                )
+            } else {
+                (0, 0)
+            };
+        let ended = match self.end_everything(&mut pause).await {
+            Ok(ended) => ended,
+            Err(failed) => {
+                inner.identity.discard(replacement).await;
+                self.resume(pause).await;
+                return Err(failed);
+            }
+        };
+        let replaced = match inner.identity.take_up(replacement).await {
+            Ok(replaced) => replaced,
+            Err(failed) => {
+                self.resume(pause).await;
+                return Err(failed);
+            }
+        };
+        self.forget_what_the_key_said();
+        self.resume(pause).await;
+        drop(changing);
+        self.refresh();
+        Ok(IdentityRotateAnswer {
+            status: self.status(false).await?,
+            old_fingerprint: replaced.old_fingerprint,
+            cleared: IdentityCleared {
+                remote_withdrawals_attempted: remote_withdrawals_attempted as u64,
+                relay_forgets_attempted: relay_forgets_attempted as u64,
+                ..ended
+            },
+        })
+    }
+
+    /// Starts again without the identity key, ending every Pairing and Relay
+    /// Login and asking no one anything: every record of a Pairing or a Login
+    /// cleared first, and only then the marker deleted, with any key file,
+    /// and what kept the key after. No key is made until the next use of one,
+    /// so Serving stays stopped until then, whatever its Settings ask.
+    pub(crate) async fn reset(&self) -> Result<IdentityResetAnswer> {
+        let inner = &self.0;
+        let changing = inner.changing.lock().await;
+        let mut pause = inner.serving.pause_for_identity().await;
+        let ended = match self.end_everything(&mut pause).await {
+            Ok(ended) => ended,
+            Err(failed) => {
+                self.resume(pause).await;
+                return Err(failed);
+            }
+        };
+        let let_go = inner.identity.let_go().await;
+        pause.leave_unstarted(self.serving_settings());
+        let replaced = let_go?;
+        self.forget_what_the_key_said();
+        drop(changing);
+        self.refresh();
+        Ok(IdentityResetAnswer {
+            status: self.status(false).await?,
+            old_fingerprint: replaced.old_fingerprint,
+            cleared: ended,
+        })
+    }
+
+    /// Ends every Pairing, then every Relay Login, as a Server giving up its
+    /// identity key does.
+    async fn end_everything(&self, pause: &mut IdentityPause) -> Result<IdentityCleared> {
+        let ended = pause.end_every_pairing().await?;
+        let relay_logins = self
+            .0
+            .relays
+            .forget_every_login()
+            .await
+            .context("forget this server's relay logins")?;
+        Ok(IdentityCleared {
+            peers_cleared: ended.peers as u64,
+            remotes_cleared: ended.remotes as u64,
+            relay_logins_cleared: relay_logins as u64,
+            ..IdentityCleared::default()
+        })
+    }
+
+    /// Lets Serving held still go on, started again where its Settings ask
+    /// for it; where it cannot start, its listener says why.
+    async fn resume(&self, pause: IdentityPause) {
+        if let Err(failed) = pause.resume(self.serving_settings()).await {
+            tracing::warn!(
+                "Serving could not start again under this server's identity: {failed:#}"
+            );
+            self.note_startup_failure(&failed);
+        }
+    }
+
+    /// Forgets what was found of the key let go of: whether hardware could
+    /// keep one in its place, and why Serving could not start for want of it.
+    fn forget_what_the_key_said(&self) {
+        *self
+            .0
+            .hardware_available
+            .lock()
+            .expect("hardware availability lock is not poisoned") = None;
+        *self.0.startup_blocked() = None;
+    }
+
+    /// Changes this machine's identity policy as `change` says, telling the
+    /// Server's Clients.
+    async fn change_policy(&self, change: impl FnOnce(&mut IdentityPolicy)) -> Result<()> {
+        let changing = self.0.changing.lock().await;
+        let mut policy = IdentityPolicy::read(&self.0.data_dir)?;
+        change(&mut policy);
+        policy.write(&self.0.data_dir)?;
+        drop(changing);
+        self.refresh();
+        Ok(())
+    }
+
+    /// Starts Serving its Settings ask for that is not running, as the
+    /// software just allowed may let it.
+    async fn retry_unstarted_serving(&self) {
+        let inner = &self.0;
+        let Some(settings) = self.serving_settings().filter(|settings| settings.enabled) else {
+            return;
+        };
+        if inner.serving.is_serving() {
+            return;
+        }
+        match inner.serving.adopt(settings).await {
+            Ok(()) => *inner.startup_blocked() = None,
+            Err(failed) => {
+                tracing::warn!("Serving still could not start: {failed:#}");
+                self.note_startup_failure(&failed);
+            }
+        }
+        self.refresh();
+    }
+
+    /// The Serving Settings in force, where a Server runs.
+    fn serving_settings(&self) -> Option<ServingSettings> {
+        self.0
+            .run
+            .settings
+            .as_ref()
+            .map(|settings| settings.borrow().settings.serving.clone())
+    }
+
+    /// Notes what the hardware answered of whether it could keep a key, for
+    /// the software-backed key kept now.
+    fn note_probe(&self, probed: &HardwareProbe) {
+        let Ok(IdentityBacking::Software { fingerprint, .. }) =
+            self.0.identity.inspect().map(|inspected| inspected.backing)
+        else {
+            return;
+        };
+        *self
+            .0
+            .hardware_available
+            .lock()
+            .expect("hardware availability lock is not poisoned") =
+            Some((fingerprint, *probed == HardwareProbe::Available));
+    }
+
+    /// Where the key is kept, as the Server's Clients are told.
+    fn backing(
+        &self,
+        backing: &IdentityBacking,
+        policy: &IdentityPolicy,
+    ) -> protocol::IdentityBacking {
+        match backing {
+            IdentityBacking::None => protocol::IdentityBacking::None,
+            IdentityBacking::Hardware {
+                backend,
+                fingerprint,
+            } => protocol::IdentityBacking::Hardware {
+                backend: (*backend).to_owned(),
+                fingerprint: fingerprint.clone(),
+            },
+            IdentityBacking::Software { tier, fingerprint } => {
+                let hardware_available = self
+                    .0
+                    .hardware_available
+                    .lock()
+                    .expect("hardware availability lock is not poisoned")
+                    .as_ref()
+                    .is_some_and(|(asked, available)| asked == fingerprint && *available);
+                protocol::IdentityBacking::Software {
+                    tier: (*tier).into(),
+                    fingerprint: fingerprint.clone(),
+                    hardware_available,
+                    notice_dismissed: policy.dismissed_software_notice_fingerprint.as_deref()
+                        == Some(fingerprint),
+                }
+            }
+        }
+    }
+
+    /// What a new identity would end now.
+    fn blast_radius(&self) -> IdentityBlastRadius {
+        let inner = &self.0;
+        IdentityBlastRadius {
+            peers: inner.serving.peer_count() as u64,
+            remotes: inner.serving.redeemer().committed_remotes().len() as u64,
+            relay_logins: inner.relays.login_count() as u64,
+        }
+    }
+
+    /// Tells the Server's Clients how the identity stands, where that
+    /// changed.
+    fn refresh(&self) {
+        let inner = &self.0;
+        let (backing, allow_software) = match inner.identity.inspect() {
+            Ok(inspected) => (
+                self.backing(&inspected.backing, &inspected.policy),
+                inspected.policy.allow_software.map(Into::into),
+            ),
+            Err(unread) => {
+                tracing::warn!("could not read how this server's identity key stands: {unread:#}");
+                (protocol::IdentityBacking::None, None)
+            }
+        };
+        let standing = IdentityStanding {
+            backing,
+            allow_software,
+            release_build: inner.run.release_build,
+            blast_radius: self.blast_radius(),
+            startup_serving_blocked: inner.startup_blocked().clone(),
+            runtime_permanent_failure: inner.identity.refusals().borrow().clone(),
+        };
+        inner.standing.send_if_modified(|told| {
+            let changed = *told != standing;
+            *told = standing;
+            changed
+        });
+    }
+}
+
+impl Inner {
+    fn startup_blocked(&self) -> std::sync::MutexGuard<'_, Option<IdentityKeyProblem>> {
+        self.startup_blocked
+            .lock()
+            .expect("startup block lock is not poisoned")
+    }
+}
+
+/// What the hardware, named `backend`, answered of whether it could keep a
+/// key now, as its user is told.
+fn probe_status(backend: &str, probed: &HardwareProbe) -> HardwareProbeStatus {
+    let (outcome, cause, remediation) = match probed {
+        HardwareProbe::Available => (HardwareProbeOutcome::Available, None, None),
+        HardwareProbe::FixableBlock(cause) => (
+            HardwareProbeOutcome::FixableBlock,
+            Some(cause.told()),
+            Some(cause.remediation().to_owned()),
+        ),
+        HardwareProbe::Unavailable(cause) => (
+            HardwareProbeOutcome::Unavailable,
+            Some(cause.told()),
+            Some(cause.remediation().to_owned()),
+        ),
+        HardwareProbe::Transient(detail) => (
+            HardwareProbeOutcome::Transient,
+            Some(format!("it did not answer ({detail})")),
+            Some("Try again shortly.".to_owned()),
+        ),
+    };
+    HardwareProbeStatus {
+        backend: backend.to_owned(),
+        outcome,
+        cause,
+        remediation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path};
+
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        pairing::{StoredRemote, fingerprint, relay::RELAYS_FILE},
+        protocol::{IdentityProblemDisposition, Remote, RemoteStatus, WorkspacePaths},
+        relays::RelayTimings,
+        serving::{
+            FakeHardwareKeyStore, FakeIdentityStore, FakeKind, HardwareCause, HardwareError,
+            IdentityKeeping, PermanentLossReason, Selection,
+        },
+    };
+
+    /// A Server's data directory, its identity kept in `hardware` first and
+    /// in software only as its machine allows, and what administers it.
+    struct Fixture {
+        directory: tempfile::TempDir,
+        hardware: Arc<FakeHardwareKeyStore>,
+        store: Arc<FakeIdentityStore>,
+        settings: watch::Sender<SettingsSnapshot>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                directory: tempfile::tempdir().unwrap(),
+                hardware: Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm)),
+                store: Arc::new(FakeIdentityStore::default()),
+                settings: watch::Sender::new(SettingsSnapshot::default()),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            self.directory.path()
+        }
+
+        fn identity(&self) -> IdentityKey {
+            IdentityKey::kept_in(
+                self.path(),
+                IdentityKeeping {
+                    store: self.store.clone(),
+                    hardware: self.hardware.clone(),
+                    selection: Selection::ReleaseHardware,
+                    channel: "test".to_owned(),
+                    store_timeout: Duration::from_secs(10),
+                },
+            )
+        }
+
+        /// The Server over the directory as its records stand now, its
+        /// administration run as a running Server's is where `running`, and
+        /// as a data directory's no Server runs over otherwise.
+        fn admin(&self, running: bool, release_build: bool) -> IdentityAdmin {
+            let identity = self.identity();
+            let serving = ServingController::for_tests(
+                self.path(),
+                identity.clone(),
+                "http://127.0.0.1:9".to_owned(),
+            );
+            let relays = RelayController::new(
+                self.path(),
+                WorkspacePaths::default(),
+                serving.clone(),
+                RelayTimings {
+                    answer_timeout: Duration::from_secs(30),
+                    retry_initial: Duration::from_secs(30),
+                    retry_max: Duration::from_secs(30),
+                    heartbeat_interval: Duration::from_secs(30),
+                    heartbeat_timeout: Duration::from_secs(30),
+                },
+                Uuid::new_v4(),
+            )
+            .unwrap();
+            IdentityAdmin::new(
+                identity,
+                serving,
+                relays,
+                AdminRun {
+                    settings: running.then(|| self.settings.subscribe()),
+                    release_build,
+                    forget_budget: Duration::from_millis(100),
+                },
+            )
+        }
+
+        /// Asks for Serving, its listener on loopback.
+        fn serve(&self) {
+            self.settings.send_modify(|snapshot| {
+                snapshot.settings.serving = ServingSettings {
+                    enabled: true,
+                    listener: true,
+                    port: 0,
+                    bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+                    relays: Vec::new(),
+                };
+            });
+        }
+
+        /// Makes the first key in the file, as a machine with no hardware
+        /// that allows the file does.
+        async fn key_in_file(&self) -> Vec<u8> {
+            IdentityPolicy {
+                allow_software: Some(SoftwareFallbackTier::File),
+                ..IdentityPolicy::default()
+            }
+            .write(self.path())
+            .unwrap();
+            self.hardware
+                .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+            let key = self.identity().public_key().await.unwrap();
+            self.hardware.set_probe(HardwareProbe::Available);
+            key
+        }
+
+        /// Records two Peers, a tombstone, one Remote at `remote_way`, and
+        /// two Relays, one logged in at `logged_in_relay` and Served through,
+        /// its Login lapsed, the other never logged in at.
+        fn pair(&self, remote_way: std::net::SocketAddr, logged_in_relay: &str) {
+            self.write(
+                "peers.json",
+                &json!([{"id": "one", "public_key": [1]}, {"id": "two", "public_key": [2]}]),
+            );
+            self.write("revoked-peers.json", &json!(["gone"]));
+            let remote = StoredRemote {
+                remote: Remote {
+                    name: "studio".to_owned(),
+                    fingerprint: "studio-key".to_owned(),
+                    ways: vec![crate::protocol::Way::Direct(remote_way)],
+                    status: RemoteStatus::Available,
+                    icon: None,
+                },
+                public_key: vec![3],
+                answered: Vec::new(),
+                generation: 0,
+                offer: None,
+                uncommitted: false,
+            };
+            self.write("remotes.json", &serde_json::to_value(vec![remote]).unwrap());
+            self.write(
+                RELAYS_FILE,
+                &json!([
+                    {
+                        "address": logged_in_relay,
+                        "logged_in": true,
+                        "login_needed": true,
+                        "serve_through": true,
+                        "untold_lapse": Uuid::new_v4(),
+                    },
+                    {"address": "https://other.example.com", "serve_through": true},
+                ]),
+            );
+        }
+
+        fn write(&self, file: &str, value: &Value) {
+            fs::write(self.path().join(file), serde_json::to_vec(value).unwrap()).unwrap();
+        }
+
+        fn read(&self, file: &str) -> Value {
+            serde_json::from_slice(&fs::read(self.path().join(file)).unwrap()).unwrap()
+        }
+    }
+
+    /// An address that takes connections and never answers what is asked
+    /// over them, as a Remote or a Relay that hangs does, held open for as
+    /// long as the listener is.
+    fn hanging() -> (std::net::TcpListener, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, address)
+    }
+
+    /// Replacing the identity while the Server runs puts a new key, made and
+    /// marked in hardware, in place of the one it had in software: every
+    /// Pairing and Relay Login it had ends, each Remote and Relay is asked
+    /// under the old key to forget it, and however long they take to answer,
+    /// no longer than the budget is spent on them. Each Relay entry stays,
+    /// with its user's choice to Serve through it, needing a login, its
+    /// lapse forgotten; the old key and the software the machine allowed go,
+    /// and every use of the key gets the new one from then on.
+    #[tokio::test]
+    async fn rotating_replaces_the_key_and_ends_every_pairing_and_login() {
+        let fixture = Fixture::new();
+        let old_key = fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        let (_relay, relay_way) = hanging();
+        let relay = format!("http://{relay_way}");
+        fixture.pair(remote_way, &relay);
+        let admin = fixture.admin(true, false);
+        assert_eq!(
+            admin.status(false).await.unwrap().blast_radius,
+            IdentityBlastRadius {
+                peers: 2,
+                remotes: 1,
+                relay_logins: 1,
+            }
+        );
+
+        let begun = tokio::time::Instant::now();
+        let rotated = admin.rotate().await.unwrap();
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "the Remote and Relay that never answer are given the budget alone"
+        );
+
+        assert_eq!(rotated.old_fingerprint, Some(fingerprint(&old_key)));
+        assert_eq!(
+            rotated.cleared,
+            IdentityCleared {
+                peers_cleared: 2,
+                remotes_cleared: 1,
+                relay_logins_cleared: 1,
+                remote_withdrawals_attempted: 1,
+                relay_forgets_attempted: 1,
+            }
+        );
+        let protocol::IdentityBacking::Hardware {
+            backend,
+            fingerprint: new_fingerprint,
+        } = &rotated.status.backing
+        else {
+            panic!(
+                "the new key is hardware-backed: {:?}",
+                rotated.status.backing
+            );
+        };
+        assert_eq!(backend, "TPM 2.0");
+        assert_eq!(rotated.status.blast_radius, IdentityBlastRadius::default());
+        assert_eq!(
+            rotated.status.allow_software, None,
+            "the file is no longer allowed"
+        );
+
+        assert_eq!(fixture.read("peers.json"), json!([]));
+        assert_eq!(fixture.read("revoked-peers.json"), json!([]));
+        assert_eq!(fixture.read("remotes.json"), json!([]));
+        assert_eq!(
+            fixture.read(RELAYS_FILE),
+            json!([
+                {"address": relay, "logged_in": false, "login_needed": false, "serve_through": true},
+                {"address": "https://other.example.com", "logged_in": false, "login_needed": false, "serve_through": true},
+            ]),
+            "each entry stays, with its choice to Serve through it, and no Login"
+        );
+        assert_eq!(fixture.read("server-identity.json")["kept_in"], "linux_tpm");
+        assert!(
+            !fixture.path().join("server-identity.pk8").exists(),
+            "the old key is deleted"
+        );
+        assert_eq!(fixture.hardware.key_count(), 1);
+
+        let in_use = admin.0.identity.public_key().await.unwrap();
+        assert_eq!(&fingerprint(&in_use), new_fingerprint);
+        assert_ne!(in_use, old_key);
+        assert_eq!(
+            fixture.identity().public_key().await.unwrap(),
+            in_use,
+            "the next start gets the new key"
+        );
+    }
+
+    /// A replacement that cannot be made changes nothing at all: every
+    /// record of a Pairing or a Login, the marker and the key in use stay as
+    /// they were, and the refusal says why in kind.
+    #[tokio::test]
+    async fn a_replacement_that_cannot_be_made_changes_nothing() {
+        let fixture = Fixture::new();
+        let old_key = fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        fixture.pair(remote_way, "https://relay.example.com");
+        let records = [
+            "peers.json",
+            "revoked-peers.json",
+            "remotes.json",
+            RELAYS_FILE,
+        ]
+        .map(|file| fixture.read(file));
+        let marker = fixture.read("server-identity.json");
+        let admin = fixture.admin(true, false);
+        fixture
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+
+        let refused = admin.rotate().await.unwrap_err();
+        let unavailable = refused
+            .downcast_ref::<IdentityKeyUnavailable>()
+            .expect("the refusal says why the key could not be made");
+        assert_eq!(
+            unavailable.problem().disposition,
+            IdentityProblemDisposition::RemediationOnly
+        );
+        assert_eq!(
+            [
+                "peers.json",
+                "revoked-peers.json",
+                "remotes.json",
+                RELAYS_FILE
+            ]
+            .map(|file| fixture.read(file)),
+            records
+        );
+        assert_eq!(fixture.read("server-identity.json"), marker);
+        assert_eq!(admin.0.identity.public_key().await.unwrap(), old_key);
+        assert_eq!(fixture.hardware.key_count(), 0, "nothing is left of it");
+        assert_eq!(admin.status(false).await.unwrap().blast_radius.peers, 2);
+    }
+
+    /// Records that cannot be cleared leave the key as it was: the
+    /// replacement made is deleted, no marker names it, and Serving its
+    /// Settings ask for goes on under the old key.
+    #[tokio::test]
+    async fn records_that_cannot_be_cleared_leave_the_key_as_it_was() {
+        let fixture = Fixture::new();
+        let old_key = fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        fixture.pair(remote_way, "https://relay.example.com");
+        fixture.serve();
+        let admin = fixture.admin(true, false);
+        admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap();
+        let marker = fixture.read("server-identity.json");
+        // Nothing can be renamed over a directory holding something.
+        fs::remove_file(fixture.path().join("peers.json")).unwrap();
+        fs::create_dir(fixture.path().join("peers.json")).unwrap();
+        fs::write(fixture.path().join("peers.json").join("held"), b"").unwrap();
+
+        admin.rotate().await.unwrap_err();
+        assert_eq!(fixture.read("server-identity.json"), marker);
+        assert_eq!(admin.0.identity.public_key().await.unwrap(), old_key);
+        assert_eq!(
+            fixture.hardware.key_count(),
+            0,
+            "the replacement is deleted"
+        );
+        assert_eq!(
+            fixture.read(RELAYS_FILE)[0]["logged_in"],
+            true,
+            "nothing past the records that failed is cleared"
+        );
+        assert!(admin.0.serving.is_serving(), "Serving goes on");
+    }
+
+    /// Every record of a Pairing is cleared before the marker naming the new
+    /// key is written: a marker that cannot be written leaves no record
+    /// behind to outlive the key it was made under.
+    #[tokio::test]
+    async fn records_are_cleared_before_the_new_marker_is_written() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        fixture.pair(remote_way, "https://relay.example.com");
+        let admin = fixture.admin(false, false);
+        admin.0.identity.public_key().await.unwrap();
+        // Nothing can be renamed over a directory holding something.
+        let marker = fixture.path().join("server-identity.json");
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("held"), b"").unwrap();
+
+        admin.rotate().await.unwrap_err();
+        assert!(marker.is_dir(), "no marker names the new key");
+        assert_eq!(fixture.read("peers.json"), json!([]));
+        assert_eq!(fixture.read("remotes.json"), json!([]));
+        assert_eq!(fixture.read(RELAYS_FILE)[0]["logged_in"], false);
+    }
+
+    /// Replacing the identity of a Server Serving starts Serving again
+    /// under the new key, its listener open, without its being asked.
+    #[tokio::test]
+    async fn rotating_starts_serving_again_under_the_new_key() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        fixture.serve();
+        let admin = fixture.admin(true, false);
+        admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap();
+
+        let rotated = admin.rotate().await.unwrap();
+        assert!(admin.0.serving.is_serving());
+        assert!(admin.0.serving.address().is_some(), "the listener is open");
+        assert_eq!(
+            Some(fingerprint(
+                &admin.0.serving.identity_key().public_key().await.unwrap()
+            )),
+            rotated.status.backing.fingerprint().map(str::to_owned)
+        );
+    }
+
+    /// Starting again without the identity ends every Pairing and Relay
+    /// Login, clearing their records first, then deletes the marker and the
+    /// key file and leaves no key until the next use of one makes it:
+    /// Serving stays stopped meanwhile, whatever its Settings ask. The
+    /// software the machine allows stays allowed, and the notice it
+    /// dismissed is forgotten.
+    #[tokio::test]
+    async fn resetting_ends_every_pairing_and_leaves_no_key_until_the_next_use() {
+        let fixture = Fixture::new();
+        let old_key = fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        fixture.pair(remote_way, "https://relay.example.com");
+        fixture.serve();
+        let admin = fixture.admin(true, false);
+        admin
+            .dismiss_software_notice(fingerprint(&old_key))
+            .await
+            .unwrap();
+        admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap();
+
+        let reset = admin.reset().await.unwrap();
+        assert_eq!(reset.old_fingerprint, Some(fingerprint(&old_key)));
+        assert_eq!(
+            reset.cleared,
+            IdentityCleared {
+                peers_cleared: 2,
+                remotes_cleared: 1,
+                relay_logins_cleared: 1,
+                ..IdentityCleared::default()
+            }
+        );
+        assert_eq!(reset.status.backing, protocol::IdentityBacking::None);
+        assert_eq!(
+            reset.status.allow_software,
+            Some(protocol::SoftwareFallbackTier::File)
+        );
+        assert_eq!(reset.status.dismissed_software_notice_fingerprint, None);
+        assert!(!fixture.path().join("server-identity.json").exists());
+        assert!(!fixture.path().join("server-identity.pk8").exists());
+        assert_eq!(fixture.read("peers.json"), json!([]));
+        assert_eq!(fixture.read(RELAYS_FILE)[0]["logged_in"], false);
+        assert!(!admin.0.serving.is_serving(), "Serving waits for a key");
+
+        fixture
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+        let next = admin.0.identity.public_key().await.unwrap();
+        assert_ne!(next, old_key, "the next use makes a new key");
+    }
+
+    /// Starting again works where the key cannot be opened at all, the
+    /// hardware having refused it for good.
+    #[tokio::test]
+    async fn resetting_lets_go_of_a_key_refused_for_good() {
+        let fixture = Fixture::new();
+        let key = fixture.identity().public_key().await.unwrap();
+        fixture.hardware.fail_open(Some(|| {
+            HardwareError::PermanentRefusal(PermanentLossReason::LinuxTpmIntegrity)
+        }));
+        let admin = fixture.admin(false, false);
+        admin.0.identity.public_key().await.unwrap_err();
+
+        let reset = admin.reset().await.unwrap();
+        assert_eq!(reset.old_fingerprint, Some(fingerprint(&key)));
+        assert_eq!(fixture.hardware.key_count(), 0, "its key is deleted too");
+        fixture.hardware.fail_open(None);
+        assert_ne!(admin.0.identity.public_key().await.unwrap(), key);
+    }
+
+    /// Following how the identity stands asks the hardware nothing where no
+    /// key has been made, or where hardware keeps it; where a release build
+    /// keeps its key in software, it asks once, off the async workers,
+    /// whether hardware could keep it instead, and says so.
+    #[tokio::test]
+    async fn following_the_identity_asks_the_hardware_once_and_only_of_a_software_key() {
+        let fixture = Fixture::new();
+        fixture.admin(true, true).start();
+        // Long enough for a probe spawned to have been asked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fixture.hardware.calls().probes, 0, "no key, no probe");
+
+        fixture.identity().public_key().await.unwrap();
+        let probes = fixture.hardware.calls().probes;
+        fixture.admin(true, true).start();
+        // Long enough for a probe spawned to have been asked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            fixture.hardware.calls().probes,
+            probes,
+            "a hardware key, no probe"
+        );
+
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let probes = fixture.hardware.calls().probes;
+        let admin = fixture.admin(true, true);
+        let mut standing = admin.standing();
+        admin.start();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            standing.wait_for(|standing| {
+                matches!(
+                    standing.backing,
+                    protocol::IdentityBacking::Software {
+                        hardware_available: true,
+                        ..
+                    }
+                )
+            }),
+        )
+        .await
+        .expect("the software key is said to have hardware available")
+        .unwrap();
+        assert_eq!(fixture.hardware.calls().probes, probes + 1);
+
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let probes = fixture.hardware.calls().probes;
+        fixture.admin(true, false).start();
+        // Long enough for a probe spawned to have been asked.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            fixture.hardware.calls().probes,
+            probes,
+            "a build that does not ship asks nothing"
+        );
+    }
+
+    /// Serving asked for as the Server starts that cannot start for want of
+    /// hardware says why to the Server's Clients; allowing the software the
+    /// refusal names starts it at once, and the reason goes.
+    #[tokio::test]
+    async fn allowing_software_starts_serving_its_settings_asked_for_at_once() {
+        let fixture = Fixture::new();
+        fixture
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+        fixture.serve();
+        let admin = fixture.admin(true, true);
+        admin.start();
+        let failed = admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap_err();
+        admin.note_startup_failure(&failed);
+        let blocked = admin.standing().borrow().startup_serving_blocked.clone();
+        assert!(
+            matches!(
+                blocked.map(|problem| problem.disposition),
+                Some(IdentityProblemDisposition::FallbackEligible { .. })
+            ),
+            "the Server's Clients are told why"
+        );
+
+        let status = admin
+            .allow_software(protocol::SoftwareFallbackTier::File)
+            .await
+            .unwrap();
+        assert_eq!(
+            status.allow_software,
+            Some(protocol::SoftwareFallbackTier::File)
+        );
+        assert!(admin.0.serving.is_serving(), "Serving starts at once");
+        assert!(fixture.path().join("server-identity.pk8").exists());
+        assert_eq!(admin.standing().borrow().startup_serving_blocked, None);
+
+        let status = admin.require_hardware().await.unwrap();
+        assert_eq!(status.allow_software, None);
+        assert!(
+            matches!(status.backing, protocol::IdentityBacking::Software { .. }),
+            "the key kept in software already stays"
+        );
+    }
+
+    /// The hardware refusing the key for good while it is in use is told to
+    /// the Server's Clients, until the identity is started again.
+    #[tokio::test]
+    async fn a_key_refused_for_good_in_use_is_told_until_the_identity_starts_again() {
+        let fixture = Fixture::new();
+        // The key signs its certificate, and refuses from then on.
+        fixture.hardware.refuse_signing_after(Some(1));
+        let admin = fixture.admin(true, false);
+        admin.start();
+        let signer = admin.0.identity.signer().await.unwrap();
+        signer.sign(b"refused").unwrap_err();
+        let mut standing = admin.standing();
+        let told = tokio::time::timeout(
+            Duration::from_secs(10),
+            standing.wait_for(|standing| standing.runtime_permanent_failure.is_some()),
+        )
+        .await
+        .expect("the refusal is told")
+        .unwrap()
+        .runtime_permanent_failure
+        .clone()
+        .unwrap();
+        assert_eq!(
+            told.disposition,
+            IdentityProblemDisposition::ConfirmedPermanentLoss
+        );
+
+        fixture.hardware.refuse_signing_after(None);
+        admin.reset().await.unwrap();
+        assert_eq!(admin.standing().borrow().runtime_permanent_failure, None);
+    }
+
+    /// A rotation over a data directory no Server runs over asks no Remote
+    /// or Relay anything.
+    #[tokio::test]
+    async fn rotating_at_rest_asks_no_one_anything() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        let (_remote, remote_way) = hanging();
+        fixture.pair(remote_way, "https://relay.example.com");
+        let rotated = fixture.admin(false, false).rotate().await.unwrap();
+        assert_eq!(rotated.cleared.remote_withdrawals_attempted, 0);
+        assert_eq!(rotated.cleared.relay_forgets_attempted, 0);
+        assert_eq!(rotated.cleared.peers_cleared, 2);
+    }
+
+    /// Dismissing the notice for a software-backed key is told as that key's
+    /// own.
+    #[tokio::test]
+    async fn a_notice_dismissed_is_told_for_its_key_alone() {
+        let fixture = Fixture::new();
+        let key = fixture.key_in_file().await;
+        let admin = fixture.admin(true, true);
+        admin
+            .dismiss_software_notice(fingerprint(&key))
+            .await
+            .unwrap();
+        assert!(matches!(
+            admin.standing().borrow().backing,
+            protocol::IdentityBacking::Software {
+                notice_dismissed: true,
+                ..
+            }
+        ));
+        admin
+            .dismiss_software_notice("sha256:another".to_owned())
+            .await
+            .unwrap();
+        assert!(matches!(
+            admin.standing().borrow().backing,
+            protocol::IdentityBacking::Software {
+                notice_dismissed: false,
+                ..
+            }
+        ));
+    }
+}

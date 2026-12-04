@@ -11,6 +11,9 @@
 
 use std::io::{IsTerminal as _, Write};
 
+mod identity;
+pub use identity::{IdentityCommand, SoftwareTier, identity, identity_line};
+
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -304,8 +307,15 @@ fn invite_refused(refused: &InviteOfferAnswer, err: &mut dyn Write) -> u8 {
             }
             *serving
         }
-        InviteOfferAnswer::Failed { serving, message } => {
-            say(err, &format!("Error: {message}"));
+        InviteOfferAnswer::Failed {
+            serving,
+            message,
+            identity_problem,
+        } => {
+            match identity_problem {
+                Some(problem) => identity::say_identity_problem(problem, err),
+                None => say(err, &format!("Error: {message}")),
+            }
             *serving
         }
     };
@@ -324,6 +334,9 @@ fn say(err: &mut dyn Write, line: &str) {
 /// Says why a command could not do as it was asked, in the Server's words where
 /// they are the Server's, answering the status to exit with.
 fn failed(error: &anyhow::Error, err: &mut dyn Write) -> u8 {
+    if identity::said_identity_refusal(error, err) {
+        return FAILED;
+    }
     match error.downcast_ref::<SessionError>() {
         Some(refusal) => {
             say(err, &format!("Error: {}", refusal.message));
@@ -615,6 +628,11 @@ fn login_not_begun(error: &anyhow::Error, address: &str, err: &mut dyn Write) ->
     let Some(refusal) = error.downcast_ref::<SessionError>() else {
         return failed(error, err);
     };
+    if let Some(problem) = &refusal.identity_problem {
+        say(err, &format!("Error: Could not begin a login at {address}"));
+        identity::say_identity_problem(problem, err);
+        return FAILED;
+    }
     match refusal.code {
         SessionErrorCode::InvalidRelayAddress => failed(error, err),
         SessionErrorCode::RelayNotFound => {

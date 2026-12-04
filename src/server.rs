@@ -74,6 +74,7 @@ mod attachments;
 mod connections;
 mod cutoff;
 mod election;
+mod identity;
 mod older_peers;
 pub(crate) mod operations;
 mod providers;
@@ -357,6 +358,9 @@ pub struct ServerTimings {
     /// waiting its turn included, before it is given up on: well inside
     /// `serving_handshake_timeout`, as a TLS handshake waits on it.
     pub identity_sign_timeout: Duration,
+    /// How long the Remotes and Relays are given, all at once, to hear this
+    /// Server forget them under its old identity key as it replaces it.
+    pub identity_forget_budget: Duration,
     /// How long a Relay may take to answer each thing this Server asks of it
     /// — connecting and proving its key, beginning a login, forgetting its
     /// Login — before the Server stops waiting.
@@ -496,6 +500,7 @@ impl Default for ServerTimings {
             direct_proxies: DirectProxies::from_environment(),
             identity_store_timeout: crate::serving::IDENTITY_STORE_TIMEOUT,
             identity_sign_timeout: crate::serving::IDENTITY_SIGN_TIMEOUT,
+            identity_forget_budget: crate::identity_admin::FORGET_BUDGET,
             relay_answer_timeout: Duration::from_secs(10),
             relay_retry_initial: Duration::from_secs(1),
             relay_retry_max: Duration::from_secs(60),
@@ -1611,6 +1616,8 @@ struct AppState {
     serving: ServingController,
     /// The Relays this Server holds entries for, and its Logins at them.
     relays: crate::relays::RelayController,
+    /// This Server's identity key, as it is administered.
+    identity: crate::identity_admin::IdentityAdmin,
     shutdown: ShutdownController,
     timings: ServerTimings,
     /// The Attachments uploaded to this server, stored beside its Sessions.
@@ -1843,18 +1850,12 @@ async fn start(
     );
     let identity = crate::serving::IdentityKey::kept_in(
         config.data_dir(),
-        crate::serving::IdentityKeeping {
-            store: crate::serving::platform_identity_store(),
-            hardware: crate::serving::platform_hardware_key_store(
-                crate::serving::HardwareSigning {
-                    sign_timeout: timings.identity_sign_timeout,
-                    ..crate::serving::HardwareSigning::default()
-                },
-            ),
-            selection: crate::serving::Selection::for_this_build(config.identity_store()),
-            channel: config.channel().to_owned(),
-            store_timeout: timings.identity_store_timeout,
-        },
+        crate::serving::IdentityKeeping::for_this_machine(
+            config.channel(),
+            config.identity_store(),
+            timings.identity_store_timeout,
+            timings.identity_sign_timeout,
+        ),
     );
     let keepalive = crate::pairing::Keepalive {
         interval: timings.pairing_keepalive_interval,
@@ -1923,8 +1924,19 @@ async fn start(
         serving.clone(),
         relays.clone(),
     );
+    let identity_admin = crate::identity_admin::IdentityAdmin::new(
+        serving.identity_key(),
+        serving.clone(),
+        relays.clone(),
+        crate::identity_admin::AdminRun {
+            settings: Some(settings.subscribe()),
+            release_build: crate::serving::this_build_ships(),
+            forget_budget: timings.identity_forget_budget,
+        },
+    );
     if let Err(error) = settings_adoption.adopt(&opening_settings).await {
         tracing::error!("could not adopt Serving settings at startup: {error:#}");
+        identity_admin.note_startup_failure(&error);
     }
 
     let (lifecycle, _) = watch::channel(LifecycleState::Starting);
@@ -2311,6 +2323,7 @@ async fn start(
         settings,
         serving: serving.clone(),
         relays: relays.clone(),
+        identity: identity_admin.clone(),
         shutdown: shutdown.clone(),
         timings,
         attachments: attachment_store,
@@ -2492,6 +2505,7 @@ async fn start(
         shutdown.provider_shutdown.subscribe(),
     );
     relays.start();
+    identity_admin.start();
     tracing::info!(
         %address,
         instance_id = %descriptor.identity.instance_id,
@@ -2599,6 +2613,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
             invite: state.serving.invite_standing(),
             offers: state.serving.offers(),
             remotes: state.serving.redeemer().clone(),
+            identity: state.identity.standing(),
         },
         state.onboarded.subscribe(),
         state.timings.sse_keepalive_interval,
@@ -2615,6 +2630,8 @@ struct ServingEvents {
     /// The Remotes this Server is paired with, which its Clients are told of
     /// as they stand and then as each changes.
     remotes: crate::pairing::Redeemer,
+    /// How this Server's identity key stands.
+    identity: watch::Receiver<crate::protocol::IdentityStanding>,
 }
 
 struct EventStreamState {
@@ -2636,6 +2653,7 @@ struct EventStreamState {
     /// The Remotes this stream last pushed, so a change that leaves what a
     /// Client is told as it already has it is not pushed again.
     pushed_remotes: Vec<crate::protocol::Remote>,
+    identity: watch::Receiver<crate::protocol::IdentityStanding>,
     keepalive: tokio::time::Interval,
     finished: bool,
 }
@@ -2682,6 +2700,13 @@ fn onboarded_event(onboarded: bool) -> Event {
         .expect("whether the Server has been onboarded always serializes")
 }
 
+fn identity_standing_event(standing: &crate::protocol::IdentityStanding) -> Event {
+    Event::default()
+        .event(crate::protocol::IDENTITY_STANDING_EVENT)
+        .json_data(standing)
+        .expect("how an identity key stands always serializes")
+}
+
 fn serving_listener_event(state: &ListenerState) -> Event {
     Event::default()
         .event(SERVING_LISTENER_EVENT)
@@ -2700,6 +2725,7 @@ fn event_stream(
         mut invite,
         mut offers,
         remotes,
+        mut identity,
     }: ServingEvents,
     mut onboarded: watch::Receiver<bool>,
     keepalive_interval: Duration,
@@ -2754,6 +2780,10 @@ fn event_stream(
     remote_changes.mark_unchanged();
     let pushed_remotes = remotes.committed_remotes();
     let remote_listing = remotes_event(&pushed_remotes);
+    // How its identity key stands comes last, and then each change of it:
+    // read from its data directory as the Server keeps it, never by asking
+    // any store or hardware for the key.
+    let identity_standing = identity_standing_event(&identity.borrow_and_update());
     let first = stream::once(async move {
         Ok::<_, std::convert::Infallible>(Event::default().comment("connected"))
     })
@@ -2783,6 +2813,9 @@ fn event_stream(
     }))
     .chain(stream::once(async move {
         Ok::<_, std::convert::Infallible>(remote_listing)
+    }))
+    .chain(stream::once(async move {
+        Ok::<_, std::convert::Infallible>(identity_standing)
     }));
     let state = EventStreamState {
         shutdown,
@@ -2799,6 +2832,7 @@ fn event_stream(
         remotes,
         remote_changes,
         pushed_remotes,
+        identity,
         keepalive: tokio::time::interval_at(
             Instant::now() + keepalive_interval,
             keepalive_interval,
@@ -2898,6 +2932,13 @@ fn event_stream(
                     }
                     let event = remotes_event(&remotes);
                     state.pushed_remotes = remotes;
+                    return Some((Ok::<_, std::convert::Infallible>(event), state));
+                }
+                changed = state.identity.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                    let event = identity_standing_event(&state.identity.borrow_and_update());
                     return Some((Ok::<_, std::convert::Infallible>(event), state));
                 }
                 _ = state.keepalive.tick() => return Some((
@@ -3288,6 +3329,7 @@ fn pairing_error_response(error: crate::pairing::PairingFailure) -> Response {
             code: error.code,
             message: error.message,
             unreachable: error.unreachable,
+            identity_problem: error.identity_problem,
         },
     )
 }
@@ -3630,6 +3672,7 @@ fn served_routes(state: Option<&AppState>) -> Routes<AppState> {
         )
         .post("/v1/server/stop", stop_server)
         .merge(relays::routes())
+        .merge(identity::routes())
         .merge(providers::routes())
         .merge(serve::routes())
 }
@@ -5899,6 +5942,7 @@ pub(crate) fn session_error_response(
             code,
             message: message.into(),
             unreachable: None,
+            identity_problem: None,
         },
     )
 }
@@ -6192,6 +6236,14 @@ mod tests {
         let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
+        let (identity, _) = watch::channel(crate::protocol::IdentityStanding {
+            backing: crate::protocol::IdentityBacking::None,
+            allow_software: None,
+            release_build: false,
+            blast_radius: crate::protocol::IdentityBlastRadius::default(),
+            startup_serving_blocked: None,
+            runtime_permanent_failure: None,
+        });
         let redeeming = tempfile::tempdir().expect("create the redeemer's directory");
         let remotes = crate::pairing::Redeemer::new(
             redeeming.path(),
@@ -6213,6 +6265,7 @@ mod tests {
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
+                identity: identity.subscribe(),
             },
             onboarded.subscribe(),
             Duration::from_secs(60),
@@ -6228,6 +6281,7 @@ mod tests {
                 invite: invite.subscribe(),
                 offers: offers.subscribe(),
                 remotes: remotes.clone(),
+                identity: identity.subscribe(),
             },
             onboarded.subscribe(),
             Duration::from_secs(60),
@@ -6252,6 +6306,10 @@ mod tests {
         );
         assert!(first.next().await.is_some(), "first Remotes arrive");
         assert!(
+            first.next().await.is_some(),
+            "how the identity key stands arrives first"
+        );
+        assert!(
             second.next().await.is_some(),
             "second connected comment arrives"
         );
@@ -6273,6 +6331,10 @@ mod tests {
             "whether the Server has been onboarded arrives second"
         );
         assert!(second.next().await.is_some(), "second Remotes arrive");
+        assert!(
+            second.next().await.is_some(),
+            "how the identity key stands arrives second"
+        );
 
         let intent = ServerShutdown {
             instance_id: Uuid::new_v4(),

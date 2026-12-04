@@ -228,12 +228,17 @@ pub async fn receive_initial_state_and_relays(
 
 /// The next event `client` hears, past the Workspace listings its Server
 /// pushes — as the client connects, and again whenever what it lists moves
-/// (ADR 0052) — and past the listings of its Remotes it pushes the same way,
-/// which a strict reading of everything else a Server says has no stake in.
+/// (ADR 0052) — and past the listings of its Remotes and how its identity key
+/// stands, each pushed the same way, which a strict reading of everything
+/// else a Server says has no stake in.
 pub async fn next_event(client: &mut ManagedClient) -> Option<ManagedEvent> {
     loop {
         match client.next().await {
-            Some(ManagedEvent::WorkspaceListing(_) | ManagedEvent::Remotes(_)) => {}
+            Some(
+                ManagedEvent::WorkspaceListing(_)
+                | ManagedEvent::Remotes(_)
+                | ManagedEvent::IdentityStanding(_),
+            ) => {}
             event => return event,
         }
     }
@@ -314,8 +319,9 @@ pub async fn receive_connect_state(
 
 /// Reads whether the Server has been onboarded, which follows how its Serving
 /// listener stands on every connect, and the offers to pair back it holds,
-/// where there are any; and the listing of its Remotes that follows, the last
-/// thing every connect is told.
+/// where there are any; and the listing of its Remotes that follows, told
+/// just before how its identity key stands, the last thing every connect is
+/// told.
 pub async fn receive_onboarded(client: &mut ManagedClient) -> bool {
     let mut event = timeout(PROGRESS_DEADLINE, next_event(client))
         .await

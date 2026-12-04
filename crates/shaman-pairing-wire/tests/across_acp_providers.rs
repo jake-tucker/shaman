@@ -198,6 +198,7 @@ fn a_command_an_older_side_sent_back_unread_is_refused_in_words_it_reads_as_ever
         code: SessionErrorCode::ClientTooOld,
         message: CLIENT_TOO_OLD_FOR_THIS_POSTURE.to_owned(),
         unreachable: None,
+        identity_problem: None,
     })
     .unwrap();
     let read: older::SessionError =

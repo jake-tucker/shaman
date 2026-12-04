@@ -387,6 +387,11 @@ impl ClientModel {
                     self.local_onboarded = Some(*onboarded);
                 }
             }
+            // The lifecycle stream is the local Server's, so how its identity
+            // key stands is always the Client's own Server's.
+            ManagedEvent::IdentityStanding(standing) => {
+                self.hear_identity_standing(standing.clone());
+            }
             ManagedEvent::SettingsSnapshot(snapshot) => {
                 let (diagnostics, withdrawals) = self.take_settings(snapshot.clone());
                 self.notices.receive_settings_diagnostics(&diagnostics);

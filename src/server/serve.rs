@@ -339,6 +339,7 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
             Err(failure) => InviteOfferAnswer::Failed {
                 serving: prepared.change,
                 message: failure.message,
+                identity_problem: failure.identity_problem,
             },
         },
     )

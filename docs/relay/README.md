@@ -1056,3 +1056,35 @@ so it could already issue an Invite by asking the Server directly, and now has o
 Agent's Transcript and goes to its Provider. Shaman's Tools withhold all this from a Sidekick, and that bound stops at the
 shell: what stands in the way is the Provider's own gate on the command. Shaman cannot tell an Agent's shell from yours. ADR-0068
 says what is known and what is not.
+
+#### The server's identity key
+
+Every Pairing and Relay Login rests on this Server's identity key. `shaman server status` says where it is kept, asking
+no store or hardware anything: `Identity: hardware-backed (TPM 2.0)`, `Identity: software-backed (owner-only file — not
+hardware-backed)`, or `Identity: not created yet`. These manage it, against the running Server, or on its data directory
+where none runs, starting none:
+
+```
+shaman server identity [status [--json]]
+shaman server identity allow-software system|file
+shaman server identity require-hardware
+shaman server identity rotate [--yes]
+shaman server identity reset [--yes]
+```
+
+- **`status`** adds the key's fingerprint, the software this machine allows for a new key, `SHAMAN_IDENTITY_STORE`
+  where it is set, whether the hardware could keep a key now, and how many peers, remotes and relay logins replacing it
+  would end.
+- **`allow-software`** lets this machine alone keep a new key in the platform credential store (`system`) or an
+  owner-only file (`file`) where no hardware can keep it, warning on standard error of that tier's risk. It is kept in
+  the data directory, never in a Config Document, so a synced `shaman.jsonc` never downgrades another machine.
+  **`require-hardware`** takes it back. Neither moves a key already kept.
+- **`rotate`** replaces the key with a new one in hardware, or where `SHAMAN_IDENTITY_STORE` names; **`reset`** starts
+  again with no key until one is next needed, as a key lost or refused for good needs. Both end every pairing and relay
+  login, keeping each relay's address and whether this machine serves through it, and leave local sessions running.
+  Without `--yes` each says what it would end and exits 1, changing nothing. Run against a running Server, `rotate`
+  first asks its remotes and relays, for two seconds, to forget it; run on the data directory, it asks nobody.
+
+Where `serve invite` or `relay login` cannot use the key, it says why on standard error, what to do about it, and, where
+software may keep the key or only a new identity puts it right, the exact `allow-software` or `reset --yes` command,
+and exits 1.

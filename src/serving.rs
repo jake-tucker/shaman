@@ -113,15 +113,21 @@ use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
 #[cfg(test)]
 pub(crate) use hardware::{
-    FakeHardwareKeyStore, FakeKind, NoHardwareKeyStore, assert_lowercase_domain_terms,
+    FakeHardwareKeyStore, FakeKind, HardwareCause, HardwareError, NoHardwareKeyStore,
+    PermanentLossReason, assert_lowercase_domain_terms,
 };
-pub(crate) use hardware::{HardwareSigning, IDENTITY_SIGN_TIMEOUT, platform_hardware_key_store};
+pub(crate) use hardware::{
+    HardwareProbe, HardwareSigning, IDENTITY_SIGN_TIMEOUT, platform_hardware_key_store,
+};
 pub(crate) use identity::{
-    IDENTITY_STORE_TIMEOUT, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
+    IDENTITY_STORE_TIMEOUT, IdentityBacking, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
 };
+pub(crate) use identity_policy::{IdentityPolicy, SoftwareFallbackTier};
 #[cfg(test)]
 pub(crate) use identity_store::FakeIdentityStore;
-pub(crate) use identity_store::{Selection, platform_identity_store};
+#[cfg(test)]
+pub(crate) use identity_store::Selection;
+pub(crate) use identity_store::{platform_identity_store, this_build_ships};
 
 const PEERS_FILE: &str = "peers.json";
 const REVOKED_PEERS_FILE: &str = "revoked-peers.json";
@@ -221,6 +227,8 @@ struct PeerRecords {
     /// speaks with and were refused for it: known only while the Server
     /// runs, and told again by the Peer's next request after it starts.
     behind: Arc<StdMutex<HashSet<String>>>,
+    /// Moves on with every change stored to the records.
+    changes: Arc<watch::Sender<u64>>,
 }
 
 impl PeerRecords {
@@ -292,6 +300,8 @@ impl PeerRecords {
             *held = before;
             return Err(internal_pairing_failure(error));
         }
+        self.changes
+            .send_modify(|changes| *changes = changes.wrapping_add(1));
         // A Peer removed, withdrawn or enrolled anew is behind no longer:
         // what it is told next of is what it next asks as.
         self.behind
@@ -599,6 +609,84 @@ fn peer_name<'a>(
     told_apart
 }
 
+/// Serving held still while the identity it proves is replaced or let go
+/// of; see [`ServingController::pause_for_identity`].
+pub(crate) struct IdentityPause {
+    active: tokio::sync::OwnedMutexGuard<Option<ActiveServing>>,
+    controller: ServingController,
+}
+
+/// How many Pairings ending them all ended.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EndedPairings {
+    /// With the Peers this Server admitted.
+    pub(crate) peers: usize,
+    /// With the Remotes this Server redeemed Invites of, as a reader is told
+    /// of them.
+    pub(crate) remotes: usize,
+}
+
+impl IdentityPause {
+    /// Stops Serving and ends every Pairing, asking nothing of anyone, as a
+    /// Server giving up its identity does: every connection a Peer holds is
+    /// cut, every Invite and short code discarded, and the Peers' records,
+    /// their tombstones and the Remotes' records cleared, each stored whole
+    /// or not at all. The Relays are not this to touch.
+    pub(crate) async fn end_every_pairing(&mut self) -> Result<EndedPairings> {
+        let controller = &self.controller;
+        *controller.unstarted() = None;
+        controller.stop_carrying();
+        controller.discard_invites();
+        stop_active(&mut self.active, &controller.listening).await;
+        let revoked = std::mem::take(
+            &mut *controller
+                .revocations
+                .write()
+                .expect("Peer revocation lock is not poisoned"),
+        );
+        for revocation in revoked.values() {
+            revocation.revoke();
+        }
+        controller
+            .awaiting_revocation
+            .lock()
+            .expect("awaiting revocation lock is not poisoned")
+            .clear();
+        let peers = controller
+            .change_peers(|peers| Ok(std::mem::take(peers).len()))
+            .map_err(|failure| anyhow::anyhow!("clear the Peers' records: {}", failure.message))?;
+        controller
+            .persist_revoked_peer_ids()
+            .context("clear the Peers' tombstones")?;
+        let remotes = controller
+            .redeemer
+            .forget_every_remote()
+            .map_err(|failure| {
+                anyhow::anyhow!("clear the Remotes' records: {}", failure.message)
+            })?;
+        Ok(EndedPairings { peers, remotes })
+    }
+
+    /// Lets Serving go on, starting it under `settings` where they ask for
+    /// it and it is not running, proving the identity as it now stands.
+    pub(crate) async fn resume(mut self, settings: Option<ServingSettings>) -> Result<()> {
+        match settings {
+            Some(settings) if settings.enabled && self.active.is_none() => {
+                self.controller.adopt_held(&mut self.active, settings).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Lets Serving go on stopped, to start at its next use where `settings`
+    /// ask for it, as it does with no identity key to prove.
+    pub(crate) fn leave_unstarted(self, settings: Option<ServingSettings>) {
+        if let Some(settings) = settings.filter(|settings| settings.enabled) {
+            *self.controller.unstarted() = Some(settings);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ServingState {
     controller: ServingController,
@@ -648,6 +736,7 @@ impl ServingController {
             file: data_dir.join(PEERS_FILE),
             records: Arc::new(RwLock::new(peers)),
             behind: Arc::default(),
+            changes: Arc::new(watch::channel(0).0),
         };
         let relays = redeemer.relays();
         let offering = pair_back::Offering {
@@ -1128,6 +1217,26 @@ impl ServingController {
             self.pair_back.offers_changed(&self.redeemer);
         }
         Ok(answer)
+    }
+
+    /// How many Peers are enrolled.
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peers.read().len()
+    }
+
+    /// What moves on with every change to the Peers' records.
+    pub(crate) fn peer_changes(&self) -> watch::Receiver<u64> {
+        self.peers.changes.subscribe()
+    }
+
+    /// Holds Serving still while the identity it proves is replaced or let
+    /// go of: nothing starts, stops or adopts it meanwhile, nor issues an
+    /// Invite, until the pause is resumed or left.
+    pub(crate) async fn pause_for_identity(&self) -> IdentityPause {
+        IdentityPause {
+            active: self.active.clone().lock_owned().await,
+            controller: self.clone(),
+        }
     }
 
     /// Reconciles Serving to the effective Settings before an adoption
@@ -2134,6 +2243,10 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
     let stop = *method == Method::POST && path == "/v1/server/stop";
     let pairing_management = path == "/v1/pairing" || path.starts_with("/v1/pairing/");
     let relay_management = path == "/v1/relays" || path.starts_with("/v1/relays/");
+    // Which key a Server proves itself by is for its own machine alone to
+    // say (ADR-0096).
+    let identity_management =
+        path == "/v1/server/identity" || path.starts_with("/v1/server/identity/");
     // Which Providers a Server hosts, and how each is launched, is set up on
     // that Server alone (ADR-0091): a Peer uses what it hosts.
     let provider_management = path == "/v1/providers" || path.starts_with("/v1/providers/");
@@ -2151,6 +2264,7 @@ fn peer_route_class(method: &Method, path: &str) -> PeerRouteClass {
         || stop
         || pairing_management
         || relay_management
+        || identity_management
         || provider_management
         || own_events
         || onboarding
@@ -3145,9 +3259,28 @@ fn identity_failure(error: anyhow::Error) -> PairingFailure {
         Some(unavailable) => PairingFailure::new(
             SessionErrorCode::IdentityKeyUnavailable,
             unavailable.to_string(),
-        ),
+        )
+        .with_identity_problem(unavailable.problem()),
         None => internal_pairing_failure(error),
     }
+}
+
+/// What a new identity would end for the Server whose records are under
+/// `data_dir`, as they are stored: its Peers, the Remotes it has paired
+/// with, and the Relays it holds a Login at.
+pub(crate) fn blast_radius_at_rest(
+    data_dir: &std::path::Path,
+) -> Result<crate::protocol::IdentityBlastRadius> {
+    let peers: Vec<StoredPeer> = read_records(&data_dir.join(PEERS_FILE))?;
+    let remotes: Vec<crate::pairing::StoredRemote> =
+        read_records(&data_dir.join(crate::pairing::REMOTES_FILE))?;
+    let relays: Vec<crate::pairing::relay::StoredRelay<crate::pairing::relay::Extension>> =
+        read_records(&data_dir.join(crate::pairing::relay::RELAYS_FILE))?;
+    Ok(crate::protocol::IdentityBlastRadius {
+        peers: peers.len() as u64,
+        remotes: remotes.iter().filter(|remote| !remote.uncommitted).count() as u64,
+        relay_logins: relays.iter().filter(|relay| relay.logged_in()).count() as u64,
+    })
 }
 
 fn enrollment_token_from_certificate(certificate: &CertificateDer<'_>) -> Option<[u8; 32]> {
@@ -4384,6 +4517,85 @@ mod tests {
             .recv()
             .await
             .expect("a route the table serves reaches the Session API");
+    }
+
+    /// A refusal for want of an identity key the hardware refuses for good
+    /// says so in kind beside its words, as an older reader would skip and a
+    /// newer one acts on, with what starting again with a new identity
+    /// would end counted from the records it would end.
+    #[tokio::test]
+    async fn a_refusal_for_a_key_refused_for_good_carries_the_problem_and_what_a_new_identity_ends()
+    {
+        let data = tempfile::tempdir().unwrap();
+        let hardware = Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm));
+        let identity = || {
+            IdentityKey::kept_in(
+                data.path(),
+                IdentityKeeping {
+                    store: Arc::new(FakeIdentityStore::default()),
+                    hardware: hardware.clone(),
+                    selection: Selection::Chosen(crate::runtime::IdentityStoreChoice::Hardware),
+                    channel: "test".to_owned(),
+                    store_timeout: tokio::time::Duration::from_secs(10),
+                },
+            )
+        };
+        identity().public_key().await.unwrap();
+        std::fs::write(
+            data.path().join(PEERS_FILE),
+            r#"[{"id":"one","public_key":[1]},{"id":"two","public_key":[2]}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            data.path().join(crate::pairing::relay::RELAYS_FILE),
+            r#"[{"address":"relay.example.com","logged_in":true},
+                {"address":"other.example.com","logged_in":false}]"#,
+        )
+        .unwrap();
+        hardware.fail_open(Some(|| {
+            hardware::HardwareError::PermanentRefusal(
+                hardware::PermanentLossReason::LinuxTpmIntegrity,
+            )
+        }));
+        let serving =
+            ServingController::for_tests(data.path(), identity(), "http://127.0.0.1:9".to_owned());
+        serving
+            .adopt(ServingSettings {
+                enabled: true,
+                listener: true,
+                port: 0,
+                bind_address: std::net::Ipv4Addr::LOCALHOST.into(),
+                relays: Vec::new(),
+            })
+            .await
+            .expect_err("nothing Serves without the identity key");
+
+        let Err(refused) = serving
+            .issue_invite(IssueInviteRequest {
+                ways: vec![Way::Direct("127.0.0.1:1".parse().unwrap())],
+            })
+            .await
+        else {
+            panic!("no Invite is issued without the identity key");
+        };
+        assert_eq!(refused.code, SessionErrorCode::IdentityKeyUnavailable);
+        let problem = refused
+            .identity_problem
+            .expect("the refusal says why in kind");
+        assert_eq!(
+            problem.disposition,
+            crate::protocol::IdentityProblemDisposition::ConfirmedPermanentLoss
+        );
+        assert_eq!(problem.hardware_backend.as_deref(), Some("TPM 2.0"));
+        assert!(!problem.remediation.is_empty());
+        assert_eq!(
+            problem.blast_radius,
+            Some(crate::protocol::IdentityBlastRadius {
+                peers: 2,
+                remotes: 0,
+                relay_logins: 1,
+            })
+        );
     }
 
     /// Serving its Settings ask for that cannot start for want of its

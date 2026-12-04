@@ -130,6 +130,11 @@ pub trait RelayHooks: Send + Sync + Sized + 'static {
     /// stops.
     fn letting_go(&self, _held: &mut HeldRelay<Self>) {}
 
+    /// The Login at the Relay whose entry stores `stored` is forgotten here,
+    /// the entry kept: whatever the holder stores of that Login goes with
+    /// it, in `stored`, and is stored with it.
+    fn login_forgotten(&self, _stored: &mut Self::Stored) {}
+
     /// The entry `held`, let go of, could not be forgotten here, and stands
     /// as it did.
     fn taken_back(&self, _client: &RelayClient<Self>, _held: &mut HeldRelay<Self>) {}
@@ -331,6 +336,9 @@ pub struct RelayFailure {
     /// The side to upgrade, where the Relay and its holder share no version
     /// of the Relay protocol.
     pub behind: Option<RelaySide>,
+    /// Why the holder's identity key, which it proves itself to the Relay
+    /// by, could not be got, where that is why it failed.
+    pub identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
 }
 
 impl RelayFailure {
@@ -339,6 +347,7 @@ impl RelayFailure {
             code,
             message: message.into(),
             behind: None,
+            identity_problem: None,
         }
     }
 }
@@ -898,6 +907,84 @@ impl<H: RelayHooks> RelayClient<H> {
             acknowledged,
             held_login,
         })
+    }
+
+    /// Asks every Relay a Login is held at to forget it, all at once and all
+    /// within `budget`, as a holder about to give up its identity key does
+    /// while that key still proves it there. Nothing here changes, whatever
+    /// they answer. Answers how many were asked.
+    pub async fn ask_every_relay_to_forget(&self, budget: Duration) -> usize {
+        let addresses = self
+            .lock()
+            .iter()
+            .filter(|held| held.stored.logged_in)
+            .map(|held| held.stored.address.clone())
+            .collect::<Vec<_>>();
+        let asking = futures_util::future::join_all(
+            addresses.iter().map(|address| self.ask_to_forget(address)),
+        );
+        let _ = tokio::time::timeout(budget, asking).await;
+        addresses.len()
+    }
+
+    /// Forgets every Login here, asking no Relay anything, as a holder
+    /// giving up its identity key does: each entry stays, with its address
+    /// and whatever the holder stores beside the Login, and reads as needing
+    /// a login. Any login under way is given up first and heard out, and
+    /// nothing is begun or removed meanwhile. Nothing changes where the
+    /// entries cannot be stored. Answers how many Logins it forgot.
+    pub async fn forget_every_login(&self) -> Result<usize> {
+        let operations = self
+            .lock()
+            .iter()
+            .map(|held| held.operations.clone())
+            .collect::<Vec<_>>();
+        let mut serialised = Vec::with_capacity(operations.len());
+        for operation in operations {
+            serialised.push(operation.lock_owned().await);
+        }
+        let logins = self
+            .lock()
+            .iter_mut()
+            .filter_map(|held| {
+                held.login
+                    .as_mut()
+                    .and_then(|login| Some((login.give_up.clone(), login.task.take()?)))
+            })
+            .collect::<Vec<_>>();
+        for (give_up, task) in logins {
+            give_up.give_up("the login was given up as this server's identity was replaced");
+            let _ = task.await;
+        }
+        let mut relays = self.lock();
+        let holding = relays
+            .iter()
+            .map(|held| held.stored.logged_in || held.login.is_some())
+            .collect::<Vec<_>>();
+        let forgotten = relays.iter().filter(|held| held.stored.logged_in).count();
+        for (held, _) in relays.iter_mut().zip(&holding).filter(|(_, held)| **held) {
+            self.hooks.letting_go(held);
+        }
+        let stored = self.change_stored(&mut relays, |stored| {
+            for stored in stored {
+                stored.logged_in = false;
+                stored.login_needed = false;
+                self.hooks.login_forgotten(&mut stored.extension);
+            }
+        });
+        for (held, _) in relays.iter_mut().zip(&holding).filter(|(_, held)| **held) {
+            if stored.is_ok() {
+                held.state = RelayState::LoginNeeded;
+                held.unreachable = None;
+                held.account = None;
+                held.login = None;
+            }
+            self.hooks.taken_back(self, held);
+        }
+        self.hooks.changed(&relays);
+        drop(relays);
+        drop(serialised);
+        stored.map(|()| forgotten)
     }
 
     /// Gives up the login under way at the Relay at `address`, where one is,

@@ -4,12 +4,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use shaman::{
     IdentityStoreChoice, LastStop,
-    cli::{self, RelayCommand, ServeCommand},
+    cli::{self, IdentityCommand, RelayCommand, ServeCommand},
     logging,
     login_start::{self, KeeperArguments, LoginStart, ServiceManagerStandIn},
     managed_client::{
         ManagedClient, ManagedClientConfig, ServerStatus, ServerStop, channel::Channel,
-        server_status, start_server, stop_server,
+        running_administration, start_server, stop_server,
     },
     server::{self, ServerConfig},
     tui,
@@ -131,6 +131,12 @@ enum ServerCommand {
         #[command(flatten)]
         stand_in: ServiceManagerStandIn,
     },
+    /// Says where this Server's identity key is kept, and replaces it or starts again without it.
+    /// It asks the running Server, or works on its data directory where none runs.
+    Identity {
+        #[command(subcommand)]
+        command: Option<IdentityCommand>,
+    },
 }
 
 #[tokio::main]
@@ -174,7 +180,7 @@ async fn main() -> Result<ExitCode> {
             command: ServerCommand::Status { stand_in },
         }) => {
             let config = default_client_config()?;
-            let status = server_status(&config).await?;
+            let (status, administration) = running_administration(&config).await?;
             let login_start = match LoginStart::for_this_user(config.channel(), stand_in) {
                 Ok(login_start) => login_start.standing(),
                 Err(error) => login_start::Standing::Unknown(format!("{error:#}")),
@@ -182,6 +188,9 @@ async fn main() -> Result<ExitCode> {
             if matches!(status, ServerStatus::Ready(_)) {
                 println!("{status}");
                 println!("{login_start}");
+                if let Some(administration) = administration {
+                    println!("{}", cli::identity_line(&administration).await);
+                }
                 Ok(())
             } else {
                 println!("{login_start}");
@@ -215,6 +224,13 @@ async fn main() -> Result<ExitCode> {
                 ),
             }
             Ok(())
+        }
+        Some(CliCommand::Server {
+            command: ServerCommand::Identity { command },
+        }) => {
+            return Ok(ExitCode::from(
+                cli::identity(default_client_config()?, command).await,
+            ));
         }
         Some(CliCommand::Server {
             command: ServerCommand::Install { stand_in },

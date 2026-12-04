@@ -422,6 +422,13 @@ pub(crate) enum Creation {
     HardwareFirst,
 }
 
+/// Whether this build is a release build as it ships: neither a debug
+/// build nor one Cargo runs, each of which keeps its key in a file and warns
+/// of nothing.
+pub(crate) fn this_build_ships() -> bool {
+    !cfg!(debug_assertions) && std::env::var_os("CARGO_MANIFEST_DIR").is_none()
+}
+
 impl Selection {
     /// The selection of this build as it runs, where `chosen`, as
     /// `SHAMAN_IDENTITY_STORE` names a store, does not override it. Cargo sets

@@ -500,6 +500,35 @@ impl RelayController {
         self.client.remove(address).await
     }
 
+    /// How many Relays the Server holds a Login at.
+    pub(crate) fn login_count(&self) -> usize {
+        self.client
+            .lock()
+            .iter()
+            .filter(|held| held.stored().logged_in())
+            .count()
+    }
+
+    /// Asks every Relay the Server holds a Login at to forget it, all at once
+    /// and all within `budget`, while its identity key still proves it
+    /// there: changing nothing here, whatever they answer. Answers how many
+    /// were asked.
+    pub(crate) async fn ask_every_relay_to_forget(&self, budget: Duration) -> usize {
+        self.client.ask_every_relay_to_forget(budget).await
+    }
+
+    /// Forgets every Login the Server holds, asking no Relay anything, as a
+    /// Server giving up its identity does: each entry stays, its address,
+    /// what pins it and its user's choice to Serve through it with it, so
+    /// logging in again restores what Serving there did, and reads as
+    /// needing a login, its lapse and the Notice given of it forgotten.
+    /// Answers how many Logins it forgot.
+    pub(crate) async fn forget_every_login(&self) -> Result<usize> {
+        let forgotten = self.client.forget_every_login().await?;
+        self.layer().publish(&self.client.lock());
+        Ok(forgotten)
+    }
+
     /// Keeps a connection to the Relay `held` names, trying again with
     /// backoff whenever it ends or cannot be made — even while the Relay
     /// refuses the Server's Login, since one fresh login elsewhere may
@@ -789,6 +818,13 @@ impl RelayHooks for ServingLayer {
         if let Some(connection) = held.beside.connection.take() {
             connection.task.abort();
         }
+    }
+
+    /// A Login forgotten takes its lapse, and the Notice given of it, with
+    /// it.
+    fn login_forgotten(&self, stored: &mut ServingStored) {
+        stored.untold_lapse = None;
+        stored.given_notice = None;
     }
 
     fn taken_back(&self, client: &RelayClient<Self>, held: &mut Held) {

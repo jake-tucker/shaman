@@ -33,6 +33,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use rcgen::{KeyPair, PublicKeyData};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use zeroize::Zeroizing;
 
 use super::{
@@ -90,6 +91,29 @@ pub(crate) struct IdentityKeeping {
 }
 
 impl IdentityKeeping {
+    /// Keeping as this machine's Server of the channel `channel` keeps its
+    /// key: in this platform's credential store and hardware, as this build
+    /// selects where `chosen`, as `SHAMAN_IDENTITY_STORE` names a store, does
+    /// not override it, each call to either bounded by `store_timeout`, and
+    /// each signature by the hardware by `sign_timeout`.
+    pub(crate) fn for_this_machine(
+        channel: &str,
+        chosen: Option<IdentityStoreChoice>,
+        store_timeout: Duration,
+        sign_timeout: Duration,
+    ) -> Self {
+        Self {
+            store: super::platform_identity_store(),
+            hardware: super::platform_hardware_key_store(super::HardwareSigning {
+                sign_timeout,
+                ..super::HardwareSigning::default()
+            }),
+            selection: Selection::for_this_build(chosen),
+            channel: channel.to_owned(),
+            store_timeout,
+        }
+    }
+
     /// Keeping as a debug build does, in the file, with no platform
     /// credential store or hardware to ask.
     #[cfg(test)]
@@ -144,6 +168,9 @@ struct KeptKey {
     getting: StdMutex<()>,
     /// What is held of the key, in its generation.
     held: RwLock<Held>,
+    /// Why the hardware refused the key for good while it was in use, until
+    /// it is replaced or let go of: what the Server's Clients are told.
+    refused: watch::Sender<Option<crate::protocol::IdentityKeyProblem>>,
 }
 
 /// What [`KeptKey`] holds of its key in one generation.
@@ -159,10 +186,6 @@ struct Held {
 
 /// How a Server's identity key stands, as its data directory says, read
 /// without asking any store or hardware for the key.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "`shaman server identity` reads it")
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IdentityInspection {
     /// Where the key is kept, if anywhere yet.
@@ -176,10 +199,6 @@ pub(crate) struct IdentityInspection {
 }
 
 /// Where a Server's identity key is kept, if anywhere yet.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "`shaman server identity` reads it")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum IdentityBacking {
     /// Nowhere: none has been made, or it was let go of.
@@ -237,6 +256,7 @@ impl IdentityKey {
             turn: tokio::sync::Mutex::default(),
             getting: StdMutex::default(),
             held: RwLock::default(),
+            refused: watch::Sender::new(None),
         }))
     }
 
@@ -307,17 +327,22 @@ impl IdentityKey {
         let kept = Arc::clone(&self.0);
         // What it Logs goes where the use getting it Logs.
         let log = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&log, || kept.get()))
-            .await
-            .context("get Server identity key")?
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&log, || {
+                kept.get().map_err(|mut failed| {
+                    if let Some(unavailable) = failed.downcast_mut::<IdentityKeyUnavailable>() {
+                        unavailable.count_blast_radius(&kept.data_dir);
+                    }
+                    failed
+                })
+            })
+        })
+        .await
+        .context("get Server identity key")?
     }
 
     /// How the key stands, as the data directory says: read without asking
     /// any store or hardware for it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`shaman server identity` reads it")
-    )]
     pub(crate) fn inspect(&self) -> Result<IdentityInspection> {
         let kept = &self.0;
         let (generation, held) = {
@@ -353,10 +378,7 @@ impl IdentityKey {
     /// one, its marker already on the disk, is taken up while the Server
     /// runs. Waits for a use getting the key to finish, so it is done off
     /// the async workers.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "rotating the identity takes it up")
-    )]
+    #[cfg(test)]
     pub(crate) fn swap(&self, signer: IdentitySigner) -> Result<u64> {
         let kept = &self.0;
         let _getting = kept.getting();
@@ -391,10 +413,7 @@ impl IdentityKey {
     /// gets it afresh from where its marker says it is kept: how a Server
     /// whose identity was reset stops using it. Waits for a use getting the
     /// key to finish, so it is done off the async workers.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "resetting the identity lets go of it")
-    )]
+    #[cfg(test)]
     pub(crate) fn clear(&self) -> u64 {
         let kept = &self.0;
         let _getting = kept.getting();
@@ -412,6 +431,121 @@ impl IdentityKey {
         drop(held);
         drop(let_go);
         generation
+    }
+}
+
+/// A key made to replace a Server's identity key, kept where a new key is
+/// to be and signed with once, which no marker names yet: until it is taken
+/// up, nothing uses it, and the key it replaces stands.
+pub(crate) struct Replacement {
+    /// The key, with its certificate, as it signed.
+    material: IdentityMaterial,
+    /// What its marker will say.
+    marker: Marker,
+    /// The key itself, where it is to be kept in the key file: written there
+    /// only as it is taken up, since the file may keep the key it replaces.
+    file_key: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// What taking up a replacement, or letting go of the key, left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Replaced {
+    /// The fingerprint of the key replaced, or let go of, where there was
+    /// one the marker or the key file recorded.
+    pub(crate) old_fingerprint: Option<String>,
+    /// The generation of what is held from now on.
+    pub(crate) generation: u64,
+}
+
+impl IdentityKey {
+    /// A key made to replace this one, kept where a replacement goes —
+    /// in the one store `SHAMAN_IDENTITY_STORE` names, where it names one;
+    /// in the file, as a debug build or one Cargo runs keeps any key; and in
+    /// hardware otherwise, whatever the machine's identity policy allows —
+    /// and signed with once. Nothing else changes: where it
+    /// cannot be made or will not sign, nothing is left of it, and the key
+    /// it would replace stands. Done off the async workers.
+    pub(crate) async fn make_replacement(&self) -> Result<Replacement> {
+        let kept = Arc::clone(&self.0);
+        let log = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&log, || kept.make_replacement())
+        })
+        .await
+        .context("make a replacement Server identity key")?
+    }
+
+    /// Takes nothing of `replacement` up, deleting what keeps it, as a
+    /// replacement given up on is. Done off the async workers.
+    pub(crate) async fn discard(&self, replacement: Replacement) {
+        let kept = Arc::clone(&self.0);
+        let log = tracing::dispatcher::get_default(Clone::clone);
+        let _ = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&log, || kept.discard(replacement));
+        })
+        .await;
+    }
+
+    /// Takes `replacement` up in place of this key, starting a new
+    /// generation: its marker written for good — where it is to be kept in
+    /// the key file, that before — then what kept the key it replaces
+    /// deleted, as far as it can be, the machine's identity policy cleared
+    /// of the software it allowed and the notice it dismissed, and the
+    /// replacement held. Where its marker cannot be written, the key it
+    /// would replace stands, and nothing marks the replacement, which is
+    /// deleted. Done off the async workers.
+    pub(crate) async fn take_up(&self, replacement: Replacement) -> Result<Replaced> {
+        let kept = Arc::clone(&self.0);
+        let log = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&log, || kept.take_up(replacement))
+        })
+        .await
+        .context("take up a replacement Server identity key")?
+    }
+
+    /// Lets go of this key for good, leaving none until the next use makes
+    /// one: the marker and any key file deleted, then what keeps the key the
+    /// marker names, as far as it can be; the notice the machine's identity
+    /// policy dismissed forgotten, the software it allows kept; and nothing
+    /// held, in a new generation. A marker that cannot be read is deleted
+    /// all the same. Done off the async workers.
+    pub(crate) async fn let_go(&self) -> Result<Replaced> {
+        let kept = Arc::clone(&self.0);
+        let log = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&log, || kept.let_go())
+        })
+        .await
+        .context("let go of the Server identity key")?
+    }
+
+    /// Whether this machine's hardware could keep a key now, as the
+    /// hardware is named: a light check, which changes nothing. Done off
+    /// the async workers.
+    pub(crate) async fn probe_hardware(&self) -> (&'static str, HardwareProbe) {
+        let kept = Arc::clone(&self.0);
+        let backend = kept.hardware.backend_name();
+        let probed = tokio::task::spawn_blocking(move || kept.hardware.probe())
+            .await
+            .unwrap_or_else(|failed| HardwareProbe::Transient(failed.to_string()));
+        (backend, probed)
+    }
+
+    /// The one store `SHAMAN_IDENTITY_STORE` names a new key be kept in,
+    /// where it names one.
+    pub(crate) fn chosen_store(&self) -> Option<IdentityStoreChoice> {
+        match self.0.selection {
+            Selection::Chosen(chosen) => Some(chosen),
+            _ => None,
+        }
+    }
+
+    /// Why the hardware refused the key for good while it was in use, as it
+    /// stands, moving on as that changes: none, until it does, and none
+    /// again once the key is replaced or let go of.
+    pub(crate) fn refusals(&self) -> watch::Receiver<Option<crate::protocol::IdentityKeyProblem>> {
+        self.0.refused.subscribe()
     }
 }
 
@@ -576,13 +710,297 @@ impl KeptKey {
         // for its handle to close.
         drop(held);
         drop(let_go);
-        // Where the server's clients are to be told the key can no longer be
-        // used, as well as the Log.
         tracing::error!(
             "Server identity key can no longer be used: {}. Open /serve to start again with a \
              new identity.",
             reason.told()
         );
+        let mut refused = IdentityKeyUnavailable::in_hardware(
+            self.hardware.backend_name(),
+            &HardwareError::PermanentRefusal(reason),
+            &self.marker,
+        );
+        refused.count_blast_radius(&self.data_dir);
+        self.refused.send_replace(Some(refused.problem()));
+    }
+
+    /// A replacement for the key, as [`IdentityKey::make_replacement`]
+    /// makes it.
+    fn make_replacement(&self) -> Result<Replacement> {
+        match self.selection {
+            // A debug build, or one Cargo runs, never touches the hardware
+            // or the platform credential store, as it never does for a first
+            // key.
+            Selection::Chosen(IdentityStoreChoice::File)
+            | Selection::DebugBuild
+            | Selection::CargoRun => {
+                let key = new_software_key()?;
+                let material = self.software(&key)?;
+                Ok(Replacement {
+                    material,
+                    marker: Marker::File {
+                        fingerprint: fingerprint_of(&key)?,
+                    },
+                    file_key: Some(key),
+                })
+            }
+            Selection::Chosen(IdentityStoreChoice::System) => {
+                let key = new_software_key()?;
+                let material = self.software(&key)?;
+                let item = self
+                    .keep_in_store(&key)
+                    .map_err(|refused| IdentityKeyUnavailable::store_alone(&refused))?;
+                Ok(Replacement {
+                    material,
+                    marker: Marker::SystemStore {
+                        item,
+                        fingerprint: fingerprint_of(&key)?,
+                    },
+                    file_key: None,
+                })
+            }
+            _ => self.make_replacement_in_hardware(),
+        }
+    }
+
+    /// A replacement for the key made in hardware, once it has signed: where
+    /// the hardware cannot make one, why, and where it made one that will
+    /// not sign, nothing is left of it.
+    fn make_replacement_in_hardware(&self) -> Result<Replacement> {
+        let backend = self.hardware.backend_name();
+        let not_made = |failed: &HardwareError| match self.selection {
+            Selection::Chosen(IdentityStoreChoice::Hardware) => {
+                IdentityKeyUnavailable::hardware_alone(backend, failed)
+            }
+            _ => IdentityKeyUnavailable::not_made_in_hardware(backend, failed),
+        };
+        let failed = match self.hardware.probe() {
+            HardwareProbe::Available => None,
+            HardwareProbe::FixableBlock(cause) => Some(HardwareError::FixableBlock(cause)),
+            HardwareProbe::Unavailable(cause) => Some(HardwareError::Unavailable(cause)),
+            HardwareProbe::Transient(detail) => Some(HardwareError::Transient(anyhow!(detail))),
+        };
+        if let Some(failed) = failed {
+            return Err(not_made(&failed).into());
+        }
+        let (key_ref, signer) = self
+            .hardware
+            .create(&self.hardware_label)
+            .map_err(|failed| not_made(&failed))?;
+        let fingerprint = fingerprint(signer.public_key());
+        match IdentityMaterial::minted(signer) {
+            Ok(material) => Ok(Replacement {
+                material,
+                marker: Marker::in_hardware(key_ref, fingerprint),
+                file_key: None,
+            }),
+            Err(refused) => {
+                self.delete_kept(&Marker::in_hardware(key_ref, fingerprint), "never used");
+                Err(match hardware_error(&refused) {
+                    Some(failed) => not_made(failed).into(),
+                    None => refused,
+                })
+            }
+        }
+    }
+
+    /// Deletes what keeps `replacement`, which nothing takes up.
+    fn discard(&self, replacement: Replacement) {
+        let Replacement {
+            material, marker, ..
+        } = replacement;
+        // Its handle closed first, so the platform deletes it whole.
+        drop(material);
+        self.delete_kept(&marker, "never used");
+    }
+
+    /// Takes `replacement` up, as [`IdentityKey::take_up`] does.
+    fn take_up(self: &Arc<Self>, replacement: Replacement) -> Result<Replaced> {
+        let _getting = self.getting();
+        let old_marker = Marker::read(&self.marker);
+        let old_file = self.file.read().ok().flatten();
+        let Replacement {
+            material,
+            marker,
+            file_key,
+        } = replacement;
+        let mut material = Some(material);
+        if let Some(key) = &file_key {
+            // The file is written over before the marker names it, as a key
+            // made in it is: a crash between the two leaves a marker naming
+            // the key it held before, which no longer loads.
+            self.keep_in_file(key)?;
+            self.mark(&marker)?;
+        } else {
+            self.mark_new_for_good(&marker, || {
+                drop(material.take());
+                self.delete_kept(&marker, "never used");
+            })?;
+        }
+        let material = material.expect("a replacement marked is held still");
+        let old_fingerprint = match &old_marker {
+            Ok(Some(old)) => Some(old.fingerprint().to_owned()),
+            Ok(None) => old_file.as_deref().and_then(|key| fingerprint_of(key).ok()),
+            Err(_) => None,
+        };
+        let generation = self.let_go_of_held();
+        match old_marker {
+            Ok(Some(old)) if old != marker => {
+                if file_key.is_none()
+                    && let Some(key) = &old_file
+                    && fingerprint_of(key).ok().as_deref() == Some(old.fingerprint())
+                {
+                    self.delete_key_file();
+                }
+                self.delete_kept(&old, "replaced");
+            }
+            Ok(None) if file_key.is_none() && old_file.is_some() => self.delete_key_file(),
+            Ok(_) | Err(_) => {}
+        }
+        self.forget_policy(|policy| {
+            policy.allow_software = None;
+            policy.dismissed_software_notice_fingerprint = None;
+        });
+        let fingerprint = marker.fingerprint().to_owned();
+        let held_material = match self.watched(material, generation) {
+            Ok(watched) => Some(watched),
+            Err(unwatched) => {
+                tracing::warn!(
+                    "the replacement Server identity key is got afresh at its next use: \
+                     {unwatched:#}"
+                );
+                None
+            }
+        };
+        {
+            let mut held = self.write_held();
+            if held.generation == generation {
+                held.fingerprint = Some(fingerprint.clone());
+                held.material = held_material;
+            }
+        }
+        self.refused.send_replace(None);
+        tracing::info!(
+            "Server identity key {fingerprint} is kept in {}, in place of the one before it",
+            marker.place()
+        );
+        Ok(Replaced {
+            old_fingerprint,
+            generation,
+        })
+    }
+
+    /// Lets go of the key, as [`IdentityKey::let_go`] does.
+    fn let_go(&self) -> Result<Replaced> {
+        let _getting = self.getting();
+        let old_marker = Marker::read(&self.marker);
+        let old_file = self.file.read().ok().flatten();
+        let old_fingerprint = match &old_marker {
+            Ok(Some(old)) => Some(old.fingerprint().to_owned()),
+            Ok(None) => old_file.as_deref().and_then(|key| fingerprint_of(key).ok()),
+            Err(_) => None,
+        };
+        match fs::remove_file(&self.marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("delete Server identity marker {:?}", self.marker));
+            }
+        }
+        self.file.delete()?;
+        let generation = self.let_go_of_held();
+        if let Ok(Some(old)) = &old_marker {
+            self.delete_kept(old, "let go of");
+        }
+        self.forget_policy(|policy| policy.dismissed_software_notice_fingerprint = None);
+        self.refused.send_replace(None);
+        tracing::info!("Server identity key is let go of; a new one is made at its next use");
+        Ok(Replaced {
+            old_fingerprint,
+            generation,
+        })
+    }
+
+    /// Lets go of whatever is held of the key, starting a new generation,
+    /// which it answers.
+    fn let_go_of_held(&self) -> u64 {
+        let mut held = self.write_held();
+        let generation = held.generation + 1;
+        let let_go = std::mem::replace(
+            &mut *held,
+            Held {
+                generation,
+                ..Held::default()
+            },
+        );
+        // Dropped outside the lock, as dropping a hardware-backed key waits
+        // for its handle to close.
+        drop(held);
+        drop(let_go);
+        generation
+    }
+
+    /// `material`, its signer watched for the hardware refusing it for good
+    /// in the generation `generation`.
+    fn watched(
+        self: &Arc<Self>,
+        material: IdentityMaterial,
+        generation: u64,
+    ) -> Result<IdentityMaterial> {
+        Ok(IdentityMaterial {
+            signer: IdentitySigner::new(Watched {
+                signer: material.signer,
+                generation,
+                kept: Arc::downgrade(self),
+            })?,
+            certificate: material.certificate,
+        })
+    }
+
+    /// Deletes, as far as it can be, what keeps the key `marker` names
+    /// outside the data directory — the platform credential store's item,
+    /// or the hardware's key — the key being `why`; the Log says what is
+    /// left.
+    fn delete_kept(&self, marker: &Marker, why: &str) {
+        let left = match marker.kept() {
+            Kept::Software(SoftwareKept::Store(item)) => self
+                .store
+                .delete(&item)
+                .err()
+                .map(|left| format!("{left:#}")),
+            Kept::Software(SoftwareKept::File) => None,
+            Kept::Hardware(key_ref) => self
+                .hardware
+                .delete(&key_ref)
+                .err()
+                .map(|left| format!("{left:#}")),
+        };
+        if let Some(left) = left {
+            tracing::warn!(
+                "a Server identity key {why} is left in {}: {left}",
+                marker.place()
+            );
+        }
+    }
+
+    /// Deletes the key file, or Logs that it is left.
+    fn delete_key_file(&self) {
+        if let Err(left) = self.file.delete() {
+            tracing::warn!("a Server identity key file replaced is left: {left:#}");
+        }
+    }
+
+    /// Changes the machine's identity policy as `change` says, or Logs that
+    /// it could not.
+    fn forget_policy(&self, change: impl FnOnce(&mut IdentityPolicy)) {
+        let changed = IdentityPolicy::read(&self.data_dir).and_then(|mut policy| {
+            change(&mut policy);
+            policy.write(&self.data_dir)
+        });
+        if let Err(unchanged) = changed {
+            tracing::warn!("could not change this machine's identity policy: {unchanged:#}");
+        }
     }
 
     /// The material of the software key `key`, once it has signed.
@@ -1419,6 +1837,9 @@ pub(crate) struct IdentityKeyUnavailable {
     hardware_backend: Option<&'static str>,
     cause: String,
     remediation: Option<String>,
+    /// What starting again with a new identity would end, where only that
+    /// puts it right and it was counted.
+    blast_radius: Option<crate::protocol::IdentityBlastRadius>,
 }
 
 /// What a user can do about a platform credential store that does not
@@ -1480,6 +1901,7 @@ impl IdentityKeyUnavailable {
             hardware_backend,
             cause,
             remediation,
+            blast_radius: None,
         }
     }
 
@@ -1703,39 +2125,70 @@ impl IdentityKeyUnavailable {
     }
 
     /// What can be done about it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the server's clients are told it")
-    )]
+    #[cfg(test)]
     pub(crate) fn disposition(&self) -> IdentityProblemDisposition {
         self.disposition
     }
 
     /// The hardware it concerns, where it concerns hardware.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the server's clients are told it")
-    )]
+    #[cfg(test)]
     pub(crate) fn hardware_backend(&self) -> Option<&'static str> {
         self.hardware_backend
     }
 
     /// What failed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the server's clients are told it")
-    )]
+    #[cfg(test)]
     pub(crate) fn cause(&self) -> &str {
         &self.cause
     }
 
     /// What its user can do about it, where there is anything.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the server's clients are told it")
-    )]
+    #[cfg(test)]
     pub(crate) fn remediation(&self) -> Option<&str> {
         self.remediation.as_deref()
+    }
+
+    /// Counts what starting again with a new identity would end, from the
+    /// records under `data_dir`, where only that puts it right: so whoever
+    /// is told of it is told that too.
+    fn count_blast_radius(&mut self, data_dir: &Path) {
+        if self.disposition != IdentityProblemDisposition::ConfirmedPermanentLoss
+            || self.blast_radius.is_some()
+        {
+            return;
+        }
+        match super::blast_radius_at_rest(data_dir) {
+            Ok(counted) => self.blast_radius = Some(counted),
+            Err(unread) => tracing::warn!(
+                "could not count what a new identity would end for this server: {unread:#}"
+            ),
+        }
+    }
+
+    /// It, as the Server's Clients and Peers are told of it.
+    pub(crate) fn problem(&self) -> crate::protocol::IdentityKeyProblem {
+        crate::protocol::IdentityKeyProblem {
+            disposition: self.disposition.into(),
+            hardware_backend: self.hardware_backend.map(str::to_owned),
+            cause: self.cause.clone(),
+            remediation: self.remediation.clone().unwrap_or_default(),
+            blast_radius: self.blast_radius,
+        }
+    }
+}
+
+impl From<IdentityProblemDisposition> for crate::protocol::IdentityProblemDisposition {
+    fn from(disposition: IdentityProblemDisposition) -> Self {
+        match disposition {
+            IdentityProblemDisposition::FallbackEligible {
+                strongest_software_tier,
+            } => Self::FallbackEligible {
+                strongest_software_tier: strongest_software_tier.into(),
+            },
+            IdentityProblemDisposition::FixableUnlock => Self::FixableUnlock,
+            IdentityProblemDisposition::ConfirmedPermanentLoss => Self::ConfirmedPermanentLoss,
+            IdentityProblemDisposition::RemediationOnly => Self::RemediationOnly,
+        }
     }
 }
 

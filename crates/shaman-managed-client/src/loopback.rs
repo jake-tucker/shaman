@@ -90,6 +90,7 @@ impl Transport for LoopbackTransport {
                 message: "The local server this stream was opened against has been replaced"
                     .to_owned(),
                 unreachable: None,
+                identity_problem: None,
             });
         }
         let (parts, body) = request.into_parts();
@@ -140,6 +141,7 @@ fn unreachable(message: String) -> SessionError {
         code: SessionErrorCode::ServerUnreachable,
         message,
         unreachable: None,
+        identity_problem: None,
     }
 }
 

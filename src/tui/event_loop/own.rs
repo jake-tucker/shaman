@@ -1606,6 +1606,7 @@ mod redemption_refusal_tests {
                 code,
                 message: format!("this server holds no login at the relay at {RELAY}"),
                 unreachable,
+                identity_problem: None,
             })
         };
         assert_eq!(
@@ -1706,6 +1707,7 @@ mod relay_notice_tests {
                 code,
                 message: "the server's own words".to_owned(),
                 unreachable: None,
+                identity_problem: None,
             }))
         };
         assert_eq!(

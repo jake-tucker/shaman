@@ -198,6 +198,9 @@ pub struct ClientModel {
     /// Whether this machine's own Server has been onboarded, as its health and
     /// lifecycle stream last reported.
     local_onboarded: Option<bool>,
+    /// How this machine's own Server's identity key stands, as its lifecycle
+    /// stream last said.
+    identity_standing: Option<shaman_protocol::IdentityStanding>,
     /// The per-tree Subagent subscription followed for the open Session.
     pub(crate) subagent_tree: SubagentTreeFollow,
     /// The Subagent Picker's selection state.
@@ -270,6 +273,7 @@ impl ClientModel {
             notifications: Notifications::new(current_workspace),
             announcements: OpenSessionAnnouncements::default(),
             local_onboarded: None,
+            identity_standing: None,
         }
     }
 
@@ -1182,6 +1186,16 @@ impl ClientModel {
     /// any Server has answered.
     pub fn local_onboarded(&self) -> Option<bool> {
         self.local_onboarded
+    }
+
+    /// How this machine's own Server's identity key stands, or `None` before
+    /// its lifecycle stream has said.
+    pub fn identity_standing(&self) -> Option<&shaman_protocol::IdentityStanding> {
+        self.identity_standing.as_ref()
+    }
+
+    pub(crate) fn hear_identity_standing(&mut self, standing: shaman_protocol::IdentityStanding) {
+        self.identity_standing = Some(standing);
     }
 
     /// The Session the main view has open.

@@ -238,6 +238,82 @@ impl Administration {
         Ok(claim.claimed)
     }
 
+    /// How the local Server's identity key stands, its hardware asked
+    /// whether it could keep a key only where `probe` says.
+    pub async fn identity_status(&self, probe: bool) -> Result<crate::protocol::IdentityStatus> {
+        let response = self
+            .send_with_query(
+                reqwest::Method::GET,
+                &["server", "identity"],
+                Some(&crate::protocol::IdentityStatusQuery { probe }),
+                None::<&()>,
+            )
+            .await
+            .context("send Identity status")?;
+        decode_api_response(response, "Identity status").await
+    }
+
+    /// Allows a new identity key to be kept in the software `tier` on the
+    /// local Server's machine alone, where no hardware can keep it.
+    pub async fn allow_identity_software(
+        &self,
+        tier: crate::protocol::SoftwareFallbackTier,
+    ) -> Result<crate::protocol::IdentityStatus> {
+        self.post(
+            &["server", "identity", "fallback"],
+            &crate::protocol::IdentityFallbackRequest { tier },
+            "Identity software fallback command",
+        )
+        .await
+    }
+
+    /// Allows no software to keep a new identity key on the local Server's
+    /// machine.
+    pub async fn require_identity_hardware(&self) -> Result<crate::protocol::IdentityStatus> {
+        let response = self
+            .send(
+                reqwest::Method::DELETE,
+                &["server", "identity", "fallback"],
+                None::<&()>,
+            )
+            .await
+            .context("send Identity hardware requirement")?;
+        decode_api_response(response, "Identity hardware requirement").await
+    }
+
+    /// Replaces the local Server's identity key, ending every Pairing and
+    /// Relay Login it has.
+    pub async fn rotate_identity(&self) -> Result<crate::protocol::IdentityRotateAnswer> {
+        self.post(
+            &["server", "identity", "rotate"],
+            &serde_json::json!({}),
+            "Identity rotation command",
+        )
+        .await
+    }
+
+    /// Starts the local Server again without its identity key, ending every
+    /// Pairing and Relay Login it has.
+    pub async fn reset_identity(&self) -> Result<crate::protocol::IdentityResetAnswer> {
+        self.post(
+            &["server", "identity", "reset"],
+            &serde_json::json!({}),
+            "Identity reset command",
+        )
+        .await
+    }
+
+    /// Dismisses, for good, the notice that hardware could keep the
+    /// software-backed identity key whose fingerprint is `fingerprint`.
+    pub async fn dismiss_identity_software_notice(&self, fingerprint: String) -> Result<()> {
+        self.post_answering_nothing(
+            &["server", "identity", "software-notice-dismiss"],
+            &crate::protocol::IdentityNoticeDismissal { fingerprint },
+            "Identity software notice dismissal",
+        )
+        .await
+    }
+
     pub async fn list_relays(&self) -> Result<RelayListing> {
         self.get(&["relays"], "Relay listing").await
     }
