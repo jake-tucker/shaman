@@ -3,10 +3,12 @@
 
 use std::time::Duration;
 
-use super::{Applied, Interrupt, Updating, gui_env, unless_interrupted};
+use super::{
+    Applied, Checked, Interrupt, UnderWay, Updating, gui_env, unless_interrupted, update_log,
+};
 use crate::{
     managed_client::{
-        Administration, ManagedClient, ManagedClientConfig, ManagedEvent, ServerStatus,
+        Administration, Attachment, ManagedClient, ManagedClientConfig, ManagedEvent, ServerStatus,
         server_status,
     },
     protocol::{
@@ -16,7 +18,7 @@ use crate::{
             UpdateRefusalCode, UpdateSnapshot, UpdateState,
         },
     },
-    updater::{UPDATE_LOG_FILE, UpdaterAccess},
+    updater::UpdaterAccess,
 };
 
 /// How often the Channel's Server is looked at while an update is applied.
@@ -59,11 +61,15 @@ impl Attached {
             + APPLY_MARGIN
     }
 
-    fn target_version(&self) -> Option<String> {
-        self.snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.state.release())
-            .map(|release| release.version.clone())
+    /// The apply already under way the Server refused another for: to the release found, as far as this knows.
+    fn under_way(&self) -> UnderWay {
+        UnderWay {
+            target_version: self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.state.release())
+                .map(|release| release.version.clone()),
+        }
     }
 
     /// Waits for the apply under way to come out, as the Channel's Server shows it: a new Server ready as another
@@ -108,7 +114,7 @@ impl Attached {
             if tokio::time::Instant::now() >= deadline {
                 return Applied::Failed(format!(
                     "it did not finish in time; see {}",
-                    self.config.state_dir().join(UPDATE_LOG_FILE).display()
+                    update_log(&self.config).display()
                 ));
             }
             if unless_interrupted(interrupt, tokio::time::sleep(LOOK_INTERVAL))
@@ -123,9 +129,9 @@ impl Attached {
     /// The rollback the Server started again tells of, its Notice claimed as this command's so no other Client raises
     /// it too.
     async fn rolled_back(&self) -> Applied {
-        let default_log = self.config.state_dir().join(UPDATE_LOG_FILE);
+        let default_log = update_log(&self.config);
         let notice = match ManagedClient::attach_if_running(self.config.clone()).await {
-            Ok(Some((client, _))) => {
+            Ok(Attachment::Attached(client, _)) => {
                 let administration = client.administration();
                 let notice = administration
                     .update()
@@ -161,7 +167,7 @@ impl Updating for Attached {
         true
     }
 
-    async fn check(&mut self) -> Result<UpdateSnapshot, String> {
+    async fn check(&mut self) -> Result<Checked, String> {
         let standing = self
             .administration
             .update()
@@ -178,7 +184,7 @@ impl Updating for Attached {
                 .map_err(|error| format!("{error:#}"))?
         };
         self.snapshot = Some(snapshot.clone());
-        Ok(snapshot)
+        Ok(Checked::of(snapshot))
     }
 
     async fn release_notes(&mut self) -> Result<ReleaseNotesResponse, String> {
@@ -203,10 +209,6 @@ impl Updating for Attached {
             .unwrap_or(0)
     }
 
-    fn desktop_running(&self, snapshot: &UpdateSnapshot) -> bool {
-        crate::updater::desktop_running(snapshot.install_kind, &snapshot.install_path)
-    }
-
     async fn stage(
         &mut self,
         progress: &mut (dyn FnMut(&UpdateState) + Send),
@@ -229,9 +231,10 @@ impl Updating for Attached {
         match &snapshot.state {
             UpdateState::Ready { .. } => Ok(snapshot),
             UpdateState::Failed { message, .. } => Err(message.clone()),
-            UpdateState::Applying { target_version } => Err(format!(
-                "an update to v{target_version} is already in progress"
-            )),
+            UpdateState::Applying { target_version } => Err(UnderWay {
+                target_version: Some(target_version.clone()),
+            }
+            .said()),
             state => Err(format!("the server's updater is {state:?}")),
         }
     }
@@ -245,7 +248,7 @@ impl Updating for Attached {
             Ok(_) => self.wait_for_apply(interrupt).await,
             Err(error) => match error.downcast_ref::<UpdateRefusal>() {
                 Some(refusal) if refusal.code == UpdateRefusalCode::ApplyInProgress => {
-                    Applied::InProgress(self.target_version())
+                    Applied::InProgress(self.under_way())
                 }
                 _ => Applied::Failed(refusal_message(&error)),
             },

@@ -1,12 +1,13 @@
 //! `shaman update` with no Server running: the updater a Server runs, run in this command's own process (ADR-0099).
 //! It starts no Server, so a Manual stop stays one, and it checks whatever `updates.mode` says, being asked to.
 //!
-//! What it stages it records in `<data_dir>/updates/state.json` as a Server would, so the next Server reads it, and it
-//! applies through the apply helper's own steps, in this process, logging to `<state_dir>/update.log`.
+//! Until its reader has let it install — `--check` throughout — it only looks: it makes no directory, keeps no release
+//! notes, and leaves what an earlier apply left for whatever comes next to resolve. Once let, it makes the Channel's
+//! directories as a launcher would, resolves what an apply that never finished left, as a Server does as it starts,
+//! records what it stages in `<data_dir>/updates/state.json` for the next Server to read, and applies through the
+//! apply helper's own steps in this process, logging to `<state_dir>/update.log`.
 
-use std::path::PathBuf;
-
-use super::{Applied, Interrupt, Updating, gui_env};
+use super::{Applied, Checked, Interrupt, UnderWay, Updating, gui_env, update_log};
 use crate::{
     managed_client::{ManagedClientConfig, channel::Channel},
     protocol::update::{
@@ -14,13 +15,16 @@ use crate::{
     },
     updater::{
         ApplyHandoff, ApplyOutcome, CheckOutcome, DiscoveredRelease, StageProgress, StagedRelease,
-        UPDATE_LOG_FILE, Updater, UpdaterAccess,
+        StoredState, UpdateStore, Updater, UpdaterAccess,
     },
 };
 
 pub(super) struct Standalone {
     config: ManagedClientConfig,
-    updater: Updater,
+    /// The updater as it only looks, which checks and reads release notes.
+    looking: Updater,
+    /// The updater as it writes, opened once the reader has let this install.
+    writing: Option<Updater>,
     /// The release the check found.
     release: Option<DiscoveredRelease>,
     /// The release staged and ready to apply.
@@ -28,31 +32,29 @@ pub(super) struct Standalone {
 }
 
 impl Standalone {
-    pub(super) fn new(config: ManagedClientConfig) -> Result<Self, String> {
-        // Made as a launcher makes them, private to this user, should no Server have run here yet: the updater keeps
-        // what it stages in the one, and an apply logs to the other.
-        config
-            .runtime()
-            .create_private_runtime_dir()
-            .map_err(|error| format!("{error:#}"))?;
-        let updater = Updater::new(
+    pub(super) fn new(config: ManagedClientConfig) -> Self {
+        let looking = Updater::looking(
             UpdaterAccess::for_this_build(),
             config.data_dir(),
-            config.channel() == Channel::RELEASE,
-        )
-        .map_err(|error| format!("could not open what the updater keeps: {error}"))?;
-        Ok(Self {
+            Self::release_channel(&config),
+        );
+        Self {
             config,
-            updater,
+            looking,
+            writing: None,
             release: None,
             staged: None,
-        })
+        }
+    }
+
+    fn release_channel(config: &ManagedClientConfig) -> bool {
+        config.channel() == Channel::RELEASE
     }
 
     fn snapshot(&self, state: UpdateState) -> UpdateSnapshot {
-        let install = self.updater.install();
+        let install = self.looking.install();
         UpdateSnapshot {
-            current_version: self.updater.running_version().to_string(),
+            current_version: self.looking.running_version().to_string(),
             track: ReleaseTrack::Stable,
             install_kind: install.kind,
             install_path: install.path.clone(),
@@ -63,20 +65,46 @@ impl Standalone {
         }
     }
 
-    fn updates_dir(&self) -> PathBuf {
-        self.config.data_dir().join("updates")
-    }
-
     /// The release staged before, by a Server or by this command, where it is `release` and still verifies.
     fn staged_before(&self, release: &DiscoveredRelease) -> Option<StagedRelease> {
-        let staged = self.updater.store()?.load().staged?;
-        (staged.version == release.version && self.updater.restore(&staged).is_some())
+        let staged = self.looking.store()?.load().staged?;
+        (staged.version == release.version && self.looking.restore(&staged).is_some())
             .then_some(staged)
     }
 
-    /// Changes what `state.json` records by `change`, where this install keeps one.
-    fn record(&self, change: impl FnOnce(&mut crate::updater::StoredState)) {
-        let Some(store) = self.updater.store() else {
+    /// The updater as it writes, readied as the module describes the first time it is asked for.
+    async fn writing(&mut self) -> Result<&Updater, String> {
+        if self.writing.is_none() {
+            self.config
+                .runtime()
+                .create_private_runtime_dir()
+                .map_err(|error| format!("{error:#}"))?;
+            let updates_dir = UpdateStore::at(self.config.data_dir())
+                .directory()
+                .to_path_buf();
+            let data_dir = self.config.data_dir().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                crate::updater::sweep_unfinished_apply(&updates_dir, &data_dir)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|why| {
+                format!("an earlier update never finished and could not be resolved: {why}")
+            })?;
+            let writing = Updater::new(
+                UpdaterAccess::for_this_build(),
+                self.config.data_dir(),
+                Self::release_channel(&self.config),
+            )
+            .map_err(|error| format!("could not open what the updater keeps: {error}"))?;
+            self.writing = Some(writing);
+        }
+        Ok(self.writing.as_ref().expect("readied above"))
+    }
+
+    /// Changes what `state.json` records by `change`, through the updater as it writes.
+    fn record(&self, change: impl FnOnce(&mut StoredState)) {
+        let Some(store) = self.writing.as_ref().and_then(Updater::store) else {
             return;
         };
         let mut stored = store.load();
@@ -100,36 +128,23 @@ impl Updating for Standalone {
         false
     }
 
-    async fn check(&mut self) -> Result<UpdateSnapshot, String> {
-        if !self.updater.checks() {
-            return Ok(self.snapshot(UpdateState::Idle {
-                last_checked_at: None,
-            }));
+    async fn check(&mut self) -> Result<Checked, String> {
+        let idle = || UpdateState::Idle {
+            last_checked_at: None,
+        };
+        if !self.looking.checks() {
+            return Ok(Checked::of(self.snapshot(idle())));
         }
-        let updates_dir = self.updates_dir();
-        if let Some(target) = crate::updater::apply_under_way(&updates_dir) {
-            return Ok(self.snapshot(UpdateState::Applying {
-                target_version: target.unwrap_or_else(|| "a newer version".to_owned()),
-            }));
+        let updates_dir = UpdateStore::at(self.config.data_dir());
+        if let Some(under_way) = crate::updater::apply_under_way(updates_dir.directory()) {
+            return Ok(Checked {
+                snapshot: self.snapshot(idle()),
+                under_way: Some(UnderWay {
+                    target_version: under_way.target_version.map(|version| version.to_string()),
+                }),
+            });
         }
-        // What an apply that never finished left is resolved before another begins, as a Server resolves it as it
-        // starts.
-        let data_dir = self.config.data_dir().to_path_buf();
-        let swept = tokio::task::spawn_blocking(move || {
-            crate::updater::sweep_unfinished_apply(&updates_dir, &data_dir)
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        if let Err(why) = swept {
-            return Ok(self.snapshot(UpdateState::Failed {
-                phase: UpdateFailurePhase::Apply,
-                message: format!("an earlier update never finished and is not yet resolved: {why}"),
-                retry_at: None,
-                release: None,
-                user_initiated: true,
-            }));
-        }
-        let state = match self.updater.check().await {
+        let state = match self.looking.check().await {
             Ok(CheckOutcome::UpToDate) => UpdateState::UpToDate {
                 checked_at: crate::updater::now(),
             },
@@ -156,13 +171,7 @@ impl Updating for Standalone {
                 user_initiated: true,
             },
         };
-        let running = self.updater.running_version();
-        let latest = self.release.as_ref().map(|release| release.version);
-        self.record(|stored| {
-            stored.last_checked_at = Some(crate::updater::now());
-            stored.clear_moot(running, latest);
-        });
-        Ok(self.snapshot(state))
+        Ok(Checked::of(self.snapshot(state)))
     }
 
     async fn release_notes(&mut self) -> Result<ReleaseNotesResponse, String> {
@@ -170,7 +179,7 @@ impl Updating for Standalone {
             .release
             .as_ref()
             .ok_or_else(|| "there is no update to read the notes of".to_owned())?;
-        self.updater
+        self.looking
             .release_notes(release)
             .await
             .map_err(|error| error.to_string())
@@ -178,10 +187,6 @@ impl Updating for Standalone {
 
     async fn busy_sessions(&mut self) -> usize {
         0
-    }
-
-    fn desktop_running(&self, snapshot: &UpdateSnapshot) -> bool {
-        crate::updater::desktop_running(snapshot.install_kind, &snapshot.install_path)
     }
 
     async fn stage(
@@ -194,7 +199,8 @@ impl Updating for Standalone {
             .ok_or_else(|| "there is no update to download".to_owned())?;
         let summary = release.summary.clone();
         let staged = self
-            .updater
+            .writing()
+            .await?
             .stage(&release, |step| {
                 progress(&match step {
                     StageProgress::Downloading { received, total } => UpdateState::Downloading {
@@ -234,11 +240,14 @@ impl Updating for Standalone {
         let Some(staged) = self.staged.clone() else {
             return Applied::Failed("no update is staged".to_owned());
         };
-        let install = self.updater.install().clone();
+        if let Err(message) = self.writing().await {
+            return Applied::Failed(message);
+        }
+        let install = self.looking.install().clone();
         let runtime = self.config.runtime();
         let handoff = ApplyHandoff {
             apply_id: uuid::Uuid::new_v4(),
-            from_version: self.updater.running_version(),
+            from_version: self.looking.running_version(),
             target_version: staged.version,
             install_kind: install.kind,
             install_path: install.path,
@@ -261,7 +270,7 @@ impl Updating for Standalone {
             ApplyOutcome::Committed => {
                 // What was staged is installed now; nothing of it is kept.
                 self.record(|stored| stored.staged = None);
-                if let Some(store) = self.updater.store() {
+                if let Some(store) = self.writing.as_ref().and_then(Updater::store) {
                     store.sweep(&[]);
                 }
                 Applied::Updated
@@ -269,11 +278,11 @@ impl Updating for Standalone {
             ApplyOutcome::NotApplied(reason) => Applied::Failed(reason),
             ApplyOutcome::RolledBack(reason) => Applied::RolledBack {
                 reason,
-                log: self.config.state_dir().join(UPDATE_LOG_FILE),
+                log: update_log(&self.config),
             },
             ApplyOutcome::Unresolved(reason) => Applied::Failed(format!(
                 "{reason}; see {}",
-                self.config.state_dir().join(UPDATE_LOG_FILE).display()
+                update_log(&self.config).display()
             )),
         }
     }

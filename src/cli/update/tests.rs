@@ -116,9 +116,9 @@ impl Updating for Posed {
         self.attached
     }
 
-    async fn check(&mut self) -> Result<UpdateSnapshot, String> {
+    async fn check(&mut self) -> Result<Checked, String> {
         self.note("check");
-        self.found.clone()
+        self.found.clone().map(Checked::of)
     }
 
     async fn release_notes(&mut self) -> Result<ReleaseNotesResponse, String> {
@@ -169,10 +169,10 @@ impl Ran {
     }
 }
 
-async fn run_with(side: &mut Posed, arguments: UpdateArguments, mut asking: Asking) -> Ran {
+async fn run_with(updater: &mut Posed, arguments: UpdateArguments, mut asking: Asking) -> Ran {
     let mut interrupt = Interrupt { signal: None };
     let mut err = Vec::new();
-    let report = run(side, &arguments, &mut asking, &mut interrupt, &mut err).await;
+    let report = run(updater, &arguments, &mut asking, &mut interrupt, &mut err).await;
     let mut out = Vec::new();
     let status = report.finish(&arguments, &mut out, &mut err);
     Ran {
@@ -195,32 +195,32 @@ fn check() -> UpdateArguments {
 
 #[tokio::test]
 async fn with_nothing_running_an_update_is_downloaded_and_installed_without_asking() {
-    let mut side = Posed::found(available());
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available());
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS, "{}", ran.err);
-    assert_eq!(side.asked(), ["check", "notes", "stage", "apply"]);
+    assert_eq!(updater.asked(), ["check", "notes", "stage", "apply"]);
     assert!(
-        ran.out.contains("Shaman was updated to 0.2.0."),
+        ran.out.contains("Shaman was updated to v0.2.0."),
         "{}",
         ran.out
     );
     assert!(ran.out.contains("- what 0.2.0 brings"), "{}", ran.out);
     assert!(
-        ran.err.contains("Downloading Shaman 0.2.0: 50%"),
+        ran.err.contains("Downloading Shaman v0.2.0: 50%"),
         "{}",
         ran.err
     );
-    assert!(ran.err.contains("Verifying Shaman 0.2.0"), "{}", ran.err);
+    assert!(ran.err.contains("Verifying Shaman v0.2.0"), "{}", ran.err);
     assert!(!ran.out.contains("Downloading"), "progress is no output");
 }
 
 #[tokio::test]
 async fn a_running_server_is_never_restarted_unasked_where_nobody_can_be_asked() {
-    let mut side = Posed::found(available()).attached();
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available()).attached();
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, NOT_UPDATED);
     assert_eq!(
-        side.asked(),
+        updater.asked(),
         ["check", "notes"],
         "nothing is downloaded or applied"
     );
@@ -229,24 +229,24 @@ async fn a_running_server_is_never_restarted_unasked_where_nobody_can_be_asked()
 
 #[tokio::test]
 async fn a_running_desktop_app_is_asked_about_too() {
-    let mut side = Posed::found(available());
-    side.desktop = true;
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available());
+    updater.desktop = true;
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, NOT_UPDATED);
     assert!(ran.err.contains("the desktop app"), "{}", ran.err);
 }
 
 #[tokio::test]
 async fn yes_installs_over_a_running_server_without_asking() {
-    let mut side = Posed::found(ready()).attached();
+    let mut updater = Posed::found(ready()).attached();
     let arguments = UpdateArguments {
         yes: true,
         ..UpdateArguments::default()
     };
-    let ran = run_with(&mut side, arguments, Asking::NotInteractive).await;
+    let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS, "{}", ran.err);
     assert_eq!(
-        side.asked(),
+        updater.asked(),
         ["check", "notes", "apply"],
         "what is ready is not staged again"
     );
@@ -254,12 +254,12 @@ async fn yes_installs_over_a_running_server_without_asking() {
 
 #[tokio::test]
 async fn declining_before_the_download_downloads_nothing() {
-    let mut side = Posed::found(available()).attached();
-    side.busy = 2;
-    side.desktop = true;
-    let ran = run_with(&mut side, apply(), Asking::Answer("n\n")).await;
+    let mut updater = Posed::found(available()).attached();
+    updater.busy = 2;
+    updater.desktop = true;
+    let ran = run_with(&mut updater, apply(), Asking::Answer("n\n")).await;
     assert_eq!(ran.status, NOT_UPDATED);
-    assert_eq!(side.asked(), ["check", "notes"]);
+    assert_eq!(updater.asked(), ["check", "notes"]);
     for said in [
         "restarts the Shaman server on this machine",
         "2 sessions on this machine are working or monitoring and will be interrupted.",
@@ -274,10 +274,10 @@ async fn declining_before_the_download_downloads_nothing() {
 
 #[tokio::test]
 async fn confirming_downloads_and_installs() {
-    let mut side = Posed::found(available()).attached();
-    let ran = run_with(&mut side, apply(), Asking::Answer("y\n")).await;
+    let mut updater = Posed::found(available()).attached();
+    let ran = run_with(&mut updater, apply(), Asking::Answer("y\n")).await;
     assert_eq!(ran.status, SUCCESS, "{}", ran.err);
-    assert_eq!(side.asked(), ["check", "notes", "stage", "apply"]);
+    assert_eq!(updater.asked(), ["check", "notes", "stage", "apply"]);
     assert!(
         !ran.err.contains("working or monitoring"),
         "no busy sessions is not said: {}",
@@ -290,8 +290,8 @@ async fn an_apply_already_in_progress_fails_an_update_and_is_reported_by_a_check
     let applying = UpdateState::Applying {
         target_version: "0.2.0".to_owned(),
     };
-    let mut side = Posed::found(applying.clone()).attached();
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(applying.clone()).attached();
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
     assert!(
         ran.err
@@ -299,8 +299,8 @@ async fn an_apply_already_in_progress_fails_an_update_and_is_reported_by_a_check
         "{}",
         ran.err
     );
-    let mut side = Posed::found(applying).attached();
-    let ran = run_with(&mut side, check(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(applying).attached();
+    let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS);
     assert!(
         ran.out
@@ -312,9 +312,11 @@ async fn an_apply_already_in_progress_fails_an_update_and_is_reported_by_a_check
 
 #[tokio::test]
 async fn an_apply_refused_as_already_under_way_fails_fast() {
-    let mut side = Posed::found(ready());
-    side.applied = Some(Applied::InProgress(Some("0.2.0".to_owned())));
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(ready());
+    updater.applied = Some(Applied::InProgress(UnderWay {
+        target_version: Some("0.2.0".to_owned()),
+    }));
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
     assert!(
         ran.err
@@ -326,12 +328,12 @@ async fn an_apply_refused_as_already_under_way_fails_fast() {
 
 #[tokio::test]
 async fn a_rollback_says_why_and_where_the_log_is() {
-    let mut side = Posed::found(ready());
-    side.applied = Some(Applied::RolledBack {
+    let mut updater = Posed::found(ready());
+    updater.applied = Some(Applied::RolledBack {
         reason: "the new version never became ready".to_owned(),
         log: PathBuf::from("update.log"),
     });
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
     assert!(
         ran.err.contains(
@@ -350,13 +352,13 @@ async fn a_rollback_says_why_and_where_the_log_is() {
 
 #[tokio::test]
 async fn a_check_installs_nothing_and_says_what_it_found() {
-    let mut side = Posed::found(available()).attached();
-    let ran = run_with(&mut side, check(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available()).attached();
+    let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS);
-    assert_eq!(side.asked(), ["check", "notes"]);
+    assert_eq!(updater.asked(), ["check", "notes"]);
     assert!(
         ran.out
-            .starts_with("Shaman 0.2.0 is available; 0.1.0 is installed.\n"),
+            .starts_with("Shaman v0.2.0 is available; v0.1.0 is installed.\n"),
         "{}",
         ran.out
     );
@@ -364,22 +366,22 @@ async fn a_check_installs_nothing_and_says_what_it_found() {
 
 #[tokio::test]
 async fn no_notes_reads_none() {
-    let mut side = Posed::found(available());
+    let mut updater = Posed::found(available());
     let arguments = UpdateArguments {
         check: true,
         no_notes: true,
         ..UpdateArguments::default()
     };
-    let ran = run_with(&mut side, arguments, Asking::NotInteractive).await;
-    assert_eq!(side.asked(), ["check"]);
+    let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
+    assert_eq!(updater.asked(), ["check"]);
     assert!(!ran.out.contains("Full release notes"), "{}", ran.out);
 }
 
 #[tokio::test]
 async fn notes_that_cannot_be_read_are_warned_of_and_the_update_goes_on() {
-    let mut side = Posed::found(available());
-    side.notes = Err("release-notes.json does not match its digest".to_owned());
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available());
+    updater.notes = Err("release-notes.json does not match its digest".to_owned());
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS);
     assert!(
         ran.err.contains(
@@ -397,21 +399,21 @@ async fn a_build_that_follows_no_release_reports_it_and_cannot_update() {
         (UpdateEligibility::DevBuild, "dev_build"),
         (UpdateEligibility::NonLastingPath, "non_lasting_path"),
     ] {
-        let mut side = Posed::found(UpdateState::Idle {
+        let mut updater = Posed::found(UpdateState::Idle {
             last_checked_at: None,
         });
-        side.found = Ok(snapshot(
+        updater.found = Ok(snapshot(
             eligibility.clone(),
             UpdateState::Idle {
                 last_checked_at: None,
             },
         ));
-        let ran = run_with(&mut side, check(), Asking::NotInteractive).await;
+        let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
         assert_eq!(ran.status, SUCCESS);
-        let mut side = Posed::found(UpdateState::Idle {
+        let mut updater = Posed::found(UpdateState::Idle {
             last_checked_at: None,
         });
-        side.found = Ok(snapshot(
+        updater.found = Ok(snapshot(
             eligibility,
             UpdateState::Idle {
                 last_checked_at: None,
@@ -421,10 +423,10 @@ async fn a_build_that_follows_no_release_reports_it_and_cannot_update() {
             json: true,
             ..UpdateArguments::default()
         };
-        let ran = run_with(&mut side, arguments, Asking::NotInteractive).await;
+        let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
         assert_eq!(ran.status, NOT_UPDATED);
         assert_eq!(ran.json()["outcome"], outcome);
-        assert_eq!(side.asked(), ["check"]);
+        assert_eq!(updater.asked(), ["check"]);
     }
 }
 
@@ -445,21 +447,21 @@ async fn an_install_kept_by_hand_is_told_how_and_not_updated() {
             manual_only: Some(guidance),
         },
     );
-    let mut side = Posed::found(available());
-    side.found = Ok(found.clone());
-    let ran = run_with(&mut side, check(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available());
+    updater.found = Ok(found.clone());
+    let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS);
     assert!(ran.out.contains("Installed via Homebrew."), "{}", ran.out);
-    let mut side = Posed::found(available());
-    side.found = Ok(found);
+    let mut updater = Posed::found(available());
+    updater.found = Ok(found);
     let arguments = UpdateArguments {
         json: true,
         yes: true,
         ..UpdateArguments::default()
     };
-    let ran = run_with(&mut side, arguments, Asking::NotInteractive).await;
+    let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
     assert_eq!(ran.status, NOT_UPDATED);
-    assert_eq!(side.asked(), ["check", "notes"]);
+    assert_eq!(updater.asked(), ["check", "notes"]);
     let json = ran.json();
     assert_eq!(json["outcome"], "manual_only");
     assert_eq!(json["eligibility"], "externally_managed");
@@ -469,32 +471,32 @@ async fn an_install_kept_by_hand_is_told_how_and_not_updated() {
 
 #[tokio::test]
 async fn a_failed_check_or_download_fails() {
-    let mut side = Posed::found(UpdateState::Failed {
+    let mut updater = Posed::found(UpdateState::Failed {
         phase: UpdateFailurePhase::Check,
         message: "the network is down".to_owned(),
         retry_at: None,
         release: None,
         user_initiated: true,
     });
-    let ran = run_with(&mut side, check(), Asking::NotInteractive).await;
+    let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
     assert!(ran.err.contains("the network is down"), "{}", ran.err);
-    let mut side = Posed::found(available());
-    side.staged = Err("the archive does not match its digest".to_owned());
-    let ran = run_with(&mut side, apply(), Asking::NotInteractive).await;
+    let mut updater = Posed::found(available());
+    updater.staged = Err("the archive does not match its digest".to_owned());
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
     assert_eq!(ran.status, FAILED);
-    assert_eq!(side.asked(), ["check", "notes", "stage"]);
+    assert_eq!(updater.asked(), ["check", "notes", "stage"]);
 }
 
 #[tokio::test]
 async fn json_is_the_one_thing_on_standard_output() {
-    let mut side = Posed::found(available()).attached();
+    let mut updater = Posed::found(available()).attached();
     let arguments = UpdateArguments {
         json: true,
         yes: true,
         ..UpdateArguments::default()
     };
-    let ran = run_with(&mut side, arguments, Asking::NotInteractive).await;
+    let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
     assert_eq!(ran.status, SUCCESS);
     assert_eq!(ran.out.lines().count(), 1, "{}", ran.out);
     let json = ran.json();
@@ -525,7 +527,7 @@ fn long_notes_are_cut_and_point_at_the_comparison() {
     many.entries[0].markdown = "- a line\n".repeat(60);
     let lines = notes_lines(&many);
     assert_eq!(lines.len(), NOTES_LINES + 3);
-    assert_eq!(lines[0], "Shaman 0.4.0");
+    assert_eq!(lines[0], "Shaman v0.4.0");
     assert_eq!(lines[NOTES_LINES], "…");
     assert_eq!(
         lines.last().unwrap(),
@@ -554,4 +556,70 @@ fn the_exit_statuses_help_says_are_the_ones_the_command_uses() {
         .map(|(status, _)| *status)
         .collect();
     assert_eq!(statuses, [0, 1, 2, 3, 130]);
+}
+
+#[tokio::test]
+async fn a_check_that_never_finished_says_nothing_is_up_to_date() {
+    for state in [
+        UpdateState::Idle {
+            last_checked_at: None,
+        },
+        UpdateState::Checking,
+    ] {
+        let mut updater = Posed::found(state);
+        let ran = run_with(&mut updater, check(), Asking::NotInteractive).await;
+        assert_eq!(ran.status, FAILED);
+        assert!(!ran.out.contains("up to date"), "{}", ran.out);
+        assert!(ran.err.contains("did not finish"), "{}", ran.err);
+    }
+}
+
+#[test]
+fn an_apply_under_way_to_an_unknown_version_is_said_without_one() {
+    assert_eq!(
+        UnderWay {
+            target_version: None
+        }
+        .said(),
+        "An update is already in progress."
+    );
+}
+
+#[tokio::test]
+async fn the_comparison_and_track_are_reported_without_the_notes() {
+    let mut updater = Posed::found(available());
+    let arguments = UpdateArguments {
+        check: true,
+        json: true,
+        no_notes: true,
+        ..UpdateArguments::default()
+    };
+    let ran = run_with(&mut updater, arguments, Asking::NotInteractive).await;
+    let json = ran.json();
+    assert_eq!(
+        json["compare_url"],
+        format!(
+            "https://github.com/{}/compare/v0.1.0...v0.2.0",
+            shaman_release_manifest::REPOSITORY
+        )
+    );
+    assert_eq!(
+        json["release_url"],
+        "https://example.invalid/releases/tag/v0.2.0"
+    );
+    assert_eq!(json["track"], "stable");
+    assert_eq!(json["notes"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn the_log_is_named_after_the_rollback_it_explains() {
+    let mut updater = Posed::found(ready());
+    updater.applied = Some(Applied::RolledBack {
+        reason: "it crashed".to_owned(),
+        log: PathBuf::from("update.log"),
+    });
+    let ran = run_with(&mut updater, apply(), Asking::NotInteractive).await;
+    let error = ran.err.find("Error: The update to v0.2.0").unwrap();
+    let log = ran.err.find("See the log: update.log").unwrap();
+    assert!(error < log, "{}", ran.err);
 }

@@ -25,11 +25,12 @@ use serde::Serialize;
 
 use super::{BAD_COMMAND_LINE, FAILED, INTERRUPTED, Interrupt, SUCCESS, say};
 use crate::{
-    managed_client::{ManagedClient, ManagedClientConfig},
+    managed_client::{Attachment, ManagedClient, ManagedClientConfig},
     protocol::update::{
-        InstallKind, ManualGuidance, ReleaseNotesResponse, ReleaseSummary, UpdateEligibility,
-        UpdateSnapshot, UpdateState,
+        InstallKind, ManualGuidance, ReleaseNotesResponse, ReleaseSummary, ReleaseTrack,
+        UpdateEligibility, UpdateSnapshot, UpdateState,
     },
+    updater::{UPDATE_LOG_FILE, UpdateStore},
 };
 
 /// The update cannot be installed by this command, or it was not let: see [`UPDATE_EXIT_STATUSES`].
@@ -91,20 +92,60 @@ pub async fn update(config: ManagedClientConfig, arguments: UpdateArguments) -> 
     let mut interrupt = Interrupt::listen();
     let mut err = std::io::stderr();
     let mut asking = Asking::of_this_process();
-    let attached = tokio::select! {
-        attached = ManagedClient::attach_if_running(config.clone()) => attached,
-        () = interrupt.arrives() => return INTERRUPTED,
-    };
-    let report = match attached {
-        Ok(Some((client, health))) => {
-            let mut side = attached::Attached::new(config, client, health);
-            run(&mut side, &arguments, &mut asking, &mut interrupt, &mut err).await
+    // An apply this command runs alone holds the Channel's election as it swaps, which reads as a Server on its way up
+    // or down; it is looked for first, and told as the updater standing alone tells it.
+    let under_way = crate::updater::apply_under_way(UpdateStore::at(config.data_dir()).directory());
+    let attachment = if under_way.is_some() {
+        Ok(Attachment::NoneRunning)
+    } else {
+        match unless_interrupted(
+            &mut interrupt,
+            ManagedClient::attach_if_running(config.clone()),
+        )
+        .await
+        {
+            Some(attachment) => attachment,
+            None => {
+                let report = Report::new(&arguments, false).interrupted();
+                return report.finish(&arguments, &mut std::io::stdout(), &mut err);
+            }
         }
-        Ok(None) => match standalone::Standalone::new(config) {
-            Ok(mut side) => run(&mut side, &arguments, &mut asking, &mut interrupt, &mut err).await,
-            Err(message) => Report::failed_early(&arguments, false, message),
-        },
-        Err(error) => Report::failed_early(&arguments, true, format!("{error:#}")),
+    };
+    let report = match attachment {
+        Ok(Attachment::Attached(client, health)) => {
+            let mut updater = attached::Attached::new(config, *client, *health);
+            run(
+                &mut updater,
+                &arguments,
+                &mut asking,
+                &mut interrupt,
+                &mut err,
+            )
+            .await
+        }
+        Ok(Attachment::NoneRunning) => {
+            let mut updater = standalone::Standalone::new(config);
+            run(
+                &mut updater,
+                &arguments,
+                &mut asking,
+                &mut interrupt,
+                &mut err,
+            )
+            .await
+        }
+        Ok(Attachment::NotReady(why)) => Report::new(&arguments, true).failing(
+            Outcome::Failed,
+            FAILED,
+            format!(
+                "A Shaman server is running on the `{}` channel and is not ready: {why}. Try again \
+                 once it is, or stop it with `shaman server stop`.",
+                config.channel()
+            ),
+        ),
+        Err(error) => {
+            Report::new(&arguments, true).failing(Outcome::Failed, FAILED, format!("{error:#}"))
+        }
     };
     report.finish(&arguments, &mut std::io::stdout(), &mut err)
 }
@@ -116,7 +157,7 @@ trait Updating {
 
     /// How the updater stands, having checked afresh where this install checks at all and no apply is under way. A
     /// check that failed stands as [`UpdateState::Failed`]; an error is the updater not being reached.
-    async fn check(&mut self) -> Result<UpdateSnapshot, String>;
+    async fn check(&mut self) -> Result<Checked, String>;
 
     /// The notes of the releases between the installed one and the one found.
     async fn release_notes(&mut self) -> Result<ReleaseNotesResponse, String>;
@@ -125,7 +166,9 @@ trait Updating {
     async fn busy_sessions(&mut self) -> usize;
 
     /// Whether the desktop app of the install `snapshot` names is running.
-    fn desktop_running(&self, snapshot: &UpdateSnapshot) -> bool;
+    fn desktop_running(&self, snapshot: &UpdateSnapshot) -> bool {
+        crate::updater::desktop_running(snapshot.install_kind, &snapshot.install_path)
+    }
 
     /// Downloads, verifies and stages the release found, telling `progress` of each step, answering how the updater
     /// stands once it is ready; an error says why it is not.
@@ -139,12 +182,50 @@ trait Updating {
     async fn apply(&mut self, interrupt: &mut Interrupt) -> Applied;
 }
 
+/// What a check found: how the updater stands, and the apply already under way, where one is.
+#[derive(Clone, Debug)]
+struct Checked {
+    snapshot: UpdateSnapshot,
+    under_way: Option<UnderWay>,
+}
+
+impl Checked {
+    /// How `snapshot` stands, an apply it shows under way among that.
+    fn of(snapshot: UpdateSnapshot) -> Self {
+        let under_way = match &snapshot.state {
+            UpdateState::Applying { target_version } => Some(UnderWay {
+                target_version: Some(target_version.clone()),
+            }),
+            _ => None,
+        };
+        Self {
+            snapshot,
+            under_way,
+        }
+    }
+}
+
+/// An apply already under way, to the version named where it is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnderWay {
+    target_version: Option<String>,
+}
+
+impl UnderWay {
+    fn said(&self) -> String {
+        match &self.target_version {
+            Some(target) => format!("An update to v{target} is already in progress."),
+            None => "An update is already in progress.".to_owned(),
+        }
+    }
+}
+
 /// How applying came out.
 #[derive(Debug, PartialEq, Eq)]
 enum Applied {
     Updated,
-    /// An apply, to the version named where it is known, was already under way.
-    InProgress(Option<String>),
+    /// An apply was already under way.
+    InProgress(UnderWay),
     Failed(String),
     /// The new version failed and the install was put back.
     RolledBack {
@@ -152,6 +233,11 @@ enum Applied {
         log: PathBuf,
     },
     Interrupted,
+}
+
+/// Where an apply on the Channel `config` names logs how it went.
+fn update_log(config: &ManagedClientConfig) -> PathBuf {
+    config.state_dir().join(UPDATE_LOG_FILE)
 }
 
 /// Whether, and how, this command may ask its reader to confirm.
@@ -230,14 +316,15 @@ enum Outcome {
 }
 
 /// What `shaman update --json` prints: the command line's own shape, declared here rather than borrowed from the
-/// Server's protocol, so that nothing renamed on the Server's own API changes what a script reads (ADR-0068).
+/// Server's protocol, so that nothing renamed on the Server's own API changes what a script reads (ADR-0068). What
+/// could not be learned, the updater never having been reached, is `null`.
 #[derive(Debug, Serialize)]
 struct UpdateReport {
     action: Action,
     outcome: Outcome,
     current_version: Option<String>,
     target_version: Option<String>,
-    track: &'static str,
+    track: Option<&'static str>,
     install_kind: Option<&'static str>,
     eligibility: Option<&'static str>,
     staged: bool,
@@ -270,11 +357,14 @@ struct Report {
     status: u8,
     snapshot: Option<UpdateSnapshot>,
     release: Option<ReleaseSummary>,
+    under_way: Option<UnderWay>,
     staged: bool,
     server_attached: bool,
     notes: Option<ReleaseNotesResponse>,
     manual: Option<ManualGuidance>,
     error: Option<String>,
+    /// What standard error says after the error, of it.
+    afterword: Option<String>,
     /// What standard output says, where it is not JSON.
     said: Vec<String>,
 }
@@ -291,20 +381,19 @@ impl Report {
             status: FAILED,
             snapshot: None,
             release: None,
+            under_way: None,
             staged: false,
             server_attached,
             notes: None,
             manual: None,
             error: None,
+            afterword: None,
             said: Vec::new(),
         }
     }
 
-    /// A run that never reached an updater, for `message`.
-    fn failed_early(arguments: &UpdateArguments, server_attached: bool, message: String) -> Self {
-        let mut report = Self::new(arguments, server_attached);
-        report.error = Some(message);
-        report
+    fn applying(&self) -> bool {
+        self.action == Action::Apply
     }
 
     fn ends(mut self, outcome: Outcome, status: u8) -> Self {
@@ -318,12 +407,34 @@ impl Report {
         self.ends(outcome, status)
     }
 
+    /// Ends as `outcome`, which this command cannot install past: said and done for a check, and for an update, not
+    /// updated, `message` saying why.
+    fn cannot_install(self, outcome: Outcome, message: &str) -> Self {
+        if self.applying() {
+            self.failing(outcome, NOT_UPDATED, message.to_owned())
+        } else {
+            self.ends(outcome, SUCCESS)
+        }
+    }
+
     fn interrupted(self) -> Self {
         self.failing(Outcome::Failed, INTERRUPTED, "Interrupted.".to_owned())
     }
 
     fn say(&mut self, line: impl Into<String>) {
         self.said.push(line.into());
+    }
+
+    /// Where the changes from the installed release to the one found are compared, whatever the notes said.
+    fn compare_url(&self) -> Option<String> {
+        if let Some(notes) = &self.notes {
+            return Some(notes.compare_url.clone());
+        }
+        let current = self.snapshot.as_ref()?.current_version.parse().ok()?;
+        Some(crate::updater::compare_url(
+            current,
+            &self.release.as_ref()?.tag,
+        ))
     }
 
     fn json(&self) -> UpdateReport {
@@ -337,24 +448,16 @@ impl Report {
                 .release
                 .as_ref()
                 .map(|release| release.version.clone())
-                .or_else(|| match snapshot.map(|snapshot| &snapshot.state) {
-                    Some(UpdateState::Applying { target_version }) => Some(target_version.clone()),
-                    _ => None,
-                }),
-            track: "stable",
-            install_kind: snapshot.map(|snapshot| match snapshot.install_kind {
-                InstallKind::Bare => "bare",
-                InstallKind::Desktop => "desktop",
-            }),
+                .or_else(|| self.under_way.as_ref()?.target_version.clone()),
+            track: snapshot.map(|snapshot| track_name(snapshot.track)),
+            install_kind: snapshot.map(|snapshot| install_kind_name(snapshot.install_kind)),
             eligibility: snapshot.map(|snapshot| eligibility_name(&snapshot.eligibility)),
             staged: self.staged,
             server_attached: self.server_attached,
-            release_url: notes.map(|notes| notes.release_url.clone()).or_else(|| {
-                self.release
-                    .as_ref()
-                    .map(|release| release.release_url.clone())
-            }),
-            compare_url: notes.map(|notes| notes.compare_url.clone()),
+            release_url: notes
+                .map(|notes| notes.release_url.clone())
+                .or_else(|| Some(self.release.as_ref()?.release_url.clone())),
+            compare_url: self.compare_url(),
             notes: notes
                 .map(|notes| {
                     notes
@@ -384,6 +487,9 @@ impl Report {
             && let Some(error) = &self.error
         {
             say(err, &format!("Error: {error}"));
+            if let Some(afterword) = &self.afterword {
+                say(err, afterword);
+            }
         }
         let printed = if arguments.json {
             serde_json::to_string(&self.json())
@@ -399,6 +505,19 @@ impl Report {
             let _ = out.flush();
         }
         self.status
+    }
+}
+
+fn track_name(track: ReleaseTrack) -> &'static str {
+    match track {
+        ReleaseTrack::Stable => "stable",
+    }
+}
+
+fn install_kind_name(kind: InstallKind) -> &'static str {
+    match kind {
+        InstallKind::Bare => "bare",
+        InstallKind::Desktop => "desktop",
     }
 }
 
@@ -446,7 +565,7 @@ fn notes_lines(notes: &ReleaseNotesResponse) -> Vec<String> {
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        lines.push(format!("Shaman {}", entry.version));
+        lines.push(format!("Shaman v{}", entry.version));
         lines.extend(entry.markdown.trim_end().lines().map(str::to_owned));
     }
     if lines.len() > NOTES_LINES {
@@ -476,30 +595,57 @@ fn guidance_lines(guidance: &ManualGuidance) -> Vec<String> {
     lines
 }
 
-/// What restarting tells a reader before it is confirmed: what restarts, and what it interrupts.
-fn blast_radius(server: bool, busy_sessions: usize, desktop: bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    if server {
-        lines.push(
-            "This updates and restarts the Shaman server on this machine. Every session is kept."
-                .to_owned(),
-        );
-        match busy_sessions {
-            0 => {}
-            1 => lines.push(
-                "1 session on this machine is working or monitoring and will be interrupted."
-                    .to_owned(),
-            ),
-            n => lines.push(format!(
-                "{n} sessions on this machine are working or monitoring and will be interrupted."
-            )),
+/// What an update restarts, which its reader confirms first.
+#[derive(Clone, Copy, Debug, Default)]
+struct Restarting {
+    /// The Channel's running Server.
+    server: bool,
+    /// The sessions on this machine working or monitoring, which restarting the Server interrupts.
+    busy_sessions: usize,
+    /// The install's desktop app.
+    desktop: bool,
+}
+
+impl Restarting {
+    fn anything(&self) -> bool {
+        self.server || self.desktop
+    }
+
+    /// What restarts, as a refusal names it.
+    fn named(&self) -> &'static str {
+        match (self.server, self.desktop) {
+            (true, true) => "the server and the desktop app",
+            (true, false) => "the server",
+            _ => "the desktop app",
         }
-        lines.push("Open TUIs will exit.".to_owned());
     }
-    if desktop {
-        lines.push("The desktop app will close and open again.".to_owned());
+
+    /// What a reader is told before confirming: what restarts, and what it interrupts.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.server {
+            lines.push(
+                "This updates and restarts the Shaman server on this machine. Every session is kept."
+                    .to_owned(),
+            );
+            match self.busy_sessions {
+                0 => {}
+                1 => lines.push(
+                    "1 session on this machine is working or monitoring and will be interrupted."
+                        .to_owned(),
+                ),
+                n => lines.push(format!(
+                    "{n} sessions on this machine are working or monitoring and will be \
+                     interrupted."
+                )),
+            }
+            lines.push("Open TUIs will exit.".to_owned());
+        }
+        if self.desktop {
+            lines.push("The desktop app will close and open again.".to_owned());
+        }
+        lines
     }
-    lines
 }
 
 /// Says how a download goes on standard error: at each further tenth, and once as it is verified.
@@ -522,13 +668,13 @@ impl ProgressSaid<'_> {
                     self.tenths = Some(tenths);
                     say(
                         self.err,
-                        &format!("Downloading Shaman {}: {}%", release.version, tenths * 10),
+                        &format!("Downloading Shaman v{}: {}%", release.version, tenths * 10),
                     );
                 }
             }
             UpdateState::Verifying { release } if !self.verifying => {
                 self.verifying = true;
-                say(self.err, &format!("Verifying Shaman {}", release.version));
+                say(self.err, &format!("Verifying Shaman v{}", release.version));
             }
             _ => {}
         }
@@ -548,69 +694,118 @@ fn gui_env() -> HashMap<String, String> {
     .collect()
 }
 
-/// `shaman update` against `side`, as the module describes.
+/// How asking to go on came out.
+enum Confirmation {
+    Go,
+    /// It would restart what [`Restarting::named`] names, and nobody can be asked.
+    NobodyToAsk(&'static str),
+    Declined,
+    Interrupted,
+}
+
+/// Asks, where installing `release` restarts what is running and `--yes` was not given, whether to go on: before
+/// anything is downloaded, so declining costs nothing.
+async fn confirm(
+    updater: &mut impl Updating,
+    snapshot: &UpdateSnapshot,
+    release: &ReleaseSummary,
+    arguments: &UpdateArguments,
+    asking: &Asking,
+    interrupt: &mut Interrupt,
+    err: &mut (dyn Write + Send),
+) -> Confirmation {
+    let mut restarting = Restarting {
+        server: updater.server_attached(),
+        busy_sessions: 0,
+        desktop: updater.desktop_running(snapshot),
+    };
+    if !restarting.anything() || arguments.yes {
+        return Confirmation::Go;
+    }
+    if !asking.interactive() {
+        return Confirmation::NobodyToAsk(restarting.named());
+    }
+    if restarting.server {
+        match unless_interrupted(interrupt, updater.busy_sessions()).await {
+            None => return Confirmation::Interrupted,
+            Some(busy) => restarting.busy_sessions = busy,
+        }
+    }
+    for line in restarting.lines() {
+        say(err, &line);
+    }
+    let _ = write!(err, "Update Shaman to v{}? [y/N] ", release.version);
+    let _ = err.flush();
+    let answer = unless_interrupted(interrupt, asking.answer()).await;
+    // The reader's own line ended the question, but for an answer that never came.
+    if !matches!(answer, Some(Some(_))) {
+        say(err, "");
+    }
+    match answer {
+        None => Confirmation::Interrupted,
+        Some(Some(answer)) if says_yes(&answer) => Confirmation::Go,
+        Some(_) => {
+            say(err, "Not updated.");
+            Confirmation::Declined
+        }
+    }
+}
+
+/// `shaman update` against `updater`, as the module describes.
 async fn run(
-    side: &mut impl Updating,
+    updater: &mut impl Updating,
     arguments: &UpdateArguments,
     asking: &mut Asking,
     interrupt: &mut Interrupt,
     err: &mut (dyn Write + Send),
 ) -> Report {
-    let mut report = Report::new(arguments, side.server_attached());
-    let applying = !arguments.check;
-    let snapshot = match unless_interrupted(interrupt, side.check()).await {
+    let mut report = Report::new(arguments, updater.server_attached());
+    let checked = match unless_interrupted(interrupt, updater.check()).await {
         None => return report.interrupted(),
         Some(Err(message)) => return report.failing(Outcome::Failed, FAILED, message),
-        Some(Ok(snapshot)) => snapshot,
+        Some(Ok(checked)) => checked,
     };
+    let snapshot = checked.snapshot;
     report.snapshot = Some(snapshot.clone());
     let current = snapshot.current_version.clone();
 
     match &snapshot.eligibility {
         UpdateEligibility::DevBuild => {
             report.say(format!(
-                "This build of Shaman ({current}) is no official release, so it does not update itself."
+                "This build of Shaman (v{current}) is no official release, so it does not update \
+                 itself."
             ));
-            return if applying {
-                report.failing(
-                    Outcome::DevBuild,
-                    NOT_UPDATED,
-                    "Install an official release to update it with `shaman update`.".to_owned(),
-                )
-            } else {
-                report.ends(Outcome::DevBuild, SUCCESS)
-            };
+            return report.cannot_install(
+                Outcome::DevBuild,
+                "Install an official release to update it with `shaman update`.",
+            );
         }
         UpdateEligibility::NonLastingPath => {
             report.say(format!(
                 "Shaman is running from {}, which does not last, so it does not update itself.",
                 snapshot.install_path.display()
             ));
-            return if applying {
-                report.failing(
-                    Outcome::NonLastingPath,
-                    NOT_UPDATED,
-                    "Install Shaman before updating it: move it out of the disk image or temporary \
-                     folder it runs from."
-                        .to_owned(),
-                )
-            } else {
-                report.ends(Outcome::NonLastingPath, SUCCESS)
-            };
+            return report.cannot_install(
+                Outcome::NonLastingPath,
+                "Install Shaman before updating it: move it out of the disk image or temporary \
+                 folder it runs from.",
+            );
         }
         _ => {}
     }
 
+    if let Some(under_way) = checked.under_way {
+        let said = under_way.said();
+        report.under_way = Some(under_way);
+        return if report.applying() {
+            report.failing(Outcome::Failed, FAILED, said)
+        } else {
+            report.say(said);
+            report.ends(Outcome::Applying, SUCCESS)
+        };
+    }
+
     let (release, manual) = match &snapshot.state {
-        UpdateState::Applying { target_version } => {
-            let message = format!("An update to v{target_version} is already in progress.");
-            return if applying {
-                report.failing(Outcome::Failed, FAILED, message)
-            } else {
-                report.say(message);
-                report.ends(Outcome::Applying, SUCCESS)
-            };
-        }
         UpdateState::Failed { message, .. } => {
             return report.failing(
                 Outcome::Failed,
@@ -618,9 +813,17 @@ async fn run(
                 format!("Could not check for an update: {message}"),
             );
         }
-        UpdateState::Idle { .. } | UpdateState::Checking | UpdateState::UpToDate { .. } => {
-            report.say(format!("Shaman {current} is up to date."));
+        UpdateState::UpToDate { .. } => {
+            report.say(format!("Shaman v{current} is up to date."));
             return report.ends(Outcome::UpToDate, SUCCESS);
+        }
+        // A check that never ran or never finished, which says nothing of whether this is up to date.
+        UpdateState::Idle { .. } | UpdateState::Checking | UpdateState::Applying { .. } => {
+            return report.failing(
+                Outcome::Failed,
+                FAILED,
+                "The check for an update did not finish; try again.".to_owned(),
+            );
         }
         UpdateState::Available {
             release,
@@ -633,7 +836,7 @@ async fn run(
     report.staged = matches!(snapshot.state, UpdateState::Ready { .. });
     report.release = Some(release.clone());
     report.say(format!(
-        "Shaman {} is available; {current} is installed.",
+        "Shaman v{} is available; v{current} is installed.",
         release.version
     ));
     if report.staged {
@@ -641,7 +844,7 @@ async fn run(
     }
 
     if !arguments.no_notes {
-        match unless_interrupted(interrupt, side.release_notes()).await {
+        match unless_interrupted(interrupt, updater.release_notes()).await {
             None => return report.interrupted(),
             Some(Ok(notes)) => {
                 report.say("");
@@ -666,15 +869,10 @@ async fn run(
             report.say(line);
         }
         report.manual = Some(guidance);
-        return if applying {
-            report.failing(
-                Outcome::ManualOnly,
-                NOT_UPDATED,
-                "Shaman cannot install this update itself.".to_owned(),
-            )
-        } else {
-            report.ends(Outcome::ManualOnly, SUCCESS)
-        };
+        return report.cannot_install(
+            Outcome::ManualOnly,
+            "Shaman cannot install this update itself.",
+        );
     }
     if arguments.check {
         report.say("");
@@ -682,15 +880,13 @@ async fn run(
         return report.ends(Outcome::Available, SUCCESS);
     }
 
-    // Asked before anything is downloaded, so declining costs nothing.
-    let desktop = side.desktop_running(&snapshot);
-    if (side.server_attached() || desktop) && !arguments.yes {
-        let what = match (side.server_attached(), desktop) {
-            (true, true) => "the server and the desktop app",
-            (true, false) => "the server",
-            _ => "the desktop app",
-        };
-        if !asking.interactive() {
+    match confirm(
+        updater, &snapshot, &release, arguments, asking, interrupt, err,
+    )
+    .await
+    {
+        Confirmation::Go => {}
+        Confirmation::NobodyToAsk(what) => {
             return report.failing(
                 Outcome::Declined,
                 NOT_UPDATED,
@@ -700,33 +896,8 @@ async fn run(
                 ),
             );
         }
-        let busy = if side.server_attached() {
-            match unless_interrupted(interrupt, side.busy_sessions()).await {
-                None => return report.interrupted(),
-                Some(busy) => busy,
-            }
-        } else {
-            0
-        };
-        for line in blast_radius(side.server_attached(), busy, desktop) {
-            say(err, &line);
-        }
-        let _ = write!(err, "Update Shaman to v{}? [y/N] ", release.version);
-        let _ = err.flush();
-        let answer = match unless_interrupted(interrupt, asking.answer()).await {
-            None => {
-                say(err, "");
-                return report.interrupted();
-            }
-            Some(answer) => answer,
-        };
-        if !answer.as_deref().is_some_and(says_yes) {
-            if answer.is_none() {
-                say(err, "");
-            }
-            say(err, "Not updated.");
-            return report.ends(Outcome::Declined, NOT_UPDATED);
-        }
+        Confirmation::Declined => return report.ends(Outcome::Declined, NOT_UPDATED),
+        Confirmation::Interrupted => return report.interrupted(),
     }
 
     if !report.staged {
@@ -736,7 +907,7 @@ async fn run(
             verifying: false,
         };
         let staged =
-            unless_interrupted(interrupt, side.stage(&mut |state| progress.tell(state))).await;
+            unless_interrupted(interrupt, updater.stage(&mut |state| progress.tell(state))).await;
         match staged {
             None => return report.interrupted(),
             Some(Err(message)) => {
@@ -753,20 +924,17 @@ async fn run(
         }
     }
 
-    say(err, &format!("Installing Shaman {}", release.version));
-    match side.apply(interrupt).await {
+    say(err, &format!("Installing Shaman v{}", release.version));
+    match updater.apply(interrupt).await {
         Applied::Updated => {
             report.say("");
-            report.say(format!("Shaman was updated to {}.", release.version));
+            report.say(format!("Shaman was updated to v{}.", release.version));
             report.ends(Outcome::Updated, SUCCESS)
         }
-        Applied::InProgress(target) => {
-            let target = target.unwrap_or_else(|| release.version.clone());
-            report.failing(
-                Outcome::Failed,
-                FAILED,
-                format!("An update to v{target} is already in progress."),
-            )
+        Applied::InProgress(under_way) => {
+            let said = under_way.said();
+            report.under_way = Some(under_way);
+            report.failing(Outcome::Failed, FAILED, said)
         }
         Applied::Failed(message) => report.failing(
             Outcome::Failed,
@@ -774,7 +942,7 @@ async fn run(
             format!("The update failed: {message}"),
         ),
         Applied::RolledBack { reason, log } => {
-            say(err, &format!("See the log: {}", log.display()));
+            report.afterword = Some(format!("See the log: {}", log.display()));
             report.failing(
                 Outcome::RolledBack,
                 FAILED,
@@ -785,9 +953,10 @@ async fn run(
             )
         }
         Applied::Interrupted => {
-            say(
-                err,
-                "Stopped waiting: the update goes on, and `shaman update --check` says how it stands.",
+            report.afterword = Some(
+                "The update goes on without this command; `shaman update --check` says how it \
+                 stands."
+                    .to_owned(),
             );
             report.interrupted()
         }
