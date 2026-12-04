@@ -60,10 +60,10 @@
     /// The entries of a tree spanning Servers that open nothing from this phone, in the order they stand.
     static let closed: [TreeRow] = [
       TreeRow(
-        id: "lights@attic", session: nil, depth: 1, marker: .succeeded, title: "Dim the lights",
+        id: "lights@attic", session: nil, depth: 1, marker: .running, title: "Dim the lights",
         place: place("attic", "lights"), line: "Lights · haiku", providerGlyph: nil,
-        note: "This phone is not paired with attic", dimmed: false, trailing: "18s", needsYou: false, since: nil,
-        open: false, stop: nil),
+        note: "This phone is not paired with attic", dimmed: false, trailing: "Needs approval", needsYou: true,
+        since: nil, open: false, stop: nil),
       TreeRow(
         id: "indexer@homelab", session: nil, depth: 1, marker: nil, title: "Index the logs",
         place: place("homelab", "index"), line: "Indexer · not answering", providerGlyph: nil, note: nil,
@@ -275,12 +275,16 @@
     }
 
     /// The orange bar of the Session `session` while its Subagents' Interventions wait, as the core makes it: the one
-    /// by its name, its "Review" pushing its Session, or several by how many, their "Review" opening the tree.
+    /// by its name, its "Review" pushing its Session, or several by how many, their "Review" opening the tree. Where the
+    /// tree spans Servers, Lights waits on an Approval in the attic the phone is not paired with, so its "Review" opens
+    /// the tree, which says where it waits.
     func waitingBeneath(_ session: String) -> Bar? {
       let waiting = Self.beneath(session).filter { !interventions(of: $0.session).isEmpty }
       let (words, opens): (String, ReviewOpens)
       switch waiting.count {
-      case 0: return nil
+      case 0:
+        guard spansServers, session == Self.top else { return nil }
+        (words, opens) = ("Lights needs approval", .tree)
       case 1:
         let needs = Self.needs(interventions(of: waiting[0].session)) ?? "you"
         (words, opens) = ("\(name(waiting[0])) needs \(needs)", .session(session: waiting[0].session))
@@ -405,7 +409,8 @@
     }
 
     private var workingCount: Int {
-      shown.filter(working).count
+      // Lights works in the attic, where it spans Servers.
+      shown.filter(working).count + (spansServers ? 1 : 0)
     }
 
     /// The button the tree is opened by.
@@ -575,7 +580,7 @@
             kind: .row(
               row: WorkRow(
                 glyph: "\u{f167a}", title: "Lights", titleStyle: .prose, line: "This phone is not paired with attic",
-                trailing: "attic", needsYou: false, tone: .succeeded, tap: .detail(activity: Self.lightsActivity))))
+                trailing: "attic", needsYou: false, tone: .running, tap: .detail(activity: Self.lightsActivity))))
         ] : []
       return TurnWork(title: working ? "Working" : "Worked for 41s", items: rows + lights, empty: nil)
     }
@@ -586,8 +591,7 @@
       facts: [
         Fact(label: "Name", value: "Lights", style: .prose), Fact(label: "On", value: "attic", style: .prose),
         Fact(label: "Workspace", value: "lights", style: .prose),
-        Fact(label: "Status", value: "Completed", style: .prose),
-        Fact(label: "Worked for", value: "18s", style: .prose),
+        Fact(label: "Status", value: "Working", style: .prose),
       ],
       sections: [DetailSection(heading: "Description", body: "Dim the lights while the lock is held.", style: .prose)])
 

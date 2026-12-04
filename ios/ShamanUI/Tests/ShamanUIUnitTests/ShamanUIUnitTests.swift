@@ -1954,7 +1954,27 @@ private final class CountedSession: OpenedSession {
     #expect(indexer.dimmed && indexer.session == nil && indexer.stop == nil)
     #expect(indexer.line == "Indexer · not answering")
     #expect(row("Map the lock's callers")?.note == "Update workstation to open this here")
-    #expect(tree.count == "10 · 4 working")
+    #expect(tree.count == "10 · 5 working")
+    #expect(lights.trailing == "Needs approval", "what waits there is said, though nothing of it is acted on here")
+  }
+
+  @Test func aReviewOfOneWaitingOnAServerThePhoneIsNotPairedWithOpensTheTree() async throws {
+    let core = FakeWindow(.remoteSubagents)
+    let parent = SessionRoute(session: "workstation-key/12")
+    let stack = SessionStack(core: core)
+    stack.path = [.session(parent)]
+    let model = stack.model(for: parent)
+    let following = Task { await model.follow() }
+    defer { following.cancel() }
+    for _ in 0..<500 where model.frame?.bar?.review == nil {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let bar = try #require(model.frame?.bar)
+    #expect(bar.words == "Lights needs approval")
+    let review = try #require(bar.review)
+    #expect(review.opens == .tree, "the phone opens nothing in the attic")
+    #expect(stack.review(review.opens, over: parent), "the tree is opened")
+    #expect(stack.path == [.session(parent)], "and nothing pushed")
   }
 
   @Test func aSubagentOnAnotherServerIsStoppedFromItsSwipe() async throws {
