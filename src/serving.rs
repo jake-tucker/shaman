@@ -164,7 +164,9 @@ pub(crate) struct ServingStretch {
 #[derive(Clone)]
 pub(crate) struct ServingController {
     data_dir: PathBuf,
-    local_api: LocalApi,
+    /// The Session API Peers' requests are carried on to: none for a Server
+    /// at rest, which Serves nobody.
+    local_api: Option<LocalApi>,
     active: Arc<Mutex<Option<ActiveServing>>>,
     /// The Serving Settings last adopted, where they ask for Serving and it
     /// could not start — its identity key's store not answering, say: what
@@ -644,6 +646,11 @@ impl IdentityPause {
                 .write()
                 .expect("Peer revocation lock is not poisoned"),
         );
+        let tombstones = revoked
+            .iter()
+            .filter(|(_, revocation)| !revocation.is_live())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
         for revocation in revoked.values() {
             revocation.revoke();
         }
@@ -652,17 +659,32 @@ impl IdentityPause {
             .lock()
             .expect("awaiting revocation lock is not poisoned")
             .clear();
-        let peers = controller
-            .change_peers(|peers| Ok(std::mem::take(peers).len()))
-            .map_err(|failure| anyhow::anyhow!("clear the Peers' records: {}", failure.message))?;
+        // CONTEXT.md has a Pairing that ends take with it the brokered
+        // Subagents its Peer owns on this Server. No such Subagent exists yet
+        // — a Broker spawns on its own Server alone — so there is none to stop
+        // here; where they come to be, they are stopped and deleted here, as
+        // their owning Peers' Pairings end.
+        let peers = match controller.change_peers(|peers| Ok(std::mem::take(peers).len())) {
+            Ok(peers) => peers,
+            Err(failure) => {
+                // The records stand, so their revocations stand again: each
+                // Peer still enrolled may connect afresh, and each tombstone
+                // stays one.
+                controller.restore_revocations(&tombstones);
+                return Err(anyhow::anyhow!(
+                    "clear the peers' records: {}",
+                    failure.message
+                ));
+            }
+        };
         controller
             .persist_revoked_peer_ids()
-            .context("clear the Peers' tombstones")?;
+            .context("clear the peers' tombstones")?;
         let remotes = controller
             .redeemer
             .forget_every_remote()
             .map_err(|failure| {
-                anyhow::anyhow!("clear the Remotes' records: {}", failure.message)
+                anyhow::anyhow!("clear the remotes' records: {}", failure.message)
             })?;
         Ok(EndedPairings { peers, remotes })
     }
@@ -714,6 +736,37 @@ impl ServingController {
         local_base_url: String,
         local_token: String,
     ) -> Result<Self> {
+        Self::carrying_to(
+            identity,
+            redeemer,
+            invite_ttl,
+            Some(LocalApi {
+                base_url: local_base_url,
+                token: local_token,
+                http: crate::runtime::loopback_http_client(),
+            }),
+        )
+    }
+
+    /// The Serving side of a Server at rest, which no Server runs over and
+    /// so Serves nobody, beside its redeeming side, as [`Self::new`] makes
+    /// them: what records their Pairings, and nothing that answers a Peer.
+    pub(crate) fn at_rest(
+        identity: IdentityKey,
+        redeemer: impl FnOnce(Arc<dyn crate::pairing::Identity>) -> Result<Redeemer>,
+    ) -> Result<Self> {
+        let defaults = crate::server::ServerTimings::default();
+        Self::carrying_to(identity, redeemer, defaults.invite_ttl, None)
+    }
+
+    /// The Serving side, as [`Self::new`] makes it, carrying Peers' requests
+    /// on to `local_api` where there is one.
+    fn carrying_to(
+        identity: IdentityKey,
+        redeemer: impl FnOnce(Arc<dyn crate::pairing::Identity>) -> Result<Redeemer>,
+        invite_ttl: tokio::time::Duration,
+        local_api: Option<LocalApi>,
+    ) -> Result<Self> {
         let redeemer = redeemer(Arc::new(identity.clone()))?;
         let data_dir = redeemer.data_dir().to_path_buf();
         let mut peers: Vec<StoredPeer> = read_records(&data_dir.join(PEERS_FILE))?;
@@ -756,11 +809,7 @@ impl ServingController {
             offering,
         );
         let controller = Self {
-            local_api: LocalApi {
-                base_url: local_base_url,
-                token: local_token,
-                http: crate::runtime::loopback_http_client(),
-            },
+            local_api,
             active: Arc::new(Mutex::new(None)),
             unstarted: Arc::default(),
             listening,
@@ -1534,6 +1583,26 @@ impl ServingController {
         })
     }
 
+    /// Makes the revocations those of the Peers enrolled now, each live,
+    /// and of `tombstones`, each revoked, as the Server starts with them.
+    fn restore_revocations(&self, tombstones: &[String]) {
+        let mut revocations = self
+            .peers
+            .read()
+            .iter()
+            .map(|peer| (peer.id.clone(), Arc::new(ConnectionRevocation::default())))
+            .collect::<HashMap<_, _>>();
+        for id in tombstones {
+            let revocation = Arc::new(ConnectionRevocation::default());
+            revocation.revoke();
+            revocations.insert(id.clone(), revocation);
+        }
+        *self
+            .revocations
+            .write()
+            .expect("Peer revocation lock is not poisoned") = revocations;
+    }
+
     fn persist_revoked_peer_ids(&self) -> Result<()> {
         let revoked = self
             .revocations
@@ -2108,7 +2177,13 @@ async fn forward_peer_api(
         .map(ActId::from_uuid);
     headers.remove(FORWARDED_AUTHOR_PROOF_HEADER);
     remove_hop_by_hop_headers(headers);
-    let mut vouched = local_forward_headers(&state.controller.local_api.token);
+    let Some(local_api) = &state.controller.local_api else {
+        return failure_response(PairingFailure::new(
+            SessionErrorCode::PairingConnectionFailed,
+            "this Server Serves no Peer",
+        ));
+    };
+    let mut vouched = local_forward_headers(&local_api.token);
     if let Some(stated) = stated {
         vouched.insert(PAIRING_PROTOCOL_HEADER, stated);
     }
@@ -2142,7 +2217,7 @@ async fn forward_peer_api(
                 .expect("a base64 proof is a valid header value"),
         );
     }
-    match forward_to_local_api(&state.controller.local_api, request, vouched, gzip).await {
+    match forward_to_local_api(local_api, request, vouched, gzip).await {
         Ok(response) => response,
         Err(error) => failure_response(error),
     }
@@ -3263,24 +3338,6 @@ fn identity_failure(error: anyhow::Error) -> PairingFailure {
         .with_identity_problem(unavailable.problem()),
         None => internal_pairing_failure(error),
     }
-}
-
-/// What a new identity would end for the Server whose records are under
-/// `data_dir`, as they are stored: its Peers, the Remotes it has paired
-/// with, and the Relays it holds a Login at.
-pub(crate) fn blast_radius_at_rest(
-    data_dir: &std::path::Path,
-) -> Result<crate::protocol::IdentityBlastRadius> {
-    let peers: Vec<StoredPeer> = read_records(&data_dir.join(PEERS_FILE))?;
-    let remotes: Vec<crate::pairing::StoredRemote> =
-        read_records(&data_dir.join(crate::pairing::REMOTES_FILE))?;
-    let relays: Vec<crate::pairing::relay::StoredRelay<crate::pairing::relay::Extension>> =
-        read_records(&data_dir.join(crate::pairing::relay::RELAYS_FILE))?;
-    Ok(crate::protocol::IdentityBlastRadius {
-        peers: peers.len() as u64,
-        remotes: remotes.iter().filter(|remote| !remote.uncommitted).count() as u64,
-        relay_logins: relays.iter().filter(|relay| relay.logged_in()).count() as u64,
-    })
 }
 
 fn enrollment_token_from_certificate(certificate: &CertificateDer<'_>) -> Option<[u8; 32]> {
@@ -4557,11 +4614,10 @@ mod tests {
 
     /// A refusal for want of an identity key the hardware refuses for good
     /// says so in kind beside its words, as an older reader would skip and a
-    /// newer one acts on, with what starting again with a new identity
-    /// would end counted from the records it would end.
+    /// newer one acts on, and never what starting again with a new identity
+    /// would end: a refusal here may reach a Peer, which is never told that.
     #[tokio::test]
-    async fn a_refusal_for_a_key_refused_for_good_carries_the_problem_and_what_a_new_identity_ends()
-    {
+    async fn a_refusal_for_a_key_refused_for_good_carries_the_problem_and_no_blast_radius() {
         let data = tempfile::tempdir().unwrap();
         let hardware = Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm));
         let identity = || {
@@ -4625,12 +4681,8 @@ mod tests {
         assert_eq!(problem.hardware_backend.as_deref(), Some("TPM 2.0"));
         assert!(!problem.remediation.is_empty());
         assert_eq!(
-            problem.blast_radius,
-            Some(crate::protocol::IdentityBlastRadius {
-                peers: 2,
-                remotes: 0,
-                relay_logins: 1,
-            })
+            problem.blast_radius, None,
+            "no Peer is told what it would end"
         );
     }
 

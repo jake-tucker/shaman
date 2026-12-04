@@ -14,6 +14,7 @@ use axum::{
 
 use super::{AppState, decode_session_command, error_response, is_authenticated};
 use crate::{
+    identity_admin::KeyStands,
     protocol::{
         IdentityFallbackRequest, IdentityNoticeDismissal, IdentityStatusQuery, SessionError,
         SessionErrorCode,
@@ -44,7 +45,7 @@ async fn identity_status(
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(state.identity.status(query.probe).await)
+    answered(&state, state.identity.status(query.probe).await)
 }
 
 async fn allow_software(State(state): State<AppState>, request: Request) -> Response {
@@ -58,28 +59,28 @@ async fn allow_software(State(state): State<AppState>, request: Request) -> Resp
         Ok(request) => request,
         Err(response) => return response,
     };
-    answered(state.identity.allow_software(request.tier).await)
+    answered(&state, state.identity.allow_software(request.tier).await)
 }
 
 async fn require_hardware(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(state.identity.require_hardware().await)
+    answered(&state, state.identity.require_hardware().await)
 }
 
 async fn rotate_identity(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(state.identity.rotate().await)
+    answered(&state, state.identity.rotate().await)
 }
 
 async fn reset_identity(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&headers, &state.descriptor.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    answered(state.identity.reset().await)
+    answered(&state, state.identity.reset().await)
 }
 
 async fn dismiss_software_notice(State(state): State<AppState>, request: Request) -> Response {
@@ -99,45 +100,58 @@ async fn dismiss_software_notice(State(state): State<AppState>, request: Request
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(failed) => failure_response(&failed),
+        Err(failed) => failure_response(&state, &failed),
     }
 }
 
 /// `answer` as JSON, or why there is none.
-fn answered<T: serde::Serialize>(answer: anyhow::Result<T>) -> Response {
+fn answered<T: serde::Serialize>(state: &AppState, answer: anyhow::Result<T>) -> Response {
     match answer {
         Ok(answer) => Json(answer).into_response(),
-        Err(failed) => failure_response(&failed),
+        Err(failed) => failure_response(state, &failed),
     }
 }
 
-/// Why the identity could not be read or changed as asked: where the key
-/// could not be got or made, why in kind, as every use of it is told.
-fn failure_response(failed: &anyhow::Error) -> Response {
-    match failed
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<IdentityKeyUnavailable>())
-    {
-        Some(unavailable) => error_response(
+/// Why the identity could not be read or changed as asked: how far it got,
+/// where it ended every Pairing and could not then change the key; where
+/// the key could not be got or made, why in kind, as every use of it is
+/// told; and otherwise in the failure's own words.
+fn failure_response(state: &AppState, failed: &anyhow::Error) -> Response {
+    tracing::warn!("this server's identity could not be changed as asked: {failed:#}");
+    let (status, code, identity_problem) = if failed.downcast_ref::<KeyStands>().is_some() {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SessionErrorCode::IdentityPartlyChanged,
+            None,
+        )
+    } else if let Some(unavailable) = IdentityKeyUnavailable::within(failed) {
+        return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             SessionError {
                 code: SessionErrorCode::IdentityKeyUnavailable,
                 message: unavailable.to_string(),
                 unreachable: None,
-                identity_problem: Some(Box::new(unavailable.problem())),
+                identity_problem: Some(
+                    state
+                        .identity
+                        .for_own_clients(Box::new(unavailable.problem())),
+                ),
             },
-        ),
-        None => {
-            tracing::warn!("this server's identity could not be changed as asked: {failed:#}");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                SessionError {
-                    code: SessionErrorCode::IdentityUnchanged,
-                    message: format!("{failed:#}"),
-                    unreachable: None,
-                    identity_problem: None,
-                },
-            )
-        }
-    }
+        );
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            SessionErrorCode::IdentityAdministrationFailed,
+            None,
+        )
+    };
+    error_response(
+        status,
+        SessionError {
+            code,
+            message: format!("{failed:#}"),
+            unreachable: None,
+            identity_problem,
+        },
+    )
 }

@@ -16,9 +16,10 @@ use serde_json::{Value, json};
 use shaman::cli;
 use shaman::managed_client::ManagedEvent;
 use shaman::protocol::{
-    InviteOfferAnswer, InviteRelays, InviteStanding, InviteState, IssueInviteRequest,
-    OfferInviteRequest, RedeemInviteRequest, RelayLoginLead, RelayLoginOutcome, RelayLoginStanding,
-    RelayMachinesAnswer, ServingChange, SettingMutation, Way, WayLeftOut,
+    IdentityBlastRadius, IdentityProblemDisposition, InviteOfferAnswer, InviteRelays,
+    InviteStanding, InviteState, IssueInviteRequest, OfferInviteRequest, RedeemInviteRequest,
+    RelayLoginLead, RelayLoginOutcome, RelayLoginStanding, RelayMachinesAnswer, ServingChange,
+    SessionError, SessionErrorCode, SettingMutation, Way, WayLeftOut,
 };
 use shaman::server::ServerTimings;
 use shaman_relay::{SCRIPTED_VERIFICATION_URI, ScriptedProvider};
@@ -1553,6 +1554,63 @@ async fn the_server_decides_what_preparing_to_issue_an_invite_turns_on_and_lists
     assert_eq!(again.change, None);
     assert_eq!(again.settings, None, "nothing changed");
     assert!(server.client.serving_standing().await.unwrap().enabled);
+    server.shutdown().await;
+}
+
+/// Preparing to issue an Invite where Serving cannot start for want of the
+/// identity key says why in kind, as `/serve` needs to offer what puts it
+/// right: here a key lost for good, with what starting again would end.
+#[tokio::test]
+async fn preparing_serving_without_its_identity_key_says_why_in_kind() {
+    let server = TestServer::start("preparation-refused").await;
+    for mutation in [
+        SettingMutation::ServingPort { value: Some(0) },
+        SettingMutation::ServingBindAddress {
+            value: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+        },
+    ] {
+        server.client.mutate_setting(mutation).await.unwrap();
+    }
+    // A marker naming another platform's hardware, as a data directory
+    // copied from another machine has.
+    let foreign = if cfg!(windows) {
+        "macos_secure_enclave"
+    } else {
+        "windows_tpm"
+    };
+    std::fs::write(
+        server
+            .state
+            .path()
+            .join(&server.channel)
+            .join("server-identity.json"),
+        json!({
+            "kept_in": foreign,
+            "item": "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "fingerprint": "copied",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let refused = server.client.prepare_serving().await.unwrap_err();
+    let refusal = refused
+        .downcast_ref::<SessionError>()
+        .expect("the Server refuses in its own words");
+    assert_eq!(refusal.code, SessionErrorCode::ServingListenerFailed);
+    let problem = refusal
+        .identity_problem
+        .as_deref()
+        .expect("the refusal says why in kind");
+    assert_eq!(
+        problem.disposition,
+        IdentityProblemDisposition::ConfirmedPermanentLoss
+    );
+    assert_eq!(
+        problem.blast_radius,
+        Some(IdentityBlastRadius::default()),
+        "its own Client is told what a new identity would end"
+    );
     server.shutdown().await;
 }
 

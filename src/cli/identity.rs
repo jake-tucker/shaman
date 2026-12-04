@@ -190,7 +190,7 @@ fn status_lines(status: &IdentityStatus) -> String {
             None => "none".to_owned(),
         }
     ));
-    if let Some(chosen) = &status.identity_store_override {
+    if let Some(chosen) = &status.shaman_identity_store_override {
         lines.push(format!(
             "SHAMAN_IDENTITY_STORE: {chosen} (a new key is kept there alone)"
         ));
@@ -243,7 +243,7 @@ fn tier_said(tier: SoftwareFallbackTier) -> &'static str {
     match tier {
         SoftwareFallbackTier::System => "platform credential store",
         SoftwareFallbackTier::File => "owner-only file",
-        SoftwareFallbackTier::Unknown => "software this shaman does not know",
+        SoftwareFallbackTier::Unknown => "software this Shaman does not know",
     }
 }
 
@@ -524,7 +524,7 @@ mod tests {
                 remotes: 2,
                 relay_logins: 0,
             },
-            identity_store_override: None,
+            shaman_identity_store_override: None,
             hardware_probe: None,
             release_build: true,
         }

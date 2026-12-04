@@ -106,7 +106,19 @@ async fn prepare_serving(State(state): State<AppState>, headers: HeaderMap) -> R
         Err(response) => return response,
     };
     if let Some(not_adopted) = prepared.not_adopted {
-        return listener_failed(not_adopted.detail());
+        // Serving that could not start for want of the identity key says
+        // why in kind, as every other use of the key does.
+        return super::error_response(
+            StatusCode::CONFLICT,
+            crate::protocol::SessionError {
+                code: SessionErrorCode::ServingListenerFailed,
+                message: not_adopted.detail(),
+                unreachable: None,
+                identity_problem: not_adopted
+                    .identity_problem()
+                    .map(|problem| state.identity.for_own_clients(Box::new(problem))),
+            },
+        );
     }
     let settings = state.settings.borrow().settings.serving.clone();
     match state.serving.own_addresses(&settings) {
@@ -339,7 +351,9 @@ async fn offer_invite(State(state): State<AppState>, request: Request) -> Respon
             Err(failure) => InviteOfferAnswer::Failed {
                 serving: prepared.change,
                 message: failure.message,
-                identity_problem: failure.identity_problem,
+                identity_problem: failure
+                    .identity_problem
+                    .map(|problem| state.identity.for_own_clients(problem)),
             },
         },
     )

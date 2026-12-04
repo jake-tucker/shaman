@@ -934,18 +934,39 @@ impl<H: RelayHooks> RelayClient<H> {
     /// nothing is begun or removed meanwhile. Nothing changes where the
     /// entries cannot be stored. Answers how many Logins it forgot.
     pub async fn forget_every_login(&self) -> Result<usize> {
-        let operations = self
-            .lock()
-            .iter()
-            .map(|held| held.operations.clone())
-            .collect::<Vec<_>>();
-        let mut serialised = Vec::with_capacity(operations.len());
-        for operation in operations {
-            serialised.push(operation.lock_owned().await);
+        // Every entry's operations are held before anything is changed, an
+        // entry added meanwhile among them, so no login is begun at any of
+        // them, nor one under way left to finish, while its Login goes.
+        let mut serialised: Vec<(Arc<AsyncMutex<()>>, tokio::sync::OwnedMutexGuard<()>)> =
+            Vec::new();
+        loop {
+            let unheld = self
+                .lock()
+                .iter()
+                .map(|held| held.operations.clone())
+                .filter(|operations| {
+                    !serialised
+                        .iter()
+                        .any(|(holding, _)| Arc::ptr_eq(holding, operations))
+                })
+                .collect::<Vec<_>>();
+            if unheld.is_empty() {
+                break;
+            }
+            for operations in unheld {
+                let guard = operations.clone().lock_owned().await;
+                serialised.push((operations, guard));
+            }
         }
+        let holds = |held: &HeldRelay<H>| {
+            serialised
+                .iter()
+                .any(|(holding, _)| Arc::ptr_eq(holding, &held.operations))
+        };
         let logins = self
             .lock()
             .iter_mut()
+            .filter(|held| holds(held))
             .filter_map(|held| {
                 held.login
                     .as_mut()
@@ -957,22 +978,40 @@ impl<H: RelayHooks> RelayClient<H> {
             let _ = task.await;
         }
         let mut relays = self.lock();
-        let holding = relays
+        // Only an entry whose operations are held is touched: one added since
+        // they were last looked at holds no Login yet, and none can be begun
+        // there before this answers but by asking for its operations.
+        let touched = relays
             .iter()
-            .map(|held| held.stored.logged_in || held.login.is_some())
+            .map(|held| holds(held) && (held.stored.logged_in || held.login.is_some()))
             .collect::<Vec<_>>();
-        let forgotten = relays.iter().filter(|held| held.stored.logged_in).count();
-        for (held, _) in relays.iter_mut().zip(&holding).filter(|(_, held)| **held) {
+        let forgotten = relays
+            .iter()
+            .filter(|held| holds(held) && held.stored.logged_in)
+            .count();
+        for (held, _) in relays
+            .iter_mut()
+            .zip(&touched)
+            .filter(|(_, touched)| **touched)
+        {
             self.hooks.letting_go(held);
         }
         let stored = self.change_stored(&mut relays, |stored| {
-            for stored in stored {
+            for (stored, _) in stored
+                .iter_mut()
+                .zip(&touched)
+                .filter(|(_, touched)| **touched)
+            {
                 stored.logged_in = false;
                 stored.login_needed = false;
                 self.hooks.login_forgotten(&mut stored.extension);
             }
         });
-        for (held, _) in relays.iter_mut().zip(&holding).filter(|(_, held)| **held) {
+        for (held, _) in relays
+            .iter_mut()
+            .zip(&touched)
+            .filter(|(_, touched)| **touched)
+        {
             if stored.is_ok() {
                 held.state = RelayState::LoginNeeded;
                 held.unreachable = None;

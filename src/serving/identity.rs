@@ -324,21 +324,23 @@ impl IdentityKey {
         if let Some(material) = self.0.read_held().material.clone() {
             return Ok(material);
         }
+        self.off_workers("get Server identity key", |kept| kept.get())
+            .await?
+    }
+
+    /// What `work` answers of the key, done off the async workers, as what
+    /// waits on files, the store or the hardware is: what it Logs goes where
+    /// whatever asked for it Logs, and it fails as `what` where it panics.
+    async fn off_workers<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        work: impl FnOnce(Arc<KeptKey>) -> T + Send + 'static,
+    ) -> Result<T> {
         let kept = Arc::clone(&self.0);
-        // What it Logs goes where the use getting it Logs.
         let log = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&log, || {
-                kept.get().map_err(|mut failed| {
-                    if let Some(unavailable) = failed.downcast_mut::<IdentityKeyUnavailable>() {
-                        unavailable.count_blast_radius(&kept.data_dir);
-                    }
-                    failed
-                })
-            })
-        })
-        .await
-        .context("get Server identity key")?
+        tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&log, || work(kept)))
+            .await
+            .context(what)
     }
 
     /// How the key stands, as the data directory says: read without asking
@@ -466,69 +468,61 @@ impl IdentityKey {
     /// cannot be made or will not sign, nothing is left of it, and the key
     /// it would replace stands. Done off the async workers.
     pub(crate) async fn make_replacement(&self) -> Result<Replacement> {
-        let kept = Arc::clone(&self.0);
-        let log = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&log, || kept.make_replacement())
+        self.off_workers("make a replacement Server identity key", |kept| {
+            kept.make_replacement()
         })
-        .await
-        .context("make a replacement Server identity key")?
+        .await?
     }
 
     /// Takes nothing of `replacement` up, deleting what keeps it, as a
     /// replacement given up on is. Done off the async workers.
     pub(crate) async fn discard(&self, replacement: Replacement) {
-        let kept = Arc::clone(&self.0);
-        let log = tracing::dispatcher::get_default(Clone::clone);
-        let _ = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&log, || kept.discard(replacement));
-        })
-        .await;
+        let discarded = self
+            .off_workers("discard a replacement Server identity key", |kept| {
+                kept.discard(replacement);
+            })
+            .await;
+        if let Err(left) = discarded {
+            tracing::warn!("a replacement Server identity key may be left: {left:#}");
+        }
     }
 
     /// Takes `replacement` up in place of this key, starting a new
     /// generation: its marker written for good — where it is to be kept in
-    /// the key file, that before — then what kept the key it replaces
+    /// the key file, that before, as [`KeptKey::put_in_file`] does — then
+    /// what kept the key it replaces
     /// deleted, as far as it can be, the machine's identity policy cleared
     /// of the software it allowed and the notice it dismissed, and the
     /// replacement held. Where its marker cannot be written, the key it
     /// would replace stands, and nothing marks the replacement, which is
     /// deleted. Done off the async workers.
     pub(crate) async fn take_up(&self, replacement: Replacement) -> Result<Replaced> {
-        let kept = Arc::clone(&self.0);
-        let log = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&log, || kept.take_up(replacement))
+        self.off_workers("take up a replacement Server identity key", |kept| {
+            kept.take_up(replacement)
         })
-        .await
-        .context("take up a replacement Server identity key")?
+        .await?
     }
 
     /// Lets go of this key for good, leaving none until the next use makes
-    /// one: the marker and any key file deleted, then what keeps the key the
+    /// one: any key file and the marker deleted, then what keeps the key the
     /// marker names, as far as it can be; the notice the machine's identity
     /// policy dismissed forgotten, the software it allows kept; and nothing
     /// held, in a new generation. A marker that cannot be read is deleted
     /// all the same. Done off the async workers.
     pub(crate) async fn let_go(&self) -> Result<Replaced> {
-        let kept = Arc::clone(&self.0);
-        let log = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&log, || kept.let_go())
-        })
-        .await
-        .context("let go of the Server identity key")?
+        self.off_workers("let go of the Server identity key", |kept| kept.let_go())
+            .await?
     }
 
     /// Whether this machine's hardware could keep a key now, as the
     /// hardware is named: a light check, which changes nothing. Done off
     /// the async workers.
     pub(crate) async fn probe_hardware(&self) -> (&'static str, HardwareProbe) {
-        let kept = Arc::clone(&self.0);
-        let backend = kept.hardware.backend_name();
-        let probed = tokio::task::spawn_blocking(move || kept.hardware.probe())
+        let backend = self.0.hardware.backend_name();
+        let probed = self
+            .off_workers("ask the hardware", |kept| kept.hardware.probe())
             .await
-            .unwrap_or_else(|failed| HardwareProbe::Transient(failed.to_string()));
+            .unwrap_or_else(|failed| HardwareProbe::Transient(format!("{failed:#}")));
         (backend, probed)
     }
 
@@ -715,12 +709,10 @@ impl KeptKey {
              new identity.",
             reason.told()
         );
-        let mut refused = IdentityKeyUnavailable::in_hardware(
+        let refused = IdentityKeyUnavailable::in_hardware(
             self.hardware.backend_name(),
             &HardwareError::PermanentRefusal(reason),
-            &self.marker,
         );
-        refused.count_blast_radius(&self.data_dir);
         self.refused.send_replace(Some(refused.problem()));
     }
 
@@ -825,24 +817,15 @@ impl KeptKey {
             file_key,
         } = replacement;
         let mut material = Some(material);
-        if let Some(key) = &file_key {
-            // The file is written over before the marker names it, as a key
-            // made in it is: a crash between the two leaves a marker naming
-            // the key it held before, which no longer loads.
-            self.keep_in_file(key)?;
-            self.mark(&marker)?;
-        } else {
-            self.mark_new_for_good(&marker, || {
+        match &file_key {
+            Some(key) => self.put_in_file(key, &marker, &old_marker, old_file.as_deref())?,
+            None => self.mark_new_for_good(&marker, || {
                 drop(material.take());
                 self.delete_kept(&marker, "never used");
-            })?;
+            })?,
         }
         let material = material.expect("a replacement marked is held still");
-        let old_fingerprint = match &old_marker {
-            Ok(Some(old)) => Some(old.fingerprint().to_owned()),
-            Ok(None) => old_file.as_deref().and_then(|key| fingerprint_of(key).ok()),
-            Err(_) => None,
-        };
+        let old_fingerprint = fingerprint_known(&old_marker, old_file.as_deref());
         let generation = self.let_go_of_held();
         match old_marker {
             Ok(Some(old)) if old != marker => {
@@ -890,25 +873,75 @@ impl KeptKey {
         })
     }
 
-    /// Lets go of the key, as [`IdentityKey::let_go`] does.
+    /// Puts `key`, the replacement `marker` names, in the key file, which
+    /// may keep the key it replaces, as `old_marker` and `old_file` say,
+    /// never leaving the two half in place. Where the file keeps the key
+    /// replaced, the marker naming it is deleted first, so a stop at any
+    /// point leaves the file unmarked, holding one key or the other, which
+    /// the next load takes up as any key file with no marker is: the
+    /// records of what was made under the old key are cleared already. Where
+    /// it fails, what was there is put back, so the key replaced stands.
+    fn put_in_file(
+        &self,
+        key: &[u8],
+        marker: &Marker,
+        old_marker: &Result<Option<Marker>>,
+        old_file: Option<&[u8]>,
+    ) -> Result<()> {
+        let old_in_file = match (old_marker, old_file) {
+            (Ok(Some(Marker::File { .. }) | None), Some(old_key)) => Some(old_key),
+            _ => None,
+        };
+        let Some(old_key) = old_in_file else {
+            // The file keeps no key a marker relies on: written first, and
+            // only once it is on the disk named, as a first key in it is.
+            self.keep_in_file(key)?;
+            return self.mark_new(marker, || self.delete_key_file()).and_then(
+                |marked| match marked {
+                    Marked::ForGood => Ok(()),
+                    Marked::InPlace => self.mark(marker),
+                },
+            );
+        };
+        self.unmark()?;
+        let put = self.keep_in_file(key).and_then(|()| self.mark(marker));
+        if let Err(failed) = put {
+            let restored = self.keep_in_file(old_key).and_then(|()| match old_marker {
+                Ok(Some(old)) => self.mark(old),
+                _ => Ok(()),
+            });
+            if let Err(unrestored) = restored {
+                tracing::warn!(
+                    "the Server identity key replaced could not be put back as it was, and is \
+                     taken up unmarked, or as the key file then holds, at the next load: \
+                     {unrestored:#}"
+                );
+            }
+            return Err(failed);
+        }
+        Ok(())
+    }
+
+    /// Deletes the marker, where there is one.
+    fn unmark(&self) -> Result<()> {
+        match fs::remove_file(&self.marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error)
+                .with_context(|| format!("delete Server identity marker {:?}", self.marker)),
+        }
+    }
+
+    /// Lets go of the key, as [`IdentityKey::let_go`] does: the key file
+    /// deleted before the marker, so no stop between the two leaves a key
+    /// file no marker names, which the next load would take up as the key.
     fn let_go(&self) -> Result<Replaced> {
         let _getting = self.getting();
         let old_marker = Marker::read(&self.marker);
         let old_file = self.file.read().ok().flatten();
-        let old_fingerprint = match &old_marker {
-            Ok(Some(old)) => Some(old.fingerprint().to_owned()),
-            Ok(None) => old_file.as_deref().and_then(|key| fingerprint_of(key).ok()),
-            Err(_) => None,
-        };
-        match fs::remove_file(&self.marker) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("delete Server identity marker {:?}", self.marker));
-            }
-        }
+        let old_fingerprint = fingerprint_known(&old_marker, old_file.as_deref());
         self.file.delete()?;
+        self.unmark()?;
         let generation = self.let_go_of_held();
         if let Ok(Some(old)) = &old_marker {
             self.delete_kept(old, "let go of");
@@ -994,11 +1027,7 @@ impl KeptKey {
     /// Changes the machine's identity policy as `change` says, or Logs that
     /// it could not.
     fn forget_policy(&self, change: impl FnOnce(&mut IdentityPolicy)) {
-        let changed = IdentityPolicy::read(&self.data_dir).and_then(|mut policy| {
-            change(&mut policy);
-            policy.write(&self.data_dir)
-        });
-        if let Err(unchanged) = changed {
+        if let Err(unchanged) = IdentityPolicy::change(&self.data_dir, change) {
             tracing::warn!("could not change this machine's identity policy: {unchanged:#}");
         }
     }
@@ -1028,7 +1057,7 @@ impl KeptKey {
         IdentityMaterial::minted(watched).map_err(|refused| {
             match (backend, hardware_error(&refused)) {
                 (Some(backend), Some(failed)) => {
-                    IdentityKeyUnavailable::in_hardware(backend, failed, &self.marker).into()
+                    IdentityKeyUnavailable::in_hardware(backend, failed).into()
                 }
                 _ => refused,
             }
@@ -1044,9 +1073,8 @@ impl KeptKey {
         generation: u64,
     ) -> Result<IdentityMaterial> {
         let backend = key_ref.backend_name();
-        let unavailable = |failed: &HardwareError| {
-            IdentityKeyUnavailable::in_hardware(backend, failed, &self.marker)
-        };
+        let unavailable =
+            |failed: &HardwareError| IdentityKeyUnavailable::in_hardware(backend, failed);
         let signer = self
             .hardware
             .open(&key_ref)
@@ -1085,7 +1113,7 @@ impl KeptKey {
             SoftwareKept::Store(item) => match self.store.get(&item) {
                 Ok(Stored::Found(key)) => key,
                 Ok(Stored::NoSuchItem) => {
-                    return Err(IdentityKeyUnavailable::item_gone(item, &self.marker).into());
+                    return Err(IdentityKeyUnavailable::item_gone(item).into());
                 }
                 Err(unavailable) => {
                     return Err(IdentityKeyUnavailable::unanswered(&unavailable).into());
@@ -1094,7 +1122,7 @@ impl KeptKey {
             SoftwareKept::File => self
                 .file
                 .read()?
-                .ok_or_else(|| IdentityKeyUnavailable::file_gone(&self.file.path, &self.marker))?,
+                .ok_or_else(|| IdentityKeyUnavailable::file_gone(&self.file.path))?,
         });
         let place = marker.place();
         if fingerprint_of(&key)? != marker.fingerprint() {
@@ -1562,6 +1590,16 @@ impl KeptKey {
     }
 }
 
+/// The fingerprint of the key `marker` records, or, where it records none,
+/// of the key `file` keeps, where either is known.
+fn fingerprint_known(marker: &Result<Option<Marker>>, file: Option<&[u8]>) -> Option<String> {
+    match marker {
+        Ok(Some(marker)) => Some(marker.fingerprint().to_owned()),
+        Ok(None) => file.and_then(|key| fingerprint_of(key).ok()),
+        Err(_) => None,
+    }
+}
+
 /// A new PKCS#8 software key.
 fn new_software_key() -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(
@@ -1837,9 +1875,6 @@ pub(crate) struct IdentityKeyUnavailable {
     hardware_backend: Option<&'static str>,
     cause: String,
     remediation: Option<String>,
-    /// What starting again with a new identity would end, where only that
-    /// puts it right and it was counted.
-    blast_radius: Option<crate::protocol::IdentityBlastRadius>,
 }
 
 /// What a user can do about a platform credential store that does not
@@ -1874,8 +1909,8 @@ const ITEM_GONE_HINT: &str = "Restore the item";
 
 /// How the identity key's user is told it ended every pairing and relay
 /// login, where it is given up for a new one.
-const NEW_IDENTITY: &str = "to give this server a new identity, ending its pairings and relay \
-                            logins";
+const NEW_IDENTITY: &str = "start again with a new identity, ending this server's pairings and \
+                            relay logins, with `shaman server identity reset --yes`";
 
 /// What the user of hardware that failed as `failed` says can do about it.
 fn hardware_remediation(failed: &HardwareError) -> String {
@@ -1901,7 +1936,6 @@ impl IdentityKeyUnavailable {
             hardware_backend,
             cause,
             remediation,
-            blast_radius: None,
         }
     }
 
@@ -1921,7 +1955,7 @@ impl IdentityKeyUnavailable {
 
     /// The platform credential store keeps nothing as the item `item`, which
     /// the marker at `marker` names.
-    fn item_gone(item: ItemId, marker: &Path) -> Self {
+    fn item_gone(item: ItemId) -> Self {
         Self::new(
             IdentityProblemDisposition::RemediationOnly,
             None,
@@ -1930,15 +1964,12 @@ impl IdentityKeyUnavailable {
                  {PLATFORM_STORE}, as the item {item}, {ITEM_GONE}; no new key was made in its \
                  place."
             ),
-            Some(format!(
-                "{ITEM_GONE_HINT}, or remove {} {NEW_IDENTITY}.",
-                marker.display()
-            )),
+            Some(format!("{ITEM_GONE_HINT}, or {NEW_IDENTITY}.")),
         )
     }
 
-    /// The key file at `file`, which the marker at `marker` names, is gone.
-    fn file_gone(file: &Path, marker: &Path) -> Self {
+    /// The key file at `file`, which the marker names, is gone.
+    fn file_gone(file: &Path) -> Self {
         Self::new(
             IdentityProblemDisposition::RemediationOnly,
             None,
@@ -1947,10 +1978,7 @@ impl IdentityKeyUnavailable {
                  its place.",
                 file.display()
             ),
-            Some(format!(
-                "Restore the file, or remove {} {NEW_IDENTITY}.",
-                marker.display()
-            )),
+            Some(format!("Restore the file, or {NEW_IDENTITY}.")),
         )
     }
 
@@ -1965,13 +1993,13 @@ impl IdentityKeyUnavailable {
                  records it; no new key was made in its place.",
                 marker.display()
             ),
-            None,
+            Some(format!("{}.", capitalised(NEW_IDENTITY))),
         )
     }
 
     /// The `backend` the marker at `marker` says keeps the key could not
     /// give it up, as `failed` says.
-    fn in_hardware(backend: &'static str, failed: &HardwareError, marker: &Path) -> Self {
+    fn in_hardware(backend: &'static str, failed: &HardwareError) -> Self {
         let kept = format!("this server's identity key is kept in the {backend}, hardware-backed");
         let not_made = "no new key was made in its place.";
         let (disposition, cause, remediation) = match failed {
@@ -1992,11 +2020,7 @@ impl IdentityKeyUnavailable {
             HardwareError::PermanentRefusal(reason) => (
                 IdentityProblemDisposition::ConfirmedPermanentLoss,
                 format!("{kept}, but {}; {not_made}", reason.told()),
-                format!(
-                    "Start again with a new identity, ending this server's pairings and relay \
-                     logins, by removing {}.",
-                    marker.display()
-                ),
+                format!("{}.", capitalised(NEW_IDENTITY)),
             ),
             HardwareError::Transient(error) => (
                 IdentityProblemDisposition::RemediationOnly,
@@ -2148,32 +2172,22 @@ impl IdentityKeyUnavailable {
         self.remediation.as_deref()
     }
 
-    /// Counts what starting again with a new identity would end, from the
-    /// records under `data_dir`, where only that puts it right: so whoever
-    /// is told of it is told that too.
-    fn count_blast_radius(&mut self, data_dir: &Path) {
-        if self.disposition != IdentityProblemDisposition::ConfirmedPermanentLoss
-            || self.blast_radius.is_some()
-        {
-            return;
-        }
-        match super::blast_radius_at_rest(data_dir) {
-            Ok(counted) => self.blast_radius = Some(counted),
-            Err(unread) => tracing::warn!(
-                "could not count what a new identity would end for this server: {unread:#}"
-            ),
-        }
-    }
-
-    /// It, as the Server's Clients and Peers are told of it.
+    /// It, as the Server's Clients and Peers are told of it: never what a
+    /// new identity would end, which is for its own machine alone to say.
     pub(crate) fn problem(&self) -> crate::protocol::IdentityKeyProblem {
         crate::protocol::IdentityKeyProblem {
             disposition: self.disposition.into(),
             hardware_backend: self.hardware_backend.map(str::to_owned),
             cause: self.cause.clone(),
             remediation: self.remediation.clone().unwrap_or_default(),
-            blast_radius: self.blast_radius,
+            blast_radius: None,
         }
+    }
+
+    /// The failure of an identity key `error` is, or was caused by, where it
+    /// is one.
+    pub(crate) fn within(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref::<Self>())
     }
 }
 
@@ -2189,6 +2203,15 @@ impl From<IdentityProblemDisposition> for crate::protocol::IdentityProblemDispos
             IdentityProblemDisposition::ConfirmedPermanentLoss => Self::ConfirmedPermanentLoss,
             IdentityProblemDisposition::RemediationOnly => Self::RemediationOnly,
         }
+    }
+}
+
+/// `text` with its first letter capitalised, as a sentence begins.
+fn capitalised(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
     }
 }
 
@@ -4492,6 +4515,75 @@ mod tests {
             "got afresh from its file"
         );
         assert_eq!(identity.generation(), 2);
+    }
+
+    /// A replacement kept in the key file that keeps the key it replaces is
+    /// never left half in place: where the file or its marker cannot be
+    /// written for good, the key replaced stands, across a crash too, and
+    /// loads as itself; once both are, the replacement does.
+    #[tokio::test]
+    async fn a_replacement_in_the_key_file_never_strands_the_key_it_replaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let disk = Arc::new(FakeDisk::default());
+        let keeping = IdentityKeeping {
+            selection: Selection::Chosen(IdentityStoreChoice::File),
+            ..IdentityKeeping::in_file()
+        };
+        let identity = IdentityKey::written_with(directory.path(), keeping.clone(), disk.writing());
+        let old = identity.public_key().await.unwrap();
+        let loads = || async {
+            IdentityKey::kept_in(directory.path(), keeping.clone())
+                .public_key()
+                .await
+                .unwrap()
+        };
+
+        for failing in ["server-identity.json", "server-identity.pk8"] {
+            let replacement = identity.make_replacement().await.unwrap();
+            disk.fail_flushing(&directory.path().join(failing), 1);
+            identity.take_up(replacement).await.unwrap_err();
+            disk.crash();
+            assert_eq!(
+                loads().await,
+                old,
+                "{failing} failing leaves the key replaced"
+            );
+            assert_eq!(identity.public_key().await.unwrap(), old);
+        }
+
+        let replacement = identity.make_replacement().await.unwrap();
+        identity.take_up(replacement).await.unwrap();
+        disk.crash();
+        let new = identity.public_key().await.unwrap();
+        assert_ne!(new, old);
+        assert_eq!(loads().await, new);
+    }
+
+    /// Letting go of a key kept in the file deletes the file before its
+    /// marker: where the marker cannot then be deleted, no key file is left
+    /// for the next load to take up as the key.
+    #[tokio::test]
+    async fn letting_go_never_leaves_an_unmarked_key_file_to_be_taken_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = IdentityKey::new(directory.path());
+        let old = identity.public_key().await.unwrap();
+        // Nothing can delete a directory holding something as a file.
+        let marker = directory.path().join("server-identity.json");
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("held"), b"").unwrap();
+
+        identity.let_go().await.unwrap_err();
+        assert!(!directory.path().join("server-identity.pk8").exists());
+        fs::remove_dir_all(&marker).unwrap();
+        assert_ne!(
+            IdentityKey::new(directory.path())
+                .public_key()
+                .await
+                .unwrap(),
+            old,
+            "the key let go of is never taken up again"
+        );
     }
 
     /// A key replaced while the hardware goes on to refuse the one let go

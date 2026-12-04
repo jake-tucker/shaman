@@ -82,7 +82,12 @@ async fn log_in_at_relay(
         };
     match state.relays.log_in(&address, request.afresh).await {
         Ok(lead) => Json(lead).into_response(),
-        Err(failure) => failure_response(failure),
+        Err(mut failure) => {
+            failure.identity_problem = failure
+                .identity_problem
+                .map(|problem| state.identity.for_own_clients(problem));
+            failure_response(failure)
+        }
     }
 }
 

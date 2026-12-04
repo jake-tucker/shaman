@@ -3030,7 +3030,7 @@ async fn issue_invite(State(state): State<AppState>, request: Request) -> Respon
     };
     match state.serving.issue_invite(request).await {
         Ok(invite) => Json(invite).into_response(),
-        Err(error) => pairing_error_response(error),
+        Err(error) => own_pairing_error_response(&state, error),
     }
 }
 
@@ -3077,7 +3077,7 @@ async fn fetch_short_invite(State(state): State<AppState>, request: Request) -> 
     };
     match state.serving.fetch_short_invite(request).await {
         Ok(delivered) => Json(delivered).into_response(),
-        Err(error) => pairing_error_response(error),
+        Err(error) => own_pairing_error_response(&state, error),
     }
 }
 
@@ -3091,7 +3091,7 @@ async fn redeem_invite(State(state): State<AppState>, request: Request) -> Respo
         };
     match state.serving.redeemer().redeem_invite(request).await {
         Ok(remote) => Json(remote).into_response(),
-        Err(error) => pairing_error_response(error),
+        Err(error) => own_pairing_error_response(&state, error),
     }
 }
 
@@ -3319,6 +3319,19 @@ async fn withdraw_offer(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => pairing_error_response(error),
     }
+}
+
+/// `error` answered to one of this Server's own Clients, on a route refused
+/// to Peers: where the identity key is lost for good, with what starting
+/// again with a new identity would end, which no Peer is ever told.
+fn own_pairing_error_response(
+    state: &AppState,
+    mut error: crate::pairing::PairingFailure,
+) -> Response {
+    error.identity_problem = error
+        .identity_problem
+        .map(|problem| state.identity.for_own_clients(problem));
+    pairing_error_response(error)
 }
 
 fn pairing_error_response(error: crate::pairing::PairingFailure) -> Response {

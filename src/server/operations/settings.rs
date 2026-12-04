@@ -146,6 +146,13 @@ impl ServingNotAdopted {
         self.0.to_string()
     }
 
+    /// Why the identity key could not be got, where Serving could not start
+    /// for want of it.
+    pub(crate) fn identity_problem(&self) -> Option<crate::protocol::IdentityKeyProblem> {
+        crate::serving::IdentityKeyUnavailable::within(&self.0)
+            .map(crate::serving::IdentityKeyUnavailable::problem)
+    }
+
     /// The listener's failure as `error` says it, for a test standing in for
     /// one.
     #[cfg(test)]

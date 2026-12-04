@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use tokio::sync::watch;
 
 use crate::{
@@ -54,6 +54,40 @@ pub(crate) struct AdminRun {
     pub(crate) forget_budget: Duration,
 }
 
+/// What the hardware answered of whether it could keep a key, asked while
+/// the software-backed key whose fingerprint this is was kept.
+struct HardwareFinding {
+    fingerprint: String,
+    probe: HardwareProbeStatus,
+}
+
+/// How far replacing the identity, or starting again without it, got before
+/// it stopped: every Pairing and Relay Login had ended, as `cleared` counts,
+/// but the key could not be put in place, or let go of, so the old one
+/// stands.
+#[derive(Debug)]
+pub(crate) struct KeyStands {
+    cleared: IdentityCleared,
+    why: anyhow::Error,
+}
+
+impl std::fmt::Display for KeyStands {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "every pairing and relay login this server had has ended ({} peers, {} remotes and \
+             {} relay logins), but its identity key could not be changed, so the old one \
+             stands: {:#}",
+            self.cleared.peers_cleared,
+            self.cleared.remotes_cleared,
+            self.cleared.relay_logins_cleared,
+            self.why
+        )
+    }
+}
+
+impl std::error::Error for KeyStands {}
+
 /// A Server's identity, administered. Cloning it shares the one.
 #[derive(Clone)]
 pub(crate) struct IdentityAdmin(Arc<Inner>);
@@ -66,9 +100,12 @@ struct Inner {
     run: AdminRun,
     /// How the identity stands, as the Server's Clients are told.
     standing: watch::Sender<IdentityStanding>,
-    /// Whether the hardware was found able to keep a key, and for which
-    /// software-backed key's fingerprint it was asked.
-    hardware_available: StdMutex<Option<(String, bool)>>,
+    /// What the hardware last answered of whether it could keep a key, for
+    /// the software-backed key kept as it was asked.
+    hardware_found: StdMutex<Option<HardwareFinding>>,
+    /// Held across working out how the identity stands and telling it, so
+    /// what was worked out first is never told last.
+    telling: StdMutex<()>,
     /// Why Serving, asked for as the Server started, could not start for
     /// want of the key, until it starts or the identity is started again.
     startup_blocked: StdMutex<Option<IdentityKeyProblem>>,
@@ -101,7 +138,8 @@ impl IdentityAdmin {
                 startup_serving_blocked: None,
                 runtime_permanent_failure: None,
             }),
-            hardware_available: StdMutex::default(),
+            hardware_found: StdMutex::default(),
+            telling: StdMutex::default(),
             startup_blocked: StdMutex::default(),
             changing: tokio::sync::Mutex::default(),
         }));
@@ -128,21 +166,14 @@ impl IdentityAdmin {
                 timings.identity_sign_timeout,
             ),
         );
-        let serving = ServingController::new(
-            identity.clone(),
-            |identity| {
-                crate::pairing::Redeemer::new(
-                    data_dir,
-                    timings.pairing_protocol,
-                    identity,
-                    crate::pairing::RedeemerTimings::default(),
-                )
-            },
-            timings.invite_ttl,
-            // Nothing is Served, so nothing is carried on to a Session API.
-            "http://127.0.0.1:9".to_owned(),
-            String::new(),
-        )?;
+        let serving = ServingController::at_rest(identity.clone(), |identity| {
+            crate::pairing::Redeemer::new(
+                data_dir,
+                timings.pairing_protocol,
+                identity,
+                crate::pairing::RedeemerTimings::default(),
+            )
+        })?;
         let relays = RelayController::new(
             data_dir,
             protocol::WorkspacePaths::default(),
@@ -172,22 +203,22 @@ impl IdentityAdmin {
     /// Server runs, telling its Clients; and, where a release build keeps
     /// its key in software already, asks the hardware once, off the async
     /// workers, whether it could keep one instead. Nothing else asks the
-    /// hardware anything until a use of the key does.
-    pub(crate) fn start(&self) {
+    /// hardware anything until a use of the key does. Answers the probe it
+    /// began, where it began one.
+    pub(crate) fn start(&self) -> Option<tokio::task::JoinHandle<()>> {
         let inner = &self.0;
-        if inner.run.release_build
+        let probe = (inner.run.release_build
             && matches!(
                 inner.identity.inspect().map(|inspected| inspected.backing),
                 Ok(IdentityBacking::Software { .. })
-            )
-        {
+            ))
+        .then(|| {
             let admin = self.clone();
             tokio::spawn(async move {
-                let (_, probed) = admin.0.identity.probe_hardware().await;
-                admin.note_probe(&probed);
+                admin.probe().await;
                 admin.refresh();
-            });
-        }
+            })
+        });
         let followed = Arc::downgrade(&self.0);
         let mut peers = inner.serving.peer_changes();
         let mut remotes = inner.serving.redeemer().listing_changes();
@@ -215,6 +246,7 @@ impl IdentityAdmin {
                 IdentityAdmin(inner).refresh();
             }
         });
+        probe
     }
 
     /// How the identity stands, as the Server's Clients are told, moving on
@@ -227,10 +259,7 @@ impl IdentityAdmin {
     /// as `failed` says: where that was for want of the key, its Clients are
     /// told why until Serving starts or the identity is started again.
     pub(crate) fn note_startup_failure(&self, failed: &anyhow::Error) {
-        let Some(unavailable) = failed
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<IdentityKeyUnavailable>())
-        else {
+        let Some(unavailable) = IdentityKeyUnavailable::within(failed) else {
             return;
         };
         *self.0.startup_blocked() = Some(unavailable.problem());
@@ -241,14 +270,22 @@ impl IdentityAdmin {
     /// keep a key only where `probe` says, and nothing else of any store.
     pub(crate) async fn status(&self, probe: bool) -> Result<IdentityStatus> {
         let inner = &self.0;
-        let hardware_probe = if probe {
-            let (backend, probed) = inner.identity.probe_hardware().await;
-            self.note_probe(&probed);
-            Some(probe_status(backend, &probed))
+        let asked = if probe {
+            Some(self.probe().await)
         } else {
             None
         };
         let inspected = inner.identity.inspect()?;
+        // Unasked, what was last found for a software-backed key is told,
+        // which the hardware was asked of without changing anything.
+        let hardware_probe = asked.or_else(|| match &inspected.backing {
+            IdentityBacking::Software { fingerprint, .. } => inner
+                .hardware_found()
+                .as_ref()
+                .filter(|found| found.fingerprint == *fingerprint)
+                .map(|found| found.probe.clone()),
+            IdentityBacking::None | IdentityBacking::Hardware { .. } => None,
+        });
         Ok(IdentityStatus {
             backing: self.backing(&inspected.backing, &inspected.policy),
             allow_software: inspected.policy.allow_software.map(Into::into),
@@ -256,7 +293,7 @@ impl IdentityAdmin {
                 .policy
                 .dismissed_software_notice_fingerprint,
             blast_radius: self.blast_radius(),
-            identity_store_override: inner
+            shaman_identity_store_override: inner
                 .identity
                 .chosen_store()
                 .map(|chosen| chosen.to_string()),
@@ -266,21 +303,14 @@ impl IdentityAdmin {
     }
 
     /// Allows a new key to be kept in the software `tier` where no hardware
-    /// can keep it, on this machine alone; Serving its Settings ask for that
-    /// could not start for want of a key tries again at once.
+    /// can keep it, on this machine alone; Serving that could not start as
+    /// the Server started, for want of a key, tries again at once. Nothing
+    /// else makes a key: one is still made only at its next use.
     pub(crate) async fn allow_software(
         &self,
         tier: protocol::SoftwareFallbackTier,
     ) -> Result<IdentityStatus> {
-        let tier = match tier {
-            protocol::SoftwareFallbackTier::System => SoftwareFallbackTier::System,
-            protocol::SoftwareFallbackTier::File => SoftwareFallbackTier::File,
-            protocol::SoftwareFallbackTier::Unknown => {
-                return Err(anyhow!(
-                    "this server knows no such software to keep a key in"
-                ));
-            }
-        };
+        let tier = SoftwareFallbackTier::try_from(tier)?;
         self.change_policy(|policy| policy.allow_software = Some(tier))
             .await?;
         self.retry_unstarted_serving().await;
@@ -343,7 +373,11 @@ impl IdentityAdmin {
             Ok(replaced) => replaced,
             Err(failed) => {
                 self.resume(pause).await;
-                return Err(failed);
+                return Err(KeyStands {
+                    cleared: ended,
+                    why: failed,
+                }
+                .into());
             }
         };
         self.forget_what_the_key_said();
@@ -379,7 +413,10 @@ impl IdentityAdmin {
         };
         let let_go = inner.identity.let_go().await;
         pause.leave_unstarted(self.serving_settings());
-        let replaced = let_go?;
+        let replaced = let_go.map_err(|failed| KeyStands {
+            cleared: ended,
+            why: failed,
+        })?;
         self.forget_what_the_key_said();
         drop(changing);
         self.refresh();
@@ -422,11 +459,7 @@ impl IdentityAdmin {
     /// Forgets what was found of the key let go of: whether hardware could
     /// keep one in its place, and why Serving could not start for want of it.
     fn forget_what_the_key_said(&self) {
-        *self
-            .0
-            .hardware_available
-            .lock()
-            .expect("hardware availability lock is not poisoned") = None;
+        *self.0.hardware_found() = None;
         *self.0.startup_blocked() = None;
     }
 
@@ -434,18 +467,21 @@ impl IdentityAdmin {
     /// Server's Clients.
     async fn change_policy(&self, change: impl FnOnce(&mut IdentityPolicy)) -> Result<()> {
         let changing = self.0.changing.lock().await;
-        let mut policy = IdentityPolicy::read(&self.0.data_dir)?;
-        change(&mut policy);
-        policy.write(&self.0.data_dir)?;
+        IdentityPolicy::change(&self.0.data_dir, change)?;
         drop(changing);
         self.refresh();
         Ok(())
     }
 
-    /// Starts Serving its Settings ask for that is not running, as the
-    /// software just allowed may let it.
+    /// Starts Serving that could not start as the Server started, for want
+    /// of a key, as the software just allowed may let it. Serving left
+    /// unstarted otherwise — as starting the identity again leaves it — waits
+    /// for its next use, so allowing software never makes a key of itself.
     async fn retry_unstarted_serving(&self) {
         let inner = &self.0;
+        if inner.startup_blocked().is_none() {
+            return;
+        }
         let Some(settings) = self.serving_settings().filter(|settings| settings.enabled) else {
             return;
         };
@@ -471,20 +507,33 @@ impl IdentityAdmin {
             .map(|settings| settings.borrow().settings.serving.clone())
     }
 
-    /// Notes what the hardware answered of whether it could keep a key, for
-    /// the software-backed key kept now.
-    fn note_probe(&self, probed: &HardwareProbe) {
-        let Ok(IdentityBacking::Software { fingerprint, .. }) =
+    /// Asks the hardware whether it could keep a key now, and notes what it
+    /// answered for the software-backed key kept now, where one is.
+    async fn probe(&self) -> HardwareProbeStatus {
+        let (backend, probed) = self.0.identity.probe_hardware().await;
+        let probe = probe_status(backend, &probed);
+        if let Ok(IdentityBacking::Software { fingerprint, .. }) =
             self.0.identity.inspect().map(|inspected| inspected.backing)
-        else {
-            return;
-        };
-        *self
-            .0
-            .hardware_available
-            .lock()
-            .expect("hardware availability lock is not poisoned") =
-            Some((fingerprint, *probed == HardwareProbe::Available));
+        {
+            *self.0.hardware_found() = Some(HardwareFinding {
+                fingerprint,
+                probe: probe.clone(),
+            });
+        }
+        probe
+    }
+
+    /// `problem`, as this Server's own Clients are told it, on a route no
+    /// Peer may ask: where only a new identity puts it right, with what that
+    /// would end, which no Peer is ever told.
+    pub(crate) fn for_own_clients(
+        &self,
+        mut problem: Box<IdentityKeyProblem>,
+    ) -> Box<IdentityKeyProblem> {
+        if problem.disposition == protocol::IdentityProblemDisposition::ConfirmedPermanentLoss {
+            problem.blast_radius = Some(self.blast_radius());
+        }
+        problem
     }
 
     /// Where the key is kept, as the Server's Clients are told.
@@ -503,13 +552,10 @@ impl IdentityAdmin {
                 fingerprint: fingerprint.clone(),
             },
             IdentityBacking::Software { tier, fingerprint } => {
-                let hardware_available = self
-                    .0
-                    .hardware_available
-                    .lock()
-                    .expect("hardware availability lock is not poisoned")
-                    .as_ref()
-                    .is_some_and(|(asked, available)| asked == fingerprint && *available);
+                let hardware_available = self.0.hardware_found().as_ref().is_some_and(|found| {
+                    found.fingerprint == *fingerprint
+                        && found.probe.outcome == HardwareProbeOutcome::Available
+                });
                 protocol::IdentityBacking::Software {
                     tier: (*tier).into(),
                     fingerprint: fingerprint.clone(),
@@ -522,7 +568,7 @@ impl IdentityAdmin {
     }
 
     /// What a new identity would end now.
-    fn blast_radius(&self) -> IdentityBlastRadius {
+    pub(crate) fn blast_radius(&self) -> IdentityBlastRadius {
         let inner = &self.0;
         IdentityBlastRadius {
             peers: inner.serving.peer_count() as u64,
@@ -532,9 +578,14 @@ impl IdentityAdmin {
     }
 
     /// Tells the Server's Clients how the identity stands, where that
-    /// changed.
+    /// changed: worked out and told under one lock, so a reading made before
+    /// another is never told after it.
     fn refresh(&self) {
         let inner = &self.0;
+        let _telling = inner
+            .telling
+            .lock()
+            .expect("identity standing lock is not poisoned");
         let (backing, allow_software) = match inner.identity.inspect() {
             Ok(inspected) => (
                 self.backing(&inspected.backing, &inspected.policy),
@@ -562,6 +613,12 @@ impl IdentityAdmin {
 }
 
 impl Inner {
+    fn hardware_found(&self) -> std::sync::MutexGuard<'_, Option<HardwareFinding>> {
+        self.hardware_found
+            .lock()
+            .expect("hardware finding lock is not poisoned")
+    }
+
     fn startup_blocked(&self) -> std::sync::MutexGuard<'_, Option<IdentityKeyProblem>> {
         self.startup_blocked
             .lock()
@@ -1079,56 +1136,48 @@ mod tests {
     #[tokio::test]
     async fn following_the_identity_asks_the_hardware_once_and_only_of_a_software_key() {
         let fixture = Fixture::new();
-        fixture.admin(true, true).start();
-        // Long enough for a probe spawned to have been asked.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(fixture.hardware.calls().probes, 0, "no key, no probe");
-
+        assert!(
+            fixture.admin(true, true).start().is_none(),
+            "no key, no probe"
+        );
         fixture.identity().public_key().await.unwrap();
         let probes = fixture.hardware.calls().probes;
-        fixture.admin(true, true).start();
-        // Long enough for a probe spawned to have been asked.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            fixture.hardware.calls().probes,
-            probes,
+        assert!(
+            fixture.admin(true, true).start().is_none(),
             "a hardware key, no probe"
         );
+        assert_eq!(fixture.hardware.calls().probes, probes);
 
         let fixture = Fixture::new();
         fixture.key_in_file().await;
         let probes = fixture.hardware.calls().probes;
-        let admin = fixture.admin(true, true);
-        let mut standing = admin.standing();
-        admin.start();
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            standing.wait_for(|standing| {
-                matches!(
-                    standing.backing,
-                    protocol::IdentityBacking::Software {
-                        hardware_available: true,
-                        ..
-                    }
-                )
-            }),
-        )
-        .await
-        .expect("the software key is said to have hardware available")
-        .unwrap();
-        assert_eq!(fixture.hardware.calls().probes, probes + 1);
-
-        let fixture = Fixture::new();
-        fixture.key_in_file().await;
-        let probes = fixture.hardware.calls().probes;
-        fixture.admin(true, false).start();
-        // Long enough for a probe spawned to have been asked.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            fixture.hardware.calls().probes,
-            probes,
+        assert!(
+            fixture.admin(true, false).start().is_none(),
             "a build that does not ship asks nothing"
         );
+        assert_eq!(fixture.hardware.calls().probes, probes);
+
+        let admin = fixture.admin(true, true);
+        admin
+            .start()
+            .expect("a release build keeping its key in software asks once")
+            .await
+            .unwrap();
+        assert_eq!(fixture.hardware.calls().probes, probes + 1);
+        assert!(matches!(
+            admin.standing().borrow().backing,
+            protocol::IdentityBacking::Software {
+                hardware_available: true,
+                ..
+            }
+        ));
+        // What it found is told unasked, without asking again.
+        let status = admin.status(false).await.unwrap();
+        assert_eq!(
+            status.hardware_probe.map(|probe| probe.outcome),
+            Some(HardwareProbeOutcome::Available)
+        );
+        assert_eq!(fixture.hardware.calls().probes, probes + 1);
     }
 
     /// Serving asked for as the Server starts that cannot start for want of
@@ -1177,6 +1226,38 @@ mod tests {
             matches!(status.backing, protocol::IdentityBacking::Software { .. }),
             "the key kept in software already stays"
         );
+    }
+
+    /// Allowing software after the identity was started again makes no key
+    /// of itself: Serving its Settings ask for waits for its next use, as
+    /// starting again left it.
+    #[tokio::test]
+    async fn allowing_software_after_a_reset_makes_no_key_of_itself() {
+        let fixture = Fixture::new();
+        fixture.key_in_file().await;
+        fixture.serve();
+        let admin = fixture.admin(true, true);
+        admin
+            .0
+            .serving
+            .adopt(fixture.settings.borrow().settings.serving.clone())
+            .await
+            .unwrap();
+        admin.reset().await.unwrap();
+        fixture
+            .hardware
+            .set_probe(HardwareProbe::Unavailable(HardwareCause::NoBackend));
+
+        admin
+            .allow_software(protocol::SoftwareFallbackTier::File)
+            .await
+            .unwrap();
+        assert!(!admin.0.serving.is_serving());
+        assert!(
+            !fixture.path().join("server-identity.json").exists(),
+            "no key is made"
+        );
+        assert!(!fixture.path().join("server-identity.pk8").exists());
     }
 
     /// The hardware refusing the key for good while it is in use is told to

@@ -9968,7 +9968,11 @@
         },
         {
           "type": "string",
-          "const": "identity_unchanged"
+          "const": "identity_administration_failed"
+        },
+        {
+          "type": "string",
+          "const": "identity_partly_changed"
         },
         {
           "type": "string",

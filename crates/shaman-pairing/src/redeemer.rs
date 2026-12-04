@@ -222,6 +222,10 @@ pub struct Redeemer {
     /// How many Pairings were made since the redeemer started: the last one
     /// made's generation.
     pairings_made: Arc<AtomicU64>,
+    /// Moves on each time every Remote is forgotten, as a Server giving up
+    /// its identity key forgets them: a redemption begun before then, under
+    /// the key given up, keeps nothing of what it made.
+    identity_epoch: Arc<AtomicU64>,
     remote_clients: Arc<StdMutex<HashMap<String, Weak<PairingHttpClient>>>>,
     /// The pinned-key TLS each Remote is asked through, by the Remote's
     /// name, kept from one client to the next so a connection made afresh
@@ -267,6 +271,7 @@ impl Redeemer {
             told_changes: Arc::new(watch::channel(0).0),
             listing_changes: Arc::new(watch::channel(0).0),
             pairings_made: Arc::default(),
+            identity_epoch: Arc::default(),
             remote_clients: Arc::default(),
             remote_tls: Arc::default(),
             awaiting: Arc::default(),
@@ -396,6 +401,9 @@ impl Redeemer {
             .pair_back
             .then(|| self.new_offer(&invite.server_key))
             .transpose()?;
+        // Taken before the key is, so a key given up from here on ends this
+        // redemption rather than leaving a record made under it.
+        let epoch = self.identity_epoch.load(Ordering::Acquire);
         let identity = self.identity.material().await?;
         let prepare = EnrollmentRequest {
             token: URL_SAFE_NO_PAD.encode(invite.token),
@@ -432,7 +440,8 @@ impl Redeemer {
         // replaces stands until then, so a holder that drops what is
         // uncommitted as it opens is left as it was before.
         let offer_id = offer.as_ref().map(|offer| offer.id);
-        let generation = self.persist_remote(&remote, &invite.server_key, offer, replaced)?;
+        let generation =
+            self.persist_remote(&remote, &invite.server_key, offer, replaced, epoch)?;
 
         let commit = EnrollmentRequest {
             token: URL_SAFE_NO_PAD.encode(invite.token),
@@ -455,8 +464,9 @@ impl Redeemer {
             return Err(error);
         }
         // The Pairing is made: whatever its records say from here on, it
-        // stands, and is answered as made.
-        let replaced = self.committed(generation, replaced);
+        // stands, and is answered as made — unless the key it was made under
+        // was given up meanwhile, which took its record with it.
+        let replaced = self.committed(generation, replaced, epoch)?;
         self.keep_only_offer(&invite.server_key, offer_id);
         for replaced in &replaced {
             self.forget_client(&replaced.remote.name);
@@ -838,7 +848,12 @@ impl Redeemer {
     /// all, and so does the client each was asked through. Answers how many
     /// of them a reader was told of.
     pub fn forget_every_remote(&self) -> std::result::Result<usize, PairingFailure> {
-        let removed = self.change_remotes(|remotes| Ok(std::mem::take(remotes)))?;
+        let removed = self.change_remotes(|remotes| {
+            // Moved on with the records held, so a redemption begun under the
+            // key given up stores nothing after they are cleared.
+            self.identity_epoch.fetch_add(1, Ordering::AcqRel);
+            Ok(std::mem::take(remotes))
+        })?;
         for stored in &removed {
             self.forget_client(&stored.remote.name);
         }
@@ -1747,8 +1762,12 @@ impl Redeemer {
         public_key: &[u8],
         offer: Option<StoredMadeOffer>,
         replaced: Option<&[u8]>,
+        epoch: u64,
     ) -> std::result::Result<u64, PairingFailure> {
         let generation = self.change_remotes(|remotes| {
+            if self.identity_epoch.load(Ordering::Acquire) != epoch {
+                return Err(identity_given_up());
+            }
             if remotes.iter().any(|known| {
                 known.remote.name == remote.name && Some(known.public_key.as_slice()) != replaced
             }) {
@@ -1772,9 +1791,21 @@ impl Redeemer {
     /// Marks the Remote stored under `generation` committed, and drops every
     /// other Remote of the key `replaced`, where it is given: what was
     /// dropped.
-    fn committed(&self, generation: u64, replaced: Option<&[u8]>) -> Vec<StoredRemote> {
+    fn committed(
+        &self,
+        generation: u64,
+        replaced: Option<&[u8]>,
+        epoch: u64,
+    ) -> std::result::Result<Vec<StoredRemote>, PairingFailure> {
         let mut dropped = Vec::new();
+        let mut given_up = false;
         self.change_remotes_done(|remotes| {
+            // Judged with the records held, as forgetting every Remote moves
+            // the epoch on.
+            if self.identity_epoch.load(Ordering::Acquire) != epoch {
+                given_up = true;
+                return;
+            }
             remotes.retain(|known| {
                 let kept =
                     known.generation == generation || Some(known.public_key.as_slice()) != replaced;
@@ -1790,10 +1821,13 @@ impl Redeemer {
                 made.uncommitted = false;
             }
         });
+        if given_up {
+            return Err(identity_given_up());
+        }
         if !dropped.is_empty() {
             self.note_pairing_change();
         }
-        dropped
+        Ok(dropped)
     }
 
     /// Takes back the Remote stored under `generation` by a redemption that
@@ -2261,6 +2295,15 @@ fn rekey<T>(held: &StdMutex<HashMap<String, T>>, from: &str, to: &str) {
     if let Some(value) = held.remove(from) {
         held.insert(to.to_owned(), value);
     }
+}
+
+/// The failure of a redemption begun under an identity key this Server has
+/// since given up, which kept nothing of what it made.
+fn identity_given_up() -> PairingFailure {
+    PairingFailure::new(
+        SessionErrorCode::PairingConnectionFailed,
+        "this Server's identity changed while it paired, so the Pairing was not kept; pair again",
+    )
 }
 
 pub fn remote_name_conflict(name: &str) -> PairingFailure {
@@ -2738,6 +2781,43 @@ mod tests {
         assert!(reopened.drop_uncommitted(), "dropped");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!reopened.drop_uncommitted(), "nothing more");
+    }
+
+    /// A redemption under a key given up while it pairs — every Remote
+    /// forgotten, as a Server replacing its identity forgets them — keeps
+    /// nothing of what it made, and says so, however far it got.
+    #[tokio::test]
+    async fn a_redemption_under_a_key_given_up_meanwhile_keeps_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let serving = IdentityMaterial::fresh();
+        let redeemer = redeemer(&data);
+        let forgetting = redeemer.clone();
+        let way = standing_in(
+            &serving,
+            Commit::Made(Arc::new(move || {
+                assert!(forgetting.forget_every_remote().is_ok());
+            })),
+        )
+        .await;
+
+        let (request, redemption) = replacing_as("office");
+        let Err(refused) = redeemer
+            .redeem_as(invited(&serving, way), request, redemption)
+            .await
+        else {
+            panic!("a redemption under a key given up is not kept");
+        };
+        assert!(
+            refused.message.contains("identity changed"),
+            "{}",
+            refused.message
+        );
+        assert!(redeemer.list_remotes().is_empty());
+        let stored: Vec<StoredRemote> = read_records(&data.path().join(REMOTES_FILE)).unwrap();
+        assert!(
+            stored.is_empty(),
+            "nothing made under the key given up is stored"
+        );
     }
 
     /// A redeemer under `data`, proving itself as a key made for the test,

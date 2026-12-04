@@ -8910,9 +8910,13 @@ pub enum SessionErrorCode {
     /// again.
     IdentityKeyUnavailable,
     /// The Server's identity, or what its machine allows of it, could not be
-    /// changed as asked — what records it could not be written, say. The
-    /// message says how far it got.
-    IdentityUnchanged,
+    /// read or changed as asked — what records it could not be written, say
+    /// — and nothing was changed. The message says why.
+    IdentityAdministrationFailed,
+    /// Replacing the Server's identity, or starting again without it, ended
+    /// every Pairing and Relay Login, but could not then change the key, so
+    /// the old one stands. The message says how far it got.
+    IdentityPartlyChanged,
     /// The Server a request was for could not be reached: nothing answered
     /// where it was looked for, or the connection to it broke before it
     /// answered. No Server sends it; a Client's transport answers it in the

@@ -200,7 +200,7 @@ pub struct IdentityStatus {
     /// The one store `SHAMAN_IDENTITY_STORE` names a new key be kept in,
     /// where it names one: `hardware`, `system` or `file`.
     #[serde(default)]
-    pub identity_store_override: Option<String>,
+    pub shaman_identity_store_override: Option<String>,
     /// How this machine's hardware answered, where it was asked.
     #[serde(default)]
     pub hardware_probe: Option<HardwareProbeStatus>,

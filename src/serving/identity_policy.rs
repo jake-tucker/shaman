@@ -29,6 +29,20 @@ pub(crate) enum SoftwareFallbackTier {
     File,
 }
 
+impl TryFrom<crate::protocol::SoftwareFallbackTier> for SoftwareFallbackTier {
+    type Error = anyhow::Error;
+
+    fn try_from(tier: crate::protocol::SoftwareFallbackTier) -> Result<Self> {
+        match tier {
+            crate::protocol::SoftwareFallbackTier::System => Ok(Self::System),
+            crate::protocol::SoftwareFallbackTier::File => Ok(Self::File),
+            crate::protocol::SoftwareFallbackTier::Unknown => Err(anyhow::anyhow!(
+                "this Shaman knows no such software to keep a key in"
+            )),
+        }
+    }
+}
+
 impl From<SoftwareFallbackTier> for crate::protocol::SoftwareFallbackTier {
     fn from(tier: SoftwareFallbackTier) -> Self {
         match tier {
@@ -87,6 +101,14 @@ impl IdentityPolicy {
                 Err(error).with_context(|| format!("read Server identity policy {path:?}"))
             }
         }
+    }
+
+    /// Changes the policy kept in `data_dir` as `change` says, keeping it
+    /// again.
+    pub(crate) fn change(data_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let mut policy = Self::read(data_dir)?;
+        change(&mut policy);
+        policy.write(data_dir)
     }
 
     /// Keeps the policy in `data_dir`, owner-only, replacing what was there
