@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Paragraph},
 };
 use shaman_client_model::update::{
-    ApplyStep, LocalWork, ReleaseNotesReading, apply_step_words, download_percent,
+    ApplyStep, LocalWork, NOT_CHECKED, ReleaseNotesReading, apply_step_words, download_percent,
     install_kind_words, manual_reason_words, release_note_items, rollback_reassurance,
     rolling_back_words, scope_sentence, track_words, verification_items, working_sentence,
 };
@@ -450,7 +450,7 @@ fn status_lines(
             width,
             theme.text.subdued,
         ),
-        UpdateState::Idle { .. } => wrap("Not checked yet.", width, theme.text.subdued),
+        UpdateState::Idle { .. } => wrap(&format!("{NOT_CHECKED}."), width, theme.text.subdued),
         UpdateState::Applying { .. } => vec![Line::styled(
             format!("{spinner} Updating…"),
             theme.feedback.info,

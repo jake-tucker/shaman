@@ -23,14 +23,64 @@ use shaman_protocol::{
     Outlook, SessionListItem,
     update::{
         ApplyJournal, ApplyPhase, InstallKind, ManualGuidance, ManualReason, ReleaseNotesResponse,
-        ReleaseSummary, ReleaseTrack, RollbackNotice, UpdateSnapshot, UpdateState,
-        VerificationSummary,
+        ReleaseSummary, ReleaseTrack, RollbackNotice, UpdateEligibility, UpdateFailurePhase,
+        UpdateSnapshot, UpdateState, VerificationSummary,
     },
 };
 use uuid::Uuid;
 
+use crate::status::StatusRole;
+
 #[cfg(test)]
 mod tests;
+
+/// What a Client says of an updater it has not heard from.
+pub const NOT_CHECKED: &str = "Not checked yet";
+
+/// What a build that never checks for updates says of itself.
+pub const DEV_BUILD: &str =
+    "This build is not an official release, so it never checks for updates.";
+
+/// What a build run from somewhere that does not last says of itself.
+pub const NON_LASTING: &str = "Shaman runs from a temporary location, so it never checks for updates. Install it to update it.";
+
+/// What trying a failed update again does: downloads and stages the release again, or checks for one again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retry {
+    Download,
+    Check,
+}
+
+/// What a Client may offer its reader to do of an update, as the updater stands; each Client words and lays out its
+/// own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdateOffer {
+    /// Confirm and apply the staged update.
+    Apply,
+    /// Download and stage the release.
+    Download,
+    /// Copy the command that upgrades this install by hand.
+    CopyCommand,
+    /// Download and stage the release again, its last download having failed.
+    RetryDownload,
+    /// Check again, the last check having failed.
+    RetryCheck,
+    /// Snooze the release.
+    Snooze,
+    /// Check for a newer release now.
+    Check,
+    /// Copy the release's page on GitHub.
+    CopyReleaseUrl,
+    /// Leave the updater to what it is doing.
+    Close,
+}
+
+/// How the updater stands, in a Client's words, and the tone a Client says them in: none where they are neutral.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UpdateStatus {
+    pub words: String,
+    pub tone: Option<StatusRole>,
+}
 
 /// How often a Client watching an apply reads the helper's journal, which is
 /// all there is to read while this machine's Server is down, by default.
@@ -430,16 +480,181 @@ impl UpdateStanding {
             })
     }
 
-    /// Whether the release the updater stands at may be downloaded and staged.
+    /// Whether the release the updater stands at may be downloaded and staged: found and not staged, or its last
+    /// download failed.
     pub fn can_stage(&self) -> bool {
         self.pending.is_none()
-            && matches!(
+            && (matches!(
                 self.snapshot.as_ref().map(|snapshot| &snapshot.state),
                 Some(UpdateState::Available {
                     manual_only: None,
                     ..
                 })
-            )
+            ) || self.retry() == Some(Retry::Download))
+    }
+
+    /// What trying a failed update again does, where it failed: a download, verification or staging of a release
+    /// this install stages is downloaded again, and anything else is checked for again.
+    pub fn retry(&self) -> Option<Retry> {
+        let snapshot = self.snapshot.as_ref()?;
+        let UpdateState::Failed { phase, release, .. } = &snapshot.state else {
+            return None;
+        };
+        let downloaded = matches!(
+            phase,
+            UpdateFailurePhase::Download
+                | UpdateFailurePhase::Verify
+                | UpdateFailurePhase::Extract
+                | UpdateFailurePhase::SmokeCheck
+                | UpdateFailurePhase::Stage
+        );
+        Some(
+            if downloaded && release.is_some() && snapshot.eligibility.stages() {
+                Retry::Download
+            } else {
+                Retry::Check
+            },
+        )
+    }
+
+    /// Tries a failed update again as [`Self::retry`] says, where it may be: answers whether it was asked.
+    pub fn ask_retry(&mut self) -> bool {
+        match self.retry() {
+            Some(Retry::Download) => self.ask_stage(),
+            Some(Retry::Check) => self.ask_check(),
+            None => false,
+        }
+    }
+
+    /// The release the updater stands at, where it is newer than the version running: the one an update moves to.
+    pub fn newer_release(&self) -> Option<&ReleaseSummary> {
+        let current = &self.snapshot.as_ref()?.current_version;
+        self.release().filter(|release| &release.version != current)
+    }
+
+    /// What a build that never checks for updates says of itself, where this one never does.
+    pub fn never_checks_words(&self) -> Option<&'static str> {
+        match &self.snapshot.as_ref()?.eligibility {
+            UpdateEligibility::DevBuild => Some(DEV_BUILD),
+            UpdateEligibility::NonLastingPath => Some(NON_LASTING),
+            _ => None,
+        }
+    }
+
+    /// What may be done of the update as the updater stands, the primary first.
+    pub fn offers(&self) -> Vec<UpdateOffer> {
+        let Some(snapshot) = &self.snapshot else {
+            return vec![UpdateOffer::Check];
+        };
+        if !snapshot.eligibility.checks() {
+            return Vec::new();
+        }
+        let snooze = (!self.is_snoozed()).then_some(UpdateOffer::Snooze);
+        let mut offered = Vec::new();
+        match &snapshot.state {
+            UpdateState::Ready { .. } => {
+                offered.push(UpdateOffer::Apply);
+                offered.extend(snooze);
+                offered.extend([UpdateOffer::Check, UpdateOffer::CopyReleaseUrl]);
+            }
+            UpdateState::Available { manual_only, .. } => {
+                match manual_only {
+                    None => offered.push(UpdateOffer::Download),
+                    Some(guidance) if guidance.suggested_command.is_some() => {
+                        offered.push(UpdateOffer::CopyCommand);
+                    }
+                    Some(_) => {}
+                }
+                offered.extend(snooze);
+                offered.extend([UpdateOffer::Check, UpdateOffer::CopyReleaseUrl]);
+            }
+            UpdateState::Failed { release, .. } => {
+                offered.push(match self.retry() {
+                    Some(Retry::Download) => UpdateOffer::RetryDownload,
+                    _ => UpdateOffer::RetryCheck,
+                });
+                if release.is_some() {
+                    offered.push(UpdateOffer::CopyReleaseUrl);
+                }
+            }
+            UpdateState::Idle { .. } | UpdateState::UpToDate { .. } => {
+                offered.push(UpdateOffer::Check);
+            }
+            UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::Verifying { .. } => offered.push(UpdateOffer::Close),
+            UpdateState::Applying { .. } => {}
+        }
+        offered
+    }
+
+    /// How the updater stands, as a Client says it beside the version running.
+    pub fn status(&self) -> UpdateStatus {
+        let said = |words: String, tone: Option<StatusRole>| UpdateStatus { words, tone };
+        if self.pending == Some(Pending::Checking) {
+            return said("Checking…".to_owned(), None);
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return said(NOT_CHECKED.to_owned(), None);
+        };
+        match &snapshot.eligibility {
+            UpdateEligibility::DevBuild => return said("Development build".to_owned(), None),
+            UpdateEligibility::NonLastingPath => {
+                return said("Runs from a temporary location".to_owned(), None);
+            }
+            _ => {}
+        }
+        match &snapshot.state {
+            UpdateState::Ready { release, .. } => said(
+                format!("v{} ready to install", release.version),
+                Some(StatusRole::Info),
+            ),
+            UpdateState::Available {
+                release,
+                manual_only: Some(_),
+            } => said(
+                format!("v{} · install it by hand", release.version),
+                Some(StatusRole::Warning),
+            ),
+            UpdateState::Available { release, .. } => said(
+                format!("v{} available", release.version),
+                Some(StatusRole::Info),
+            ),
+            UpdateState::Downloading {
+                release,
+                bytes_downloaded,
+                total_bytes,
+            } => said(
+                format!(
+                    "Downloading v{} · {}%",
+                    release.version,
+                    download_percent(*bytes_downloaded, *total_bytes)
+                ),
+                Some(StatusRole::Info),
+            ),
+            UpdateState::Verifying { release } => said(
+                format!("Verifying v{}…", release.version),
+                Some(StatusRole::Info),
+            ),
+            UpdateState::Checking => said("Checking…".to_owned(), None),
+            UpdateState::Applying { target_version } => said(
+                format!("Updating to v{target_version}…"),
+                Some(StatusRole::Info),
+            ),
+            UpdateState::Failed { phase, .. } => said(
+                match phase {
+                    UpdateFailurePhase::Check => "The last check failed",
+                    UpdateFailurePhase::Apply => "The last update failed",
+                    _ => "The last download failed",
+                }
+                .to_owned(),
+                Some(StatusRole::Error),
+            ),
+            UpdateState::UpToDate { .. } => {
+                said("Up to date".to_owned(), Some(StatusRole::Success))
+            }
+            UpdateState::Idle { .. } => said(NOT_CHECKED.to_owned(), None),
+        }
     }
 
     /// Whether the release the updater stands at may be snoozed.

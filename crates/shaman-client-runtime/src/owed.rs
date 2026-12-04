@@ -62,6 +62,20 @@ pub fn owed<C: Client>(applied: Applied) -> Vec<Ask<C>> {
     asks
 }
 
+/// What `model` asks of this machine's Server's updater now, each once: a rollback's Notice is claimed only where
+/// `presentable`, as the Client can show it.
+pub fn update_asks<C: Client>(
+    model: &mut shaman_client_model::client::ClientModel,
+    presentable: bool,
+) -> Vec<Ask<C>> {
+    model
+        .update_mut()
+        .take_asks(presentable)
+        .into_iter()
+        .map(|ask| Ask::Runtime(RuntimeRequest::Update(ask)))
+        .collect()
+}
+
 /// What opening `session` owes: its attach, and its reporting Viewed.
 pub fn opening<C: Client>(session: SessionReference) -> Ask<C> {
     Ask::Runtime(RuntimeRequest::ViewAndAttach(session))

@@ -281,6 +281,14 @@ impl<C: Client> Runtime<C> {
         self
     }
 
+    /// The runtime, claiming a rollback's Notice as the Client run `claimant`: a Client that runs the runtime afresh
+    /// for each start of its Server keeps one claimant across them, so a claim whose answer a run's end lost is known
+    /// for the same one when asked again.
+    pub fn claiming_notices_as(mut self, claimant: uuid::Uuid) -> Self {
+        self.notice_claimant = claimant;
+        self
+    }
+
     /// The runtime, beginning an apply its Client asks for as `apply_spawn` says.
     pub fn spawning_apply_helper(mut self, apply_spawn: ApplySpawn) -> Self {
         self.apply_spawn = apply_spawn;

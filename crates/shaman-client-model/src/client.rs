@@ -1289,10 +1289,8 @@ impl ClientModel {
     ) -> crate::update::UpdateHeard {
         let heard = self.update.hear_answer(answer);
         if let crate::update::UpdateHeard::RolledBack(notice) = &heard {
-            self.notices.receive_update_rolled_back(
-                notice.id,
-                &crate::update::rollback_notice_text(notice),
-            );
+            self.notices
+                .receive_update_rolled_back(notice, &crate::update::rollback_notice_text(notice));
         }
         heard
     }

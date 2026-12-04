@@ -87,9 +87,9 @@ impl Default for UpdaterTimings {
             stop_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
             election_handoff: Duration::from_secs(60),
-            desktop_exit_wait: Duration::from_secs(3),
-            desktop_close_wait: Duration::from_secs(5),
-            desktop_quit_script_timeout: Duration::from_secs(3),
+            desktop_exit_wait: crate::protocol::update::DESKTOP_EXIT_WAIT,
+            desktop_close_wait: crate::protocol::update::DESKTOP_CLOSE_WAIT,
+            desktop_quit_script_timeout: crate::protocol::update::DESKTOP_QUIT_SCRIPT_TIMEOUT,
         }
     }
 }

@@ -295,6 +295,23 @@ pub struct ApplyUpdateResponse {
 /// phase, and removed once the update is committed or rolled back.
 pub const APPLY_JOURNAL_FILE: &str = "apply-journal.json";
 
+/// How long an apply's helper gives the desktop app to close of itself, once the update is committed, by default.
+pub const DESKTOP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long asking the macOS desktop app to quit, as its user would, may take to answer, by default.
+pub const DESKTOP_QUIT_SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long an apply's helper gives the desktop app to close once asked, by default.
+pub const DESKTOP_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The longest an apply's helper waits on the desktop app altogether, by default, before it leaves the app open and
+/// opens no other: past it, an app still open says so itself.
+pub const DESKTOP_WAIT: std::time::Duration = std::time::Duration::from_millis(
+    DESKTOP_EXIT_WAIT.as_millis() as u64
+        + DESKTOP_QUIT_SCRIPT_TIMEOUT.as_millis() as u64
+        + DESKTOP_CLOSE_WAIT.as_millis() as u64,
+);
+
 /// The lock, beside the [`ApplyJournal`], an apply helper holds for as long
 /// as it runs.
 pub const APPLY_LOCK_FILE: &str = "apply.lock";

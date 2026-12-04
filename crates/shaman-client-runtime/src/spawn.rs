@@ -1597,7 +1597,7 @@ pub(crate) fn spawn_update_ask(
                 })
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(spawn_handed_helper)
+                .and_then(|applying| spawn_handed_helper(applying, spawn_detached_helper))
             {
                 Ok(()) => UpdateAnswer::Applying,
                 Err(message) => UpdateAnswer::Refused { ask, message },
@@ -1638,22 +1638,27 @@ pub(crate) fn spawn_update_ask(
     });
 }
 
-/// Spawns the apply helper the Server handed this Client to spawn, where it handed one: it names the helper and its
-/// handoff only where the Client asked to spawn it. The helper is reaped on a thread of its own, should it end while
-/// this Client still runs.
+/// Spawns, with `spawn`, the apply helper the Server handed this Client to spawn, where it handed one: it names the
+/// helper and its handoff only where the Client asked to spawn it.
 fn spawn_handed_helper(
     applying: shaman_protocol::update::ApplyUpdateResponse,
+    spawn: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
 ) -> std::result::Result<(), String> {
     let (Some(helper), Some(handoff)) = (applying.helper_exe, applying.handoff_path) else {
         return Ok(());
     };
-    match shaman_managed_client::apply_helper::spawn(&helper, &handoff) {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-            Ok(())
-        }
-        Err(error) => Err(format!("the update could not be started: {error}")),
-    }
+    spawn(&helper, &handoff).map_err(|error| format!("the update could not be started: {error}"))
+}
+
+/// Spawns the apply helper `helper` over `handoff`, detached, reaping it on a thread of its own should it end while
+/// this Client still runs.
+fn spawn_detached_helper(
+    helper: &std::path::Path,
+    handoff: &std::path::Path,
+) -> std::io::Result<()> {
+    let mut child = shaman_managed_client::apply_helper::spawn(helper, handoff)?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// The apply helper's journal beneath `updates`, and whether a helper runs.
@@ -1700,19 +1705,42 @@ mod update_tests {
 
     #[test]
     fn a_helper_is_spawned_only_where_the_server_handed_one_and_a_spawn_that_fails_says_why() {
-        assert_eq!(
-            spawn_handed_helper(handed(None)),
-            Ok(()),
+        let spawned = std::cell::RefCell::new(Vec::new());
+        let record = |helper: &std::path::Path, handoff: &std::path::Path| {
+            spawned
+                .borrow_mut()
+                .push((helper.to_owned(), handoff.to_owned()));
+            Ok(())
+        };
+        assert_eq!(spawn_handed_helper(handed(None), record), Ok(()));
+        assert!(
+            spawned.borrow().is_empty(),
             "a Server that spawns the helper itself hands none"
         );
-        // Any executable stands in for the helper: what it makes of its arguments is not this test's.
-        let executable = std::env::current_exe().unwrap();
-        assert_eq!(spawn_handed_helper(handed(Some(executable))), Ok(()));
-        let missing = tempfile::tempdir().unwrap().path().join("no-such-shaman");
-        let refused = spawn_handed_helper(handed(Some(missing))).unwrap_err();
+        let helper = std::path::PathBuf::from("Shaman.app/Contents/Helpers/shaman");
+        assert_eq!(
+            spawn_handed_helper(handed(Some(helper.clone())), record),
+            Ok(())
+        );
+        assert_eq!(
+            spawned.borrow().as_slice(),
+            [(helper.clone(), std::path::PathBuf::from("handoff.json"))]
+        );
+        let refused = spawn_handed_helper(handed(Some(helper)), |_, _| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
         assert!(
             refused.starts_with("the update could not be started: "),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_helper_that_cannot_be_found_is_not_spawned() {
+        let missing = tempfile::tempdir().unwrap().path().join("no-such-shaman");
+        assert!(
+            super::spawn_detached_helper(&missing, std::path::Path::new("handoff.json")).is_err()
         );
     }
 

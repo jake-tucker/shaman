@@ -620,3 +620,163 @@ fn release_notes_read_as_tagged_items() {
         ]
     );
 }
+
+fn failed_at(phase: UpdateFailurePhase, release: Option<ReleaseSummary>) -> UpdateState {
+    UpdateState::Failed {
+        phase,
+        message: "it failed".to_owned(),
+        retry_at: None,
+        release,
+        user_initiated: true,
+    }
+}
+
+#[test]
+fn a_retry_follows_what_failed_a_download_staged_again_and_a_check_checked_again() {
+    let mut standing = UpdateStanding::default();
+    for phase in [
+        UpdateFailurePhase::Download,
+        UpdateFailurePhase::Verify,
+        UpdateFailurePhase::Extract,
+        UpdateFailurePhase::SmokeCheck,
+        UpdateFailurePhase::Stage,
+    ] {
+        standing.hear(snapshot(failed_at(phase, Some(release("0.6.0")))));
+        assert_eq!(standing.retry(), Some(Retry::Download), "{phase:?}");
+        assert_eq!(
+            standing.offers().first(),
+            Some(&UpdateOffer::RetryDownload),
+            "{phase:?}"
+        );
+    }
+    assert!(standing.ask_retry());
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::Stage]);
+    assert_eq!(standing.pending(), Some(Pending::Staging));
+    standing.hear_answer(UpdateAnswer::Refused {
+        ask: UpdateAsk::Stage,
+        message: "no".to_owned(),
+    });
+
+    standing.hear(snapshot(failed_at(UpdateFailurePhase::Check, None)));
+    assert_eq!(standing.retry(), Some(Retry::Check));
+    assert_eq!(standing.offers(), vec![UpdateOffer::RetryCheck]);
+    assert!(standing.ask_retry());
+    assert_eq!(standing.take_asks(false), vec![UpdateAsk::Check]);
+
+    // A download that failed with no release left to it, or for an install that never stages, is checked for again.
+    let mut standing = UpdateStanding::default();
+    standing.hear(snapshot(failed_at(UpdateFailurePhase::Download, None)));
+    assert_eq!(standing.retry(), Some(Retry::Check));
+    let mut never_stages = snapshot(failed_at(
+        UpdateFailurePhase::Download,
+        Some(release("0.6.0")),
+    ));
+    never_stages.eligibility = UpdateEligibility::NotWritable {
+        directory: PathBuf::from("/usr/bin"),
+    };
+    standing.hear(never_stages);
+    assert_eq!(standing.retry(), Some(Retry::Check));
+}
+
+#[test]
+fn what_may_be_done_is_offered_as_the_updater_stands_the_primary_first() {
+    let mut standing = UpdateStanding::default();
+    assert_eq!(standing.offers(), vec![UpdateOffer::Check]);
+    standing.hear(snapshot(ready("0.6.0")));
+    assert_eq!(
+        standing.offers(),
+        vec![
+            UpdateOffer::Apply,
+            UpdateOffer::Snooze,
+            UpdateOffer::Check,
+            UpdateOffer::CopyReleaseUrl
+        ]
+    );
+    standing.hear(snapshot(UpdateState::Available {
+        release: release("0.6.0"),
+        manual_only: None,
+    }));
+    assert_eq!(standing.offers()[0], UpdateOffer::Download);
+    standing.hear(snapshot(manual("0.6.0")));
+    assert_eq!(standing.offers()[0], UpdateOffer::CopyCommand);
+    let mut snoozed = snapshot(ready("0.6.0"));
+    snoozed.snoozed_version = Some("0.6.0".to_owned());
+    standing.hear(snoozed);
+    assert!(!standing.offers().contains(&UpdateOffer::Snooze));
+    standing.hear(snapshot(UpdateState::UpToDate {
+        checked_at: SessionTimestamp(1),
+    }));
+    assert_eq!(standing.offers(), vec![UpdateOffer::Check]);
+    standing.hear(snapshot(UpdateState::Checking));
+    assert_eq!(standing.offers(), vec![UpdateOffer::Close]);
+    let mut dev = snapshot(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    dev.eligibility = UpdateEligibility::DevBuild;
+    standing.hear(dev);
+    assert_eq!(standing.offers(), Vec::new());
+}
+
+#[test]
+fn how_the_updater_stands_is_said_in_words_and_a_tone() {
+    let mut standing = UpdateStanding::default();
+    let said = |standing: &UpdateStanding| {
+        let status = standing.status();
+        (status.words, status.tone)
+    };
+    assert_eq!(said(&standing), (NOT_CHECKED.to_owned(), None));
+    standing.hear(snapshot(ready("0.6.0")));
+    assert_eq!(
+        said(&standing),
+        ("v0.6.0 ready to install".to_owned(), Some(StatusRole::Info))
+    );
+    standing.hear(snapshot(failed_at(
+        UpdateFailurePhase::Download,
+        Some(release("0.6.0")),
+    )));
+    assert_eq!(
+        said(&standing),
+        (
+            "The last download failed".to_owned(),
+            Some(StatusRole::Error)
+        )
+    );
+    standing.hear(snapshot(failed_at(UpdateFailurePhase::Check, None)));
+    assert_eq!(
+        said(&standing),
+        ("The last check failed".to_owned(), Some(StatusRole::Error))
+    );
+    standing.hear(snapshot(UpdateState::UpToDate {
+        checked_at: SessionTimestamp(1),
+    }));
+    assert_eq!(
+        said(&standing),
+        ("Up to date".to_owned(), Some(StatusRole::Success))
+    );
+    let mut dev = snapshot(UpdateState::Idle {
+        last_checked_at: None,
+    });
+    dev.eligibility = UpdateEligibility::DevBuild;
+    standing.hear(dev);
+    assert_eq!(said(&standing).0, "Development build");
+    assert_eq!(standing.never_checks_words(), Some(DEV_BUILD));
+}
+
+#[test]
+fn only_a_release_newer_than_the_one_running_is_one_to_update_to() {
+    let mut standing = UpdateStanding::default();
+    standing.hear(snapshot(failed_at(UpdateFailurePhase::Check, None)));
+    assert_eq!(standing.newer_release(), None);
+    standing.hear(snapshot(UpdateState::Available {
+        release: release("0.5.3"),
+        manual_only: None,
+    }));
+    assert_eq!(standing.newer_release(), None, "the version running");
+    standing.hear(snapshot(ready("0.6.0")));
+    assert_eq!(
+        standing
+            .newer_release()
+            .map(|release| release.version.as_str()),
+        Some("0.6.0")
+    );
+}

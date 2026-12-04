@@ -115,4 +115,9 @@ fn a_rolled_back_apply_raises_its_notice_once_given_and_never_the_restart() {
     ));
     let showing = model.notices().showing().expect("the rollback is told");
     assert_eq!(showing.kind, NoticeKind::UpdateRolledBack);
+    assert_eq!(
+        showing.log.as_deref(),
+        Some(std::path::Path::new("update.log")),
+        "it points at the helper's log"
+    );
 }

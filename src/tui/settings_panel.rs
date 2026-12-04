@@ -179,7 +179,7 @@ pub(super) struct SoftwareUpdateRow {
 impl Default for SoftwareUpdateRow {
     fn default() -> Self {
         Self {
-            status: super::update::NOT_CHECKED.to_owned(),
+            status: super::update::not_checked(),
             details: String::new(),
         }
     }

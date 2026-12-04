@@ -18,7 +18,8 @@ use std::{
 };
 
 use shaman_client_model::update::{
-    Pending, UpdateHeard, UpdateIndicator, UpdateStanding, download_percent, track_words,
+    Pending, UpdateHeard, UpdateIndicator, UpdateOffer, UpdateStanding, download_percent,
+    track_words,
 };
 pub use shaman_client_model::update::{UpdateAnswer, UpdateAsk, UpdateHandoff};
 
@@ -34,15 +35,12 @@ use super::{
 /// it does not start the new build in its place.
 pub const UPDATED: &str = "Shaman was updated. Run `shaman` again.";
 
-/// What a build that never checks says of itself.
-pub(super) const DEV_BUILD: &str =
-    "This build is not an official release, so it never checks for updates.";
+pub(super) use shaman_client_model::update::{DEV_BUILD, NON_LASTING};
 
-/// What a build run from somewhere that does not last says of itself.
-pub(super) const NON_LASTING: &str = "Shaman runs from a temporary location, so it never checks for updates. Install it to update it.";
-
-/// What is said of an updater not yet heard from.
-pub(super) const NOT_CHECKED: &str = "not checked yet";
+/// What the Settings panel's value column, in lowercase as its values read, says of an updater not yet heard from.
+pub(super) fn not_checked() -> String {
+    shaman_client_model::update::NOT_CHECKED.to_lowercase()
+}
 
 /// How the TUI's run ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,75 +183,49 @@ impl UpdateAction {
     }
 }
 
-/// The actions `/update` offers as the updater stands, the primary first.
+/// The actions `/update` offers as the updater stands, the primary first: what the model offers, in the TUI's words.
 pub(super) fn actions(standing: &UpdateStanding) -> Vec<UpdateAction> {
-    let check = || UpdateAction::new("Check for updates", SemanticCommandId::UpdateCheck);
-    let copy_url = || {
-        UpdateAction::new(
-            "Copy GitHub release URL",
-            SemanticCommandId::UpdateCopyReleaseUrl,
-        )
-    };
-    let Some(snapshot) = standing.snapshot() else {
-        return vec![check()];
-    };
-    if !snapshot.eligibility.checks() {
-        return Vec::new();
-    }
-    let snooze = |version: &str| {
-        (!standing.is_snoozed()).then(|| {
-            UpdateAction::new(
+    let version = standing
+        .release()
+        .map(|release| release.version.clone())
+        .unwrap_or_default();
+    standing
+        .offers()
+        .into_iter()
+        .map(|offer| match offer {
+            UpdateOffer::Apply => {
+                UpdateAction::new("Update & restart…", SemanticCommandId::UpdateApplyConfirm)
+            }
+            UpdateOffer::Download => UpdateAction::new(
+                format!("Download & stage v{version}"),
+                SemanticCommandId::UpdateStage,
+            ),
+            UpdateOffer::CopyCommand => {
+                UpdateAction::new("Copy upgrade command", SemanticCommandId::UpdateCopyCommand)
+            }
+            UpdateOffer::RetryDownload => {
+                UpdateAction::new("Retry download", SemanticCommandId::UpdateStage)
+            }
+            UpdateOffer::RetryCheck => {
+                UpdateAction::new("Retry check now", SemanticCommandId::UpdateCheck)
+            }
+            UpdateOffer::Snooze => UpdateAction::new(
                 format!("Snooze v{version}"),
                 SemanticCommandId::UpdateSnooze,
-            )
-        })
-    };
-    let mut offered = Vec::new();
-    match &snapshot.state {
-        UpdateState::Ready { release, .. } => {
-            offered.push(UpdateAction::new(
-                "Update & restart…",
-                SemanticCommandId::UpdateApplyConfirm,
-            ));
-            offered.extend(snooze(&release.version));
-            offered.extend([check(), copy_url()]);
-        }
-        UpdateState::Available {
-            release,
-            manual_only,
-        } => {
-            match manual_only {
-                None => offered.push(UpdateAction::new(
-                    format!("Download & stage v{}", release.version),
-                    SemanticCommandId::UpdateStage,
-                )),
-                Some(guidance) if guidance.suggested_command.is_some() => offered.push(
-                    UpdateAction::new("Copy upgrade command", SemanticCommandId::UpdateCopyCommand),
-                ),
-                Some(_) => {}
+            ),
+            UpdateOffer::Check => {
+                UpdateAction::new("Check for updates", SemanticCommandId::UpdateCheck)
             }
-            offered.extend(snooze(&release.version));
-            offered.extend([check(), copy_url()]);
-        }
-        UpdateState::Failed { release, .. } => {
-            offered.push(UpdateAction::new(
-                "Retry check now",
-                SemanticCommandId::UpdateCheck,
-            ));
-            if release.is_some() {
-                offered.push(copy_url());
-            }
-        }
-        UpdateState::Idle { .. } | UpdateState::UpToDate { .. } => offered.push(check()),
-        UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying { .. } => {
-            offered.push(UpdateAction::new(
+            UpdateOffer::CopyReleaseUrl => UpdateAction::new(
+                "Copy GitHub release URL",
+                SemanticCommandId::UpdateCopyReleaseUrl,
+            ),
+            UpdateOffer::Close => UpdateAction::new(
                 "Close (continues in background)",
                 SemanticCommandId::UpdateClose,
-            ));
-        }
-        UpdateState::Applying { .. } => {}
-    }
-    offered
+            ),
+        })
+        .collect()
 }
 
 /// The footer indicator's words, and how loudly they read.
@@ -301,7 +273,7 @@ pub(super) fn indicator_words(
 /// its value column.
 pub(super) fn settings_status(standing: &UpdateStanding) -> String {
     let Some(snapshot) = standing.snapshot() else {
-        return NOT_CHECKED.to_owned();
+        return not_checked();
     };
     match &snapshot.eligibility {
         UpdateEligibility::DevBuild => return "development build".to_owned(),

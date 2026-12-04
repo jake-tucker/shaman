@@ -172,6 +172,8 @@ pub struct ModelNotice {
     pub identity: NoticeIdentity,
     pub severity: NoticeSeverity,
     pub text: String,
+    /// The log the Notice points its reader at, where it points at one.
+    pub log: Option<std::path::PathBuf>,
 }
 
 /// The Notices the model holds for a Client to show, newest last.
@@ -241,13 +243,18 @@ impl ModelNotices {
     }
 
     /// Records that an update was rolled back, the Server having given this
-    /// Client its Notice, `text` saying so.
-    pub(crate) fn receive_update_rolled_back(&mut self, notice: uuid::Uuid, text: &str) {
+    /// Client its Notice, `text` saying so and pointing at its log.
+    pub(crate) fn receive_update_rolled_back(
+        &mut self,
+        notice: &shaman_protocol::update::RollbackNotice,
+        text: &str,
+    ) {
         self.raise(ModelNotice {
             kind: NoticeKind::UpdateRolledBack,
-            identity: NoticeIdentity::UpdateRolledBack(notice),
+            identity: NoticeIdentity::UpdateRolledBack(notice.id),
             severity: NoticeSeverity::Error,
             text: format!("{text}."),
+            log: Some(notice.log_path.clone()),
         });
     }
 
@@ -259,6 +266,7 @@ impl ModelNotices {
             identity: NoticeIdentity::ServerRestarted(instance_id),
             severity: NoticeSeverity::Warning,
             text: SERVER_RESTARTED.to_owned(),
+            log: None,
         });
     }
 
@@ -276,6 +284,7 @@ impl ModelNotices {
                     identity: NoticeIdentity::StartupDiagnostics(summary.clone()),
                     severity,
                     text: summary,
+                    log: None,
                 });
             }
             None => self.withdraw_kind(&NoticeKind::SettingsDiagnostics),
@@ -288,6 +297,7 @@ impl ModelNotices {
                     identity: NoticeIdentity::DocumentDiffers(keys),
                     severity: NoticeSeverity::Warning,
                     text: summary,
+                    log: None,
                 });
             }
             None => self.withdraw_kind(&NoticeKind::DocumentDiffers),
@@ -304,6 +314,7 @@ impl ModelNotices {
                 "{} runs a newer Shaman; some things may not show.",
                 shaman_text::shown_text::shown(remote, 40)
             ),
+            log: None,
         });
     }
 
@@ -320,6 +331,7 @@ impl ModelNotices {
             identity: NoticeIdentity::AttachmentsDemoted(self.demotions),
             severity: NoticeSeverity::Warning,
             text: format!("{}.", demoted_left_behind_summary(&refs)),
+            log: None,
         });
     }
 
@@ -332,6 +344,7 @@ impl ModelNotices {
             identity: NoticeIdentity::RemoteEnded(self.remote_endings),
             severity: NoticeSeverity::Warning,
             text: reason.notice_text(remote),
+            log: None,
         });
     }
 

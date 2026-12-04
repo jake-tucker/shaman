@@ -451,6 +451,9 @@ pub struct ServerTimings {
     /// the updater checks; injectable so a test stands a release server in
     /// for GitHub's, poses its install, and checks at millisecond scale.
     pub updates: crate::updater::UpdaterAccess,
+    /// The build the Server says it is, where a test stands it in for another build, as one an update moves to; the
+    /// build of its own executable where none is given.
+    pub build_identity: Option<String>,
 }
 
 impl Default for ServerTimings {
@@ -534,6 +537,7 @@ impl Default for ServerTimings {
             clock: ServerClock::default(),
             acp_registry: crate::provider::AcpRegistryAccess::default(),
             updates: crate::updater::UpdaterAccess::default(),
+            build_identity: None,
         }
     }
 }
@@ -1910,7 +1914,10 @@ async fn start(
             instance_id: Uuid::new_v4(),
             pid: std::process::id(),
             protocol_version: PROTOCOL_VERSION,
-            build_identity: build_identity::for_current_executable()?,
+            build_identity: match &timings.build_identity {
+                Some(build) => build.clone(),
+                None => build_identity::for_current_executable()?,
+            },
         },
     );
     let identity = crate::serving::IdentityKey::kept_in(
