@@ -11,6 +11,7 @@ use shaman_protocol::{
 use super::ClientModel;
 use crate::{
     events::SubagentTreeEvent,
+    model_picker::posture_plain_words,
     pairings::Named,
     status::WorkStanding,
     subagent_picker::{
@@ -133,6 +134,22 @@ impl ClientModel {
         Some(SessionReference::new(open.origin.clone(), parent_id))
     }
 
+    /// The name the open Session's Server knows the Peer that owns it by,
+    /// where it is a peer-owned Subagent opened apart from its parent's tree:
+    /// what the reader is told of whose it is, there being no parent this
+    /// Client reaches to return to.
+    pub fn subagent_from_peer(&self) -> Option<&str> {
+        if self.open_subagent_parent().is_some() {
+            return None;
+        }
+        self.open
+            .snapshot()?
+            .session
+            .remote_parent
+            .as_ref()
+            .map(|remote_parent| remote_parent.peer_name.as_str())
+    }
+
     /// Whether the open Session is a Subagent's Session.
     pub fn is_subagent_session(&self) -> bool {
         self.open
@@ -179,7 +196,7 @@ impl ClientModel {
         if !snapshot.session.is_subagent() {
             return None;
         }
-        let parent = self.open_subagent_parent()?;
+        let parent = self.open_subagent_parent();
         let entry = self
             .subagent_tree
             .tree_for(open)
@@ -275,6 +292,12 @@ impl ClientModel {
             can_stop,
             stop_disabled,
             parent,
+            queued: snapshot.queued_delegations,
+            posture: snapshot
+                .session
+                .approval_posture
+                .as_ref()
+                .map(|posture| posture_plain_words(&posture.value)),
         })
     }
 
@@ -966,7 +989,7 @@ mod tests {
         assert!(model.is_subagent_session());
         assert_eq!(model.open_subagent_parent(), Some(parent.clone()));
         let bar = model.subagent_bar().expect("a Subagent's bar stands");
-        assert_eq!(bar.parent, parent);
+        assert_eq!(bar.parent, Some(parent.clone()));
         assert!(bar.can_stop, "a paired, working brokered Subagent stops");
         assert_eq!(
             model
@@ -1046,6 +1069,70 @@ mod tests {
         );
         assert!(model.is_subagent_session());
         assert_eq!(model.open_subagent_parent(), None);
+    }
+
+    #[test]
+    fn a_peer_owned_subagent_opened_directly_stands_in_its_bar_with_no_way_back_and_says_whose() {
+        let mut model = ClientModel::new(Workspace::directory(PathBuf::from(".")));
+        let (p, r) = (SessionId::new(), SessionId::new());
+        open_attached(
+            &mut model,
+            SessionReference::new(Outlook::Local, r),
+            remote_subagent_snapshot(r, p),
+        );
+
+        let bar = model
+            .subagent_bar()
+            .expect("a peer-owned Subagent's bar stands in the composer's place");
+        assert_eq!(bar.parent, None, "no Back: no parent this Client reaches");
+        assert!(
+            bar.can_stop,
+            "working, it stops: a Peer's Subagent is brokered, whatever its Provider"
+        );
+        assert_eq!(model.subagent_from_peer(), Some("laptop"));
+
+        // Opened inside its parent's tree, it is the tree's, and says no peer.
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            remote_subagent_snapshot(r, p),
+        );
+        assert_eq!(model.subagent_from_peer(), None);
+        assert_eq!(
+            model.subagent_bar().and_then(|bar| bar.parent),
+            Some(SessionReference::new(Outlook::Local, p))
+        );
+    }
+
+    #[test]
+    fn a_subagents_bar_counts_the_delegations_queued_behind_its_work_and_reads_its_inherited_posture()
+     {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        let posture = shaman_protocol::ApprovalPosture::Claude {
+            permission_mode: shaman_protocol::ClaudePermissionMode::AcceptEdits,
+        };
+        let mut snapshot = remote_subagent_snapshot(r, p);
+        snapshot.session.approval_posture = Some(shaman_protocol::SessionApprovalPosture {
+            value: posture.clone(),
+            pinned: false,
+            application: shaman_protocol::ApprovalPostureApplication::Applied,
+        });
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            snapshot.clone(),
+        );
+        let bar = model.subagent_bar().expect("a Subagent's bar stands");
+        assert_eq!(bar.queued, 0);
+        assert_eq!(
+            bar.posture,
+            Some(crate::model_picker::posture_plain_words(&posture))
+        );
+
+        snapshot.queued_delegations = 2;
+        open_attached(&mut model, SessionReference::new(studio(), r), snapshot);
+        assert_eq!(model.subagent_bar().map(|bar| bar.queued), Some(2));
     }
 
     #[test]

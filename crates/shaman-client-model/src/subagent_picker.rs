@@ -309,8 +309,15 @@ pub struct SubagentBarReading {
     /// Remote is Unreachable.
     pub stop_disabled: bool,
     /// The Session that spawned this Subagent, which `"Back"` and `Esc` return
-    /// to.
-    pub parent: SessionReference,
+    /// to; none for a peer-owned Subagent opened apart from its parent's
+    /// tree, whose spawner this Client does not reach, where neither stands.
+    pub parent: Option<SessionReference>,
+    /// How many Delegations wait queued for the Subagent's current work to
+    /// end, said beside its standing while any do.
+    pub queued: usize,
+    /// The Approval Posture it inherited, in plain words, where it has one:
+    /// read, never chosen, since a Subagent's posture is its parent's.
+    pub posture: Option<String>,
 }
 
 impl SubagentBarReading {

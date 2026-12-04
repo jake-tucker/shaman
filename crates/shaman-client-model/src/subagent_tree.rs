@@ -1003,7 +1003,8 @@ impl SubagentTreeFollow {
     ///
     /// - One whose Remote does not answer, or that lives on a Server this
     ///   Client holds no Pairing with, may not.
-    /// - A brokered Subagent may always be stopped, on whichever Server.
+    /// - A brokered Subagent may always be stopped, on whichever Server: a
+    ///   peer-owned one, which a Peer spawned through the Broker, among them.
     /// - A native Subagent may be stopped where `stops_alone` says its
     ///   Provider, on the Origin named, stops one Subagent on its own.
     pub fn can_stop_entry(
@@ -1024,6 +1025,11 @@ impl SubagentTreeFollow {
             }
         }
         if self.known_brokered.contains(target) {
+            return true;
+        }
+        if open_reference == Some(target)
+            && open_snapshot.is_some_and(|snapshot| snapshot.session.remote_parent.is_some())
+        {
             return true;
         }
         if let (Some(open_ref), Some(snapshot)) = (open_reference, open_snapshot)
