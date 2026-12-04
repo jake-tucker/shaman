@@ -450,7 +450,17 @@ impl SessionStoreState {
                 settled_at: None,
             });
         }
-        let turn = Turn::unprompted(None);
+        // Carry the Agent that ran the Subagent's latest Turn so the Session's
+        // Model, Context Fill, and recorded Context Breakdown stand across the
+        // resume; a later TurnAgentChanged / SubagentAgentChanged still clears
+        // them if the Turn actually runs under a different Model.
+        let turn = Turn::unprompted(
+            record
+                .snapshot
+                .turns
+                .last()
+                .and_then(|turn| turn.agent.clone()),
+        );
         let turn_id = turn.id;
         changes.push(SessionChange::TurnAdded { turn });
         if let Some(delegation) = delegation {
@@ -827,6 +837,73 @@ mod tests {
                 "the top-level Session's connection never names {says}"
             );
         }
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resuming_a_subagent_preserves_context_fill_and_breakdown() {
+        use crate::protocol::{
+            AgentId, AgentIdentity, ContextBreakdown, ContextFill, ContextPart, ContextSource,
+            Turn, TurnStatus,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let parent = owning(workspace, None, "claude");
+        let mut child = owning(workspace, Some(id(&parent)), "claude");
+        let child_id = id(&child);
+        let agent = AgentIdentity {
+            agent: AgentId::new("claude"),
+            selection: child.snapshot.session.agent_selection.clone().unwrap(),
+        };
+        let fill = ContextFill {
+            occupied_tokens: 250_000,
+            capacity_tokens: Some(1_000_000),
+        };
+        let mut previous = Turn::unprompted(Some(agent.clone()));
+        let previous_turn_id = previous.id;
+        previous.status = TurnStatus::Completed;
+        child.snapshot.turns.push(previous);
+        child.snapshot.session.context_fill = Some(fill);
+        child.summary.session.context_fill = Some(fill);
+
+        let (store, writer) = restored(workspace, vec![parent, child]).await;
+        let breakdown = ContextBreakdown {
+            fill,
+            parts: vec![ContextPart {
+                source: ContextSource::Messages,
+                tokens: 250_000,
+                items: Vec::new(),
+            }],
+            reserved_tokens: None,
+            recorded: false,
+        };
+        store.record_context_breakdown(child_id, Some(previous_turn_id), breakdown.clone());
+
+        let resumed_turn_id = store.begin_subagent_turn(child_id, None).unwrap();
+
+        let snapshot = store.snapshot(child_id).unwrap();
+        let resumed_turn = snapshot
+            .turns
+            .iter()
+            .find(|turn| turn.id == resumed_turn_id)
+            .expect("resumed Turn is recorded");
+        assert_eq!(
+            resumed_turn.agent.as_ref(),
+            Some(&agent),
+            "resumed Turn carries the Subagent's previous Agent"
+        );
+        assert_eq!(
+            snapshot.session.context_fill,
+            Some(fill),
+            "resuming a Subagent on the same Model keeps its Context Fill"
+        );
+        assert_eq!(
+            store.recorded_context_breakdown(child_id).await.unwrap(),
+            Some(breakdown),
+            "resuming a Subagent on the same Model keeps its recorded Context Breakdown"
+        );
+
         writer.shutdown().await.unwrap();
     }
 }
