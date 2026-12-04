@@ -49,6 +49,12 @@ fn key_of(entry: &SubagentTreeEntry) -> EntryKey<'_> {
     (entry.origin.as_deref(), entry.session_id)
 }
 
+/// The key of the Session that spawned an entry: on the Server its
+/// `parent_origin` names, the tree's own where it names none.
+fn parent_key_of(entry: &SubagentTreeEntry) -> EntryKey<'_> {
+    (entry.parent_origin.as_deref(), entry.parent_session_id)
+}
+
 impl TreeEntry<'_> {
     /// How deep beneath the top-level Session this entry stands (0 for direct
     /// children of the top-level Session).
@@ -186,24 +192,19 @@ impl SubagentTreeReading {
     /// Whether `reference` names a Session whose tree this is: the top-level
     /// Session, or a Subagent beneath it.
     pub fn contains(&self, reference: &SessionReference) -> bool {
-        let Some((origin, mut at)) = self.local_key(reference) else {
+        let Some(mut at) = self.local_key(reference) else {
             return false;
         };
         // A Subagent cannot be its own ancestor, so a walk longer than the tree
         // is one round a cycle, and ends there.
         for _ in 0..=self.tree.subagents.len() {
-            if origin.is_none() && at == self.tree.top_level.session_id {
+            if self.is_top_level(at) {
                 return true;
             }
-            let Some(entry) = self
-                .tree
-                .subagents
-                .iter()
-                .find(|entry| entry.origin.as_deref() == origin && entry.session_id == at)
-            else {
+            let Some(entry) = self.entry_at(at) else {
                 return false;
             };
-            at = entry.parent_session_id;
+            at = parent_key_of(entry);
         }
         false
     }
@@ -212,32 +213,54 @@ impl SubagentTreeReading {
         SessionReference::new(self.origin.clone(), self.tree.top_level.session_id)
     }
 
-    /// Resolves `reference` into its tree-local `(Option<&str>, SessionId)`
-    /// key, if `reference` can live in this tree.
-    fn local_key<'a>(&'a self, reference: &'a SessionReference) -> Option<EntryKey<'a>> {
-        let origin = if reference.origin == self.origin {
-            None
-        } else if self.origin == Outlook::Local {
-            Some(reference.origin.remote_name()?)
-        } else {
+    /// Resolves `reference` into the key the tree knows it by, if
+    /// `reference` can live in this tree.
+    fn local_key(&self, reference: &SessionReference) -> Option<EntryKey<'_>> {
+        if reference.origin == self.origin {
+            return Some((None, reference.session_id));
+        }
+        Some((
+            Some(self.tree_name_of(&reference.origin)?),
+            reference.session_id,
+        ))
+    }
+
+    /// The name the tree's Server gives the Server this Client reaches as
+    /// `origin`, where any entry of the tree lives there.
+    fn tree_name_of(&self, origin: &Outlook) -> Option<&str> {
+        let remote = origin.remote_name()?;
+        if self.origin != Outlook::Local {
             return None;
-        };
-        Some((origin, reference.session_id))
+        }
+        self.tree
+            .subagents
+            .iter()
+            .find_map(|entry| entry.origin.as_deref().filter(|name| *name == remote))
+    }
+
+    /// Whether `key` names the top-level Session.
+    fn is_top_level(&self, (origin, session_id): EntryKey<'_>) -> bool {
+        origin.is_none() && session_id == self.tree.top_level.session_id
+    }
+
+    /// The Subagent entry the tree knows by `key`.
+    fn entry_at(&self, (origin, session_id): EntryKey<'_>) -> Option<&SubagentTreeEntry> {
+        self.tree
+            .subagents
+            .iter()
+            .find(|entry| entry.origin.as_deref() == origin && entry.session_id == session_id)
     }
 
     /// The Subagent entry matching `reference`, where this tree holds one.
     pub fn subagent_entry(&self, reference: &SessionReference) -> Option<&SubagentTreeEntry> {
-        let (origin, id) = self.local_key(reference)?;
-        self.tree
-            .subagents
-            .iter()
-            .find(|entry| entry.origin.as_deref() == origin && entry.session_id == id)
+        self.entry_at(self.local_key(reference)?)
     }
 
-    /// The direct parent Session of a Subagent `reference` in this tree.
+    /// The direct parent Session of a Subagent `reference` in this tree, on
+    /// whichever Server it lives.
     pub fn parent_reference_of(&self, reference: &SessionReference) -> Option<SessionReference> {
-        let entry = self.subagent_entry(reference)?;
-        self.reference_to(entry.origin.as_deref(), entry.parent_session_id)
+        let (origin, session_id) = parent_key_of(self.subagent_entry(reference)?);
+        self.reference_to(origin, session_id)
     }
 
     /// The trail of ancestor Sessions above a Subagent `open`, ordered from the
@@ -247,29 +270,23 @@ impl SubagentTreeReading {
         let Some(entry) = self.subagent_entry(open) else {
             return Vec::new();
         };
-        let origin = entry.origin.as_deref();
         let mut chain = Vec::new();
-        let mut at = entry.parent_session_id;
+        let mut at = parent_key_of(entry);
         let mut seen = HashSet::new();
-        seen.insert(entry.session_id);
+        seen.insert(key_of(entry));
         for _ in 0..=self.tree.subagents.len() {
             if !seen.insert(at) {
                 break;
             }
-            if origin.is_none() && at == self.tree.top_level.session_id {
+            if self.is_top_level(at) {
                 chain.push(TrailCrumb {
                     reference: self.top_level_reference(),
                     title: self.tree.top_level.title.clone(),
                 });
                 break;
             }
-            if let Some(parent_entry) = self
-                .tree
-                .subagents
-                .iter()
-                .find(|e| e.origin.as_deref() == origin && e.session_id == at)
-            {
-                if let Some(reference) = self.reference_to(origin, parent_entry.session_id) {
+            if let Some(parent_entry) = self.entry_at(at) {
+                if let Some(reference) = self.reference_to(at.0, parent_entry.session_id) {
                     let title = if !parent_entry.title.trim().is_empty() {
                         parent_entry.title.clone()
                     } else if !parent_entry.name.trim().is_empty() {
@@ -279,7 +296,7 @@ impl SubagentTreeReading {
                     };
                     chain.push(TrailCrumb { reference, title });
                 }
-                at = parent_entry.parent_session_id;
+                at = parent_key_of(parent_entry);
             } else {
                 break;
             }
@@ -298,22 +315,17 @@ impl SubagentTreeReading {
         if let Some(provider) = known_providers.get(session) {
             return Some(provider.clone());
         }
-        let (origin, mut at) = self.local_key(session)?;
+        let mut at = self.local_key(session)?;
         for _ in 0..=self.tree.subagents.len() {
-            if let Some(reference) = self.reference_to(origin, at)
+            if let Some(reference) = self.reference_to(at.0, at.1)
                 && let Some(provider) = known_providers.get(&reference)
             {
                 return Some(provider.clone());
             }
-            if origin.is_none() && at == self.tree.top_level.session_id {
+            if self.is_top_level(at) {
                 return self.tree.top_level.provider.clone();
             }
-            at = self
-                .tree
-                .subagents
-                .iter()
-                .find(|e| e.origin.as_deref() == origin && e.session_id == at)?
-                .parent_session_id;
+            at = parent_key_of(self.entry_at(at)?);
         }
         None
     }
@@ -326,10 +338,12 @@ impl SubagentTreeReading {
     pub fn rename_origins(&mut self, renames: &RemoteRenames) {
         renames.apply_origin(&mut self.origin);
         for entry in &mut self.tree.subagents {
-            if let Some(old_name) = entry.origin.as_deref()
-                && let Some(new_name) = renames.renamed_name(old_name)
-            {
-                entry.origin = Some(new_name.to_owned());
+            for origin in [&mut entry.origin, &mut entry.parent_origin] {
+                if let Some(old_name) = origin.as_deref()
+                    && let Some(new_name) = renames.renamed_name(old_name)
+                {
+                    *origin = Some(new_name.to_owned());
+                }
             }
         }
     }
@@ -351,13 +365,7 @@ impl SubagentTreeReading {
             .tree
             .subagents
             .iter()
-            .map(|entry| {
-                let origin = entry.origin.as_deref();
-                (
-                    (origin, entry.session_id),
-                    (origin, entry.parent_session_id),
-                )
-            })
+            .map(|entry| (key_of(entry), parent_key_of(entry)))
             .collect::<HashMap<_, _>>();
         let mut live = HashSet::new();
         for entry in &self.tree.subagents {
@@ -367,7 +375,7 @@ impl SubagentTreeReading {
             }
             // A Session already marked had the Sessions above it marked with
             // it, which also ends a walk that runs round a cycle.
-            let mut session = (entry.origin.as_deref(), entry.session_id);
+            let mut session = key_of(entry);
             while live.insert(session) {
                 let Some(parent) = parents.get(&session) else {
                     break;
@@ -389,7 +397,7 @@ impl SubagentTreeReading {
         let mut children: HashMap<EntryKey<'_>, Vec<&SubagentTreeEntry>> = HashMap::new();
         for entry in &self.tree.subagents {
             children
-                .entry((entry.origin.as_deref(), entry.parent_session_id))
+                .entry(parent_key_of(entry))
                 .or_default()
                 .push(entry);
         }
@@ -444,30 +452,14 @@ impl SubagentTreeReading {
         &'a self,
         open: &SessionReference,
     ) -> Vec<WorkingTreeItem<'a>> {
-        let root_origin: Option<&'a str> = if open.origin == self.origin {
-            None
-        } else if self.origin == Outlook::Local {
-            let Some(remote) = open.origin.remote_name() else {
-                return Vec::new();
-            };
-            // Borrow the matching origin string from `self.tree` so the
-            // returned items borrow from `self` alone, not `open`.
-            self.tree
-                .subagents
-                .iter()
-                .find_map(|e| e.origin.as_deref().filter(|o| *o == remote))
-        } else {
+        let Some(root_key) = self.local_key(open) else {
             return Vec::new();
         };
-        if open.origin != self.origin && root_origin.is_none() {
-            return Vec::new();
-        }
-        let root_key: EntryKey<'a> = (root_origin, open.session_id);
         let live = self.live_branches();
         let mut children: HashMap<EntryKey<'_>, Vec<&SubagentTreeEntry>> = HashMap::new();
         for entry in &self.tree.subagents {
             children
-                .entry((entry.origin.as_deref(), entry.parent_session_id))
+                .entry(parent_key_of(entry))
                 .or_default()
                 .push(entry);
         }
@@ -491,7 +483,7 @@ impl SubagentTreeReading {
                 return;
             };
             for &entry in list {
-                let key = (entry.origin.as_deref(), entry.session_id);
+                let key = key_of(entry);
                 if !live.contains(&key) || !visited.insert(key) {
                     continue;
                 }
@@ -1051,6 +1043,112 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// `entry` as one living on the Remote the tree's Server calls `origin`,
+    /// spawned by a Session there where `parent_origin` names it too.
+    fn on_remote(
+        mut entry: SubagentTreeEntry,
+        origin: &str,
+        parent_origin: Option<&str>,
+    ) -> SubagentTreeEntry {
+        entry.origin = Some(origin.to_owned());
+        entry.origin_fingerprint = Some(format!("{origin}-fp"));
+        entry.parent_origin = parent_origin.map(str::to_owned);
+        entry.brokered = true;
+        entry
+    }
+
+    /// A Local tree: `P` heading it, a remote brokered Subagent `R` on
+    /// `studio` beneath `P`, a Subagent `C` that `R` spawned on `studio`,
+    /// and a local Subagent `L` beneath `P`.
+    struct CrossServer {
+        reading: SubagentTreeReading,
+        p: SessionId,
+        r: SessionId,
+        c: SessionId,
+        l: SessionId,
+    }
+
+    fn cross_server() -> CrossServer {
+        let (p, r, c, l) = (
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+        );
+        let reading = SubagentTreeReading::new(
+            Outlook::Local,
+            SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: top(p, "Plan"),
+                subagents: vec![
+                    subagent(l, p, 0, "Explore", "Local work", ActivityStatus::Completed),
+                    on_remote(
+                        subagent(r, p, 1, "Build", "Remote work", ActivityStatus::Active),
+                        "studio",
+                        None,
+                    ),
+                    on_remote(
+                        subagent(c, r, 0, "Test", "Remote child", ActivityStatus::Active),
+                        "studio",
+                        Some("studio"),
+                    ),
+                ],
+            },
+        );
+        CrossServer {
+            reading,
+            p,
+            r,
+            c,
+            l,
+        }
+    }
+
+    #[test]
+    fn an_entry_hangs_beneath_its_spawner_on_the_server_its_parent_origin_names() {
+        let CrossServer {
+            reading,
+            p,
+            r,
+            c,
+            l,
+        } = cross_server();
+        let local = |id| SessionReference::new(Outlook::Local, id);
+        let studio = |id| SessionReference::new(Outlook::Remote("studio".to_owned()), id);
+
+        let order = reading
+            .depth_first()
+            .iter()
+            .map(|entry| (entry.node.session_id, entry.depth()))
+            .collect::<Vec<_>>();
+        assert_eq!(order, vec![(r, 0), (c, 1), (l, 0)]);
+
+        assert!(reading.contains(&studio(c)));
+        assert!(reading.contains(&studio(r)));
+        assert_eq!(reading.parent_reference_of(&studio(r)), Some(local(p)));
+        assert_eq!(reading.parent_reference_of(&studio(c)), Some(studio(r)));
+        assert_eq!(
+            reading.trail_for(&studio(c)),
+            vec![
+                TrailCrumb {
+                    reference: local(p),
+                    title: "Plan".to_owned(),
+                },
+                TrailCrumb {
+                    reference: studio(r),
+                    title: "Remote work".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(reading.working_count(), 2);
+        let working = reading
+            .working_subtree_beneath(&local(p))
+            .iter()
+            .map(|item| (item.reference.clone(), item.depth()))
+            .collect::<Vec<_>>();
+        assert_eq!(working, vec![(studio(r), 0), (studio(c), 1)]);
     }
 
     #[test]
