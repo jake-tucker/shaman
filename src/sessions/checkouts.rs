@@ -365,7 +365,7 @@ impl SessionStore {
                 persist_checkout_association(&self.storage, record, checkout)?;
             }
             record.summary.checkout_state = observed.then(|| reading.clone());
-            if recovery_changed && record.summary.session.parent.is_none() {
+            if recovery_changed && !record.summary.session.is_subagent() {
                 invalidated.push(record.summary.session.id);
             }
         }
@@ -405,7 +405,7 @@ impl SessionStore {
             checkout.reclaim = recovery.association.reclaim.clone();
             persist_checkout_association(&self.storage, record, checkout)?;
             record.summary.checkout_state = observed.then(|| recovery.clone());
-            if record.summary.session.parent.is_none() {
+            if !record.summary.session.is_subagent() {
                 invalidated.push(record.summary.session.id);
             }
         }

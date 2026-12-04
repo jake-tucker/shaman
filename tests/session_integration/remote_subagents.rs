@@ -30,6 +30,7 @@ use crate::support::provider::{ControlledProvider, ControlledProviderSession};
 mod access;
 mod delegations;
 mod events;
+mod metering;
 mod nesting;
 mod pairing_ends;
 mod posture;

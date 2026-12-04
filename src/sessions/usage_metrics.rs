@@ -351,7 +351,19 @@ struct CopiedSession {
     parent: Option<SessionId>,
     workspace: WorkspaceId,
     is_brokered_subagent: bool,
+    /// Whether it is a remote brokered Subagent a Peer owns here: metered
+    /// here alone, as a Subagent, but no top-level Session of this Server's
+    /// own (ADR-0095).
+    peer_owned: bool,
     turns: Vec<Turn>,
+}
+
+impl CopiedSession {
+    /// Whether it is a Subagent's Session: one a Session here spawned, or
+    /// one a Peer spawned here.
+    fn is_subagent(&self) -> bool {
+        self.parent.is_some() || self.peer_owned
+    }
 }
 
 impl SessionStoreState {
@@ -367,6 +379,7 @@ impl SessionStoreState {
                     parent: record.snapshot.session.parent,
                     workspace: record.snapshot.session.workspace.id.clone(),
                     is_brokered_subagent: record.is_brokered_subagent(),
+                    peer_owned: record.snapshot.session.remote_parent.is_some(),
                     turns: record.snapshot.turns.clone(),
                 };
                 (*session_id, copied)
@@ -469,7 +482,7 @@ impl MeteredForest {
                 MeteredTurn {
                     session_id,
                     turn_id: turn.id,
-                    is_subagent: session.parent.is_some(),
+                    is_subagent: session.is_subagent(),
                     owner,
                     placed_at: placed_at(turn),
                     filing,
@@ -1036,6 +1049,14 @@ fn fold(
         .collect::<Vec<_>>();
     keys.sort_by(|left, right| key_order(left).cmp(&key_order(right)));
     keys.dedup();
+    // A tree a Peer heads here is metered here, but is no top Session of
+    // this Server's: its top-level Session is the Peer's (ADR-0095).
+    owned.retain(|owner, _| {
+        forest
+            .sessions
+            .get(owner)
+            .is_none_or(|session| !session.peer_owned)
+    });
     let top = top_owners(&owned, query.top_sessions);
     named.extend(keys.iter().cloned());
     let mut named = named.into_iter().collect::<Vec<_>>();

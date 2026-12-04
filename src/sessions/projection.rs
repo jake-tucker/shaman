@@ -520,10 +520,11 @@ impl SessionStoreState {
                 };
             };
             match record.snapshot.session.parent {
+                // A tree a Peer heads here joins no listing (ADR-0095).
                 None => {
                     return Ancestry {
                         sessions,
-                        listed: true,
+                        listed: record.snapshot.session.remote_parent.is_none(),
                     };
                 }
                 Some(parent) if self.sessions.contains_key(&parent) => sessions.push(parent),

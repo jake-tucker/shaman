@@ -281,7 +281,7 @@ impl SessionRole {
     /// whoever spawned it, a Sidekick's included; a Sidekick is a top-level
     /// Session of the Sidekick Workspace.
     fn of(session: &CopiedSession, sidekick_workspace: Option<&WorkspaceId>) -> Self {
-        if session.parent.is_some() {
+        if session.is_subagent() {
             if session.is_brokered_subagent {
                 Self::BrokeredSubagent
             } else {

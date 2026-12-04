@@ -1002,7 +1002,7 @@ impl SessionStore {
         record.summary.session = record.snapshot.session.clone();
         let summary = record.summary.clone();
         let _ = record.updates.send(update);
-        if summary.session.parent.is_none() {
+        if !summary.session.is_subagent() {
             state.publish_catalog_change(crate::protocol::SessionCatalogChange::Invalidated {
                 session_id: id,
             });
