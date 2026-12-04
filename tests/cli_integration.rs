@@ -1192,7 +1192,7 @@ async fn shaman_identity_store_chooses_where_a_launched_server_keeps_its_key() {
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        stderr.contains("the identity store is `system` or `file`, not \"keychain\""),
+        stderr.contains("the identity store is `hardware`, `system` or `file`, not \"keychain\""),
         "{stderr}"
     );
     assert!(
@@ -1213,7 +1213,7 @@ async fn shaman_identity_store_chooses_where_a_launched_server_keeps_its_key() {
     );
     let logs = servers.state_dir().join(channel).join("log");
     let chosen = "Server identity key is made and kept in an owner-only file in the data \
-                  directory: SHAMAN_IDENTITY_STORE=file keeps it there";
+                  directory, not hardware-backed: SHAMAN_IDENTITY_STORE=file keeps it there";
     timeout(PROGRESS_DEADLINE, async {
         loop {
             let logged = std::fs::read_dir(&logs)

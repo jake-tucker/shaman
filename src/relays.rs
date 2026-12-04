@@ -1114,6 +1114,7 @@ mod tests {
                     directory.path(),
                     crate::serving::IdentityKeeping {
                         store: store.clone(),
+                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: crate::serving::Selection::ReleaseBuild,
                         channel: "test".to_owned(),
                         store_timeout: Duration::from_secs(10),

@@ -89,8 +89,21 @@ use crate::{
 
 #[cfg(test)]
 mod client_command_routes;
+mod hardware;
 mod identity;
+mod identity_policy;
 mod identity_store;
+// Windows and Linux read a TPM's raw coordinates and scalars; macOS's
+// Secure Enclave answers with DER already.
+#[cfg(any(windows, target_os = "linux", test))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "each TPM backend reads its keys and signatures through it"
+    )
+)]
+mod p256_der;
 mod pair_back;
 mod short_invite;
 
@@ -98,6 +111,9 @@ use pair_back::{OFFER_PATH, PairBack, StoredHeldOffer, take_offer_word};
 use short_invite::{Attempt, Dead, Opening, Parties, RefusedAtOnce, ShortCodes};
 
 use crate::shown_text::{fingerprint_prefixes, folded, short_fingerprint, shown};
+#[cfg(test)]
+pub(crate) use hardware::{FakeHardwareKeyStore, FakeKind, NoHardwareKeyStore};
+pub(crate) use hardware::{HardwareSigning, IDENTITY_SIGN_TIMEOUT, platform_hardware_key_store};
 pub(crate) use identity::{
     IDENTITY_STORE_TIMEOUT, IdentityKeeping, IdentityKey, IdentityKeyUnavailable,
 };
@@ -4383,6 +4399,7 @@ mod tests {
                     data.path(),
                     IdentityKeeping {
                         store: store.clone(),
+                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: Selection::ReleaseBuild,
                         channel: "test".to_owned(),
                         store_timeout: tokio::time::Duration::from_secs(10),
@@ -4542,6 +4559,7 @@ mod tests {
                     redeeming_data.path(),
                     IdentityKeeping {
                         store: store.clone(),
+                        hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
                         selection: Selection::ReleaseBuild,
                         channel: "test".to_owned(),
                         store_timeout: tokio::time::Duration::from_secs(10),

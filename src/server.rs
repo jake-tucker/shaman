@@ -349,10 +349,14 @@ pub struct ServerTimings {
     /// Which proxy, if any, each direct way of a Remote is dialled through:
     /// those the environment names, unless a test gives its own.
     pub direct_proxies: DirectProxies,
-    /// How long each call to the platform credential store the Server's
-    /// identity key is kept in may take before the store counts as
-    /// unavailable.
+    /// How long each call to the platform credential store, or to the
+    /// hardware, the Server's identity key is kept in may take before it
+    /// counts as unavailable.
     pub identity_store_timeout: Duration,
+    /// How long a signature by a hardware-backed identity key may take,
+    /// waiting its turn included, before it is given up on: well inside
+    /// `serving_handshake_timeout`, as a TLS handshake waits on it.
+    pub identity_sign_timeout: Duration,
     /// How long a Relay may take to answer each thing this Server asks of it
     /// — connecting and proving its key, beginning a login, forgetting its
     /// Login — before the Server stops waiting.
@@ -491,6 +495,7 @@ impl Default for ServerTimings {
             pairing_protocol: PairingProtocol::CURRENT,
             direct_proxies: DirectProxies::from_environment(),
             identity_store_timeout: crate::serving::IDENTITY_STORE_TIMEOUT,
+            identity_sign_timeout: crate::serving::IDENTITY_SIGN_TIMEOUT,
             relay_answer_timeout: Duration::from_secs(10),
             relay_retry_initial: Duration::from_secs(1),
             relay_retry_max: Duration::from_secs(60),
@@ -1840,6 +1845,12 @@ async fn start(
         config.data_dir(),
         crate::serving::IdentityKeeping {
             store: crate::serving::platform_identity_store(),
+            hardware: crate::serving::platform_hardware_key_store(
+                crate::serving::HardwareSigning {
+                    sign_timeout: timings.identity_sign_timeout,
+                    ..crate::serving::HardwareSigning::default()
+                },
+            ),
             selection: crate::serving::Selection::for_this_build(config.identity_store()),
             channel: config.channel().to_owned(),
             store_timeout: timings.identity_store_timeout,

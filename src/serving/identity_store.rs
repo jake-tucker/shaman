@@ -155,30 +155,110 @@ impl IdentityStore for NoIdentityStore {
     }
 }
 
-/// The most calls a [`BoundedStore`] has under way at once, given up on or
+/// The most calls a [`BoundedCalls`] has under way at once, given up on or
 /// not: enough that a call the store never answers leaves later ones free
 /// to be answered, and few enough that a store answering nothing holds no
 /// more threads than this.
-const CALLS_AT_ONCE: usize = 4;
+pub(crate) const CALLS_AT_ONCE: usize = 4;
 
-/// An identity store each call to which is given up on once it has taken
-/// longer than its timeout, counting then as unavailable, so a keyring
-/// asking for an unlock nobody answers holds a Server up no longer than
-/// that.
+/// Calls to a store, each given up on once it has taken longer than its
+/// timeout, so a keyring asking for an unlock nobody answers, or a TPM
+/// driver that has wedged, holds a Server up no longer than that.
 ///
 /// The store's calls cannot be cut short, so each runs on a thread of its
 /// own, which a call given up on leaves waiting for the store. A later call
 /// starts all the same, on a thread of its own, and is answered however the
 /// one given up on fares, so a call the store never answers stands in the
 /// way of none after it. Only while [`CALLS_AT_ONCE`] calls have yet to
-/// return does the next count as unavailable at once, starting nothing: a
-/// store that never answers anything holds that many threads, however often
-/// it is asked, and is asked again as they return.
-pub(crate) struct BoundedStore {
-    store: Arc<dyn IdentityStore>,
+/// return does the next fail at once, starting nothing: a store that never
+/// answers anything holds that many threads, however often it is asked, and
+/// is asked again as they return.
+pub(crate) struct BoundedCalls {
     timeout: Duration,
     /// How many calls are under way, given up on or not.
     under_way: Arc<AtomicUsize>,
+}
+
+impl BoundedCalls {
+    /// Calls each given up on after `timeout`.
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            under_way: Arc::default(),
+        }
+    }
+
+    /// What `call` answers of `store`, on a thread named `thread`, where it
+    /// answers within the timeout and fewer than [`CALLS_AT_ONCE`] calls are
+    /// under way. What a call given up on answers once it does is handed to
+    /// `abandoned`, on that thread, before the call counts as over: how
+    /// something it made that nothing will use is undone.
+    pub(crate) fn call<S, T>(
+        &self,
+        store: &Arc<S>,
+        thread: &str,
+        call: impl FnOnce(&S) -> T + Send + 'static,
+        abandoned: impl FnOnce(&S, T) + Send + 'static,
+    ) -> anyhow::Result<T>
+    where
+        S: ?Sized + Send + Sync + 'static,
+        T: Send + 'static,
+    {
+        let started = self
+            .under_way
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |under_way| {
+                (under_way < CALLS_AT_ONCE).then_some(under_way + 1)
+            });
+        if started.is_err() {
+            return Err(anyhow!(
+                "it has yet to answer {CALLS_AT_ONCE} calls made before"
+            ));
+        }
+        let under_way = CallUnderWay(Arc::clone(&self.under_way));
+        let (answer, answered) = mpsc::sync_channel(1);
+        let store = Arc::clone(store);
+        let started = thread::Builder::new()
+            .name(thread.to_owned())
+            .spawn(move || {
+                // Over once whatever was answered is sent or undone, so
+                // whoever reads the answer finds it over.
+                let _under_way = under_way;
+                let answered = call(store.as_ref());
+                if let Err(mpsc::SendError(unwanted)) = answer.send(answered) {
+                    abandoned(store.as_ref(), unwanted);
+                }
+            });
+        if let Err(error) = started {
+            return Err(anyhow::Error::from(error).context("could not start a call to it"));
+        }
+        match answered.recv_timeout(self.timeout) {
+            Ok(answered) => Ok(answered),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(anyhow!("it did not answer within {:?}", self.timeout))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("it failed without answering"))
+            }
+        }
+    }
+}
+
+/// A call to a [`BoundedCalls`] under way, which is over once this is
+/// dropped — however the call ends, or where its thread never started.
+struct CallUnderWay(Arc<AtomicUsize>);
+
+impl Drop for CallUnderWay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// An identity store each call to which is given up on once it has taken
+/// longer than its timeout, counting then as unavailable, as
+/// [`BoundedCalls`] gives calls up.
+pub(crate) struct BoundedStore {
+    store: Arc<dyn IdentityStore>,
+    calls: BoundedCalls,
 }
 
 impl BoundedStore {
@@ -186,8 +266,7 @@ impl BoundedStore {
     pub(crate) fn new(store: Arc<dyn IdentityStore>, timeout: Duration) -> Self {
         Self {
             store,
-            timeout,
-            under_way: Arc::default(),
+            calls: BoundedCalls::new(timeout),
         }
     }
 
@@ -197,52 +276,14 @@ impl BoundedStore {
         &self,
         call: impl FnOnce(&dyn IdentityStore) -> Result<T, StoreUnavailable> + Send + 'static,
     ) -> Result<T, StoreUnavailable> {
-        let started = self
-            .under_way
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |under_way| {
-                (under_way < CALLS_AT_ONCE).then_some(under_way + 1)
-            });
-        if started.is_err() {
-            return Err(anyhow!("it has yet to answer {CALLS_AT_ONCE} calls made before").into());
-        }
-        let under_way = CallUnderWay(Arc::clone(&self.under_way));
-        let (answer, answered) = mpsc::sync_channel(1);
-        let store = Arc::clone(&self.store);
-        let started = thread::Builder::new()
-            .name("shaman-identity-store".to_owned())
-            .spawn(move || {
-                let answered = {
-                    // Over before the answer is sent, so whoever reads the
-                    // answer finds it over.
-                    let _under_way = under_way;
-                    call(store.as_ref())
-                };
-                let _ = answer.send(answered);
-            });
-        if let Err(error) = started {
-            return Err(anyhow::Error::from(error)
-                .context("could not start a call to it")
-                .into());
-        }
-        match answered.recv_timeout(self.timeout) {
-            Ok(answered) => answered,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err(anyhow!("it did not answer within {:?}", self.timeout).into())
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("it failed without answering").into())
-            }
-        }
-    }
-}
-
-/// A call to a [`BoundedStore`] under way, which is over once this is
-/// dropped — however the call ends, or where its thread never started.
-struct CallUnderWay(Arc<AtomicUsize>);
-
-impl Drop for CallUnderWay {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.calls
+            .call(
+                &self.store,
+                "shaman-identity-store",
+                move |store| call(store),
+                |_, _| {},
+            )
+            .map_err(StoreUnavailable::from)?
     }
 }
 
@@ -265,12 +306,14 @@ impl IdentityStore for BoundedStore {
     }
 }
 
-/// Which store a Server keeps its identity key in, by what chose it: the
-/// store a new key is made into, and whether a key kept in the file is moved
-/// into the platform credential store.
+/// Which store a Server keeps a new identity key in, by what chose it, and
+/// whether a key kept in the file is moved into the platform credential
+/// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Selection {
-    /// A release build, which keeps it in the platform credential store.
+    /// A release build, which keeps it in the platform credential store,
+    /// and in the file where that store cannot take it (ADR-0050), until
+    /// release builds keep it in hardware.
     ReleaseBuild,
     /// A debug build, which keeps it in the file: every build is a program
     /// the platform credential store has never seen, and would ask its user
@@ -281,8 +324,33 @@ pub(crate) enum Selection {
     /// too is a program the platform credential store has never seen, and a
     /// test's Server keeps nothing in the store of the machine it runs on.
     CargoRun,
-    /// `SHAMAN_IDENTITY_STORE`, naming the store whatever the build.
+    /// `SHAMAN_IDENTITY_STORE`, naming the one store whatever the build.
     Chosen(IdentityStoreChoice),
+    /// A release build as it will be once each platform's hardware can keep
+    /// a key (ADR-0096): in hardware where it can, and otherwise only in the
+    /// software its machine's identity policy allows.
+    #[cfg(test)]
+    ReleaseHardware,
+}
+
+/// Where a [`Selection`] keeps a new identity key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Creation {
+    /// In the platform credential store, and in the file where that store
+    /// cannot take it.
+    StoreElseFile,
+    /// In this store alone: where it cannot keep the key, none is made.
+    Only(IdentityStoreChoice),
+    /// In hardware, and otherwise only in the software the machine's
+    /// identity policy allows: never silently in software.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "release builds keep keys in hardware once each platform's hardware can"
+        )
+    )]
+    HardwareFirst,
 }
 
 impl Selection {
@@ -314,13 +382,40 @@ impl Selection {
         }
     }
 
-    /// The store it selects.
-    pub(crate) fn store(self) -> IdentityStoreChoice {
+    /// Where it keeps a new key.
+    pub(crate) fn creation(self) -> Creation {
         match self {
-            Self::ReleaseBuild => IdentityStoreChoice::System,
-            Self::DebugBuild | Self::CargoRun => IdentityStoreChoice::File,
-            Self::Chosen(chosen) => chosen,
+            Self::ReleaseBuild => Creation::StoreElseFile,
+            Self::DebugBuild | Self::CargoRun => Creation::Only(IdentityStoreChoice::File),
+            Self::Chosen(chosen) => Creation::Only(chosen),
+            #[cfg(test)]
+            Self::ReleaseHardware => Creation::HardwareFirst,
         }
+    }
+
+    /// Whether a key kept in the file is moved into the platform credential
+    /// store, where the machine's identity policy has not allowed the file:
+    /// a release build's is, as is one `SHAMAN_IDENTITY_STORE=system` names
+    /// that store for; a store `SHAMAN_IDENTITY_STORE` names is the only one
+    /// it touches, and a debug build, or one Cargo runs, touches none.
+    pub(crate) fn moves_file_into_store(self) -> bool {
+        match self {
+            Self::ReleaseBuild | Self::Chosen(IdentityStoreChoice::System) => true,
+            #[cfg(test)]
+            Self::ReleaseHardware => true,
+            Self::DebugBuild
+            | Self::CargoRun
+            | Self::Chosen(IdentityStoreChoice::File | IdentityStoreChoice::Hardware) => false,
+        }
+    }
+
+    /// Whether its user chose software over the build's own choice, which
+    /// the Log warns of.
+    pub(crate) fn chose_software(self) -> bool {
+        matches!(
+            self,
+            Self::Chosen(IdentityStoreChoice::System | IdentityStoreChoice::File)
+        )
     }
 
     /// Why a key is kept in the store it selects, as the Log says.
@@ -334,6 +429,8 @@ impl Selection {
                 "builds Cargo runs keep it there unless SHAMAN_IDENTITY_STORE=system".to_owned()
             }
             Self::Chosen(chosen) => format!("SHAMAN_IDENTITY_STORE={chosen} keeps it there"),
+            #[cfg(test)]
+            Self::ReleaseHardware => "release builds keep it in hardware where they can".to_owned(),
         }
     }
 }
@@ -651,33 +748,55 @@ mod tests {
 
     /// Release builds keep a new key in the platform credential store, and
     /// debug builds and builds Cargo runs, whatever their profile, in the
-    /// file; `SHAMAN_IDENTITY_STORE` overrides any of them.
+    /// file; `SHAMAN_IDENTITY_STORE` overrides any of them, naming the one
+    /// store a new key is kept in.
     #[test]
     fn the_build_selects_the_store_and_shaman_identity_store_overrides_it() {
-        use IdentityStoreChoice::{File, System};
+        use IdentityStoreChoice::{File, Hardware, System};
 
-        assert_eq!(Selection::for_build(false, false, None).store(), System);
-        assert_eq!(Selection::for_build(true, false, None).store(), File);
-        assert_eq!(Selection::for_build(false, true, None).store(), File);
-        assert_eq!(Selection::for_build(true, true, None).store(), File);
+        assert_eq!(
+            Selection::for_build(false, false, None).creation(),
+            Creation::StoreElseFile
+        );
+        assert_eq!(
+            Selection::for_build(true, false, None).creation(),
+            Creation::Only(File)
+        );
+        assert_eq!(
+            Selection::for_build(false, true, None).creation(),
+            Creation::Only(File)
+        );
+        assert_eq!(
+            Selection::for_build(true, true, None).creation(),
+            Creation::Only(File)
+        );
+        assert_eq!(
+            Selection::ReleaseHardware.creation(),
+            Creation::HardwareFirst
+        );
         assert_eq!(
             Selection::for_build(false, true, None).why(),
             "builds Cargo runs keep it there unless SHAMAN_IDENTITY_STORE=system"
         );
         for debug_build in [false, true] {
             for run_by_cargo in [false, true] {
-                for chosen in [System, File] {
-                    assert_eq!(
-                        Selection::for_build(debug_build, run_by_cargo, Some(chosen)).store(),
-                        chosen
-                    );
+                for chosen in [Hardware, System, File] {
+                    let selection = Selection::for_build(debug_build, run_by_cargo, Some(chosen));
+                    assert_eq!(selection.creation(), Creation::Only(chosen));
+                    assert_eq!(selection.chose_software(), chosen != Hardware);
+                    assert_eq!(selection.moves_file_into_store(), chosen == System);
                 }
             }
         }
+        assert!(Selection::ReleaseBuild.moves_file_into_store());
+        assert!(Selection::ReleaseHardware.moves_file_into_store());
+        assert!(!Selection::DebugBuild.moves_file_into_store());
+        assert!(!Selection::CargoRun.moves_file_into_store());
 
+        assert_eq!("hardware".parse::<IdentityStoreChoice>().unwrap(), Hardware);
         assert_eq!("system".parse::<IdentityStoreChoice>().unwrap(), System);
         assert_eq!("file".parse::<IdentityStoreChoice>().unwrap(), File);
-        for chosen in [System, File] {
+        for chosen in [Hardware, System, File] {
             assert_eq!(
                 chosen.to_string().parse::<IdentityStoreChoice>().unwrap(),
                 chosen
@@ -686,7 +805,7 @@ mod tests {
         let error = "keychain".parse::<IdentityStoreChoice>().unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the identity store is `system` or `file`, not \"keychain\""
+            "the identity store is `hardware`, `system` or `file`, not \"keychain\""
         );
     }
 
@@ -703,6 +822,9 @@ mod tests {
             Selection::CargoRun
         };
         assert_eq!(selected, expected);
-        assert_eq!(selected.store(), IdentityStoreChoice::File);
+        assert_eq!(
+            selected.creation(),
+            Creation::Only(IdentityStoreChoice::File)
+        );
     }
 }

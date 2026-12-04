@@ -183,6 +183,26 @@ mod tests {
         .unwrap()
         .command;
         assert_eq!(read, arguments);
+
+        // Each store a Keeper may be registered to have its Server keep a
+        // new identity key in reads back as it was.
+        for store in [
+            IdentityStoreChoice::Hardware,
+            IdentityStoreChoice::System,
+            IdentityStoreChoice::File,
+        ] {
+            let arguments = KeeperArguments {
+                identity_store: Some(store),
+                ..every_argument()
+            };
+            let words = arguments.words().unwrap();
+            let ReadBackCommand::Keeper(read) = ReadBack::try_parse_from(
+                std::iter::once("shaman").chain(words.iter().map(String::as_str)),
+            )
+            .unwrap()
+            .command;
+            assert_eq!(read, arguments);
+        }
     }
 
     /// These are on disk in every registration an earlier build made, read by

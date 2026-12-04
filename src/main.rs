@@ -70,7 +70,8 @@ enum CliCommand {
         #[arg(long, hide = true)]
         last_stop: Option<LastStop>,
         /// The store a new identity key is kept in whatever the build, as
-        /// the launcher read `SHAMAN_IDENTITY_STORE`: `system` or `file`.
+        /// the launcher read `SHAMAN_IDENTITY_STORE`: `hardware`, `system` or
+        /// `file`.
         #[arg(long, hide = true)]
         identity_store: Option<IdentityStoreChoice>,
         /// How long this server waits for the channel's election lock to come
