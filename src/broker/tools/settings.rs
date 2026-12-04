@@ -774,6 +774,52 @@ mod tests {
         }
     }
 
+    /// A Sidekick never reaches the updater (ADR-0099): it may read
+    /// `updates.mode` but never turn updates off or on, no Tool offered to
+    /// any Agent applies, stages, checks for or snoozes an update, and the
+    /// Broker's own routes are none of the updater's.
+    #[test]
+    fn a_sidekick_reads_whether_shaman_updates_and_reaches_nothing_of_the_updater() {
+        let found = named(
+            crate::protocol::settings::keys::UPDATES_MODE,
+            "nothing was changed",
+        )
+        .expect("a sidekick may read updates.mode");
+        for value in ["off", "check_only", "auto"] {
+            let refused = pin(&found, Some(&Value::from(value)))
+                .expect_err("a sidekick may not change updates.mode");
+            assert!(
+                refused.to_string().contains("may read but not change"),
+                "{refused}"
+            );
+        }
+        for role in [
+            crate::broker::BrokerRole::Agent,
+            crate::broker::BrokerRole::Sidekick,
+        ] {
+            for tool in crate::broker::tools::BrokerTool::offered_to(role) {
+                let name = tool.name();
+                assert!(
+                    ![
+                        "update_check",
+                        "apply",
+                        "stage",
+                        "snooze",
+                        "release",
+                        "rollback"
+                    ]
+                    .iter()
+                    .any(|word| name.contains(word))
+                        && (!name.contains("update") || name == "update_memory"),
+                    "{name} reaches the updater"
+                );
+            }
+        }
+        for path in ["/v1/update", "/v1/update/apply", "/v1/update/check"] {
+            assert!(!crate::broker::is_broker_path(path), "{path}");
+        }
+    }
+
     /// An ACP Provider's Settings a Config Document pins are listed and
     /// described as the Provider's own, read-only, and an `acp`
     /// definition's `env` is told by its variables' names alone, in every
