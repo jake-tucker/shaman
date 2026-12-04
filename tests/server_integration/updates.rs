@@ -255,6 +255,8 @@ struct ReleaseShape {
     minimum_updater_version: Option<Version>,
     /// Whether the manifest names an archive for this target.
     for_this_target: bool,
+    /// How many bytes more or fewer than the archive holds its manifest pins, its digest pinned true.
+    misstated_size: i64,
 }
 
 impl ReleaseShape {
@@ -265,7 +267,14 @@ impl ReleaseShape {
             notes: vec![version.parse().unwrap()],
             minimum_updater_version: None,
             for_this_target: true,
+            misstated_size: 0,
         }
+    }
+
+    /// Its manifest pinning the archive's true SHA-256 but a size `by` bytes off.
+    fn misstating_size(mut self, by: i64) -> Self {
+        self.misstated_size = by;
+        self
     }
 
     fn with_notes(mut self, versions: &[&str]) -> Self {
@@ -306,7 +315,13 @@ impl ReleaseShape {
         artifacts.bare.insert(
             triple,
             Artifact {
-                file: pin(&archive, &self.archive_bytes),
+                file: FileRef {
+                    size: pin(&archive, &self.archive_bytes)
+                        .size
+                        .checked_add_signed(self.misstated_size)
+                        .unwrap(),
+                    ..pin(&archive, &self.archive_bytes)
+                },
                 archive: ArchiveKind::TarGz,
             },
         );
@@ -795,6 +810,46 @@ async fn a_tampered_archive_fails_verification_and_is_never_tried_again_unasked(
         })
         .await;
     running.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_matching_its_digest_but_not_its_pinned_size_is_refused() {
+    // Pinned a byte longer than served, the download ends short; a byte shorter, it runs over.
+    for (by, channel) in [(1, "updates-size-short"), (-1, "updates-size-long")] {
+        let releases = ReleaseServer::start().await;
+        let key = signing_key();
+        let release = ReleaseShape::new("0.2.0")
+            .misstating_size(by)
+            .signed_by(&[&key]);
+        releases.publish(&release);
+        let dirs = Dirs::new();
+        let running = spawn_in(
+            &dirs,
+            channel,
+            access(&releases, &[&key], dirs.install.path()),
+        )
+        .await;
+        running.check().await;
+        let failed = running
+            .until("a failure", |snapshot| {
+                matches!(snapshot.state, UpdateState::Failed { .. })
+            })
+            .await;
+        let UpdateState::Failed { phase, message, .. } = &failed.state else {
+            unreachable!()
+        };
+        assert_eq!(*phase, UpdateFailurePhase::Verify, "{by}: {message}");
+        assert!(
+            !running
+                .data
+                .join("updates/staged/0.2.0")
+                .join(&release.archive)
+                .exists()
+                && !running.data.join("updates/staged/0.2.0/unpacked").exists(),
+            "{by}: nothing of it is kept"
+        );
+        running.stop().await;
+    }
 }
 
 #[tokio::test]

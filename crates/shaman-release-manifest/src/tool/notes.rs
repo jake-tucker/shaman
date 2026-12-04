@@ -248,4 +248,74 @@ mod tests {
         assert_eq!(tags[0].published_at, utc_timestamp(1_700_000_200));
         assert_eq!(tags[1].published_at, utc_timestamp(1_700_000_100));
     }
+
+    /// Whether `git-cliff` is on `PATH`: `release.yml` installs it to render a draft's notes, and the test that runs
+    /// it is skipped where it is not.
+    fn git_cliff_installed() -> bool {
+        Command::new("git-cliff")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[test]
+    fn git_cliff_renders_each_of_the_last_twenty_releases_by_the_repositorys_cliff_toml() {
+        if !git_cliff_installed() {
+            eprintln!("git-cliff is not on PATH, so its rendering goes untested here");
+            return;
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let repo = repo.path();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cliff.toml"),
+            repo.join("cliff.toml"),
+        )
+        .unwrap();
+        git(repo, &["init", "--quiet"], Some("@1700000000 +0000"));
+        for patch in 0..22 {
+            let date = format!("@{} +0000", 1_700_000_000 + patch * 100);
+            let date = Some(date.as_str());
+            git(
+                repo,
+                &[
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    "chore: housekeeping",
+                ],
+                date,
+            );
+            let change = format!("feat: change {patch}");
+            git(
+                repo,
+                &["commit", "--quiet", "--allow-empty", "-m", &change],
+                date,
+            );
+            let tag = format!("v0.1.{patch}");
+            git(repo, &["tag", "-a", &tag, "-m", &tag], date);
+        }
+        let tags = stable_tags(repo).unwrap();
+        let notes = collect_release_notes(&tags, "v0.1.21", |previous, tag| {
+            render_with_git_cliff(repo, previous, tag)
+        })
+        .unwrap();
+        assert_eq!(notes.releases.len(), MAX_RELEASE_NOTES);
+        assert_eq!(notes.releases[0].tag, "v0.1.21");
+        assert_eq!(notes.releases[MAX_RELEASE_NOTES - 1].tag, "v0.1.2");
+        for release in &notes.releases {
+            let patch = release.version.patch;
+            let markdown = &release.markdown;
+            assert!(markdown.starts_with("### Features"), "{markdown}");
+            assert!(
+                markdown.contains(&format!("Change {patch} (")),
+                "{markdown}"
+            );
+            assert!(
+                !markdown.contains(&format!("Change {} (", patch - 1)),
+                "each release is rendered since the one before: {markdown}"
+            );
+            assert!(!markdown.contains("ousekeeping"), "{markdown}");
+        }
+    }
 }

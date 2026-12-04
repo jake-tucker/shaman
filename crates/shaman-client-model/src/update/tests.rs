@@ -837,3 +837,31 @@ fn a_handoff_says_whether_its_helper_opens_the_desktop_app_again_by_what_the_jou
     assert!(bare.apply().is_none());
     assert!(bare.applying_overlay().is_none());
 }
+
+#[test]
+fn the_verification_checklist_names_the_developer_id_check_where_macos_makes_it() {
+    let checks = |code_signature, smoke_check| VerificationSummary {
+        manifest_signature: true,
+        archive_digest: true,
+        code_signature,
+        smoke_check,
+    };
+    assert_eq!(
+        verification_items(&checks(Some(true), true))[2],
+        (true, "Apple Developer ID + smoke test")
+    );
+    assert_eq!(
+        verification_items(&checks(Some(false), true))[2],
+        (false, "Apple Developer ID + smoke test"),
+        "a signature that did not hold fails the line"
+    );
+    assert_eq!(
+        verification_items(&checks(Some(true), false))[2],
+        (false, "Apple Developer ID + smoke test"),
+        "nor does a smoke test that failed pass it"
+    );
+    assert_eq!(
+        verification_items(&checks(None, true))[2],
+        (true, "Pre-swap --version smoke test")
+    );
+}

@@ -377,6 +377,31 @@ fn update_splits_its_inspector_on_a_wide_terminal() {
 }
 
 #[test]
+fn a_macos_update_lists_its_developer_id_check_with_the_smoke_test() {
+    let (mut application, _workspace) = connected();
+    push(
+        &mut application,
+        snapshot(UpdateState::Ready {
+            release: release(),
+            staged_at: SessionTimestamp(0),
+            checks: VerificationSummary {
+                manifest_signature: true,
+                archive_digest: true,
+                code_signature: Some(true),
+                smoke_check: true,
+            },
+        }),
+    );
+    open_update(&mut application);
+    let shown = screen(&application, 140, 32);
+    assert!(
+        shown.contains("✓ Apple Developer ID + smoke test"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Pre-swap --version smoke test"), "{shown}");
+}
+
+#[test]
 fn update_stacks_its_inspector_on_a_narrow_terminal() {
     let (mut application, _workspace) = connected();
     push(&mut application, snapshot(ready()));
@@ -978,19 +1003,21 @@ fn settings_heads_general_with_the_software_update_above_updates_mode() {
 
 #[test]
 fn updates_mode_cycles_from_enter_as_from_space() {
-    let (mut application, _workspace) = connected();
-    type_terminal_text(&mut application, "/settings");
-    key(&mut application, KeyCode::Enter);
-    key(&mut application, KeyCode::Down);
-    let transition = key(&mut application, KeyCode::Enter);
-    assert!(
-        matches!(
-            transition,
-            ApplicationTransition::MutateSetting {
-                mutation: shaman::protocol::SettingMutation::UpdatesMode { .. },
-                ..
-            }
-        ),
-        "{transition:?}"
-    );
+    for pressed in [KeyCode::Enter, KeyCode::Char(' ')] {
+        let (mut application, _workspace) = connected();
+        type_terminal_text(&mut application, "/settings");
+        key(&mut application, KeyCode::Enter);
+        key(&mut application, KeyCode::Down);
+        let transition = key(&mut application, pressed);
+        assert!(
+            matches!(
+                transition,
+                ApplicationTransition::MutateSetting {
+                    mutation: shaman::protocol::SettingMutation::UpdatesMode { .. },
+                    ..
+                }
+            ),
+            "{pressed:?}: {transition:?}"
+        );
+    }
 }
