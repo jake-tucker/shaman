@@ -7997,6 +7997,7 @@ fn render_session_surface(
                         catalog: state.model_picker.catalog_names(),
                         outlook: &reference.origin,
                         revision: state.model_picker.catalog_revision(&reference.origin),
+                        places: None,
                     };
                     Some(model_display_name(Some(names), provider, model))
                 }),

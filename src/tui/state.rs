@@ -129,6 +129,7 @@ use super::{
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
     slots::RenderSlots,
     subagent_picker::{SubagentPicker, working_subagents},
+    subagent_place::SpawnPlaces,
     text_binding::{BoundAttachment, attachment_name},
     theme_picker::ThemePicker,
     transcript::{
@@ -2971,6 +2972,7 @@ impl TuiState {
         let reference = self.model.open().reference()?;
         let view = self.model.view(reference)?;
         let provisional = self.pending_prompts(snapshot.session.id);
+        let pairings = self.model.pairings();
         Some(view.read(|folds, groups, turns| {
             self.transcript_cache.view_with_model_names(
                 self.model.transcript_plan(),
@@ -2992,6 +2994,10 @@ impl TuiState {
                     catalog: self.model_picker.catalog_names(),
                     outlook: &reference.origin,
                     revision: self.model_picker.catalog_revision(&reference.origin),
+                    places: Some(SpawnPlaces {
+                        pairings: &pairings,
+                        places: self.places(),
+                    }),
                 }),
             )
         }))
@@ -3197,12 +3203,20 @@ impl TuiState {
             UnitKey::TurnFold(turn_id) => {
                 return Some(SemanticCommandId::TranscriptTurnToggle.on_turn(turn_id));
             }
-            // The whole row is the way into the child Session it names, so any
+            // The whole row is the way into the child Session it names, on
+            // whichever Server that lives as this Client reaches it, so any
             // press on it resolves to the open command rather than to a Fold.
+            // One on a Server this Client holds no Pairing with opens nothing.
             UnitKey::Subagent { session_id, .. } => {
-                return self
-                    .reference_in_current_origin(session_id)
-                    .map(|session| SemanticCommandId::SubagentOpen.on_session(session));
+                let origin = self
+                    .model
+                    .transcript_subagent_reach(session_id)?
+                    .origin()?
+                    .clone();
+                return Some(
+                    SemanticCommandId::SubagentOpen
+                        .on_session(SessionReference::new(origin, session_id)),
+                );
             }
             // The heading naming the Sidekick is the way into its Session,
             // where that Session is not known to be gone; what the Sidekick
@@ -3685,6 +3699,8 @@ impl TuiState {
                 catalog: self.model_picker.catalog_names(),
                 outlook: self.model.outlook(),
                 revision: self.model_picker.catalog_revision(self.model.outlook()),
+                // A claim has delegated nothing yet.
+                places: None,
             }),
         ))
     }

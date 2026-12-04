@@ -66,6 +66,7 @@ use super::{
     model_picker::CatalogNames,
     slots::{SlotText, truncate_slot_text},
     spinner,
+    subagent_place::SpawnPlaces,
     text_binding::{BindingStyle as _, TextBindings},
     text_layout::{StyledLayout, StyledLine, StyledRow, StyledSpan, TextLayout},
 };
@@ -215,6 +216,9 @@ pub(super) struct TranscriptModelNames<'a> {
     pub(super) catalog: CatalogNames<'a>,
     pub(super) outlook: &'a Outlook,
     pub(super) revision: u64,
+    /// How a delegation's row names where its Subagent was spawned, where
+    /// the Transcript names it at all.
+    pub(super) places: Option<SpawnPlaces<'a>>,
 }
 
 fn model_name<'a>(
@@ -389,6 +393,9 @@ impl TranscriptCache {
     ) -> Ref<'_, TranscriptView> {
         let key = ViewKey {
             catalog_revision: model_names.map_or(0, |names| names.revision),
+            places_fingerprint: model_names
+                .and_then(|names| names.places)
+                .map_or(0, |places| places.fingerprint()),
             previews: previews.fingerprint(),
             generation,
             session_id: snapshot.session.id,
@@ -440,6 +447,7 @@ impl TranscriptCache {
                     && old.hyperlinks == key.hyperlinks
                     && old.theme == key.theme
                     && old.catalog_revision == key.catalog_revision
+                    && old.places_fingerprint == key.places_fingerprint
                     && old.visibility == key.visibility
                     && old.grouping == key.grouping
                     && old.folds_fingerprint == key.folds_fingerprint
@@ -474,6 +482,9 @@ struct ViewKey {
     width: u16,
     hyperlinks: bool,
     catalog_revision: u64,
+    /// The Pairings a delegation's row names its Subagent's Remote through,
+    /// which may change under a Transcript already on screen.
+    places_fingerprint: u64,
     /// Which kinds of Activity are drawn at all, which the Settings decide
     /// rather than the reader's clicks. It is a rendering input outside the
     /// Session snapshot all the same, so ADR 0007 puts it in the key: a reader
@@ -1646,6 +1657,7 @@ fn rebuild(
                 && view.key.width == key.width
                 && view.key.hyperlinks == key.hyperlinks
                 && view.key.catalog_revision == key.catalog_revision
+                && view.key.places_fingerprint == key.places_fingerprint
         })
         .map(|view| {
             view.units
@@ -2006,12 +2018,18 @@ fn activity_fingerprint(activity: &Activity, step: FoldStep) -> u64 {
             name,
             description,
             duration_ms,
+            origin,
+            origin_fingerprint,
+            workspace_path,
             ..
         } => {
             (*status as u8).hash(&mut hasher);
             name.hash(&mut hasher);
             description.hash(&mut hasher);
             duration_ms.hash(&mut hasher);
+            origin.hash(&mut hasher);
+            origin_fingerprint.hash(&mut hasher);
+            workspace_path.hash(&mut hasher);
         }
         Activity::WatchOutcome {
             status,
@@ -2660,10 +2678,13 @@ fn render_activity_with_model_names(
             ..
         } => Some(push_subagent_activity(
             projection.lines,
-            *status,
-            name,
-            description,
-            *duration_ms,
+            SubagentRow {
+                status: *status,
+                name,
+                place: model_names.and_then(|names| names.places?.of(names.outlook, activity)),
+                description,
+                duration_ms: *duration_ms,
+            },
             theme,
         )),
         Activity::WatchOutcome {
@@ -3807,40 +3828,67 @@ fn push_reasoning_activity(
 /// leads into the child Session, where the whole Delegation stands.
 const SUBAGENT_DESCRIPTION_CELLS: usize = 100;
 
+/// What a delegation's row says of it.
+struct SubagentRow<'a> {
+    status: crate::protocol::ActivityStatus,
+    name: &'a str,
+    /// Where its Subagent was spawned — `[remote › ]workspace` — where that
+    /// differs from its delegating Session's.
+    place: Option<String>,
+    description: &'a str,
+    duration_ms: Option<u64>,
+}
+
 /// Projects a Subagent Activity: the one row its spawner's Transcript carries
 /// of the delegation. Its Marker leads — a Spinner while the Subagent works,
-/// its outcome glyph once it settles — then the Subagent's name, what it was
-/// asked to do — drawn as the one line the row is, however the Agent broke
-/// it, and cut to [`SUBAGENT_DESCRIPTION_CELLS`] where it runs longer — and
-/// its duration once the settle reported one. There is nothing to fold,
+/// its outcome glyph once it settles — then the Subagent's name, where it was
+/// spawned, subdued, where that differs from its delegating Session's, what
+/// it was asked to do — drawn as the one line the row is, however the Agent
+/// broke it, and cut to [`SUBAGENT_DESCRIPTION_CELLS`] where it runs longer —
+/// and its duration once the settle reported one. There is nothing to fold,
 /// because the Subagent's work lives in the child Session the row stands for
 /// rather than behind it.
 fn push_subagent_activity(
     lines: &mut Vec<StyledLine>,
-    status: crate::protocol::ActivityStatus,
-    name: &str,
-    description: &str,
-    duration_ms: Option<u64>,
+    row: SubagentRow<'_>,
     theme: &Theme,
 ) -> UnitAnchor {
-    let (marker, style) = subagent_marker(status, theme);
-    let mut header = format!("Subagent: {name}");
+    let (marker, style) = subagent_marker(row.status, theme);
+    let mut header = format!("Subagent: {}", sanitize_content(row.name));
+    let mut rest = String::new();
     // Every run of whitespace in the description, line breaks included, is
     // one space: a break is no way past the row's allowance.
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let description = row
+        .description
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if !description.is_empty() {
-        header.push_str(": ");
-        header.push_str(&super::slots::truncate_to_width(
-            &description,
+        rest.push_str(": ");
+        rest.push_str(&super::slots::truncate_to_width(
+            &sanitize_content(&description),
             SUBAGENT_DESCRIPTION_CELLS,
         ));
     }
-    if let Some(duration_ms) = duration_ms {
-        header.push_str(" · ");
-        header.push_str(&humanized_duration(duration_ms));
+    if let Some(duration_ms) = row.duration_ms {
+        rest.push_str(" · ");
+        rest.push_str(&humanized_duration(duration_ms));
     }
     let start = lines.len();
-    push_prefixed_lines(lines, &format!("  {marker}"), &header, style);
+    let mut spans = vec![StyledSpan::chrome(format!("  {marker}"), style)];
+    if let Some(place) = row.place {
+        header.push_str(" · ");
+        spans.push(StyledSpan::text(&header, style));
+        spans.push(StyledSpan::text(
+            sanitize_content(&place).into_owned(),
+            theme.text.subdued,
+        ));
+    } else {
+        spans.push(StyledSpan::text(&header, style));
+    }
+    spans.push(StyledSpan::text(&rest, style));
+    super::hyperlink::link_bare_urls(&mut spans);
+    lines.push(StyledLine::from(spans));
     // The row hides nothing — it is the way into the child Session, so the
     // anchor exists to make its whole extent a press target.
     UnitAnchor::binary(lines.len() - start, false)

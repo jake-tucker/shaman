@@ -108,7 +108,7 @@ pub fn not_paired_with(origin: &str) -> String {
 
 /// A Remote this Client reaches: the name it knows it by and its key's
 /// fingerprint.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct PairedRemote {
     name: String,
     fingerprint: String,
@@ -117,7 +117,7 @@ struct PairedRemote {
 /// The Servers this Client reaches: this machine's own, by its key where
 /// the Client knows it, and each Remote it holds a Pairing with and can
 /// speak with, by its key and the name the Client knows it by.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Pairings {
     own_fingerprint: Option<String>,
     remotes: Vec<PairedRemote>,

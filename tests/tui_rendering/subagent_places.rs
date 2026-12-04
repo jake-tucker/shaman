@@ -5,16 +5,18 @@
 //! with, says so and opens nothing.
 
 use crate::tui_rendering::support::{
-    click_mouse, connected_application, deliver_settings, failed_session_snapshot,
-    rendered_application_rows_at, workspace_dir,
+    PANDA, buffer_rows, click_mouse, connected_application, deliver_settings,
+    failed_session_snapshot, rendered_application_buffer, rendered_application_rows_at,
+    text_position, workspace_dir,
 };
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use shaman::{
     managed_client::{ManagedEvent, SubagentTreeEvent},
     protocol::{
-        ActivityStatus, EffectiveSettings, ModelId, Outlook, PromptId, ProviderId, Remote,
-        RemoteStatus, SessionId, SessionReference, SidebarVisibility, SubagentTreeEntry,
-        SubagentTreeRevision, SubagentTreeSnapshot, SubagentTreeTopLevel,
+        Activity, ActivityStatus, EffectiveSettings, ModelId, Outlook, PromptId, ProviderId,
+        Remote, RemoteStatus, SessionId, SessionReference, SessionSnapshot, SessionStatus,
+        SidebarVisibility, SubagentTreeEntry, SubagentTreeRevision, SubagentTreeSnapshot,
+        SubagentTreeTopLevel, TurnStatus,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition},
 };
@@ -449,5 +451,150 @@ fn a_subagent_on_a_remote_this_client_is_not_paired_with_says_so_and_opens_nothi
         click_aside_row(&mut application, "Bind the ledger"),
         ApplicationTransition::Continue,
         "an entry on a remote this client is not paired with opens nothing"
+    );
+}
+
+/// Where a delegation's Subagent was spawned, as its Transcript row records
+/// it: on the Remote the open Session's Server names, by that Remote's key,
+/// and in the Workspace there, where either differs from the delegating
+/// Session's.
+struct Spawned<'a> {
+    origin: Option<&'a str>,
+    workspace_path: Option<PathBuf>,
+}
+
+/// A working Session whose one Activity is a delegation to `spawned`, the
+/// Subagent's Session being `child`.
+fn delegating_session(
+    workspace: &Path,
+    status: ActivityStatus,
+    child: SessionId,
+    spawned: Spawned<'_>,
+) -> SessionSnapshot {
+    let mut snapshot = failed_session_snapshot(
+        SessionId::new(),
+        PromptId::new(),
+        "Delegate the mapping",
+        workspace,
+    );
+    snapshot.session.status = SessionStatus::Active;
+    snapshot.turns[0].status = TurnStatus::Active;
+    let turn_id = snapshot.turns[0].id;
+    let id = snapshot.activities[0].id();
+    snapshot.activities[0] = Activity::Subagent {
+        id,
+        turn_id,
+        status,
+        name: "Explore".to_owned(),
+        description: "Map the provider seams".to_owned(),
+        model: None,
+        session_id: child,
+        brokered: true,
+        duration_ms: (status != ActivityStatus::Active).then_some(12_000),
+        delegated_at: None,
+        origin: spawned.origin.map(ToOwned::to_owned),
+        origin_fingerprint: spawned.origin.map(|_| KEY.to_owned()),
+        workspace_path: spawned.workspace_path,
+    };
+    snapshot
+}
+
+fn attached(mut application: Application, snapshot: SessionSnapshot) -> Application {
+    application
+        .handle_event(ApplicationEvent::SessionAttached(snapshot))
+        .expect("attach the delegating session");
+    application
+}
+
+fn press_text(application: &mut Application, needle: &str) -> ApplicationTransition {
+    let buffer = rendered_application_buffer(application, WIDTH, HEIGHT);
+    let (column, row) = text_position(&buffer, needle);
+    click_mouse(
+        application,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+    )
+    .expect("press the row")
+}
+
+#[test]
+fn a_delegation_row_names_inline_and_subdued_the_workspace_its_subagent_was_spawned_in() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let child = SessionId::new();
+    let application = attached(
+        client(here, false, None),
+        delegating_session(
+            here,
+            ActivityStatus::Active,
+            child,
+            Spawned {
+                origin: None,
+                workspace_path: Some(here.join("api")),
+            },
+        ),
+    );
+
+    let buffer = rendered_application_buffer(&application, WIDTH, HEIGHT);
+    let text = buffer_rows(&buffer).join("\n");
+    assert!(
+        text.contains("⠋ Subagent: Explore · api: Map the provider seams"),
+        "the workspace stands between the name and what it was asked: {text}"
+    );
+    let cell = buffer
+        .cell(text_position(&buffer, "api:"))
+        .expect("the location is drawn");
+    assert_eq!(
+        cell.fg, PANDA.muted,
+        "and the location is subdued beside the working row"
+    );
+    assert_eq!(
+        buffer
+            .cell(text_position(&buffer, "Explore"))
+            .expect("the name is drawn")
+            .fg,
+        PANDA.primary,
+        "while the rest of the row keeps the working colour"
+    );
+}
+
+#[test]
+fn a_delegation_to_a_remote_names_it_by_this_clients_name_and_opens_nothing_where_unpaired() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let child = SessionId::new();
+    let remote = || {
+        delegating_session(
+            here,
+            ActivityStatus::Completed,
+            child,
+            Spawned {
+                origin: Some(TREE_NAME),
+                workspace_path: Some(remote_workspace("ledger")),
+            },
+        )
+    };
+
+    let paired = attached(client(here, false, Some(None)), remote());
+    let text = rendered_application_rows_at(&paired, WIDTH, HEIGHT).join("\n");
+    assert!(
+        text.contains("✓ Subagent: Explore · studio › ledger: Map the provider seams · 12s"),
+        "a remote this client is paired with is named as this client knows it: {text}"
+    );
+
+    let mut unpaired = attached(client(here, false, None), remote());
+    let text = rendered_application_rows_at(&unpaired, WIDTH, HEIGHT).join("\n");
+    assert!(
+        text.contains("✓ Subagent: Explore · workstation › ledger: Map the provider seams · 12s"),
+        "one it holds no pairing with is named as the session's server names it: {text}"
+    );
+    assert_eq!(
+        press_text(&mut unpaired, "Subagent: Explore"),
+        ApplicationTransition::Continue,
+        "and its row opens nothing"
     );
 }
