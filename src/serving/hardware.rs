@@ -61,7 +61,7 @@ pub(crate) trait HardwareKeyStore: Send + Sync {
     not(any(test, target_os = "macos", windows, target_os = "linux")),
     expect(
         dead_code,
-        reason = "no platform's hardware is kept in until its backend is"
+        reason = "Shaman keeps no key in any other platform's hardware"
     )
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,7 +160,7 @@ const TPM: &str = "TPM 2.0";
     not(test),
     expect(
         dead_code,
-        reason = "no platform's hardware is kept in until its backend is"
+        reason = "each platform's backend gives only its own hardware's causes"
     )
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,7 +292,7 @@ pub(crate) fn platform_hardware() -> &'static str {
     not(test),
     expect(
         dead_code,
-        reason = "no platform's hardware is kept in until its backend is"
+        reason = "each platform's backend gives only its own hardware's reasons"
     )
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

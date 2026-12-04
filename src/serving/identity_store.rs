@@ -380,9 +380,9 @@ impl IdentityStore for BoundedStore {
 /// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Selection {
-    /// A release build, which keeps it in the platform credential store,
-    /// and in the file where that store cannot take it (ADR-0050), until
-    /// release builds keep it in hardware.
+    /// A release build, which keeps it in hardware where it can, and
+    /// otherwise only in the software its machine's identity policy allows
+    /// (ADR-0096).
     ReleaseBuild,
     /// A debug build, which keeps it in the file: every build is a program
     /// the platform credential store has never seen, and would ask its user
@@ -395,30 +395,15 @@ pub(crate) enum Selection {
     CargoRun,
     /// `SHAMAN_IDENTITY_STORE`, naming the one store whatever the build.
     Chosen(IdentityStoreChoice),
-    /// A release build as it will be once each platform's hardware can keep
-    /// a key (ADR-0096): in hardware where it can, and otherwise only in the
-    /// software its machine's identity policy allows.
-    #[cfg(test)]
-    ReleaseHardware,
 }
 
 /// Where a [`Selection`] keeps a new identity key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Creation {
-    /// In the platform credential store, and in the file where that store
-    /// cannot take it.
-    StoreElseFile,
     /// In this store alone: where it cannot keep the key, none is made.
     Only(IdentityStoreChoice),
     /// In hardware, and otherwise only in the software the machine's
     /// identity policy allows: never silently in software.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "release builds keep keys in hardware once each platform's hardware can"
-        )
-    )]
     HardwareFirst,
 }
 
@@ -461,11 +446,9 @@ impl Selection {
     /// Where it keeps a new key.
     pub(crate) fn creation(self) -> Creation {
         match self {
-            Self::ReleaseBuild => Creation::StoreElseFile,
+            Self::ReleaseBuild => Creation::HardwareFirst,
             Self::DebugBuild | Self::CargoRun => Creation::Only(IdentityStoreChoice::File),
             Self::Chosen(chosen) => Creation::Only(chosen),
-            #[cfg(test)]
-            Self::ReleaseHardware => Creation::HardwareFirst,
         }
     }
 
@@ -477,8 +460,6 @@ impl Selection {
     pub(crate) fn moves_file_into_store(self) -> bool {
         match self {
             Self::ReleaseBuild | Self::Chosen(IdentityStoreChoice::System) => true,
-            #[cfg(test)]
-            Self::ReleaseHardware => true,
             Self::DebugBuild
             | Self::CargoRun
             | Self::Chosen(IdentityStoreChoice::File | IdentityStoreChoice::Hardware) => false,
@@ -507,10 +488,22 @@ impl Selection {
         }
     }
 
+    /// Why a key kept in the file is moved into the platform credential
+    /// store, where it moves it, as the Log says.
+    pub(crate) fn why_moved_into_store(self) -> String {
+        match self {
+            Self::ReleaseBuild => {
+                "release builds keep a key already kept in software there rather than in a file"
+                    .to_owned()
+            }
+            _ => self.why(),
+        }
+    }
+
     /// Why a key is kept in the store it selects, as the Log says.
     pub(crate) fn why(self) -> String {
         match self {
-            Self::ReleaseBuild => "release builds keep it there".to_owned(),
+            Self::ReleaseBuild => "release builds keep it in hardware where they can".to_owned(),
             Self::DebugBuild => {
                 "debug builds keep it there unless SHAMAN_IDENTITY_STORE=system".to_owned()
             }
@@ -518,8 +511,6 @@ impl Selection {
                 "builds Cargo runs keep it there unless SHAMAN_IDENTITY_STORE=system".to_owned()
             }
             Self::Chosen(chosen) => format!("SHAMAN_IDENTITY_STORE={chosen} keeps it there"),
-            #[cfg(test)]
-            Self::ReleaseHardware => "release builds keep it in hardware where they can".to_owned(),
         }
     }
 }
@@ -872,17 +863,17 @@ mod tests {
         assert_eq!(answered, Stored::Found(b"kept".to_vec()));
     }
 
-    /// Release builds keep a new key in the platform credential store, and
-    /// debug builds and builds Cargo runs, whatever their profile, in the
-    /// file; `SHAMAN_IDENTITY_STORE` overrides any of them, naming the one
-    /// store a new key is kept in.
+    /// Release builds keep a new key in hardware first, and debug builds and
+    /// builds Cargo runs, whatever their profile, quietly in the file;
+    /// `SHAMAN_IDENTITY_STORE` overrides any of them, naming the one store a
+    /// new key is kept in.
     #[test]
     fn the_build_selects_the_store_and_shaman_identity_store_overrides_it() {
         use IdentityStoreChoice::{File, Hardware, System};
 
         assert_eq!(
             Selection::for_build(false, false, None).creation(),
-            Creation::StoreElseFile
+            Creation::HardwareFirst
         );
         assert_eq!(
             Selection::for_build(true, false, None).creation(),
@@ -895,10 +886,6 @@ mod tests {
         assert_eq!(
             Selection::for_build(true, true, None).creation(),
             Creation::Only(File)
-        );
-        assert_eq!(
-            Selection::ReleaseHardware.creation(),
-            Creation::HardwareFirst
         );
         assert_eq!(
             Selection::for_build(false, true, None).why(),
@@ -915,7 +902,6 @@ mod tests {
             }
         }
         assert!(Selection::ReleaseBuild.moves_file_into_store());
-        assert!(Selection::ReleaseHardware.moves_file_into_store());
         assert!(!Selection::DebugBuild.moves_file_into_store());
         assert!(!Selection::CargoRun.moves_file_into_store());
 

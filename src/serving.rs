@@ -4695,7 +4695,7 @@ mod tests {
                     IdentityKeeping {
                         store: store.clone(),
                         hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
-                        selection: Selection::ReleaseBuild,
+                        selection: Selection::Chosen(crate::runtime::IdentityStoreChoice::System),
                         channel: "test".to_owned(),
                         store_timeout: tokio::time::Duration::from_secs(10),
                     },
@@ -4855,7 +4855,7 @@ mod tests {
                     IdentityKeeping {
                         store: store.clone(),
                         hardware: std::sync::Arc::new(crate::serving::NoHardwareKeyStore),
-                        selection: Selection::ReleaseBuild,
+                        selection: Selection::Chosen(crate::runtime::IdentityStoreChoice::System),
                         channel: "test".to_owned(),
                         store_timeout: tokio::time::Duration::from_secs(10),
                     },

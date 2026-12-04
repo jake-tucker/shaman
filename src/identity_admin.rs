@@ -702,7 +702,7 @@ mod tests {
                 IdentityKeeping {
                     store: self.store.clone(),
                     hardware: self.hardware.clone(),
-                    selection: Selection::ReleaseHardware,
+                    selection: Selection::ReleaseBuild,
                     channel: "test".to_owned(),
                     store_timeout: Duration::from_secs(10),
                 },
