@@ -156,6 +156,11 @@ impl HostedServer {
         self.route.as_ref().expect("the Server Serves")
     }
 
+    /// Where its Peers dial it, to take offline or stall.
+    pub fn route_mut(&mut self) -> &mut ObservedTcpProxy {
+        self.route.as_mut().expect("the Server Serves")
+    }
+
     /// Changes one of its Settings, as its user would.
     pub async fn mutate_setting(&self, mutation: SettingMutation) {
         super::loopback_client()

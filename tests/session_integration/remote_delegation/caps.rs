@@ -30,13 +30,19 @@ async fn a_working_remote_subagent_counts_against_the_spawning_servers_concurren
             }),
         )
         .await;
-    assert!(refused.contains("broker.maxConcurrentSubagents"), "{refused}");
+    assert!(
+        refused.contains("broker.maxConcurrentSubagents"),
+        "{refused}"
+    );
     let directory = paired.serving.workspace().to_owned();
     let refused = delegating
         .client
         .refusal("spawn_subagent", remote_researcher(&directory))
         .await;
-    assert!(refused.contains("broker.maxConcurrentSubagents"), "{refused}");
+    assert!(
+        refused.contains("broker.maxConcurrentSubagents"),
+        "{refused}"
+    );
     paired.shutdown().await;
 }
 

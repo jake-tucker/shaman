@@ -31,6 +31,7 @@ use crate::support::provider::{ControlledProvider, ControlledProviderSession, as
 
 mod caps;
 mod follow_ups;
+mod posture;
 mod spawning;
 mod tree;
 
