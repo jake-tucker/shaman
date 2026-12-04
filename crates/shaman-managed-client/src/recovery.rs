@@ -12,7 +12,8 @@ use crate::protocol::{
 };
 
 use super::{
-    ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryFailure, RecoveryStatus, Upkeep,
+    Attachment, ManagedClient, ManagedClientConfig, ManagedEvent, RecoveryFailure, RecoveryStatus,
+    Upkeep,
     event_stream::{self, StreamOutcome},
     launcher::{self, ConnectStage, StartupError, StartupFailure},
     lifecycle::{self, Registration},
@@ -85,22 +86,51 @@ pub(super) async fn for_one_command(
     Ok((client, brought_about.then_some(health)))
 }
 
-/// A client of the Channel's Server where one is running, hearing its events, and `None` where none is: it launches,
-/// replaces and recovers nothing, so a Server stopped by hand stays stopped. Answers the health the Server was found
-/// with.
-pub(super) async fn attach_if_running(
-    config: ManagedClientConfig,
-) -> Result<Option<(ManagedClient, Health)>> {
-    let Registration { descriptor, health } = match lifecycle::inspect_registration(&config).await?
-    {
-        lifecycle::RegistrationInspection::Live(registration) => *registration,
-        lifecycle::RegistrationInspection::Missing
-        | lifecycle::RegistrationInspection::Stale(_)
-        | lifecycle::RegistrationInspection::Unreachable(_) => return Ok(None),
-    };
-    if health.lifecycle != LifecycleState::Ready {
-        return Ok(None);
+/// A client of the Channel's Server where one is running, hearing its events: see
+/// [`ManagedClient::attach_if_running`].
+pub(super) async fn attach_if_running(config: ManagedClientConfig) -> Result<Attachment> {
+    let deadline = tokio::time::Instant::now() + config.startup_timeout;
+    let mut interval = config.initial_readiness_interval;
+    loop {
+        let not_ready = match lifecycle::inspect_registration(&config).await? {
+            lifecycle::RegistrationInspection::Live(registration)
+                if registration.health.lifecycle == LifecycleState::Ready =>
+            {
+                return attach(&config, *registration).await;
+            }
+            lifecycle::RegistrationInspection::Live(registration) => {
+                match registration.health.lifecycle {
+                    LifecycleState::Stopping => "it is stopping".to_owned(),
+                    LifecycleState::Failed => "it failed".to_owned(),
+                    LifecycleState::Starting | LifecycleState::Ready | LifecycleState::Unknown => {
+                        "it is starting".to_owned()
+                    }
+                }
+            }
+            lifecycle::RegistrationInspection::Unreachable(reason) => {
+                format!("it does not answer: {reason}")
+            }
+            // Registered by none, or by one gone: running only where something holds the Channel's election, as a
+            // Server does on its way up and down.
+            lifecycle::RegistrationInspection::Missing
+            | lifecycle::RegistrationInspection::Stale(_) => {
+                if !lifecycle::channel_is_owned(&config)? {
+                    return Ok(Attachment::NoneRunning);
+                }
+                "it holds the channel and has not said it is ready".to_owned()
+            }
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Attachment::NotReady(not_ready));
+        }
+        tokio::time::sleep(interval).await;
+        interval = (interval * 2).min(config.max_readiness_interval);
     }
+}
+
+/// Attaches to the Server `registration` names, ready, opening its event stream.
+async fn attach(config: &ManagedClientConfig, registration: Registration) -> Result<Attachment> {
+    let Registration { descriptor, health } = registration;
     let http = crate::loopback_http_client();
     let stream = tokio::time::timeout(
         config.health_check_timeout,
@@ -116,7 +146,7 @@ pub(super) async fn attach_if_running(
     });
     let (descriptor_tx, descriptor) = watch::channel(descriptor);
     let client = client_of(
-        &config,
+        config,
         http,
         events,
         descriptor,
@@ -124,7 +154,7 @@ pub(super) async fn attach_if_running(
             _descriptor: descriptor_tx,
         },
     );
-    Ok(Some((client, health)))
+    Ok(Attachment::Attached(Box::new(client), Box::new(health)))
 }
 
 /// A client as `config` has it, and what keeps its Server named to it.
@@ -699,6 +729,37 @@ mod tests {
         );
         assert_eq!(INITIAL_RECOVERY_BACKOFF, Duration::from_millis(50));
         assert_eq!(MAX_RECOVERY_BACKOFF, Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn attaching_finds_no_server_where_none_holds_the_channel() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "attach")
+            .unwrap()
+            .with_startup_timeout(Duration::from_secs(60));
+        config.runtime.create_private_runtime_dir().unwrap();
+        assert!(matches!(
+            attach_if_running(config).await.unwrap(),
+            Attachment::NoneRunning
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_channel_held_by_a_server_not_yet_ready_is_waited_on_and_then_told_apart_from_none() {
+        use fs2::FileExt;
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "attach")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(50));
+        config.runtime.create_private_runtime_dir().unwrap();
+        // Held as a Server on its way up holds it, before it publishes where it answers.
+        let election = crate::channel::open_election_lock(&config.lock_path()).unwrap();
+        election.try_lock_exclusive().unwrap();
+        match attach_if_running(config).await.unwrap() {
+            Attachment::NotReady(why) => assert!(why.contains("holds the channel"), "{why}"),
+            Attachment::NoneRunning => panic!("a held channel is no channel without a server"),
+            Attachment::Attached(..) => panic!("nothing answers to attach to"),
+        }
     }
 
     #[test]

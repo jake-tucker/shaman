@@ -390,6 +390,16 @@ pub struct OutlookClient {
     commands: SessionCommands,
 }
 
+/// What [`ManagedClient::attach_if_running`] found.
+pub enum Attachment {
+    /// The Server running, ready, and the health it was found with.
+    Attached(Box<ManagedClient>, Box<Health>),
+    /// No Server runs, nor is any on its way up or down.
+    NoneRunning,
+    /// A Server is there and did not become ready in time, as this says why.
+    NotReady(String),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServerStatus {
     Missing,
@@ -457,10 +467,12 @@ impl ManagedClient {
         recovery::for_one_command(config).await
     }
 
-    /// A client of the Channel's Server where one is running and ready, hearing its event stream, and `None` where
-    /// none is: unlike [`Self::for_one_command`] it launches, replaces and recovers nothing, so a Server stopped by
-    /// hand stays stopped, as `shaman update` needs (ADR-0099). Answers the health the Server was found with.
-    pub async fn attach_if_running(config: ManagedClientConfig) -> Result<Option<(Self, Health)>> {
+    /// A client of the Channel's Server where one is running, hearing its event stream: unlike
+    /// [`Self::for_one_command`] it launches, replaces and recovers nothing, so a Server stopped by hand stays
+    /// stopped, as `shaman update` needs (ADR-0099). A Server there but not ready — starting, stopping, holding the
+    /// election unregistered, or not answering — is waited on for the startup timeout to become ready, and is
+    /// [`Attachment::NotReady`] after; [`Attachment::NoneRunning`] is the Channel held by no Server at all.
+    pub async fn attach_if_running(config: ManagedClientConfig) -> Result<Attachment> {
         recovery::attach_if_running(config).await
     }
 
