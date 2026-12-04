@@ -2,6 +2,8 @@
 
 _Says where ADR-0043's bound ends for the Agent's shell, as ADR-0067 says it for the Agent's file writes._
 
+_Narrowed by ADR-0099 for `shaman update`: when a Server is running it attaches as a Client, and when none is running it executes the shared updater core standalone without starting a Server so it respects a Manual stop and never starts a Server only to replace it. Its `--yes` flag follows the same Agent-shell boundary recorded here._
+
 A machine with no one at its screen has to reach a Relay and issue an Invite without the TUI (#613). `shaman relay` and `shaman serve` do that as a **Client**: they reach the Channel's Server as any Client does, starting it as one would, and speak to it over its loopback API with its token. Nothing about what they may do is theirs.
 
 **The logic stays in the Server.** Anything that would make a command differ from `/relay` or `/serve` is behind a route they share. `/serve` used to decide for itself whether to turn Serving on and to list the machine's addresses from its own process, so those moved to `POST /v1/pairing/serving`. Which ways an Invite offers by default is decided by `POST /v1/pairing/invites/offered`, and whether a Relay can be offered at all by one rule, `RelayWithheld::of`, that the picker and the route both read. Only the Client's rendering of each differs, so the Server's answers carry no Client's words: why a way is left out is typed (`WayLeftOut`), and each Client says what would put it right, in its own commands. Moving this fixed a fault in passing: `/serve` listed every interface address even for a listener bound to loopback, so an Invite could offer ways that could not work. Now the Server lists only what another machine could reach.
