@@ -8,6 +8,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -89,6 +90,22 @@ impl TreeEntry<'_> {
         guides.push_str(if self.spawned { "│ " } else { "  " });
         guides
     }
+}
+
+/// Where an entry of a tree works, as its middle line names it: its
+/// Workspace, with that Workspace's Icon, preceded by the Remote it lives on
+/// wherever that is another Server than the one heading the tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntryLocation<'a> {
+    /// The Remote it lives on, by the name this Client knows it by — or the
+    /// one the tree's Server gives it, where this Client holds no Pairing
+    /// with it or it is this machine — where it is not the tree's heading
+    /// Server.
+    pub remote: Option<String>,
+    /// The presented root of the Workspace it works in, on its own Server.
+    pub workspace_path: &'a Path,
+    /// The Icon Catalog name of that Workspace's Icon, where it has one.
+    pub workspace_icon: Option<&'a str>,
 }
 
 /// One step in the band's trail above an open Subagent's Session: where
@@ -362,6 +379,72 @@ impl SubagentTreeReading {
 
     pub fn apply(&mut self, change: SubagentTreeChange) {
         self.tree.apply(change);
+    }
+
+    /// Where `entry` works: its Workspace, and its Remote where that is not
+    /// the tree's heading Server.
+    pub fn location_of<'a>(&self, entry: &'a SubagentTreeEntry) -> EntryLocation<'a> {
+        let remote = entry
+            .origin
+            .as_deref()
+            .map(|named| match self.entry_reach(entry) {
+                Reach::Paired(Outlook::Remote(ours)) => ours,
+                Reach::Paired(Outlook::Local) | Reach::NotPaired { .. } => named.to_owned(),
+            });
+        EntryLocation {
+            remote,
+            workspace_path: &entry.workspace_path,
+            workspace_icon: entry.workspace_icon.as_deref(),
+        }
+    }
+
+    /// The Server and Workspace `entry`'s immediate parent works in, as the
+    /// tree's Server names them: the top-level Session's where the tree
+    /// holds no entry for its spawner.
+    fn parent_place(&self, entry: &SubagentTreeEntry) -> (Option<&str>, &Path) {
+        match self.entry_at(parent_key_of(entry)) {
+            Some(parent) => (parent.origin.as_deref(), &parent.workspace_path),
+            None => (None, &self.tree.top_level.workspace_path),
+        }
+    }
+
+    /// Whether `entry` lives on another Server, or works in another
+    /// Workspace, than the Session that spawned it.
+    pub fn differs_from_parent(&self, entry: &SubagentTreeEntry) -> bool {
+        self.parent_place(entry) != (entry.origin.as_deref(), entry.workspace_path.as_path())
+    }
+
+    /// What `entry`'s middle line names, where it has one: its location,
+    /// wherever its Server or Workspace differs from its immediate parent's.
+    /// An entry where its spawner works says nothing of where.
+    pub fn location_beneath_parent<'a>(
+        &self,
+        entry: &'a SubagentTreeEntry,
+    ) -> Option<EntryLocation<'a>> {
+        self.differs_from_parent(entry)
+            .then(|| self.location_of(entry))
+    }
+
+    /// Whether any Subagent of the tree lives on another Server or works in
+    /// another Workspace than the top-level Session, so the top-level entry
+    /// names its own Workspace too.
+    pub fn top_level_spans_locations(&self) -> bool {
+        let top = &self.tree.top_level.workspace_path;
+        self.tree
+            .subagents
+            .iter()
+            .any(|entry| entry.origin.is_some() || entry.workspace_path != *top)
+    }
+
+    /// Where the top-level Session works, which its entry names where
+    /// [`Self::top_level_spans_locations`] says the tree spans more than one
+    /// place.
+    pub fn top_level_location(&self) -> EntryLocation<'_> {
+        EntryLocation {
+            remote: None,
+            workspace_path: &self.tree.top_level.workspace_path,
+            workspace_icon: self.tree.top_level.workspace_icon.as_deref(),
+        }
     }
 
     /// Re-keys the tree's Origin in one atomic pass, and the names its
@@ -1435,5 +1518,114 @@ mod tests {
         let tree = follow.tree_for(&a(p)).unwrap();
         assert_eq!(tree.reference_to(Some("workshop"), r), None);
         assert!(follow.catalog_origins().is_empty());
+    }
+
+    #[test]
+    fn an_entry_names_its_place_only_where_it_differs_from_its_immediate_parent() {
+        let (p, same, moved, r, beside_r, apart_from_r) = (
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+        );
+        let at = |mut entry: SubagentTreeEntry, path: &str| {
+            entry.workspace_path = PathBuf::from(path);
+            entry
+        };
+        let mut heading = top(p, "Plan");
+        heading.workspace_path = PathBuf::from("/work");
+        let studio_pairing = Pairings::new(
+            None,
+            &[shaman_protocol::Remote {
+                name: "atelier".to_owned(),
+                fingerprint: "studio-fp".to_owned(),
+                ways: Vec::new(),
+                status: shaman_protocol::RemoteStatus::Available,
+                icon: None,
+            }],
+        );
+        let done = ActivityStatus::Completed;
+        let reading = SubagentTreeReading::new(
+            Outlook::Local,
+            SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: heading.clone(),
+                subagents: vec![
+                    at(subagent(same, p, 0, "A", "Same", done), "/work"),
+                    at(subagent(moved, p, 1, "B", "Moved", done), "/other"),
+                    at(
+                        on_remote(subagent(r, p, 2, "C", "Remote", done), "studio", None),
+                        "/work",
+                    ),
+                    at(
+                        on_remote(
+                            subagent(beside_r, r, 0, "D", "Beside", done),
+                            "studio",
+                            Some("studio"),
+                        ),
+                        "/work",
+                    ),
+                    at(
+                        on_remote(
+                            subagent(apart_from_r, r, 1, "E", "Apart", done),
+                            "studio",
+                            Some("studio"),
+                        ),
+                        "/elsewhere",
+                    ),
+                ],
+            },
+        )
+        .with_pairings(studio_pairing);
+        let entry = |id| {
+            reading
+                .snapshot()
+                .subagents
+                .iter()
+                .find(|entry| entry.session_id == id)
+                .unwrap()
+        };
+        let place = |id| {
+            reading
+                .location_beneath_parent(entry(id))
+                .map(|location| (location.remote, location.workspace_path.to_path_buf()))
+        };
+
+        assert_eq!(place(same), None);
+        assert_eq!(place(moved), Some((None, PathBuf::from("/other"))));
+        // On a Remote, named as this Client knows it, even in the same path.
+        assert_eq!(
+            place(r),
+            Some((Some("atelier".to_owned()), PathBuf::from("/work")))
+        );
+        // Beside its remote spawner: nothing to say.
+        assert_eq!(place(beside_r), None);
+        // Apart from it: its Remote is still named, the heading's being
+        // another Server.
+        assert_eq!(
+            place(apart_from_r),
+            Some((Some("atelier".to_owned()), PathBuf::from("/elsewhere")))
+        );
+        assert!(reading.top_level_spans_locations());
+        assert_eq!(
+            reading.top_level_location(),
+            EntryLocation {
+                remote: None,
+                workspace_path: Path::new("/work"),
+                workspace_icon: None,
+            }
+        );
+
+        let alone = SubagentTreeReading::new(
+            Outlook::Local,
+            SubagentTreeSnapshot {
+                revision: SubagentTreeRevision::INITIAL,
+                top_level: heading,
+                subagents: vec![at(subagent(same, p, 0, "A", "Same", done), "/work")],
+            },
+        );
+        assert!(!alone.top_level_spans_locations());
     }
 }
