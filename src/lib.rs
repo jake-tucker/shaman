@@ -1,6 +1,10 @@
 mod attachments;
 mod broker;
 pub mod broker_stdio;
+/// The updater's compile-time seal `build.rs` decides by, held to its rules by the library's tests.
+#[cfg(test)]
+#[path = "../build/seal.rs"]
+mod build_seal;
 mod change_count;
 pub mod cli;
 mod clock;

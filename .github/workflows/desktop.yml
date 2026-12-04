@@ -54,6 +54,8 @@ on:
       # The root package, which the Server-backed tests run a Server of: what it is built from.
       - src/**
       - migrations/**
+      - build.rs
+      - build/**
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml

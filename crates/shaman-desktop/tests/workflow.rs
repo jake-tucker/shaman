@@ -16,9 +16,9 @@ fn root() -> PathBuf {
         .unwrap()
 }
 
-/// What the root package is built from beside the workspace's manifest and lock: its source, and the migrations
-/// `embed_migrations!` compiles into it.
-const ROOT_PACKAGE_SOURCES: [&str; 2] = ["src/**", "migrations/**"];
+/// What the root package is built from beside the workspace's manifest and lock: its source, the migrations
+/// `embed_migrations!` compiles into it, and the build script that seals its updater, with what it decides by.
+const ROOT_PACKAGE_SOURCES: [&str; 4] = ["src/**", "migrations/**", "build.rs", "build/**"];
 
 /// A package of the workspace: the directory it is in, and the workspace packages it depends on by kind.
 struct Package {
