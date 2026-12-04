@@ -887,6 +887,47 @@ mod tests {
         snapshot
     }
 
+    #[test]
+    fn the_banner_answers_for_the_remote_the_open_subagent_lives_on_beside_the_outlook() {
+        let (mut model, p, r, _) = local_tree_with_remote_subagents();
+        open_attached(
+            &mut model,
+            SessionReference::new(studio(), r),
+            remote_subagent_snapshot(r, p),
+        );
+        let recovering = |model: &mut ClientModel| {
+            model
+                .apply(ClientEvent::Catalog {
+                    origin: studio(),
+                    event: Box::new(ManagedEvent::Recovering(crate::events::RecoveryStatus {
+                        attempt: 1,
+                        retry_in: std::time::Duration::from_secs(5),
+                        unreachable: None,
+                    })),
+                    moment: Instant::now(),
+                })
+                .unwrap();
+            model.apply(ClientEvent::GraceElapsed(studio())).unwrap();
+        };
+        recovering(&mut model);
+
+        assert_eq!(model.outlook(), &Outlook::Local);
+        assert_eq!(
+            model.unreachable_remote().map(|remote| remote.name),
+            Some("studio"),
+            "the open subagent's remote stopped answering, though the outlook faces this machine"
+        );
+
+        let _ = model.apply(ClientEvent::Reader(ReaderAct::OpenSession(
+            SessionReference::new(Outlook::Local, p),
+            Instant::now(),
+        )));
+        assert!(
+            model.unreachable_remote().is_none(),
+            "back on the parent, the outlook's own server answers"
+        );
+    }
+
     /// `P` open on Local, its tree holding `R`, a remote brokered Subagent
     /// on studio, and `C`, which `R` spawned there.
     fn local_tree_with_remote_subagents() -> (ClientModel, SessionId, SessionId, SessionId) {

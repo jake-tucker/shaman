@@ -939,6 +939,9 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
     let (top, ledger) = (SessionId::new(), SessionId::new());
     let studio = Outlook::Remote(OUR_NAME.to_owned());
     let mut application = client(here, false, Some(None));
+    let mut parent = failed_session_snapshot(top, PromptId::new(), "Open work", here);
+    parent.session.status = SessionStatus::Active;
+    parent.turns[0].status = TurnStatus::Active;
     open_tree(
         &mut application,
         here,
@@ -959,10 +962,14 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
     );
     let remote = SessionReference::new(studio.clone(), ledger);
     click_aside_row(&mut application, "Bind the ledger");
+    let mut working_there = peer_owned_subagent(ledger, top, "laptop");
+    working_there.session.status = SessionStatus::Active;
+    working_there.session.working_since = Some(shaman::protocol::SessionTimestamp::now());
+    working_there.turns[0].status = TurnStatus::Active;
     application
         .handle_event(ApplicationEvent::OriginSessionAttached {
             reference: remote,
-            snapshot: peer_owned_subagent(ledger, top, "laptop"),
+            snapshot: working_there,
         })
         .expect("attach the remote subagent");
 
@@ -976,14 +983,53 @@ fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answerin
             }),
         })
         .expect("hear studio stop answering");
-    crate::tui_rendering::support::grace_elapses(&mut application, studio);
+    crate::tui_rendering::support::grace_elapses(&mut application, studio.clone());
 
     let rows = main_rows(&application);
     assert!(
-        rows.iter()
-            .any(|row| row.contains("studio is unreachable · retrying in")),
+        rows[0].trim_start().starts_with("studio [unreachable]"),
+        "the header marks the open subagent's remote unreachable: {rows:#?}"
+    );
+    let text = rows.join("\n");
+    assert!(
+        text.contains("studio is unreachable · retrying in"),
         "the banner names the remote the open subagent lives on, though the outlook \
-         faces another server: {rows:#?}"
+         faces another server: {text}"
+    );
+    assert!(
+        text.contains("Working when studio last answered")
+            && !text.contains("Working when studio last answered ("),
+        "the subagent's timer stands still: {text}"
+    );
+    let ApplicationTransition::RetryCatalogOrigin(retry) =
+        press_text(&mut application, "Try again")
+    else {
+        panic!("the banner's affordance retries the remote");
+    };
+    assert_eq!(
+        retry.outlook(),
+        &studio,
+        "the banner's retry asks the open subagent's remote"
+    );
+
+    // Back on the parent, which this machine answers for, the remote subagent
+    // stays in its picker with no Stop until its remote answers.
+    assert_eq!(
+        press_key(&mut application, crossterm::event::KeyCode::Esc),
+        ApplicationTransition::ViewAndAttachSession(SessionReference::new(Outlook::Local, top)),
+    );
+    application
+        .handle_event(ApplicationEvent::SessionAttached(parent))
+        .expect("attach the parent again");
+    press_key(&mut application, crossterm::event::KeyCode::Down);
+    let picker = main_rows(&application).join("\n");
+    assert!(
+        picker.contains("Ledger · studio · ledger: Bind the ledger") && !picker.contains("x stop"),
+        "the picker offers no stop for a subagent whose remote does not answer: {picker}"
+    );
+    assert_eq!(
+        press_key(&mut application, crossterm::event::KeyCode::Char('x')),
+        ApplicationTransition::Continue
     );
 }
 

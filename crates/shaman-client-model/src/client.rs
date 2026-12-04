@@ -1522,19 +1522,32 @@ impl ClientModel {
         self.connection.present_recovery(origin);
     }
 
-    /// The Remote the Outlook is turned toward, once its loss is the
-    /// reader's to see — outlived its grace — with the schedule its recovery
-    /// is on. That is narrower than the glossary's Unreachable, which
-    /// [`Connection::is_unreachable`] answers from the first failed attempt:
-    /// this is what a banner draws, so a momentary drop draws nothing.
-    /// Nothing is answered for a Remote the Outlook has left, nor for the
-    /// Client's own Server, whose loss stands the whole frame down instead.
+    /// The Remote the open Session lives on — or, where none is open, the
+    /// one the Outlook is turned toward — once its loss is the reader's to
+    /// see — outlived its grace — with the schedule its recovery is on. A
+    /// remote Subagent opened inside a tree spanning Servers lives apart from
+    /// the Outlook, which stays live beside it, so the banner answers for
+    /// where the open Session lives. That is narrower than the glossary's
+    /// Unreachable, which [`Connection::is_unreachable`] answers from the
+    /// first failed attempt: this is what a banner draws, so a momentary drop
+    /// draws nothing. Nothing is answered for a Remote the client has left,
+    /// nor for the Client's own Server, whose loss stands the whole frame
+    /// down instead.
     pub fn unreachable_remote(&self) -> Option<UnreachableRemote<'_>> {
-        let recovery = self.connection.presented_recovery(&self.outlook)?;
+        let origin = self.banner_origin();
+        let recovery = self.connection.presented_recovery(origin)?;
         Some(UnreachableRemote {
-            name: self.outlook.remote_name()?,
+            name: origin.remote_name()?,
             recovery,
         })
+    }
+
+    /// The Origin whose reach the banner answers for: where the open Session
+    /// lives, and otherwise the Outlook.
+    pub fn banner_origin(&self) -> &Outlook {
+        self.open
+            .route()
+            .map_or(&self.outlook, |route| &route.origin)
     }
 
     /// Whether the Remote the Outlook is currently turned toward is Unreachable.

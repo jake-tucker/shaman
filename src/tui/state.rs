@@ -2279,23 +2279,13 @@ impl TuiState {
         self.model.connection().presented_recovery(outlook).cloned()
     }
 
-    /// The Origin whose reach the banner above the composer answers for: the
-    /// Server the open Session lives on — a remote Subagent opened inside a
-    /// tree spanning Servers lives apart from the Outlook — and otherwise the
-    /// one the Outlook is turned toward.
-    pub(super) fn banner_origin(&self) -> &Outlook {
-        self.model
-            .open()
-            .route()
-            .map_or(self.model.outlook(), |route| &route.origin)
-    }
-
-    /// The Remote the banner answers for while it is Unreachable, and the
-    /// schedule its recovery is on — what the banner above the composer is
-    /// drawn from. Nothing is answered for a Remote the client has left.
+    /// The Remote the banner above the composer answers for while it is
+    /// Unreachable, as the shared model says — where the open Session lives,
+    /// else the Outlook — and the schedule its recovery is on.
     pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
-        let origin = self.banner_origin();
-        Some((origin.remote_name()?, self.presented_recovery(origin)?))
+        self.model
+            .unreachable_remote()
+            .map(|remote| (remote.name, remote.recovery.clone()))
     }
 
     /// Whether the whole-frame modal stands. Only this machine's own Server
@@ -7556,7 +7546,7 @@ impl Application {
         if let Some(affordance) = banner
             && affordance.contains(position)
         {
-            let origin = self.state.banner_origin().clone();
+            let origin = self.state.model.banner_origin().clone();
             return self.invoke_semantic(SemanticCommandId::RemoteRetry.on_origin(origin));
         }
         // A thumbnail is drawn over the rows of the composer or Transcript it

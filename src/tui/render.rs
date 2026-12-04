@@ -8760,6 +8760,17 @@ fn header_orientation_readings(
             remote,
             SemanticCommandId::ConnectOpen,
         ));
+        // The open Session's Remote, once its loss is the reader's to see,
+        // is marked unreachable beside its name, as its Sidebar row is: a
+        // remote Subagent open beside the Outlook says so here, the Outlook's
+        // own Server staying live.
+        if state
+            .model
+            .unreachable_remote()
+            .is_some_and(|unreachable| unreachable.name == remote)
+        {
+            readings.push(ExecutionReading::inert(" [unreachable]"));
+        }
     }
     if detail.shows_secondary() {
         if !readings.is_empty() {
@@ -9170,7 +9181,7 @@ fn render_unreachable_banner(
     );
     // The affordance reads what a press on it does, and is the whole of what
     // that press has to land within: a login, where one is needed.
-    let reason = state.unreachable_reason(state.banner_origin());
+    let reason = state.unreachable_reason(state.model.banner_origin());
     let offer = unreachable_reason::offer(reason);
     // It, and why above it, stand over whatever the Transcript drew there,
     // so each is painted the whole way across.
@@ -9451,7 +9462,12 @@ fn connection_status_text(state: &TuiState, detail: ResponsiveDetail) -> String 
         "Connection failed".to_owned()
     } else if state.model.connection().manually_stopped() {
         "Server stopped".to_owned()
-    } else if state.unreachable_remote().is_some() {
+    // As the wide line does, this reports the Server the Outlook is turned
+    // toward and no other: a remote Subagent open beside the Outlook says
+    // its Remote's loss in its own banner and header.
+    } else if state.model.outlook().remote_name().is_some()
+        && state.presented_recovery(state.model.outlook()).is_some()
+    {
         "Unreachable".to_owned()
     } else if state.presented_recovery(state.model.outlook()).is_some() {
         "Recovering".to_owned()
