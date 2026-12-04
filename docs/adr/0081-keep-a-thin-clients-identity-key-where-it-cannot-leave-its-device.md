@@ -2,6 +2,8 @@
 
 _Follows ADR-0077, which left where a thin Client keeps its key to a decision of its own, and ADR-0080, which has the app hand the core a way to sign with it. Leaves ADR-0050 as it is: a Server's key stays in the platform credential store, and a Server key that never leaves hardware remains #513._
 
+_Update: Server hardware-backed identity keys have since been decided in ADR-0096 and ADR-0097, superseding ADR-0050 while leaving every thin-Client decision here untouched._
+
 A thin Client's identity key is what each of its Remotes pins and the whole of each Relay Login it holds, and what it opens includes Agents running commands on every Serving machine. On a phone that key is made inside the device's secure hardware, the Secure Enclave on iOS, and never exists outside it. The app keeps only a blob that the same chip alone can use, as a Keychain item that stays on the device, and the core signs by asking the app. This was chosen because it is the one property that cannot be added later: a key that was ever readable cannot be made unreadable, so changing it means a new key and pairing again with every Server. Its cost also falls where it is cheapest. ADR-0080 already has the core sign through the app, and pairing again is one scan for each Server.
 
 So a thin Client's identity does not travel. A phone that is new, erased, or restored from another phone's backup is a new Peer and pairs again with each Server it is to see.
