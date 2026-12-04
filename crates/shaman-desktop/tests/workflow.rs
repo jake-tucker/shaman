@@ -553,6 +553,9 @@ fn desktop_walks_doc_covers_both_walks_and_provider_pin_list() {
         "## The long walk",
         "## The short walk",
         "## Read again when a provider's pin moves",
+        // `install.sh` installs a Mac from the updater's `.zip`, while the `.dmg` stays the browser's path.
+        "macOS, from a browser: open the `.dmg`",
+        "macOS, from `install.sh`: it installs from the `.zip`",
         "VoiceOver",
         "Narrator",
         "gh release download",
