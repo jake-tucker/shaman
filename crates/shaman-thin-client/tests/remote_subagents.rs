@@ -9,14 +9,23 @@
 //!
 //! A Subagent its Agent spawned on the other Server through the Broker stands
 //! in the tree of the Session that spawned it, named by its key, and opens
-//! and stops there; and a Session opened from inside a tree on its own
-//! Server is that tree's as any is.
+//! and stops there; what it asks there is answered from the phone inside
+//! that tree; while its Server does not answer the Server heading the tree,
+//! its entry stands dimmed and does nothing, until it answers again; and a
+//! Session opened from inside a tree on its own Server is that tree's as any
+//! is.
 
 mod support;
 
-use shaman::protocol::Way;
-use shaman_thin_client::{Outlook, PairingOutcome};
-use support::{Phone, SCRIPTED, ServingServer, WORKING};
+use shaman::{
+    protocol::{Approval, ApprovalId, ApprovalSubject, Decision, SessionId, TurnStatus, Way},
+    provider::{AttributedProviderEvent, ProviderEvent, ProviderEventAttribution},
+};
+use shaman_thin_client::{
+    BarKind, DecisionKind, Intervention, Outlook, PairingOutcome, Review, ReviewOpens,
+    SubagentTree, TreeRow,
+};
+use support::{Cut, Gate, Phone, SCRIPTED, Script, ServingServer, WORKING};
 
 async fn pair(phone: &Phone, server: &ServingServer, name: &str) {
     let invite = server
@@ -290,6 +299,7 @@ async fn a_subagent_spawned_on_another_server_opens_there_inside_its_parents_tre
             .any(|row| row.title == "Write the parser" && row.stop.is_none())
     })
     .await;
+    stopped_on(&lab, &session).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -376,4 +386,186 @@ async fn a_session_opened_from_inside_another_servers_tree_steps_back_as_that_se
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(phone.notice_until(|_| true).await, None);
     assert_eq!(standing(&phone.outlook().await), Some("desk"));
+}
+
+/// Has the scripted Session `script` is of hear `event`, as its own.
+fn say(script: &Script, event: ProviderEvent) {
+    script
+        .send(Ok(AttributedProviderEvent {
+            attribution: ProviderEventAttribution::OwningSession,
+            event,
+        }))
+        .expect("the scripted Session hears");
+}
+
+/// Reads the Session a tree's `reference` names on `server`, the Server
+/// holding it, until its latest Turn settles interrupted: the stop the phone
+/// asked reached it there.
+async fn stopped_on(server: &ServingServer, reference: &str) {
+    let (_, id) = reference
+        .rsplit_once('/')
+        .expect("a reference names its Session");
+    let session: SessionId =
+        serde_json::from_value(serde_json::json!(id)).expect("a reference's Session reads");
+    tokio::time::timeout(support::PROGRESS_DEADLINE, async {
+        loop {
+            let read = server.read(session).await;
+            if read.turns.last().map(|turn| turn.status) == Some(TurnStatus::Interrupted) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stop reaches the Subagent where it works, which settles interrupted");
+}
+
+/// The row of the Subagent titled `title` in `sheet`.
+fn row_titled<'a>(sheet: &'a SubagentTree, title: &str) -> Option<&'a TreeRow> {
+    sheet.rows.iter().find(|row| row.title == title)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_on_another_server_is_answered_from_the_phone_and_stands_dimmed_while_that_server_is_silent()
+ {
+    let desk = ServingServer::start_heeding_remotes_closely("thin-remote-answer-desk").await;
+    let lab = ServingServer::start_heeding_remotes_closely("thin-remote-answer-lab").await;
+    // The desk reaches the lab through a way the test can cut; the phone
+    // reaches it directly.
+    let way = Gate::open(lab.serving_address()).await;
+    desk.pair_with_through(&lab, "build", way.address()).await;
+    let phone = Phone::new();
+    pair(&phone, &desk, "desk").await;
+    pair(&phone, &lab, "lab").await;
+    let holder = tempfile::tempdir().expect("make the Workspaces' directory");
+    let here = holder.path().join("desk").join(SCRIPTED);
+    let there = holder.path().join("lab").join(SCRIPTED);
+    std::fs::create_dir_all(&here).expect("make the desk's Workspace");
+    std::fs::create_dir_all(&there).expect("make the lab's Workspace");
+    desk.begin(&here, "Plan the week").await;
+    let mut broker = desk.broker().await;
+    broker
+        .call(
+            "spawn_subagent",
+            serde_json::json!({
+                "provider": "none",
+                "model": "scripted",
+                "name": "Parser",
+                "description": "Write the parser",
+                "prompt": "Write the parser.",
+                "origin": "build",
+                "directory": there,
+            }),
+        )
+        .await;
+    let parsing = lab.script().await;
+
+    let plan = listed(&phone, "Plan the week").await;
+    let planning = phone.open(&plan);
+    let tree = planning.tree();
+    let sheet = tree
+        .until(|sheet| row_titled(sheet, "Write the parser").is_some_and(|row| row.stop.is_some()))
+        .await;
+    let session = row_titled(&sheet, "Write the parser")
+        .and_then(|row| row.session.clone())
+        .expect("it opens on the lab");
+
+    // Intervene: what it asks on the lab marks the parent's bar, whose
+    // Review pushes it inside the desk's tree, where the phone answers it.
+    let asked = Approval {
+        id: ApprovalId::new(),
+        subject: ApprovalSubject::Command {
+            command: "cargo nextest run".to_owned(),
+            cwd: None,
+            actions: Vec::new(),
+        },
+        reason: None,
+    };
+    say(
+        &parsing,
+        ProviderEvent::ApprovalRequested {
+            approval: asked.clone(),
+            tool_activity_id: None,
+        },
+    );
+    let framed = planning
+        .frame_until(|frame| {
+            frame.bar.as_ref().is_some_and(|bar| {
+                bar.kind == BarKind::Waiting && bar.words == "Parser needs approval"
+            })
+        })
+        .await;
+    let Some(Review {
+        opens: ReviewOpens::Session { session: reviewed },
+        ..
+    }) = framed.bar.and_then(|bar| bar.review)
+    else {
+        panic!("Review pushes the remote Subagent's Session");
+    };
+    assert_eq!(reviewed, session);
+    let within = support::Window::reading(
+        phone
+            .window
+            .open_session_within(session.clone(), plan.clone()),
+    );
+    let presenting = within
+        .frame_until(|frame| matches!(frame.intervention, Some(Intervention::Approval { .. })))
+        .await;
+    let Some(Intervention::Approval { approval }) = presenting.intervention else {
+        unreachable!()
+    };
+    assert_eq!(approval.reference, asked.id.to_string());
+    within
+        .session
+        .decide(approval.reference, DecisionKind::AcceptOnce)
+        .await
+        .expect("answered from the phone");
+    assert_eq!(
+        lab.decisions_until(1).await,
+        [(asked.id, Decision::Accept)],
+        "the phone's answer reaches the Subagent on the lab"
+    );
+    planning
+        .frame_until(|frame| {
+            frame
+                .bar
+                .as_ref()
+                .is_some_and(|bar| bar.kind == BarKind::Working)
+        })
+        .await;
+
+    // Disconnect: the lab silent to the desk, the desk's tree stands its
+    // entry dimmed, not answering, with no stop.
+    way.cut(Cut::Refusing);
+    way.shut_now();
+    let silent = tree
+        .until(|sheet| row_titled(sheet, "Write the parser").is_some_and(|row| row.dimmed))
+        .await;
+    let row = row_titled(&silent, "Write the parser").expect("its entry stays");
+    assert_eq!(row.stop, None, "nothing not answering is stopped");
+    assert_eq!(row.session, None, "nothing not answering opens");
+    assert_eq!(
+        row.line.as_deref(),
+        Some("Parser · not answering"),
+        "{row:?}"
+    );
+
+    // The lab answering again, the entry is the phone's to act on again,
+    // and stopped from the phone, it stops on the lab.
+    way.mend();
+    way.open_now();
+    tree.until(|sheet| {
+        row_titled(sheet, "Write the parser").is_some_and(|row| !row.dimmed && row.stop.is_some())
+    })
+    .await;
+    planning
+        .session
+        .stop_subagent(session.clone())
+        .await
+        .expect("stopped");
+    stopped_on(&lab, &session).await;
+    tree.until(|sheet| {
+        row_titled(sheet, "Write the parser").is_some_and(|row| row.stop.is_none() && !row.dimmed)
+    })
+    .await;
 }

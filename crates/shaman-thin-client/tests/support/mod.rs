@@ -124,6 +124,10 @@ struct Starting {
     /// Whether its Provider is an ACP Provider, which takes no steer and
     /// stops no Subagent alone.
     acp: bool,
+    /// Whether it follows its Remotes at a test's pace: its streams kept
+    /// alive and a Remote held silent, or tried again, within a fraction of
+    /// a second, rather than a Server's own seconds.
+    heeds_remotes_closely: bool,
 }
 
 impl ServingServer {
@@ -139,6 +143,22 @@ impl ServingServer {
             channel,
             Starting {
                 offers_a_model: true,
+                ..Starting::default()
+            },
+        )
+        .await
+    }
+
+    /// A Server whose Provider offers its one Model, as
+    /// [`Self::start_offering_a_model`] starts one, following its Remotes
+    /// at a test's pace, so a Remote it spawned a Subagent on is held silent,
+    /// and heard again, within a fraction of a second.
+    pub async fn start_heeding_remotes_closely(channel: &str) -> Self {
+        Self::starting(
+            channel,
+            Starting {
+                offers_a_model: true,
+                heeds_remotes_closely: true,
                 ..Starting::default()
             },
         )
@@ -177,6 +197,7 @@ impl ServingServer {
             offers_a_model,
             invite_ttl,
             acp,
+            heeds_remotes_closely,
         } = starting;
         let state = tempfile::tempdir().expect("create the Server's state directory");
         let config_root = tempfile::tempdir().expect("create the Server's config root");
@@ -187,6 +208,19 @@ impl ServingServer {
             .with_config_dir(config_root.path())
             .with_current_dir(std::env::temp_dir());
         let defaults = ServerTimings::default();
+        let defaults = if heeds_remotes_closely {
+            ServerTimings {
+                sse_keepalive_interval: Duration::from_millis(50),
+                orphaned_subagent_retry: Duration::from_millis(50),
+                remote_retry_interval: Duration::from_millis(50),
+                remote_subagent_retry_max: Duration::from_millis(200),
+                remote_silence_limit: Duration::from_millis(500),
+                remote_reach_timeout: Duration::from_secs(2),
+                ..defaults
+            }
+        } else {
+            defaults
+        };
         let timings = ServerTimings {
             shutdown_grace: Duration::from_millis(5),
             invite_ttl: invite_ttl.unwrap_or(defaults.invite_ttl),
@@ -256,9 +290,14 @@ impl ServingServer {
     /// Pairs this Server with `other`, as a Peer of it that knows it as
     /// `name`.
     pub async fn pair_with(&self, other: &ServingServer, name: &str) {
-        let invite = other
-            .invite(vec![Way::Direct(other.serving_address())])
+        self.pair_with_through(other, name, other.serving_address())
             .await;
+    }
+
+    /// Pairs this Server with `other`, as [`Self::pair_with`] does, reaching
+    /// it at `way` alone: a [`Gate`] to it, say, which the test may cut.
+    pub async fn pair_with_through(&self, other: &ServingServer, name: &str, way: SocketAddr) {
+        let invite = other.invite(vec![Way::Direct(way)]).await;
         let remote = self
             .client
             .redeem_invite(RedeemInviteRequest {
