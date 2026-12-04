@@ -85,6 +85,48 @@ pub(super) async fn for_one_command(
     Ok((client, brought_about.then_some(health)))
 }
 
+/// A client of the Channel's Server where one is running, hearing its events, and `None` where none is: it launches,
+/// replaces and recovers nothing, so a Server stopped by hand stays stopped. Answers the health the Server was found
+/// with.
+pub(super) async fn attach_if_running(
+    config: ManagedClientConfig,
+) -> Result<Option<(ManagedClient, Health)>> {
+    let Registration { descriptor, health } = match lifecycle::inspect_registration(&config).await?
+    {
+        lifecycle::RegistrationInspection::Live(registration) => *registration,
+        lifecycle::RegistrationInspection::Missing
+        | lifecycle::RegistrationInspection::Stale(_)
+        | lifecycle::RegistrationInspection::Unreachable(_) => return Ok(None),
+    };
+    if health.lifecycle != LifecycleState::Ready {
+        return Ok(None);
+    }
+    let http = crate::loopback_http_client();
+    let stream = tokio::time::timeout(
+        config.health_check_timeout,
+        event_stream::open(&http, &descriptor),
+    )
+    .await
+    .map_err(|_| anyhow!("the server's event stream did not open"))?
+    .map_err(|error| anyhow!("could not open the server's event stream: {error}"))?;
+    let (events_tx, events) = mpsc::channel(32);
+    let instance_id = descriptor.identity.instance_id;
+    tokio::spawn(async move {
+        let _ = event_stream::consume(stream, &events_tx, instance_id).await;
+    });
+    let (descriptor_tx, descriptor) = watch::channel(descriptor);
+    let client = client_of(
+        &config,
+        http,
+        events,
+        descriptor,
+        Upkeep::Found {
+            _descriptor: descriptor_tx,
+        },
+    );
+    Ok(Some((client, health)))
+}
+
 /// A client as `config` has it, and what keeps its Server named to it.
 fn client_of(
     config: &ManagedClientConfig,

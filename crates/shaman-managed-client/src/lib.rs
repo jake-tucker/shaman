@@ -457,6 +457,13 @@ impl ManagedClient {
         recovery::for_one_command(config).await
     }
 
+    /// A client of the Channel's Server where one is running and ready, hearing its event stream, and `None` where
+    /// none is: unlike [`Self::for_one_command`] it launches, replaces and recovers nothing, so a Server stopped by
+    /// hand stays stopped, as `shaman update` needs (ADR-0099). Answers the health the Server was found with.
+    pub async fn attach_if_running(config: ManagedClientConfig) -> Result<Option<(Self, Health)>> {
+        recovery::attach_if_running(config).await
+    }
+
     pub async fn next(&mut self) -> Option<ManagedEvent> {
         self.events.recv().await
     }
