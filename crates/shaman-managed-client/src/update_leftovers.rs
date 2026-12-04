@@ -1,0 +1,102 @@
+//! What an update on Windows leaves beside an install for a later start to sweep (ADR-0100): a running executable
+//! cannot be removed there, only renamed, so the `shaman.exe` an open TUI or a Keeper still runs, and the
+//! `shaman-desktop.exe` the app ran, wait as `.shaman.old.<id>` and `.shaman-desktop.old.<id>` — and the icon beside
+//! them as `.app-icon-256.old.<id>` — until whichever of `shaman` and `shaman-desktop` starts next finds them let go.
+//!
+//! No sweep is made while an update is being applied, whose rollback may still need what it set aside.
+
+use std::path::Path;
+
+use fs2::FileExt;
+
+use crate::protocol::update::{APPLY_JOURNAL_FILE, APPLY_LOCK_FILE};
+
+/// Whether `name` is one an update sets aside beside an install on Windows.
+pub fn is_set_aside(name: &str) -> bool {
+    (name.starts_with(".shaman") || name.starts_with(".app-icon-256")) && name.contains(".old.")
+}
+
+/// Removes every file an update set aside in `install_dir` that is no longer in use, leaving each still in use for a
+/// later start, unless an update is being applied now under the Channel's data directory `data_dir`. Answers how many
+/// it removed.
+pub fn sweep_set_aside(install_dir: &Path, data_dir: &Path) -> usize {
+    if applying(data_dir) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_set_aside(&name) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) => tracing::debug!("{name} is still in use: {error}"),
+        }
+    }
+    removed
+}
+
+/// Whether an update is being applied under `data_dir`: its journal stands, or its helper holds the apply lock.
+fn applying(data_dir: &Path) -> bool {
+    let updates = data_dir.join("updates");
+    if updates.join(APPLY_JOURNAL_FILE).exists() {
+        return true;
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(updates.join(APPLY_LOCK_FILE))
+    {
+        Ok(lock) => lock.try_lock_exclusive().is_err(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_update_set_aside_is_swept_and_nothing_else() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        for name in [
+            ".shaman.old.ab12",
+            ".shaman-desktop.old.ab12",
+            ".app-icon-256.old.ab12",
+            ".shaman.old.ab12.failed",
+            "shaman.exe",
+            ".shaman.new.ab12",
+        ] {
+            std::fs::write(install.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(sweep_set_aside(install.path(), data.path()), 4);
+        let mut left: Vec<_> = std::fs::read_dir(install.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".shaman.new.ab12", "shaman.exe"]);
+    }
+
+    #[test]
+    fn nothing_is_swept_while_an_update_is_applied() {
+        let install = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(install.path().join(".shaman.old.ab12"), b"x").unwrap();
+        std::fs::create_dir_all(data.path().join("updates")).unwrap();
+        let lock =
+            std::fs::File::create(data.path().join("updates").join(APPLY_LOCK_FILE)).unwrap();
+        lock.lock_exclusive().unwrap();
+        assert_eq!(sweep_set_aside(install.path(), data.path()), 0);
+        FileExt::unlock(&lock).unwrap();
+        std::fs::write(data.path().join("updates").join(APPLY_JOURNAL_FILE), b"{}").unwrap();
+        assert_eq!(sweep_set_aside(install.path(), data.path()), 0);
+        std::fs::remove_file(data.path().join("updates").join(APPLY_JOURNAL_FILE)).unwrap();
+        assert_eq!(sweep_set_aside(install.path(), data.path()), 1);
+    }
+}

@@ -59,6 +59,13 @@ pub struct UpdaterTimings {
     pub request_timeout: Duration,
     /// How long a download may go without a byte arriving before it is given up.
     pub download_idle_timeout: Duration,
+    /// How long an apply waits for the Server it replaces to stop and let the Channel go.
+    pub stop_timeout: Duration,
+    /// How long an apply waits for the new Server to be ready before it rolls the update back.
+    pub health_timeout: Duration,
+    /// How long an apply gives the desktop app to close of itself once the update is committed, and then once asked.
+    pub desktop_exit_wait: Duration,
+    pub desktop_close_wait: Duration,
 }
 
 impl Default for UpdaterTimings {
@@ -72,6 +79,10 @@ impl Default for UpdaterTimings {
             apply_watchdog: Duration::from_secs(10),
             request_timeout: Duration::from_secs(60),
             download_idle_timeout: Duration::from_secs(60),
+            stop_timeout: Duration::from_secs(30),
+            health_timeout: Duration::from_secs(60),
+            desktop_exit_wait: Duration::from_secs(3),
+            desktop_close_wait: Duration::from_secs(5),
         }
     }
 }

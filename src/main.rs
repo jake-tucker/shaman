@@ -97,6 +97,13 @@ enum CliCommand {
     /// A Channel's Keeper, as a Login start runs it.
     #[command(name = login_start::KEEPER_COMMAND, hide = true)]
     Keeper(KeeperArguments),
+    /// Applies the staged update the handoff names, as the currently installed build (ADR-0100); run detached by the
+    /// Server, or by the desktop app on macOS.
+    #[command(name = "__apply-update", hide = true)]
+    ApplyUpdate {
+        #[arg(long)]
+        handoff: PathBuf,
+    },
     /// The Broker over stdio, as an ACP Provider reaching MCP servers no other way launches it,
     /// its endpoint and token in its environment.
     #[command(name = shaman::broker_stdio::COMMAND, hide = true)]
@@ -154,6 +161,9 @@ async fn main() -> Result<ExitCode> {
     let finished: Result<()> = match parse_cli().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
+        Some(CliCommand::ApplyUpdate { handoff }) => {
+            return Ok(shaman::updater::run_from_handoff(&handoff).await);
+        }
         Some(CliCommand::Relay { command }) => {
             return Ok(ExitCode::from(
                 cli::relay(default_client_config()?, command).await,
@@ -340,6 +350,18 @@ async fn main() -> Result<ExitCode> {
         }
         None => {
             let config = default_client_config()?;
+            // What an update set aside beside this install and could not remove while it ran.
+            #[cfg(windows)]
+            if let Some(directory) = std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(std::path::Path::parent)
+            {
+                shaman::managed_client::update_leftovers::sweep_set_aside(
+                    directory,
+                    config.data_dir(),
+                );
+            }
             let _log_guard = logging::init(config.runtime(), logging::Role::Client)
                 .context("initialize client logging")?;
             let client = ManagedClient::connect(config)

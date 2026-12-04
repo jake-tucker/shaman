@@ -374,6 +374,7 @@ fn timings(initial: Duration) -> UpdaterTimings {
         apply_watchdog: Duration::from_secs(60 * 60),
         request_timeout: Duration::from_secs(10),
         download_idle_timeout: Duration::from_secs(60 * 60),
+        ..UpdaterTimings::default()
     }
 }
 

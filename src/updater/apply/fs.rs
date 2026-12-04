@@ -1,0 +1,440 @@
+//! What an apply does to the disk, through one narrow seam (ADR-0100): every rename, link, copy, removal and probe an
+//! apply makes is asked of an [`ApplyFs`], so a test stands in a disk that fails as Windows Defender, a second disk, a
+//! full disk or macOS's App Management make real ones fail, on every platform.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use super::os;
+use crate::updater::Platform;
+
+/// The disk as an apply sees it.
+pub(crate) trait ApplyFs: Send + Sync {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Exchanges what stands at `a` and at `b` in one step; [`io::ErrorKind::Unsupported`] where the disk or the
+    /// platform cannot.
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()>;
+    fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()>;
+    /// Copies the file, folder or link at `from` to `to`, which must not exist, keeping links as links and each
+    /// file's permissions.
+    fn copy_tree(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Copies the file at `from` over `to`, answering how many bytes it copied.
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64>;
+    /// Removes the file, link or folder at `path`, all of it; nothing standing there is no failure.
+    fn remove(&self, path: &Path) -> io::Result<()>;
+    /// How many bytes this user may still write on the disk holding `directory`.
+    fn available_space(&self, directory: &Path) -> io::Result<u64>;
+    /// Makes and removes a file in `directory`, failing as writing there would.
+    fn probe_write(&self, directory: &Path) -> io::Result<()>;
+    fn exists(&self, path: &Path) -> bool;
+    /// Waits `moment`, as a retry does between its attempts.
+    fn pause(&self, moment: Duration);
+}
+
+/// The disk as the OS gives it.
+pub(crate) struct OsFs;
+
+impl ApplyFs for OsFs {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+        os::exchange(a, b)
+    }
+
+    fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()> {
+        std::fs::hard_link(original, link)
+    }
+
+    fn copy_tree(&self, from: &Path, to: &Path) -> io::Result<()> {
+        copy_tree(from, to)
+    }
+
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64> {
+        std::fs::copy(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        let removed = match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+
+    fn available_space(&self, directory: &Path) -> io::Result<u64> {
+        os::available_space(directory)
+    }
+
+    fn probe_write(&self, directory: &Path) -> io::Result<()> {
+        let probe = directory.join(format!(
+            ".shaman-update-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        std::fs::remove_file(&probe)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
+    fn pause(&self, moment: Duration) {
+        std::thread::sleep(moment);
+    }
+}
+
+/// Copies `from` to `to` as [`ApplyFs::copy_tree`] does.
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(from)?;
+    if metadata.file_type().is_symlink() {
+        let target = std::fs::read_link(from)?;
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, to);
+        #[cfg(windows)]
+        return if std::fs::metadata(from).is_ok_and(|followed| followed.is_dir()) {
+            std::os::windows::fs::symlink_dir(target, to)
+        } else {
+            std::os::windows::fs::symlink_file(target, to)
+        };
+    }
+    if metadata.is_dir() {
+        std::fs::create_dir(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        std::fs::set_permissions(to, metadata.permissions())
+    } else {
+        std::fs::copy(from, to).map(|_| ())
+    }
+}
+
+/// How long Windows is given, in all, to let go of a file it holds open while it scans it, and how the waits between
+/// attempts grow.
+pub(crate) const RETRY_FOR: Duration = Duration::from_secs(5);
+const FIRST_PAUSE: Duration = Duration::from_millis(50);
+const LONGEST_PAUSE: Duration = Duration::from_millis(300);
+
+/// Whether `error` is Windows holding a file open for a moment, as an antivirus scan of a file just written does:
+/// a sharing or lock violation, or access denied.
+pub(crate) fn held_for_a_moment(error: &io::Error, platform: Platform) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    platform == Platform::Windows
+        && matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+}
+
+/// Does `attempt` until it succeeds, retrying for as long as [`RETRY_FOR`] while it fails as a file held for a moment
+/// does on `platform`, the pause between attempts growing from 50 ms to 300 ms.
+pub(crate) fn retrying<T>(
+    fs: &dyn ApplyFs,
+    platform: Platform,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut waited = Duration::ZERO;
+    let mut pause = FIRST_PAUSE;
+    loop {
+        match attempt() {
+            Err(error) if held_for_a_moment(&error, platform) && waited < RETRY_FOR => {
+                tracing::debug!("a file is held for now, trying again in {pause:?}: {error}");
+                fs.pause(pause);
+                waited += pause;
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// A hidden sibling of `path`, named for what it holds: `.<name>.<role>.<id>`.
+pub(crate) fn sibling(path: &Path, role: &str, id: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!(".{name}.{role}.{id}"))
+}
+
+#[cfg(test)]
+pub(crate) mod faults {
+    //! A disk that fails as a test asks it to.
+
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    use super::*;
+
+    /// One operation of an [`ApplyFs`], as a fault names the one it fails.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Op {
+        Rename,
+        Exchange,
+        HardLink,
+        CopyTree,
+        CopyFile,
+        Remove,
+        ProbeWrite,
+    }
+
+    /// A fault: the operation it fails, what it fails with, and the path whose name it fails on, where it fails only
+    /// one.
+    pub(crate) struct Fault {
+        op: Op,
+        only_to: Option<String>,
+        error: Box<dyn Fn() -> io::Error + Send + Sync>,
+        times: usize,
+    }
+
+    impl Fault {
+        /// Fails `op` once with `error`.
+        pub(crate) fn on(op: Op, error: impl Fn() -> io::Error + Send + Sync + 'static) -> Self {
+            Self {
+                op,
+                only_to: None,
+                error: Box::new(error),
+                times: 1,
+            }
+        }
+
+        /// Fails only an operation whose destination's name contains `name`.
+        pub(crate) fn to(mut self, name: &str) -> Self {
+            self.only_to = Some(name.to_owned());
+            self
+        }
+
+        pub(crate) fn times(mut self, times: usize) -> Self {
+            self.times = times;
+            self
+        }
+
+        pub(crate) fn always(self) -> Self {
+            self.times(usize::MAX)
+        }
+    }
+
+    /// The real disk, but for the faults it was given and the space it is told it has; every operation recorded,
+    /// and no pause waited out.
+    #[derive(Clone, Default)]
+    pub(crate) struct FaultyFs {
+        faults: Arc<Mutex<VecDeque<Fault>>>,
+        space: Arc<Mutex<Option<u64>>>,
+        pub(crate) log: Arc<Mutex<Vec<String>>>,
+        pub(crate) pauses: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl FaultyFs {
+        pub(crate) fn new() -> Self {
+            Self::default()
+        }
+
+        pub(crate) fn failing(self, fault: Fault) -> Self {
+            self.faults.lock().unwrap().push_back(fault);
+            self
+        }
+
+        pub(crate) fn with_space(self, bytes: u64) -> Self {
+            *self.space.lock().unwrap() = Some(bytes);
+            self
+        }
+
+        pub(crate) fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn check(&self, op: Op, to: &Path) -> io::Result<()> {
+            self.log.lock().unwrap().push(format!(
+                "{op:?} {}",
+                to.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let mut faults = self.faults.lock().unwrap();
+            let found = faults.iter_mut().position(|fault| {
+                fault.op == op
+                    && fault.times > 0
+                    && fault
+                        .only_to
+                        .as_deref()
+                        .is_none_or(|name| to.to_string_lossy().contains(name))
+            });
+            let Some(index) = found else {
+                return Ok(());
+            };
+            let fault = &mut faults[index];
+            fault.times = fault.times.saturating_sub(1);
+            let error = (fault.error)();
+            if fault.times == 0 {
+                faults.remove(index);
+            }
+            Err(error)
+        }
+    }
+
+    impl ApplyFs for FaultyFs {
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.check(Op::Rename, to)?;
+            OsFs.rename(from, to)
+        }
+
+        fn exchange(&self, a: &Path, b: &Path) -> io::Result<()> {
+            self.check(Op::Exchange, b)?;
+            OsFs.exchange(a, b)
+        }
+
+        fn hard_link(&self, original: &Path, link: &Path) -> io::Result<()> {
+            self.check(Op::HardLink, link)?;
+            OsFs.hard_link(original, link)
+        }
+
+        fn copy_tree(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.check(Op::CopyTree, to)?;
+            OsFs.copy_tree(from, to)
+        }
+
+        fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64> {
+            self.check(Op::CopyFile, to)?;
+            OsFs.copy_file(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.check(Op::Remove, path)?;
+            OsFs.remove(path)
+        }
+
+        fn available_space(&self, directory: &Path) -> io::Result<u64> {
+            match *self.space.lock().unwrap() {
+                Some(bytes) => Ok(bytes),
+                None => OsFs.available_space(directory),
+            }
+        }
+
+        fn probe_write(&self, directory: &Path) -> io::Result<()> {
+            self.check(Op::ProbeWrite, directory)?;
+            OsFs.probe_write(directory)
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            OsFs.exists(path)
+        }
+
+        fn pause(&self, moment: Duration) {
+            self.pauses.lock().unwrap().push(moment);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        faults::{Fault, FaultyFs, Op},
+        *,
+    };
+
+    fn sharing_violation() -> io::Error {
+        io::Error::from_raw_os_error(32)
+    }
+
+    #[test]
+    fn a_file_windows_holds_for_a_moment_is_tried_again_with_growing_pauses() {
+        let fs = FaultyFs::new().failing(Fault::on(Op::Rename, sharing_violation).times(4));
+        let directory = tempfile::tempdir().unwrap();
+        let (from, to) = (directory.path().join("a"), directory.path().join("b"));
+        std::fs::write(&from, b"a").unwrap();
+        retrying(&fs, Platform::Windows, || fs.rename(&from, &to)).unwrap();
+        assert!(to.is_file());
+        let millis: Vec<_> = fs
+            .pauses
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Duration::as_millis)
+            .collect();
+        assert_eq!(millis, [50, 100, 200, 300]);
+    }
+
+    #[test]
+    fn access_denied_is_retried_too_until_five_seconds_have_gone() {
+        let fs = FaultyFs::new()
+            .failing(Fault::on(Op::Rename, || io::Error::from_raw_os_error(5)).always());
+        let directory = tempfile::tempdir().unwrap();
+        let (from, to) = (directory.path().join("a"), directory.path().join("b"));
+        std::fs::write(&from, b"a").unwrap();
+        let error = retrying(&fs, Platform::Windows, || fs.rename(&from, &to)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(5));
+        let waited: Duration = fs.pauses.lock().unwrap().iter().sum();
+        assert!(waited >= RETRY_FOR, "gave up after {waited:?}");
+        assert!(waited < RETRY_FOR + LONGEST_PAUSE, "kept on for {waited:?}");
+    }
+
+    #[test]
+    fn only_windows_is_given_a_moment() {
+        let fs = FaultyFs::new().failing(Fault::on(Op::Rename, sharing_violation));
+        let directory = tempfile::tempdir().unwrap();
+        let (from, to) = (directory.path().join("a"), directory.path().join("b"));
+        std::fs::write(&from, b"a").unwrap();
+        assert!(retrying(&fs, Platform::Linux, || fs.rename(&from, &to)).is_err());
+        assert!(fs.pauses.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tree_is_copied_with_its_links_and_permissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let from = directory.path().join("Shaman.app");
+        std::fs::create_dir_all(from.join("Contents/MacOS")).unwrap();
+        std::fs::write(from.join("Contents/MacOS/shaman-desktop"), b"app").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                from.join("Contents/MacOS/shaman-desktop"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("MacOS", from.join("Contents/Current")).unwrap();
+        }
+        let to = directory.path().join("copy");
+        OsFs.copy_tree(&from, &to).unwrap();
+        assert_eq!(
+            std::fs::read(to.join("Contents/MacOS/shaman-desktop")).unwrap(),
+            b"app"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(to.join("Contents/MacOS/shaman-desktop"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+            assert_eq!(
+                std::fs::read_link(to.join("Contents/Current")).unwrap(),
+                Path::new("MacOS")
+            );
+        }
+    }
+
+    #[test]
+    fn a_sibling_is_hidden_and_named_for_its_role() {
+        let path = Path::new("install").join("shaman.exe");
+        assert_eq!(
+            sibling(&path, "new", "ab12"),
+            Path::new("install").join(".shaman.exe.new.ab12")
+        );
+    }
+}

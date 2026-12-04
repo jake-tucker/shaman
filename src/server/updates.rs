@@ -73,7 +73,10 @@ pub(super) fn routes() -> crate::route_table::Routes<AppState> {
 #[derive(Clone, Debug)]
 pub(crate) struct UpdateContext {
     pub(crate) data_dir: PathBuf,
-    pub(crate) state_dir: PathBuf,
+    pub(crate) state_base_dir: PathBuf,
+    pub(crate) data_base_dir: PathBuf,
+    pub(crate) config_dir: Option<PathBuf>,
+    pub(crate) identity_store: Option<String>,
     pub(crate) channel: String,
     pub(crate) instance_id: Uuid,
 }
@@ -292,6 +295,15 @@ impl UpdateService {
         shutdown: watch::Receiver<bool>,
     ) -> Self {
         let current_version = access.running_version();
+        // What an update set aside beside this install and could not remove while it ran.
+        #[cfg(windows)]
+        if let Some(directory) = crate::updater::helper_exe()
+            .ok()
+            .as_deref()
+            .and_then(std::path::Path::parent)
+        {
+            shaman_managed_client::update_leftovers::sweep_set_aside(directory, &context.data_dir);
+        }
         let updater = Updater::new(access, &context.data_dir, context.release_channel())
             .inspect_err(|error| {
                 tracing::error!(
@@ -1006,9 +1018,19 @@ impl UpdateService {
             payload_root: staged.payload_root.clone(),
             staged_shaman: staged.shaman.clone(),
             channel: context.channel.clone(),
-            state_dir: context.state_dir.clone(),
+            state_base_dir: context.state_base_dir.clone(),
+            data_base_dir: context.data_base_dir.clone(),
+            config_dir: context.config_dir.clone(),
+            identity_store: context.identity_store.clone(),
             data_dir: context.data_dir.clone(),
-            server_instance: context.instance_id,
+            server_instance: Some(context.instance_id),
+            // This process's own, which the Server it is replaced by is launched in exactly; a variable that is no
+            // text cannot be handed over, and is left out.
+            server_env: std::env::vars_os()
+                .filter_map(|(key, value)| {
+                    Some((key.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect(),
             gui_env: request.gui_env,
             caller_spawn: request.caller_spawn,
         };
@@ -1086,7 +1108,24 @@ impl UpdateService {
                 () = wait_for_shutdown(&mut shutdown) => {}
                 () = given_up => {
                     if service.inner.applying.load(Ordering::SeqCst) {
-                        service.fail_apply(message.to_owned(), &staged);
+                        // The helper says why where it failed before it stopped this Server.
+                        let left = service
+                            .updater()
+                            .and_then(Updater::store)
+                            .map(|store| store.directory().to_path_buf());
+                        let left = match left {
+                            Some(directory) => tokio::task::spawn_blocking(move || {
+                                crate::updater::take_apply_failure(&directory)
+                            })
+                            .await
+                            .ok()
+                            .flatten(),
+                            None => None,
+                        };
+                        let message = left
+                            .filter(|left| left.target_version == staged.version.to_string())
+                            .map_or_else(|| message.to_owned(), |left| left.message);
+                        service.fail_apply(message, &staged);
                         service.inner.applying.store(false, Ordering::SeqCst);
                     }
                 }
@@ -1149,6 +1188,10 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
             },
         );
     };
+    // A helper that never finished leaves its journal and what it set aside; this Server runs, so whatever it left is
+    // swept. One that failed before it stopped the Server it replaced leaves why, which is told once.
+    crate::updater::sweep_unfinished_apply(store.directory());
+    let failed_apply = crate::updater::take_apply_failure(store.directory());
     let mut stored = store.load();
     let mut changed = stored.clear_moot(updater.running_version(), None);
     let restored = stored
@@ -1166,6 +1209,16 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
                 },
             )
         }
+    };
+    let state = match failed_apply {
+        Some(failed) => UpdateState::Failed {
+            phase: UpdateFailurePhase::Apply,
+            message: failed.message,
+            retry_at: None,
+            release: stored.staged.as_ref().map(|staged| staged.release.clone()),
+            user_initiated: true,
+        },
+        None => state,
     };
     let keep: Vec<Version> = stored.staged.iter().map(|staged| staged.version).collect();
     store.sweep(&keep);

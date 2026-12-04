@@ -99,11 +99,20 @@ pub struct ApplyHandoff {
     pub install_path: PathBuf,
     pub payload_root: PathBuf,
     pub staged_shaman: PathBuf,
+    /// The Channel, and the directories and identity store its Server is launched with, as `__server` takes them.
     pub channel: String,
-    pub state_dir: PathBuf,
+    pub state_base_dir: PathBuf,
+    pub data_base_dir: PathBuf,
+    pub config_dir: Option<PathBuf>,
+    pub identity_store: Option<String>,
+    /// The Channel's own data directory, which `updates/` is beneath.
     pub data_dir: PathBuf,
-    /// The Server the helper stops and replaces, by its instance.
-    pub server_instance: Uuid,
+    /// The Server the helper stops and replaces, by its instance; `None` where none runs, as for `shaman update`
+    /// standing alone, which starts none.
+    pub server_instance: Option<Uuid>,
+    /// The environment of the Server being replaced, which the new one is launched in exactly (ADR-0083: the login
+    /// shell's, as the desktop app read it, is not read again).
+    pub server_env: Vec<(String, String)>,
     pub gui_env: HashMap<String, String>,
     pub caller_spawn: bool,
 }
@@ -123,7 +132,6 @@ impl UpdateStore {
         Ok(Self { directory })
     }
 
-    #[cfg(test)]
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
     }

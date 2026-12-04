@@ -17,6 +17,11 @@ pub(crate) const INSTALL_SH: &str = "curl -fsSL https://raw.githubusercontent.co
 pub(crate) const INSTALL_PS1: &str =
     "irm https://raw.githubusercontent.com/jake-tucker/shaman/main/scripts/install.ps1 | iex";
 
+/// What a reader is told where macOS's App Management kept an update from changing the desktop app, as it does an
+/// update asked for from a terminal it has not granted that access.
+pub(crate) const APP_MANAGEMENT_BLOCKED: &str = "macOS blocked modifying Shaman.app from this terminal. Update from \
+     inside the Shaman desktop app, grant App Management access in System Settings, or re-run install.sh.";
+
 /// The platform an install is classified on, so every platform's rules are tested on every machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Platform {

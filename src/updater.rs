@@ -5,6 +5,7 @@
 //! that does not last. Applying a staged update is the apply helper's, which it hands over to.
 
 mod access;
+mod apply;
 #[cfg(target_os = "macos")]
 mod codesign;
 mod fetch;
@@ -27,6 +28,8 @@ pub use access::{
     PayloadChecks, ReleaseSource, SmokeCheck, TARGET_TRIPLE, UpdaterAccess, UpdaterTimings,
     reported_version, this_version,
 };
+pub use apply::{ApplyOutcome, UPDATE_LOG_FILE, apply, run_from_handoff};
+pub(crate) use apply::{sweep_unfinished_apply, take_apply_failure};
 pub(crate) use fetch::FetchError;
 use fetch::{Latest, ReleaseHttp};
 pub(crate) use install::Platform;

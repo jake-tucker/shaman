@@ -509,14 +509,31 @@ impl std::error::Error for StoppedDuringLaunch {}
 /// that waits for it, so a server that exits while its client runs on —
 /// stopped, replaced or crashed — is not left a zombie for as long as the
 /// client lives. Windows keeps no exited process waiting on its parent.
-pub(super) struct LaunchedServer(Option<Child>);
+pub struct LaunchedServer(Option<Child>);
 
 impl LaunchedServer {
-    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+    /// How the server exited, once it has; `None` while it runs.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         match self.0.as_mut() {
             Some(child) => child.try_wait(),
             None => Ok(None),
         }
+    }
+
+    /// The server's process id.
+    pub fn id(&self) -> Option<u32> {
+        self.0.as_ref().map(Child::id)
+    }
+
+    /// Ends the server at once and collects it: one that never became ready, which an update rolls back from.
+    pub fn kill(&mut self) -> std::io::Result<()> {
+        let Some(child) = self.0.as_mut() else {
+            return Ok(());
+        };
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+        }
+        child.wait().map(|_| ())
     }
 }
 
@@ -561,6 +578,9 @@ pub(super) fn spawn_detached(
         "launching detached Shaman server"
     );
     let mut command = Command::new(&config.server_executable);
+    if config.clears_server_environment {
+        command.env_clear();
+    }
     command
         .arg("__server")
         .arg("--state-dir")

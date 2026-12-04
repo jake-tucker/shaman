@@ -290,6 +290,56 @@ pub struct ApplyUpdateResponse {
     pub helper_exe: Option<PathBuf>,
 }
 
+/// The file, beneath `<data_dir>/updates/`, an apply helper keeps its
+/// [`ApplyJournal`] in while it applies an update: written whole at each
+/// phase, and removed once the update is committed or rolled back.
+pub const APPLY_JOURNAL_FILE: &str = "apply-journal.json";
+
+/// The lock, beside the [`ApplyJournal`], an apply helper holds for as long
+/// as it runs.
+pub const APPLY_LOCK_FILE: &str = "apply.lock";
+
+/// How far an apply helper has come, which a Client showing the apply reads,
+/// and which tells a Server starting after a helper that never finished what
+/// it left behind (ADR-0100).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ApplyJournal {
+    pub from_version: String,
+    pub target_version: String,
+    pub phase: ApplyPhase,
+    pub install_kind: InstallKind,
+    pub started_at: SessionTimestamp,
+    /// What the helper set aside or put beside the install: the installed
+    /// files or bundle it moved aside, and the replacements it staged there.
+    #[serde(default)]
+    pub backup_paths: Vec<PathBuf>,
+    /// The copy of the Session database taken before anything was replaced.
+    #[serde(default)]
+    pub db_backup_path: Option<PathBuf>,
+}
+
+/// A phase of applying an update, in the order an apply goes through them.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyPhase {
+    /// The running Server is being stopped.
+    Stopping,
+    /// The Session database is being copied aside.
+    Snapshotting,
+    /// The installed binaries are being replaced.
+    Replacing,
+    /// The new Server is starting, and is waited on to be ready.
+    Starting,
+    /// The new Server is ready, and the desktop app is being closed and
+    /// opened again on the new version.
+    Relaunching,
+    /// The new Server failed, and the old version is being put back.
+    RollingBack,
+    /// A phase this build does not know, from a newer helper.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Why the updater refused what a Client asked of it. Its routes are loopback alone, so it answers with this rather
 /// than a Session error, whose codes cross the Pairing wire.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -2371,7 +2371,10 @@ async fn start(
         timings.updates.clone(),
         updates::UpdateContext {
             data_dir: config.data_dir().to_owned(),
-            state_dir: config.state_dir().to_owned(),
+            state_base_dir: config.state_base_dir().to_owned(),
+            data_base_dir: config.data_base_dir().to_owned(),
+            config_dir: config.config_dir().map(Path::to_path_buf),
+            identity_store: config.identity_store().map(|store| store.to_string()),
             channel: config.channel().to_owned(),
             instance_id: descriptor.identity.instance_id,
         },

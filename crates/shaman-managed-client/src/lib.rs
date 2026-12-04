@@ -41,6 +41,7 @@ mod administration;
 pub mod build_identity;
 pub mod channel;
 mod event_stream;
+mod handover;
 mod keeper;
 mod launcher;
 mod lifecycle;
@@ -48,8 +49,10 @@ mod loopback;
 mod provider_refusal;
 mod recovery;
 pub mod temporary;
+pub mod update_leftovers;
 
 pub use administration::Administration;
+pub use handover::{LaunchedServer, ReplacementStop, ask_replacement_stop, launch_server};
 pub use keeper::{KeeperTimings, keep_server};
 #[doc(hidden)]
 pub use launcher::launch_detached;
@@ -114,6 +117,10 @@ pub struct ManagedClientConfig {
     /// How long a server this client launches waits for the channel's
     /// election lock, where a test holds one in its election.
     election_handoff: Option<Duration>,
+    /// Whether a server this client launches starts from an empty
+    /// environment rather than this process's, as one an update hands over to
+    /// does, given exactly the environment of the Server it replaces.
+    clears_server_environment: bool,
 }
 
 impl ManagedClientConfig {
@@ -132,6 +139,7 @@ impl ManagedClientConfig {
             max_recovery_backoff: MAX_RECOVERY_BACKOFF,
             attachment_fetch_timeout: ATTACHMENT_FETCH_TIMEOUT,
             election_handoff: None,
+            clears_server_environment: false,
         })
     }
 
@@ -193,6 +201,15 @@ impl ManagedClientConfig {
     /// something no other part of the configuration reaches.
     pub fn with_server_env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
         self.server_environment.push((key.into(), value.into()));
+        self
+    }
+
+    /// Launches every server with only the environment [`Self::with_server_env`]
+    /// gives it, none of this process's own: as an update's helper launches the
+    /// Server it hands over to, in exactly the environment of the one it
+    /// replaced (ADR-0100), whoever started the helper.
+    pub fn with_cleared_server_environment(mut self) -> Self {
+        self.clears_server_environment = true;
         self
     }
 
