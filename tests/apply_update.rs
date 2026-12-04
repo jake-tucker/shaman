@@ -49,6 +49,9 @@ use crate::support::{
     loopback_client,
 };
 
+#[path = "apply_update/tui_handoff.rs"]
+mod tui_handoff;
+
 const CHANNEL: &str = "e2e";
 const V1: &str = "0.1.0";
 const V2: &str = "0.2.0";
