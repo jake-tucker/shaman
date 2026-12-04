@@ -692,12 +692,8 @@ impl KeptKey {
     /// it could keep the key instead.
     fn kept_in_software(&self, key: &[u8]) -> Result<IdentityMaterial> {
         let material = self.software(key)?;
-        if self.selection.warns_of_software() {
-            tracing::warn!(
-                "Server identity key is kept in software, not hardware-backed: where this \
-                 machine's hardware can keep it, Move to hardware in /serve, or `shaman server \
-                 identity rotate --yes`, moves it there"
-            );
+        if let Some(warning) = self.selection.software_warning() {
+            tracing::warn!("{warning}");
         }
         Ok(material)
     }

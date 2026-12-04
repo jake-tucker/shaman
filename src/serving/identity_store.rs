@@ -515,6 +515,29 @@ impl Selection {
         }
     }
 
+    /// What the Log warns of a key got from where software keeps it, where
+    /// [`Self::warns_of_software`] says it does: how to move it to hardware,
+    /// or, where `SHAMAN_IDENTITY_STORE` chooses software, which would keep
+    /// its replacement too, to unset that first.
+    pub(crate) fn software_warning(self) -> Option<String> {
+        if !self.warns_of_software() {
+            return None;
+        }
+        const MOVES: &str = "where this machine's hardware can keep it, Move to hardware in \
+                             /serve, or `shaman server identity rotate --yes`, moves it there";
+        Some(match self {
+            Self::Chosen {
+                store: store @ (IdentityStoreChoice::System | IdentityStoreChoice::File),
+                ..
+            } => format!(
+                "Server identity key is kept in software, not hardware-backed, as \
+                 SHAMAN_IDENTITY_STORE={store} chooses: unset SHAMAN_IDENTITY_STORE, and then, \
+                 {MOVES}"
+            ),
+            _ => format!("Server identity key is kept in software, not hardware-backed: {MOVES}"),
+        })
+    }
+
     /// Why a key the file keeps is moved into the platform credential store,
     /// or stays in the file, as [`Self::moves_file_into_store`] says, as the
     /// Log says.
@@ -941,6 +964,31 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            Selection::ReleaseBuild.software_warning().as_deref(),
+            Some(
+                "Server identity key is kept in software, not hardware-backed: where this \
+                 machine's hardware can keep it, Move to hardware in /serve, or `shaman server \
+                 identity rotate --yes`, moves it there"
+            )
+        );
+        for store in [System, File] {
+            assert_eq!(
+                Selection::Chosen {
+                    store,
+                    shipped: true
+                }
+                .software_warning(),
+                Some(format!(
+                    "Server identity key is kept in software, not hardware-backed, as \
+                     SHAMAN_IDENTITY_STORE={store} chooses: unset SHAMAN_IDENTITY_STORE, and \
+                     then, where this machine's hardware can keep it, Move to hardware in \
+                     /serve, or `shaman server identity rotate --yes`, moves it there"
+                )),
+                "a replacement {store} keeps is no move to hardware"
+            );
+        }
+        assert_eq!(Selection::DebugBuild.software_warning(), None);
         assert!(Selection::ReleaseBuild.warns_of_software());
         assert!(!Selection::DebugBuild.warns_of_software());
         assert!(!Selection::CargoRun.warns_of_software());

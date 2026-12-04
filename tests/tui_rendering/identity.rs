@@ -204,6 +204,32 @@ fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
     );
 }
 
+/// A shipped Server whose `SHAMAN_IDENTITY_STORE` chooses software tells
+/// its key as one hardware could not keep instead, whatever the hardware
+/// says, since replacing it would keep another in software: nothing points
+/// at `/serve` to move it, and `/serve` offers no move.
+#[test]
+fn a_software_store_shaman_identity_store_chooses_is_offered_no_move_to_hardware() {
+    for tier in [SoftwareFallbackTier::System, SoftwareFallbackTier::File] {
+        let told = standing(software(tier, false));
+        let mut application = Application::default();
+        hear(&mut application, told.clone());
+        let frame = shown(&application);
+        assert!(!frame.contains("move to hardware"), "{frame}");
+        assert!(!frame.contains("hardware security is available"), "{frame}");
+
+        let mut application = serving_with(told);
+        let picker = shown(&application);
+        assert!(
+            picker.contains("Identity key is software-backed"),
+            "{picker}"
+        );
+        assert!(!picker.contains("move to hardware"), "{picker}");
+        press(&mut application, KeyCode::Char('h'));
+        assert!(!modal_prose(&application).contains("Move to hardware"));
+    }
+}
+
 #[test]
 fn a_debug_server_raises_no_identity_notice() {
     let mut application = Application::default();

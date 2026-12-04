@@ -30,6 +30,7 @@ use crate::{
         IdentityStatus, ServingSettings, SettingsSnapshot,
     },
     relays::RelayController,
+    runtime::IdentityStoreChoice,
     serving::{
         HardwareProbe, IdentityBacking, IdentityKey, IdentityKeyUnavailable, IdentityPause,
         IdentityPolicy, ServingController, SoftwareFallbackTier,
@@ -247,6 +248,7 @@ impl IdentityAdmin {
     pub(crate) fn start(&self) -> Option<tokio::task::JoinHandle<()>> {
         let inner = &self.0;
         let probe = (inner.run.release_build
+            && self.replaces_in_hardware()
             && matches!(
                 inner.identity.inspect().map(|inspected| inspected.backing),
                 Ok(IdentityBacking::Software { .. })
@@ -591,10 +593,11 @@ impl IdentityAdmin {
                 fingerprint: fingerprint.clone(),
             },
             IdentityBacking::Software { tier, fingerprint } => {
-                let hardware_available = self.0.hardware_found().as_ref().is_some_and(|found| {
-                    found.fingerprint == *fingerprint
-                        && found.probe.outcome == HardwareProbeOutcome::Available
-                });
+                let hardware_available = self.replaces_in_hardware()
+                    && self.0.hardware_found().as_ref().is_some_and(|found| {
+                        found.fingerprint == *fingerprint
+                            && found.probe.outcome == HardwareProbeOutcome::Available
+                    });
                 protocol::IdentityBacking::Software {
                     tier: (*tier).into(),
                     fingerprint: fingerprint.clone(),
@@ -604,6 +607,16 @@ impl IdentityAdmin {
                 }
             }
         }
+    }
+
+    /// Whether a replacement for the key could be kept in hardware: not
+    /// where `SHAMAN_IDENTITY_STORE` chooses software, which keeps every new
+    /// key, a replacement too, there alone.
+    fn replaces_in_hardware(&self) -> bool {
+        !matches!(
+            self.0.identity.chosen_store(),
+            Some(IdentityStoreChoice::System | IdentityStoreChoice::File)
+        )
     }
 
     /// What a new identity would end now.
@@ -717,6 +730,7 @@ mod tests {
         directory: tempfile::TempDir,
         hardware: Arc<FakeHardwareKeyStore>,
         store: Arc<FakeIdentityStore>,
+        selection: Selection,
         settings: watch::Sender<SettingsSnapshot>,
     }
 
@@ -726,6 +740,7 @@ mod tests {
                 directory: tempfile::tempdir().unwrap(),
                 hardware: Arc::new(FakeHardwareKeyStore::new(FakeKind::LinuxTpm)),
                 store: Arc::new(FakeIdentityStore::default()),
+                selection: Selection::ReleaseBuild,
                 settings: watch::Sender::new(SettingsSnapshot::default()),
             }
         }
@@ -740,7 +755,7 @@ mod tests {
                 IdentityKeeping {
                     store: self.store.clone(),
                     hardware: self.hardware.clone(),
-                    selection: Selection::ReleaseBuild,
+                    selection: self.selection,
                     channel: "test".to_owned(),
                     store_timeout: Duration::from_secs(10),
                 },
@@ -1198,6 +1213,52 @@ mod tests {
             Some(HardwareProbeOutcome::Available)
         );
         assert_eq!(fixture.hardware.calls().probes, probes + 1);
+    }
+
+    /// Where `SHAMAN_IDENTITY_STORE` chooses software on a build as it
+    /// ships, replacing the key would make another in software, so nothing
+    /// offers to move it to hardware: following the identity asks the
+    /// hardware nothing, and the key is told as one hardware could not keep
+    /// instead, even where the hardware, asked, says it could.
+    #[tokio::test]
+    async fn a_software_store_shaman_identity_store_chooses_offers_no_move_to_hardware() {
+        for store in [IdentityStoreChoice::System, IdentityStoreChoice::File] {
+            let mut fixture = Fixture::new();
+            fixture.key_in_file().await;
+            fixture.selection = Selection::Chosen {
+                store,
+                shipped: true,
+            };
+            let probes = fixture.hardware.calls().probes;
+            let admin = fixture.admin(true, true);
+            assert!(admin.start().is_none(), "{store}: no probe");
+            assert_eq!(fixture.hardware.calls().probes, probes);
+
+            let status = admin.status(true).await.unwrap();
+            assert_eq!(
+                status.hardware_probe.map(|probe| probe.outcome),
+                Some(HardwareProbeOutcome::Available),
+                "{store}: asked, the hardware still says what it could keep"
+            );
+            assert!(
+                matches!(
+                    status.backing,
+                    protocol::IdentityBacking::Software {
+                        hardware_available: false,
+                        ..
+                    }
+                ),
+                "{store}: {:?}",
+                status.backing
+            );
+            assert!(matches!(
+                admin.standing().borrow().backing,
+                protocol::IdentityBacking::Software {
+                    hardware_available: false,
+                    ..
+                }
+            ));
+        }
     }
 
     /// Serving asked for as the Server starts that cannot start for want of

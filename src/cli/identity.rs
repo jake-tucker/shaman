@@ -315,14 +315,28 @@ async fn require_hardware(reached: &Reached, err: &mut dyn Write) -> anyhow::Res
             kept_already(&status)
         ),
     );
-    if matches!(status.backing, IdentityBacking::Software { .. }) {
-        say(
-            err,
-            "`shaman server identity rotate --yes` moves it to hardware, ending every pairing \
-             and relay login",
-        );
+    if let Some(hint) = move_to_hardware_hint(&status) {
+        say(err, &hint);
     }
     Ok(SUCCESS)
+}
+
+/// How the software-backed key `status` says is kept is moved to hardware,
+/// where it is: rotating it, unless `SHAMAN_IDENTITY_STORE` chooses software,
+/// which would keep its replacement too, until it is unset.
+fn move_to_hardware_hint(status: &IdentityStatus) -> Option<String> {
+    if !matches!(status.backing, IdentityBacking::Software { .. }) {
+        return None;
+    }
+    const ROTATE: &str = "`shaman server identity rotate --yes` moves it to hardware, ending \
+                          every pairing and relay login";
+    Some(match status.shaman_identity_store_override.as_deref() {
+        Some(chosen @ ("system" | "file")) => format!(
+            "SHAMAN_IDENTITY_STORE={chosen} keeps a replacement in software too: unset it for \
+             this server, and then {ROTATE}"
+        ),
+        _ => ROTATE.to_owned(),
+    })
 }
 
 /// What is said of the key kept already, which allowing software or not
@@ -577,6 +591,43 @@ mod tests {
         assert_eq!(
             blast_radius_said(&status(IdentityBacking::None, None).blast_radius),
             "1 peer, 2 remotes and 0 relay logins"
+        );
+    }
+
+    /// Requiring hardware of a software-backed key says how to move it
+    /// there: rotating it, once `SHAMAN_IDENTITY_STORE` no longer chooses
+    /// software for its replacement.
+    #[test]
+    fn requiring_hardware_says_how_a_software_key_moves_there() {
+        let software = IdentityBacking::Software {
+            tier: SoftwareFallbackTier::File,
+            fingerprint: "sha256:aa".to_owned(),
+            hardware_available: false,
+            notice_dismissed: false,
+        };
+        let hint = |chosen: Option<&str>| {
+            let mut status = status(software.clone(), None);
+            status.shaman_identity_store_override = chosen.map(str::to_owned);
+            move_to_hardware_hint(&status)
+        };
+        let rotate = "`shaman server identity rotate --yes` moves it to hardware, ending every \
+                      pairing and relay login";
+        assert_eq!(hint(None).as_deref(), Some(rotate));
+        assert_eq!(hint(Some("hardware")).as_deref(), Some(rotate));
+        for chosen in ["system", "file"] {
+            let said = hint(Some(chosen)).unwrap();
+            assert_eq!(
+                said,
+                format!(
+                    "SHAMAN_IDENTITY_STORE={chosen} keeps a replacement in software too: unset \
+                     it for this server, and then {rotate}"
+                )
+            );
+            crate::serving::assert_lowercase_domain_terms(&said);
+        }
+        assert_eq!(
+            move_to_hardware_hint(&status(IdentityBacking::None, None)),
+            None
         );
     }
 
