@@ -399,6 +399,21 @@ fn a_subagent_whose_remote_does_not_answer_is_dimmed_says_so_and_opens_nothing()
         ],
         "no marker, its last-known location kept, and no time: {rows:#?}"
     );
+    let buffer = rendered_application_buffer(&application, WIDTH, HEIGHT);
+    for words in [
+        "Bind the ledger",
+        "studio · ledger",
+        "Ledger · not answering",
+    ] {
+        assert_eq!(
+            buffer
+                .cell(text_position(&buffer, words))
+                .expect("the entry is drawn")
+                .fg,
+            PANDA.muted,
+            "every line of the entry, its title included, is dimmed: {words:?}"
+        );
+    }
     assert_eq!(
         click_aside_row(&mut application, "Bind the ledger"),
         ApplicationTransition::Continue,
@@ -442,10 +457,11 @@ fn a_subagent_on_a_remote_this_client_is_not_paired_with_says_so_and_opens_nothi
         [
             "└ ✓ Bind the ledger",
             "    workstation · ledger",
-            "    Not paired with workstation   12s",
+            "    Ledger · not paired with wor… 12s",
         ],
         "a remote this client holds no pairing with is named as the tree's server names it, \
-         and the entry says this client is not paired with it in the model's place: {rows:#?}"
+         and the entry keeps its name and says this client is not paired with it, the words \
+         giving way before the name: {rows:#?}"
     );
     assert_eq!(
         click_aside_row(&mut application, "Bind the ledger"),
@@ -701,7 +717,7 @@ fn the_picker_browses_the_whole_working_tree_across_servers_and_stops_a_remote_s
         "Bind · api: Bind the api",
         "Ledger · studio · ledger: Bind the ledger",
         "Audit: Audit the ledger",
-        "Lab · Not paired with lab: Run the lab",
+        "Lab · not paired with lab: Run the lab",
     ] {
         assert!(
             text.contains(row),

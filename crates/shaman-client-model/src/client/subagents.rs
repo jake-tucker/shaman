@@ -862,7 +862,7 @@ mod tests {
         let workshop = &tree.snapshot().subagents[0];
         assert_eq!(
             tree.entry_reach(workshop).not_paired().as_deref(),
-            Some("Not paired with workshop")
+            Some("not paired with workshop")
         );
     }
 
@@ -1310,7 +1310,7 @@ mod tests {
             rows.iter()
                 .map(SubagentPickerRow::not_paired)
                 .collect::<Vec<_>>(),
-            vec![None, None, None, Some("Not paired with vault")]
+            vec![None, None, None, Some("not paired with vault")]
         );
         assert!(!rows[3].opens() && rows[2].opens());
         assert!(model.has_subagents_to_browse());

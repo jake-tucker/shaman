@@ -164,8 +164,8 @@ fn subagent_row(
     let reach = tree.entry_reach(subagent);
     let reference = tree.reference_to(subagent.origin.as_deref(), subagent.session_id);
     let open = reference.as_ref() == Some(context.open);
-    // One on a Server this Client holds no Pairing with says so in its
-    // Model's place, and opens nothing.
+    // One on a Server this Client holds no Pairing with says so beside its
+    // name, and opens nothing.
     let not_paired = reach.not_paired();
     let (marker, marker_style) = subagent_marker(subagent.status, theme);
     // One whose Remote does not answer names itself, dimmed, and says nothing
@@ -219,10 +219,15 @@ fn subagent_row(
         DetailParts {
             guides: entry.continuation_guides(),
             name: &subagent.name,
-            model: if subagent.unanswered {
+            // Its Remote not answering, or this Client holding no Pairing
+            // with it, is said beside its name in its Model's place.
+            status: if subagent.unanswered {
                 Some(NOT_ANSWERING)
-            } else if let Some(not_paired) = not_paired.as_deref() {
-                Some(not_paired)
+            } else {
+                not_paired.as_deref()
+            },
+            model: if subagent.unanswered || not_paired.is_some() {
+                None
             } else {
                 // Named as its own Server's catalog names it, where the
                 // client has heard that catalog.
@@ -597,6 +602,10 @@ struct DetailParts<'a> {
     guides: String,
     /// Which kind of agent the Subagent was.
     name: &'a str,
+    /// What stands beside the name in the Model's place, where the Subagent
+    /// cannot be reached: its Remote not answering, or this Client holding no
+    /// Pairing with it. The name is kept and these words give way.
+    status: Option<&'a str>,
     /// The Model the Provider confirmed for the Subagent, where it has
     /// confirmed one.
     model: Option<&'a str>,
@@ -741,7 +750,9 @@ fn title_line(
 /// its outcome where its Marker does not say it, and the right slot
 /// right-aligned. Where the name and Model do not fit together, the name is
 /// left out; then the Model, or a name with no Model, gives way to the slot,
-/// and after it the outcome and the guides — never the slot.
+/// and after it the outcome and the guides — never the slot. A Subagent that
+/// cannot be reached says why beside its name in the Model's place, and
+/// there the words give way before the name does.
 fn detail_line(
     parts: DetailParts<'_>,
     width: usize,
@@ -758,13 +769,26 @@ fn detail_line(
     // The Model tells apart Subagents the name alone would not, so where the
     // two do not fit together the name is left out and the Model keeps the
     // room, cut only where it alone is wider than the line.
-    match parts.model {
-        Some(model) if parts.name.width() + " · ".width() + model.width() <= room => {
+    match (parts.status, parts.model) {
+        (Some(status), _) => {
+            let name = truncate_to_width(parts.name, room);
+            let left = room.saturating_sub(name.width() + " · ".width());
+            line.push(name, theme.text.subdued);
+            // The words keep at least a character and the ellipsis where they
+            // are cut, or give way altogether.
+            if left >= status.width().min(2) {
+                line.push(
+                    format!(" · {}", truncate_to_width(status, left)),
+                    theme.text.subdued,
+                );
+            }
+        }
+        (None, Some(model)) if parts.name.width() + " · ".width() + model.width() <= room => {
             line.push(parts.name.to_owned(), theme.text.subdued);
             line.push(format!(" · {model}"), theme.text.subdued);
         }
-        Some(model) => line.push(truncate_to_width(model, room), theme.text.subdued),
-        None => line.push(truncate_to_width(parts.name, room), theme.text.subdued),
+        (None, Some(model)) => line.push(truncate_to_width(model, room), theme.text.subdued),
+        (None, None) => line.push(truncate_to_width(parts.name, room), theme.text.subdued),
     }
     if let Some((word, style)) = outcome {
         line.push(word, style);

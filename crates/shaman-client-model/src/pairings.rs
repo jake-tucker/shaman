@@ -101,9 +101,10 @@ impl Reach {
 }
 
 /// What a Client says of a Session on a Server it holds no Pairing with,
-/// named as the Server naming it does.
+/// named as the Server naming it does: words that follow the Session's name
+/// mid-row, as "not answering" does, so they begin in lowercase.
 pub fn not_paired_with(origin: &str) -> String {
-    format!("Not paired with {origin}")
+    format!("not paired with {origin}")
 }
 
 /// A Remote this Client reaches: the name it knows it by and its key's
@@ -267,7 +268,7 @@ mod tests {
                 }
             );
             assert_eq!(reach.origin(), None);
-            assert_eq!(reach.not_paired().as_deref(), Some("Not paired with vault"));
+            assert_eq!(reach.not_paired().as_deref(), Some("not paired with vault"));
         }
     }
 
