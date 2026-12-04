@@ -298,6 +298,10 @@ fn activity_status(status: BrokeredSubagentStatus) -> ActivityStatus {
 /// moves on with each change to any of them.
 pub(super) struct RemoteSubagents {
     links: HashMap<SessionId, RemoteLink>,
+    /// The slots spawns asked of Remotes hold under the concurrency cap
+    /// until each stands or is refused: each spawn's Subagent, by the Session
+    /// spawning it.
+    reserved: HashMap<SessionId, SessionId>,
     changes: watch::Sender<u64>,
     /// Whoever asked to hear which remote brokered Subagents are wanted
     /// followed again: those in a tree some Client began to watch.
@@ -308,6 +312,7 @@ impl Default for RemoteSubagents {
     fn default() -> Self {
         Self {
             links: HashMap::new(),
+            reserved: HashMap::new(),
             changes: watch::channel(0).0,
             follow_notices: None,
         }
@@ -549,17 +554,22 @@ impl SessionStore {
             .map(RemoteLink::row)
     }
 
-    /// What a spawn on a Remote by the Agent of `caller` is asked with, or
-    /// why it is refused before anything is asked: `caller` not held, or the
-    /// spawn passing either of this Server's caps, counting the brokered
-    /// Subagents working on Remotes beneath the caller's top-level Session
-    /// beside its own.
+    /// What a spawn on a Remote by the Agent of `caller` of the Subagent
+    /// `subagent` is asked with, or why it is refused before anything is
+    /// asked: `caller` not held, or the spawn passing either of this Server's
+    /// caps, counting the brokered Subagents working on Remotes beneath the
+    /// caller's top-level Session — and the spawns asked there not yet
+    /// answered — beside its own. A spawn not refused holds its slot under
+    /// the concurrency cap from now on, in the same moment it was counted,
+    /// until its Subagent stands or [`Self::release_remote_spawn`] lets go of
+    /// it.
     pub(crate) fn remote_spawn_terms(
         &self,
         caller: SessionId,
+        subagent: SessionId,
     ) -> Result<RemoteSpawnTerms, BrokeredSpawnError> {
         let broker = self.settings.borrow().settings.broker;
-        let state = self
+        let mut state = self
             .state
             .lock()
             .expect("Session store lock is not poisoned");
@@ -579,14 +589,28 @@ impl SessionStore {
             return Err(BrokeredSpawnError::Capped(cap));
         }
         let (root, _) = *line.last().expect("the line begins at the caller");
-        Ok(RemoteSpawnTerms {
+        let terms = RemoteSpawnTerms {
             root_session_id: root,
             delegator_name: super::subagents::delegator(&state.sessions, caller).name,
             ancestor_depth,
             max_depth: broker.max_depth,
             max_concurrent: broker.max_concurrent_subagents,
             spawner_posture: state.spawner_posture(caller),
-        })
+        };
+        state.remote_subagents.reserved.insert(subagent, caller);
+        Ok(terms)
+    }
+
+    /// Lets go of the slot the spawn of `subagent` on a Remote held under
+    /// the concurrency cap, its spawn refused or abandoned; nothing where it
+    /// holds none, standing already.
+    pub(crate) fn release_remote_spawn(&self, subagent: SessionId) {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_subagents
+            .reserved
+            .remove(&subagent);
     }
 
     /// Why a Delegation from the Agent of `caller` would be refused for
@@ -687,6 +711,8 @@ impl SessionStore {
             activity_id,
             opened_at: now,
         });
+        // The slot its spawn held is its own now it stands.
+        state.remote_subagents.reserved.remove(&link.session_id);
         state.remote_subagents.links.insert(link.session_id, link);
         state.remote_moved(&self.storage, caller);
         Ok(())
@@ -1297,22 +1323,32 @@ impl SessionStoreState {
     }
 
     /// How many brokered Subagents work on Remotes beneath `top_level`, and
-    /// in the trees they head there, passing over `except`.
+    /// in the trees they head there — each spawn asked there not yet
+    /// answered among them — passing over `except`.
     pub(super) fn remote_working_beneath(
         &self,
         top_level: SessionId,
         except: Option<SessionId>,
     ) -> u32 {
-        if self.remote_subagents.links.is_empty() {
+        if self.remote_subagents.links.is_empty() && self.remote_subagents.reserved.is_empty() {
             return 0;
         }
         let subtree = self.subtree(top_level).into_iter().collect::<HashSet<_>>();
+        let reserved = self
+            .remote_subagents
+            .reserved
+            .values()
+            .filter(|spawner| subtree.contains(spawner))
+            .count();
         self.remote_subagents
             .links
             .values()
             .filter(|link| subtree.contains(&link.parent) && Some(link.session_id) != except)
             .map(RemoteLink::working_count)
-            .fold(0, u32::saturating_add)
+            .fold(
+                u32::try_from(reserved).unwrap_or(u32::MAX),
+                u32::saturating_add,
+            )
     }
 
     /// Stands the row of a stretch of `link`'s work in the Transcript of
@@ -2215,6 +2251,69 @@ mod tests {
             pending_stop: true,
             created_at: SessionTimestamp(1),
         }
+    }
+
+    /// A store holding one top-level Session: the store's writer, the
+    /// store, the Session, and the directories they hold.
+    async fn one_session() -> (
+        StorageWriter,
+        SessionStore,
+        SessionId,
+        [tempfile::TempDir; 2],
+    ) {
+        let data_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let repository = StorageRepository::open(data_dir.path()).await.unwrap();
+        let (writer, storage) = StorageWriter::spawn(repository);
+        let store = SessionStore::new(Default::default(), storage, Vec::new(), Default::default());
+        let StoreOutcome::Created(created) = store
+            .create(CreateSessionRequest {
+                session_id: None,
+                preparation_id: None,
+                agent_selection: None,
+                execution_directory: ExecutionDirectory {
+                    path: workspace.path().to_owned(),
+                },
+                prompt: InitialPrompt {
+                    id: PromptId::new(),
+                    text: "Plan the work".to_owned(),
+                    skill_invocations: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                approval_posture: None,
+            })
+            .unwrap()
+        else {
+            panic!("a fresh Prompt creates a Session");
+        };
+        (writer, store, created.session.id, [data_dir, workspace])
+    }
+
+    #[tokio::test]
+    async fn a_remote_spawn_holds_its_slot_under_the_cap_from_the_moment_it_is_counted() {
+        let (_writer, store, caller, _directories) = one_session().await;
+        let cap = BrokerSettings::default().max_concurrent_subagents;
+        let spawns = (0..cap).map(|_| SessionId::new()).collect::<Vec<_>>();
+        for spawn in &spawns {
+            store
+                .remote_spawn_terms(caller, *spawn)
+                .expect("a spawn under the cap is asked");
+        }
+
+        let refused = store.remote_spawn_terms(caller, SessionId::new());
+        assert!(
+            matches!(
+                refused,
+                Err(BrokeredSpawnError::Capped(BrokeredSpawnCap::Concurrency { working, .. }))
+                    if working == cap
+            ),
+            "a spawn beside as many still unanswered as the cap allows is refused: {refused:?}"
+        );
+
+        store.release_remote_spawn(spawns[0]);
+        store
+            .remote_spawn_terms(caller, SessionId::new())
+            .expect("a spawn let go of frees its slot");
     }
 
     #[tokio::test]

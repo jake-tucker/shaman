@@ -207,6 +207,19 @@ pub(crate) enum RemoteSendRefusal {
     Refused(String),
 }
 
+/// The slot a spawn on a Remote holds under the concurrency cap, let go of
+/// as the spawn ends: the Subagent's own once it stands, and otherwise free.
+struct ReservedSpawn<'a> {
+    sessions: &'a crate::sessions::SessionStore,
+    session_id: SessionId,
+}
+
+impl Drop for ReservedSpawn<'_> {
+    fn drop(&mut self) {
+        self.sessions.release_remote_spawn(self.session_id);
+    }
+}
+
 /// How stopping a remote brokered Subagent went.
 #[derive(Debug)]
 pub(crate) enum RemoteStopOutcome {
@@ -407,15 +420,21 @@ impl SessionOperations {
             .remotes
             .pairing(origin)
             .map_err(RemoteSpawnRefusal::Origin)?;
+        let session_id = SessionId::new();
         let terms = self
             .sessions
-            .remote_spawn_terms(caller)
+            .remote_spawn_terms(caller, session_id)
             .map_err(|refusal| match refusal {
                 BrokeredSpawnError::CallerNotFound => RemoteSpawnRefusal::CallerNotFound,
                 BrokeredSpawnError::Capped(cap) => RemoteSpawnRefusal::Capped(cap),
                 BrokeredSpawnError::Storage(error) => RemoteSpawnRefusal::Storage(error),
             })?;
-        let session_id = SessionId::new();
+        // Its slot under the concurrency cap is let go of however the spawn
+        // ends short of standing, its asking abandoned included.
+        let _reserved = ReservedSpawn {
+            sessions: &self.sessions,
+            session_id,
+        };
         let orphan = RemoteSubagentRow {
             session_id,
             parent_session_id: caller,
