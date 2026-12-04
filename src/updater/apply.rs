@@ -859,14 +859,17 @@ impl<'a> Apply<'a> {
 
     /// Records in `state.json`, for the old Server to tell its Clients once, that the update failed for `reason` and
     /// was rolled back as far as it could be; written while this helper holds the election, so no Server writes it
-    /// meanwhile.
+    /// meanwhile. The Notice is the one the journal holds, where it holds one, so the later start that finishes the
+    /// rollback records the same Notice again rather than a second.
     fn record_rollback(&self, reason: &str) {
-        let mut stored = self.store.load();
-        stored.failed_version = Some(self.handoff.target_version);
-        stored.failed_reason = Some(reason.to_owned());
-        stored.staged = None;
-        stored.pending_rollback_notice = Some(self.rollback_notice(reason));
-        if let Err(error) = self.store.save(&stored) {
+        let notice = match &self.journal.entry.rollback_notice {
+            Some(journalled) => RollbackNotice {
+                reason: reason.to_owned(),
+                ..journalled.clone()
+            },
+            None => self.rollback_notice(reason),
+        };
+        if let Err(error) = journal::record_rollback(&self.store, &self.journal.entry, &notice) {
             tracing::error!("could not record the rollback: {error}");
         }
     }
@@ -1504,5 +1507,32 @@ mod tests {
             "new"
         );
         assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn a_rollback_left_unresolved_records_the_notice_its_journal_holds() {
+        let at = standalone();
+        let journalled = RollbackNotice {
+            id: Uuid::from_u128(7),
+            attempted_version: "0.2.0".to_owned(),
+            restored_version: "0.1.0".to_owned(),
+            reason: "the new version was not ready".to_owned(),
+            log_path: PathBuf::from("update.log"),
+        };
+        let Ok(mut apply) = Apply::begin(&OsFs, &at.handoff, timings()) else {
+            panic!("the apply begins");
+        };
+        apply.journal.entry.rollback_notice = Some(journalled.clone());
+        apply.record_rollback("the new version was not ready; and rolling back failed");
+        let recorded = apply
+            .store
+            .load()
+            .pending_rollback_notice
+            .expect("the rollback is recorded");
+        assert_eq!(recorded.id, journalled.id, "one Notice for one rollback");
+        assert_eq!(
+            recorded.reason,
+            "the new version was not ready; and rolling back failed"
+        );
     }
 }
