@@ -493,6 +493,13 @@ impl<'a> Apply<'a> {
         self.after_swap();
 
         if !self.had_running_server() {
+            // Nothing on disk says to keep the new version yet — the journal reads `Replacing` — so a commit that cannot
+            // be journalled is never begun: letting go of what was set aside, one file after another, under a journal
+            // that keeps the old version would leave a kill meanwhile to put back only what was not yet let go.
+            if let Err(failure) = self.journal.enter(self.disk, ApplyPhase::Committing) {
+                self.journal.entry.phase = ApplyPhase::Replacing;
+                return self.recover_swap(&failure, election).await;
+            }
             drop(election);
             self.commit(&swapped);
             return ApplyOutcome::Committed;
@@ -733,9 +740,12 @@ impl<'a> Apply<'a> {
     /// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens
     /// it again on the new version where it was running.
     fn commit(&mut self, swapped: &Swapped) {
-        // Journalled first, so a kill while committing finishes the update rather than half undoing it. A journal that
-        // cannot be written still tells a later start to keep the new version, from `Starting`, so committing goes on.
-        let _ = self.journal.enter(self.disk, ApplyPhase::Committing);
+        // Journalled first, so a kill while committing finishes the update rather than half undoing it. A standalone
+        // apply journalled it before it came here; after a Server was started, a journal that cannot be written still
+        // tells a later start to keep the new version, from `Starting`, so committing goes on.
+        if self.journal.entry.phase != ApplyPhase::Committing {
+            let _ = self.journal.enter(self.disk, ApplyPhase::Committing);
+        }
         let mut left = self.plan.commit(self.disk, swapped);
         self.drop_database_copy();
         if let Some(app) = &self.app
@@ -1217,7 +1227,8 @@ mod tests {
     #[tokio::test]
     async fn a_journal_that_cannot_be_written_stops_the_apply_before_what_it_would_journal() {
         // A standalone apply journals `Preparing`, `Stopping`, `Replacing` and `Committing`: failing any of the first
-        // three gives up with the install untouched and the update still staged to be applied again.
+        // three gives up with the install untouched and the update still staged to be applied again. The fourth is
+        // `a_standalone_commit_never_begins_unjournalled_and_a_kill_while_committing_leaves_one_version`'s.
         for (write, phase) in ["preparing", "stopping", "replacing"]
             .into_iter()
             .enumerate()
@@ -1254,25 +1265,112 @@ mod tests {
                 "{phase}"
             );
         }
+    }
 
-        // Once the install is swapped, a journal still saying so lets committing finish.
-        let at = standalone();
-        let disk = FaultyFs::new().failing(
+    /// The files of a desktop install on this platform, beneath its install path.
+    fn desktop_files() -> &'static [&'static str] {
+        match Platform::this() {
+            Platform::MacOs => &["Contents/Helpers/shaman", "Contents/MacOS/shaman-desktop"],
+            Platform::Linux => &["shaman", "shaman-desktop"],
+            Platform::Windows => &["shaman.exe", "shaman-desktop.exe", "app-icon-256.png"],
+        }
+    }
+
+    /// [`standalone`], as a desktop install of this platform whose every file reads `old`, its update's `new`: more
+    /// than one file to replace on Linux and Windows, and a bundle on macOS. Its environment keeps the launcher a Linux
+    /// desktop install refreshes beneath the test's own directory.
+    fn standalone_desktop() -> Standalone {
+        let mut at = standalone();
+        let root = at._root.path().to_path_buf();
+        let unpacked = at.handoff.payload_root.parent().unwrap().to_path_buf();
+        let (install, payload) = match Platform::this() {
+            Platform::MacOs => (root.join("desktop/Shaman.app"), unpacked.join("Shaman.app")),
+            _ => (root.join("desktop"), unpacked.join("shaman-desktop-v0.2.0")),
+        };
+        for name in desktop_files() {
+            for (base, text) in [(&install, "old"), (&payload, "new")] {
+                let path = base.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+        at.handoff.install_kind = InstallKind::Desktop;
+        at.handoff.staged_shaman = payload.join(desktop_files()[0]);
+        at.handoff.install_path = install;
+        at.handoff.payload_root = payload;
+        at.handoff.server_env = vec![
+            ("HOME".to_owned(), root.join("home").display().to_string()),
+            (
+                "XDG_DATA_HOME".to_owned(),
+                root.join("share").display().to_string(),
+            ),
+        ];
+        at
+    }
+
+    fn installed(at: &Standalone) -> Vec<String> {
+        desktop_files()
+            .iter()
+            .map(|name| std::fs::read_to_string(at.handoff.install_path.join(name)).unwrap())
+            .collect()
+    }
+
+    /// A disk whose `Committing` journal write, a standalone apply's fourth, fails.
+    fn committing_unwritable() -> FaultyFs {
+        FaultyFs::new().failing(
             Fault::on(Op::WriteFile, || {
                 std::io::Error::from(std::io::ErrorKind::StorageFull)
             })
             .to(APPLY_JOURNAL_FILE)
             .after(3),
+        )
+    }
+
+    #[test]
+    fn a_standalone_commit_never_begins_unjournalled_and_a_kill_while_committing_leaves_one_version()
+     {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        // Its `Committing` journal unwritten, the apply puts the old version back before it lets anything go.
+        let at = standalone_desktop();
+        let outcome =
+            runtime().block_on(apply_on(&committing_unwritable(), &at.handoff, timings()));
+        assert!(
+            matches!(outcome, ApplyOutcome::NotApplied(..)),
+            "{outcome:?}"
         );
-        assert_eq!(
-            apply_on(&disk, &at.handoff, timings()).await,
-            ApplyOutcome::Committed
-        );
-        assert_eq!(
-            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
-            "new"
+        assert!(
+            installed(&at).iter().all(|text| text == "old"),
+            "{:?}",
+            installed(&at)
         );
         assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
+
+        // Killed at any step of it — of the apply, of the commit, of putting it back — the next start finds one version
+        // throughout, whichever it is.
+        for change in 0.. {
+            let at = standalone_desktop();
+            let disk = committing_unwritable().crashing_at(change);
+            let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime().block_on(apply_on(&disk, &at.handoff, timings()))
+            }))
+            .is_err();
+            sweep_unfinished_apply(&at.updates, &at.handoff.data_dir).unwrap();
+            let read = installed(&at);
+            assert!(
+                read.iter().all(|text| *text == read[0]),
+                "killed at {change}: {read:?}"
+            );
+            if !killed {
+                assert!(change > 0, "never killed");
+                assert!(read.iter().all(|text| text == "old"));
+                break;
+            }
+        }
     }
 
     #[tokio::test]
