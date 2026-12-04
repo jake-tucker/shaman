@@ -201,18 +201,23 @@ verify_nested_shaman_untouched() {
 }
 
 # Unpacks the macOS `.zip` into `dest` as an updater does, and checks it holds the bundle as packaged: `Shaman.app`
-# at its root, still signed and still stapled where it was, carrying the released `shaman` byte for byte.
+# at its root, carrying the released `shaman` byte for byte, and still as far along as it was packaged:
+# `unsigned`, `signed`, or `notarized` (signed, notarized and stapled).
 verify_macos_zip() {
-    local zip=$1 original_shaman=$2 dest=$3 signed=$4 notarized=$5 unpacked
+    local zip=$1 original_shaman=$2 dest=$3 packaged_as=$4 unpacked
+    case "$packaged_as" in
+        unsigned | signed | notarized) ;;
+        *) fail "verify_macos_zip: unknown packaging '$packaged_as'" ;;
+    esac
     rm -rf "$dest"
     mkdir -p "$dest"
     ditto -x -k "$zip" "$dest"
     unpacked="$dest/$APP_NAME.app"
     [ -d "$unpacked" ] || fail "$zip does not hold $APP_NAME.app at its root"
-    if [ "$signed" = true ]; then
+    if [ "$packaged_as" != unsigned ]; then
         codesign --verify --deep --strict --verbose=2 "$unpacked"
     fi
-    if [ "$notarized" = true ]; then
+    if [ "$packaged_as" = notarized ]; then
         xcrun stapler validate "$unpacked"
     fi
     verify_nested_shaman_untouched "$original_shaman" "$unpacked/Contents/Helpers/shaman" "unpacked from the .zip"
@@ -376,7 +381,7 @@ main() {
             fi
             minimum=$("$root/crates/shaman-desktop/macos/minimum-version.sh")
 
-            local dmg_stage app file zip_file signed=false notarized=false
+            local dmg_stage app file zip_file packaged_as=unsigned
             dmg_stage="$work/dmg-stage"
             app="$dmg_stage/$APP_NAME.app"
             file="$stem.dmg"
@@ -393,9 +398,9 @@ main() {
             verify_nested_shaman_untouched "$shaman_path" "$app/Contents/Helpers/shaman" "after staging"
 
             if [ -n "$sign_identity" ]; then
-                signed=true
+                packaged_as=signed
                 if [ "$skip_notarize" != true ]; then
-                    notarized=true
+                    packaged_as=notarized
                     [ -n "$notary_key" ] || fail "--notary-key is required when signing (or pass --skip-notarize)"
                     [ -f "$notary_key" ] || fail "notary key not found: $notary_key"
                     [ -n "$notary_key_id" ] || fail "--notary-key-id is required when signing"
@@ -436,7 +441,7 @@ main() {
             # `$work` like it, so neither reaches `--out` unless both are whole.
             local staged_zip="$work/$zip_file"
             ditto -c -k --keepParent "$app" "$staged_zip"
-            verify_macos_zip "$staged_zip" "$shaman_path" "$work/zip-check" "$signed" "$notarized"
+            verify_macos_zip "$staged_zip" "$shaman_path" "$work/zip-check" "$packaged_as"
 
             if [ -n "$copy_dest" ]; then
                 # Copied after signing and stapling so attestation matches the exact executable inside the .dmg.

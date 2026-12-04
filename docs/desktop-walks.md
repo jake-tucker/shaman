@@ -8,7 +8,7 @@ Run once before the first release, on a Mac and on Windows.
 
 1. **First launch as downloaded**
    - [ ] macOS, from a browser: open the `.dmg` downloaded from the release page, the manual path where a person drags the app into Applications. Observe Gatekeeper's dialog, check where a quarantined app then runs from, and confirm the app starts no server from the mounted image.
-   - [ ] macOS, from `install.sh`: it installs from the `.zip` beside the `.dmg`, the stapled app the updater installs from too, and leaves the `.dmg` to the browser path (until jake-tucker/shaman#1005 switches it over, it still mounts the `.dmg`). Observe what the installed app meets on first open, and confirm it starts its server from `/Applications`.
+   - [ ] macOS, from `install.sh`: today it mounts the `.dmg` it downloads and copies the app out. jake-tucker/shaman#1005 switches it to the `.zip` beside the `.dmg`, the stapled app the updater installs from, which leaves the `.dmg` to the browser path alone. Walk whichever it does at the time: observe what the installed app meets on first open, and confirm it starts its server from `/Applications`.
    - [ ] Windows: observe what a draft's asset downloaded with `gh` meets on first open.
 2. **Windows toast**
    - [ ] A minimized window is restored when a press arrives.

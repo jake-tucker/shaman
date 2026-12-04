@@ -95,13 +95,22 @@ by `install.sh` and login start installed, each updated from the release before.
 
 ## Rolling back
 
-On each platform, on a real install, make the new version fail its health check: update through a dry-run build from
-[Before publishing](#before-publishing) whose `SHAMAN_TEST_UPDATE_CONFIG` sets the new binary's `fault_mode` to
-`hang_before_health`, and again to `migrate_then_crash`. Have the desktop app and a TUI open on the same Server while it happens.
+On each platform, make the new version fail its health check while it is applied over a real install's layout.
+
+A build for the stable Release Track ignores `SHAMAN_TEST_UPDATE_CONFIG`, so this cannot be done between real
+releases. Both builds must be override builds, made as [Before publishing](#before-publishing) makes its dry runs:
+with `--features updater-test-override`, or with `SHAMAN_RELEASE_TRACK` unset. Install one at the real install's
+paths, and serve the other over local HTTP as the update. On macOS, either sign both with the release's Developer ID
+or build both without `SHAMAN_APPLE_TEAM_ID`, which leaves the signature check out. Record each installed binary's
+SHA-256 before updating.
+
+In `SHAMAN_TEST_UPDATE_CONFIG`, give the target binary's build identity the `fault_mode` `hang_before_health`, then
+`migrate_then_crash`. These are the faults the spec names for this test seam (#996, Part 4), and #999 implements
+them. Have the desktop app and a TUI open on the same Server while it happens.
 
 | # | Check | How | Result |
 | --- | --- | --- | --- |
-| 1 | The old binaries come back, macOS | `shaman --version` and the app's version are the old ones, and `codesign --verify --deep --strict /Applications/Shaman.app` passes | not yet performed |
+| 1 | The old binaries come back, macOS | `shasum -a 256` of `Contents/MacOS/shaman-desktop` and `Contents/Helpers/shaman` in `/Applications/Shaman.app` matches what was there before the update; where the installed build was signed, `codesign --verify --deep --strict /Applications/Shaman.app` still passes | not yet performed |
 | 2 | The old binaries come back, Windows | `Get-FileHash` of `shaman.exe` and `shaman-desktop.exe` matches what was there before the update | not yet performed |
 | 3 | The old binaries come back, Linux | `sha256sum` of `shaman` and `shaman-desktop` matches what was there before the update | not yet performed |
 | 4 | The database comes back | After `migrate_then_crash`, every Session is listed and opens, and no `shaman.db-wal` or `shaman.db-shm` written by the new version is left | not yet performed |

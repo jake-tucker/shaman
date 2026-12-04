@@ -403,10 +403,10 @@ fn release_packaging_workflow_contract() {
 }
 
 /// A macOS release build of the app compiles in the Team ID an update's Developer ID signature is verified against
-/// (ADR-0098), from the repository's own `APPLE_TEAM_ID` secret; no other build gets it. No build of the app follows
-/// a Release Track until the release keys are provisioned: the cutover that commits them sets `SHAMAN_RELEASE_TRACK`.
+/// (ADR-0098), from the repository's own `APPLE_TEAM_ID` secret; no other build gets it. Whether a build follows a
+/// Release Track yet is held in one place, beside the key table: `shaman-release-manifest`'s `tests/workflows.rs`.
 #[test]
-fn a_macos_release_build_compiles_in_the_team_id_and_follows_no_track_yet() {
+fn a_macos_release_build_compiles_in_the_team_id() {
     let desktop_yml =
         std::fs::read_to_string(root().join(".github/workflows/desktop.yml")).unwrap();
     let package_job = workflow_job(&desktop_yml, "package");
@@ -427,10 +427,6 @@ fn a_macos_release_build_compiles_in_the_team_id_and_follows_no_track_yet() {
             "only a release build compiles in the Team ID, not the `{job}` job"
         );
     }
-    assert!(
-        !desktop_yml.contains("SHAMAN_RELEASE_TRACK"),
-        "desktop.yml must not build for a Release Track before the release keys are committed"
-    );
 }
 
 /// On macOS the updater's `.zip` is made of the stapled bundle as soon as stapling is validated, so it carries the
@@ -456,6 +452,7 @@ fn the_macos_zip_is_made_from_the_stapled_bundle_and_checked_unpacked() {
         "codesign --verify --deep --strict --verbose=2 \"$unpacked\"",
         "xcrun stapler validate \"$unpacked\"",
         "verify_nested_shaman_untouched \"$original_shaman\" \"$unpacked/Contents/Helpers/shaman\"",
+        "verify_macos_zip \"$staged_zip\" \"$shaman_path\" \"$work/zip-check\" \"$packaged_as\"",
         "write_sha256 \"$zip_file\"",
     ] {
         position(required);
@@ -553,9 +550,10 @@ fn desktop_walks_doc_covers_both_walks_and_provider_pin_list() {
         "## The long walk",
         "## The short walk",
         "## Read again when a provider's pin moves",
-        // `install.sh` installs a Mac from the updater's `.zip`, while the `.dmg` stays the browser's path.
+        // The `.dmg` is the browser's path; `install.sh` mounts it today and moves to the updater's `.zip` in #1005.
         "macOS, from a browser: open the `.dmg`",
-        "macOS, from `install.sh`: it installs from the `.zip`",
+        "macOS, from `install.sh`: today it mounts the `.dmg`",
+        "jake-tucker/shaman#1005 switches it to the `.zip`",
         "VoiceOver",
         "Narrator",
         "gh release download",
