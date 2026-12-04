@@ -95,6 +95,9 @@ fn patched(variant: u8) -> PathBuf {
     if path.is_file() {
         return path;
     }
+    // Each build makes its own copies, a few hundred megabytes each: those of earlier builds are let go, so the cache
+    // holds one build's alone.
+    forget_other_builds(directory.parent().unwrap(), &directory);
     std::fs::create_dir_all(&directory).unwrap();
     let mut bytes = std::fs::read(&original).unwrap();
     let mut needle = b"SHAMAN_BUILD_ID1".to_vec();
@@ -128,6 +131,43 @@ fn patched(variant: u8) -> PathBuf {
         let _ = std::fs::remove_file(&partial);
     }
     path
+}
+
+/// Removes from `cache` the copies made for every build but the one `current` holds.
+fn forget_other_builds(cache: &Path, current: &Path) {
+    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        if entry.path() != current {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// How old a test's own directory beneath Cargo's temporary directory must be to be taken for one a killed test run
+/// left: far older than any test runs.
+const ABANDONED_AFTER: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Removes the directories tests of this file made that a killed run left behind, which their guards never removed.
+fn sweep_abandoned_rigs() {
+    let now = std::time::SystemTime::now();
+    for entry in std::fs::read_dir(env!("CARGO_TARGET_TMPDIR"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let abandoned = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("apply-update-")
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > ABANDONED_AFTER);
+        if abandoned {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn v2() -> PathBuf {
@@ -390,6 +430,8 @@ impl Rig {
     async fn new(kind: InstallKind, faults: Faults) -> Self {
         let servers = DetachedServers::new();
         std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        sweep_abandoned_rigs();
+        // Removed as the rig is dropped, after `servers` has taken down everything launched from it.
         let root = tempfile::Builder::new()
             .prefix("apply-update-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
