@@ -2280,13 +2280,23 @@ impl TuiState {
         self.model.connection().presented_recovery(outlook).cloned()
     }
 
-    /// The Remote the Outlook is turned toward while it is Unreachable, and
-    /// the schedule its recovery is on — what the banner above the composer is
-    /// drawn from. Nothing is answered for a Remote the Outlook has left.
-    pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
+    /// The Origin whose reach the banner above the composer answers for: the
+    /// Server the open Session lives on — a remote Subagent opened inside a
+    /// tree spanning Servers lives apart from the Outlook — and otherwise the
+    /// one the Outlook is turned toward.
+    pub(super) fn banner_origin(&self) -> &Outlook {
         self.model
-            .unreachable_remote()
-            .map(|remote| (remote.name, remote.recovery.clone()))
+            .open()
+            .route()
+            .map_or(self.model.outlook(), |route| &route.origin)
+    }
+
+    /// The Remote the banner answers for while it is Unreachable, and the
+    /// schedule its recovery is on — what the banner above the composer is
+    /// drawn from. Nothing is answered for a Remote the client has left.
+    pub(super) fn unreachable_remote(&self) -> Option<(&str, RecoveryStatus)> {
+        let origin = self.banner_origin();
+        Some((origin.remote_name()?, self.presented_recovery(origin)?))
     }
 
     /// Whether the whole-frame modal stands. Only this machine's own Server
@@ -7543,8 +7553,8 @@ impl Application {
         if let Some(affordance) = banner
             && affordance.contains(position)
         {
-            let outlook = self.state.model.outlook().clone();
-            return self.invoke_semantic(SemanticCommandId::RemoteRetry.on_origin(outlook));
+            let origin = self.state.banner_origin().clone();
+            return self.invoke_semantic(SemanticCommandId::RemoteRetry.on_origin(origin));
         }
         // A thumbnail is drawn over the rows of the composer or Transcript it
         // stands in, so it answers before either of them.

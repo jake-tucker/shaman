@@ -931,3 +931,58 @@ fn a_subagents_title_in_the_header_is_no_way_into_renaming_it() {
         "a subagent's title is not the user's to rename"
     );
 }
+
+#[test]
+fn a_remote_subagent_open_beside_the_outlook_says_when_its_remote_stops_answering() {
+    let workspace = workspace_dir();
+    let here = workspace.path();
+    let (top, ledger) = (SessionId::new(), SessionId::new());
+    let studio = Outlook::Remote(OUR_NAME.to_owned());
+    let mut application = client(here, false, Some(None));
+    open_tree(
+        &mut application,
+        here,
+        top,
+        tree(
+            top_level(top, here),
+            vec![on_remote(
+                working(entry(
+                    ledger,
+                    top,
+                    0,
+                    ("Ledger", "Bind the ledger"),
+                    &remote_workspace("ledger"),
+                )),
+                false,
+            )],
+        ),
+    );
+    let remote = SessionReference::new(studio.clone(), ledger);
+    click_aside_row(&mut application, "Bind the ledger");
+    application
+        .handle_event(ApplicationEvent::OriginSessionAttached {
+            reference: remote,
+            snapshot: peer_owned_subagent(ledger, top, "laptop"),
+        })
+        .expect("attach the remote subagent");
+
+    application
+        .handle_event(ApplicationEvent::OriginCatalog {
+            outlook: studio.clone(),
+            event: ManagedEvent::Recovering(shaman::managed_client::RecoveryStatus {
+                attempt: 1,
+                retry_in: std::time::Duration::from_secs(5),
+                unreachable: None,
+            }),
+        })
+        .expect("hear studio stop answering");
+    crate::tui_rendering::support::grace_elapses(&mut application, studio);
+
+    let rows = main_rows(&application);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("studio is unreachable · retrying in")),
+        "the banner names the remote the open subagent lives on, though the outlook \
+         faces another server: {rows:#?}"
+    );
+}

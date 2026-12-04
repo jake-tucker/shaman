@@ -9169,7 +9169,7 @@ fn render_unreachable_banner(
     );
     // The affordance reads what a press on it does, and is the whole of what
     // that press has to land within: a login, where one is needed.
-    let reason = state.unreachable_reason(state.model.outlook());
+    let reason = state.unreachable_reason(state.banner_origin());
     let offer = unreachable_reason::offer(reason);
     // It, and why above it, stand over whatever the Transcript drew there,
     // so each is painted the whole way across.
