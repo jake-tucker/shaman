@@ -40,6 +40,7 @@ mod questionnaires;
 mod spawning;
 mod standing;
 mod tree;
+mod users;
 
 /// The timings every Server below runs by: its streams' keep-alive, its
 /// retries and its silences at a scale no test waits out.
