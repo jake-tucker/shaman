@@ -1229,6 +1229,25 @@ pub(crate) fn spawn_directory_listing(
     });
 }
 
+/// Has the Client's own Server keep its software-backed identity key's Notice
+/// dismissed as `dismissal` says, logging a failure: nothing waits on it.
+pub(crate) fn spawn_identity_notice_dismissal(
+    administration: Administration,
+    dismissal: shaman_protocol::IdentityNoticeDismissal,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = administration
+            .dismiss_identity_software_notice(dismissal.fingerprint)
+            .await
+        {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not keep the identity key notice dismissed"
+            );
+        }
+    });
+}
+
 pub(crate) fn spawn_workspace_description_set(
     commands: SessionCommands,
     origin: Outlook,

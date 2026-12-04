@@ -14,7 +14,7 @@ use shaman::{
         DeliveredInvite, FetchShortInviteRequest, InvitePreview, RelayMachine, RelayMachines,
         RelayMachinesAnswer, ShortCode, Way,
     },
-    tui::{Application, ApplicationEvent, ApplicationTransition, ConnectRequest},
+    tui::{Application, ApplicationEvent, ApplicationTransition, ConnectRequest, IdentityAct},
 };
 
 const RELAY: &str = "https://relay.example.com";
@@ -1017,6 +1017,7 @@ fn a_failed_code_is_said_to_be_dead_and_taken_away_and_nothing_tries_it_again() 
                     new one from /serve on the other machine"
                 .to_owned(),
             code_gone: true,
+            identity_problem: None,
         })
         .expect("take the failure");
     assert_eq!(transition, ApplicationTransition::Continue);
@@ -1054,6 +1055,7 @@ fn no_code_live_says_to_issue_an_invite_there_and_takes_what_was_typed_away() {
                     /serve"
                 .to_owned(),
             code_gone: true,
+            identity_problem: None,
         })
         .expect("take the failure");
     let text = shown_text(&application);
@@ -1077,6 +1079,7 @@ fn a_relay_that_would_not_join_them_leaves_what_was_typed() {
             error: "Could not reach that machine through its relays, so the code was not tried"
                 .to_owned(),
             code_gone: false,
+            identity_problem: None,
         })
         .expect("take the failure");
     let text = shown_text(&application);
@@ -1117,6 +1120,7 @@ fn escape_during_the_one_try_says_so_and_stays_to_show_how_it_went() {
                 request,
                 error: "That code did not work, so it is dead".to_owned(),
                 code_gone: true,
+                identity_problem: None,
             }
         };
         application.handle_event(answer).expect("take the answer");
@@ -1143,6 +1147,7 @@ fn a_small_terminal_keeps_the_codes_field_its_refusal_and_its_keys() {
                     nothing tried it there, so the relay may be at fault"
                 .to_owned(),
             code_gone: true,
+            identity_problem: None,
         })
         .expect("take the failure");
     paste(&mut application, "H4RW");
@@ -1161,6 +1166,7 @@ fn a_small_terminal_keeps_the_codes_field_its_refusal_and_its_keys() {
             request,
             error: "That code did not work, so it is dead".to_owned(),
             code_gone: true,
+            identity_problem: None,
         })
         .expect("take the failure");
     let rows = rendered_application_rows_at(&application, 30, 12).join("\n");
@@ -1210,4 +1216,49 @@ fn only_a_serving_machine_asks_for_a_code() {
     press(&mut application, KeyCode::Down);
     press(&mut application, KeyCode::Enter);
     assert!(!shown_text(&application).contains("Pair with"));
+}
+
+/// The code's fetch refused for want of this Server's own identity key
+/// opens the identity modal over it, and once that is put right the very
+/// code typed is asked for again: nothing was tried with it.
+#[test]
+fn a_code_refused_for_want_of_the_servers_identity_key_is_asked_for_again_once_put_right() {
+    let (mut application, _) = showing_the_three();
+    let (request, fetch) = asking_with(&mut application, "K7QF-2MXP");
+    application
+        .handle_event(ApplicationEvent::ShortInviteFailed {
+            request,
+            error: "this server's identity key could not be got".to_owned(),
+            code_gone: false,
+            identity_problem: Some(Box::new(shaman::protocol::IdentityKeyProblem {
+                disposition: shaman::protocol::IdentityProblemDisposition::FallbackEligible {
+                    strongest_software_tier: shaman::protocol::SoftwareFallbackTier::File,
+                },
+                hardware_backend: Some("TPM 2.0".to_owned()),
+                cause: "no TPM 2.0 is available here".to_owned(),
+                remediation: String::new(),
+                blast_radius: None,
+            })),
+        })
+        .expect("take the refusal");
+    assert!(shown_text(&application).contains("Use owner-only file"));
+    press(&mut application, KeyCode::Right);
+    let (acted, act) = match press(&mut application, KeyCode::Enter) {
+        ApplicationTransition::ActOnIdentity { request, act } => (request, act),
+        other => panic!("the file is allowed, not {other:?}"),
+    };
+    assert_eq!(
+        act,
+        IdentityAct::AllowSoftware(shaman::protocol::SoftwareFallbackTier::File)
+    );
+    match application
+        .handle_event(ApplicationEvent::IdentityActed {
+            request: acted,
+            result: Ok(()),
+        })
+        .expect("take the answer")
+    {
+        ApplicationTransition::FetchShortInvite { fetch: again, .. } => assert_eq!(again, fetch),
+        other => panic!("the code is asked for again, not {other:?}"),
+    }
 }

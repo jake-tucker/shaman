@@ -54,6 +54,7 @@ use super::{
     drawn_pane::DrawnPane,
     found_machines::{FoundMachine, FoundMachines, GroupState, MachineGroup, MachineState},
     icon_picker,
+    identity_modal::{CANCEL, IdentityButtons},
     keymap::binding_label,
     list_editor::ListEditorView,
     list_window::WindowEntry,
@@ -218,6 +219,7 @@ pub(super) fn render_with_slots(
     // The rename dialog's derive button is pointable on the same terms, as is
     // the header Title that opens the dialog.
     state.rename_dialog.forget_frame();
+    state.identity_modal.forget_frame();
     *state.header_title_area.borrow_mut() = None;
     // The Workspace Picker's own rows are pointable on the same terms, so its
     // record of where they were drawn starts over with the frame too.
@@ -2074,7 +2076,6 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
                 (new_code, "n new code"),
                 (true, "↑↓ choose peer"),
                 (true, "x remove"),
-                (state.serve_moves_to_hardware(), MOVE_TO_HARDWARE_KEY),
                 (true, "Esc close"),
             ]
             .into_iter()
@@ -2162,10 +2163,15 @@ fn render_serve_overlay(frame: &mut Frame<'_>, state: &TuiState, main: Rect, the
 /// says, where it is offered.
 const MOVE_TO_HARDWARE_KEY: &str = "h move to hardware";
 
+/// What `/serve`'s key keeping the Notice that hardware could keep the key
+/// dismissed for good says, where that Notice stands.
+const DISMISS_IDENTITY_NOTICE_KEY: &str = "d don't remind me again";
+
 /// The Rows `/serve` says the Client's own Server's identity key is
-/// software-backed on, naming where it is kept, and the key that moves it
-/// to hardware where hardware could keep it: nothing where it is
-/// hardware-backed, or the Server warns of nothing.
+/// software-backed on, naming where it is kept, and the keys that move it
+/// to hardware, and keep the Notice saying it could be dismissed, where
+/// they are offered: nothing where it is hardware-backed, or the Server
+/// warns of nothing.
 fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     let Some((tier, _)) = state.software_identity() else {
         return Vec::new();
@@ -2176,8 +2182,12 @@ fn serve_identity_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
         | crate::protocol::SoftwareFallbackTier::Unknown => "owner-only file",
     };
     let mut said = format!("! Identity key is software-backed ({kept_in})");
-    if state.serve_moves_to_hardware() {
+    let keys = state.serve_identity_keys();
+    if keys.move_to_hardware {
         said.push_str(&format!(" · {MOVE_TO_HARDWARE_KEY}"));
+    }
+    if keys.dismiss_notice {
+        said.push_str(&format!(" · {DISMISS_IDENTITY_NOTICE_KEY}"));
     }
     wrapped_lines(&said, width, theme.feedback.warning)
 }
@@ -2218,11 +2228,11 @@ fn render_identity_modal(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
             Span::styled(format!("  {label}  "), theme.text.primary)
         }
     };
-    lines.push(Line::from(vec![
-        button(act, view.on_act),
-        Span::raw("  "),
-        button("Cancel".to_owned(), !view.on_act),
-    ]));
+    let act = button(act, view.on_act);
+    let cancel = button(CANCEL.to_owned(), !view.on_act);
+    let buttons_row = lines.len();
+    let (act_width, cancel_width) = (act.width(), cancel.width());
+    lines.push(Line::from(vec![act, Span::raw("  "), cancel]));
     lines.extend(key_lines(
         &["←→ choose", "Enter confirm", "Esc cancel"],
         content_width,
@@ -2230,6 +2240,18 @@ fn render_identity_modal(frame: &mut Frame<'_>, state: &TuiState, main: Rect, th
     ));
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
     let area = centered_rect(main, width, height);
+    // Where the buttons were drawn, for a press on one to take it as its key
+    // would; one the box had no Row for is not drawn, and takes nothing.
+    let row = u16::try_from(buttons_row + 1).unwrap_or(u16::MAX);
+    if row < area.height.saturating_sub(1) {
+        let y = area.y + row;
+        let wide = |columns: usize| u16::try_from(columns).unwrap_or(u16::MAX);
+        let act = Rect::new(area.x + 1, y, wide(act_width), 1).intersection(area);
+        let cancel = Rect::new(act.right() + 2, y, wide(cancel_width), 1).intersection(area);
+        state
+            .identity_modal
+            .drew_buttons(IdentityButtons { act, cancel });
+    }
     render_overlay_box(
         frame,
         state,

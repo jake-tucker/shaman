@@ -2529,6 +2529,17 @@ pub(crate) const SEMANTIC_COMMANDS: &[SemanticCommandDescriptor] = &[
         window: None,
     },
     SemanticCommandDescriptor {
+        id: SemanticCommandId::ServeDismissIdentityNotice,
+        title: "Don't remind me to move to hardware",
+        reach: SemanticReach::Client,
+        description: "Keep the notice that hardware could keep this server's software-backed identity key dismissed for that key",
+        only: None,
+        listed: None,
+        slash: None,
+        terminal: None,
+        window: None,
+    },
+    SemanticCommandDescriptor {
         id: SemanticCommandId::ServeClose,
         title: "Close serve overlay",
         reach: SemanticReach::Client,

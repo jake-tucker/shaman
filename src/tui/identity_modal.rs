@@ -2,10 +2,11 @@
 //! identity key (ADR-0096).
 //!
 //! Wherever a use of the key — `/serve` preparing Serving or issuing an
-//! Invite, `/pair` or `/connect` redeeming one, `/relay` logging in — is
-//! refused for want of it, the Server says why in kind
-//! ([`IdentityKeyProblem`]), and this modal says what failed and what its
-//! reader can do, offering only what that kind allows:
+//! Invite, `/pair` or `/connect` fetching an Invite by its short code or
+//! redeeming one, `/relay` logging in — is refused for want of it, the
+//! Server says why in kind ([`IdentityKeyProblem`]), and this modal says
+//! what failed and what its reader can do, offering only what that kind
+//! allows:
 //!
 //! - No hardware can keep a new key, and this machine may keep it in
 //!   software instead: the risk of the strongest software that would, and
@@ -23,7 +24,16 @@
 //!
 //! Each act that changes the Server's identity is guarded: the keys open on
 //! `Cancel`, and the act is taken only with them moved onto it and Enter
-//! pressed. Esc cancels, changing nothing.
+//! pressed, or its button pressed. Esc cancels, changing nothing. Once an
+//! act is asked of the Server the modal stands until it answers: neither
+//! Esc nor another refusal puts it away, so what the act did, and the use
+//! it tries again, are never lost.
+
+use std::cell::RefCell;
+
+use ratatui::layout::{Position, Rect};
+
+use shaman_client_model::provider_management::refusal_sentence;
 
 use crate::protocol::{
     IdentityBlastRadius, IdentityKeyProblem, IdentityProblemDisposition, SoftwareFallbackTier,
@@ -39,11 +49,18 @@ pub(super) const FILE_RISK: &str = "Using an owner-only file stores the plaintex
                                     disk in the data directory; it can travel with backups, \
                                     synced directories, and copies.";
 
-/// What moving to hardware leaves standing, beside what it ends.
+/// What moving to hardware does, said before it is.
+const MOVES: &str = "A new identity key is made in this machine's hardware, where it cannot be \
+                     copied, and this one is let go of.";
+
+/// What a new identity leaves standing, beside what it ends.
 const KEPT: &str = "relay addresses and serve-through settings are kept";
 
 /// What moving to hardware leaves running.
 const UNINTERRUPTED: &str = "Sessions and turns running on this machine carry on.";
+
+/// What the button that puts the modal away says.
+pub(super) const CANCEL: &str = "Cancel";
 
 /// The use of the identity key a problem interrupted, tried again once it is
 /// put right.
@@ -53,6 +70,8 @@ pub(super) enum IdentityUse {
     Serve,
     /// `/serve` issuing an Invite of the ways chosen.
     IssueInvite,
+    /// `/pair` fetching an Invite by the short code typed.
+    FetchShortInvite,
     /// `/pair` or `/connect` redeeming an Invite.
     Redeem,
     /// `/relay` logging in at the Relay at this address.
@@ -72,44 +91,47 @@ pub enum IdentityAct {
     MoveToHardware,
 }
 
-/// One act the modal asked the Server for, told apart from every other so
-/// its answer reaches only the modal that asked.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct IdentityRequest(u64);
-
-/// What the modal asks its reader to choose.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Ask {
-    /// Allow this software, or cancel.
-    Fallback(SoftwareFallbackTier),
-    /// Try again, or cancel.
-    Retry,
-    /// Start again with a new identity, or cancel.
-    Reset,
-    /// Move to hardware, or cancel.
-    MoveToHardware,
-}
-
-impl Ask {
-    /// What the button the modal's act is taken by says.
+impl IdentityAct {
+    /// What the button it is taken by says.
     fn label(self) -> &'static str {
         match self {
-            Self::Fallback(SoftwareFallbackTier::System) => "Use platform credential store",
-            Self::Fallback(_) => "Use owner-only file",
-            Self::Retry => "Retry",
+            Self::AllowSoftware(SoftwareFallbackTier::System) => "Use platform credential store",
+            Self::AllowSoftware(_) => "Use owner-only file",
             Self::Reset => "Start again with a new identity",
             Self::MoveToHardware => "Move to hardware",
         }
     }
 
-    /// Whether its act changes the Server's identity, so the keys open on
-    /// `Cancel` and must be moved onto it.
-    fn guarded(self) -> bool {
-        !matches!(self, Self::Retry)
+    /// Whether it ends every Pairing and Relay Login.
+    pub(super) fn ends_pairings(self) -> bool {
+        matches!(self, Self::Reset | Self::MoveToHardware)
     }
 }
 
-/// What came of the reader pressing Enter in the modal.
+/// One act the modal asked the Server for, told apart from every other so
+/// its answer reaches only the modal that asked.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct IdentityRequest(u64);
+
+/// What the modal asks its reader to choose, beside `Cancel`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ask {
+    /// Try again: no change to the identity, so the keys open on it.
+    Retry,
+    /// Have the Server take this act: guarded, so the keys open on `Cancel`.
+    Act(IdentityAct),
+}
+
+impl Ask {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Retry => "Retry",
+            Self::Act(act) => act.label(),
+        }
+    }
+}
+
+/// What came of pressing a button of the modal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum IdentityChoice {
     /// Nothing to do: the modal closed, or waits on an act already asked.
@@ -123,11 +145,34 @@ pub(super) enum IdentityChoice {
     },
 }
 
+/// What the Server's answer to an act left to do, once the modal closed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct IdentityActed {
+    pub(super) act: IdentityAct,
+    /// The use to try again, where the act put right what stopped it.
+    pub(super) retry: Option<IdentityUse>,
+}
+
+/// Which of the modal's buttons a press landed on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum IdentityPress {
+    Act,
+    Cancel,
+}
+
+/// Where a frame drew the modal's buttons.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct IdentityButtons {
+    pub(super) act: Rect,
+    pub(super) cancel: Rect,
+}
+
 /// The modal, while it stands.
 #[derive(Clone, Debug, Default)]
 pub(super) struct IdentityModal {
     open: Option<Open>,
     last_request: u64,
+    buttons: RefCell<Option<IdentityButtons>>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,21 +205,26 @@ pub(super) struct IdentityModalView<'a> {
 }
 
 impl IdentityModal {
-    /// Opens the modal over `problem`, which stopped `retry` — standing over
-    /// whatever modal stood before. What a new identity would end is the
-    /// problem's own count where it says one, else `blast_radius`.
+    /// Opens the modal over `problem`, which stopped `retry`, in place of
+    /// whatever modal stood before — unless that one awaits an act it asked
+    /// of the Server, which stands until answered. What a new identity
+    /// would end is the problem's own count where it says one, else
+    /// `blast_radius`.
     pub(super) fn open_problem(
         &mut self,
         problem: IdentityKeyProblem,
         blast_radius: IdentityBlastRadius,
         retry: IdentityUse,
     ) {
+        if self.is_acting() {
+            return;
+        }
         let ask = match problem.disposition {
             IdentityProblemDisposition::FallbackEligible {
                 strongest_software_tier:
                     tier @ (SoftwareFallbackTier::System | SoftwareFallbackTier::File),
-            } => Ask::Fallback(tier),
-            IdentityProblemDisposition::ConfirmedPermanentLoss => Ask::Reset,
+            } => Ask::Act(IdentityAct::AllowSoftware(tier)),
+            IdentityProblemDisposition::ConfirmedPermanentLoss => Ask::Act(IdentityAct::Reset),
             // A tier or kind this build does not know offers nothing it
             // cannot say the risk of: the reader puts it right and tries again.
             IdentityProblemDisposition::FallbackEligible { .. }
@@ -187,17 +237,21 @@ impl IdentityModal {
             blast_radius: problem.blast_radius.unwrap_or(blast_radius),
             problem: Some(problem),
             retry: Some(retry),
-            on_act: !ask.guarded(),
+            on_act: ask == Ask::Retry,
             acting: None,
             error: None,
         });
     }
 
     /// Opens the modal asking whether to move the software-backed key to
-    /// hardware, ending what `blast_radius` counts.
+    /// hardware, ending what `blast_radius` counts — unless one stands
+    /// awaiting an act already.
     pub(super) fn open_move_to_hardware(&mut self, blast_radius: IdentityBlastRadius) {
+        if self.is_acting() {
+            return;
+        }
         self.open = Some(Open {
-            ask: Ask::MoveToHardware,
+            ask: Ask::Act(IdentityAct::MoveToHardware),
             problem: None,
             blast_radius,
             retry: None,
@@ -211,8 +265,17 @@ impl IdentityModal {
         self.open.is_some()
     }
 
-    pub(super) fn close(&mut self) {
-        self.open = None;
+    /// Whether the modal awaits the Server's answer to an act it asked.
+    fn is_acting(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.acting.is_some())
+    }
+
+    /// Puts the modal away, changing nothing — unless it awaits the answer
+    /// to an act, which it stands for.
+    pub(super) fn cancel(&mut self) {
+        if !self.is_acting() {
+            self.open = None;
+        }
     }
 
     /// Moves the keys between the act's button and `Cancel`.
@@ -242,9 +305,7 @@ impl IdentityModal {
                 self.open = None;
                 return retry.map_or(IdentityChoice::Nothing, IdentityChoice::Retry);
             }
-            Ask::Fallback(tier) => IdentityAct::AllowSoftware(tier),
-            Ask::Reset => IdentityAct::Reset,
-            Ask::MoveToHardware => IdentityAct::MoveToHardware,
+            Ask::Act(act) => act,
         };
         self.last_request += 1;
         let request = IdentityRequest(self.last_request);
@@ -253,26 +314,69 @@ impl IdentityModal {
         IdentityChoice::Act { request, act }
     }
 
+    /// Presses the button `press` names, as the keys would: the keys move
+    /// onto it, unless an act is awaited.
+    pub(super) fn press(&mut self, press: IdentityPress) -> IdentityChoice {
+        match self.open.as_mut() {
+            Some(open) if open.acting.is_none() => {
+                open.on_act = press == IdentityPress::Act;
+                self.choose()
+            }
+            _ => IdentityChoice::Nothing,
+        }
+    }
+
     /// Takes what the Server answered the act asked under `request`: done,
-    /// the modal closes, answering the use to try again where there is one;
-    /// refused, it says why and stays. An answer to an act this modal no
-    /// longer awaits moves nothing.
+    /// the modal closes, answering what was done and the use to try again;
+    /// refused, it says why and stays. An answer to an act this modal does
+    /// not await moves nothing.
     pub(super) fn acted(
         &mut self,
         request: IdentityRequest,
         result: Result<(), String>,
-    ) -> Option<IdentityUse> {
+    ) -> Option<IdentityActed> {
         let open = self.open.as_mut()?;
         if open.acting != Some(request) {
             return None;
         }
         open.acting = None;
         match result {
-            Ok(()) => self.open.take().and_then(|open| open.retry),
+            Ok(()) => {
+                let open = self.open.take()?;
+                let Ask::Act(act) = open.ask else {
+                    return None;
+                };
+                Some(IdentityActed {
+                    act,
+                    retry: open.retry,
+                })
+            }
             Err(error) => {
                 open.error = Some(error);
                 None
             }
+        }
+    }
+
+    /// Gives up what the last frame drew, as a frame begins.
+    pub(super) fn forget_frame(&self) {
+        *self.buttons.borrow_mut() = None;
+    }
+
+    /// Notes where this frame drew the buttons.
+    pub(super) fn drew_buttons(&self, buttons: IdentityButtons) {
+        *self.buttons.borrow_mut() = Some(buttons);
+    }
+
+    /// The button a press at `position` landed on, where it landed on one.
+    pub(super) fn press_at(&self, position: Position) -> Option<IdentityPress> {
+        let buttons = (*self.buttons.borrow())?;
+        if buttons.act.contains(position) {
+            Some(IdentityPress::Act)
+        } else if buttons.cancel.contains(position) {
+            Some(IdentityPress::Cancel)
+        } else {
+            None
         }
     }
 
@@ -281,42 +385,32 @@ impl IdentityModal {
         let open = self.open.as_ref()?;
         let mut said = Vec::new();
         if let Some(problem) = &open.problem {
-            said.push((sentence(&problem.cause), false));
+            said.push((refusal_sentence(&problem.cause), false));
             if !problem.remediation.is_empty() {
                 said.push((problem.remediation.clone(), false));
             }
         }
+        let ending = (
+            format!("{} will end; {KEPT}", ending(open.blast_radius)),
+            true,
+        );
         let heading = match open.ask {
-            Ask::Fallback(tier) => {
-                said.push((
-                    match tier {
-                        SoftwareFallbackTier::System => SYSTEM_RISK,
-                        _ => FILE_RISK,
-                    }
-                    .to_owned(),
-                    true,
-                ));
+            Ask::Act(IdentityAct::AllowSoftware(tier)) => {
+                let risk = match tier {
+                    SoftwareFallbackTier::System => SYSTEM_RISK,
+                    SoftwareFallbackTier::File | SoftwareFallbackTier::Unknown => FILE_RISK,
+                };
+                said.push((risk.to_owned(), true));
                 "Hardware identity is unavailable"
             }
             Ask::Retry => "This server's identity key could not be used",
-            Ask::Reset => {
-                said.push((
-                    format!("{} will end; {KEPT}.", ending(open.blast_radius)),
-                    true,
-                ));
+            Ask::Act(IdentityAct::Reset) => {
+                said.push(ending);
                 "This server's identity key is lost for good"
             }
-            Ask::MoveToHardware => {
-                said.push((
-                    "A new identity key is made in this machine's hardware, where it cannot be \
-                     copied, and this one is let go of."
-                        .to_owned(),
-                    false,
-                ));
-                said.push((
-                    format!("{} will end; {KEPT}.", ending(open.blast_radius)),
-                    true,
-                ));
+            Ask::Act(IdentityAct::MoveToHardware) => {
+                said.push((MOVES.to_owned(), false));
+                said.push(ending);
                 said.push((UNINTERRUPTED.to_owned(), false));
                 "Move to hardware"
             }
@@ -332,7 +426,7 @@ impl IdentityModal {
     }
 }
 
-/// What a new identity would end, counted: `2 peers, 1 remote and 3 relay
+/// What a new identity would end, counted: `2 peers, 1 remote, 3 relay
 /// logins`.
 fn ending(radius: IdentityBlastRadius) -> String {
     let counted = |count: u64, noun: &str| {
@@ -343,23 +437,83 @@ fn ending(radius: IdentityBlastRadius) -> String {
         }
     };
     format!(
-        "{}, {} and {}",
+        "{}, {}, {}",
         counted(radius.peers, "peer"),
         counted(radius.remotes, "remote"),
         counted(radius.relay_logins, "relay login")
     )
 }
 
-/// `text` as a sentence: its first letter capitalised and a full stop after
-/// it, where it has none.
-fn sentence(text: &str) -> String {
-    let mut letters = text.trim().chars();
-    let mut said = match letters.next() {
-        Some(first) => first.to_uppercase().chain(letters).collect::<String>(),
-        None => return String::new(),
-    };
-    if !said.ends_with(['.', '!', '?']) {
-        said.push('.');
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problem(disposition: IdentityProblemDisposition) -> IdentityKeyProblem {
+        IdentityKeyProblem {
+            disposition,
+            hardware_backend: None,
+            cause: "the TPM was cleared".to_owned(),
+            remediation: String::new(),
+            blast_radius: None,
+        }
     }
-    said
+
+    /// A modal asked to act, its act awaiting the Server's answer.
+    fn acting() -> (IdentityModal, IdentityRequest) {
+        let mut modal = IdentityModal::default();
+        modal.open_problem(
+            problem(IdentityProblemDisposition::FallbackEligible {
+                strongest_software_tier: SoftwareFallbackTier::System,
+            }),
+            IdentityBlastRadius::default(),
+            IdentityUse::Serve,
+        );
+        modal.switch();
+        let IdentityChoice::Act { request, .. } = modal.choose() else {
+            panic!("the act is asked for");
+        };
+        (modal, request)
+    }
+
+    #[test]
+    fn an_act_awaiting_its_answer_is_neither_cancelled_nor_replaced() {
+        let (mut modal, request) = acting();
+        modal.cancel();
+        modal.open_problem(
+            problem(IdentityProblemDisposition::ConfirmedPermanentLoss),
+            IdentityBlastRadius::default(),
+            IdentityUse::Redeem,
+        );
+        modal.open_move_to_hardware(IdentityBlastRadius::default());
+        assert_eq!(modal.press(IdentityPress::Cancel), IdentityChoice::Nothing);
+        assert_eq!(
+            modal.view().map(|view| view.act),
+            Some("Use platform credential store")
+        );
+        assert_eq!(
+            modal.acted(request, Ok(())),
+            Some(IdentityActed {
+                act: IdentityAct::AllowSoftware(SoftwareFallbackTier::System),
+                retry: Some(IdentityUse::Serve),
+            })
+        );
+        assert!(!modal.is_open());
+    }
+
+    #[test]
+    fn once_answered_a_modal_may_be_put_away_or_replaced_again() {
+        let (mut modal, request) = acting();
+        assert_eq!(modal.acted(request, Err("refused".to_owned())), None);
+        modal.open_problem(
+            problem(IdentityProblemDisposition::ConfirmedPermanentLoss),
+            IdentityBlastRadius::default(),
+            IdentityUse::Redeem,
+        );
+        assert_eq!(
+            modal.view().map(|view| view.act),
+            Some("Start again with a new identity")
+        );
+        modal.cancel();
+        assert!(!modal.is_open());
+    }
 }

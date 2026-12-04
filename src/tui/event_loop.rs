@@ -498,11 +498,6 @@ impl RunLoop {
         for ask in self.application.take_provider_asks() {
             self.asks_for(ask, asks);
         }
-        // And what the Server is to keep of an identity Notice the reader
-        // dismissed, whichever interaction dismissed it.
-        for ask in self.application.take_identity_notice_dismissals() {
-            self.asks_for(ask, asks);
-        }
         use ApplicationTransition as Transition;
         let runtime = |request| Ask::Runtime(request);
         match transition {
@@ -804,6 +799,11 @@ impl RunLoop {
             }
             Transition::OpenHyperlink(target) => {
                 asks.push(runtime(RuntimeRequest::OpenLink(target)));
+            }
+            Transition::DismissIdentitySoftwareNotice { fingerprint } => {
+                asks.push(runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
+                    crate::protocol::IdentityNoticeDismissal { fingerprint },
+                )));
             }
             own => asks.push(Ask::Own(TuiRequest::Transition(own))),
         }
@@ -1727,11 +1727,14 @@ impl RunLoop {
                 request,
                 error,
                 code_gone,
+                identity_problem,
             } => ApplicationEvent::ShortInviteFailed {
                 request,
                 error,
                 code_gone,
+                identity_problem,
             },
+            PairingResult::PeersListed(peers) => ApplicationEvent::PeersListed(peers),
             PairingResult::ShortCodeIssued { request, code } => {
                 ApplicationEvent::ShortCodeIssued { request, code }
             }

@@ -428,7 +428,7 @@ impl ConnectOverlay {
         Some((request, fetch))
     }
 
-    fn awaits_fetch(&self, request: ConnectRequest) -> bool {
+    pub(super) fn awaits_fetch(&self, request: ConnectRequest) -> bool {
         matches!(self.state, ConnectOverlayState::Fetching { request: awaited, .. } if awaited == request)
     }
 

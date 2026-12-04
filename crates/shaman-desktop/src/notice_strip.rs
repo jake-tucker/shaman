@@ -208,8 +208,8 @@ impl Window {
         if let Some(StripNoticeId::Model(model_id)) = self.notices.dismiss_current() {
             self.model.notices_mut().dismiss(&model_id);
             if let Some(dismissal) = model_id.persisted_dismissal() {
-                self.reply(vec![crate::run::Ask::Own(
-                    crate::run::OwnRequest::DismissIdentitySoftwareNotice(dismissal),
+                self.reply(vec![crate::run::Ask::Runtime(
+                    shaman_client_runtime::RuntimeRequest::DismissIdentitySoftwareNotice(dismissal),
                 )]);
             }
         }
@@ -340,7 +340,7 @@ mod tests {
 
     use rune::{Key, KeyEvent, Mods, Runtime};
     use shaman_client_model::events::ManagedEvent;
-    use shaman_client_runtime::RuntimeEvent;
+    use shaman_client_runtime::{RuntimeEvent, RuntimeRequest};
     use shaman_protocol::{
         AppearanceMode, Outlook, SettingsDiagnostic, SettingsDiagnosticSeverity, SettingsSnapshot,
     };
@@ -738,6 +738,54 @@ mod tests {
     }
 
     #[test]
+    fn serving_blocked_at_startup_for_want_of_hardware_points_at_serve_in_shaman_and_offers_the_log()
+     {
+        let Opened {
+            mut rt, recorded, ..
+        } = Opening::new().open();
+        let mut replies = running(&mut rt);
+        let mut blocked = identity(shaman_protocol::IdentityBacking::None, None);
+        blocked.startup_serving_blocked = Some(shaman_protocol::IdentityKeyProblem {
+            disposition: shaman_protocol::IdentityProblemDisposition::RemediationOnly,
+            hardware_backend: Some("TPM 2.0".to_owned()),
+            cause: "the TPM is locked out".to_owned(),
+            remediation: String::new(),
+            blast_radius: None,
+        });
+        land(&mut rt, server(ManagedEvent::IdentityStanding(blocked)));
+        assert_eq!(
+            text_of(&rt, "notice-strip-text"),
+            "Serving could not start because hardware identity is unavailable — run shaman and \
+             open /serve to resolve."
+        );
+        press(&mut rt, "notice-strip-action");
+        assert!(recorded.revealed.borrow()[0].ends_with("server.log"));
+
+        // Closing it keeps nothing at the Server: it is of this run alone.
+        let _ = asked(&mut replies);
+        press(&mut rt, "notice-strip-close");
+        assert!(find(&rt, "notice-strip-text").is_none());
+        let asks = asked(&mut replies);
+        assert!(
+            !asks.iter().any(|ask| matches!(
+                ask,
+                crate::run::Ask::Runtime(RuntimeRequest::DismissIdentitySoftwareNotice(_))
+            )),
+            "{asks:?}"
+        );
+
+        // Serving started after all: the Server says so, and it is gone for good.
+        land(
+            &mut rt,
+            server(ManagedEvent::IdentityStanding(identity(
+                shaman_protocol::IdentityBacking::None,
+                None,
+            ))),
+        );
+        assert!(find(&rt, "notice-strip-text").is_none());
+    }
+
+    #[test]
     fn closing_the_software_key_notice_asks_the_server_to_keep_it_closed_for_that_key() {
         let Opened { mut rt, .. } = Opening::new().open();
         let mut replies = running(&mut rt);
@@ -764,7 +812,7 @@ mod tests {
         assert!(
             asks.iter().any(|ask| matches!(
                 ask,
-                crate::run::Ask::Own(crate::run::OwnRequest::DismissIdentitySoftwareNotice(
+                crate::run::Ask::Runtime(RuntimeRequest::DismissIdentitySoftwareNotice(
                     shaman_protocol::IdentityNoticeDismissal { fingerprint }
                 )) if fingerprint == "sha256:soft"
             )),

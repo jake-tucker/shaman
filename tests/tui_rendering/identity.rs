@@ -10,14 +10,15 @@ use shaman::{
     managed_client::ManagedEvent,
     protocol::{
         IdentityBacking, IdentityBlastRadius, IdentityKeyProblem, IdentityProblemDisposition,
-        IdentityStanding, InvitePreview, Relay, RelayListing, RelayState, SoftwareFallbackTier,
-        Way,
+        IdentityStanding, InvitePreview, IssuedInvite, Peer, Relay, RelayListing, RelayState,
+        SoftwareFallbackTier, Way,
     },
     tui::{Application, ApplicationEvent, ApplicationTransition, IdentityAct, IdentityRequest},
 };
 
 use crate::tui_rendering::support::{
-    deliver_listener, open_at, rendered_application_rows_at, type_terminal_text,
+    deliver_listener, left_click_at, open_at, rendered_application_buffer,
+    rendered_application_rows_at, text_position, type_terminal_text,
 };
 
 fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition {
@@ -29,6 +30,15 @@ fn press(application: &mut Application, code: KeyCode) -> ApplicationTransition 
 /// What a wide frame shows, joined.
 fn shown(application: &Application) -> String {
     rendered_application_rows_at(application, 160, 30).join("\n")
+}
+
+/// What a frame says, its wrapped Rows and boxes' borders run together.
+fn prose(application: &Application) -> String {
+    shown(application)
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the identity modal says, read inside its box alone with its wrapped
@@ -110,7 +120,7 @@ fn hear(application: &mut Application, standing: IdentityStanding) {
 }
 
 #[test]
-fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_and_its_dismissal_is_kept() {
+fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_put_away_for_the_run_alone() {
     let mut application = Application::default();
     hear(
         &mut application,
@@ -120,7 +130,7 @@ fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_and_its_dism
     assert!(
         frame.contains(
             "! This server's identity key is software-backed, and hardware security is \
-             available · open /serve to move to hardware"
+             available — open /serve to move to hardware."
         ),
         "{frame}"
     );
@@ -128,19 +138,35 @@ fn a_software_key_hardware_could_keep_is_a_notice_pointing_at_serve_and_its_dism
         !frame.contains("see the log"),
         "nothing of it is in the log"
     );
-    assert!(application.take_identity_notice_dismissals().is_empty());
 
-    // The reader's next interaction dismisses it, and the Server is asked to
-    // keep it dismissed for that key.
-    press(&mut application, KeyCode::Char('a'));
-    assert!(!shown(&application).contains("software-backed"));
+    // The reader's next interaction puts it away, for this run alone: nothing
+    // is asked of the Server, and hearing the key again raises nothing.
     assert_eq!(
-        application.take_identity_notice_dismissals(),
-        vec![ApplicationTransition::DismissIdentitySoftwareNotice {
-            fingerprint: "sha256:soft".to_owned()
-        }]
+        press(&mut application, KeyCode::Char('a')),
+        ApplicationTransition::Continue
     );
-    assert!(application.take_identity_notice_dismissals().is_empty());
+    assert!(!shown(&application).contains("software-backed"));
+    hear(
+        &mut application,
+        standing(software(SoftwareFallbackTier::System, true)),
+    );
+    assert!(!shown(&application).contains("software-backed"));
+}
+
+#[test]
+fn a_notice_too_long_for_the_terminal_keeps_where_to_act_on_it() {
+    let mut application = Application::default();
+    hear(
+        &mut application,
+        standing(software(SoftwareFallbackTier::System, true)),
+    );
+    let first = rendered_application_rows_at(&application, 60, 10)[0]
+        .trim()
+        .to_owned();
+    assert!(
+        first.starts_with("! This server") && first.ends_with("— open /serve to move to hardware."),
+        "{first:?}"
+    );
 }
 
 #[test]
@@ -152,8 +178,8 @@ fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
     let frame = shown(&application);
     assert!(
         frame.contains(
-            "! Serving could not start because hardware identity is unavailable · open /serve \
-             to resolve"
+            "! Serving could not start because hardware identity is unavailable — open /serve \
+             to resolve."
         ),
         "{frame}"
     );
@@ -172,14 +198,9 @@ fn serving_blocked_at_startup_and_a_key_refused_while_running_point_at_serve() {
     let frame = shown(&application);
     assert!(
         frame.contains(
-            "× This server's hardware identity key can no longer sign · open /serve to recover"
+            "× This server's hardware identity key can no longer sign — open /serve to recover."
         ),
         "{frame}"
-    );
-    press(&mut application, KeyCode::Char('a'));
-    assert!(
-        application.take_identity_notice_dismissals().is_empty(),
-        "only the software key's dismissal is kept by the server"
     );
 }
 
@@ -338,8 +359,8 @@ fn a_key_lost_for_good_says_what_a_new_identity_ends_and_starts_again_guarded() 
     let modal = modal_prose(&application);
     assert!(
         modal.contains(
-            "2 peers, 1 remote and 3 relay logins will end; relay addresses and serve-through \
-             settings are kept."
+            "2 peers, 1 remote, 3 relay logins will end; relay addresses and serve-through \
+             settings are kept"
         ),
         "{modal}"
     );
@@ -514,8 +535,8 @@ fn serve_says_a_key_is_software_backed_and_moves_it_to_hardware_guarded() {
     let modal = modal_prose(&application);
     for said in [
         "Move to hardware",
-        "2 peers, 1 remote and 3 relay logins will end; relay addresses and serve-through \
-         settings are kept.",
+        "2 peers, 1 remote, 3 relay logins will end; relay addresses and serve-through \
+         settings are kept",
         "Sessions and turns running on this machine carry on.",
         "Cancel",
     ] {
@@ -580,22 +601,44 @@ fn serve_opens_on_recovery_where_the_hardware_refused_the_key_while_running() {
         Some(problem(IdentityProblemDisposition::ConfirmedPermanentLoss));
     hear(&mut application, refused);
     type_terminal_text(&mut application, "/serve");
-    assert!(matches!(
+    assert_eq!(
         press(&mut application, KeyCode::Enter),
-        ApplicationTransition::BeginServing { .. }
-    ));
+        ApplicationTransition::Continue,
+        "recovery is offered first, and nothing asked of the server races it"
+    );
     let modal = modal_prose(&application);
     assert!(
         modal.contains("This server's identity key is lost for good"),
         "{modal}"
     );
     assert!(
-        modal.contains("2 peers, 1 remote and 3 relay logins will end"),
+        modal.contains("2 peers, 1 remote, 3 relay logins will end"),
         "what a new identity ends is the standing's count: {modal}"
     );
     press(&mut application, KeyCode::Right);
-    let (_, act) = acting(press(&mut application, KeyCode::Enter));
+    let (request, act) = acting(press(&mut application, KeyCode::Enter));
     assert_eq!(act, IdentityAct::Reset);
+    assert!(
+        matches!(
+            acted(&mut application, request, Ok(())),
+            ApplicationTransition::BeginServing { .. }
+        ),
+        "/serve opens once the identity is started again"
+    );
+
+    // A debug build is warned of nothing, so /serve opens as ever.
+    let mut application = Application::default();
+    let mut quiet = standing(IdentityBacking::None);
+    quiet.release_build = false;
+    quiet.runtime_permanent_failure =
+        Some(problem(IdentityProblemDisposition::ConfirmedPermanentLoss));
+    hear(&mut application, quiet);
+    type_terminal_text(&mut application, "/serve");
+    assert!(matches!(
+        press(&mut application, KeyCode::Enter),
+        ApplicationTransition::BeginServing { .. }
+    ));
+    assert_eq!(modal_prose(&application), "");
 }
 
 #[test]
@@ -635,4 +678,185 @@ fn an_invite_refused_for_want_of_the_key_is_issued_again_once_put_right() {
         panic!("the invite is issued again once software is allowed");
     };
     assert_eq!(again, issuance, "of the very ways chosen before");
+}
+
+#[test]
+fn a_kind_or_tier_this_build_does_not_know_offers_retry_alone() {
+    for disposition in [
+        IdentityProblemDisposition::Unknown,
+        IdentityProblemDisposition::FallbackEligible {
+            strongest_software_tier: SoftwareFallbackTier::Unknown,
+        },
+    ] {
+        let mut application = serve_refused(problem(disposition));
+        let modal = modal_prose(&application);
+        assert!(
+            modal.contains("This account cannot open /dev/tpmrm0."),
+            "{modal}"
+        );
+        assert!(modal.contains("Retry"), "{modal}");
+        for withheld in [
+            "Use owner-only file",
+            "Use platform credential store",
+            "Start again with a new identity",
+            "plaintext",
+        ] {
+            assert!(!modal.contains(withheld), "{withheld:?} in {modal}");
+        }
+        assert!(matches!(
+            press(&mut application, KeyCode::Enter),
+            ApplicationTransition::BeginServing { .. }
+        ));
+    }
+}
+
+#[test]
+fn an_act_awaiting_the_server_stands_through_esc_a_press_outside_and_another_refusal() {
+    let mut application = serve_refused(fallback(SoftwareFallbackTier::System));
+    press(&mut application, KeyCode::Right);
+    let (request, _) = acting(press(&mut application, KeyCode::Enter));
+
+    assert_eq!(
+        press(&mut application, KeyCode::Esc),
+        ApplicationTransition::Continue
+    );
+    left_click_at(&mut application, (0, 0));
+    assert!(modal_prose(&application).contains("Use platform credential store…"));
+
+    // Its answer still lands, and the use it put right is tried again.
+    assert!(matches!(
+        acted(&mut application, request, Ok(())),
+        ApplicationTransition::BeginServing { .. }
+    ));
+}
+
+#[test]
+fn the_modals_buttons_take_a_press_as_their_keys_do() {
+    let mut application = serve_refused(fallback(SoftwareFallbackTier::File));
+    let buffer = rendered_application_buffer(&application, 160, 30);
+    let at = text_position(&buffer, "Use owner-only file");
+    let (request, act) = acting(left_click_at(&mut application, at));
+    assert_eq!(act, IdentityAct::AllowSoftware(SoftwareFallbackTier::File));
+    acted(&mut application, request, Err("refused".to_owned()));
+
+    let buffer = rendered_application_buffer(&application, 160, 30);
+    let at = text_position(&buffer, "Cancel");
+    assert_eq!(
+        left_click_at(&mut application, at),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(modal_prose(&application), "");
+}
+
+#[test]
+fn serve_offers_its_identity_keys_only_while_it_draws_them() {
+    let mut application = Application::default();
+    hear(
+        &mut application,
+        standing(software(SoftwareFallbackTier::System, true)),
+    );
+    type_terminal_text(&mut application, "/serve");
+    press(&mut application, KeyCode::Enter);
+    // Preparing serving draws no identity line, so its keys do nothing.
+    assert!(shown(&application).contains("Preparing serving"));
+    assert_eq!(
+        press(&mut application, KeyCode::Char('h')),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::Continue
+    );
+    assert_eq!(modal_prose(&application), "");
+}
+
+#[test]
+fn serve_keeps_the_software_key_notice_dismissed_at_the_server_on_its_own_key() {
+    let mut application = serving_with(standing(software(SoftwareFallbackTier::File, true)));
+    let picker = shown(&application);
+    assert!(
+        prose(&application).contains("d don't remind me again"),
+        "{picker}"
+    );
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::DismissIdentitySoftwareNotice {
+            fingerprint: "sha256:soft".to_owned()
+        }
+    );
+    // The Server says it keeps it so, and the key is no longer offered.
+    let mut dismissed = standing(software(SoftwareFallbackTier::File, true));
+    dismissed.backing = IdentityBacking::Software {
+        tier: SoftwareFallbackTier::File,
+        fingerprint: "sha256:soft".to_owned(),
+        hardware_available: true,
+        notice_dismissed: true,
+    };
+    hear(&mut application, dismissed);
+    let picker = shown(&application);
+    assert!(!picker.contains("don't remind me"), "{picker}");
+    assert!(picker.contains("h move to hardware"), "{picker}");
+    assert_eq!(
+        press(&mut application, KeyCode::Char('d')),
+        ApplicationTransition::Continue
+    );
+}
+
+#[test]
+fn moving_to_hardware_from_an_invite_lists_the_peers_anew() {
+    let mut application = Application::default();
+    hear(
+        &mut application,
+        standing(software(SoftwareFallbackTier::System, true)),
+    );
+    deliver_listener(&mut application, open_at(7777));
+    type_terminal_text(&mut application, "/serve");
+    let ApplicationTransition::BeginServing { request } = press(&mut application, KeyCode::Enter)
+    else {
+        panic!("/serve prepares serving");
+    };
+    application
+        .handle_event(ApplicationEvent::ServingPrepared {
+            request,
+            settings: None,
+            candidates: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+        })
+        .unwrap();
+    let ApplicationTransition::IssueInvite { request, .. } =
+        press(&mut application, KeyCode::Enter)
+    else {
+        panic!("Enter issues an invite");
+    };
+    application
+        .handle_event(ApplicationEvent::InviteIssued {
+            request,
+            invite: IssuedInvite {
+                invite: "shaman-v1-example".to_owned().into(),
+                serial: 1,
+                ways: vec![Way::Direct("10.0.0.8:7777".parse().unwrap())],
+                short_code: None,
+            },
+            peers: vec![Peer {
+                id: "peer-laptop".to_owned(),
+                fingerprint: "laptop-fingerprint".to_owned(),
+                name: "laptop".to_owned(),
+                behind: false,
+            }],
+        })
+        .unwrap();
+    assert!(shown(&application).contains("laptop-fingerprint"));
+    press(&mut application, KeyCode::Char('h'));
+    press(&mut application, KeyCode::Tab);
+    let (request, act) = acting(press(&mut application, KeyCode::Enter));
+    assert_eq!(act, IdentityAct::MoveToHardware);
+    assert_eq!(
+        acted(&mut application, request, Ok(())),
+        ApplicationTransition::ListPeers
+    );
+    application
+        .handle_event(ApplicationEvent::PeersListed(Vec::new()))
+        .unwrap();
+    let shown = shown(&application);
+    assert!(!shown.contains("laptop-fingerprint"), "{shown}");
+    assert!(shown.contains("No peers enrolled"), "{shown}");
 }

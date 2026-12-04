@@ -483,16 +483,15 @@ impl TuiClient {
                     let _ = answers.send(ApplicationEvent::IdentityActed { request, result });
                 });
             }
-            ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint } => {
+            ApplicationTransition::ListPeers => {
                 let commands = managed.administration();
+                let results = pairing();
                 tokio::spawn(async move {
-                    if let Err(error) = commands.dismiss_identity_software_notice(fingerprint).await
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "could not keep the identity key notice dismissed"
-                        );
-                    }
+                    let result = match commands.list_peers().await {
+                        Ok(peers) => PairingResult::PeersListed(peers),
+                        Err(error) => PairingResult::OperationFailed(error.to_string()),
+                    };
+                    let _ = results.send(result);
                 });
             }
             ApplicationTransition::RemoveRelay { request, address } => {
@@ -653,7 +652,10 @@ pub(super) enum PairingResult {
         request: crate::tui::ConnectRequest,
         error: String,
         code_gone: bool,
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
+    /// The Peers enrolled, as the Server listed them anew.
+    PeersListed(Vec<crate::protocol::Peer>),
     ShortCodeIssued {
         request: crate::tui::ServeRequest,
         code: crate::protocol::IssuedShortCode,
@@ -713,14 +715,17 @@ fn spawn_invite_redemption(
     });
 }
 
+/// What the Server answered in refusing, wherever in `error`'s chain it is.
+fn session_error(error: &anyhow::Error) -> Option<&crate::protocol::SessionError> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::protocol::SessionError>())
+}
+
 /// Why the Client's own Server's identity key could not be got, where its
 /// refusal says that is why it refused.
 fn identity_problem(error: &anyhow::Error) -> Option<Box<crate::protocol::IdentityKeyProblem>> {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<crate::protocol::SessionError>())?
-        .identity_problem
-        .clone()
+    session_error(error)?.identity_problem.clone()
 }
 
 /// What a refusal of an act on the identity key says to its reader: the
@@ -730,9 +735,7 @@ fn identity_refusal_said(error: &anyhow::Error) -> String {
     match identity_problem(error) {
         Some(problem) if problem.remediation.is_empty() => problem.cause,
         Some(problem) => format!("{} {}", problem.cause, problem.remediation),
-        None => error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<crate::protocol::SessionError>())
+        None => session_error(error)
             .map_or_else(|| format!("{error:#}"), |refusal| refusal.message.clone()),
     }
 }
@@ -768,6 +771,7 @@ fn spawn_short_invite_fetch(
                 // Its one try used, or no such code live, which every remedy
                 // answers with a different code: typed again, this one could
                 // only burn that. Where nothing was tried, it is still good.
+                identity_problem: identity_problem(&error),
                 code_gone: error
                     .downcast_ref::<crate::protocol::SessionError>()
                     .is_some_and(|error| {

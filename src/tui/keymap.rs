@@ -20,7 +20,7 @@ use super::{
         insights::{InsightsPanel, InsightsTarget},
     },
     relay_overlay::RelayInputMode,
-    serve_overlay::WayAction,
+    serve_overlay::{ServeIdentityKeys, WayAction},
     settings_panel::PanelKeys,
     state::{CommandId, ScrollDirection},
 };
@@ -624,6 +624,7 @@ pub(super) fn command_for_serve_overlay_event(
     action: WayAction,
     removal_armed: bool,
     qr_code_shown: bool,
+    identity: ServeIdentityKeys,
 ) -> Option<CommandId> {
     let InputEvent::Key(key) = event else {
         return None;
@@ -656,7 +657,12 @@ pub(super) fn command_for_serve_overlay_event(
             SemanticCommandId::ServeNewShortCode
         }
         (KeyCode::Char('x'), KeyModifiers::NONE) => SemanticCommandId::ServeRemovePeer,
-        (KeyCode::Char('h'), KeyModifiers::NONE) => SemanticCommandId::ServeMoveToHardware,
+        (KeyCode::Char('h'), KeyModifiers::NONE) if identity.move_to_hardware && !removal_armed => {
+            SemanticCommandId::ServeMoveToHardware
+        }
+        (KeyCode::Char('d'), KeyModifiers::NONE) if identity.dismiss_notice && !removal_armed => {
+            SemanticCommandId::ServeDismissIdentityNotice
+        }
         (KeyCode::Char('q'), KeyModifiers::NONE) if !removal_armed => {
             SemanticCommandId::ServeShowQrCode
         }
@@ -1058,10 +1064,13 @@ pub(super) fn command_for_directory_browser_event(event: InputEvent) -> Option<C
 
 /// The identity modal has the keys while it stands: ←, → and Tab move them
 /// between its act and `Cancel`, Enter presses the one they are on, and Esc
-/// closes it, changing nothing.
+/// closes it, changing nothing. A press on one of its buttons presses it; one
+/// outside its box is already an Escape by the time it gets here.
 pub(super) fn command_for_identity_modal_event(event: InputEvent) -> Option<CommandId> {
-    let InputEvent::Key(key) = event else {
-        return None;
+    let key = match event {
+        InputEvent::Key(key) => key,
+        event @ InputEvent::Mouse(_) => return command_for_terminal_event(event),
+        _ => return None,
     };
     if key.kind != KeyEventKind::Press {
         return None;

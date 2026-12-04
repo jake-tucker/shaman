@@ -126,6 +126,17 @@ impl<'a> ServeWays<'a> {
     }
 }
 
+/// The keys `/serve` offers of the Client's own Server's software-backed
+/// identity key, each only while the line saying it is drawn.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ServeIdentityKeys {
+    /// Moves the key to hardware, where hardware could keep it.
+    pub(super) move_to_hardware: bool,
+    /// Keeps the Notice saying hardware could keep it dismissed for good,
+    /// where that Notice stands.
+    pub(super) dismiss_notice: bool,
+}
+
 /// One request the picker sent the Client's own Server — to prepare Serving,
 /// or to issue an Invite — told apart from every other so its answer reaches
 /// only what asked for it.
@@ -945,7 +956,7 @@ impl ServeOverlay {
         invite: IssuedInvite,
         peers: Vec<Peer>,
     ) {
-        if !self.awaits(request) {
+        if !self.awaits_issuance(request) {
             return;
         }
         self.state = ServeOverlayState::Managing {
@@ -1220,7 +1231,7 @@ impl ServeOverlay {
     /// Returns the picker to the ways as the reader chose them, with why the
     /// Server issued no Invite for the request awaited.
     pub(super) fn issuance_failed(&mut self, request: ServeRequest, error: String) {
-        if !self.awaits(request) {
+        if !self.awaits_issuance(request) {
             return;
         }
         let ServeOverlayState::Issuing { mut choice, .. } = std::mem::take(&mut self.state) else {
@@ -1230,13 +1241,9 @@ impl ServeOverlay {
         self.state = ServeOverlayState::Choosing(choice);
     }
 
-    fn awaits(&self, request: ServeRequest) -> bool {
-        matches!(self.state, ServeOverlayState::Issuing { request: awaited, .. } if awaited == request)
-    }
-
     /// Whether the issuance `request` asked for is the one awaited.
     pub(super) fn awaits_issuance(&self, request: ServeRequest) -> bool {
-        self.awaits(request)
+        matches!(self.state, ServeOverlayState::Issuing { request: awaited, .. } if awaited == request)
     }
 
     pub(super) fn window(&self) -> &ListWindow {
@@ -1306,6 +1313,32 @@ impl ServeOverlay {
 
     pub(super) fn removal_armed(&self) -> bool {
         matches!(self.state, ServeOverlayState::Managing { armed: true, .. })
+    }
+
+    /// Lists `peers` as the Peers enrolled, as the Server listed them anew —
+    /// after a new identity ended every Pairing, say.
+    pub(super) fn peers_listed(&mut self, listed: Vec<Peer>) {
+        let ServeOverlayState::Managing {
+            peers,
+            selected,
+            armed,
+            removing,
+            paired,
+            ..
+        } = &mut self.state
+        else {
+            return;
+        };
+        if paired
+            .as_ref()
+            .is_some_and(|peer| !listed.iter().any(|listed| listed.id == peer.id))
+        {
+            *paired = None;
+        }
+        *peers = listed;
+        *selected = (*selected).min(peers.len().saturating_sub(1));
+        *armed = false;
+        *removing = None;
     }
 
     /// A Peer that paired by the Invite shown and has since been removed is no

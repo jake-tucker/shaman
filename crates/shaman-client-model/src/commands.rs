@@ -409,6 +409,9 @@ pub enum SemanticCommandId {
     /// Asks, guarded, to move a software-backed identity key to hardware,
     /// where hardware could keep it.
     ServeMoveToHardware,
+    /// Has the Server keep the Notice that hardware could keep the
+    /// software-backed identity key dismissed for good, for that key.
+    ServeDismissIdentityNotice,
     ServeClose,
     /// Moves the keys of the identity modal between its act and `Cancel`.
     IdentityModalSwitch,
@@ -937,6 +940,7 @@ impl SemanticCommandId {
             Self::ServeRelayServeThrough => "serve.relay.serve-through",
             Self::ServeRelayAdd => "serve.relay.add",
             Self::ServeMoveToHardware => "serve.identity.move-to-hardware",
+            Self::ServeDismissIdentityNotice => "serve.identity.dismiss-notice",
             Self::ServeClose => "serve.close",
             Self::IdentityModalSwitch => "identity.switch",
             Self::IdentityModalChoose => "identity.choose",

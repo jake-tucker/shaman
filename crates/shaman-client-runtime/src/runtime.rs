@@ -27,10 +27,11 @@ use crate::{
         ThumbnailArrival, remote_failure_from_session_error, spawn_agent_selection_update,
         spawn_attachment_check, spawn_attachment_upload, spawn_checkout_preparation,
         spawn_context_breakdown_read, spawn_directory_listing, spawn_file_change_diffs_read,
-        spawn_insights_read, spawn_landing_agent_selection_confirmation,
-        spawn_preview_checkout_removal, spawn_prompt_admission, spawn_remove_checkout,
-        spawn_session_creation, spawn_session_operation, spawn_session_view, spawn_thumbnail,
-        spawn_usage_metrics_read, spawn_workspace_description_set,
+        spawn_identity_notice_dismissal, spawn_insights_read,
+        spawn_landing_agent_selection_confirmation, spawn_preview_checkout_removal,
+        spawn_prompt_admission, spawn_remove_checkout, spawn_session_creation,
+        spawn_session_operation, spawn_session_view, spawn_thumbnail, spawn_usage_metrics_read,
+        spawn_workspace_description_set,
     },
     tasks::SessionTasks,
     timers::{
@@ -1469,6 +1470,9 @@ impl<C: Client> Runtime<C> {
                 request,
                 self.arrivals.clone(),
             ),
+            RuntimeRequest::DismissIdentitySoftwareNotice(dismissal) => {
+                spawn_identity_notice_dismissal(self.managed.administration(), dismissal);
+            }
             RuntimeRequest::SetWorkspaceDescription {
                 origin,
                 workspace_id,

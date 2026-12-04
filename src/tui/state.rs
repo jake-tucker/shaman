@@ -74,7 +74,10 @@ use super::{
         DirectoryBrowserProvenance, DirectoryBrowserView, DirectoryListingAsk, DirectoryListingId,
     },
     icon_picker::{IconPicker, IconPickerTarget},
-    identity_modal::{IdentityAct, IdentityChoice, IdentityModal, IdentityRequest, IdentityUse},
+    identity_modal::{
+        IdentityAct, IdentityActed, IdentityChoice, IdentityModal, IdentityPress, IdentityRequest,
+        IdentityUse,
+    },
     keymap::{
         MetricsKeys, command_for_approval_posture_picker_event, command_for_aside_event,
         command_for_completion_event, command_for_composer_menu_event,
@@ -120,7 +123,7 @@ use super::{
     selection::{
         SelectionCell, SelectionFrame, SelectionGranularity, SelectionSurface, TextSelection,
     },
-    serve_overlay::{ServeOverlay, ServeRequest, ServeWays, WayAction},
+    serve_overlay::{ServeIdentityKeys, ServeOverlay, ServeRequest, ServeWays, WayAction},
     session_picker::{SessionPicker, SessionPickerListing},
     settings_panel::{AvailabilityRead, ProvidersAction, RowOpened, SettingsPanel},
     sidebar::{Sidebar, SidebarActivation, SidebarPress},
@@ -2135,19 +2138,48 @@ impl TuiState {
         }
     }
 
-    /// Whether `/serve` offers to move the software-backed identity key to
-    /// hardware: on a release build, where hardware could keep it.
-    pub(super) fn serve_moves_to_hardware(&self) -> bool {
-        self.software_identity()
-            .is_some_and(|(_, hardware_available)| hardware_available)
+    /// The keys `/serve` offers of the Client's own Server's software-backed
+    /// identity key: only while `/serve` draws the line saying the key is
+    /// software-backed — not while it prepares Serving, nor with an Invite's
+    /// QR code in its place.
+    pub(super) fn serve_identity_keys(&self) -> ServeIdentityKeys {
+        let drawn = self.serve_overlay.is_open()
+            && !self.serve_overlay.is_preparing()
+            && self.serve_overlay.qr_code().is_none();
+        let Some(standing) = self.model.identity_standing().filter(|_| drawn) else {
+            return ServeIdentityKeys::default();
+        };
+        match standing.backing {
+            crate::protocol::IdentityBacking::Software {
+                hardware_available,
+                notice_dismissed,
+                ..
+            } if standing.release_build => ServeIdentityKeys {
+                move_to_hardware: hardware_available,
+                dismiss_notice: hardware_available && !notice_dismissed,
+            },
+            _ => ServeIdentityKeys::default(),
+        }
+    }
+
+    /// The fingerprint of the software-backed identity key whose Notice
+    /// `/serve`'s key has the Server keep dismissed, where it offers that.
+    fn identity_notice_to_dismiss(&self) -> Option<String> {
+        if !self.serve_identity_keys().dismiss_notice || !self.serve_overlay_has_the_keys() {
+            return None;
+        }
+        self.model
+            .identity_standing()?
+            .backing
+            .fingerprint()
+            .map(str::to_owned)
     }
 
     /// What moving the software-backed identity key to hardware would end,
-    /// where `/serve` offers it: the key software-backed on a release build,
-    /// hardware able to keep it, and `/serve` holding the keys. Moving one
-    /// hardware key to another is the command line's alone.
+    /// where `/serve` offers it with the keys: moving one hardware key to
+    /// another is the command line's alone.
     fn move_to_hardware_offered(&self) -> Option<crate::protocol::IdentityBlastRadius> {
-        if !self.serve_moves_to_hardware() || !self.serve_overlay_has_the_keys() {
+        if !self.serve_identity_keys().move_to_hardware || !self.serve_overlay_has_the_keys() {
             return None;
         }
         self.model
@@ -4114,7 +4146,11 @@ pub enum ApplicationEvent {
         request: ConnectRequest,
         error: String,
         code_gone: bool,
+        /// Why the Server's identity key could not be got, where that is why.
+        identity_problem: Option<Box<crate::protocol::IdentityKeyProblem>>,
     },
+    /// The Peers enrolled, as the Server listed them anew.
+    PeersListed(Vec<crate::protocol::Peer>),
     /// The new short code for the Invite shown.
     ShortCodeIssued {
         request: ServeRequest,
@@ -4822,6 +4858,9 @@ pub enum ApplicationTransition {
         request: IdentityRequest,
         act: IdentityAct,
     },
+    /// List the Peers enrolled anew, and answer with
+    /// [`ApplicationEvent::PeersListed`].
+    ListPeers,
     /// Has the Client's own Server keep the Notice of its software-backed
     /// identity key of `fingerprint`, which hardware could keep instead,
     /// dismissed for good: across its restarts and for every Client. Nothing
@@ -5921,10 +5960,20 @@ impl Application {
                 request,
                 error,
                 code_gone,
+                identity_problem,
             } => {
+                let awaited = self.state.connect_overlay.awaits_fetch(request);
                 self.state
                     .connect_overlay
                     .short_invite_failed(request, error, code_gone);
+                if awaited {
+                    self.state
+                        .open_identity_problem(identity_problem, IdentityUse::FetchShortInvite);
+                }
+                Ok(ApplicationTransition::Continue)
+            }
+            ApplicationEvent::PeersListed(peers) => {
+                self.state.serve_overlay.peers_listed(peers);
                 Ok(ApplicationTransition::Continue)
             }
             ApplicationEvent::ShortCodeIssued { request, code } => {
@@ -6100,10 +6149,21 @@ impl Application {
                 }
                 Ok(ApplicationTransition::Continue)
             }
+            // Done, the use the act put right is tried again; and an act
+            // that ended every Pairing has `/serve` list its Peers anew, where
+            // it shows the Peers it listed before.
             ApplicationEvent::IdentityActed { request, result } => {
                 Ok(match self.state.identity_modal.acted(request, result) {
-                    Some(interrupted) => self.use_identity_again(interrupted),
-                    None => ApplicationTransition::Continue,
+                    Some(IdentityActed {
+                        retry: Some(interrupted),
+                        ..
+                    }) => self.use_identity_again(interrupted),
+                    Some(IdentityActed { act, retry: None })
+                        if act.ends_pairings() && self.state.serve_overlay.invite().is_some() =>
+                    {
+                        ApplicationTransition::ListPeers
+                    }
+                    Some(_) | None => ApplicationTransition::Continue,
                 })
             }
             // How the Relay stands once its login has ended is the Server's
@@ -6957,10 +7017,28 @@ impl Application {
         )
     }
 
+    /// What the identity modal's button pressed asks for.
+    fn take_identity_choice(&mut self, choice: IdentityChoice) -> ApplicationTransition {
+        match choice {
+            IdentityChoice::Nothing => ApplicationTransition::Continue,
+            IdentityChoice::Retry(interrupted) => self.use_identity_again(interrupted),
+            IdentityChoice::Act { request, act } => {
+                ApplicationTransition::ActOnIdentity { request, act }
+            }
+        }
+    }
+
     /// Tries again the use of the identity key `interrupted` names, now its
     /// problem is put right: the reader lands where they were going.
     fn use_identity_again(&mut self, interrupted: IdentityUse) -> ApplicationTransition {
         match interrupted {
+            IdentityUse::FetchShortInvite => self
+                .state
+                .connect_overlay
+                .begin_fetching()
+                .map_or(ApplicationTransition::Continue, |(request, fetch)| {
+                    ApplicationTransition::FetchShortInvite { request, fetch }
+                }),
             IdentityUse::Serve => ApplicationTransition::BeginServing {
                 request: self.state.serve_overlay.open(),
             },
@@ -7327,10 +7405,21 @@ impl Application {
         if let Some(pressed) = self.press_pointer_list(position) {
             return pressed;
         }
-        // The identity modal stands over everything and is answered by its
-        // keys alone, so nothing it guards is taken by a stray press.
+        // The identity modal stands over everything. A press on one of its
+        // buttons takes it as its key would; one elsewhere inside it moves
+        // nothing; and one outside it never reaches here, since
+        // `PointerClick` already turned it into the Escape that cancels it —
+        // which an act awaiting the Server's answer stands through.
         if self.state.identity_modal.is_open() {
-            return Ok(ApplicationTransition::Continue);
+            let choice = match self.state.identity_modal.press_at(position) {
+                Some(IdentityPress::Cancel) => {
+                    self.state.identity_modal.cancel();
+                    IdentityChoice::Nothing
+                }
+                Some(press) => self.state.identity_modal.press(press),
+                None => IdentityChoice::Nothing,
+            };
+            return Ok(self.take_identity_choice(choice));
         }
         // The rename dialog stands over everything, the Icon Picker included,
         // since it is opened over a Session the way the picker is and never
@@ -10681,18 +10770,24 @@ impl Application {
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServeOpen => {
-                let request = self.state.serve_overlay.open();
                 self.state.close_composer_mode();
-                // A key the hardware refused for good while the Server ran is
-                // what its Notice sends the reader here to recover from: it
-                // is said at once, whatever preparing Serving comes to.
+                // A key the hardware refused for good while a release build
+                // ran is what its Notice sends the reader here to recover
+                // from: recovery is offered first, and `/serve` itself opens
+                // once the identity is started again, so nothing it asks of
+                // the Server races the reset.
                 let refused = self
                     .state
                     .model
                     .identity_standing()
+                    .filter(|standing| standing.release_build)
                     .and_then(|standing| standing.runtime_permanent_failure.clone());
-                self.state
-                    .open_identity_problem(refused.map(Box::new), IdentityUse::Serve);
+                if let Some(refused) = refused {
+                    self.state
+                        .open_identity_problem(Some(Box::new(refused)), IdentityUse::Serve);
+                    return Ok(ApplicationTransition::Continue);
+                }
+                let request = self.state.serve_overlay.open();
                 Ok(ApplicationTransition::BeginServing { request })
             }
             SemanticCommandId::ServeMoveToHardware => {
@@ -10707,17 +10802,18 @@ impl Application {
                 self.state.identity_modal.switch();
                 Ok(ApplicationTransition::Continue)
             }
+            SemanticCommandId::ServeDismissIdentityNotice => Ok(self
+                .state
+                .identity_notice_to_dismiss()
+                .map_or(ApplicationTransition::Continue, |fingerprint| {
+                    ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint }
+                })),
             SemanticCommandId::IdentityModalChoose => {
-                Ok(match self.state.identity_modal.choose() {
-                    IdentityChoice::Nothing => ApplicationTransition::Continue,
-                    IdentityChoice::Retry(interrupted) => self.use_identity_again(interrupted),
-                    IdentityChoice::Act { request, act } => {
-                        ApplicationTransition::ActOnIdentity { request, act }
-                    }
-                })
+                let choice = self.state.identity_modal.choose();
+                Ok(self.take_identity_choice(choice))
             }
             SemanticCommandId::IdentityModalCancel => {
-                self.state.identity_modal.close();
+                self.state.identity_modal.cancel();
                 Ok(ApplicationTransition::Continue)
             }
             SemanticCommandId::ServePrevious => {
@@ -13008,19 +13104,6 @@ impl Application {
         std::mem::take(&mut self.state.asked_again)
     }
 
-    /// What the Client's own Server is to keep of the identity Notices the
-    /// reader dismissed since last asked: the Notice of a software-backed key
-    /// hardware could keep instead stays dismissed for that key. Each is
-    /// asked once.
-    pub fn take_identity_notice_dismissals(&mut self) -> Vec<ApplicationTransition> {
-        self.state
-            .application_notice
-            .take_kept_dismissals()
-            .into_iter()
-            .map(|fingerprint| ApplicationTransition::DismissIdentitySoftwareNotice { fingerprint })
-            .collect()
-    }
-
     /// What the surfaces presenting the Providers asked of the Client's own
     /// Server beside the transition the event answered: the inventory, read
     /// afresh. Each is asked once.
@@ -13275,6 +13358,7 @@ impl Application {
                             .focused_action(self.state.serve_ways()),
                         self.state.serve_overlay.removal_armed(),
                         self.state.serve_overlay.qr_code().is_some(),
+                        self.state.serve_identity_keys(),
                     );
                 }
                 SelectionSurface::Relay => {

@@ -1,8 +1,7 @@
 //! The window's own requests: those of surfaces whose requests have not moved to the runtime, carried out on the run's
 //! thread with the managed client and answered as [`shaman_client_runtime::Event::Own`]. The settings view's Providers
 //! tab and the onboarding flow use this channel for loopback-only Server administration routes: `/v1/providers`
-//! (inventory, ACP Registry, installs, manual definitions), `PUT /v1/onboarded`, and
-//! `POST /v1/server/identity/software-notice-dismiss`.
+//! (inventory, ACP Registry, installs, manual definitions) and `PUT /v1/onboarded`.
 //!
 //! A refusal keeps its kind, so a surface tells a conflict (`409`, such as a Session on the Provider Working) from
 //! anything else. Whatever the Server answered, refusal or error, is shown as the plain sentence it said; only a
@@ -11,9 +10,8 @@
 use shaman_client_model::provider_management::refusal_sentence;
 use shaman_managed_client::{ManagedClient, ProviderRefusal, ProviderRefusalKind};
 use shaman_protocol::{
-    AcpChannel, IdentityNoticeDismissal, ManualAcpProvider, ManualAcpProviderSaved, ProviderId,
-    ProviderInventory, RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate,
-    SessionError,
+    AcpChannel, ManualAcpProvider, ManualAcpProviderSaved, ProviderId, ProviderInventory,
+    RegistryCatalog, RegistryInstall, RegistryInstallRequest, RegistryUpdate, SessionError,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -28,11 +26,6 @@ pub enum OwnRequest {
     MarkOnboarded {
         request_id: u64,
     },
-    /// `POST /v1/server/identity/software-notice-dismiss`: keeps the notice strip's Notice of a software-backed
-    /// identity key hardware could keep instead dismissed for that key, across Server restarts and on every Client.
-    /// Nothing waits on its answer: the Server pushes how the key stands as it keeps it, and a failure leaves the
-    /// Notice closed in this window for the run all the same.
-    DismissIdentitySoftwareNotice(IdentityNoticeDismissal),
 }
 
 /// What one of the window's own requests answered.
@@ -186,17 +179,6 @@ pub(crate) fn carry_out(
             OwnRequest::MarkOnboarded { request_id } => {
                 let result = administration.mark_onboarded().await.map_err(failure);
                 let _ = answers.send(OwnAnswer::MarkedOnboarded { request_id, result });
-            }
-            OwnRequest::DismissIdentitySoftwareNotice(dismissal) => {
-                if let Err(error) = administration
-                    .dismiss_identity_software_notice(dismissal.fingerprint)
-                    .await
-                {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "could not keep the identity key notice dismissed"
-                    );
-                }
             }
             OwnRequest::Providers(request) => {
                 let answer = match request {

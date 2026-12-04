@@ -31,9 +31,11 @@
 //! model's identity Notices here too, in its words (ADR-0096): Serving that
 //! could not start for want of the key, a key the hardware refused for good,
 //! and a software-backed key hardware could keep instead. Each points at
-//! `/serve`, where its reader acts on it, rather than at the Log, and goes
-//! once the model withdraws it. Dismissing the last has the Server keep it
-//! dismissed for that key.
+//! `/serve`, where its reader acts on it, rather than at the Log, in the
+//! spec's own words — "… — open /serve to resolve." — and goes once the
+//! model withdraws it. Put away as any Notice is, it stays away for the run
+//! alone: only `/serve`'s own key has the Server keep the software-backed
+//! key's Notice dismissed for good.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -68,10 +70,6 @@ pub(super) const RELAY_LOGIN_POINTER: &str = "/relay to log in";
 /// Where a reader told a short code is dead goes for a new one.
 const NEW_CODE_POINTER: &str = "/serve for a new one";
 
-/// Where the Notice of the Client's own Server's identity key has its reader
-/// act on it, before what they do there.
-const IDENTITY_POINTER: &str = "open /serve";
-
 /// Where the Notice of an offer to pair back has its reader answer it.
 const ANSWER_OFFER_POINTER: &str = "/connect to answer";
 
@@ -91,9 +89,6 @@ pub(super) struct ApplicationNotice {
     demotions: u64,
     /// How many installs from the ACP Registry failed unseen so far.
     install_failures: u64,
-    /// The fingerprints of software-backed identity keys whose Notice the
-    /// reader dismissed, for the Server to be asked to keep so.
-    kept_dismissals: Vec<String>,
 }
 
 impl ApplicationNotice {
@@ -286,13 +281,6 @@ impl ApplicationNotice {
         }
     }
 
-    /// The fingerprints of software-backed identity keys whose Notice the
-    /// reader has dismissed since last asked, each once, for the Server to
-    /// keep dismissed across its restarts and for every Client.
-    pub(super) fn take_kept_dismissals(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.kept_dismissals)
-    }
-
     /// Takes back the Notice of each offer `ended` says no longer stands,
     /// where no frame has drawn it yet: an offer gone before its reader could
     /// see it is nothing to tell them.
@@ -385,13 +373,6 @@ impl ApplicationNotice {
             return false;
         }
         for identity in notice.identities() {
-            if let NoticeIdentity::Identity {
-                identity: shared, ..
-            } = identity
-                && let Some(dismissal) = shared.persisted_dismissal()
-            {
-                self.kept_dismissals.push(dismissal.fingerprint);
-            }
             if !self.dismissed.contains(identity) {
                 self.dismissed.push(identity.clone());
             }
@@ -612,6 +593,15 @@ struct NoticePart {
 }
 
 impl NoticePart {
+    /// What its reader does at `/serve` about it, where it is the Notice of
+    /// the Client's own Server's identity key.
+    fn identity_act(&self) -> Option<&'static str> {
+        self.identities.iter().find_map(|identity| match identity {
+            NoticeIdentity::Identity { act, .. } => Some(*act),
+            _ => None,
+        })
+    }
+
     fn is_runtime(&self) -> bool {
         self.identities.iter().all(NoticeIdentity::is_runtime)
     }
@@ -693,6 +683,9 @@ impl Notice {
     pub(super) fn text(&self, width: u16) -> String {
         let glyph = self.glyph();
         let pointers = self.pointers();
+        if self.parts.iter().any(|part| part.identity_act().is_some()) {
+            return self.text_pointing_at_serve(glyph, &pointers, width);
+        }
         let reserved = glyph.width() + " ".width() + " · ".width() + pointers.width();
         let summary = self
             .parts
@@ -706,6 +699,62 @@ impl Notice {
             (false, true) => format!("{glyph} {summary}"),
             (false, false) => format!("{glyph} {summary} · {pointers}"),
         }
+    }
+
+    /// The line of a Notice carrying the Server's identity key, each part of
+    /// which says where to act on it in its own sentence — "… — open /serve
+    /// to resolve." — as the spec words it. Where the terminal is too narrow,
+    /// what gives way is what each part says before that, from the last part
+    /// back: never where to act.
+    fn text_pointing_at_serve(&self, glyph: &str, pointers: &str, width: u16) -> String {
+        let mut pieces = self
+            .parts
+            .iter()
+            .map(|part| {
+                let tail = part
+                    .identity_act()
+                    .map(|act| format!(" — open /serve to {act}."))
+                    .unwrap_or_default();
+                (part.summary.clone(), tail)
+            })
+            .collect::<Vec<_>>();
+        let pointers_width = if pointers.is_empty() {
+            0
+        } else {
+            " · ".width() + pointers.width()
+        };
+        let fixed = glyph.width()
+            + " ".width()
+            + pointers_width
+            + pieces.iter().map(|(_, tail)| tail.width()).sum::<usize>()
+            + "; ".width() * pieces.len().saturating_sub(1);
+        let budget = usize::from(width).saturating_sub(fixed);
+        let mut overflow = pieces
+            .iter()
+            .map(|(head, _)| head.width())
+            .sum::<usize>()
+            .saturating_sub(budget);
+        for (head, _) in pieces.iter_mut().rev() {
+            if overflow == 0 {
+                break;
+            }
+            let had = head.width();
+            *head = truncate_to_width(head, had.saturating_sub(overflow));
+            overflow = overflow.saturating_sub(had - head.width());
+        }
+        let mut line = format!("{glyph} ");
+        for (index, (head, tail)) in pieces.iter().enumerate() {
+            if index > 0 {
+                line.push_str(if line.ends_with('.') { " " } else { "; " });
+            }
+            line.push_str(head);
+            line.push_str(tail);
+        }
+        if !pointers.is_empty() {
+            line.push_str(" · ");
+            line.push_str(pointers);
+        }
+        line
     }
 
     /// Whether everything the Notice says only informs its reader, asking
@@ -726,8 +775,8 @@ impl Notice {
     }
 
     /// Where the Notice points its reader: at the Log for whatever it keeps
-    /// the detail of, at where to log in for a Relay needing a login, and at
-    /// `/serve` for the Server's identity key.
+    /// the detail of, and at where to log in for a Relay needing a login. A
+    /// part of the Server's identity key says where to act on it itself.
     fn pointers(&self) -> String {
         let logged = self.identities().any(|identity| {
             !matches!(
@@ -747,7 +796,7 @@ impl Notice {
         let offer = self
             .identities()
             .any(|identity| matches!(identity, NoticeIdentity::PairBackOffered(_)));
-        let mut pointers = [
+        [
             logged.then_some(LOG_POINTER),
             relay.then_some(RELAY_LOGIN_POINTER),
             code.then_some(NEW_CODE_POINTER),
@@ -755,17 +804,8 @@ impl Notice {
         ]
         .into_iter()
         .flatten()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        for identity in self.identities() {
-            if let NoticeIdentity::Identity { act, .. } = identity {
-                let pointer = format!("{IDENTITY_POINTER} to {act}");
-                if !pointers.contains(&pointer) {
-                    pointers.push(pointer);
-                }
-            }
-        }
-        pointers.join(" · ")
+        .collect::<Vec<_>>()
+        .join(" · ")
     }
 
     pub(super) fn style(&self, theme: &Theme) -> Style {

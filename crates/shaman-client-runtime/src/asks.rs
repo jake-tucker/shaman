@@ -389,6 +389,12 @@ pub enum RuntimeRequest {
         listing_id: DirectoryListingId,
         request: ListDirectoryRequest,
     },
+    /// Have the Client's own Server keep the Notice of its software-backed
+    /// identity key, which hardware could keep instead, dismissed for that
+    /// key's fingerprint: across its restarts and for every Client. Nothing
+    /// is answered: the Server pushes how the key stands as it keeps it, and
+    /// a failure is only logged, the Notice gone here for the run all the same.
+    DismissIdentitySoftwareNotice(shaman_protocol::IdentityNoticeDismissal),
     /// Save `description` for `workspace_id` on `origin`'s Server.
     SetWorkspaceDescription {
         origin: Outlook,
