@@ -190,10 +190,11 @@ async fn a_questionnaire_asked_in_its_tree_is_owed_to_the_peer() {
     let mut paired = PairedServers::start("remote-events-question", timings()).await;
     let (session_id, provider) = working_subagent(&mut paired).await;
     let (_, mut events) = follow(&paired.peer, session_id, None).await;
+    let asked = QuestionnaireId::new();
 
     provider.emit(ProviderEvent::QuestionnaireRequested {
         questionnaire: Questionnaire {
-            id: QuestionnaireId::new(),
+            id: asked,
             questions: vec![Question {
                 id: "target".into(),
                 title: None,
@@ -218,6 +219,7 @@ async fn a_questionnaire_asked_in_its_tree_is_owed_to_the_peer() {
     .await;
     let Some(BrokeredSubagentEvent::QuestionnaireOwed {
         asking_session_id,
+        questionnaire_id,
         question_summary,
         ..
     }) = told.last().map(|event| &event.event)
@@ -225,6 +227,11 @@ async fn a_questionnaire_asked_in_its_tree_is_owed_to_the_peer() {
         unreachable!()
     };
     assert_eq!(*asking_session_id, session_id);
+    assert_eq!(
+        *questionnaire_id,
+        Some(asked),
+        "it names the Questionnaire asked"
+    );
     assert_eq!(question_summary, "Which target?");
     let interventions = events_until(&mut events, |event| {
         matches!(event, BrokeredSubagentEvent::InterventionsChanged { .. })

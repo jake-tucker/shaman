@@ -632,7 +632,9 @@ fn asked_questionnaires(changes: &[SessionChange]) -> Vec<QuestionnaireId> {
 
 /// Each Questionnaire `changes` newly ask, by its Activity, and its first
 /// question, in a line, for a reader told of it elsewhere.
-fn asked_questionnaires_summarized(changes: &[SessionChange]) -> Vec<(ActivityId, String)> {
+fn asked_questionnaires_summarized(
+    changes: &[SessionChange],
+) -> Vec<(ActivityId, crate::protocol::QuestionnaireId, String)> {
     changes
         .iter()
         .filter_map(|change| match change {
@@ -657,7 +659,7 @@ fn asked_questionnaires_summarized(changes: &[SessionChange]) -> Vec<(ActivityId
                     })
                     .and_then(|text| crate::provider::first_line(&text))
                     .unwrap_or_default();
-                Some((*id, summary))
+                Some((*id, questionnaire.id, summary))
             }
             _ => None,
         })

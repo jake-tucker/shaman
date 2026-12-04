@@ -2363,6 +2363,13 @@
               "type": "string",
               "format": "uuid"
             },
+            "questionnaire_id": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            },
             "asking_session_id": {
               "type": "string",
               "format": "uuid"

@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActId, ActivityId, AgentSelection, ApprovalPosture, ExecutionDirectory, ModelId, SessionId,
-    SessionTimestamp, SubagentInterventions, SubagentTreeSnapshot, SubagentTreeUpdate, TurnId,
-    Waiting, is_zero,
+    ActId, ActivityId, AgentSelection, ApprovalPosture, ExecutionDirectory, ModelId,
+    QuestionnaireId, SessionId, SessionTimestamp, SubagentInterventions, SubagentTreeSnapshot,
+    SubagentTreeUpdate, TurnId, Waiting, is_zero,
 };
 
 /// Where a Peer asks a Serving Server to spawn a brokered Subagent.
@@ -450,6 +450,10 @@ pub enum BrokeredSubagentEvent {
     /// A Questionnaire was asked somewhere in its tree there.
     QuestionnaireOwed {
         activity_id: ActivityId,
+        /// The Questionnaire asked, which an Answer to it names; absent from
+        /// a Serving Server that does not say it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        questionnaire_id: Option<QuestionnaireId>,
         asking_session_id: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asking_name: Option<String>,

@@ -270,7 +270,7 @@ impl SessionStoreState {
     pub(super) fn tell_peer_questionnaires(
         &mut self,
         session_id: SessionId,
-        asked: &[(ActivityId, String)],
+        asked: &[(ActivityId, crate::protocol::QuestionnaireId, String)],
     ) {
         if asked.is_empty() {
             return;
@@ -284,11 +284,12 @@ impl SessionStoreState {
         let asking_name = (session_id != head)
             .then(|| super::subagents::delegator(&self.sessions, session_id).name)
             .flatten();
-        for (activity_id, question_summary) in asked {
+        for (activity_id, questionnaire_id, question_summary) in asked {
             self.tell_owning_peer(
                 head,
                 BrokeredSubagentEvent::QuestionnaireOwed {
                     activity_id: *activity_id,
+                    questionnaire_id: Some(*questionnaire_id),
                     asking_session_id: session_id,
                     asking_name: asking_name.clone(),
                     question_summary: question_summary.clone(),
