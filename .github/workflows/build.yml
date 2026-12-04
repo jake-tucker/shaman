@@ -291,6 +291,14 @@ jobs:
         with:
           tool: cargo-nextest
 
+      # The release tooling's test of the notes it renders runs git-cliff as release.yml does, the same release of the
+      # action installing it; without it, that test is skipped.
+      - name: Install git-cliff
+        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        if: env.RELEASE_TAG == ''
+        with:
+          tool: git-cliff
+
       # A release builds a commit its PR has already checked, so only non-release runs lint and test.
       - name: Clippy
         if: env.RELEASE_TAG == ''

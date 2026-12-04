@@ -330,3 +330,40 @@ fn nothing_builds_for_a_track_or_signs_until_the_keys_are_committed() {
         "release.yml must not call manifest.yml while EMBEDDED_PUBLIC_KEYS is empty, or every release fails to sign"
     );
 }
+
+/// The action, at its pinned commit, that installs `tool` in `job`, as the `uses:` line before `tool: <tool>` names it.
+fn installer_of(job: &str, tool: &str) -> Option<String> {
+    let lines: Vec<&str> = job.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.trim() == format!("tool: {tool}"))?;
+    lines[..at].iter().rev().find_map(|line| {
+        let (_, uses) = line.split_once("uses: ")?;
+        Some(uses.split_whitespace().next()?.to_owned())
+    })
+}
+
+/// The release notes a release carries are rendered by git-cliff, which `release.yml` installs; the test of that
+/// rendering skips where git-cliff is missing, so the build job installs it too, by the same pinned action, before its
+/// tests run, or that test would pass having checked nothing.
+#[test]
+fn the_build_job_installs_git_cliff_as_release_yml_does_before_it_tests() {
+    let release = installer_of(&workflow("release.yml"), "git-cliff")
+        .expect("release.yml installs git-cliff");
+    let build = job(&workflow("build.yml"), "build");
+    assert_eq!(
+        installer_of(&build, "git-cliff").as_deref(),
+        Some(release.as_str()),
+        "build.yml's build job must install git-cliff by release.yml's pinned action"
+    );
+    let line_of = |wanted: &str| {
+        build
+            .lines()
+            .position(|line| line.trim() == wanted)
+            .unwrap_or_else(|| panic!("build.yml's build job has no `{wanted}`"))
+    };
+    assert!(
+        line_of("tool: git-cliff") < line_of("- name: Test"),
+        "git-cliff is installed before the tests run"
+    );
+}
