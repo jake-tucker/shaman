@@ -73,6 +73,10 @@ shaman-client-runtime = { path = "../shaman-client-runtime", features = ["test-s
 shaman-client = { path = "../shaman-client", features = ["test-support"] }
 # What the Server-backed tests' scripted Provider streams its events as.
 futures-util = "0.3.31"
+# The release the Server-backed update tests publish and sign, and its archive.
+shaman-release-manifest = { path = "../shaman-release-manifest", default-features = false }
+flate2 = "1.1.9"
+tar = { version = "0.4.46", default-features = false }
 
 [build-dependencies]
 # Links the App icon and the manifest into the Windows executable through the resource compiler; `build.rs` calls it

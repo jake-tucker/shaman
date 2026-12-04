@@ -5746,6 +5746,7 @@ version = "0.5.3"
 dependencies = [
  "anyhow",
  "dunce",
+ "flate2",
  "futures-util",
  "jiff",
  "libc",
@@ -5763,6 +5764,8 @@ dependencies = [
  "shaman-icons",
  "shaman-managed-client",
  "shaman-protocol",
+ "shaman-release-manifest",
+ "tar",
  "tempfile",
  "tokio",
  "tracing",

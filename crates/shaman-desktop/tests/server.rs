@@ -49,12 +49,15 @@ use shaman_client_model::{
     notice::SERVER_RESTARTED,
 };
 use shaman_client_runtime::{
-    Event, Reply, RuntimeEvent, RuntimeTimings, Wants, Whereabouts, owed, taking,
+    Event, Reply, RuntimeEvent, RuntimeRequest, RuntimeTimings, Wants, Whereabouts, owed, taking,
 };
 use shaman_desktop::run::{Ask, Desktop, Replier};
 use shaman_desktop::start::{
     Cause, ServerStart, StartConfig, StartEvent, StartRequest, StartRequests,
 };
+
+#[path = "server/updates.rs"]
+mod updates;
 
 /// The marker `src/main.rs` gives Shaman's executable, so a Server this executable runs, in this process or another,
 /// is of its build, and the build is read without hashing the whole of it.
@@ -128,12 +131,25 @@ const TESTS: &[(&str, fn())] = &[
         "a_manual_stop_during_restart_shell_read_does_not_wedge_a_subsequent_start_server",
         a_manual_stop_during_restart_shell_read_does_not_wedge_a_subsequent_start_server,
     ),
+    (
+        "an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it",
+        updates::an_apply_the_app_asks_for_is_handed_to_its_helper_as_the_platform_spawns_it,
+    ),
+    (
+        "a_rollback_left_for_the_app_is_claimed_once_and_raised_as_its_notice",
+        updates::a_rollback_left_for_the_app_is_claimed_once_and_raised_as_its_notice,
+    ),
+    (
+        "the_app_hands_over_once_the_server_answers_as_the_build_an_apply_moved_to",
+        updates::the_app_hands_over_once_the_server_answers_as_the_build_an_apply_moved_to,
+    ),
 ];
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.split_first() {
         Some((first, rest)) if first == "__server" => serve(rest),
+        Some((first, rest)) if first == "__apply-update" => updates::stand_in_helper(rest),
         _ => run(&arguments),
     }
 }
@@ -854,6 +870,8 @@ struct DrivenModel {
     connected_healths: Vec<Health>,
     restart_stages: Vec<RestartStage>,
     shell_env_outcomes: Vec<shaman_desktop::shell_env::ShellEnvOutcome>,
+    /// Each time this machine's Server answered as the build an apply the model watched moved to.
+    update_handoffs: Vec<shaman_client_model::update::UpdateHandoff>,
     trace: Vec<String>,
 }
 
@@ -890,6 +908,7 @@ impl DrivenModel {
             connected_healths: Vec::new(),
             restart_stages: Vec::new(),
             shell_env_outcomes: Vec::new(),
+            update_handoffs: Vec::new(),
             trace: Vec::new(),
         }
     }
@@ -910,7 +929,18 @@ impl DrivenModel {
         }
     }
 
-    fn reply(&mut self, asks: Vec<Ask>) {
+    /// What the model asks of this machine's Server's updater, as the window asks it on every reply.
+    fn update_asks(&mut self) -> Vec<Ask> {
+        self.model
+            .update_mut()
+            .take_asks(true)
+            .into_iter()
+            .map(|ask| Ask::Runtime(RuntimeRequest::Update(ask)))
+            .collect()
+    }
+
+    fn reply(&mut self, mut asks: Vec<Ask>) {
+        asks.extend(self.update_asks());
         let reply = Reply::asking(self.whereabouts(), asks).wanting(self.wants());
         if let Some(replier) = self.replier.as_mut() {
             replier.send(reply);
@@ -951,7 +981,8 @@ impl DrivenModel {
                 let Some((ticket, event)) = replier.take(*handed, whereabouts) else {
                     return;
                 };
-                let asks = self.take(event);
+                let mut asks = self.take(event);
+                asks.extend(self.update_asks());
                 let reply =
                     Reply::answering(ticket, self.whereabouts(), asks).wanting(self.wants());
                 if let Some(replier) = self.replier.as_mut() {
@@ -976,6 +1007,11 @@ impl DrivenModel {
         let Event::Runtime(event) = event else {
             return Vec::new();
         };
+        if let RuntimeEvent::Update(answer) = event {
+            self.trace.push(format!("Update({answer:?})"));
+            self.model.hear_update_answer(answer);
+            return Vec::new();
+        }
         let label = match &event {
             RuntimeEvent::Lifecycle(e) => format!("Lifecycle({e:?})"),
             RuntimeEvent::Session(shaman_client::SessionEvent::Snapshot(_)) => {
@@ -1009,7 +1045,10 @@ impl DrivenModel {
             self.trace.push(format!("{label} -> ignored"));
             return Vec::new();
         };
-        let applied = self.model.apply(model_event).unwrap_or_default();
+        let mut applied = self.model.apply(model_event).unwrap_or_default();
+        if let Some(handoff) = applied.update_handoff.take() {
+            self.update_handoffs.push(handoff);
+        }
         let reattach = applied.reattach.is_some();
         let ended = applied.ended.is_some();
         let mut asks = owed::owed(applied);

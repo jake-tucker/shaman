@@ -79,3 +79,32 @@ fn every_scene_is_pictured_in_each_form() {
         }
     }
 }
+
+/// The software update's every surface is a scene the smoke pictures: the band's pill and its popover, the split
+/// sheet, the confirmation, the applying overlay and what follows it, and the settings view's card.
+#[test]
+fn the_smoke_pictures_every_surface_of_the_software_update() {
+    let scenes = scenes();
+    for scene in [
+        "update-pill",
+        "update-pill-downloading",
+        "update-popover",
+        "update-popover-available",
+        "update-popover-manual",
+        "update-popover-failed",
+        "update-sheet",
+        "update-sheet-downloading",
+        "update-confirm",
+        "update-confirm-remote",
+        "update-applying",
+        "update-applying-rolling-back",
+        "update-updated",
+        "update-rollback-notice",
+        "settings-update-card",
+    ] {
+        assert!(
+            scenes.iter().any(|listed| listed == scene),
+            "{scene} is not among the scenes"
+        );
+    }
+}
