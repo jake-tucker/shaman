@@ -32,13 +32,9 @@ CREATE TABLE remote_subagents (
     -- The sequence number of the latest event of its brokered-events stream
     -- taken up, which a reconnect asks to replay after.
     last_seq INTEGER NOT NULL DEFAULT 0,
-    last_reported_turn_id TEXT,
     -- A delete or a stop asked while its Remote did not answer, owed to it
     -- once it does.
     pending_delete BOOLEAN NOT NULL DEFAULT FALSE,
     pending_stop BOOLEAN NOT NULL DEFAULT FALSE,
     created_at BIGINT NOT NULL
 );
-
-CREATE INDEX remote_subagents_parent_idx ON remote_subagents(parent_session_id);
-CREATE INDEX remote_subagents_pairing_idx ON remote_subagents(pairing_fingerprint);
