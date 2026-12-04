@@ -954,6 +954,13 @@ impl Inner {
         stood_there: StoodThere,
     ) {
         let name = stored.remote.name.clone();
+        // A window holding a screen that steps back for it says so, and why,
+        // in place of the rest.
+        let stepping = stood_there
+            .windows
+            .iter()
+            .map(|(window, _)| window.notices.steps_back_for(&stored.remote.fingerprint))
+            .collect::<Vec<_>>();
         // No window lives to have stood there: it is kept, before anything is
         // awaited, so a window made meanwhile finds it, for the window whose
         // scene kept its Outlook there to say, or else the first to stand.
@@ -988,6 +995,14 @@ impl Inner {
         // window's stood there, what the phone is still to hear, that the
         // Remote removed it or may still list it, is said once, by one window.
         // Where no window lived, it was kept as it was forgotten, above.
+        for ((window, _), _) in stood_there
+            .windows
+            .iter()
+            .zip(&stepping)
+            .filter(|((_, there), stepped)| **stepped && !*there)
+        {
+            window.notices.say(ending.stepped_back_words(&name));
+        }
         if stood_there.windows.iter().any(|(_, there)| *there) {
             for (window, _) in stood_there.windows.iter().filter(|(_, there)| *there) {
                 let turned = match &*window.outlook.outlook().borrow() {
@@ -999,6 +1014,7 @@ impl Inner {
                 }
             }
         } else if !stood_there.windows.is_empty()
+            && !stepping.contains(&true)
             && let Some(words) = ending.words(&name, None)
         {
             self.listing.notices().say_unclaimed(words);

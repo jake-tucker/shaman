@@ -12,7 +12,6 @@ use shaman_protocol::{
 };
 
 use super::*;
-use crate::providers::UNCATALOGUED;
 
 const REMOTE: &str = "desk-key";
 
@@ -885,7 +884,7 @@ async fn a_session_whose_tree_could_not_be_read_joins_it_once_another_reads_it()
 
 /// The key of a Server the heading Server is paired with, which this phone
 /// holds a Pairing with too.
-const LAB: &str = "lab-key";
+use super::fixtures::LAB;
 
 /// The key of a Server the heading Server is paired with, which this phone
 /// is not.
@@ -894,20 +893,7 @@ const ATTIC: &str = "attic-key";
 /// The phone's Pairings: the Server heading the tree, which it calls
 /// "desk", and the lab, which it calls "lab" and the desk calls "build".
 fn pairings() -> Pairings {
-    Pairings(vec![
-        Paired {
-            paths: None,
-            fingerprint: REMOTE.to_owned(),
-            name: "desk".to_owned(),
-            providers: UNCATALOGUED.clone(),
-        },
-        Paired {
-            paths: None,
-            fingerprint: LAB.to_owned(),
-            name: "lab".to_owned(),
-            providers: UNCATALOGUED.clone(),
-        },
-    ])
+    super::fixtures::desk_and_lab()
 }
 
 /// What the button and the sheet over the Session `snapshot` is of head its
@@ -959,14 +945,24 @@ fn a_session_is_reached_through_the_pairing_its_key_names() {
     let session = SessionId::new();
     let pairings = pairings();
     assert_eq!(
-        pairings.reach(REMOTE, None, None, session),
+        pairings.reach(Naming {
+            heading: REMOTE,
+            origin: None,
+            origin_fingerprint: None,
+            session_id: session,
+        }),
         Reached::Opens {
             reference: format!("{REMOTE}/{session}"),
             on: None
         }
     );
     assert_eq!(
-        pairings.reach(REMOTE, Some("build"), Some(LAB), session),
+        pairings.reach(Naming {
+            heading: REMOTE,
+            origin: Some("build"),
+            origin_fingerprint: Some(LAB),
+            session_id: session,
+        }),
         Reached::Opens {
             reference: format!("{LAB}/{session}"),
             on: Some("lab".to_owned())
@@ -974,7 +970,12 @@ fn a_session_is_reached_through_the_pairing_its_key_names() {
         "named as the phone names it, whatever the heading Server calls it"
     );
     assert_eq!(
-        pairings.reach(REMOTE, Some("lab"), Some(ATTIC), session),
+        pairings.reach(Naming {
+            heading: REMOTE,
+            origin: Some("lab"),
+            origin_fingerprint: Some(ATTIC),
+            session_id: session,
+        }),
         Reached::Closed {
             on: "lab".to_owned(),
             why: "This phone is not paired with lab".to_owned()
@@ -1011,6 +1012,7 @@ async fn a_tree_whose_top_level_session_is_deleted_is_gone_for_every_session_of_
 fn heading_on_gemini(capabilities: shaman_protocol::ProviderCapabilities) -> Pairings {
     Pairings(vec![Paired {
         paths: None,
+        answers: true,
         fingerprint: REMOTE.to_owned(),
         name: "desk".to_owned(),
         providers: Providers::acp("gemini", "Gemini CLI", capabilities),
@@ -1115,7 +1117,7 @@ fn a_subagent_is_stopped_alone_where_its_servers_catalog_says_its_provider_can()
 
 /// Where an entry says its Session works, as one line.
 fn placed(row: &TreeRow) -> Option<String> {
-    row.place.as_ref().map(Place::words)
+    row.place.as_ref().map(|place| place.words.clone())
 }
 
 /// The phone's Pairings with the desk heading the tree and the lab, each
@@ -1300,10 +1302,17 @@ fn a_remote_subagent_on_a_server_the_phone_is_paired_with_opens_and_stops_there(
     assert!(framed.subagent);
     assert!(framed.stoppable);
     assert_eq!(framed.named.as_deref(), Some("Parser"));
-    assert_eq!(framed.place.as_deref(), Some("lab · parser"));
+    assert_eq!(
+        framed.place.map(|place| place.words).as_deref(),
+        Some("lab · parser")
+    );
+    assert!(framed.place_differs);
     assert_eq!(
         framed.names,
-        [(opens_on_lab.clone(), "Parser".to_owned())],
+        [SubagentName {
+            opens: opens_on_lab.clone(),
+            name: "Parser".to_owned()
+        }],
         "its bar names it by the reference it opens by"
     );
 
@@ -1348,5 +1357,115 @@ fn a_subagent_a_peer_spawned_opened_apart_from_its_tree_says_whose_it_is() {
     assert!(framed.subagent);
     assert!(framed.stoppable, "a peer-owned Subagent is a brokered one");
     assert_eq!(framed.named.as_deref(), Some("Parser · opus"));
-    assert_eq!(framed.place.as_deref(), Some("from desk"));
+    assert_eq!(framed.from.as_deref(), Some("desk"));
+    assert_eq!(framed.place, None);
+    // Nothing leads back to the Session that spawned it on its Peer: its
+    // sheet is headed by itself.
+    let sheet = sheet(&state, LAB, &reference(LAB, top), &Pairings::default());
+    assert_eq!(sheet.rows.len(), 1);
+    assert_eq!(sheet.rows[0].session, Some(reference(LAB, top)));
+    assert!(sheet.rows[0].open);
+}
+
+/// The phone's Pairings with the desk and the lab, the lab's catalog naming
+/// its one Provider, "codex", able to do what `capabilities` says, and the
+/// lab answering this phone as `answers` says.
+fn lab_on_codex(capabilities: shaman_protocol::ProviderCapabilities, answers: bool) -> Pairings {
+    let Pairings(mut paired) = pairings();
+    paired[1].providers = Providers::acp("codex", "Codex", capabilities);
+    paired[1].answers = answers;
+    Pairings(paired)
+}
+
+#[test]
+fn a_native_subagent_on_another_server_stops_where_that_servers_catalog_says_its_provider_can() {
+    let top = SessionId::new();
+    let mut native = remote_entry("Parser", top, ("build", LAB), "/srv/parser");
+    native.brokered = false;
+    native.provider = Some(ProviderId::new("codex"));
+    let state = read(tree(top, vec![native.clone()]));
+    let opens = reference(LAB, native.session_id);
+    let stops = |pairings: &Pairings| {
+        let offered = in_tree(&state, REMOTE, &opens, None, pairings).stoppable;
+        let swiped = sheet(&state, REMOTE, &reference(REMOTE, top), pairings).rows[1]
+            .stop
+            .is_some();
+        assert_eq!(offered, swiped, "its bar and its swipe agree");
+        offered
+    };
+    let can = shaman_protocol::ProviderCapabilities {
+        supports_subagent_stop: true,
+        ..shaman_protocol::ProviderCapabilities::default()
+    };
+    assert!(stops(&lab_on_codex(can.clone(), true)));
+    assert!(
+        !stops(&lab_on_codex(
+            shaman_protocol::ProviderCapabilities::default(),
+            true
+        )),
+        "as the lab's catalog says, not the desk's"
+    );
+}
+
+#[test]
+fn a_native_subagents_own_provider_says_whether_it_stops_alone_before_its_spawners() {
+    let top = SessionId::new();
+    let mut child = entry("Explorer", top, 0, ActivityStatus::Active);
+    child.provider = Some(ProviderId::new("gemini"));
+    let mut tree = tree(top, vec![child.clone()]);
+    // The top-level Session runs on Claude, which can; the Subagent on an
+    // ACP Provider, which cannot.
+    tree.top_level.provider = Some(ProviderId::new("claude"));
+    let state = read(tree);
+    let framed = in_tree(
+        &state,
+        REMOTE,
+        &reference(REMOTE, child.session_id),
+        None,
+        &heading_on_gemini(shaman_protocol::ProviderCapabilities::default()),
+    );
+    assert!(!framed.stoppable);
+}
+
+#[test]
+fn a_subagent_is_offered_no_stop_while_the_phone_does_not_reach_its_server() {
+    let top = SessionId::new();
+    let on_lab = remote_entry("Parser", top, ("build", LAB), "/srv/parser");
+    let state = read(tree(top, vec![on_lab.clone()]));
+    let opens = reference(LAB, on_lab.session_id);
+    let unreached = lab_on_codex(shaman_protocol::ProviderCapabilities::default(), false);
+    let sheet = sheet(&state, REMOTE, &reference(REMOTE, top), &unreached);
+    assert_eq!(
+        sheet.rows[1].session.as_deref(),
+        Some(opens.as_str()),
+        "it still opens"
+    );
+    assert_eq!(sheet.rows[1].stop, None, "but offers no stop");
+    assert!(!in_tree(&state, REMOTE, &opens, None, &unreached).stoppable);
+}
+
+#[test]
+fn a_session_named_by_a_server_too_old_to_give_its_key_says_to_update_the_server_heading_it() {
+    let session = SessionId::new();
+    let keyless = |heading| Naming {
+        heading,
+        origin: Some("build"),
+        origin_fingerprint: None,
+        session_id: session,
+    };
+    assert_eq!(
+        pairings().reach(keyless(REMOTE)),
+        Reached::Closed {
+            on: "build".to_owned(),
+            why: "Update desk to open this here".to_owned(),
+        }
+    );
+    assert_eq!(
+        pairings().reach(keyless(ATTIC)),
+        Reached::Closed {
+            on: "build".to_owned(),
+            why: "Update its server to open this here".to_owned(),
+        },
+        "a heading Server the phone holds no Pairing with is named by none"
+    );
 }

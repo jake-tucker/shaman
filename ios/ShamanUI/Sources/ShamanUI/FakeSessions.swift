@@ -258,7 +258,7 @@
         title: title, place: place, gone: nil, bar: bar,
         composer: FakeOpenedSession.composer(
           working: bar?.kind == .working, unreachable: unreachable ? line : nil, steers: steers),
-        queued: [], intervention: nil, tree: nil, waiting: [], stepsBack: false)
+        queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
     }
 
     static let canned: [FakeSession] =

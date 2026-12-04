@@ -10,9 +10,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use shaman_client_model::subagent_picker::queued_words;
 use shaman_protocol::{
-    Activity, ActivityStatus, PromptDelivery, PromptId, PromptStatus, PromptWithdrawal, SessionId,
-    SessionSnapshot, SessionStatus, SessionTimestamp, WatchSummary,
+    Activity, ActivityStatus, CheckoutKind, CheckoutRevision, PromptDelivery, PromptId,
+    PromptStatus, PromptWithdrawal, SessionId, SessionSnapshot, SessionStatus, SessionTimestamp,
+    WatchSummary,
 };
 
 use crate::{
@@ -21,8 +23,16 @@ use crate::{
     conversation::{ConversationItem, ItemKind},
     intervention::{self, Intervention, InterventionId, Standing},
     listing::Listed,
-    tree::{InTree, Pairings, Reached, TreeButton},
+    tree::{InTree, Pairings, SUBAGENT, TreeButton},
 };
+
+/// Why an open Session is gone, and whether its screen has stepped back to
+/// the Session it was pushed over for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Gone {
+    pub why: String,
+    pub stepped_back: bool,
+}
 
 /// What frames an open Session's screen, whole on each change.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -56,10 +66,11 @@ pub struct SessionFrame {
     /// refuse it. What the screen holds of one it no longer lists, such as
     /// answers half given, is let go.
     pub waiting: Vec<String>,
-    /// Whether its screen steps back to the Session it was pushed over: it
-    /// was opened from inside a tree headed on another Server, and this
-    /// phone's Pairing with its own Server has ended. A notice says so.
-    pub steps_back: bool,
+    /// Whether its screen has stepped back to the Session it was pushed
+    /// over: it was opened from inside a tree headed on another Server, and
+    /// this phone's Pairing with its own Server has ended. A notice of the
+    /// window's says so.
+    pub stepped_back: bool,
 }
 
 /// The bar above the composer: what the Session's work is doing, since when,
@@ -333,11 +344,13 @@ pub(crate) fn frame_of(
     reaching: Reaching<'_>,
     listed: Option<&Listed>,
     snapshot: Option<&SessionSnapshot>,
-    gone: Option<String>,
+    gone: Option<&Gone>,
     local: &Local,
     cut: Option<Cut>,
     tree: &InTree,
 ) -> SessionFrame {
+    let stepped_back = gone.is_some_and(|gone| gone.stepped_back);
+    let gone = gone.map(|gone| gone.why.clone());
     // An Intervention waits out of sight whatever keeps the Session apart.
     let unreachable = cut.is_some();
     let Some(listed) = listed else {
@@ -351,7 +364,7 @@ pub(crate) fn frame_of(
             intervention: None,
             tree: None,
             waiting: Vec::new(),
-            steps_back: false,
+            stepped_back,
         };
     };
     if let (Some(provisional), None, None) = (&local.provisional, snapshot, &gone) {
@@ -380,14 +393,26 @@ pub(crate) fn frame_of(
         || snapshot.map_or(listed.title.is_none(), |snapshot| {
             snapshot.session.is_subagent()
         });
-    // Where it works follows its name, where that differs from where the
-    // Session that spawned it works; and one a Peer spawned, opened apart
-    // from the Peer's tree, says whose it is.
-    let place = match (&tree.named, subagent) {
-        (Some(named), true) => std::iter::once(named.clone())
-            .chain(tree.place.clone())
-            .collect::<Vec<_>>()
-            .join(" · "),
+    // One a Peer spawned here, opened apart from the Peer's tree, says whose
+    // it is, though the tree heading it is not read yet, and though its Peer
+    // gave it no name.
+    let remote_parent = snapshot
+        .and_then(|snapshot| snapshot.session.remote_parent.as_ref())
+        .filter(|_| !tree.within);
+    let named = tree.named.clone().or_else(|| {
+        remote_parent.map(|remote_parent| {
+            remote_parent
+                .subagent_name
+                .clone()
+                .unwrap_or_else(|| SUBAGENT.to_owned())
+        })
+    });
+    let from = tree
+        .from
+        .clone()
+        .or_else(|| remote_parent.map(|remote_parent| remote_parent.peer_name.clone()));
+    let place = match (named, subagent) {
+        (Some(named), true) => subagent_place(named, tree, from, snapshot, listed),
         _ => listed
             .origin
             .iter()
@@ -408,7 +433,7 @@ pub(crate) fn frame_of(
             intervention: None,
             tree: None,
             waiting: Vec::new(),
-            steps_back: false,
+            stepped_back,
         };
     }
     let working = snapshot.is_some_and(|snapshot| snapshot.working_since().is_some());
@@ -459,15 +484,14 @@ pub(crate) fn frame_of(
         ),
     };
     // Delegations queued behind a Subagent's work are said on its bar.
-    let bar = bar.map(
-        |bar| match snapshot.map_or(0, |snapshot| snapshot.queued_delegations) {
-            0 => bar,
-            queued => Bar {
-                words: format!("{} · {queued} queued", bar.words),
-                ..bar
-            },
+    let delegations = queued_words(snapshot.map_or(0, |snapshot| snapshot.queued_delegations));
+    let bar = bar.map(|bar| match delegations {
+        None => bar,
+        Some(queued) => Bar {
+            words: format!("{} · {queued}", bar.words),
+            ..bar
         },
-    );
+    });
     SessionFrame {
         title,
         place,
@@ -483,7 +507,50 @@ pub(crate) fn frame_of(
                 .map(InterventionId::reference)
                 .collect()
         }),
-        steps_back: false,
+        stepped_back: false,
+    }
+}
+
+/// What a Subagent's header says beneath its Title: its name and Model;
+/// where it works, where that differs from where the Session that spawned
+/// it works or it stands on a linked Worktree's branch, with that branch;
+/// and, opened apart from the tree of the Peer whose it is, whose.
+fn subagent_place(
+    named: String,
+    tree: &InTree,
+    from: Option<String>,
+    snapshot: Option<&SessionSnapshot>,
+    listed: &Listed,
+) -> String {
+    let branch = snapshot.and_then(|snapshot| linked_branch(snapshot, listed));
+    let place = (tree.place_differs || branch.is_some())
+        .then(|| tree.place.as_ref().map(|place| place.words.clone()))
+        .flatten();
+    std::iter::once(named)
+        .chain(place)
+        .chain(branch)
+        .chain(from.map(|peer| format!("from {peer}")))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// The branch the linked Worktree `snapshot`'s Session works in stands on,
+/// as the Server it lives on last read it: none where it works in the main
+/// Worktree, its HEAD is detached, or the Server has said nothing of it.
+fn linked_branch(snapshot: &SessionSnapshot, listed: &Listed) -> Option<String> {
+    let association = snapshot
+        .session
+        .checkout
+        .as_ref()
+        .filter(|association| association.kind == CheckoutKind::Linked)?;
+    match &listed
+        .checkouts
+        .iter()
+        .find(|checkout| checkout.association.id == association.id)?
+        .revision
+    {
+        Some(CheckoutRevision::Branch { name, .. }) => Some(name.clone()),
+        _ => None,
     }
 }
 
@@ -532,7 +599,7 @@ fn provisional_frame(
         intervention: None,
         waiting: Vec::new(),
         tree: None,
-        steps_back: false,
+        stepped_back: false,
     }
 }
 
@@ -609,15 +676,11 @@ fn subagents_waiting(
             // One on another Server opens there where the phone holds a
             // Pairing with it, matched by its key; on one it holds none
             // with, it opens nothing, and the tree says where it waits.
-            let opens =
-                match pairings.reach(remote, one.origin, one.origin_fingerprint, one.session_id) {
-                    Reached::Opens { reference, .. } => Some(reference),
-                    Reached::Closed { .. } => None,
-                };
+            let opens = pairings.reach(one.naming(remote)).opens();
             let named = opens
                 .as_ref()
-                .and_then(|opens| tree.names.iter().find(|(named, _)| named == opens))
-                .map(|(_, name)| name.as_str())
+                .and_then(|opens| tree.names.iter().find(|named| named.opens == *opens))
+                .map(|named| named.name.as_str())
                 .or_else(|| {
                     snapshot
                         .activities

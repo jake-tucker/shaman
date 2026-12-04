@@ -90,7 +90,7 @@
       guard let subagent = subagent(session) else { return nil }
       return SessionFrame(
         title: subagent.title, place: "\(subagent.name) · \(subagent.model)", gone: nil, bar: nil, composer: nil,
-        queued: [], intervention: nil, tree: button, waiting: [], stepsBack: false)
+        queued: [], intervention: nil, tree: button, waiting: [], steppedBack: false)
     }
 
     /// The button the tree is opened by.

@@ -64,6 +64,7 @@ pub(crate) fn remote(name: &str, sessions: Vec<SessionSummary>) -> Answered {
         fingerprint: format!("{name}-key"),
         paths: WorkspacePaths::default(),
         paths_heard: false,
+        checkouts: Vec::new(),
         sessions: Some(sessions.into_iter().map(listed).collect()),
         workspace_revision: None,
         workspaces: None,
@@ -1853,4 +1854,59 @@ fn a_pairing_ended_is_ended_for_its_own_generation_alone() {
         .unwrap_or_else(|_| panic!("forget the desk"));
     listings.downgrade().pairing_ended("desk-key", 2);
     assert!(listings.pairing_ended("desk-key"), "and forgotten since");
+}
+
+#[test]
+fn a_remotes_paths_are_named_by_its_spelling_only_once_it_has_said_how_it_spells_them_and_its_reach_said()
+ {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let redeemer = Redeemer::new(
+        directory.path(),
+        shaman_pairing::PairingProtocol::CURRENT,
+        Arc::new(shaman_pairing::GivenIdentity(
+            shaman_pairing::IdentityMaterial::fresh(),
+        )),
+        shaman_pairing::RedeemerTimings::default(),
+    )
+    .unwrap();
+    let listings = Listings::new(
+        runtime.handle().clone(),
+        redeemer,
+        crate::relays::Relays::for_tests(directory.path(), runtime.handle()),
+        SessionCommandTimings {
+            initial_recovery_backoff: Duration::from_millis(1),
+            max_recovery_backoff: Duration::from_millis(1),
+            attachment_fetch_timeout: Duration::from_secs(1),
+        },
+        Duration::from_millis(100),
+        Duration::from_secs(3),
+        crate::drafts::Drafts::default(),
+    );
+    let windows = WorkspacePaths {
+        home: None,
+        style: shaman_protocol::PathStyle::Windows,
+        sidekick_workspace: None,
+    };
+    // Its paths a guess still, which the phone does not take for its own.
+    let guessed = Answered {
+        paths: windows.clone(),
+        ..remote("desk", Vec::new())
+    };
+    listings.hold(guessed);
+    let paired = listings.pairings().borrow().clone();
+    assert_eq!(paired.0[0].paths, None);
+    assert!(paired.0[0].answers);
+
+    let heard = Answered {
+        paths: windows.clone(),
+        paths_heard: true,
+        unreached: Some(crate::reach::Unreached::NoWay),
+        ..remote("lab", Vec::new())
+    };
+    listings.hold(heard);
+    let paired = listings.pairings().borrow().clone();
+    let lab = paired.by_key("lab-key").expect("held");
+    assert_eq!(lab.paths, Some(windows));
+    assert!(!lab.answers, "it reads Unreachable");
 }

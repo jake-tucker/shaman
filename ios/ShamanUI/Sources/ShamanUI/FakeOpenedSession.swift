@@ -463,7 +463,7 @@
         composer: Composer(
           placeholder: answered ? "Write a new prompt instead" : "Message", queue: nil, unreachable: nil, note: nil,
           canSend: answered),
-        queued: [], intervention: nil, tree: nil, waiting: [], stepsBack: false)
+        queued: [], intervention: nil, tree: nil, waiting: [], steppedBack: false)
     }
 
     private static func provisionalItems(_ provisional: Provisional) -> [ConversationItem] {
@@ -493,7 +493,7 @@
         title: text, place: place, gone: nil,
         bar: Bar(kind: .working, words: "Working", since: Date(), watching: nil, stop: "Stop", review: nil),
         composer: composer(working: true, unreachable: nil), queued: [], intervention: nil, tree: nil,
-        waiting: [], stepsBack: false)
+        waiting: [], steppedBack: false)
     }
 
     private static func begunItems(_ text: String) -> [ConversationItem] {
@@ -641,7 +641,7 @@
     /// another Server's tree and that Server's Pairing ended.
     func stepBack() {
       changeState { state in
-        state.frame.stepsBack = true
+        state.frame.steppedBack = true
       }
     }
 

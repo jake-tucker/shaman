@@ -52,7 +52,7 @@ use crate::{
     behind::Behind,
     conversation::{self, ConversationItem},
     drafts::{self, Drafts},
-    frame::{self, Cut, GONE_REMOTE, Local, Outgoing, Reaching, SessionFrame, frame_of},
+    frame::{self, Cut, GONE_REMOTE, Gone, Local, Outgoing, Reaching, SessionFrame, frame_of},
     intervention::{self, DecisionKind, GivenAnswer, InterventionId},
     listing::{Listed, Listings},
     tree::{self, InTree, Known, Lease, Pairings, SubagentTree, TreeState, Trees},
@@ -836,6 +836,9 @@ fn opened(
     });
     let opened_at = opening.is_some();
     let reader = opening.map(|opening| {
+        let stepping_back = within
+            .is_some()
+            .then(|| asked.notices.opened_within(&remote));
         let reader = Reader {
             tree: lease,
             tree_seen: tree_seen.clone(),
@@ -843,8 +846,7 @@ fn opened(
             trees: asked.trees.clone(),
             remote,
             heading: heading.clone(),
-            steps_back: within.is_some().then(|| asked.notices.clone()),
-            stepped_back: false,
+            stepping_back,
             attached: attached.clone(),
             gone: None,
             drafts: asked.drafts.clone(),
@@ -1566,16 +1568,15 @@ struct Reader {
     /// The Remote heading the tree it shows, by its key: its own, or the
     /// one heading the tree it was opened from inside.
     heading: String,
-    /// Where it was opened from inside a tree headed on another Server, the
-    /// window that says why it stepped back to that tree, should its own
-    /// Server's Pairing end while it is open.
-    steps_back: Option<crate::notices::WindowNotices>,
-    /// Whether its screen has been told to step back.
-    stepped_back: bool,
+    /// Where it was opened from inside a tree headed on another Server, its
+    /// place among the screens of its window that step back to the Session
+    /// they were pushed over as their own Server's Pairing ends, which the
+    /// window says.
+    stepping_back: Option<crate::notices::SteppingBack>,
     /// What screens pushed from it have attached, which it fills.
     attached: Arc<Attachments>,
     /// Why the Session is gone, once it is.
-    gone: Option<String>,
+    gone: Option<Gone>,
     /// Where a Prompt a stop withdrew goes back to.
     drafts: Drafts,
     /// What was half given each Questionnaire, which goes as one stops
@@ -2121,7 +2122,7 @@ impl Reader {
     /// that it is loading.
     fn unread_words(&self) -> String {
         if let Some(gone) = &self.gone {
-            return gone.clone();
+            return gone.why.clone();
         }
         if self.local().provisional.is_some() {
             return work::NOTHING_YET.to_owned();
@@ -2159,21 +2160,18 @@ impl Reader {
         let delivery = frame::delivery(&self.listed, self.snapshot.as_ref());
         self.delivering
             .send_if_modified(|current| std::mem::replace(current, delivery) != delivery);
-        let frame = SessionFrame {
-            steps_back: self.stepped_back,
-            ..frame_of(
-                Reaching {
-                    remote: &self.remote,
-                    pairings: &pairings,
-                },
-                Some(&self.listed),
-                self.snapshot.as_ref(),
-                self.gone.clone(),
-                &self.local(),
-                self.cut(),
-                &in_tree,
-            )
-        };
+        let frame = frame_of(
+            Reaching {
+                remote: &self.remote,
+                pairings: &pairings,
+            },
+            Some(&self.listed),
+            self.snapshot.as_ref(),
+            self.gone.as_ref(),
+            &self.local(),
+            self.cut(),
+            &in_tree,
+        );
         // What was half given a Questionnaire that waits no more goes, however
         // it stopped waiting, in this window or elsewhere.
         if self.snapshot.is_some() {
@@ -2207,17 +2205,12 @@ impl Reader {
         self.reading.store(false, Ordering::Release);
         // Opened from inside another Server's tree, its screen steps back to
         // the Session it was pushed over once its own Server's Pairing ends,
-        // and the window says why.
-        if why == GONE_REMOTE
-            && let Some(notices) = self.steps_back.take()
-        {
-            notices.say(format!(
-                "This phone is no longer paired with {}, where that subagent works",
-                self.listed.remote
-            ));
-            self.stepped_back = true;
+        // which the window says.
+        let stepped_back = why == GONE_REMOTE && self.stepping_back.is_some();
+        if stepped_back && let Some(stepping) = &self.stepping_back {
+            stepping.stepped();
         }
-        self.gone = Some(why);
+        self.gone = Some(Gone { why, stepped_back });
         // A Session gone holds its tree no more.
         self.tree = None;
         self.show_frame();
@@ -2286,8 +2279,7 @@ mod tests {
             trees: Trees::new(runtime.handle().clone(), listings.notices()),
             remote: reference.split_once('/').unwrap().0.to_owned(),
             heading: reference.split_once('/').unwrap().0.to_owned(),
-            steps_back: None,
-            stepped_back: false,
+            stepping_back: None,
             attached,
             gone: None,
             drafts: Drafts::default(),

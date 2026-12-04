@@ -733,6 +733,29 @@ impl Ending {
     }
 }
 
+impl Ending {
+    /// What a window says of the Remote `name`'s Pairing ending so where a
+    /// screen of it, opened from inside a tree headed on another Server,
+    /// stepped back for it: once, in place of what else it would say.
+    pub fn stepped_back_words(self, name: &str) -> String {
+        let stepped =
+            format!("This phone is no longer paired with {name}, where that subagent works");
+        match self {
+            Self::Removed { acknowledged: true } => stepped,
+            Self::Removed {
+                acknowledged: false,
+            } => format!(
+                "{stepped}; {name} did not answer, so it may still list this phone until it is removed there"
+            ),
+            Self::EndedThere => {
+                format!(
+                    "{name} removed this phone, where that subagent works; pair with it again to reach it"
+                )
+            }
+        }
+    }
+}
+
 /// What the redeemer is told of by its hooks: a thin Client offers nothing to
 /// pair back, and hears only that a Remote refused its key, ending the
 /// Pairing from its side, which it sends on as the Remote's name and the

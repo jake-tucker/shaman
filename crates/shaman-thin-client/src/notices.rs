@@ -9,7 +9,9 @@
 //! each window, a window made later included, and seen in one it stays to be
 //! seen in the other. A Pairing ending is said in each window whose Outlook
 //! stood there; where none stood there, why it ended is said once, by one
-//! window.
+//! window. A window holding a screen opened from inside a tree headed on
+//! another Server than the screen's own says, once, that the screen stepped
+//! back as that Server's Pairing ended, and why, in place of the rest.
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -73,6 +75,53 @@ struct Held {
     /// The Remotes said to be newer, by key.
     said: HashSet<String>,
     waiting: VecDeque<Notice>,
+    /// The screens of this window opened from inside a tree headed on
+    /// another Server than their own, by the Pairing each steps back for.
+    stepping: Vec<Stepping>,
+}
+
+/// A screen opened from inside a tree headed on another Server than its
+/// own, which steps back as this phone's Pairing with its own Server ends.
+struct Stepping {
+    id: u64,
+    /// The key of its own Server.
+    fingerprint: String,
+    /// Whether it has stepped back.
+    stepped: bool,
+    /// Whether the window has said why its Pairing ended.
+    told: bool,
+    /// Whether its screen is still open.
+    open: bool,
+}
+
+/// A screen's hold on its place among those of its window that step back as
+/// a Pairing ends, let go as its reading ends. A screen that stepped back is
+/// kept among them until the window has said why, however soon it goes.
+pub(crate) struct SteppingBack {
+    window: WindowNotices,
+    id: u64,
+}
+
+impl SteppingBack {
+    /// The screen has stepped back.
+    pub fn stepped(&self) {
+        self.window
+            .change_stepping(self.id, |stepping| stepping.stepped = true);
+    }
+}
+
+impl Drop for SteppingBack {
+    fn drop(&mut self) {
+        let mut held = self.window.lock();
+        held.stepping.retain_mut(|stepping| {
+            if stepping.id != self.id {
+                return true;
+            }
+            stepping.open = false;
+            // Stepped back, it waits for the window to say why.
+            stepping.stepped && !stepping.told
+        });
+    }
 }
 
 impl Default for Notices {
@@ -206,6 +255,55 @@ impl WindowNotices {
         self.wait(&mut held, words);
     }
 
+    /// Holds a place among the screens of this window that step back as the
+    /// Pairing with the Remote `fingerprint` ends, for a screen opened from
+    /// inside a tree headed on another Server than that one.
+    pub fn opened_within(&self, fingerprint: &str) -> SteppingBack {
+        let mut held = self.lock();
+        held.next += 1;
+        let id = held.next;
+        held.stepping.push(Stepping {
+            id,
+            fingerprint: fingerprint.to_owned(),
+            stepped: false,
+            told: false,
+            open: true,
+        });
+        SteppingBack {
+            window: self.clone(),
+            id,
+        }
+    }
+
+    /// Whether a screen of this window steps back, or has, as the Pairing
+    /// with the Remote `fingerprint` ends, which the window is to say once,
+    /// in place of whatever else it would say of that ending: from now on
+    /// it is told.
+    pub fn steps_back_for(&self, fingerprint: &str) -> bool {
+        let mut held = self.lock();
+        let mut found = false;
+        held.stepping.retain_mut(|stepping| {
+            if stepping.fingerprint != fingerprint || stepping.told {
+                return true;
+            }
+            found = true;
+            stepping.told = true;
+            stepping.open
+        });
+        found
+    }
+
+    fn change_stepping(&self, id: u64, change: impl FnOnce(&mut Stepping)) {
+        if let Some(stepping) = self
+            .lock()
+            .stepping
+            .iter_mut()
+            .find(|stepping| stepping.id == id)
+        {
+            change(stepping);
+        }
+    }
+
     /// Says `words`, after whatever is waiting to be said, answering the
     /// notice's id.
     pub fn say(&self, words: String) -> u64 {
@@ -256,6 +354,7 @@ mod tests {
                 .iter()
                 .map(|name| Paired {
                     paths: None,
+                    answers: true,
                     fingerprint: format!("{name}-key"),
                     name: (*name).to_owned(),
                     providers: crate::providers::UNCATALOGUED.clone(),
@@ -378,6 +477,7 @@ mod tests {
                     .iter()
                     .map(|name| Paired {
                         paths: None,
+                        answers: true,
                         fingerprint: format!("{}-key", name.split('=').next().unwrap()),
                         name: name.split('=').next_back().unwrap().to_owned(),
                         providers: crate::providers::UNCATALOGUED.clone(),

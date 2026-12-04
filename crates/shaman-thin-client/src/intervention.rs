@@ -318,6 +318,19 @@ pub(crate) struct Owing<'a> {
     pub owed: Waiting,
 }
 
+impl<'a> Owing<'a> {
+    /// How the Server holding the Transcript, whose key is `heading`, names
+    /// the Subagent owing.
+    pub fn naming(&self, heading: &'a str) -> crate::tree::Naming<'a> {
+        crate::tree::Naming {
+            heading,
+            origin: self.origin,
+            origin_fingerprint: self.origin_fingerprint,
+            session_id: self.session_id,
+        }
+    }
+}
+
 /// The Subagents beneath `snapshot`'s Session, at any depth and on any
 /// Server, in which an Intervention waits on the reader, each by the Session
 /// that owns it with what it owes, in the order its Server lists them.

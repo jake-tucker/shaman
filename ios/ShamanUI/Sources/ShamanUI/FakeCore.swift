@@ -433,7 +433,7 @@
       let delegated = FakeTree.member(session) != nil && remotes.contains("workstation")
       let gone = SessionFrame(
         title: "", place: "", gone: "This session no longer exists", bar: nil, composer: nil, queued: [],
-        intervention: nil, tree: nil, waiting: [], stepsBack: false)
+        intervention: nil, tree: nil, waiting: [], steppedBack: false)
       // Only the workstation's Agents run on the ACP Provider.
       let steers = !(onAnAcpProvider && found?.remote == "workstation")
       var listed = found?.frame(originNamed: remotes.count > 1, unreachable: cut, steers: steers, now: Date())

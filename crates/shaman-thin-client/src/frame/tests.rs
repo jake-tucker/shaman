@@ -10,6 +10,7 @@ use shaman_protocol::{
 };
 
 use super::*;
+use crate::tree::{SubagentName, fixtures::desk_and_lab};
 
 fn listed(origin: Option<&str>) -> Listed {
     Listed {
@@ -20,6 +21,7 @@ fn listed(origin: Option<&str>) -> Listed {
         workspace: None,
         branch: None,
         providers: crate::providers::UNCATALOGUED.clone(),
+        checkouts: Vec::new(),
     }
 }
 
@@ -300,7 +302,10 @@ fn a_subagents_session_and_one_gone_have_no_composer() {
         },
         Some(&listed(None)),
         Some(&working()),
-        Some("This session no longer exists".to_owned()),
+        Some(&Gone {
+            why: "This session no longer exists".to_owned(),
+            stepped_back: false,
+        }),
         &Local::default(),
         None,
         &InTree::default(),
@@ -597,8 +602,8 @@ fn a_subagents_session_is_named_by_the_subagent_and_offers_stop_only_where_it_st
         named: Some("Explorer · haiku".to_owned()),
         title: Some("Find what held the lock".to_owned()),
         stoppable,
-        place: None,
         names: Vec::new(),
+        ..InTree::default()
     };
     let frame = |snapshot: Option<&SessionSnapshot>, stoppable: bool| {
         frame_of(
@@ -869,8 +874,14 @@ fn one_waiting_deeper_down_is_named_as_its_tree_names_it_and_pushed_itself() {
     let grepper = SessionId::new();
     let in_tree = InTree {
         names: vec![
-            (format!("desk-key/{explorer}"), "Explorer".to_owned()),
-            (format!("desk-key/{grepper}"), "Grepper".to_owned()),
+            SubagentName {
+                opens: format!("desk-key/{explorer}"),
+                name: "Explorer".to_owned(),
+            },
+            SubagentName {
+                opens: format!("desk-key/{grepper}"),
+                name: "Grepper".to_owned(),
+            },
         ],
         ..InTree::default()
     };
@@ -1191,22 +1202,6 @@ fn a_lost_stop_gives_back_a_steer_its_turn_ended_under_only_where_this_screen_se
     assert!(local.owed.is_empty(), "every one settled is let go of");
 }
 
-/// The phone's Pairings: the desk this Session is on, and the lab, which
-/// the desk calls "build" and the phone "lab".
-fn desk_and_lab() -> Pairings {
-    Pairings(
-        [("desk-key", "desk"), ("lab-key", "lab")]
-            .into_iter()
-            .map(|(fingerprint, name)| crate::tree::Paired {
-                fingerprint: fingerprint.to_owned(),
-                name: name.to_owned(),
-                paths: None,
-                providers: crate::providers::UNCATALOGUED.clone(),
-            })
-            .collect(),
-    )
-}
-
 #[test]
 fn one_waiting_on_another_server_is_pushed_there_where_the_phone_is_paired_with_it_and_its_tree_opened_where_not()
  {
@@ -1257,7 +1252,8 @@ fn a_subagents_header_names_where_it_works_and_its_bar_what_waits_queued_behind_
     let in_tree = InTree {
         subagent: true,
         named: Some("Parser · haiku".to_owned()),
-        place: Some("lab · parser".to_owned()),
+        place: crate::tree::located(Some("lab"), std::path::Path::new("/srv/parser"), None, None),
+        place_differs: true,
         stoppable: true,
         ..InTree::default()
     };
@@ -1282,4 +1278,110 @@ fn a_subagents_header_names_where_it_works_and_its_bar_what_waits_queued_behind_
     subagent.queued_delegations = 2;
     let framed = frame(&subagent);
     assert_eq!(framed.bar.expect("a bar").words, "Working · 2 queued");
+}
+
+/// What a Peer that spawned the Subagent here, and calls it `name` where it
+/// gives one, is named by.
+fn spawned_by_a_peer(name: Option<&str>) -> SessionSnapshot {
+    let mut subagent = working();
+    subagent.session.remote_parent = Some(shaman_protocol::RemoteParent {
+        peer_fingerprint: "desk-key".to_owned(),
+        peer_name: "desk".to_owned(),
+        parent_session_id: SessionId::new(),
+        root_session_id: SessionId::new(),
+        delegator_name: None,
+        subagent_name: name.map(str::to_owned),
+        ancestor_depth: 1,
+        origin_max_depth: 4,
+        origin_max_concurrent: 10,
+    });
+    subagent
+}
+
+#[test]
+fn a_subagent_a_peer_spawned_opened_apart_from_its_tree_says_whose_it_is_named_or_not() {
+    let frame = |snapshot: &SessionSnapshot, in_tree: &InTree| {
+        frame_of(
+            Reaching {
+                remote: "lab-key",
+                pairings: &desk_and_lab(),
+            },
+            Some(&listed(None)),
+            Some(snapshot),
+            None,
+            &Local::default(),
+            None,
+            in_tree,
+        )
+    };
+    // Before the part of its tree its Server holds is read, as after.
+    assert_eq!(
+        frame(&spawned_by_a_peer(Some("Parser")), &InTree::default()).place,
+        "Parser · from desk"
+    );
+    let unnamed = frame(&spawned_by_a_peer(None), &InTree::default());
+    assert_eq!(unnamed.place, "Subagent · from desk");
+    assert!(unnamed.composer.is_none(), "it takes no Prompt");
+    // Opened from inside its Peer's tree, it is that tree's, and whose it is
+    // goes unsaid.
+    let within = InTree {
+        within: true,
+        ..InTree::default()
+    };
+    assert!(
+        !frame(&spawned_by_a_peer(Some("Parser")), &within)
+            .place
+            .contains("from")
+    );
+}
+
+#[test]
+fn a_subagent_on_a_linked_worktrees_branch_names_where_it_works_and_the_branch() {
+    let checkout = shaman_protocol::CheckoutAssociation {
+        recovery_revision: None,
+        reclaim: None,
+        id: shaman_protocol::CheckoutId("fix-lock".to_owned()),
+        repository: shaman_protocol::RepositoryId("shaman".to_owned()),
+        root: std::path::PathBuf::from("/srv/parser/.worktrees/fix-lock"),
+        kind: shaman_protocol::CheckoutKind::Linked,
+    };
+    let mut subagent = working();
+    subagent.session.parent = Some(SessionId::new());
+    subagent.session.checkout = Some(checkout.clone());
+    let read = Listed {
+        checkouts: vec![shaman_protocol::CheckoutSummary {
+            association: checkout,
+            revision: Some(shaman_protocol::CheckoutRevision::Branch {
+                name: "fix-lock".to_owned(),
+                commit: None,
+            }),
+            availability: shaman_protocol::SourceControlAvailability::Available,
+        }],
+        ..listed(None)
+    };
+    let in_tree = InTree {
+        subagent: true,
+        named: Some("Parser · haiku".to_owned()),
+        place: crate::tree::located(None, std::path::Path::new("/srv/parser"), None, None),
+        ..InTree::default()
+    };
+    let place = |listed: &Listed| {
+        frame_of(
+            Reaching {
+                remote: "desk-key",
+                pairings: &desk_and_lab(),
+            },
+            Some(listed),
+            Some(&subagent),
+            None,
+            &Local::default(),
+            None,
+            &in_tree,
+        )
+        .place
+    };
+    // Where its spawner works, but on a linked Worktree's branch.
+    assert_eq!(place(&read), "Parser · haiku · parser · fix-lock");
+    // Its Server not having said which branch, nothing of where.
+    assert_eq!(place(&listed(None)), "Parser · haiku");
 }

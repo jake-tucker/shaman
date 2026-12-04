@@ -1275,7 +1275,7 @@ final class SessionModel {
       }
       // Opened from inside another Server's tree, whose Pairing has ended: back to the Session it was pushed over,
       // which a notice of the window's says.
-      if frame.stepsBack {
+      if frame.steppedBack {
         popped = true
       }
     }

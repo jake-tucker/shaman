@@ -46,7 +46,9 @@
 
     /// A place on another Server than the workstation, as the core names it.
     static func place(_ server: String, _ workspace: String) -> Place {
-      Place(remote: server, remoteGlyph: serverGlyph, workspace: workspace, workspaceGlyph: folderGlyph)
+      Place(
+        remote: server, remoteGlyph: serverGlyph, workspace: workspace, workspaceGlyph: folderGlyph, separator: "·",
+        words: "\(server) · \(workspace)")
     }
 
     /// The Subagent the workstation's Session spawned on the home lab, where the phone opens it, in `remoteSubagents`.
@@ -426,7 +428,9 @@
       let top = TreeRow(
         id: Self.top, session: Self.top, depth: 0, marker: topStopped ? .stopped : .running, title: Self.title,
         place: spansServers
-          ? Place(remote: nil, remoteGlyph: nil, workspace: "shaman", workspaceGlyph: Self.folderGlyph) : nil,
+          ? Place(
+            remote: nil, remoteGlyph: nil, workspace: "shaman", workspaceGlyph: Self.folderGlyph, separator: nil,
+            words: "shaman") : nil,
         line: topStopped ? "Claude · opus · Stopped" : "Claude · opus",
         providerGlyph: FakeProvider.claude, note: nil,
         dimmed: false,
@@ -491,7 +495,7 @@
         place: ([name(member), member.model] + [member.place.map(Self.words)].compactMap { $0 }).joined(
           separator: " · "),
         gone: nil, bar: bar, composer: nil, queued: [],
-        intervention: nil, tree: button, waiting: [], stepsBack: false)
+        intervention: nil, tree: button, waiting: [], steppedBack: false)
     }
 
     /// The conversation of the Session `session` of the tree.

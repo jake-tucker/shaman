@@ -12,6 +12,7 @@ use shaman_protocol::{
 
 use super::*;
 use crate::providers::UNCATALOGUED;
+use crate::tree::fixtures::{LAB, desk_and_lab};
 
 /// The Workspace every Session here is in, rooted as its platform roots one.
 fn workspace() -> PathBuf {
@@ -1463,25 +1464,6 @@ fn a_route_a_reroute_and_model_calls_name_a_provider_as_its_servers_catalog_does
     );
 }
 
-/// The key of a Server the desk is paired with and calls "build", which
-/// this phone holds a Pairing with too, and calls "lab".
-const LAB: &str = "lab-key";
-
-/// The phone's Pairings: the desk, and the lab, which it calls "lab".
-fn desk_and_lab() -> crate::tree::Pairings {
-    crate::tree::Pairings(
-        [(REMOTE, "desk"), (LAB, "lab")]
-            .into_iter()
-            .map(|(fingerprint, name)| crate::tree::Paired {
-                fingerprint: fingerprint.to_owned(),
-                name: name.to_owned(),
-                paths: None,
-                providers: UNCATALOGUED.clone(),
-            })
-            .collect(),
-    )
-}
-
 #[test]
 fn a_subagent_spawned_elsewhere_names_where_and_opens_where_it_lives_or_says_why_it_cannot() {
     let mut built = Built::new();
@@ -1587,4 +1569,51 @@ fn a_subagent_spawned_elsewhere_names_where_and_opens_where_it_lives_or_says_why
         sections(&detail),
         [(Some("Description"), "Lights's task", BodyStyle::Prose)]
     );
+}
+
+#[test]
+fn a_subagent_on_a_server_the_phone_is_not_paired_with_keeps_its_origin_at_the_right_whatever_waits_in_it()
+ {
+    let mut built = Built::new();
+    let turn = built.turn(TurnStatus::Active, None);
+    let session_id = SessionId::new();
+    built.activity(Activity::Subagent {
+        id: ActivityId::new(),
+        turn_id: turn,
+        status: ActivityStatus::Active,
+        name: "Lights".to_owned(),
+        description: "Dim the lights".to_owned(),
+        model: None,
+        session_id,
+        brokered: true,
+        duration_ms: None,
+        delegated_at: None,
+        origin: Some("attic".to_owned()),
+        origin_fingerprint: Some("attic-key".to_owned()),
+        workspace_path: Some(PathBuf::from("/srv/lights")),
+    });
+    built
+        .snapshot
+        .subagent_interventions
+        .push(shaman_protocol::SubagentInterventions {
+            session_id,
+            via_session_id: session_id,
+            revision: shaman_protocol::SessionRevision(2),
+            pending_questionnaires: Vec::new(),
+            submitting_questionnaires: Vec::new(),
+            pending_approvals: vec![shaman_protocol::ApprovalId::new()],
+            submitting_approvals: Vec::new(),
+            origin: Some("attic".to_owned()),
+            origin_fingerprint: Some("attic-key".to_owned()),
+            via_origin: Some("attic".to_owned()),
+        });
+    let work = turn_work(
+        Ok(&built.snapshot),
+        Some(&turn.to_string()),
+        REMOTE,
+        &desk_and_lab(),
+    );
+    let row = row_of(&work, 0);
+    assert_eq!(row.trailing.as_deref(), Some("attic"));
+    assert!(!row.needs_you, "nothing of it is acted on from here");
 }

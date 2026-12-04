@@ -489,6 +489,8 @@ pub(crate) struct Answered {
     /// Whether it has said how it spells its paths yet, before which
     /// `paths` are a guess.
     pub paths_heard: bool,
+    /// What it last read of each Worktree its Session catalog represents.
+    pub checkouts: Vec<CheckoutSummary>,
     /// Its Sessions, or none before it has first answered.
     pub sessions: Option<Vec<SessionListItem>>,
     /// Where the Workspace listing it last gave stands among its listings.
@@ -1788,6 +1790,7 @@ impl Listings {
                     .and_then(checkout_state)
                     .map(|line| line.words),
                 providers: remote.providers.clone(),
+                checkouts: remote.checkouts.clone(),
             },
         })
     }
@@ -1946,6 +1949,10 @@ pub(crate) struct Listed {
     pub branch: Option<String>,
     /// What its Remote's Model Catalog says of each Provider it hosts.
     pub providers: Providers,
+    /// What its Remote last read of each Worktree its Session catalog
+    /// represents, which a Session it does not list, as a Subagent's, is
+    /// read its branch from.
+    pub checkouts: Vec<CheckoutSummary>,
 }
 
 #[cfg(test)]
@@ -2243,6 +2250,7 @@ impl Shared {
                 fingerprint: stored.remote.fingerprint.clone(),
                 paths: WorkspacePaths::default(),
                 paths_heard: false,
+                checkouts: Vec::new(),
                 sessions: None,
                 workspace_revision: None,
                 workspaces: None,
@@ -2330,6 +2338,7 @@ impl Shared {
                         fingerprint: remote.fingerprint.clone(),
                         name: remote.name.clone(),
                         paths: remote.paths_heard.then(|| remote.paths.clone()),
+                        answers: remote.unreached.is_none() && remote.behind.is_none(),
                         providers: remote.providers.clone(),
                     })
                     .collect(),
@@ -2456,16 +2465,27 @@ async fn follow_catalog(
         let mut refused = None;
         while let Some(event) = catalog.next().await {
             let paths = match event {
-                // Reached, anew or for the first time: what a new Session
-                // would get is asked again too, and the Remote works with
-                // the phone, whatever it said before.
-                SessionCatalogEvent::SessionCatalogReconciled(snapshot) => {
+                // What it read of each Worktree, which the header of a
+                // Session the listing does not carry is read from.
+                SessionCatalogEvent::SessionCatalogReconciled(ref snapshot) => {
+                    let checkouts = snapshot.checkout_states.clone();
+                    if let Some(shared) = shared.upgrade() {
+                        shared.change(&name, generation, |answered| {
+                            answered.checkouts = checkouts;
+                        });
+                    }
                     backoff.reset();
                     wanted.notify_one();
                     agent_wanted.notify_one();
                     resolve_wanted.notify_one();
+                    let SessionCatalogEvent::SessionCatalogReconciled(snapshot) = event else {
+                        unreachable!("matched above");
+                    };
                     Some(snapshot.workspace_paths)
                 }
+                // Reached, anew or for the first time: what a new Session
+                // would get is asked again too, and the Remote works with
+                // the phone, whatever it said before.
                 // The Models moved, and with them what a new Session would
                 // get: a cold catalog gives none.
                 SessionCatalogEvent::ModelCatalog(models) => {
@@ -2531,7 +2551,15 @@ async fn follow_catalog(
                 | SessionCatalogEvent::RemoteRecovered => None,
                 // A Worktree moved, which may be the main one the Landing
                 // names.
-                SessionCatalogEvent::CheckoutStateChanged(_) => {
+                SessionCatalogEvent::CheckoutStateChanged(changed) => {
+                    if let Some(shared) = shared.upgrade() {
+                        shared.change(&name, generation, |answered| {
+                            answered
+                                .checkouts
+                                .retain(|checkout| checkout.association.id != changed.checkout_id);
+                            answered.checkouts.extend(changed.checkout_state);
+                        });
+                    }
                     wanted.notify_one();
                     resolve_wanted.notify_one();
                     None

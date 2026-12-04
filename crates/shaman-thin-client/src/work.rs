@@ -29,7 +29,7 @@ use crate::{
         Entry, Read, Tone, TurnOutcome, compact_count, compaction_words, humanized_duration,
     },
     providers::Providers,
-    tree::{Pairings, Reached},
+    tree::{Naming, Pairings, Reached},
 };
 
 /// A Turn's work, on the screen its card pushes.
@@ -180,44 +180,29 @@ struct Spawned {
 /// Pairings by its Server's key, and its Workspace named in that Server's
 /// spelling where the phone has heard it.
 fn spawned(activity: &Activity, remote: &str, pairings: &Pairings) -> Option<Spawned> {
-    let Activity::Subagent {
-        session_id,
-        origin,
-        origin_fingerprint,
-        workspace_path,
-        ..
-    } = activity
-    else {
+    let naming = Naming::spawned_by(remote, activity)?;
+    let Activity::Subagent { workspace_path, .. } = activity else {
         return None;
     };
-    let (opens, on, why) = match pairings.reach(
-        remote,
-        origin.as_deref(),
-        origin_fingerprint.as_deref(),
-        *session_id,
-    ) {
-        Reached::Opens { reference, on } => (Some(reference), on, None),
-        Reached::Closed { on, why } => (None, Some(on), Some(why)),
-    };
-    let paths = match origin {
-        None => pairings.paths(remote),
-        Some(_) => origin_fingerprint
-            .as_deref()
-            .and_then(|fingerprint| pairings.paths(fingerprint)),
-    };
-    let place = (origin.is_some() || workspace_path.is_some())
+    let reached = pairings.reach(naming);
+    let on = reached.on().map(str::to_owned);
+    let place = (naming.origin.is_some() || workspace_path.is_some())
         .then(|| {
             crate::tree::located(
-                on.as_deref().filter(|_| origin.is_some()),
+                on.as_deref(),
                 workspace_path.as_deref().unwrap_or(Path::new("")),
                 None,
-                paths,
+                pairings.paths(naming),
             )
         })
         .flatten();
+    let (opens, why) = match reached {
+        Reached::Opens { reference, .. } => (Some(reference), None),
+        Reached::Closed { why, .. } => (None, Some(why)),
+    };
     Some(Spawned {
         opens,
-        on: on.filter(|_| origin.is_some()),
+        on,
         why,
         place,
     })
@@ -238,7 +223,7 @@ fn spawned_where(row: WorkRow, activity: &Activity, remote: &str, pairings: &Pai
             line: Some(
                 spawned
                     .place
-                    .map(|place| place.words())
+                    .map(|place| place.words)
                     .into_iter()
                     .chain(row.line.clone())
                     .collect::<Vec<_>>()
@@ -248,9 +233,12 @@ fn spawned_where(row: WorkRow, activity: &Activity, remote: &str, pairings: &Pai
             tap: Tap::Session { session },
             ..row
         },
+        // Its origin stands at the right however much waits in it, as
+        // nothing of it can be acted on from here.
         None => WorkRow {
             line: spawned.why,
             trailing: spawned.on,
+            needs_you: false,
             tap: Tap::Detail {
                 activity: activity.id().to_string(),
             },
@@ -297,8 +285,8 @@ pub(crate) fn turn_work(
             Entry::Activity(activity) => Some(WorkItem {
                 id: format!("activity:{}", activity.id()),
                 kind: WorkKind::Row {
-                    row: waiting_beneath(
-                        spawned_where(
+                    row: spawned_where(
+                        waiting_beneath(
                             row(
                                 activity,
                                 read.directory(),
@@ -306,11 +294,11 @@ pub(crate) fn turn_work(
                                 pairings.providers(remote),
                             ),
                             activity,
-                            remote,
-                            pairings,
+                            snapshot,
                         ),
                         activity,
-                        snapshot,
+                        remote,
+                        pairings,
                     ),
                 },
             }),
@@ -380,7 +368,13 @@ fn spawned_detail(
         return detail;
     };
     let place = spawned.place;
-    let facts = std::iter::once(fact("Name", &one_line(name)))
+    // On another Server its name leads what is known of it; here its title
+    // says it already.
+    let facts = spawned
+        .on
+        .is_some()
+        .then(|| fact("Name", &one_line(name)))
+        .into_iter()
         .chain(spawned.on.map(|on| fact("On", &on)))
         .chain(
             place

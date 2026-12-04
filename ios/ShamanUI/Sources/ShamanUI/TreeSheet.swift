@@ -216,8 +216,8 @@ struct PlaceLine: View {
           Glyph(glyph: glyph, style: .caption)
         }
         Text(verbatim: remote)
-        if place.workspace != nil {
-          Text(verbatim: "·")
+        if let separator = place.separator {
+          Text(verbatim: separator)
         }
       }
       if let workspace = place.workspace {
@@ -230,7 +230,8 @@ struct PlaceLine: View {
     .font(.caption)
     .foregroundStyle(.secondary)
     .lineLimit(1)
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(Text(verbatim: place.words))
     .accessibilityIdentifier("tree.place")
   }
 }
