@@ -641,10 +641,11 @@ async fn wait_for_protocol_compatible_connection(
     config: &ManagedClientConfig,
     http: &reqwest::Client,
     excluded_instance_id: Option<uuid::Uuid>,
-    deadline: tokio::time::Instant,
+    mut deadline: tokio::time::Instant,
     baseline: launcher::StopBaseline,
 ) -> ConnectionWait {
     loop {
+        deadline = while_applying(config, deadline, tokio::time::Instant::now());
         match probe_protocol_compatible_connection(
             config,
             http,
@@ -666,6 +667,25 @@ async fn wait_for_protocol_compatible_connection(
             return ConnectionWait::TimedOut;
         }
         tokio::time::sleep_until((now + Duration::from_millis(50)).min(deadline)).await;
+    }
+}
+
+/// `deadline`, put off to a startup's length from `now` where an update's
+/// helper is at work, past it, on this Channel's install: an apply stops the
+/// Server and holds the election for as long as it stops, copies, swaps and
+/// waits on the new Server's health, or puts the old one back (ADR-0100), and
+/// the client waits for whichever answers rather than giving up on it.
+fn while_applying(
+    config: &ManagedClientConfig,
+    deadline: tokio::time::Instant,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    if now + config.startup_timeout / 2 >= deadline
+        && crate::update_leftovers::applying(config.data_dir())
+    {
+        deadline.max(now + config.startup_timeout)
+    } else {
+        deadline
     }
 }
 
@@ -760,6 +780,39 @@ mod tests {
             Attachment::NoneRunning => panic!("a held channel is no channel without a server"),
             Attachment::Attached(..) => panic!("nothing answers to attach to"),
         }
+    }
+
+    #[test]
+    fn a_replacement_is_waited_on_for_as_long_as_an_update_is_applied() {
+        let state = tempfile::tempdir().unwrap();
+        let config = ManagedClientConfig::new(state.path(), "stable")
+            .unwrap()
+            .with_startup_timeout(Duration::from_millis(100));
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_millis(10);
+        assert_eq!(
+            while_applying(&config, deadline, now),
+            deadline,
+            "with no update being applied, the wait ends when it would"
+        );
+        let updates = config.data_dir().join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        std::fs::write(
+            updates.join(crate::protocol::update::APPLY_JOURNAL_FILE),
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(
+            while_applying(&config, deadline, now),
+            now + Duration::from_millis(100),
+            "while a helper's journal stands, the wait goes on a startup's length"
+        );
+        let far = now + Duration::from_secs(10);
+        assert_eq!(
+            while_applying(&config, far, now),
+            far,
+            "a deadline well ahead is left as it is"
+        );
     }
 
     #[test]

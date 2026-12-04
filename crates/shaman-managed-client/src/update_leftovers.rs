@@ -106,7 +106,7 @@ pub fn sweep_set_aside(install_dir: &Path, data_dir: &Path) -> usize {
 }
 
 /// Whether an update is being applied under `data_dir`: its journal stands, or its helper holds the apply lock.
-fn applying(data_dir: &Path) -> bool {
+pub(crate) fn applying(data_dir: &Path) -> bool {
     let updates = data_dir.join("updates");
     if updates.join(APPLY_JOURNAL_FILE).exists() {
         return true;
