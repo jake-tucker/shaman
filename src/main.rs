@@ -139,10 +139,19 @@ enum ServerCommand {
     },
 }
 
+/// The command line, `--version` naming the version this binary reports: its own, or under the updater's test
+/// override the one the override gives it, which an update's smoke check holds the new binary to.
+fn parse_cli() -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+    let version: &'static str = Box::leak(shaman::updater::reported_version().into_boxed_str());
+    let matches = Cli::command().version(version).get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     std::hint::black_box(&BUILD_ID);
-    let finished: Result<()> = match Cli::parse().command {
+    let finished: Result<()> = match parse_cli().command {
         // These alone say how they exit.
         Some(CliCommand::BrokerStdio) => return Ok(shaman::broker_stdio::run().await),
         Some(CliCommand::Relay { command }) => {

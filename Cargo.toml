@@ -2,6 +2,8 @@
 name = "shaman"
 version.workspace = true
 edition = "2024"
+# Seals the updater at compile time; see `build.rs`.
+build = "build.rs"
 # The integration tests are one binary, rather than one per file Cargo would discover; see `tests/integration.rs`.
 autotests = false
 
@@ -79,6 +81,11 @@ version = "0.5.3"
 # blocks. Without its defaults it compiles no command-line parser.
 pulldown-cmark = { version = "0.13.4", default-features = false }
 
+[features]
+# Compiles the updater's test override into a release build, for a dry run against a release served locally
+# (`docs/release-signing.md`). A build stamped `SHAMAN_RELEASE_TRACK` refuses it; see `build.rs`.
+updater-test-override = []
+
 [dependencies]
 shaman-build-id = { path = "crates/shaman-build-id" }
 shaman-client = { path = "crates/shaman-client" }
@@ -90,6 +97,8 @@ shaman-pairing = { path = "crates/shaman-pairing" }
 shaman-protocol = { path = "crates/shaman-protocol" }
 shaman-private-files = { path = "crates/shaman-private-files" }
 shaman-relay-protocol = { path = "crates/shaman-relay-protocol" }
+# Verifies a release's signed manifest before an update is staged (ADR-0098), without the release tooling.
+shaman-release-manifest = { path = "crates/shaman-release-manifest", default-features = false }
 shaman-text = { path = "crates/shaman-text" }
 async-trait = "0.1"
 anyhow = "1.0.99"

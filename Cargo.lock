@@ -5644,6 +5644,7 @@ dependencies = [
  "shaman-protocol",
  "shaman-relay",
  "shaman-relay-protocol",
+ "shaman-release-manifest",
  "shaman-text",
  "shlex",
  "signal-hook",
