@@ -63,9 +63,14 @@ pub struct UpdaterTimings {
     pub stop_timeout: Duration,
     /// How long an apply waits for the new Server to be ready before it rolls the update back.
     pub health_timeout: Duration,
-    /// How long an apply gives the desktop app to close of itself once the update is committed, and then once asked.
+    /// How long a Server an apply launches waits on the election the apply still holds while it starts.
+    pub election_handoff: Duration,
+    /// How long an apply gives the desktop app to close of itself once the update is committed.
     pub desktop_exit_wait: Duration,
+    /// How long an apply gives the desktop app to close once asked.
     pub desktop_close_wait: Duration,
+    /// How long asking the macOS desktop app to quit, as its user would, may take to answer.
+    pub desktop_quit_script_timeout: Duration,
 }
 
 impl Default for UpdaterTimings {
@@ -81,8 +86,10 @@ impl Default for UpdaterTimings {
             download_idle_timeout: Duration::from_secs(60),
             stop_timeout: Duration::from_secs(30),
             health_timeout: Duration::from_secs(60),
+            election_handoff: Duration::from_secs(60),
             desktop_exit_wait: Duration::from_secs(3),
             desktop_close_wait: Duration::from_secs(5),
+            desktop_quit_script_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -387,6 +394,9 @@ struct TestOverride {
     default_version: Option<Version>,
     #[serde(default)]
     binaries: std::collections::HashMap<String, TestBinary>,
+    /// The faults an apply helper meets on its disk (`apply::disk::faults::FaultyFs::named`).
+    #[serde(default)]
+    apply_faults: Vec<String>,
 }
 
 #[cfg(shaman_updater_test_override)]
@@ -395,10 +405,12 @@ struct TestTimings {
     initial_check: Option<u64>,
     poll: Option<u64>,
     backoff_base: Option<u64>,
-    /// How long an apply waits for the new Server to be ready, and for the old one to stop.
     health_timeout: Option<u64>,
-    /// How long an apply gives the desktop app to close of itself, and then once asked.
+    stop_timeout: Option<u64>,
+    election_handoff: Option<u64>,
     desktop_exit_wait: Option<u64>,
+    desktop_close_wait: Option<u64>,
+    desktop_quit_script_timeout: Option<u64>,
 }
 
 #[cfg(shaman_updater_test_override)]
@@ -439,6 +451,15 @@ pub enum FaultMode {
     FailSmokeCheck,
     /// As the stand-in desktop app, refuses every request to close.
     RefuseClose,
+}
+
+/// The faults the test override has an apply helper meet on its disk, where it is in force.
+#[cfg(shaman_updater_test_override)]
+pub(crate) fn test_apply_faults() -> Vec<String> {
+    std::env::var_os(TEST_CONFIG_VARIABLE)
+        .and_then(|path| TestOverride::read(std::path::Path::new(&path)).ok())
+        .map(|overridden| overridden.apply_faults)
+        .unwrap_or_default()
 }
 
 /// What the test override says of this binary, where the override is in force and names it: its role and how it
@@ -495,14 +516,21 @@ impl TestOverride {
             timings.backoff_initial = millis(base);
             timings.backoff_max = millis(base.saturating_mul(16));
         }
-        if let Some(health) = self.timings_ms.health_timeout {
-            timings.health_timeout = millis(health);
-            timings.stop_timeout = millis(health);
-        }
-        if let Some(wait) = self.timings_ms.desktop_exit_wait {
-            timings.desktop_exit_wait = millis(wait);
-            timings.desktop_close_wait = millis(wait);
-        }
+        let set = |timing: &mut Duration, value: Option<u64>| {
+            if let Some(value) = value {
+                *timing = millis(value);
+            }
+        };
+        let given = &self.timings_ms;
+        set(&mut timings.health_timeout, given.health_timeout);
+        set(&mut timings.stop_timeout, given.stop_timeout);
+        set(&mut timings.election_handoff, given.election_handoff);
+        set(&mut timings.desktop_exit_wait, given.desktop_exit_wait);
+        set(&mut timings.desktop_close_wait, given.desktop_close_wait);
+        set(
+            &mut timings.desktop_quit_script_timeout,
+            given.desktop_quit_script_timeout,
+        );
         let running_version = self
             .this_binary()
             .map(|binary| binary.version)

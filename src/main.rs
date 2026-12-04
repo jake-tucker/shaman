@@ -356,17 +356,9 @@ async fn main() -> Result<ExitCode> {
         None => {
             let config = default_client_config()?;
             // What an update set aside beside this install and could not remove while it ran.
-            #[cfg(windows)]
-            if let Some(directory) = std::env::current_exe()
-                .ok()
-                .as_deref()
-                .and_then(std::path::Path::parent)
-            {
-                shaman::managed_client::update_leftovers::sweep_set_aside(
-                    directory,
-                    config.data_dir(),
-                );
-            }
+            shaman::managed_client::update_leftovers::sweep_beside_current_executable(
+                config.data_dir(),
+            );
             let _log_guard = logging::init(config.runtime(), logging::Role::Client)
                 .context("initialize client logging")?;
             let client = ManagedClient::connect(config)

@@ -11,15 +11,19 @@
 //!   again for as long as an antivirus scan holds the file.
 //!
 //! Every step is asked of an [`ApplyFs`], and every staged or set-aside path is hidden beside the install, on its
-//! disk, so each swap is a rename.
+//! disk, so each swap is a rename. What a step did is kept item by item, so whatever fails is answered with whether
+//! the install, and the staged update, still stand whole.
 
 use std::{
     io,
     path::{Path, PathBuf},
 };
 
-use super::fs::{ApplyFs, retrying, sibling};
-use crate::{protocol::update::InstallKind, updater::Platform};
+use super::disk::{ApplyFs, retrying, sibling};
+use crate::{
+    protocol::update::{InstallKind, JournalReplacement},
+    updater::Platform,
+};
 
 /// How a plan puts each file in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub(crate) struct SwapItem {
     pub(crate) staged: PathBuf,
     /// Where what was installed is set aside.
     pub(crate) backup: PathBuf,
+    /// Whether an update may leave it out — an icon an older release lacked — and leave the installed one be.
+    pub(crate) optional: bool,
 }
 
 /// Why an apply could not go on, as its reader is told.
@@ -67,18 +73,67 @@ pub(crate) struct SwapPlan {
     pub(crate) items: Vec<SwapItem>,
 }
 
-/// The replacements staged beside the install, and which of them were moved there rather than copied, so moving
-/// them back leaves the staged update as it was.
-#[derive(Debug)]
-pub(crate) struct Staged {
-    moved: Vec<bool>,
+/// How a replacement came to wait beside the install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Staging {
+    /// The update does not carry it, and the installed one is left be.
+    NotCarried,
+    /// Moved there from where staging unpacked it, which it must be moved back to.
+    Moved,
+    /// Copied there from another disk, where staging unpacked it still stands.
+    Copied,
 }
 
-/// What a swap did: which items it replaced, each with what it set aside.
+/// The replacements staged beside the install, each with how it came there.
+#[derive(Debug)]
+pub(crate) struct Staged {
+    items: Vec<(SwapItem, Staging)>,
+}
+
+/// Why staging failed, and whether the staged update still stands whole to be applied again.
+#[derive(Debug)]
+pub(crate) struct StageRefused {
+    pub(crate) failure: ApplyFailure,
+    pub(crate) payload_intact: bool,
+}
+
+/// What the swap did to one item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Swap {
+    /// Nothing: the update does not carry it.
+    NotCarried,
+    /// Replaced what was installed, which is set aside.
+    Replaced,
+    /// Put in place where nothing was installed.
+    Added,
+}
+
+/// What a swap did, item by item.
 #[derive(Debug)]
 pub(crate) struct Swapped {
-    /// For each item swapped, whether something was installed there to set aside.
-    replaced: Vec<bool>,
+    items: Vec<(SwapItem, Swap)>,
+}
+
+/// Why a swap failed, and whether the install was put back as it was.
+#[derive(Debug)]
+pub(crate) struct SwapRefused {
+    pub(crate) failure: ApplyFailure,
+    pub(crate) install_restored: bool,
+}
+
+/// One item's swap failing: why, and whether that item was put back as installed.
+struct ItemRefused {
+    error: io::Error,
+    restored: bool,
+}
+
+impl ItemRefused {
+    fn restored(error: io::Error) -> Self {
+        Self {
+            error,
+            restored: true,
+        }
+    }
 }
 
 impl SwapPlan {
@@ -98,7 +153,7 @@ impl SwapPlan {
             (_, Platform::Windows) => Style::Aside,
             _ => Style::Replace,
         };
-        let item = |target: PathBuf, source: PathBuf| {
+        let item = |target: PathBuf, source: PathBuf, optional: bool| {
             let name = target
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -119,28 +174,36 @@ impl SwapPlan {
                 backup,
                 target,
                 source,
+                optional,
             }
         };
+        let within = |names: &[(&str, bool)]| -> Vec<SwapItem> {
+            names
+                .iter()
+                .map(|(name, optional)| {
+                    item(install_path.join(name), payload_root.join(name), *optional)
+                })
+                .collect()
+        };
         let items = match (kind, platform) {
-            (InstallKind::Bare, _) => {
-                vec![item(
-                    install_path.to_path_buf(),
-                    staged_shaman.to_path_buf(),
-                )]
+            (InstallKind::Bare, _) => vec![item(
+                install_path.to_path_buf(),
+                staged_shaman.to_path_buf(),
+                false,
+            )],
+            (InstallKind::Desktop, Platform::MacOs) => vec![item(
+                install_path.to_path_buf(),
+                payload_root.to_path_buf(),
+                false,
+            )],
+            (InstallKind::Desktop, Platform::Linux) => {
+                within(&[("shaman", false), ("shaman-desktop", false)])
             }
-            (InstallKind::Desktop, Platform::MacOs) => {
-                vec![item(install_path.to_path_buf(), payload_root.to_path_buf())]
-            }
-            (InstallKind::Desktop, Platform::Linux) => ["shaman", "shaman-desktop"]
-                .into_iter()
-                .map(|name| item(install_path.join(name), payload_root.join(name)))
-                .collect(),
-            (InstallKind::Desktop, Platform::Windows) => {
-                ["shaman.exe", "shaman-desktop.exe", "app-icon-256.png"]
-                    .into_iter()
-                    .map(|name| item(install_path.join(name), payload_root.join(name)))
-                    .collect()
-            }
+            (InstallKind::Desktop, Platform::Windows) => within(&[
+                ("shaman.exe", false),
+                ("shaman-desktop.exe", false),
+                ("app-icon-256.png", true),
+            ]),
         };
         Self {
             platform,
@@ -150,11 +213,16 @@ impl SwapPlan {
         }
     }
 
-    /// Every path this plan stages or sets aside beside the install, which a helper that never finished leaves behind.
-    pub(crate) fn sibling_paths(&self) -> Vec<PathBuf> {
+    /// Each item as the apply's journal names it, so a later start can put back what a helper that never finished
+    /// left half done.
+    pub(crate) fn replacements(&self) -> Vec<JournalReplacement> {
         self.items
             .iter()
-            .flat_map(|item| [item.staged.clone(), item.backup.clone()])
+            .map(|item| JournalReplacement {
+                installed: item.target.clone(),
+                staged: item.staged.clone(),
+                set_aside: item.backup.clone(),
+            })
             .collect()
     }
 
@@ -169,162 +237,229 @@ impl SwapPlan {
         directories
     }
 
-    /// Stages each replacement beside the install while the running Server still serves: checks the install's
-    /// directory may be written and holds `room_needed` bytes besides, then moves each replacement there, or copies
-    /// it where it is on another disk. A replacement the staged update does not carry — an icon an older release
-    /// lacked, say — is left as installed. On any failure what was staged is taken back, and nothing installed was
-    /// touched.
-    pub(crate) fn stage(&self, fs: &dyn ApplyFs, room_needed: u64) -> Result<Staged, ApplyFailure> {
+    /// Stages each replacement beside the install while the running Server still serves: checks that the staged
+    /// update carries every part it must, that the install may be changed — on macOS within the app bundle itself,
+    /// which App Management guards — and that its disk holds `room_needed` bytes besides, then moves each replacement
+    /// there, or copies it where it is on another disk. A part the update may leave out is left as installed. On
+    /// any failure what was staged is taken back, and nothing installed was touched.
+    pub(crate) fn stage(
+        &self,
+        disk: &dyn ApplyFs,
+        room_needed: u64,
+    ) -> Result<Staged, StageRefused> {
+        let refused = |failure| StageRefused {
+            failure,
+            payload_intact: true,
+        };
+        if let Some(missing) = self
+            .items
+            .iter()
+            .find(|item| !item.optional && !disk.exists(&item.source))
+        {
+            return Err(StageRefused {
+                failure: ApplyFailure(format!(
+                    "the staged update is missing {}",
+                    missing.source.display()
+                )),
+                payload_intact: false,
+            });
+        }
+        let mut probed = self.directories();
+        if self.style == Style::Exchange {
+            probed.extend(
+                self.items
+                    .iter()
+                    .map(|item| item.target.join("Contents"))
+                    .filter(|contents| disk.exists(contents)),
+            );
+        }
+        for directory in probed {
+            disk.probe_write(&directory)
+                .map_err(|error| refused(self.failure("could not change the install", &error)))?;
+        }
         for directory in self.directories() {
-            fs.probe_write(&directory)
-                .map_err(|error| self.failure("could not write beside the install", &error))?;
-            let room = fs.available_space(&directory).map_err(|error| {
-                self.failure(
+            let room = disk.available_space(&directory).map_err(|error| {
+                refused(self.failure(
                     "could not tell how much room the install's disk has",
                     &error,
-                )
+                ))
             })?;
             if room < room_needed {
-                return Err(ApplyFailure(format!(
+                return Err(refused(ApplyFailure(format!(
                     "the update needs {} MB free beside the install at {}, and only {} MB is",
                     room_needed.div_ceil(1_000_000),
                     directory.display(),
                     room / 1_000_000
-                )));
+                ))));
             }
         }
-        let mut moved = Vec::new();
+        let mut staged = Staged { items: Vec::new() };
         for item in &self.items {
-            if !fs.exists(&item.source) {
-                moved.push(false);
+            if !disk.exists(&item.source) {
+                staged.items.push((item.clone(), Staging::NotCarried));
                 continue;
             }
             // Something left at the staged path by a helper that never finished is in the way.
-            let _ = fs.remove(&item.staged);
-            let placed = match fs.rename(&item.source, &item.staged) {
-                Ok(()) => Ok(true),
-                Err(error) if crosses_devices(&error) => fs
+            let _ = disk.remove(&item.staged);
+            let placed = match disk.rename(&item.source, &item.staged) {
+                Ok(()) => Ok(Staging::Moved),
+                Err(error) if crosses_devices(&error) => disk
                     .copy_tree(&item.source, &item.staged)
-                    .map(|()| false)
+                    .map(|()| Staging::Copied)
                     .inspect_err(|_| {
-                        let _ = fs.remove(&item.staged);
+                        let _ = disk.remove(&item.staged);
                     }),
                 Err(error) => Err(error),
             };
             match placed {
-                Ok(was_moved) => moved.push(was_moved),
+                Ok(staging) => staged.items.push((item.clone(), staging)),
                 Err(error) => {
-                    self.unstage(fs, &Staged { moved });
-                    return Err(
-                        self.failure("could not stage the update beside the install", &error)
-                    );
+                    let payload_intact = self.unstage(disk, &staged);
+                    return Err(StageRefused {
+                        failure: self
+                            .failure("could not stage the update beside the install", &error),
+                        payload_intact,
+                    });
                 }
             }
         }
-        Ok(Staged { moved })
+        Ok(staged)
     }
 
     /// Takes back what [`Self::stage`] staged: what it moved, moved back where staging unpacked it, and what it
-    /// copied, removed.
-    pub(crate) fn unstage(&self, fs: &dyn ApplyFs, staged: &Staged) {
-        for (item, moved) in self.items.iter().zip(&staged.moved) {
-            if !fs.exists(&item.staged) {
-                continue;
-            }
-            let taken_back = if *moved {
-                fs.rename(&item.staged, &item.source)
-            } else {
-                fs.remove(&item.staged)
-            };
-            if let Err(error) = taken_back {
-                tracing::warn!(
-                    "could not take back the update staged at {}: {error}",
-                    item.staged.display()
-                );
-                let _ = fs.remove(&item.staged);
+    /// copied, removed. Answers whether the staged update stands whole again; one a swap consumed part of, or that
+    /// could not be moved back, does not.
+    pub(crate) fn unstage(&self, disk: &dyn ApplyFs, staged: &Staged) -> bool {
+        let mut intact = true;
+        for (item, staging) in &staged.items {
+            match staging {
+                Staging::NotCarried => {}
+                Staging::Copied => {
+                    let _ = disk.remove(&item.staged);
+                }
+                Staging::Moved if !disk.exists(&item.staged) => intact = false,
+                Staging::Moved => {
+                    if let Err(error) = disk.rename(&item.staged, &item.source) {
+                        tracing::warn!(
+                            "could not take back the update staged at {}: {error}",
+                            item.staged.display()
+                        );
+                        let _ = disk.remove(&item.staged);
+                        intact = false;
+                    }
+                }
             }
         }
+        intact
     }
 
     /// Puts every staged replacement in place, setting each installed one aside. Where any fails, those already
-    /// swapped are put back at once and the failure answered, leaving the install as it was.
-    pub(crate) fn swap(&self, fs: &dyn ApplyFs) -> Result<Swapped, ApplyFailure> {
-        let mut swapped = Swapped {
-            replaced: Vec::new(),
-        };
-        for item in &self.items {
-            if !fs.exists(&item.staged) {
-                // Not carried by the update: left as installed, and nothing to put back.
-                swapped.replaced.push(false);
+    /// swapped are put back at once, and the failure answered with whether the install stands as it was.
+    pub(crate) fn swap(&self, disk: &dyn ApplyFs, staged: &Staged) -> Result<Swapped, SwapRefused> {
+        let mut swapped = Swapped { items: Vec::new() };
+        for (item, staging) in &staged.items {
+            if *staging == Staging::NotCarried {
+                swapped.items.push((item.clone(), Swap::NotCarried));
                 continue;
             }
-            match self.swap_one(fs, item) {
-                Ok(()) => swapped.replaced.push(true),
-                Err(error) => {
+            match self.swap_one(disk, item) {
+                Ok(done) => swapped.items.push((item.clone(), done)),
+                Err(refused) => {
                     let failure = self.failure(
                         &format!("could not replace {}", item.target.display()),
-                        &error,
+                        &refused.error,
                     );
-                    if let Err(reversal) = self.reverse(fs, &swapped) {
-                        return Err(ApplyFailure(format!("{failure}; {reversal}")));
-                    }
-                    return Err(failure);
+                    let reversed = self.reverse(disk, &swapped);
+                    let install_restored = refused.restored && reversed.is_ok();
+                    let failure = match reversed {
+                        Ok(()) if refused.restored => failure,
+                        Ok(()) => ApplyFailure(format!(
+                            "{failure}; and it could not be put back as installed"
+                        )),
+                        Err(reversal) => ApplyFailure(format!("{failure}; {reversal}")),
+                    };
+                    return Err(SwapRefused {
+                        failure,
+                        install_restored,
+                    });
                 }
             }
         }
         Ok(swapped)
     }
 
-    fn swap_one(&self, fs: &dyn ApplyFs, item: &SwapItem) -> io::Result<()> {
-        let installed = fs.exists(&item.target);
+    fn swap_one(&self, disk: &dyn ApplyFs, item: &SwapItem) -> Result<Swap, ItemRefused> {
+        let installed = disk.exists(&item.target);
+        let done = if installed {
+            Swap::Replaced
+        } else {
+            Swap::Added
+        };
         match self.style {
             Style::Replace => {
                 if installed {
-                    let _ = fs.remove(&item.backup);
-                    fs.hard_link(&item.target, &item.backup)?;
+                    let _ = disk.remove(&item.backup);
+                    disk.hard_link(&item.target, &item.backup)
+                        .map_err(ItemRefused::restored)?;
                 }
-                fs.rename(&item.staged, &item.target).inspect_err(|_| {
-                    let _ = fs.remove(&item.backup);
-                })
+                disk.rename(&item.staged, &item.target)
+                    .map_err(|error| {
+                        let _ = disk.remove(&item.backup);
+                        ItemRefused::restored(error)
+                    })
+                    .map(|()| done)
             }
             Style::Aside => {
                 let retried =
-                    |attempt: &dyn Fn() -> io::Result<()>| retrying(fs, self.platform, attempt);
+                    |attempt: &dyn Fn() -> io::Result<()>| retrying(disk, self.platform, attempt);
                 if installed {
-                    retried(&|| fs.rename(&item.target, &item.backup))?;
+                    retried(&|| disk.rename(&item.target, &item.backup))
+                        .map_err(ItemRefused::restored)?;
                 }
-                retried(&|| fs.rename(&item.staged, &item.target)).inspect_err(|_| {
-                    if installed {
-                        let _ = retried(&|| fs.rename(&item.backup, &item.target));
-                    }
-                })
+                retried(&|| disk.rename(&item.staged, &item.target))
+                    .map_err(|error| ItemRefused {
+                        restored: !installed
+                            || retried(&|| disk.rename(&item.backup, &item.target)).is_ok(),
+                        error,
+                    })
+                    .map(|()| done)
             }
-            Style::Exchange => match fs.exchange(&item.staged, &item.target) {
-                Ok(()) => fs.rename(&item.staged, &item.backup).inspect_err(|_| {
-                    // The old bundle is where the new one waited; put it back rather than leave it unnamed.
-                    let _ = fs.exchange(&item.staged, &item.target);
-                }),
+            Style::Exchange => match disk.exchange(&item.staged, &item.target) {
+                Ok(()) => disk
+                    .rename(&item.staged, &item.backup)
+                    .map_err(|error| ItemRefused {
+                        // The old bundle is where the new one waited; put both back rather than leave it unnamed.
+                        restored: disk.exchange(&item.staged, &item.target).is_ok(),
+                        error,
+                    })
+                    .map(|()| done),
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                     if installed {
-                        fs.rename(&item.target, &item.backup)?;
+                        disk.rename(&item.target, &item.backup)
+                            .map_err(ItemRefused::restored)?;
                     }
-                    fs.rename(&item.staged, &item.target).inspect_err(|_| {
-                        if installed {
-                            let _ = fs.rename(&item.backup, &item.target);
-                        }
-                    })
+                    disk.rename(&item.staged, &item.target)
+                        .map_err(|error| ItemRefused {
+                            restored: !installed || disk.rename(&item.backup, &item.target).is_ok(),
+                            error,
+                        })
+                        .map(|()| done)
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(ItemRefused::restored(error)),
             },
         }
     }
 
     /// Puts back what `swapped` replaced, so the install is as it was before the swap; the replacements are removed,
     /// or on Windows set aside where they cannot be.
-    pub(crate) fn reverse(&self, fs: &dyn ApplyFs, swapped: &Swapped) -> Result<(), ApplyFailure> {
+    pub(crate) fn reverse(
+        &self,
+        disk: &dyn ApplyFs,
+        swapped: &Swapped,
+    ) -> Result<(), ApplyFailure> {
         let mut failures = Vec::new();
-        for (item, replaced) in self.items.iter().zip(&swapped.replaced).rev() {
-            if let Err(error) = self.reverse_one(fs, item, *replaced) {
+        for (item, done) in swapped.items.iter().rev() {
+            if let Err(error) = self.reverse_one(disk, item, *done) {
                 failures.push(format!(
                     "could not put back {}: {error}",
                     item.target.display()
@@ -338,54 +473,55 @@ impl SwapPlan {
         }
     }
 
-    fn reverse_one(&self, fs: &dyn ApplyFs, item: &SwapItem, replaced: bool) -> io::Result<()> {
-        let had_backup = fs.exists(&item.backup);
-        if !replaced {
-            return Ok(());
-        }
-        match self.style {
-            Style::Replace if had_backup => fs.rename(&item.backup, &item.target),
-            Style::Replace => fs.remove(&item.target),
-            Style::Aside => {
+    fn reverse_one(&self, disk: &dyn ApplyFs, item: &SwapItem, done: Swap) -> io::Result<()> {
+        match (done, self.style) {
+            (Swap::NotCarried, _) => Ok(()),
+            (Swap::Added, Style::Replace | Style::Exchange) => disk.remove(&item.target),
+            (Swap::Replaced, Style::Replace) => disk.rename(&item.backup, &item.target),
+            (_, Style::Aside) => {
                 // The replacement may still be held for a moment; set it aside under a name the startup sweep knows.
                 let failed = PathBuf::from(format!("{}.failed", item.backup.display()));
-                if fs.exists(&item.target) {
-                    retrying(fs, self.platform, || fs.rename(&item.target, &failed))?;
-                    let _ = fs.remove(&failed);
+                if disk.exists(&item.target) {
+                    retrying(disk, self.platform, || disk.rename(&item.target, &failed))?;
+                    let _ = disk.remove(&failed);
                 }
-                if had_backup {
-                    retrying(fs, self.platform, || fs.rename(&item.backup, &item.target))?;
+                if done == Swap::Replaced {
+                    retrying(disk, self.platform, || {
+                        disk.rename(&item.backup, &item.target)
+                    })?;
                 }
                 Ok(())
             }
-            Style::Exchange if had_backup => match fs.exchange(&item.backup, &item.target) {
-                Ok(()) => fs.remove(&item.backup),
+            (Swap::Replaced, Style::Exchange) => match disk.exchange(&item.backup, &item.target) {
+                Ok(()) => disk.remove(&item.backup),
                 Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                     let failed = sibling(&item.target, "failed", "update");
-                    let _ = fs.remove(&failed);
-                    fs.rename(&item.target, &failed)?;
-                    fs.rename(&item.backup, &item.target)?;
-                    fs.remove(&failed)
+                    let _ = disk.remove(&failed);
+                    disk.rename(&item.target, &failed)?;
+                    disk.rename(&item.backup, &item.target)?;
+                    disk.remove(&failed)
                 }
                 Err(error) => Err(error),
             },
-            Style::Exchange => fs.remove(&item.target),
         }
     }
 
     /// Lets go of what the swap set aside, once the update is committed. What cannot be removed yet — an executable
     /// Windows still runs, for a TUI or a Keeper still open on it — is left for a later start's sweep, and answered.
-    pub(crate) fn commit(&self, fs: &dyn ApplyFs) -> Vec<PathBuf> {
+    pub(crate) fn commit(&self, disk: &dyn ApplyFs, swapped: &Swapped) -> Vec<PathBuf> {
         let mut left = Vec::new();
-        for item in &self.items {
-            if let Err(error) = fs.remove(&item.backup) {
+        for (item, done) in &swapped.items {
+            if *done == Swap::Replaced
+                && disk.exists(&item.backup)
+                && let Err(error) = disk.remove(&item.backup)
+            {
                 tracing::info!(
                     "left {} for a later start to remove: {error}",
                     item.backup.display()
                 );
                 left.push(item.backup.clone());
             }
-            let _ = fs.remove(&item.staged);
+            let _ = disk.remove(&item.staged);
         }
         left
     }
@@ -418,7 +554,7 @@ fn crosses_devices(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::fs::{
+        super::disk::{
             OsFs,
             faults::{Fault, FaultyFs, Op},
         },
@@ -528,9 +664,9 @@ mod tests {
         for (kind, platform) in EVERY_INSTALL {
             let fixture = fixture(kind, platform);
             let plan = &fixture.plan;
-            plan.stage(&OsFs, 0).unwrap();
+            let staged = plan.stage(&OsFs, 0).unwrap();
             assert!(plan.items.iter().all(|item| item.staged.exists()));
-            plan.swap(&OsFs).unwrap();
+            let swapped = plan.swap(&OsFs, &staged).unwrap();
             let new = vec!["new".to_owned(); fixture.read(kind, platform).len()];
             assert_eq!(
                 fixture.read(kind, platform),
@@ -538,7 +674,7 @@ mod tests {
                 "{kind:?} on {platform:?}"
             );
             assert!(plan.items.iter().all(|item| item.backup.exists()));
-            assert_eq!(plan.commit(&OsFs), Vec::<PathBuf>::new());
+            assert_eq!(plan.commit(&OsFs, &swapped), Vec::<PathBuf>::new());
             assert_eq!(
                 fixture.leftovers(),
                 Vec::<String>::new(),
@@ -552,8 +688,8 @@ mod tests {
         for (kind, platform) in EVERY_INSTALL {
             let fixture = fixture(kind, platform);
             let plan = &fixture.plan;
-            plan.stage(&OsFs, 0).unwrap();
-            let swapped = plan.swap(&OsFs).unwrap();
+            let staged = plan.stage(&OsFs, 0).unwrap();
+            let swapped = plan.swap(&OsFs, &staged).unwrap();
             plan.reverse(&OsFs, &swapped).unwrap();
             let old = vec!["old".to_owned(); fixture.read(kind, platform).len()];
             assert_eq!(
@@ -565,6 +701,10 @@ mod tests {
                 fixture.leftovers(),
                 Vec::<String>::new(),
                 "{kind:?} on {platform:?}"
+            );
+            assert!(
+                !plan.unstage(&OsFs, &staged),
+                "the swap consumed the staged update"
             );
         }
     }
@@ -597,15 +737,20 @@ mod tests {
     #[test]
     fn a_second_file_that_fails_to_swap_puts_the_first_back_at_once() {
         let fixture = fixture(InstallKind::Desktop, Platform::Linux);
-        let fs = FaultyFs::new().failing(
+        let disk = FaultyFs::new().failing(
             Fault::on(Op::Rename, || {
                 io::Error::from(io::ErrorKind::PermissionDenied)
             })
             .to("shaman-desktop"),
         );
-        fixture.plan.stage(&OsFs, 0).unwrap();
-        let failure = fixture.plan.swap(&fs).unwrap_err();
-        assert!(failure.0.contains("shaman-desktop"), "{failure}");
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        let refused = fixture.plan.swap(&disk, &staged).unwrap_err();
+        assert!(
+            refused.failure.0.contains("shaman-desktop"),
+            "{}",
+            refused.failure
+        );
+        assert!(refused.install_restored);
         assert_eq!(
             fixture.read(InstallKind::Desktop, Platform::Linux),
             ["old", "old"]
@@ -614,27 +759,53 @@ mod tests {
             fixture.plan.items.iter().all(|item| !item.backup.exists()),
             "no backup is left once put back"
         );
+        assert!(
+            !fixture.plan.unstage(&OsFs, &staged),
+            "the first file's replacement was consumed, so the staged update stands whole no longer"
+        );
+    }
+
+    #[test]
+    fn a_swap_that_cannot_be_put_back_says_so() {
+        let fixture = fixture(InstallKind::Bare, Platform::Windows);
+        let disk = FaultyFs::new().failing(
+            Fault::on(Op::Rename, || {
+                io::Error::from(io::ErrorKind::PermissionDenied)
+            })
+            .to("shaman.exe")
+            .times(2),
+        );
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        let refused = fixture.plan.swap(&disk, &staged).unwrap_err();
+        assert!(!refused.install_restored, "{}", refused.failure);
+        assert!(
+            fixture.plan.items[0].backup.exists(),
+            "what was installed is still set aside, never removed"
+        );
     }
 
     #[test]
     fn a_staged_update_on_another_disk_is_copied_beside_the_install_and_left_staged_when_taken_back()
      {
         let fixture = fixture(InstallKind::Desktop, Platform::MacOs);
-        let fs = FaultyFs::new().failing(
+        let disk = FaultyFs::new().failing(
             Fault::on(Op::Rename, || {
                 io::Error::from(io::ErrorKind::CrossesDevices)
             })
             .to(".new."),
         );
-        let staged = fixture.plan.stage(&fs, 0).unwrap();
+        let staged = fixture.plan.stage(&disk, 0).unwrap();
         let item = &fixture.plan.items[0];
-        assert!(fs.log().contains(&"CopyTree .Shaman.app.new.t1".to_owned()));
+        assert!(
+            disk.log()
+                .contains(&"CopyTree .Shaman.app.new.t1".to_owned())
+        );
         assert!(item.staged.join("Contents/Helpers/shaman").is_file());
         assert!(
             item.source.exists(),
             "a copy leaves the staged update where it was"
         );
-        fixture.plan.unstage(&fs, &staged);
+        assert!(fixture.plan.unstage(&disk, &staged));
         assert!(!item.staged.exists());
         assert!(item.source.join("Contents/Helpers/shaman").is_file());
     }
@@ -645,16 +816,34 @@ mod tests {
         let staged = fixture.plan.stage(&OsFs, 0).unwrap();
         let item = &fixture.plan.items[0];
         assert!(!item.source.exists());
-        fixture.plan.unstage(&OsFs, &staged);
+        assert!(fixture.plan.unstage(&OsFs, &staged));
         assert_eq!(std::fs::read_to_string(&item.source).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_replacement_that_cannot_be_moved_back_leaves_no_staged_update_standing() {
+        let fixture = fixture(InstallKind::Bare, Platform::Linux);
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        let disk = FaultyFs::new().failing(
+            Fault::on(Op::Rename, || {
+                io::Error::from(io::ErrorKind::PermissionDenied)
+            })
+            .to("shaman-v0.2.0"),
+        );
+        assert!(!fixture.plan.unstage(&disk, &staged));
     }
 
     #[test]
     fn a_full_disk_is_found_before_anything_is_staged() {
         let fixture = fixture(InstallKind::Bare, Platform::Linux);
-        let fs = FaultyFs::new().with_space(10);
-        let failure = fixture.plan.stage(&fs, 50_000_000).unwrap_err();
-        assert!(failure.0.contains("needs 50 MB free"), "{failure}");
+        let disk = FaultyFs::new().with_space(10);
+        let refused = fixture.plan.stage(&disk, 50_000_000).unwrap_err();
+        assert!(
+            refused.failure.0.contains("needs 50 MB free"),
+            "{}",
+            refused.failure
+        );
+        assert!(refused.payload_intact);
         assert!(fixture.plan.items[0].source.exists());
         assert!(!fixture.plan.items[0].staged.exists());
     }
@@ -662,7 +851,7 @@ mod tests {
     #[test]
     fn a_disk_that_fills_while_staging_takes_back_what_was_staged() {
         let fixture = fixture(InstallKind::Desktop, Platform::Linux);
-        let fs = FaultyFs::new()
+        let disk = FaultyFs::new()
             .failing(
                 Fault::on(Op::Rename, || {
                     io::Error::from(io::ErrorKind::CrossesDevices)
@@ -673,45 +862,92 @@ mod tests {
                 Fault::on(Op::CopyTree, || io::Error::from(io::ErrorKind::StorageFull))
                     .to("shaman-desktop"),
             );
-        let failure = fixture.plan.stage(&fs, 0).unwrap_err();
-        assert!(failure.0.contains("could not stage"), "{failure}");
+        let refused = fixture.plan.stage(&disk, 0).unwrap_err();
+        assert!(
+            refused.failure.0.contains("could not stage"),
+            "{}",
+            refused.failure
+        );
+        assert!(refused.payload_intact);
         assert_eq!(fixture.leftovers(), Vec::<String>::new());
         assert!(fixture.plan.items.iter().all(|item| item.source.exists()));
     }
 
     #[test]
-    fn app_management_refusing_the_desktop_app_is_told_how_to_update_instead() {
+    fn a_staged_update_missing_a_part_it_must_carry_is_refused_before_anything_is_touched() {
+        let fixture = fixture(InstallKind::Desktop, Platform::Linux);
+        std::fs::remove_file(&fixture.plan.items[1].source).unwrap();
+        let refused = fixture.plan.stage(&OsFs, 0).unwrap_err();
+        assert!(refused.failure.0.contains("missing"), "{}", refused.failure);
+        assert!(!refused.payload_intact);
+        assert!(!fixture.plan.items[0].staged.exists());
+        assert_eq!(
+            fixture.read(InstallKind::Desktop, Platform::Linux),
+            ["old", "old"]
+        );
+    }
+
+    #[test]
+    fn app_management_guarding_the_bundle_itself_is_found_before_the_server_stops() {
         let fixture = fixture(InstallKind::Desktop, Platform::MacOs);
-        let fs = FaultyFs::new().failing(Fault::on(Op::ProbeWrite, || {
-            io::Error::from_raw_os_error(EPERM)
-        }));
-        let failure = fixture.plan.stage(&fs, 0).unwrap_err();
-        assert_eq!(failure.0, crate::updater::install::APP_MANAGEMENT_BLOCKED);
+        let disk = FaultyFs::new().failing(
+            Fault::on(Op::ProbeWrite, || io::Error::from_raw_os_error(EPERM)).to("Contents"),
+        );
+        let refused = fixture.plan.stage(&disk, 0).unwrap_err();
+        assert_eq!(
+            refused.failure.0,
+            crate::updater::install::APP_MANAGEMENT_BLOCKED
+        );
+        assert!(refused.payload_intact);
         let bare = fixture_failure(InstallKind::Bare, Platform::MacOs);
         assert_ne!(bare, crate::updater::install::APP_MANAGEMENT_BLOCKED);
     }
 
     fn fixture_failure(kind: InstallKind, platform: Platform) -> String {
         let fixture = fixture(kind, platform);
-        let fs = FaultyFs::new().failing(Fault::on(Op::ProbeWrite, || {
+        let disk = FaultyFs::new().failing(Fault::on(Op::ProbeWrite, || {
             io::Error::from_raw_os_error(EPERM)
         }));
-        fixture.plan.stage(&fs, 0).unwrap_err().0
+        fixture.plan.stage(&disk, 0).unwrap_err().failure.0
+    }
+
+    #[test]
+    fn app_management_refusing_the_exchange_leaves_the_staged_update_to_be_applied_again() {
+        let fixture = fixture(InstallKind::Desktop, Platform::MacOs);
+        let disk = FaultyFs::new()
+            .failing(Fault::on(Op::Exchange, || io::Error::from_raw_os_error(EPERM)).always());
+        let staged = fixture.plan.stage(&disk, 0).unwrap();
+        let refused = fixture.plan.swap(&disk, &staged).unwrap_err();
+        assert_eq!(
+            refused.failure.0,
+            crate::updater::install::APP_MANAGEMENT_BLOCKED
+        );
+        assert!(refused.install_restored);
+        assert!(
+            fixture.plan.unstage(&disk, &staged),
+            "so the user may grant access and retry"
+        );
+        assert!(
+            fixture.plan.items[0]
+                .source
+                .join("Contents/Helpers/shaman")
+                .is_file()
+        );
     }
 
     #[test]
     fn a_volume_that_cannot_exchange_swaps_the_bundle_in_two_renames() {
         let fixture = fixture(InstallKind::Desktop, Platform::MacOs);
-        let fs = FaultyFs::new().failing(
+        let disk = FaultyFs::new().failing(
             Fault::on(Op::Exchange, || io::Error::from(io::ErrorKind::Unsupported)).always(),
         );
-        fixture.plan.stage(&fs, 0).unwrap();
-        let swapped = fixture.plan.swap(&fs).unwrap();
+        let staged = fixture.plan.stage(&disk, 0).unwrap();
+        let swapped = fixture.plan.swap(&disk, &staged).unwrap();
         assert_eq!(
             fixture.read(InstallKind::Desktop, Platform::MacOs),
             ["new", "new"]
         );
-        fixture.plan.reverse(&fs, &swapped).unwrap();
+        fixture.plan.reverse(&disk, &swapped).unwrap();
         assert_eq!(
             fixture.read(InstallKind::Desktop, Platform::MacOs),
             ["old", "old"]
@@ -722,7 +958,7 @@ mod tests {
     #[test]
     fn a_windows_executable_held_by_a_scan_is_renamed_once_it_is_let_go() {
         let fixture = fixture(InstallKind::Desktop, Platform::Windows);
-        let fs = FaultyFs::new()
+        let disk = FaultyFs::new()
             .failing(
                 Fault::on(Op::Rename, || io::Error::from_raw_os_error(32))
                     .to("shaman-desktop.exe")
@@ -733,34 +969,34 @@ mod tests {
                     .to(".shaman.old.")
                     .times(2),
             );
-        fixture.plan.stage(&OsFs, 0).unwrap();
-        fixture.plan.swap(&fs).unwrap();
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        fixture.plan.swap(&disk, &staged).unwrap();
         assert_eq!(
             fixture.read(InstallKind::Desktop, Platform::Windows),
             ["new", "new", "new"]
         );
-        assert_eq!(fs.pauses.lock().unwrap().len(), 5);
+        assert_eq!(disk.pauses.lock().unwrap().len(), 5);
     }
 
     #[test]
     fn a_windows_backup_still_held_is_left_for_a_later_start() {
         let fixture = fixture(InstallKind::Bare, Platform::Windows);
-        let fs = FaultyFs::new()
+        let disk = FaultyFs::new()
             .failing(Fault::on(Op::Remove, || io::Error::from_raw_os_error(5)).to(".shaman.old."));
-        fixture.plan.stage(&OsFs, 0).unwrap();
-        fixture.plan.swap(&OsFs).unwrap();
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        let swapped = fixture.plan.swap(&OsFs, &staged).unwrap();
         assert_eq!(
-            fixture.plan.commit(&fs),
+            fixture.plan.commit(&disk, &swapped),
             [fixture.plan.items[0].backup.clone()]
         );
     }
 
     #[test]
-    fn a_file_the_update_does_not_carry_is_left_as_installed() {
+    fn the_icon_alone_may_be_left_out_and_is_left_as_installed() {
         let fixture = fixture(InstallKind::Desktop, Platform::Windows);
         std::fs::remove_file(&fixture.plan.items[2].source).unwrap();
-        fixture.plan.stage(&OsFs, 0).unwrap();
-        let swapped = fixture.plan.swap(&OsFs).unwrap();
+        let staged = fixture.plan.stage(&OsFs, 0).unwrap();
+        let swapped = fixture.plan.swap(&OsFs, &staged).unwrap();
         assert_eq!(
             fixture.read(InstallKind::Desktop, Platform::Windows),
             ["new", "new", "old"]

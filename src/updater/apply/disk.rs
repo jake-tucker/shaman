@@ -1,6 +1,8 @@
-//! What an apply does to the disk, through one narrow seam (ADR-0100): every rename, link, copy, removal and probe an
-//! apply makes is asked of an [`ApplyFs`], so a test stands in a disk that fails as Windows Defender, a second disk, a
-//! full disk or macOS's App Management make real ones fail, on every platform.
+//! What an apply does to the install and the Session database, through one narrow seam (ADR-0100): every rename,
+//! link, copy, removal and probe an apply makes of them is asked of an [`ApplyFs`], so a test stands in a disk that
+//! fails as Windows Defender, a second disk, a full disk or macOS's App Management make real ones fail, on every
+//! platform. What an apply writes for itself — its journal and log, a link it repairs on macOS — goes to the disk
+//! directly.
 
 use std::{
     io,
@@ -25,6 +27,9 @@ pub(crate) trait ApplyFs: Send + Sync {
     fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64>;
     /// Removes the file, link or folder at `path`, all of it; nothing standing there is no failure.
     fn remove(&self, path: &Path) -> io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// Removes the folder at `path` where it is empty, and leaves it where it is not.
+    fn remove_empty_dir(&self, path: &Path);
     /// How many bytes this user may still write on the disk holding `directory`.
     fn available_space(&self, directory: &Path) -> io::Result<u64>;
     /// Makes and removes a file in `directory`, failing as writing there would.
@@ -68,6 +73,14 @@ impl ApplyFs for OsFs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             removed => removed,
         }
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn remove_empty_dir(&self, path: &Path) {
+        let _ = std::fs::remove_dir(path);
     }
 
     fn available_space(&self, directory: &Path) -> io::Result<u64> {
@@ -171,9 +184,11 @@ pub(crate) fn sibling(path: &Path, role: &str, id: &str) -> PathBuf {
     path.with_file_name(format!(".{name}.{role}.{id}"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, shaman_updater_test_override))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod faults {
-    //! A disk that fails as a test asks it to.
+    //! A disk that fails as a test asks it to: in unit tests, and in the apply helper of a build carrying the updater's
+    //! test override, whose real-binary tests name the faults it is to meet.
 
     use std::{
         collections::VecDeque,
@@ -191,6 +206,7 @@ pub(crate) mod faults {
         CopyTree,
         CopyFile,
         Remove,
+        CreateDir,
         ProbeWrite,
     }
 
@@ -255,8 +271,43 @@ pub(crate) mod faults {
             self
         }
 
+        #[cfg(test)]
         pub(crate) fn log(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
+        }
+
+        /// The disk the test override's `apply_faults` name, each failing every time: `snapshot_copy`, the Session
+        /// database's copy failing as a full disk does; `swap_refused`, every rename into the install refused as
+        /// macOS's App Management refuses one.
+        #[cfg(shaman_updater_test_override)]
+        pub(crate) fn named(names: &[String]) -> Self {
+            let mut fs = Self::new();
+            for name in names {
+                fs = match name.as_str() {
+                    "snapshot_copy" => fs.failing(
+                        Fault::on(Op::CopyFile, || io::Error::from(io::ErrorKind::StorageFull))
+                            .to("backup")
+                            .always(),
+                    ),
+                    "swap_refused" => fs
+                        .failing(
+                            Fault::on(Op::Exchange, || io::Error::from_raw_os_error(1)).always(),
+                        )
+                        .failing(
+                            Fault::on(Op::HardLink, || io::Error::from_raw_os_error(1)).always(),
+                        )
+                        .failing(
+                            Fault::on(Op::Rename, || io::Error::from_raw_os_error(1))
+                                .to(".old.")
+                                .always(),
+                        ),
+                    other => {
+                        tracing::warn!("the test override names no apply fault {other:?}");
+                        fs
+                    }
+                };
+            }
+            fs
         }
 
         fn check(&self, op: Op, to: &Path) -> io::Result<()> {
@@ -315,6 +366,15 @@ pub(crate) mod faults {
         fn remove(&self, path: &Path) -> io::Result<()> {
             self.check(Op::Remove, path)?;
             OsFs.remove(path)
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            self.check(Op::CreateDir, path)?;
+            OsFs.create_dir_all(path)
+        }
+
+        fn remove_empty_dir(&self, path: &Path) {
+            OsFs.remove_empty_dir(path);
         }
 
         fn available_space(&self, directory: &Path) -> io::Result<u64> {

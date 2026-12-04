@@ -1347,8 +1347,11 @@ async fn a_helper_that_failed_before_stopping_the_server_says_why_and_is_handed_
     std::fs::write(
         handoff_path.parent().unwrap().join("apply-failure.json"),
         serde_json::to_vec(&json!({
+            "apply_id": handoff["apply_id"],
+            "from_version": RUNNING,
             "target_version": "0.2.0",
             "message": "the update needs 300 MB free beside the install",
+            "payload_lost": false,
         }))
         .unwrap(),
     )
@@ -1385,8 +1388,11 @@ async fn a_server_started_again_after_an_apply_that_replaced_nothing_says_why_it
     std::fs::write(
         updates.join("apply-failure.json"),
         serde_json::to_vec(&json!({
+            "apply_id": "6f1c1b2e-6a87-4d55-9a3e-2f61b8c0a001",
+            "from_version": RUNNING,
             "target_version": "0.2.0",
             "message": "could not copy the session database: disk full",
+            "payload_lost": false,
         }))
         .unwrap(),
     )
@@ -1411,6 +1417,67 @@ async fn a_server_started_again_after_an_apply_that_replaced_nothing_says_why_it
     assert!(*user_initiated);
     assert_eq!(message, "could not copy the session database: disk full");
     assert!(!updates.join("apply-failure.json").exists());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_failure_left_by_an_apply_over_another_version_is_stale_and_let_go() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    let dirs = Dirs::new();
+    let config = dirs.config("updates-stale-failure");
+    let updates = config.data_dir().join("updates");
+    std::fs::create_dir_all(&updates).unwrap();
+    std::fs::write(
+        updates.join("apply-failure.json"),
+        serde_json::to_vec(&json!({
+            "apply_id": "6f1c1b2e-6a87-4d55-9a3e-2f61b8c0a002",
+            "from_version": "0.0.9",
+            "target_version": "0.1.0",
+            "message": "an old failure",
+            "payload_lost": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let running = spawn_in(
+        &dirs,
+        "updates-stale-failure",
+        access(&releases, &[&key], dirs.install.path()),
+    )
+    .await;
+    let snapshot: UpdateSnapshot = running.get("/v1/update").await;
+    assert!(
+        !matches!(snapshot.state, UpdateState::Failed { .. }),
+        "{snapshot:?}"
+    );
+    assert!(!updates.join("apply-failure.json").exists());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn the_handoff_holding_the_servers_environment_is_removed_once_the_apply_is_given_up() {
+    let releases = ReleaseServer::start().await;
+    let key = signing_key();
+    releases.publish(&ReleaseShape::new("0.2.0").signed_by(&[&key]));
+    let dirs = Dirs::new();
+    let helper = PosedHelper::default();
+    let mut posed =
+        access(&releases, &[&key], dirs.install.path()).with_launcher(helper.launcher());
+    posed.timings.apply_watchdog = Duration::from_millis(20);
+    let running = spawn_in(&dirs, "updates-handoff-removed", posed).await;
+    running.check().await;
+    running.until("a staged update", is_ready).await;
+    let applied: ApplyUpdateResponse = running
+        .post("/v1/update/apply", json!({ "caller_spawn": true }))
+        .await;
+    let handoff = applied.handoff_path.unwrap();
+    running
+        .until("the apply given up", |snapshot| {
+            matches!(snapshot.state, UpdateState::Failed { .. })
+        })
+        .await;
+    assert!(!handoff.exists(), "no helper is left to read it");
     running.stop().await;
 }
 

@@ -30,20 +30,8 @@ pub(crate) struct DesktopApp {
 impl DesktopApp {
     /// The desktop app of the install of `kind` at `install_path` on `platform`; none for a bare `shaman`.
     pub(crate) fn of(kind: InstallKind, install_path: &Path, platform: Platform) -> Option<Self> {
-        match (kind, platform) {
-            (InstallKind::Bare, _) => None,
-            (InstallKind::Desktop, Platform::MacOs) => Some(Self {
-                exe: install_path.join("Contents/MacOS/shaman-desktop"),
-                launch: install_path.to_path_buf(),
-            }),
-            (InstallKind::Desktop, _) => {
-                let exe = install_path.join(platform.exe("shaman-desktop"));
-                Some(Self {
-                    launch: exe.clone(),
-                    exe,
-                })
-            }
-        }
+        crate::updater::install::installed_desktop(kind, install_path, platform)
+            .map(|(exe, launch)| Self { exe, launch })
     }
 
     /// The processes running this app now.
@@ -53,11 +41,13 @@ impl DesktopApp {
     }
 }
 
-/// How long the desktop app is given to close of itself once the new Server is ready, and then once asked to.
+/// How long the desktop app is given to close of itself once the new Server is ready, and then once asked to; and on
+/// macOS, how long asking it to quit as its user would may take.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DesktopWaits {
     pub(crate) self_exit: Duration,
     pub(crate) after_asking: Duration,
+    pub(crate) quit_script: Duration,
 }
 
 /// What came of closing the desktop app and opening it again.
@@ -92,14 +82,16 @@ pub(crate) fn close_and_reopen(
     let mut still_open = wait_for_exit(pids, waits.self_exit);
     if !still_open.is_empty() {
         tracing::info!("asking the desktop app to close: {still_open:?}");
+        // On macOS the app is asked to quit as its user quitting it would; only an app Launch Services does not know
+        // as running is sent the signal instead.
         #[cfg(target_os = "macos")]
-        ask_macos_app_to_quit(&app.launch);
-        #[cfg(target_os = "macos")]
-        {
-            still_open = wait_for_exit(&still_open, waits.after_asking / 2);
-        }
-        for pid in &still_open {
-            os::ask_to_close(*pid);
+        let asked = ask_macos_app_to_quit(&app.launch, waits.quit_script);
+        #[cfg(not(target_os = "macos"))]
+        let asked = false;
+        if !asked {
+            for pid in &still_open {
+                os::ask_to_close(*pid);
+            }
         }
         still_open = wait_for_exit(&still_open, waits.after_asking);
     }
@@ -142,42 +134,56 @@ fn wait_for_exit(pids: &[u32], within: Duration) -> Vec<u32> {
     }
 }
 
-/// Asks the macOS app at `bundle` to quit as its user quitting it would, where it runs, by the bundle's own path, so no
-/// other copy of the app is asked.
+/// Asks the macOS app at `bundle` to quit as its user quitting it would, where Launch Services knows it as running, by
+/// the bundle's own path, so no other copy of the app is asked; answers whether it was asked. The script is given
+/// `within` to answer.
 #[cfg(target_os = "macos")]
-fn ask_macos_app_to_quit(bundle: &Path) {
+fn ask_macos_app_to_quit(bundle: &Path, within: Duration) -> bool {
+    use std::io::Read;
     let path = bundle
         .to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let script = format!(
-        "set target to POSIX file \"{path}\" as alias\nif application (target as text) is running then \
-         tell application (target as text) to quit"
-    );
-    let asked = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
+    let mut command = std::process::Command::new("/usr/bin/osascript");
+    for line in [
+        format!("set target to POSIX file \"{path}\" as alias"),
+        "if application (target as text) is running then".to_owned(),
+        "tell application (target as text) to quit".to_owned(),
+        "return \"asked\"".to_owned(),
+        "end if".to_owned(),
+        "return \"not running\"".to_owned(),
+    ] {
+        command.arg("-e").arg(line);
+    }
+    let mut child = match command
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .spawn();
-    match asked {
-        Ok(mut child) => {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                }
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::info!("could not ask the desktop app to quit: {error}");
+            return false;
+        }
+    };
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
-        Err(error) => tracing::info!("could not ask the desktop app to quit: {error}"),
     }
+    let mut said = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut said);
+    }
+    said.trim() == "asked"
 }
 
 /// The value of a Desktop Entry `Exec=` key that runs `exe`: quoted and escaped as the specification asks where it
@@ -428,6 +434,7 @@ mod tests {
         let waits = DesktopWaits {
             self_exit: Duration::from_millis(10),
             after_asking: Duration::from_millis(10),
+            quit_script: Duration::from_millis(10),
         };
         // Nothing runs to close, and what is opened is absent, so opening fails, or finds no session to open in.
         let reopened = close_and_reopen(&missing, &[], waits, &HashMap::new(), &[]);

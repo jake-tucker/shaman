@@ -191,6 +191,12 @@ fn log_file_name(role: Role, at: time::OffsetDateTime, pid: u32) -> String {
 
 /// Whether the process `pid` has begun its Log as `role` in the Channel's `state_dir`: a Server does so just before
 /// it enters the Channel's election.
+///
+/// An update's helper, of the build being replaced, asks this of the Server of the build replacing it, so it holds the
+/// election just until that Server is about to enter it (ADR-0100). That makes the Log's name, `[time]-server-[pid].log`
+/// in the state directory's `log`, something one release relies on of the next: renaming it costs the next update
+/// that hand-off, which falls back on letting the election go once `election_handoff` is half spent. The tests below
+/// hold the name.
 pub(crate) fn has_begun_log(state_dir: &Path, role: Role, pid: u32) -> bool {
     let suffix = format!("-{}-{pid}.log", role.as_str());
     fs::read_dir(state_dir.join(LOG_DIR))
@@ -230,6 +236,24 @@ fn prune_stale_log_files(log_dir: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_that_has_begun_its_log_is_seen_to_have_by_its_pid_alone() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(!has_begun_log(state.path(), Role::Server, 41));
+        std::fs::create_dir_all(state.path().join(LOG_DIR)).unwrap();
+        std::fs::write(
+            state
+                .path()
+                .join(LOG_DIR)
+                .join("20260822T095959-server-41.log"),
+            b"",
+        )
+        .unwrap();
+        assert!(has_begun_log(state.path(), Role::Server, 41));
+        assert!(!has_begun_log(state.path(), Role::Server, 4));
+        assert!(!has_begun_log(state.path(), Role::Client, 41));
+    }
 
     #[test]
     fn log_file_names_sort_chronologically_and_carry_role_and_pid() {

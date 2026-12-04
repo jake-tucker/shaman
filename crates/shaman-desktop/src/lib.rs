@@ -252,10 +252,7 @@ fn start_config(
     let carried = carried::carried_shaman(&executable, platform::Platform::current());
     let client = ManagedClientConfig::for_this_user(channel.clone())?;
     // What an update set aside beside the app and could not remove while it ran (ADR-0100).
-    #[cfg(windows)]
-    if let Some(directory) = executable.parent() {
-        shaman_managed_client::update_leftovers::sweep_set_aside(directory, client.data_dir());
-    }
+    shaman_managed_client::update_leftovers::sweep_beside_current_executable(client.data_dir());
     let config = StartConfig::new(client, carried);
     #[cfg(unix)]
     let config = config.with_shell_env(shell_env::ShellEnvConfig::system());

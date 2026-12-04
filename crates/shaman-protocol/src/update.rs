@@ -302,6 +302,12 @@ pub const APPLY_LOCK_FILE: &str = "apply.lock";
 /// How far an apply helper has come, which a Client showing the apply reads,
 /// and which tells a Server starting after a helper that never finished what
 /// it left behind (ADR-0100).
+///
+/// The helper writing it runs the build being replaced, and the Clients and
+/// Server reading it may already run the new one — the loopback wire is held
+/// to no compatibility, but this file is read across that very update. So
+/// every field added since is defaulted, and a phase this build does not know
+/// reads as [`ApplyPhase::Unknown`], rather than the journal reading as none.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApplyJournal {
     pub from_version: String,
@@ -309,19 +315,34 @@ pub struct ApplyJournal {
     pub phase: ApplyPhase,
     pub install_kind: InstallKind,
     pub started_at: SessionTimestamp,
-    /// What the helper set aside or put beside the install: the installed
-    /// files or bundle it moved aside, and the replacements it staged there.
+    /// Each file or bundle the update replaces, with where its replacement
+    /// waits beside it and where the installed one is set aside.
     #[serde(default)]
-    pub backup_paths: Vec<PathBuf>,
+    pub replacements: Vec<JournalReplacement>,
     /// The copy of the Session database taken before anything was replaced.
     #[serde(default)]
     pub db_backup_path: Option<PathBuf>,
+}
+
+/// One file or bundle an apply replaces, as its journal names it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JournalReplacement {
+    /// What is installed, and replaced.
+    pub installed: PathBuf,
+    /// Where its replacement waits beside it before the swap.
+    pub staged: PathBuf,
+    /// Where what was installed is set aside by the swap, until the update is
+    /// committed or rolled back.
+    pub set_aside: PathBuf,
 }
 
 /// A phase of applying an update, in the order an apply goes through them.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyPhase {
+    /// The update is being staged beside the install, with the running
+    /// Server untouched.
+    Preparing,
     /// The running Server is being stopped.
     Stopping,
     /// The Session database is being copied aside.
@@ -335,7 +356,7 @@ pub enum ApplyPhase {
     Relaunching,
     /// The new Server failed, and the old version is being put back.
     RollingBack,
-    /// A phase this build does not know, from a newer helper.
+    /// A phase this build does not know, from a helper of another build.
     #[serde(other)]
     Unknown,
 }

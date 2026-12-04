@@ -296,14 +296,7 @@ impl UpdateService {
     ) -> Self {
         let current_version = access.running_version();
         // What an update set aside beside this install and could not remove while it ran.
-        #[cfg(windows)]
-        if let Some(directory) = crate::updater::helper_exe()
-            .ok()
-            .as_deref()
-            .and_then(std::path::Path::parent)
-        {
-            shaman_managed_client::update_leftovers::sweep_set_aside(directory, &context.data_dir);
-        }
+        shaman_managed_client::update_leftovers::sweep_beside_current_executable(&context.data_dir);
         let updater = Updater::new(access, &context.data_dir, context.release_channel())
             .inspect_err(|error| {
                 tracing::error!(
@@ -1010,7 +1003,9 @@ impl UpdateService {
             Err(error) => return Err(refuse(format!("Shaman could not name itself: {error}"))),
         };
         let context = &self.inner.context;
+        let apply_id = Uuid::new_v4();
         let handoff = ApplyHandoff {
+            apply_id,
             from_version: updater.running_version(),
             target_version: staged.version,
             install_kind: self.inner.install.kind,
@@ -1061,6 +1056,7 @@ impl UpdateService {
                 async move { tokio::time::sleep(within).await }.boxed(),
                 "the update did not begin: the helper never stopped the server",
                 staged,
+                (apply_id, path.clone()),
             );
             return Ok(ApplyUpdateResponse {
                 target_version,
@@ -1078,6 +1074,7 @@ impl UpdateService {
                     exited,
                     "the update did not complete: its helper exited without stopping the server",
                     staged,
+                    (apply_id, path.clone()),
                 );
                 Ok(ApplyUpdateResponse {
                     target_version,
@@ -1093,13 +1090,16 @@ impl UpdateService {
         }
     }
 
-    /// Fails the apply, saying `message`, once `given_up` resolves while this Server still runs; the staged update
-    /// stands to be applied again.
+    /// Fails the apply, saying `message` — or why its helper said it failed, where it left that — once `given_up`
+    /// resolves while this Server still runs; the staged update stands to be applied again, unless the helper consumed
+    /// it. The handoff of `apply`, which holds this Server's whole environment, is removed then whatever became of
+    /// its helper.
     fn watch_apply(
         &self,
         given_up: impl Future<Output = ()> + Send + 'static,
         message: &'static str,
         staged: StagedRelease,
+        (apply_id, handoff): (Uuid, PathBuf),
     ) {
         let service = self.clone();
         let mut shutdown = self.inner.shutdown.clone();
@@ -1107,8 +1107,8 @@ impl UpdateService {
             tokio::select! {
                 () = wait_for_shutdown(&mut shutdown) => {}
                 () = given_up => {
+                    let _ = tokio::fs::remove_file(&handoff).await;
                     if service.inner.applying.load(Ordering::SeqCst) {
-                        // The helper says why where it failed before it stopped this Server.
                         let left = service
                             .updater()
                             .and_then(Updater::store)
@@ -1121,11 +1121,15 @@ impl UpdateService {
                             .ok()
                             .flatten(),
                             None => None,
-                        };
-                        let message = left
-                            .filter(|left| left.target_version == staged.version.to_string())
-                            .map_or_else(|| message.to_owned(), |left| left.message);
+                        }
+                        .filter(|left| left.apply_id == apply_id);
+                        let payload_lost = left.as_ref().is_some_and(|left| left.payload_lost);
+                        let message = left.map_or_else(|| message.to_owned(), |left| left.message);
                         service.fail_apply(message, &staged);
+                        if payload_lost {
+                            service.change(|standing| standing.stored.staged = None);
+                            service.persist().await;
+                        }
                         service.inner.applying.store(false, Ordering::SeqCst);
                     }
                 }
@@ -1188,12 +1192,28 @@ fn opening_state(updater: &Updater) -> (StoredState, Option<DiscoveredRelease>, 
             },
         );
     };
-    // A helper that never finished leaves its journal and what it set aside; this Server runs, so whatever it left is
-    // swept. One that failed before it stopped the Server it replaced leaves why, which is told once.
-    crate::updater::sweep_unfinished_apply(store.directory());
-    let failed_apply = crate::updater::take_apply_failure(store.directory());
+    // A helper that failed having replaced nothing leaves why, which is told once — where it tells of an apply over this
+    // very version, and to a newer one, and is otherwise stale.
+    let running = updater.running_version();
+    let failed_apply = crate::updater::take_apply_failure(store.directory()).filter(|failed| {
+        let current = failed.from_version == running.to_string()
+            && failed
+                .target_version
+                .parse::<Version>()
+                .is_ok_and(|target| target > running);
+        if !current {
+            tracing::info!("a stale apply failure is let go: {}", failed.message);
+        }
+        current
+    });
     let mut stored = store.load();
-    let mut changed = stored.clear_moot(updater.running_version(), None);
+    let mut changed = stored.clear_moot(running, None);
+    if failed_apply
+        .as_ref()
+        .is_some_and(|failed| failed.payload_lost)
+    {
+        changed |= stored.staged.take().is_some();
+    }
     let restored = stored
         .staged
         .clone()

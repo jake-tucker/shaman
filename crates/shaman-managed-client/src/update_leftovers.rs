@@ -11,6 +11,22 @@ use fs2::FileExt;
 
 use crate::protocol::update::{APPLY_JOURNAL_FILE, APPLY_LOCK_FILE};
 
+/// Sweeps what an update set aside beside this process's own executable — `shaman`'s or `shaman-desktop`'s, each of
+/// which does so as it starts — unless an update is being applied under the Channel's data directory `data_dir`. Only
+/// Windows leaves anything to sweep, so it does nothing elsewhere.
+pub fn sweep_beside_current_executable(data_dir: &Path) {
+    #[cfg(windows)]
+    if let Some(directory) = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        sweep_set_aside(directory, data_dir);
+    }
+    #[cfg(not(windows))]
+    let _ = data_dir;
+}
+
 /// Whether `name` is one an update sets aside beside an install on Windows.
 pub fn is_set_aside(name: &str) -> bool {
     (name.starts_with(".shaman") || name.starts_with(".app-icon-256")) && name.contains(".old.")

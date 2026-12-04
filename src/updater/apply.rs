@@ -20,12 +20,16 @@
 //! An apply asked for with no Server running — by `shaman update` standing alone — swaps the install and starts no
 //! Server, so a Manual stop stays one.
 //!
+//! Nothing set aside — an installed file or bundle, the database's copy — is let go unless what it stands for was put
+//! back, or the update committed. Where a rollback cannot finish, all of it is kept with the journal, which the next
+//! Server to start resolves before it opens its storage (`journal::recover`).
+//!
 //! It writes how it goes to `<state_dir>/update.log`, afresh for each apply, and where it is to
 //! `<data_dir>/updates/apply-journal.json` for Clients to show.
 
 mod database;
 mod desktop;
-mod fs;
+mod disk;
 mod journal;
 mod os;
 mod swap;
@@ -43,28 +47,39 @@ use shaman_managed_client::{
     LaunchedServer, ManagedClientConfig, ReplacementStop, ServerStatus, ask_replacement_stop,
     launch_server, server_status,
 };
+use uuid::Uuid;
 
 use self::{
     desktop::{DesktopApp, DesktopWaits},
-    fs::{ApplyFs, OsFs},
-    journal::{BACKUP_DIR, Journal},
-    swap::{ApplyFailure, SwapPlan},
+    disk::{ApplyFs, OsFs},
+    journal::{ApplyLock, BACKUP_DIR, Journal, Recovery},
+    swap::{ApplyFailure, Staged, SwapPlan, Swapped},
 };
-use super::{ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings};
+use super::{
+    ApplyHandoff, Platform, UpdateStore, UpdaterAccess, UpdaterTimings, install::installed_shaman,
+};
 use crate::protocol::update::{ApplyJournal, ApplyPhase, InstallKind, RollbackNotice};
 
 /// The log an apply writes, in the Channel's state directory.
 pub const UPDATE_LOG_FILE: &str = "update.log";
 
-/// The file, beneath `<data_dir>/updates/`, an apply that failed before it stopped the Server leaves for that Server
-/// — still running, or started again — to tell its Clients.
+/// The file, beneath `<data_dir>/updates/`, an apply that failed without replacing anything leaves for the Server —
+/// still running, or started again — to tell its Clients.
 pub(crate) const APPLY_FAILURE_FILE: &str = "apply-failure.json";
 
-/// Why an apply failed without rolling anything back.
+/// How long a helper waits for the apply lock that whoever looks whether a helper runs holds for a moment.
+const APPLY_LOCK_PATIENCE: Duration = Duration::from_secs(1);
+
+/// Why an apply failed without replacing anything, for the Server it was applied over.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ApplyFailureRecord {
+    /// The apply this tells of, as its handoff named it.
+    pub(crate) apply_id: Uuid,
+    pub(crate) from_version: String,
     pub(crate) target_version: String,
     pub(crate) message: String,
+    /// Whether the staged update was consumed, so it must be staged afresh before it is applied again.
+    pub(crate) payload_lost: bool,
 }
 
 /// How an apply came out.
@@ -72,19 +87,24 @@ pub(crate) struct ApplyFailureRecord {
 pub enum ApplyOutcome {
     /// The update is in place, and the new Server, where one was started, is ready.
     Committed,
-    /// The update failed before it replaced anything; the install is as it was.
+    /// The update failed with the install as it was.
     NotApplied(String),
     /// The new Server failed, and the install and the Session database were put back.
     RolledBack(String),
+    /// The update could not be committed nor wholly put back: every copy is kept, with the journal, for the next
+    /// Server to start to resolve.
+    Unresolved(String),
 }
 
 /// Runs the apply helper for the handoff at `handoff_path`, as `shaman __apply-update` does: logging to
-/// `<state_dir>/update.log` and exiting 0 only where the update was committed.
+/// `<state_dir>/update.log` and exiting 0 only where the update was committed. The handoff, which holds the whole
+/// environment of the Server that wrote it, is removed however the apply goes.
 pub async fn run_from_handoff(handoff_path: &Path) -> ExitCode {
-    let handoff: ApplyHandoff = match std::fs::read(handoff_path)
+    let read = std::fs::read(handoff_path)
         .map_err(|error| error.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
-    {
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()));
+    let _ = std::fs::remove_file(handoff_path);
+    let handoff: ApplyHandoff = match read {
         Ok(handoff) => handoff,
         Err(error) => {
             eprintln!(
@@ -95,15 +115,29 @@ pub async fn run_from_handoff(handoff_path: &Path) -> ExitCode {
         }
     };
     let _logging = start_log(&handoff);
-    let outcome = apply(&handoff, UpdaterAccess::for_this_build().timings).await;
-    let _ = std::fs::remove_file(handoff_path);
+    let timings = UpdaterAccess::for_this_build().timings;
+    let outcome = apply_on(&*helper_disk(), &handoff, timings).await;
     match outcome {
         ApplyOutcome::Committed => ExitCode::SUCCESS,
-        ApplyOutcome::NotApplied(reason) | ApplyOutcome::RolledBack(reason) => {
+        ApplyOutcome::NotApplied(reason)
+        | ApplyOutcome::RolledBack(reason)
+        | ApplyOutcome::Unresolved(reason) => {
             tracing::error!("the update was not applied: {reason}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The disk the helper applies on: the OS's, but where the test override names faults for it to meet.
+fn helper_disk() -> Box<dyn ApplyFs> {
+    #[cfg(shaman_updater_test_override)]
+    {
+        let faults = super::access::test_apply_faults();
+        if !faults.is_empty() {
+            return Box::new(disk::faults::FaultyFs::named(&faults));
+        }
+    }
+    Box::new(OsFs)
 }
 
 /// Writes this process's log to `<state_dir>/update.log`, private to its user and emptied first.
@@ -133,7 +167,11 @@ fn start_log(handoff: &ApplyHandoff) -> Option<tracing::subscriber::DefaultGuard
 fn channel_config(handoff: &ApplyHandoff) -> anyhow::Result<ManagedClientConfig> {
     let mut config = ManagedClientConfig::new(&handoff.state_base_dir, handoff.channel.as_str())?
         .with_data_dir(&handoff.data_base_dir)
-        .with_server_executable(installed_shaman(handoff, Platform::this()))
+        .with_server_executable(installed_shaman(
+            handoff.install_kind,
+            &handoff.install_path,
+            Platform::this(),
+        ))
         .with_cleared_server_environment();
     if let Some(config_dir) = &handoff.config_dir {
         config = config.with_config_dir(config_dir);
@@ -145,17 +183,6 @@ fn channel_config(handoff: &ApplyHandoff) -> anyhow::Result<ManagedClientConfig>
         config = config.with_server_env(OsString::from(key), OsString::from(value));
     }
     Ok(config)
-}
-
-/// The installed `shaman`, which a Server is launched from, before and after the swap alike.
-fn installed_shaman(handoff: &ApplyHandoff, platform: Platform) -> PathBuf {
-    match (handoff.install_kind, platform) {
-        (InstallKind::Bare, _) => handoff.install_path.clone(),
-        (InstallKind::Desktop, Platform::MacOs) => {
-            handoff.install_path.join("Contents/Helpers/shaman")
-        }
-        (InstallKind::Desktop, _) => handoff.install_path.join(platform.exe("shaman")),
-    }
 }
 
 /// How much room beside the install staging needs: the update itself, should it have to be copied there.
@@ -179,206 +206,590 @@ fn room_needed(payload: &Path) -> u64 {
 
 /// Applies the update `handoff` names, as the module describes, under `timings`.
 pub async fn apply(handoff: &ApplyHandoff, timings: UpdaterTimings) -> ApplyOutcome {
-    let fs = OsFs;
-    let platform = Platform::this();
-    let store = match UpdateStore::open(&handoff.data_dir) {
-        Ok(store) => store,
-        Err(error) => {
-            return ApplyOutcome::NotApplied(format!("could not open the update's store: {error}"));
-        }
-    };
-    let updates_dir = store.directory().to_path_buf();
-    let _held = match journal::take_apply_lock(&updates_dir) {
-        Ok(Some(held)) => held,
-        Ok(None) => return ApplyOutcome::NotApplied("another update is being applied".to_owned()),
-        Err(error) => {
-            return ApplyOutcome::NotApplied(format!("could not take the apply lock: {error}"));
-        }
-    };
-    let config = match channel_config(handoff) {
-        // A Server launched here may find the election still held, for as long as this helper waits on it to start;
-        // it is told to wait as long as the new version is given to be ready.
-        Ok(config) => config
-            .with_stop_timeout(timings.stop_timeout)
-            .with_election_handoff(timings.health_timeout),
-        Err(error) => {
-            return ApplyOutcome::NotApplied(format!("could not name the channel: {error:#}"));
-        }
-    };
-    let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
-    let plan = SwapPlan::for_install(
-        handoff.install_kind,
-        &handoff.install_path,
-        &handoff.payload_root,
-        &handoff.staged_shaman,
-        platform,
-        &id,
-    );
-    let app = DesktopApp::of(handoff.install_kind, &handoff.install_path, platform);
-    let desktop_pids = app.as_ref().map(DesktopApp::running).unwrap_or_default();
-    tracing::info!(
-        "applying Shaman {} over {} at {}; desktop app running as {desktop_pids:?}",
-        handoff.target_version,
-        handoff.from_version,
-        handoff.install_path.display()
-    );
+    apply_on(&OsFs, handoff, timings).await
+}
 
-    // 1. Before anything stops.
-    let staged = match plan.stage(&fs, room_needed(&handoff.payload_root)) {
-        Ok(staged) => staged,
-        Err(failure) => {
-            leave_failure(&updates_dir, handoff, &failure.0);
-            return ApplyOutcome::NotApplied(failure.0);
-        }
-    };
-    let mut journal = Journal::new(
-        &updates_dir,
-        ApplyJournal {
-            from_version: handoff.from_version.to_string(),
-            target_version: handoff.target_version.to_string(),
-            phase: ApplyPhase::Stopping,
-            install_kind: handoff.install_kind,
-            started_at: super::now(),
-            backup_paths: plan.sibling_paths(),
-            db_backup_path: None,
-        },
-    );
-    journal.enter(ApplyPhase::Stopping);
-
-    // 2. Stop the Server and hold the election.
-    let had_running_server = handoff.server_instance.is_some();
-    let election = match stop_and_hold(&config, handoff, timings).await {
-        Ok(election) => election,
-        Err(failure) => {
-            plan.unstage(&fs, &staged);
-            journal.remove();
-            leave_failure(&updates_dir, handoff, &failure.0);
-            return ApplyOutcome::NotApplied(failure.0);
-        }
-    };
-
-    // 3. Copy the Session database aside.
-    let backup_dir = updates_dir
-        .join(BACKUP_DIR)
-        .join(handoff.from_version.to_string());
-    let db_backup = if had_running_server {
-        journal.enter(ApplyPhase::Snapshotting);
-        match database::snapshot(&fs, &handoff.data_dir, &backup_dir) {
-            Ok(copy) => copy,
-            Err(failure) => {
-                plan.unstage(&fs, &staged);
-                drop_database_copy(&fs, &backup_dir);
-                journal.remove();
-                leave_failure(&updates_dir, handoff, &failure.0);
-                restart(&config, election, timings).await;
-                return ApplyOutcome::NotApplied(failure.0);
-            }
-        }
-    } else {
-        None
-    };
-    journal.entry.db_backup_path = db_backup.clone();
-
-    // 4. Swap the install.
-    journal.enter(ApplyPhase::Replacing);
-    let swapped = match plan.swap(&fs) {
-        Ok(swapped) => swapped,
-        Err(failure) => {
-            // What the swap put back consumed its replacements, so the update is staged no longer.
-            plan.unstage(&fs, &staged);
-            drop_database_copy(&fs, &backup_dir);
-            journal.remove();
-            forget_staged(&store, handoff);
-            leave_failure(&updates_dir, handoff, &failure.0);
-            if had_running_server {
-                restart(&config, election, timings).await;
-            }
-            return ApplyOutcome::NotApplied(failure.0);
-        }
-    };
-    after_swap(handoff, platform);
-
-    if !had_running_server {
-        drop(election);
-        commit(
-            &fs,
-            &plan,
-            &backup_dir,
-            &mut journal,
-            handoff,
-            app.as_ref(),
-            &desktop_pids,
-            timings,
-        );
-        return ApplyOutcome::Committed;
-    }
-
-    // 5. Start the new Server and wait on it.
-    journal.enter(ApplyPhase::Starting);
-    let expected =
-        shaman_managed_client::build_identity::for_executable(installed_shaman(handoff, platform))
-            .unwrap_or_default();
-    let started = launch_server(&config);
-    if let Ok(server) = &started {
-        await_election_entry(&config, server, timings).await;
-    }
-    drop(election);
-    let gate = match started {
-        Ok(mut server) => {
-            let ready = wait_until_ready(&config, &mut server, &expected, timings).await;
-            ready.map_err(|reason| (reason, Some(server)))
-        }
-        Err(error) => Err((
-            format!("the new version could not be started: {error:#}"),
-            None,
-        )),
-    };
-    match gate {
-        Ok(()) => {
-            tracing::info!(
-                "Shaman {} is ready; committing the update",
-                handoff.target_version
-            );
-            commit(
-                &fs,
-                &plan,
-                &backup_dir,
-                &mut journal,
-                handoff,
-                app.as_ref(),
-                &desktop_pids,
-                timings,
-            );
-            ApplyOutcome::Committed
-        }
-        Err((reason, server)) => {
-            tracing::error!(
-                "Shaman {} failed its health check: {reason}",
-                handoff.target_version
-            );
-            journal.enter(ApplyPhase::RollingBack);
-            roll_back(
-                &fs,
-                &plan,
-                swapped,
-                &config,
-                handoff,
-                server,
-                db_backup.as_deref(),
-                &store,
-                &reason,
-                timings,
-            )
-            .await;
-            drop_database_copy(&fs, &backup_dir);
-            journal.remove();
-            ApplyOutcome::RolledBack(reason)
-        }
+/// Applies the update `handoff` names on `disk`.
+pub(crate) async fn apply_on(
+    disk: &dyn ApplyFs,
+    handoff: &ApplyHandoff,
+    timings: UpdaterTimings,
+) -> ApplyOutcome {
+    match Apply::begin(disk, handoff, timings) {
+        Ok(apply) => apply.run().await,
+        Err(outcome) => outcome,
     }
 }
 
 /// The Channel's election, held by this helper.
 struct Election(#[allow(dead_code)] std::fs::File);
+
+/// What becomes of the Server once an apply gives up having replaced nothing.
+enum Restart {
+    /// It never stopped.
+    None,
+    /// It was asked to stop, and the election never came: one is launched to take it once it is let go.
+    Launch,
+    /// It stopped, and this helper holds the election: one is launched and handed it.
+    Holding(Election),
+}
+
+/// One apply under way: what it was handed and what it has come to.
+struct Apply<'a> {
+    disk: &'a dyn ApplyFs,
+    handoff: &'a ApplyHandoff,
+    timings: UpdaterTimings,
+    platform: Platform,
+    config: ManagedClientConfig,
+    store: UpdateStore,
+    updates_dir: PathBuf,
+    /// Where the Session database's copy is kept.
+    backup_dir: PathBuf,
+    plan: SwapPlan,
+    journal: Journal,
+    app: Option<DesktopApp>,
+    desktop_pids: Vec<u32>,
+    /// The build the new Server must say it is to pass `/health`.
+    expected_identity: String,
+    apply_lock: Option<ApplyLock>,
+}
+
+impl<'a> Apply<'a> {
+    /// Takes the apply lock and reads all an apply decides by before anything is touched; an outcome where it cannot.
+    fn begin(
+        disk: &'a dyn ApplyFs,
+        handoff: &'a ApplyHandoff,
+        timings: UpdaterTimings,
+    ) -> Result<Self, ApplyOutcome> {
+        let not_applied = |message: String| ApplyOutcome::NotApplied(message);
+        let platform = Platform::this();
+        let store = UpdateStore::open(&handoff.data_dir)
+            .map_err(|error| not_applied(format!("could not open the update's store: {error}")))?;
+        let updates_dir = store.directory().to_path_buf();
+        let apply_lock = match journal::take_apply_lock(&updates_dir, APPLY_LOCK_PATIENCE) {
+            Ok(Some(held)) => held,
+            Ok(None) => return Err(not_applied("another update is being applied".to_owned())),
+            Err(error) => {
+                return Err(not_applied(format!(
+                    "could not take the apply lock: {error}"
+                )));
+            }
+        };
+        let config = channel_config(handoff)
+            .map(|config| {
+                config
+                    .with_stop_timeout(timings.stop_timeout)
+                    .with_election_handoff(timings.election_handoff)
+            })
+            .map_err(|error| not_applied(format!("could not name the channel: {error:#}")))?;
+        // Read before anything stops: a new version that cannot be told apart is never started, rather than started
+        // and held to an identity it could never match.
+        let expected_identity = shaman_managed_client::build_identity::for_executable(
+            &handoff.staged_shaman,
+        )
+        .map_err(|error| {
+            let message = format!("could not identify the update's shaman: {error:#}");
+            leave_failure(&updates_dir, handoff, &message, false);
+            not_applied(message)
+        })?;
+        let id = Uuid::new_v4().simple().to_string()[..8].to_owned();
+        let plan = SwapPlan::for_install(
+            handoff.install_kind,
+            &handoff.install_path,
+            &handoff.payload_root,
+            &handoff.staged_shaman,
+            platform,
+            &id,
+        );
+        let app = DesktopApp::of(handoff.install_kind, &handoff.install_path, platform);
+        let desktop_pids = app.as_ref().map(DesktopApp::running).unwrap_or_default();
+        let journal = Journal::new(
+            &updates_dir,
+            ApplyJournal {
+                from_version: handoff.from_version.to_string(),
+                target_version: handoff.target_version.to_string(),
+                phase: ApplyPhase::Preparing,
+                install_kind: handoff.install_kind,
+                started_at: super::now(),
+                replacements: plan.replacements(),
+                db_backup_path: None,
+            },
+        );
+        Ok(Self {
+            disk,
+            handoff,
+            timings,
+            platform,
+            backup_dir: updates_dir
+                .join(BACKUP_DIR)
+                .join(handoff.from_version.to_string()),
+            updates_dir,
+            config,
+            store,
+            plan,
+            journal,
+            app,
+            desktop_pids,
+            expected_identity,
+            apply_lock: Some(apply_lock),
+        })
+    }
+
+    fn had_running_server(&self) -> bool {
+        self.handoff.server_instance.is_some()
+    }
+
+    async fn run(mut self) -> ApplyOutcome {
+        tracing::info!(
+            "applying Shaman {} over {} at {}; desktop app running as {:?}",
+            self.handoff.target_version,
+            self.handoff.from_version,
+            self.handoff.install_path.display(),
+            self.desktop_pids
+        );
+
+        // 1. Before anything stops. The journal comes first, so whatever is staged is swept should this end here.
+        self.journal.enter(ApplyPhase::Preparing);
+        let staged = match self
+            .plan
+            .stage(self.disk, room_needed(&self.handoff.payload_root))
+        {
+            Ok(staged) => staged,
+            Err(refused) => {
+                self.journal.remove();
+                return self.not_applied(&refused.failure, !refused.payload_intact);
+            }
+        };
+
+        // 2. Stop the Server and hold the election.
+        self.journal.enter(ApplyPhase::Stopping);
+        let election = match stop_and_hold(&self.config, self.handoff, self.timings).await {
+            Ok(election) => election,
+            Err(StopRefused { failure, asked }) => {
+                let restart = if asked {
+                    Restart::Launch
+                } else {
+                    Restart::None
+                };
+                return self.abandon(&staged, &failure, restart).await;
+            }
+        };
+
+        // 3. Copy the Session database aside.
+        let db_backup = if self.had_running_server() {
+            self.journal.enter(ApplyPhase::Snapshotting);
+            match database::snapshot(self.disk, &self.handoff.data_dir, &self.backup_dir) {
+                Ok(copy) => copy,
+                Err(failure) => {
+                    return self
+                        .abandon(&staged, &failure, Restart::Holding(election))
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
+        self.journal.entry.db_backup_path = db_backup.clone();
+
+        // 4. Swap the install.
+        self.journal.enter(ApplyPhase::Replacing);
+        let swapped = match self.plan.swap(self.disk, &staged) {
+            Ok(swapped) => swapped,
+            Err(refused) if refused.install_restored => {
+                let restart = if self.had_running_server() {
+                    Restart::Holding(election)
+                } else {
+                    Restart::None
+                };
+                return self.abandon(&staged, &refused.failure, restart).await;
+            }
+            Err(refused) => return self.recover_swap(&refused.failure, election).await,
+        };
+        self.after_swap();
+
+        if !self.had_running_server() {
+            drop(election);
+            self.commit(&swapped);
+            return ApplyOutcome::Committed;
+        }
+
+        // 5. Start the new Server and wait on it.
+        self.journal.enter(ApplyPhase::Starting);
+        let gate = match self.start_server(election).await {
+            Ok(mut server) => self
+                .wait_until_ready(&mut server)
+                .await
+                .map_err(|reason| (reason, Some(server))),
+            Err(error) => Err((
+                format!("the new version could not be started: {error:#}"),
+                None,
+            )),
+        };
+        match gate {
+            Ok(()) => {
+                tracing::info!(
+                    "Shaman {} is ready; committing the update",
+                    self.handoff.target_version
+                );
+                self.commit(&swapped);
+                ApplyOutcome::Committed
+            }
+            Err((reason, server)) => {
+                tracing::error!(
+                    "Shaman {} failed its health check: {reason}",
+                    self.handoff.target_version
+                );
+                self.journal.enter(ApplyPhase::RollingBack);
+                self.roll_back(&swapped, server, db_backup.as_deref(), &reason)
+                    .await
+            }
+        }
+    }
+
+    /// Gives the apply up having replaced nothing: takes back what was staged, lets go of the database's copy and the
+    /// journal, leaves why for the Server, and sees a Server is running again where one was.
+    async fn abandon(
+        &mut self,
+        staged: &Staged,
+        failure: &ApplyFailure,
+        restart: Restart,
+    ) -> ApplyOutcome {
+        let payload_lost = !self.plan.unstage(self.disk, staged);
+        self.drop_database_copy();
+        self.journal.remove();
+        let outcome = self.not_applied(failure, payload_lost);
+        match restart {
+            Restart::None => {}
+            Restart::Launch => {
+                if let Err(error) = launch_server(&self.config) {
+                    tracing::error!("could not start the server again: {error:#}");
+                }
+            }
+            Restart::Holding(election) => self.restart(election).await,
+        }
+        outcome
+    }
+
+    /// Leaves why the apply failed, the install as it was, for the Server.
+    fn not_applied(&self, failure: &ApplyFailure, payload_lost: bool) -> ApplyOutcome {
+        if payload_lost {
+            let _ = self.store.clear_staged(self.handoff.target_version);
+        }
+        leave_failure(&self.updates_dir, self.handoff, &failure.0, payload_lost);
+        ApplyOutcome::NotApplied(failure.0.clone())
+    }
+
+    /// Resolves a swap that failed and could not put the install back itself, as the next start would: by what the
+    /// journal says was set aside. Resolved, the old Server is started again; not, every copy is kept for that start.
+    async fn recover_swap(&mut self, failure: &ApplyFailure, election: Election) -> ApplyOutcome {
+        let had_running_server = self.had_running_server();
+        match journal::recover(
+            self.disk,
+            &self.updates_dir,
+            &self.handoff.data_dir,
+            Some(&self.journal.entry),
+        ) {
+            Recovery::Kept(why) => {
+                let message = format!(
+                    "{failure}; and the install could not be put back, so it is left for the next start: {why}"
+                );
+                tracing::error!("{message}");
+                leave_failure(&self.updates_dir, self.handoff, &message, true);
+                drop(election);
+                ApplyOutcome::Unresolved(message)
+            }
+            Recovery::Nothing | Recovery::Resolved { .. } => {
+                let outcome = self.not_applied(failure, true);
+                if had_running_server {
+                    self.restart(election).await;
+                }
+                outcome
+            }
+        }
+    }
+
+    /// What is refreshed once the install is swapped, none of which fails the update: the macOS app's times, so Launch
+    /// Services and the Dock see it changed, and a link to its `shaman` that the swap left dangling; a Linux desktop
+    /// install's launcher entry and icons.
+    fn after_swap(&self) {
+        let handoff = self.handoff;
+        match (handoff.install_kind, self.platform) {
+            (InstallKind::Desktop, Platform::MacOs) => {
+                if let Err(error) = os::touch_bundle(&handoff.install_path) {
+                    tracing::info!("could not refresh the app's times: {error}");
+                }
+                if let Some(home) = self
+                    .variable("HOME")
+                    .map(PathBuf::from)
+                    .or_else(dirs::home_dir)
+                {
+                    repair_dangling_link(&home.join(".local/bin/shaman"), &handoff.install_path);
+                }
+            }
+            (InstallKind::Desktop, Platform::Linux) => {
+                let data_home = self
+                    .variable("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        self.variable("HOME")
+                            .map(|home| Path::new(&home).join(".local/share"))
+                    });
+                match data_home {
+                    Some(data_home) => {
+                        if let Err(error) = desktop::refresh_linux_launcher(
+                            &handoff.payload_root,
+                            &handoff.install_path,
+                            &data_home,
+                        ) {
+                            tracing::warn!(
+                                "the desktop app's launcher was left as it was: {error}"
+                            );
+                        }
+                    }
+                    None => tracing::info!("no data directory to refresh the launcher in"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The variable `name` of the replaced Server's environment, or of this process's where it named none.
+    fn variable(&self, name: &str) -> Option<String> {
+        self.handoff
+            .server_env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(name).ok())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Launches the Channel's Server from the installed `shaman` while holding `election`, and lets the election go
+    /// once that Server has come as far as entering it.
+    async fn start_server(&self, election: Election) -> anyhow::Result<LaunchedServer> {
+        let started = launch_server(&self.config);
+        if let Ok(server) = &started {
+            self.await_election_entry(server).await;
+        }
+        drop(election);
+        started
+    }
+
+    /// Waits, holding the election, for the Server just launched to come as far as entering it — it begins its Log just
+    /// before — so the election is free for no longer than that Server takes to see it let go, too short a moment for a
+    /// Keeper to take for a crash, however long its executable took to start. The Server was told to wait on the
+    /// election for `election_handoff`, so this waits half that at most, and no longer than the Server runs; one that
+    /// names its Log otherwise is let have the election once that passes, as it would be without this wait (ADR-0100
+    /// names what this relies on of the next version).
+    async fn await_election_entry(&self, server: &LaunchedServer) {
+        let Some(pid) = server.id() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + self.timings.election_handoff / 2;
+        while tokio::time::Instant::now() < deadline && os::is_running(pid) {
+            if crate::logging::has_begun_log(
+                self.config.state_dir(),
+                crate::logging::Role::Server,
+                pid,
+            ) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Waits for the Channel's Server to be ready as the update's build, giving up at the health timeout, or at once
+    /// where `server` exited with no other Server standing in its place.
+    async fn wait_until_ready(&self, server: &mut LaunchedServer) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + self.timings.health_timeout;
+        loop {
+            let status = server_status(&self.config).await;
+            if let Ok(ServerStatus::Ready(health)) = &status {
+                if health.identity.build_identity == self.expected_identity {
+                    return Ok(());
+                }
+                tracing::info!(
+                    "a server of another build stands: {}",
+                    health.identity.build_identity
+                );
+            }
+            let another_stands = matches!(
+                status,
+                Ok(ServerStatus::Ready(_) | ServerStatus::Starting(_))
+            );
+            if let Ok(Some(exited)) = server.try_wait()
+                && !another_stands
+            {
+                return Err(format!(
+                    "the new version exited before it was ready ({exited})"
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "the new version was not ready within {:?}",
+                    self.timings.health_timeout
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens
+    /// it again on the new version where it was running.
+    fn commit(&mut self, swapped: &Swapped) {
+        let mut left = self.plan.commit(self.disk, swapped);
+        self.drop_database_copy();
+        if let Some(app) = &self.app
+            && !self.desktop_pids.is_empty()
+        {
+            self.journal.enter(ApplyPhase::Relaunching);
+            let waits = DesktopWaits {
+                self_exit: self.timings.desktop_exit_wait,
+                after_asking: self.timings.desktop_close_wait,
+                quit_script: self.timings.desktop_quit_script_timeout,
+            };
+            let reopened = desktop::close_and_reopen(
+                app,
+                &self.desktop_pids,
+                waits,
+                &self.handoff.gui_env,
+                &relaunch_env(),
+            );
+            tracing::info!("desktop app: {reopened:?}");
+            // On Windows the old app's executable is let go once it has closed.
+            if !left.is_empty() {
+                left = self.plan.commit(self.disk, swapped);
+            }
+        }
+        if !left.is_empty() {
+            tracing::info!("left for a later start to remove: {left:?}");
+        }
+        self.journal.remove();
+    }
+
+    /// Rolls the update back: ends the new Server, takes the election again, puts back the binaries and the database,
+    /// records the failure for the old Server to tell its Clients once, and starts the old Server again. Without the
+    /// election nothing is put back under another Server; and should anything not be put back, nothing set aside is
+    /// let go: the journal and every copy are kept for the next start.
+    async fn roll_back(
+        &mut self,
+        swapped: &Swapped,
+        server: Option<LaunchedServer>,
+        db_backup: Option<&Path>,
+        reason: &str,
+    ) -> ApplyOutcome {
+        if let Some(mut server) = server
+            && let Err(error) = server.kill()
+        {
+            tracing::warn!("could not end the new version's server: {error}");
+        }
+        let Some(election) = self.take_election_back().await else {
+            let message = format!(
+                "{reason}; and the channel was not let go to roll the update back, so the update is left as it \
+                 is, with every copy kept, for the next start"
+            );
+            tracing::error!("{message}");
+            return ApplyOutcome::Unresolved(message);
+        };
+        let put_back = self
+            .plan
+            .reverse(self.disk, swapped)
+            .and_then(|()| database::restore(self.disk, &self.handoff.data_dir, db_backup));
+        if let Err(failure) = put_back {
+            let message = format!(
+                "{reason}; and rolling back failed: {failure}. Every copy is kept, and the next start puts them back"
+            );
+            tracing::error!("{message}");
+            self.record_rollback(&message);
+            drop(election);
+            // The next Server to start resolves the journal, which a helper still holding the lock would keep it from.
+            self.apply_lock = None;
+            return ApplyOutcome::Unresolved(message);
+        }
+        self.record_rollback(reason);
+        self.drop_database_copy();
+        self.journal.remove();
+        self.restart(election).await;
+        tracing::info!("rolled back to Shaman {}", self.handoff.from_version);
+        ApplyOutcome::RolledBack(reason.to_owned())
+    }
+
+    /// Records in `state.json`, for the old Server to tell its Clients once, that the update failed for `reason` and
+    /// was rolled back; written while this helper holds the election, so no Server writes it meanwhile.
+    fn record_rollback(&self, reason: &str) {
+        let mut stored = self.store.load();
+        stored.failed_version = Some(self.handoff.target_version);
+        stored.failed_reason = Some(reason.to_owned());
+        stored.staged = None;
+        stored.pending_rollback_notice = Some(RollbackNotice {
+            id: Uuid::new_v4(),
+            attempted_version: self.handoff.target_version.to_string(),
+            restored_version: self.handoff.from_version.to_string(),
+            reason: reason.to_owned(),
+            log_path: self.config.state_dir().join(UPDATE_LOG_FILE),
+        });
+        if let Err(error) = self.store.save(&stored) {
+            tracing::error!("could not record the rollback: {error}");
+        }
+    }
+
+    /// Takes the election back from whatever holds it after the new Server was ended — one a Keeper launched
+    /// meanwhile, say, which is asked to stop — for as long as a stop is given; `None` where none let it go.
+    async fn take_election_back(&self) -> Option<Election> {
+        let lock = crate::runtime::open_election_lock(&self.config.runtime().lock_path()).ok()?;
+        let deadline = tokio::time::Instant::now() + self.timings.stop_timeout;
+        let mut asked = false;
+        loop {
+            if lock.try_lock_exclusive().is_ok() {
+                return Some(Election(lock));
+            }
+            if !asked
+                && let Ok(ServerStatus::Ready(health) | ServerStatus::Starting(health)) =
+                    server_status(&self.config).await
+            {
+                asked = true;
+                let _ = ask_replacement_stop(&self.config, health.identity.instance_id).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Starts the Channel's Server again from the installed `shaman`, handing it `election`, and waits on it to be
+    /// ready, as far as the health timeout.
+    async fn restart(&self, election: Election) {
+        match self.start_server(election).await {
+            Ok(_server) => {
+                let deadline = tokio::time::Instant::now() + self.timings.health_timeout;
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(ServerStatus::Ready(_)) = server_status(&self.config).await {
+                        tracing::info!("the server is running again");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                tracing::warn!("the server was started again but not yet ready");
+            }
+            Err(error) => tracing::error!("could not start the server again: {error:#}"),
+        }
+    }
+
+    /// Lets go of the Session database's copy, and of the folder of copies once it holds no other.
+    fn drop_database_copy(&self) {
+        let _ = self.disk.remove(&self.backup_dir);
+        if let Some(copies) = self.backup_dir.parent() {
+            self.disk.remove_empty_dir(copies);
+        }
+    }
+}
+
+/// Why the Server could not be stopped and its election held, and whether it was asked to stop.
+struct StopRefused {
+    failure: ApplyFailure,
+    asked: bool,
+}
 
 /// Stops the Server the handoff names, where one runs, and takes the election the moment it lets it go; with none
 /// running, takes it at once, refusing where a Server has started since.
@@ -386,25 +797,38 @@ async fn stop_and_hold(
     config: &ManagedClientConfig,
     handoff: &ApplyHandoff,
     timings: UpdaterTimings,
-) -> Result<Election, ApplyFailure> {
-    let lock = crate::runtime::open_election_lock(&config.runtime().lock_path())
-        .map_err(|error| ApplyFailure(format!("could not open the channel's election: {error}")))?;
+) -> Result<Election, StopRefused> {
+    let refused = |message: String, asked| StopRefused {
+        failure: ApplyFailure(message),
+        asked,
+    };
+    let lock =
+        crate::runtime::open_election_lock(&config.runtime().lock_path()).map_err(|error| {
+            refused(
+                format!("could not open the channel's election: {error}"),
+                false,
+            )
+        })?;
     let Some(instance) = handoff.server_instance else {
-        return match lock.try_lock_exclusive() {
-            Ok(()) => Ok(Election(lock)),
-            Err(_) => Err(ApplyFailure(
-                "a Shaman server started for the channel while the update was being prepared"
-                    .to_owned(),
-            )),
-        };
+        return lock
+            .try_lock_exclusive()
+            .map(|()| Election(lock))
+            .map_err(|_| {
+                refused(
+                    "a Shaman server started for the channel while the update was being prepared"
+                        .to_owned(),
+                    false,
+                )
+            });
     };
     let old_pid = match ask_replacement_stop(config, instance).await {
         Ok(ReplacementStop::Asked(health)) => Some(health.identity.pid),
         Ok(ReplacementStop::NoneRunning) => None,
         Err(error) => {
-            return Err(ApplyFailure(format!(
-                "could not stop the running server: {error:#}"
-            )));
+            return Err(refused(
+                format!("could not stop the running server: {error:#}"),
+                false,
+            ));
         }
     };
     let deadline = tokio::time::Instant::now() + timings.stop_timeout;
@@ -413,8 +837,9 @@ async fn stop_and_hold(
             break;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(ApplyFailure(
+            return Err(refused(
                 "the running server did not let the channel go in time".to_owned(),
+                true,
             ));
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -428,49 +853,6 @@ async fn stop_and_hold(
         }
     }
     Ok(Election(lock))
-}
-
-/// What is refreshed once the install is swapped, none of which fails the update: the macOS app's times, so Launch
-/// Services and the Dock see it changed, and a link to its `shaman` that the swap left dangling; a Linux desktop
-/// install's launcher entry and icons.
-fn after_swap(handoff: &ApplyHandoff, platform: Platform) {
-    match (handoff.install_kind, platform) {
-        (InstallKind::Desktop, Platform::MacOs) => {
-            if let Err(error) = os::touch_bundle(&handoff.install_path) {
-                tracing::info!("could not refresh the app's times: {error}");
-            }
-            if let Some(home) = dirs::home_dir() {
-                repair_dangling_link(&home.join(".local/bin/shaman"), &handoff.install_path);
-            }
-        }
-        (InstallKind::Desktop, Platform::Linux) => {
-            let variable = |name: &str| {
-                handoff
-                    .server_env
-                    .iter()
-                    .find(|(key, _)| key == name)
-                    .map(|(_, value)| value.clone())
-                    .or_else(|| std::env::var(name).ok())
-                    .filter(|value| !value.is_empty())
-            };
-            let data_home = variable("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| variable("HOME").map(|home| Path::new(&home).join(".local/share")));
-            match data_home {
-                Some(data_home) => {
-                    if let Err(error) = desktop::refresh_linux_launcher(
-                        &handoff.payload_root,
-                        &handoff.install_path,
-                        &data_home,
-                    ) {
-                        tracing::warn!("the desktop app's launcher was left as it was: {error}");
-                    }
-                }
-                None => tracing::info!("no data directory to refresh the launcher in"),
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Points the link at `link` to the `shaman` the app at `bundle` carries, where it is a link into that bundle that no
@@ -504,239 +886,29 @@ fn repair_dangling_link(link: &Path, bundle: &Path) {
     }
 }
 
-/// Waits for the Channel's Server to be ready as the build `expected`, giving up at the health timeout, or at once
-/// where `server` exited with no other Server holding the election in its place.
-async fn wait_until_ready(
-    config: &ManagedClientConfig,
-    server: &mut LaunchedServer,
-    expected: &str,
-    timings: UpdaterTimings,
-) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timings.health_timeout;
-    loop {
-        if let Ok(ServerStatus::Ready(health)) = server_status(config).await {
-            if health.identity.build_identity == expected {
-                return Ok(());
-            }
-            tracing::info!(
-                "a server of another build stands: {}",
-                health.identity.build_identity
-            );
-        }
-        if let Ok(Some(status)) = server.try_wait()
-            && !channel_held(config)
-        {
-            return Err(format!(
-                "the new version exited before it was ready ({status})"
-            ));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "the new version was not ready within {:?}",
-                timings.health_timeout
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// Whether a Server holds the Channel's election now.
-fn channel_held(config: &ManagedClientConfig) -> bool {
-    match crate::runtime::open_election_lock(&config.runtime().lock_path()) {
-        Ok(lock) => lock.try_lock_exclusive().is_err(),
-        Err(_) => false,
-    }
-}
-
-/// Commits the update: lets go of what was set aside and the database's copy, then closes the desktop app and opens it
-/// again on the new version where it was running.
-#[allow(clippy::too_many_arguments)]
-fn commit(
-    fs: &dyn ApplyFs,
-    plan: &SwapPlan,
-    backup_dir: &Path,
-    journal: &mut Journal,
-    handoff: &ApplyHandoff,
-    app: Option<&DesktopApp>,
-    desktop_pids: &[u32],
-    timings: UpdaterTimings,
-) {
-    let mut left = plan.commit(fs);
-    drop_database_copy(fs, backup_dir);
-    if let Some(app) = app
-        && !desktop_pids.is_empty()
-    {
-        journal.enter(ApplyPhase::Relaunching);
-        let waits = DesktopWaits {
-            self_exit: timings.desktop_exit_wait,
-            after_asking: timings.desktop_close_wait,
-        };
-        let reopened =
-            desktop::close_and_reopen(app, desktop_pids, waits, &handoff.gui_env, &relaunch_env());
-        tracing::info!("desktop app: {reopened:?}");
-        // On Windows the old app's executable is let go once it has closed.
-        if !left.is_empty() {
-            left = plan.commit(fs);
-        }
-    }
-    if !left.is_empty() {
-        tracing::info!("left for a later start to remove: {left:?}");
-    }
-    journal.remove();
-}
-
 /// What the desktop app is opened again with besides its own environment: under the test override, the override
-/// itself, which macOS's `open` would not pass on.
+/// itself, which macOS's `open` would not pass on, and the state directory its test is taken down by.
 fn relaunch_env() -> Vec<(String, String)> {
     #[cfg(shaman_updater_test_override)]
     if let Ok(path) = std::env::var(super::TEST_CONFIG_VARIABLE) {
-        return vec![(super::TEST_CONFIG_VARIABLE.to_owned(), path)];
+        let mut carried = vec![(super::TEST_CONFIG_VARIABLE.to_owned(), path)];
+        if let Ok(state_dir) = std::env::var("SHAMAN_STATE_DIR") {
+            carried.push(("SHAMAN_STATE_DIR".to_owned(), state_dir));
+        }
+        return carried;
     }
     Vec::new()
 }
 
-/// Rolls the update back: ends the new Server, takes the election again, puts back the binaries and the database,
-/// records the failure for the old Server to tell its Clients once, and starts the old Server again.
-#[allow(clippy::too_many_arguments)]
-async fn roll_back(
-    fs: &dyn ApplyFs,
-    plan: &SwapPlan,
-    swapped: swap::Swapped,
-    config: &ManagedClientConfig,
-    handoff: &ApplyHandoff,
-    server: Option<LaunchedServer>,
-    db_backup: Option<&Path>,
-    store: &UpdateStore,
-    reason: &str,
-    timings: UpdaterTimings,
-) {
-    if let Some(mut server) = server
-        && let Err(error) = server.kill()
-    {
-        tracing::warn!("could not end the new version's server: {error}");
-    }
-    let election = take_election_back(config, timings).await;
-    if let Err(failure) = plan.reverse(fs, &swapped) {
-        tracing::error!("the install could not be put back whole: {failure}");
-    }
-    if let Err(failure) = database::restore(fs, &handoff.data_dir, db_backup) {
-        tracing::error!("{failure}");
-    }
-    let mut stored = store.load();
-    stored.failed_version = Some(handoff.target_version);
-    stored.failed_reason = Some(reason.to_owned());
-    stored.staged = None;
-    stored.pending_rollback_notice = Some(RollbackNotice {
-        id: uuid::Uuid::new_v4(),
-        attempted_version: handoff.target_version.to_string(),
-        restored_version: handoff.from_version.to_string(),
-        reason: reason.to_owned(),
-        log_path: config.state_dir().join(UPDATE_LOG_FILE),
-    });
-    if let Err(error) = store.save(&stored) {
-        tracing::error!("could not record the rollback: {error}");
-    }
-    match election {
-        Some(election) => restart(config, election, timings).await,
-        None => {
-            if let Err(error) = launch_server(config) {
-                tracing::error!("could not start the old version again: {error:#}");
-            }
-        }
-    }
-    tracing::info!("rolled back to Shaman {}", handoff.from_version);
-}
-
-/// Takes the election back from whatever holds it after the new Server was ended: one a Keeper launched meanwhile, say,
-/// which is asked to stop. `None` where none let it go in time, and the rollback goes on all the same.
-async fn take_election_back(
-    config: &ManagedClientConfig,
-    timings: UpdaterTimings,
-) -> Option<Election> {
-    let lock = crate::runtime::open_election_lock(&config.runtime().lock_path()).ok()?;
-    let deadline = tokio::time::Instant::now() + timings.stop_timeout;
-    let mut asked = false;
-    loop {
-        if lock.try_lock_exclusive().is_ok() {
-            return Some(Election(lock));
-        }
-        if !asked
-            && let Ok(ServerStatus::Ready(health) | ServerStatus::Starting(health)) =
-                server_status(config).await
-        {
-            asked = true;
-            let _ = ask_replacement_stop(config, health.identity.instance_id).await;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            tracing::warn!(
-                "the channel's election was not let go in time; rolling back without it"
-            );
-            return None;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Waits, holding the election, for the Server just launched to come as far as entering it — it begins its Log just
-/// before — so the election is free for no longer than that Server takes to see it let go, too short a moment for a
-/// Keeper to take for a crash, however long its executable took to start. The Server was told to wait on the
-/// election as long as the health timeout, so this waits half that at most, and no longer than the Server runs; one
-/// that names its Log otherwise is let have the election once that passes, as it would be without this wait.
-async fn await_election_entry(
-    config: &ManagedClientConfig,
-    server: &LaunchedServer,
-    timings: UpdaterTimings,
-) {
-    let Some(pid) = server.id() else {
-        return;
-    };
-    let deadline = tokio::time::Instant::now() + timings.health_timeout / 2;
-    while tokio::time::Instant::now() < deadline && os::is_running(pid) {
-        if crate::logging::has_begun_log(config.state_dir(), crate::logging::Role::Server, pid) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-}
-
-/// Starts the Channel's Server again from the installed `shaman`, then lets `election` go, and waits on it to be
-/// ready, as far as the health timeout.
-async fn restart(config: &ManagedClientConfig, election: Election, timings: UpdaterTimings) {
-    let started = launch_server(config);
-    if let Ok(server) = &started {
-        await_election_entry(config, server, timings).await;
-    }
-    drop(election);
-    match started {
-        Ok(_server) => {
-            let deadline = tokio::time::Instant::now() + timings.health_timeout;
-            while tokio::time::Instant::now() < deadline {
-                if let Ok(ServerStatus::Ready(_)) = server_status(config).await {
-                    tracing::info!("the server is running again");
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            tracing::warn!("the server was started again but not yet ready");
-        }
-        Err(error) => tracing::error!("could not start the server again: {error:#}"),
-    }
-}
-
-/// Lets go of the Session database's copy in `backup_dir`, and of the folder of copies once it holds no other.
-fn drop_database_copy(fs: &dyn ApplyFs, backup_dir: &Path) {
-    let _ = fs.remove(backup_dir);
-    if let Some(copies) = backup_dir.parent() {
-        let _ = std::fs::remove_dir(copies);
-    }
-}
-
-/// Leaves the reason an apply failed, where it replaced nothing, for the Server to tell its Clients.
-fn leave_failure(updates_dir: &Path, handoff: &ApplyHandoff, message: &str) {
+/// Leaves why the apply of `handoff` failed, having replaced nothing, for the Server to tell its Clients.
+fn leave_failure(updates_dir: &Path, handoff: &ApplyHandoff, message: &str, payload_lost: bool) {
     tracing::error!("the update failed: {message}");
     let record = ApplyFailureRecord {
+        apply_id: handoff.apply_id,
+        from_version: handoff.from_version.to_string(),
         target_version: handoff.target_version.to_string(),
         message: message.to_owned(),
+        payload_lost,
     };
     let bytes = serde_json::to_vec_pretty(&record).expect("a failure serializes");
     if let Err(error) =
@@ -746,25 +918,15 @@ fn leave_failure(updates_dir: &Path, handoff: &ApplyHandoff, message: &str) {
     }
 }
 
-/// Forgets the staged update the failed swap consumed, so the Server started again stages it afresh.
-fn forget_staged(store: &UpdateStore, handoff: &ApplyHandoff) {
-    let mut stored = store.load();
-    if stored
-        .staged
-        .as_ref()
-        .is_some_and(|staged| staged.version == handoff.target_version)
-    {
-        stored.staged = None;
-        if let Err(error) = store.save(&stored) {
-            tracing::warn!("could not forget the staged update: {error}");
-        }
+/// Resolves what an apply helper that never finished left, where none runs now, as a Server does as it starts and
+/// before it opens its storage, answering whether it put back any installed file — after which the executable this
+/// process runs may no longer be the one installed.
+pub(crate) fn sweep_unfinished_apply(updates_dir: &Path, data_dir: &Path) -> Result<bool, String> {
+    match journal::sweep_unfinished(&OsFs, updates_dir, data_dir) {
+        Recovery::Nothing => Ok(false),
+        Recovery::Resolved { restored } => Ok(restored),
+        Recovery::Kept(why) => Err(why),
     }
-    let _ = store.clear_staged(handoff.target_version);
-}
-
-/// Sweeps what an apply helper that never finished left, where none runs now, as a Server does as it starts.
-pub(crate) fn sweep_unfinished_apply(updates_dir: &Path) -> Option<ApplyJournal> {
-    journal::sweep_unfinished(&OsFs, updates_dir)
 }
 
 /// Takes the reason an apply left, where it left one.
@@ -773,4 +935,175 @@ pub(crate) fn take_apply_failure(updates_dir: &Path) -> Option<ApplyFailureRecor
     let bytes = std::fs::read(&path).ok()?;
     let _ = std::fs::remove_file(&path);
     serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        disk::faults::{Fault, FaultyFs, Op},
+        *,
+    };
+    use crate::protocol::update::APPLY_JOURNAL_FILE;
+
+    /// A bare install reading `old` with no Server running, and an update staged for it reading `new`.
+    struct Standalone {
+        _root: tempfile::TempDir,
+        handoff: ApplyHandoff,
+        updates: PathBuf,
+    }
+
+    fn standalone() -> Standalone {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let config = ManagedClientConfig::new(&state, "apply-unit").unwrap();
+        let data_dir = config.data_dir().to_path_buf();
+        std::fs::create_dir_all(config.state_dir()).unwrap();
+        let store = UpdateStore::open(&data_dir).unwrap();
+        let payload = store
+            .staged_dir("0.2.0".parse().unwrap(), true)
+            .unwrap()
+            .join("unpacked/shaman-v0.2.0");
+        let exe = Platform::this().exe("shaman");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::write(payload.join(&exe), "new").unwrap();
+        let install = root.path().join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(&exe), "old").unwrap();
+        let handoff = ApplyHandoff {
+            apply_id: Uuid::new_v4(),
+            from_version: "0.1.0".parse().unwrap(),
+            target_version: "0.2.0".parse().unwrap(),
+            install_kind: InstallKind::Bare,
+            install_path: install.join(&exe),
+            payload_root: payload.clone(),
+            staged_shaman: payload.join(&exe),
+            channel: "apply-unit".to_owned(),
+            state_base_dir: state.clone(),
+            data_base_dir: state,
+            config_dir: None,
+            identity_store: None,
+            data_dir,
+            server_instance: None,
+            server_env: Vec::new(),
+            gui_env: Default::default(),
+            caller_spawn: false,
+        };
+        Standalone {
+            updates: store.directory().to_path_buf(),
+            _root: root,
+            handoff,
+        }
+    }
+
+    fn timings() -> UpdaterTimings {
+        UpdaterTimings {
+            stop_timeout: Duration::from_millis(100),
+            health_timeout: Duration::from_millis(100),
+            ..UpdaterTimings::default()
+        }
+    }
+
+    fn hidden_beside(path: &Path) -> Vec<String> {
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_standalone_apply_swaps_the_install_and_leaves_nothing_behind() {
+        let at = standalone();
+        assert_eq!(
+            apply_on(&OsFs, &at.handoff, timings()).await,
+            ApplyOutcome::Committed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "new"
+        );
+        assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
+        assert_eq!(
+            hidden_beside(&at.handoff.install_path),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_swap_leaves_the_install_and_the_staged_update_to_be_applied_again() {
+        let at = standalone();
+        let target = at
+            .handoff
+            .install_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let disk = FaultyFs::new().failing(
+            Fault::on(Op::Rename, || {
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            })
+            .to(&format!("install{}{target}", std::path::MAIN_SEPARATOR)),
+        );
+        let outcome = apply_on(&disk, &at.handoff, timings()).await;
+        assert!(
+            matches!(outcome, ApplyOutcome::NotApplied(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.staged_shaman).unwrap(),
+            "new",
+            "the staged update stands to be applied again"
+        );
+        assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
+        assert_eq!(
+            hidden_beside(&at.handoff.install_path),
+            Vec::<String>::new()
+        );
+        let failed = take_apply_failure(&at.updates).expect("why is left for the server");
+        assert_eq!(failed.apply_id, at.handoff.apply_id);
+        assert!(!failed.payload_lost);
+    }
+
+    #[tokio::test]
+    async fn an_update_whose_shaman_cannot_be_identified_is_refused_before_anything_is_touched() {
+        let at = standalone();
+        std::fs::remove_file(&at.handoff.staged_shaman).unwrap();
+        let outcome = apply_on(&OsFs, &at.handoff, timings()).await;
+        let ApplyOutcome::NotApplied(message) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(message.contains("could not identify"), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "old"
+        );
+        assert!(!at.updates.join(APPLY_JOURNAL_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_staged_update_missing_its_shaman_is_refused_before_the_server_is_touched_and_is_let_go()
+     {
+        let at = standalone();
+        let disk = FaultyFs::new();
+        // Identified, then gone before it is staged.
+        let begun = Apply::begin(&disk, &at.handoff, timings()).ok().unwrap();
+        std::fs::remove_file(&at.handoff.staged_shaman).unwrap();
+        let outcome = begun.run().await;
+        assert!(
+            matches!(outcome, ApplyOutcome::NotApplied(_)),
+            "{outcome:?}"
+        );
+        assert!(take_apply_failure(&at.updates).unwrap().payload_lost);
+        assert_eq!(
+            std::fs::read_to_string(&at.handoff.install_path).unwrap(),
+            "old"
+        );
+    }
 }

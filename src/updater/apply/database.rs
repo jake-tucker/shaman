@@ -12,8 +12,11 @@ use diesel::{
     Connection, QueryableByName, RunQueryDsl, sql_types::Integer, sqlite::SqliteConnection,
 };
 
-use super::{fs::ApplyFs, swap::ApplyFailure};
-use crate::runtime::protect_current_user_file;
+use super::{
+    disk::{ApplyFs, retrying},
+    swap::ApplyFailure,
+};
+use crate::{runtime::protect_current_user_file, updater::Platform};
 
 /// The Session database, in a Channel's data directory.
 pub(crate) const DATABASE_FILE: &str = "shaman.db";
@@ -37,29 +40,30 @@ struct Checkpoint {
 /// Copies the Session database in `data_dir`, where there is one, into `backup_dir` after folding its WAL into it,
 /// answering the copy's path: `None` where there was no database to copy.
 pub(crate) fn snapshot(
-    fs: &dyn ApplyFs,
+    disk: &dyn ApplyFs,
     data_dir: &Path,
     backup_dir: &Path,
 ) -> Result<Option<PathBuf>, ApplyFailure> {
     let database = data_dir.join(DATABASE_FILE);
-    if !fs.exists(&database) {
+    if !disk.exists(&database) {
         return Ok(None);
     }
     let fail = |doing: &str, error: &dyn std::fmt::Display| {
         ApplyFailure(format!("could not {doing} the session database: {error}"))
     };
     checkpoint(&database).map_err(|error| fail("checkpoint", &error))?;
-    let _ = fs.remove(backup_dir);
-    std::fs::create_dir_all(backup_dir).map_err(|error| fail("make room to copy", &error))?;
+    let _ = disk.remove(backup_dir);
+    disk.create_dir_all(backup_dir)
+        .map_err(|error| fail("make room to copy", &error))?;
     let copy = backup_dir.join(DATABASE_FILE);
-    let copied = fs
+    let copied = disk
         .copy_file(&database, &copy)
         .map_err(|error| fail("copy", &error))
         .and_then(|_| {
             protect_current_user_file(&copy).map_err(|error| fail("protect the copy of", &error))
         });
     if let Err(failure) = copied {
-        let _ = fs.remove(backup_dir);
+        let _ = disk.remove(backup_dir);
         return Err(failure);
     }
     Ok(Some(copy))
@@ -83,7 +87,7 @@ fn checkpoint(database: &Path) -> Result<(), String> {
 /// Puts the Session database in `data_dir` back as it was when `backup` was taken, removing the WAL and shared memory
 /// the failed version left beside it; where there was no database then, removes the one the failed version made.
 pub(crate) fn restore(
-    fs: &dyn ApplyFs,
+    disk: &dyn ApplyFs,
     data_dir: &Path,
     backup: Option<&Path>,
 ) -> Result<(), ApplyFailure> {
@@ -91,22 +95,26 @@ pub(crate) fn restore(
     let fail = |doing: &str, error: std::io::Error| {
         ApplyFailure(format!("could not {doing} the session database: {error}"))
     };
+    // A Server just ended may hold these a moment longer on Windows.
     for companion in companions(&database) {
-        fs.remove(&companion)
+        retrying(disk, Platform::this(), || disk.remove(&companion))
             .map_err(|error| fail("clear what the new version left of", error))?;
     }
     match backup {
         Some(backup) => {
             let restoring = data_dir.join(format!(".{DATABASE_FILE}.restoring"));
-            fs.copy_file(backup, &restoring)
+            disk.copy_file(backup, &restoring)
                 .map_err(|error| fail("copy back", error))?;
             let _ = protect_current_user_file(&restoring);
-            fs.rename(&restoring, &database).map_err(|error| {
-                let _ = fs.remove(&restoring);
+            retrying(disk, Platform::this(), || {
+                disk.rename(&restoring, &database)
+            })
+            .map_err(|error| {
+                let _ = disk.remove(&restoring);
                 fail("put back", error)
             })
         }
-        None => fs
+        None => disk
             .remove(&database)
             .map_err(|error| fail("remove the new version's", error)),
     }
@@ -117,7 +125,7 @@ mod tests {
     use diesel::sql_types::Text;
 
     use super::{
-        super::fs::{
+        super::disk::{
             OsFs,
             faults::{Fault, FaultyFs, Op},
         },
@@ -208,10 +216,10 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         drop(database_in_wal(data.path()));
         let backup_dir = data.path().join("backup");
-        let fs = FaultyFs::new().failing(Fault::on(Op::CopyFile, || {
+        let disk = FaultyFs::new().failing(Fault::on(Op::CopyFile, || {
             std::io::Error::from(std::io::ErrorKind::StorageFull)
         }));
-        let failure = snapshot(&fs, data.path(), &backup_dir).unwrap_err();
+        let failure = snapshot(&disk, data.path(), &backup_dir).unwrap_err();
         assert!(
             failure.0.contains("could not copy the session database"),
             "{failure}"

@@ -487,31 +487,41 @@ mod tests {
         assert!(!is_running(pid));
     }
 
+    /// A child process ended and collected however the test that started it ends.
+    struct Ended(std::process::Child);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn a_running_executable_is_found_by_its_path_and_this_process_is_left_out() {
         let exe = dunce::canonicalize(std::env::current_exe().unwrap()).unwrap();
         assert!(!processes_running(&exe).contains(&std::process::id()));
-        let mut child = std::process::Command::new(&exe)
-            .args([
-                "--exact",
-                "updater::apply::os::tests::waits_to_be_found",
-                "--ignored",
-            ])
-            .env("SHAMAN_OS_TEST_WAIT", "1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = Ended(
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "updater::apply::os::tests::waits_to_be_found",
+                    "--ignored",
+                ])
+                .env("SHAMAN_OS_TEST_WAIT", "1")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !processes_running(&exe).contains(&child.id()) {
+        while !processes_running(&exe).contains(&child.0.id()) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "never found the child"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        child.kill().unwrap();
-        child.wait().unwrap();
     }
 
     /// Run by the test above as a process of its own, to be found running.

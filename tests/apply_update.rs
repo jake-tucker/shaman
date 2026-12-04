@@ -32,7 +32,7 @@ use shaman::{
         Health, RuntimeDescriptor,
         update::{
             APPLY_JOURNAL_FILE, ApplyJournal, ApplyPhase, ApplyUpdateRequest, InstallKind,
-            RollbackNoticeClaim, UpdateSnapshot, UpdateState,
+            JournalReplacement, RollbackNoticeClaim, UpdateSnapshot, UpdateState,
         },
     },
     updater::{ApplyHandoff, TARGET_TRIPLE},
@@ -149,6 +149,14 @@ fn place(from: &Path, to: &Path) {
     if std::fs::hard_link(from, to).is_err() {
         std::fs::copy(from, to).unwrap();
     }
+}
+
+/// Copies the binary at `from` to `to`, never linking it: a desktop app is found by the path its process runs, which
+/// macOS reports of one file as whichever of its links was looked up last, so a stand-in linked into two tests' installs
+/// would be taken by each for its own.
+fn copy_in(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    std::fs::copy(from, to).unwrap();
 }
 
 fn exe(name: &str) -> String {
@@ -357,6 +365,10 @@ struct Faults {
     standin_refuses_close: bool,
     /// How long an apply waits on the new Server, in milliseconds; 30 s unless set.
     health_timeout_ms: Option<u64>,
+    /// How long an apply waits on the desktop app once asked to close, in milliseconds; 30 s unless set.
+    desktop_close_wait_ms: Option<u64>,
+    /// The faults the apply helper meets on its disk.
+    apply_faults: &'static [&'static str],
     /// Whether the Server, and so its helper, knows no graphical session at all.
     headless: bool,
 }
@@ -393,9 +405,10 @@ impl Rig {
             }
             InstallKind::Desktop => {
                 let target = desktop_target(&install_dir);
-                for (name, binary) in desktop_layout(&original(), &standin_v1()) {
-                    place(&binary, &target.join(name));
-                }
+                let [(shaman, shaman_binary), (desktop, desktop_binary)] =
+                    <[_; 2]>::try_from(desktop_layout(&original(), &standin_v1())).unwrap();
+                place(&shaman_binary, &target.join(shaman));
+                copy_in(&desktop_binary, &target.join(desktop));
                 write_desktop_extras(&target);
                 target
             }
@@ -422,10 +435,16 @@ impl Rig {
                 "poll": 3_600_000,
                 "backoff_base": 20,
                 "health_timeout": faults.health_timeout_ms.unwrap_or(30_000),
-                "desktop_exit_wait": 2_000,
+                "stop_timeout": 30_000,
+                // The stand-in never closes of itself, and is asked at once; once asked, it is waited on only until
+                // it closes.
+                "desktop_exit_wait": 0,
+                "desktop_close_wait": faults.desktop_close_wait_ms.unwrap_or(30_000),
+                "desktop_quit_script_timeout": 10_000,
             },
             "default_version": V1,
             "binaries": binaries,
+            "apply_faults": faults.apply_faults,
         });
         std::fs::write(&config_file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
         releases.publish(V2, &key, kind, release_archive(kind));
@@ -467,6 +486,8 @@ impl Rig {
             .with_server_env("HOME", &self.home)
             .with_server_env("XDG_DATA_HOME", self.home.join(".local/share"))
             .with_server_env(SHELL_MARK.0, SHELL_MARK.1)
+            // Handed on to the helper and to every desktop app it opens, so the test takes them down too.
+            .with_server_env("SHAMAN_STATE_DIR", self.servers.state_dir())
             .with_startup_timeout(PROGRESS_DEADLINE);
         if self.headless {
             config
@@ -585,6 +606,53 @@ impl Rig {
                 self.update_log()
             );
             sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Every Log in the Channel's state directory, each headed by its name.
+    fn logs(&self) -> String {
+        std::fs::read_dir(self.config().state_dir().join("log"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| {
+                format!(
+                    "== {}\n{}",
+                    entry.file_name().to_string_lossy(),
+                    std::fs::read_to_string(entry.path()).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// How many Logs whose names hold `role` there are.
+    fn logs_of(&self, role: &str) -> usize {
+        std::fs::read_dir(self.config().state_dir().join("log"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(role))
+            .count()
+    }
+
+    /// Waits for a Log whose name holds `role` to say `said`.
+    async fn until_logged(&self, what: &str, role: &str, said: &str) {
+        let deadline = Instant::now() + APPLY_DEADLINE;
+        loop {
+            let logged = std::fs::read_dir(self.config().state_dir().join("log"))
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(role))
+                .any(|entry| {
+                    std::fs::read_to_string(entry.path()).is_ok_and(|text| text.contains(said))
+                });
+            if logged {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never {what}:\n{}", self.logs());
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -881,6 +949,12 @@ async fn a_desktop_install_is_replaced_and_its_app_closed_and_opened_again_on_th
         link
     };
     let old = rig.start_and_stage().await;
+    // The staged bundle carries an old time, so only the update refreshing it gives the installed one a new one.
+    #[cfg(target_os = "macos")]
+    std::fs::File::open(rig.updates_dir().join("staged/0.2.0/unpacked/Shaman.app"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
     let mut opened = rig.open_desktop();
     rig.until_desktops("open as v1", |rig| rig.desktops_started().len() == 1)
         .await;
@@ -916,7 +990,7 @@ async fn a_desktop_install_is_replaced_and_its_app_closed_and_opened_again_on_th
         let touched = std::fs::metadata(&rig.install).unwrap().modified().unwrap();
         assert!(
             touched >= before - Duration::from_secs(1),
-            "the bundle's times are refreshed"
+            "the bundle's times are refreshed: {touched:?}"
         );
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
@@ -960,6 +1034,7 @@ async fn an_app_that_will_not_close_is_left_open_and_never_killed() {
         InstallKind::Desktop,
         Faults {
             standin_refuses_close: true,
+            desktop_close_wait_ms: Some(300),
             ..Faults::default()
         },
     )
@@ -1138,12 +1213,85 @@ async fn a_new_version_that_migrates_and_crashes_is_rolled_back_with_the_session
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_desktop_update_never_closes_the_app() {
+    let rig = Rig::new(
+        InstallKind::Desktop,
+        Faults {
+            v2: Some("migrate_then_crash"),
+            ..Faults::default()
+        },
+    )
+    .await;
+    let old = rig.start_and_stage().await;
+    let mut opened = rig.open_desktop();
+    rig.until_desktops("open as v1", |rig| rig.desktops_started().len() == 1)
+        .await;
+    let (first, _) = rig.desktops_started()[0];
+    rig.apply(HashMap::new()).await;
+    rig.ready_as(&old.identity.build_identity, &old).await;
+    rig.helper_finished().await;
+    assert!(rig.update().await.rollback_notice.is_some());
+    assert!(
+        !opened.has_exited(),
+        "the app stays open through a rollback"
+    );
+    assert!(!rig.desktop_closed(first), "and was never asked to close");
+    assert_eq!(rig.desktops_started().len(), 1, "nor opened again");
+    assert_eq!(
+        build_identity::for_executable(rig.installed_desktop()).unwrap(),
+        build_identity::for_executable(standin_v1()).unwrap(),
+        "the app installed is the old one again"
+    );
+    opened.kill();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_copy_that_fails_stops_the_update_before_anything_is_replaced() {
+    let rig = Rig::new(
+        InstallKind::Bare,
+        Faults {
+            apply_faults: &["snapshot_copy"],
+            ..Faults::default()
+        },
+    )
+    .await;
+    let old = rig.start_and_stage().await;
+    rig.apply(HashMap::new()).await;
+    let restarted = rig.ready_as(&old.identity.build_identity, &old).await;
+    rig.helper_finished().await;
+    assert!(carries_shell_mark(restarted.identity.pid));
+    assert!(
+        rig.update_log()
+            .contains("could not copy the session database"),
+        "{}",
+        rig.update_log()
+    );
+    assert_eq!(
+        build_identity::for_executable(rig.installed_shaman()).unwrap(),
+        old.identity.build_identity,
+        "nothing was replaced"
+    );
+    let snapshot = rig.update().await;
+    assert_eq!(snapshot.rollback_notice, None, "nothing was rolled back");
+    assert!(
+        matches!(
+            &snapshot.state,
+            UpdateState::Ready { .. } | UpdateState::Failed { .. }
+        ),
+        "the staged update stands to be applied again: {snapshot:?}"
+    );
+    assert_eq!(rig.leftovers(), Vec::<String>::new());
+    assert!(!rig.updates_dir().join("backup").exists());
+    assert!(!rig.updates_dir().join(APPLY_JOURNAL_FILE).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_version_that_never_becomes_ready_is_rolled_back() {
     let rig = Rig::new(
         InstallKind::Bare,
         Faults {
             v2: Some("hang_before_health"),
-            health_timeout_ms: Some(3_000),
+            health_timeout_ms: Some(1_000),
             ..Faults::default()
         },
     )
@@ -1194,8 +1342,12 @@ async fn a_keeper_launches_nothing_while_the_update_holds_the_election() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut keeper = keeper.spawn().unwrap();
-    // Long enough for the Keeper to have set out and taken its first looks.
-    sleep(Duration::from_millis(300)).await;
+    rig.until_logged(
+        "the Keeper keeping the server",
+        "-keeper-",
+        "keeping the channel's server",
+    )
+    .await;
     rig.apply(HashMap::new()).await;
     let new = rig
         .ready_as(&build_identity::for_executable(v2()).unwrap(), &old)
@@ -1206,30 +1358,29 @@ async fn a_keeper_launches_nothing_while_the_update_holds_the_election() {
         carries_shell_mark(new.identity.pid),
         "the server standing is the one the update launched"
     );
-    sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        rig.servers.servers_running(),
-        1,
-        "the Keeper launched no server of its own"
-    );
-    let logs = std::fs::read_dir(rig.config().state_dir().join("log"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| {
-            format!(
-                "== {}\n{}",
-                entry.file_name().to_string_lossy(),
-                std::fs::read_to_string(entry.path()).unwrap_or_default()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
     assert!(
         keeper.try_wait().unwrap().is_none(),
-        "the Keeper keeps on:\n{logs}\n{}",
-        rig.update_log()
+        "the Keeper never took the update for a crash, which with no login start to keep would have ended it:\n{}",
+        rig.logs()
     );
-    keeper.kill().await.unwrap();
+    assert_eq!(
+        rig.logs_of("-server-"),
+        2,
+        "no server but v1 and v2 was ever launched:\n{}",
+        rig.logs()
+    );
+    // The Keeper was looking all along: a crash now, which an update never is, ends it as one would have then.
+    let mut system = sysinfo::System::new().unwrap();
+    let pid = sysinfo::Pid::from_u32(new.identity.pid);
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).unwrap().kill();
+    rig.until_logged(
+        "the Keeper finding the crash",
+        "-keeper-",
+        "the channel's login start was removed",
+    )
+    .await;
+    let _ = keeper.wait().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1246,10 +1397,15 @@ async fn what_an_apply_that_never_finished_left_is_swept_as_the_server_starts() 
     let journal = ApplyJournal {
         from_version: V1.to_owned(),
         target_version: V2.to_owned(),
-        phase: ApplyPhase::Replacing,
+        // It had started the new version, which the server now starting is: what it set aside is let go.
+        phase: ApplyPhase::Starting,
         install_kind: InstallKind::Bare,
         started_at: shaman::protocol::SessionTimestamp(1),
-        backup_paths: vec![staged.clone(), backup.clone()],
+        replacements: vec![JournalReplacement {
+            installed: rig.install.clone(),
+            staged: staged.clone(),
+            set_aside: backup.clone(),
+        }],
         db_backup_path: Some(updates.join("backup/0.1.0/shaman.db")),
     };
     std::fs::write(
@@ -1294,6 +1450,7 @@ async fn shaman_update_with_no_server_running_swaps_the_install_and_starts_none(
     std::fs::copy(v2(), payload.join(exe("shaman"))).unwrap();
     std::fs::create_dir_all(config.state_dir()).unwrap();
     let handoff = ApplyHandoff {
+        apply_id: uuid::Uuid::new_v4(),
         from_version: V1.parse().unwrap(),
         target_version: V2.parse().unwrap(),
         install_kind: InstallKind::Bare,

@@ -193,6 +193,40 @@ pub(crate) fn classify(
     (InstallKind::Bare, exe.to_path_buf())
 }
 
+/// The `shaman` an install of `kind` at `install_path` runs on `platform`: the install itself where it is a bare
+/// `shaman`, the one the desktop app carries otherwise.
+pub(crate) fn installed_shaman(
+    kind: InstallKind,
+    install_path: &Path,
+    platform: Platform,
+) -> PathBuf {
+    match (kind, platform) {
+        (InstallKind::Bare, _) => install_path.to_path_buf(),
+        (InstallKind::Desktop, Platform::MacOs) => install_path.join("Contents/Helpers/shaman"),
+        (InstallKind::Desktop, _) => install_path.join(platform.exe("shaman")),
+    }
+}
+
+/// The desktop app of an install of `kind` at `install_path` on `platform`, where it has one: the executable that
+/// runs as the app, and what is opened to start it — the bundle on macOS, the executable elsewhere.
+pub(crate) fn installed_desktop(
+    kind: InstallKind,
+    install_path: &Path,
+    platform: Platform,
+) -> Option<(PathBuf, PathBuf)> {
+    match (kind, platform) {
+        (InstallKind::Bare, _) => None,
+        (InstallKind::Desktop, Platform::MacOs) => Some((
+            install_path.join("Contents/MacOS/shaman-desktop"),
+            install_path.to_path_buf(),
+        )),
+        (InstallKind::Desktop, _) => {
+            let exe = install_path.join(platform.exe("shaman-desktop"));
+            Some((exe.clone(), exe))
+        }
+    }
+}
+
 /// The directory an update of `target`, of `kind`, writes in: beside a bare `shaman` or a macOS app bundle, which
 /// are swapped for their replacements there, and in the directory a Windows or Linux desktop install is, whose files
 /// are each swapped in place.

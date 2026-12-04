@@ -22,7 +22,8 @@ use crate::{
 
 const STATE_FILE: &str = "state.json";
 const STAGED: &str = "staged";
-const HANDOFF_FILE: &str = "handoff.json";
+/// The handoff a Server writes for an apply helper, which the helper, or the sweep after one, removes.
+pub(crate) const HANDOFF_FILE: &str = "handoff.json";
 
 /// A release staged and verified, ready to apply.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,6 +94,8 @@ impl StoredState {
 /// --handoff <path>` reads it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApplyHandoff {
+    /// This apply's own id, which what its helper leaves the Server names.
+    pub apply_id: Uuid,
     pub from_version: Version,
     pub target_version: Version,
     pub install_kind: InstallKind,

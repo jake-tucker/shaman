@@ -1848,6 +1848,19 @@ async fn start(
     let settings = Arc::new(watch::channel(SettingsSnapshot::default()).0);
     let opening_settings = config_documents.load();
 
+    // What an update's helper that never finished left is resolved now, holding the election and before storage is
+    // opened, so a database it was rolling back is put back first (ADR-0100). Where it put back an installed binary,
+    // this process may not be the build installed now, so it ends, for the next launch to run the one that is.
+    match crate::updater::sweep_unfinished_apply(
+        &config.data_dir().join("updates"),
+        config.data_dir(),
+    ) {
+        Ok(false) => {}
+        Ok(true) => anyhow::bail!(
+            "an update that never finished was put back; start Shaman again to run the version installed"
+        ),
+        Err(why) => tracing::error!("what an update that never finished left is kept: {why}"),
+    }
     let repository = StorageRepository::open(config.data_dir())
         .await
         .context("initialize Session repository")?
