@@ -261,3 +261,121 @@ async fn stopping_a_subagent_here_stops_what_it_delegated_to_a_remote_too() {
     assert_eq!(stopped["stopped"], json!(true), "{stopped}");
     paired.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_message_whose_answer_is_lost_is_sent_again_and_reaches_the_remote_subagent_once() {
+    let mut paired = PairedServers::start(
+        "remote-delegation-send-again",
+        ServerTimings {
+            remote_reach_timeout: std::time::Duration::from_millis(500),
+            remote_subagent_attempt_interval: std::time::Duration::from_millis(20),
+            ..timings()
+        },
+    )
+    .await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    complete(&provider).await;
+    steered_reports(&mut delegating.caller_provider).await;
+
+    paired.serving.route_mut().lose_answers();
+    let (sent, ()) = tokio::join!(
+        answer(
+            &mut delegating.client,
+            "send_to_subagent",
+            json!({ "id": session_id, "message": "Now map the tests." }),
+        ),
+        async {
+            let turn = timeout(PROGRESS_DEADLINE, provider.next_turn())
+                .await
+                .expect("the message reaches the Subagent though its answer is lost");
+            turn.succeed();
+            paired.serving.route_mut().set_online(true).await;
+        },
+    );
+    assert_eq!(sent["delivered"], json!("resumed"), "{sent}");
+    assert!(
+        timeout(std::time::Duration::from_millis(300), provider.next_turn())
+            .await
+            .is_err(),
+        "the message sent again reaches the Subagent once"
+    );
+    read_until(
+        &paired.peer,
+        delegating.caller,
+        "the resumed stretch stands one row",
+        |snapshot| rows_for(snapshot, session_id).len() == 2,
+    )
+    .await;
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_message_the_remote_never_answers_is_refused_saying_to_read_the_subagent_first() {
+    let mut paired = PairedServers::start(
+        "remote-delegation-send-unanswered",
+        ServerTimings {
+            remote_reach_timeout: std::time::Duration::from_millis(300),
+            remote_subagent_attempt_interval: std::time::Duration::from_millis(20),
+            ..timings()
+        },
+    )
+    .await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, provider) = working_remote(&mut paired, &mut delegating).await;
+    complete(&provider).await;
+    steered_reports(&mut delegating.caller_provider).await;
+    paired.serving.route_mut().set_online(false).await;
+
+    let refused = delegating
+        .client
+        .refusal(
+            "send_to_subagent",
+            json!({ "id": session_id, "message": "Now map the tests." }),
+        )
+        .await;
+
+    assert!(
+        refused.contains("It may or may not have reached the subagent"),
+        "{refused}"
+    );
+    assert!(refused.contains("read_subagent"), "{refused}");
+    assert!(refused.contains(&session_id.to_string()), "{refused}");
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remote_renamed_here_names_its_subagents_by_the_new_name() {
+    use crate::session_integration::subagent_tree::open_tree;
+
+    let mut paired = PairedServers::start("remote-delegation-renamed", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, _provider) = working_remote(&mut paired, &mut delegating).await;
+
+    let renamed = paired
+        .peer
+        .ask(
+            Method::POST,
+            &format!("/v1/pairing/remotes/{REMOTE}/name"),
+            Some(&json!({ "name": "atelier" })),
+        )
+        .await;
+    assert!(renamed.status().is_success(), "{:?}", renamed.text().await);
+
+    let descriptor = paired.peer.descriptor();
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let (tree, _) = open_tree(&descriptor, delegating.caller).await;
+            if tree.subagents[0].origin.as_deref() == Some("atelier") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the tree names the remote Subagent by its Remote's new name");
+    let read = delegating.client.read_subagent(session_id).await;
+    assert_eq!(read["origin"], json!("atelier"), "{read}");
+    assert_eq!(read["status"], json!("working"), "{read}");
+    paired.shutdown().await;
+}

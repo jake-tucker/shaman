@@ -55,16 +55,16 @@ async fn interrupting_the_parent_while_the_remote_is_unheard_stops_it_here_at_on
         "{:?}",
         interrupted.text().await
     );
-    read_until(
-        &paired.peer,
-        delegating.caller,
-        "the remote Subagent's row settles interrupted here at once",
-        |snapshot| {
-            latest_row_status(snapshot, session_id).map(|(status, _)| status)
-                == Some(ActivityStatus::Interrupted)
-        },
-    )
-    .await;
+    let parent = read_session(&paired.peer, delegating.caller).await;
+    assert_eq!(
+        latest_row_status(&parent, session_id).map(|(status, _)| status),
+        Some(ActivityStatus::Interrupted),
+        "the remote Subagent's row settles interrupted here as the interrupt answers"
+    );
+    assert_eq!(
+        parent.session.working_since, None,
+        "and the parent works no longer"
+    );
 
     paired.serving.route_mut().set_online(true).await;
     timeout(PROGRESS_DEADLINE, provider.next_interrupt())
@@ -95,11 +95,36 @@ async fn a_restart_of_the_parents_server_fails_the_open_remote_row_and_stops_the
     drop(delegating);
 
     paired.peer = paired.peer.restart().await;
-
-    timeout(PROGRESS_DEADLINE, provider.next_interrupt())
+    let interrupt = timeout(PROGRESS_DEADLINE, provider.next_interrupt())
         .await
-        .expect("the restarted Server stops the remote Subagent it can no longer report")
-        .succeed();
+        .expect("the restarted Server stops the remote Subagent it can no longer report");
+
+    // A Client watching the tree has the Subagent followed again while its
+    // Remote still says it works: it reads as the restart left it, and
+    // sets no one Working.
+    let descriptor = paired.peer.descriptor();
+    let (_tree, _watching) = open_tree(&descriptor, caller).await;
+    until_followed(&paired).await;
+    let (tree, _) = open_tree(&descriptor, caller).await;
+    assert_eq!(tree.subagents[0].status, ActivityStatus::Failed, "{tree:?}");
+    assert_eq!(tree.top_level.working_since, None);
+    interrupt.succeed();
+    provider
+        .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
+        .await;
+    // Its Remote's report of the stretch it stopped comes before its reading
+    // of the Subagent stopped, which the tree then shows.
+    timeout(PROGRESS_DEADLINE, async {
+        loop {
+            let (tree, _) = open_tree(&descriptor, caller).await;
+            if tree.subagents[0].status == ActivityStatus::Interrupted {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the watched tree hears the remote Subagent stopped");
     let parent = read_until(
         &paired.peer,
         caller,
@@ -115,6 +140,123 @@ async fn a_restart_of_the_parents_server_fails_the_open_remote_row_and_stops_the
         None,
         "with no duration (ADR 0029)"
     );
+    assert_eq!(parent.session.working_since, None);
+    // The stop's late report woke no one, nor waits for the parent's next
+    // Turn.
+    assert!(
+        next_turns_reports(&mut paired.peer, caller)
+            .await
+            .is_empty(),
+        "a report of work the restart let go of is told no one"
+    );
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_owed_a_remote_is_owed_it_no_longer_once_the_parents_server_restarts() {
+    let mut paired = PairedServers::start("remote-delegation-stop-dropped", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (_session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    paired.serving.route_mut().set_online(false).await;
+    let interrupt_path = format!("/v1/sessions/{}/interrupt", delegating.caller);
+    let (interrupted, ()) = tokio::join!(
+        paired.peer.ask(Method::POST, &interrupt_path, None),
+        async {
+            timeout(
+                PROGRESS_DEADLINE,
+                delegating.caller_provider.next_interrupt(),
+            )
+            .await
+            .expect("the interrupt reaches the parent's own Provider")
+            .succeed();
+            delegating
+                .caller_provider
+                .emit_and_wait_until_observed(ProviderEvent::TurnInterrupted)
+                .await;
+        },
+    );
+    assert!(interrupted.status().is_success());
+    drop(delegating);
+
+    paired.peer = paired.peer.restart().await;
+    paired.serving.route_mut().set_online(true).await;
+
+    assert!(
+        timeout(
+            std::time::Duration::from_millis(500),
+            provider.next_interrupt()
+        )
+        .await
+        .is_err(),
+        "a stop owed before the restart is owed no longer"
+    );
+    paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_remote_revoking_this_server_fails_its_working_subagent_tells_the_parent_and_lets_it_go()
+{
+    let mut paired = PairedServers::start("remote-delegation-revoked", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (session_id, _provider) = working_remote(&mut paired, &mut delegating).await;
+    let descriptor = paired.peer.descriptor();
+    let (tree, mut updates) = open_tree(&descriptor, delegating.caller).await;
+    let mut revision = tree.revision;
+    let peer_id = paired
+        .serving
+        .peers()
+        .await
+        .into_iter()
+        .find(|peer| peer.fingerprint == paired.peer_fingerprint)
+        .expect("the Serving Server lists its Peer")
+        .id;
+    let revoke_path = format!("/v1/pairing/peers/{peer_id}");
+
+    let (waited, revoked) = tokio::join!(
+        delegating.client.call_tool(
+            "wait_subagents",
+            json!({ "ids": [session_id], "timeout_seconds": 600 }),
+        ),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            paired.serving.ask(Method::DELETE, &revoke_path, None).await
+        },
+    );
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    assert_eq!(waited["isError"], json!(true), "{waited}");
+
+    let report = the_subagent_report(&steered_reports(&mut delegating.caller_provider).await);
+    assert!(report.contains("failed"), "{report}");
+    assert!(
+        report.contains("no longer holds it") || report.contains("pairing"),
+        "{report}"
+    );
+    let parent = read_until(
+        &paired.peer,
+        delegating.caller,
+        "the working remote row settles failed as the Remote lets this Server go",
+        |snapshot| {
+            latest_row_status(snapshot, session_id).map(|(status, _)| status)
+                == Some(ActivityStatus::Failed)
+        },
+    )
+    .await;
+    assert_eq!(
+        latest_row_status(&parent, session_id).and_then(|(_, duration)| duration),
+        None
+    );
+    timeout(
+        PROGRESS_DEADLINE,
+        changes_until(&mut updates, &mut revision, |change| {
+            matches!(
+                change,
+                SubagentTreeChange::SubagentRemoved { session_id: removed, .. }
+                    if *removed == session_id
+            )
+        }),
+    )
+    .await
+    .expect("the remote Subagent leaves the parent's tree");
     paired.shutdown().await;
 }
 
@@ -197,8 +339,6 @@ async fn deleting_the_parent_while_the_remote_is_unheard_deletes_the_subagent_th
 
 #[tokio::test]
 async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_is_deleted() {
-    use crate::session_integration::repositories::git;
-
     let mut paired = PairedServers::start(
         "remote-delegation-spawn-lost",
         ServerTimings {
@@ -210,50 +350,16 @@ async fn a_spawn_whose_answer_is_lost_is_refused_and_what_it_left_on_the_remote_
         },
     )
     .await;
-    // The Remote's Repository checks out a file through a filter that says
-    // it holds and then holds until the test releases it, so a spawn naming
-    // a Worktree there is answered only then.
-    let repository = paired.serving.workspace().join("atlas");
-    let holding = paired.serving.workspace().join("holding");
-    let release = paired.serving.workspace().join("release");
-    std::fs::create_dir_all(&repository).expect("create a Repository");
-    git(&repository, &["init", "-b", "main"]);
-    std::fs::write(repository.join(".gitattributes"), "held.txt filter=held\n")
-        .expect("write the attributes");
-    std::fs::write(repository.join("held.txt"), "held\n").expect("write the held file");
-    git(&repository, &["add", "."]);
-    git(
-        &repository,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    );
-    let posix = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
-    git(
-        &repository,
-        &[
-            "config",
-            "filter.held.smudge",
-            &format!(
-                "sh -c 'touch \"{}\"; while [ ! -f \"{}\" ]; do sleep 0.05; done; cat'",
-                posix(&holding),
-                posix(&release)
-            ),
-        ],
-    );
+    let held = HeldRepository::on(&paired.serving);
     let mut delegating = delegating(&mut paired.peer).await;
-    let mut spawn = remote_researcher(&repository);
+    let mut spawn = remote_researcher(&held.repository);
     spawn["worktree"] = json!("map-seams");
 
     let (refused, ()) = tokio::join!(delegating.client.refusal("spawn_subagent", spawn), async {
-        timeout(PROGRESS_DEADLINE, async {
-            while !holding.exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the spawn reaches the Remote");
+        held.until_holding().await;
         // What the Remote answers from here on is lost on its way back.
         paired.serving.route_mut().lose_answers();
-        std::fs::write(&release, "").expect("release the held checkout");
+        held.release();
     },);
     assert!(refused.contains("No subagent was spawned"), "{refused}");
     let parent = read_session(&paired.peer, delegating.caller).await;
@@ -387,5 +493,190 @@ async fn the_parents_tree_still_names_its_remote_subagent_after_the_parents_serv
     assert_eq!(entry.session_id, session_id);
     assert_eq!(entry.origin.as_deref(), Some(REMOTE));
     assert_eq!(entry.name, "Researcher");
+    paired.shutdown().await;
+}
+
+/// Waits until the Peer of `paired` follows something on the Serving
+/// Server: its route carries something back in each of several spans a
+/// followed stream's keep-alive fills.
+async fn until_followed(paired: &PairedServers) {
+    timeout(PROGRESS_DEADLINE, async {
+        let mut carrying = 0;
+        let mut answered = paired.serving.route().answered_bytes();
+        while carrying < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let now = paired.serving.route().answered_bytes();
+            carrying = if now > answered { carrying + 1 } else { 0 };
+            answered = now;
+        }
+    })
+    .await
+    .expect("the Peer follows the Serving Server's stream");
+}
+
+/// The Reports at the head of the next Turn of `session_id` on `server`,
+/// begun by a Prompt the user admits now.
+async fn next_turns_reports(server: &mut HostedServer, session_id: SessionId) -> Vec<Report> {
+    let admitted = server
+        .ask(
+            Method::POST,
+            &format!("/v1/sessions/{session_id}/prompts"),
+            Some(&json!({
+                "prompt": {
+                    "id": PromptId::new(),
+                    "text": "Carry on",
+                    "skill_invocations": [],
+                    "attachments": [],
+                },
+                "delivery": "queue",
+            })),
+        )
+        .await;
+    assert!(
+        admitted.status().is_success(),
+        "{:?}",
+        admitted.text().await
+    );
+    let start = timeout(PROGRESS_DEADLINE, server.provider.next_start())
+        .await
+        .expect("the Prompt starts the parent's Provider again");
+    let mut session = start.succeed(AgentIdentity {
+        agent: AgentId::new("claude-agent"),
+        selection: claude("opus"),
+    });
+    let turn = timeout(PROGRESS_DEADLINE, session.next_turn())
+        .await
+        .expect("the Prompt begins a Turn");
+    let reports = turn.reports().to_vec();
+    turn.succeed();
+    reports
+}
+
+/// A Repository on a Serving Server whose checkout of one file holds — once
+/// it says it holds — until the test releases it, so a spawn there naming a
+/// Worktree is answered only then. Its filter runs a script whose paths are
+/// quoted whatever they hold.
+struct HeldRepository {
+    repository: std::path::PathBuf,
+    holding: std::path::PathBuf,
+    release: std::path::PathBuf,
+}
+
+impl HeldRepository {
+    fn on(server: &HostedServer) -> Self {
+        use crate::session_integration::repositories::git;
+
+        let root = server.workspace().join("held ' place");
+        let held = Self {
+            repository: root.join("atlas"),
+            holding: root.join("holding"),
+            release: root.join("release"),
+        };
+        std::fs::create_dir_all(&held.repository).expect("create a Repository");
+        git(&held.repository, &["init", "-b", "main"]);
+        std::fs::write(
+            held.repository.join(".gitattributes"),
+            "held.txt filter=held\n",
+        )
+        .expect("write the attributes");
+        std::fs::write(held.repository.join("held.txt"), "held\n").expect("write the held file");
+        git(&held.repository, &["add", "."]);
+        git(
+            &held.repository,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
+        );
+        let script = root.join("hold.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "touch {}\nwhile [ ! -f {} ]; do sleep 0.05; done\ncat\n",
+                shell_quoted(&held.holding),
+                shell_quoted(&held.release)
+            ),
+        )
+        .expect("write the filter");
+        git(
+            &held.repository,
+            &[
+                "config",
+                "filter.held.smudge",
+                &format!("sh {}", shell_quoted(&script)),
+            ],
+        );
+        held
+    }
+
+    /// Waits until a checkout holds.
+    async fn until_holding(&self) {
+        timeout(PROGRESS_DEADLINE, async {
+            while !self.holding.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the spawn reaches the Remote");
+    }
+
+    fn release(&self) {
+        std::fs::write(&self.release, "").expect("release the held checkout");
+    }
+}
+
+/// `path` as a POSIX shell reads it whole, whatever it holds: in single
+/// quotes, each one within closed, escaped and opened again.
+fn shell_quoted(path: &std::path::Path) -> String {
+    let posix = path.to_string_lossy().replace('\\', "/");
+    format!("'{}'", posix.replace('\'', "'\\''"))
+}
+
+#[tokio::test]
+async fn a_spawn_whose_first_answer_is_lost_is_asked_again_and_spawns_once() {
+    let mut paired = PairedServers::start(
+        "remote-delegation-spawn-again",
+        ServerTimings {
+            remote_worktree_timeout: std::time::Duration::from_millis(1_500),
+            remote_subagent_attempt_interval: std::time::Duration::from_millis(20),
+            ..timings()
+        },
+    )
+    .await;
+    let held = HeldRepository::on(&paired.serving);
+    let mut delegating = delegating(&mut paired.peer).await;
+    let mut spawn = remote_researcher(&held.repository);
+    spawn["worktree"] = json!("map-seams");
+
+    let (answered, mut spawned) = tokio::join!(
+        delegating.client.call_tool("spawn_subagent", spawn),
+        async {
+            held.until_holding().await;
+            // The Remote's answer to the first ask is lost; once it has
+            // spawned, its answers come back again.
+            paired.serving.route_mut().lose_answers();
+            held.release();
+            let start = timeout(PROGRESS_DEADLINE, paired.serving.provider.next_start())
+                .await
+                .expect("the Remote spawns the Subagent");
+            paired.serving.route_mut().set_online(true).await;
+            start.succeed(AgentIdentity {
+                agent: AgentId::new("claude-agent"),
+                selection: claude("haiku"),
+            })
+        },
+    );
+    assert_ne!(answered["isError"], json!(true), "{answered}");
+    assert_eq!(answered["structuredContent"]["origin"], json!(REMOTE));
+    timeout(PROGRESS_DEADLINE, spawned.next_turn())
+        .await
+        .expect("its Delegation reaches it")
+        .succeed();
+    assert!(
+        timeout(
+            std::time::Duration::from_millis(300),
+            paired.serving.provider.next_start()
+        )
+        .await
+        .is_err(),
+        "the spawn asked again spawns nothing more"
+    );
     paired.shutdown().await;
 }
