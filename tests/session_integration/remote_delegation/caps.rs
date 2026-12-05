@@ -92,12 +92,7 @@ async fn the_spawning_servers_depth_cap_refuses_a_remote_spawn_before_the_remote
     assert!(refused.contains("broker.maxDepth"), "{refused}");
     assert!(refused.contains("nothing was spawned"), "{refused}");
     assert!(
-        timeout(
-            std::time::Duration::from_millis(200),
-            paired.serving.provider.next_start()
-        )
-        .await
-        .is_err(),
+        paired.serving.provider.try_next_start().is_none(),
         "nothing is spawned on the Remote"
     );
     paired.shutdown().await;
