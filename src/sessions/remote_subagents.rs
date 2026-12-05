@@ -113,11 +113,15 @@ impl OpenRow {
 
 /// A Delegation queued behind a remote brokered Subagent's work, which its
 /// Remote names by the act it was sent as once it begins: the Session whose
-/// Agent sent it, and what its row is to describe.
+/// Agent sent it, what its row is to describe, and how many fresh readings
+/// of the Subagent this Server had asked for when its Remote answered that
+/// it queued, so none asked for earlier, which may tell of the Subagent
+/// before it was queued, can drop it.
 #[derive(Clone, Debug)]
 struct QueuedRemote {
     holder: SessionId,
     description: String,
+    readings_asked: u64,
 }
 
 /// One remote brokered Subagent this Server's Session spawned.
@@ -140,6 +144,9 @@ struct RemoteLink {
     /// Whether its Remote does not answer now.
     unanswered: bool,
     queued: HashMap<ActId, QueuedRemote>,
+    /// How many fresh readings of it — each stream opening with one, and
+    /// each read — this Server has asked its Remote for.
+    readings_asked: u64,
     /// The Questionnaires asked in its tree a Sidekick was told of, by their
     /// Activities.
     told_questionnaires: HashSet<ActivityId>,
@@ -187,15 +194,28 @@ impl RemoteLink {
                 || !self.meta.open_rows.is_empty())
     }
 
-    /// Takes up how its Remote says it stands now. A Remote holding
-    /// nothing queued behind it with nothing working begins nothing more, so
-    /// whatever this Server held queued there was dropped — by a stop, a
-    /// failure, or the Remote restarting — and is owed no longer.
-    fn take_reading(&mut self, reading: RemoteReading) {
-        if reading.queued_delegations == 0 && reading.status != BrokeredSubagentStatus::Working {
-            self.queued.clear();
+    /// Takes up how its Remote said it stood in the reading this Server
+    /// asked for as the `asked`th. A Remote holding nothing queued behind it
+    /// with nothing working begins nothing more, so whatever this Server
+    /// held queued there before asking was dropped, and is owed no longer.
+    fn take_fresh_reading(&mut self, asked: u64, reading: RemoteReading) {
+        if holds_nothing_queued(&reading) {
+            self.queued
+                .retain(|_, queued| queued.readings_asked >= asked);
         }
         self.meta.reading = reading;
+    }
+
+    /// Whether its Remote last said along its stream that it holds nothing
+    /// queued behind its work while this Server holds some queued there.
+    /// Such a reading drops nothing: it may have been told before a
+    /// Delegation whose queueing was answered sooner. Most drops are told
+    /// otherwise — a failure, or a stop by anyone but this Server, in a
+    /// Report; a stop this Server asked, in the stop's answer; a restart of
+    /// the Remote, in the snapshot opening the next stream — but a stop
+    /// whose answer was lost is not, so a fresh reading is to settle it.
+    fn queue_in_doubt(&self) -> bool {
+        !self.queued.is_empty() && holds_nothing_queued(&self.meta.reading)
     }
 
     /// Takes it up again for a Delegation from `holder`'s Agent.
@@ -280,6 +300,12 @@ impl RemoteLink {
             .count();
         own.saturating_add(u32::try_from(beneath).unwrap_or(u32::MAX))
     }
+}
+
+/// Whether a remote brokered Subagent reading as `reading` holds nothing
+/// queued behind its work there and does nothing, so begins nothing more.
+fn holds_nothing_queued(reading: &RemoteReading) -> bool {
+    reading.queued_delegations == 0 && reading.status != BrokeredSubagentStatus::Working
 }
 
 /// The Marker an entry reads for a remote brokered Subagent standing as
@@ -495,6 +521,7 @@ impl SessionStore {
                 interventions: Vec::new(),
                 unanswered: false,
                 queued: HashMap::new(),
+                readings_asked: 0,
                 told_questionnaires: HashSet::new(),
             };
             if meta.let_go.is_none()
@@ -698,6 +725,7 @@ impl SessionStore {
             interventions: Vec::new(),
             unanswered: false,
             queued: HashMap::new(),
+            readings_asked: 0,
             told_questionnaires: HashSet::new(),
         };
         let activity_id = state.stand_remote_row(
@@ -792,10 +820,12 @@ impl SessionStore {
     }
 
     /// Takes up how the Remote of `subagent` says it stands now, read
-    /// rather than streamed.
+    /// rather than streamed, in the `asked`th fresh reading this Server
+    /// asked for, as [`RemoteLink::take_fresh_reading`] takes it.
     pub(crate) fn take_up_remote_reading(
         &self,
         subagent: SessionId,
+        asked: u64,
         reading: RemoteReading,
     ) -> Option<Persist> {
         let mut state = self
@@ -803,10 +833,12 @@ impl SessionStore {
             .lock()
             .expect("Session store lock is not poisoned");
         let link = state.remote_subagents.links.get_mut(&subagent)?;
-        if link.meta.reading == reading {
+        let queued = link.queued.len();
+        let unchanged = link.meta.reading == reading;
+        link.take_fresh_reading(asked, reading);
+        if unchanged && link.queued.len() == queued {
             return None;
         }
-        link.take_reading(reading);
         let parent = link.parent;
         state.remote_moved(&self.storage, parent);
         Some(Persist::Later)
@@ -938,6 +970,37 @@ impl SessionStore {
         Some(link.owes_more() || link.pending_stop || watched)
     }
 
+    /// Counts that this Server is asking the Remote of `subagent` for a
+    /// fresh reading of it, opening a stream or reading it, answering which
+    /// that is; `0` where it is held no more.
+    pub(crate) fn remote_reading_asked(&self, subagent: SessionId) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .expect("Session store lock is not poisoned");
+        state
+            .remote_subagents
+            .links
+            .get_mut(&subagent)
+            .map_or(0, |link| {
+                link.readings_asked += 1;
+                link.readings_asked
+            })
+    }
+
+    /// Whether what the Remote of `subagent` last said along its stream
+    /// leaves the Delegations queued there in doubt, for a fresh reading to
+    /// settle: see [`RemoteLink::queue_in_doubt`].
+    pub(crate) fn remote_queue_in_doubt(&self, subagent: SessionId) -> bool {
+        self.state
+            .lock()
+            .expect("Session store lock is not poisoned")
+            .remote_subagents
+            .links
+            .get(&subagent)
+            .is_some_and(RemoteLink::queue_in_doubt)
+    }
+
     /// The sequence number of the last event of `subagent`'s stream taken up.
     pub(crate) fn remote_last_seq(&self, subagent: SessionId) -> Option<u64> {
         self.state
@@ -992,7 +1055,9 @@ impl SessionStore {
     /// and the events it kept past what was taken up before, each taken up
     /// in turn. Every event it kept came before its reading, so how it
     /// stands is what that reading says once they are all taken up, however
-    /// any of them — a queued Delegation beginning — set it meanwhile. A
+    /// any of them — a queued Delegation beginning — set it meanwhile. That
+    /// reading is the `asked`th this Server asked for, and is taken as
+    /// [`RemoteLink::take_fresh_reading`] takes it. A
     /// stretch whose row still stands open here with nothing more working
     /// there settled while its Remote was not heard, telling no one — a
     /// restart of the Remote fails it so (ADR 0029) — and is settled and
@@ -1000,6 +1065,7 @@ impl SessionStore {
     pub(crate) fn take_up_remote_snapshot(
         &self,
         subagent: SessionId,
+        asked: u64,
         snapshot: BrokeredSubagentSnapshotEvent,
     ) -> Option<Persist> {
         let mut state = self
@@ -1024,7 +1090,7 @@ impl SessionStore {
         }
         if let Some(link) = state.remote_subagents.links.get_mut(&subagent) {
             link.last_seq = link.last_seq.max(snapshot.seq);
-            link.take_reading(snapshot.reading);
+            link.take_fresh_reading(asked, snapshot.reading);
         }
         if state.settle_rows_unheard(&self.storage, subagent) {
             persist = Persist::Now;
@@ -1119,11 +1185,13 @@ impl SessionStore {
         let Some(link) = state.remote_subagents.links.get_mut(&subagent) else {
             return;
         };
+        let readings_asked = link.readings_asked;
         link.queued.insert(
             act,
             QueuedRemote {
                 holder: caller,
                 description,
+                readings_asked,
             },
         );
         link.taken_up_by(caller);
@@ -1543,10 +1611,7 @@ impl SessionStoreState {
         }
         match event {
             BrokeredSubagentEvent::ReadingChanged { reading } => {
-                self.remote_subagents
-                    .links
-                    .get_mut(&subagent)?
-                    .take_reading(reading);
+                self.remote_subagents.links.get_mut(&subagent)?.meta.reading = reading;
                 Some(Persist::Later)
             }
             BrokeredSubagentEvent::TreeChanged { update } => {
@@ -2333,6 +2398,81 @@ mod tests {
         row.cached_meta_json = serde_json::to_string(&meta).unwrap();
         row.pending_stop = stop_owed;
         row
+    }
+
+    #[tokio::test]
+    async fn only_a_reading_asked_for_after_a_delegation_queued_says_its_remote_dropped_it() {
+        let (_writer, store, parent, _directories) = one_session().await;
+        let row = recorded(parent, BrokeredSubagentStatus::Completed, false, 0);
+        let subagent = row.session_id;
+        let idle = serde_json::from_str::<RemoteMeta>(&row.cached_meta_json)
+            .unwrap()
+            .reading;
+        store.take_up_remote_subagents(vec![row]);
+        let opening = |seq: u64| BrokeredSubagentSnapshotEvent {
+            seq,
+            reading: idle.clone(),
+            tree: serde_json::from_value(serde_json::json!({
+                "revision": 1,
+                "top_level": {
+                    "session_id": subagent,
+                    "title": "Map the seams",
+                    "workspace_path": "studio",
+                },
+                "subagents": [],
+            }))
+            .unwrap(),
+            interventions: Vec::new(),
+            buffered_events: Vec::new(),
+        };
+        let queued_still = |store: &SessionStore| {
+            store
+                .remote_subagent_reading(subagent)
+                .is_some_and(|reading| reading.owes_more)
+        };
+
+        // A stream is asked for, and a Delegation is queued there and
+        // answered so before that stream opens or a reading told before the
+        // Delegation arrives.
+        let asked_before = store.remote_reading_asked(subagent);
+        store.queue_remote_delegation(parent, subagent, ActId::new(), "Next".to_owned());
+        store.take_up_remote_event(
+            subagent,
+            8,
+            BrokeredSubagentEvent::ReadingChanged {
+                reading: idle.clone(),
+            },
+        );
+        assert!(
+            queued_still(&store),
+            "a reading told along a stream drops nothing queued"
+        );
+        assert!(
+            store.remote_queue_in_doubt(subagent),
+            "but leaves it in doubt, for a fresh reading to settle"
+        );
+        store.take_up_remote_snapshot(subagent, asked_before, opening(9));
+        assert!(
+            queued_still(&store),
+            "nor does the opening of a stream asked for before it was queued"
+        );
+
+        let asked_after = store.remote_reading_asked(subagent);
+        store.take_up_remote_reading(subagent, asked_after, idle.clone());
+        assert!(
+            !queued_still(&store),
+            "a reading asked for after it was queued, saying nothing is queued or working \
+             there, says its Remote dropped it"
+        );
+        assert!(!store.remote_queue_in_doubt(subagent));
+
+        store.queue_remote_delegation(parent, subagent, ActId::new(), "Then".to_owned());
+        let asked_after = store.remote_reading_asked(subagent);
+        store.take_up_remote_snapshot(subagent, asked_after, opening(10));
+        assert!(
+            !queued_still(&store),
+            "as does the opening of a stream asked for after it was queued"
+        );
     }
 
     #[tokio::test]

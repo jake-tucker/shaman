@@ -63,10 +63,10 @@ use crate::protocol::{
     ActId, BROKERED_DELEGATIONS_PATH, BROKERED_EVENTS_PATH, BROKERED_READING_PATH,
     BROKERED_SUBAGENT_EVENT, BROKERED_SUBAGENT_SNAPSHOT_EVENT, BROKERED_SUBAGENTS_PATH,
     BrokeredDelegationDelivery, BrokeredDelegationOutcome, BrokeredEventsQuery,
-    BrokeredSubagentReading, BrokeredSubagentSnapshotEvent, REMOTE_PARENT_POSTURE_PATH,
-    SendBrokeredDelegationRequest, SendBrokeredDelegationResponse, SequencedBrokeredEvent,
-    SessionErrorCode, SessionId, SessionTimestamp, SpawnBrokeredSubagentRequest,
-    SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
+    BrokeredSubagentEvent, BrokeredSubagentReading, BrokeredSubagentSnapshotEvent,
+    REMOTE_PARENT_POSTURE_PATH, SendBrokeredDelegationRequest, SendBrokeredDelegationResponse,
+    SequencedBrokeredEvent, SessionErrorCode, SessionId, SessionTimestamp,
+    SpawnBrokeredSubagentRequest, SpawnBrokeredSubagentResponse, UpdateRemoteParentPostureRequest,
 };
 use crate::sessions::{
     BrokeredReadError, BrokeredSpawnCap, BrokeredSpawnError, Persist, RemoteDeletions,
@@ -566,17 +566,25 @@ impl SessionOperations {
             .sessions
             .remote_subagent_reading(subagent)
             .is_some_and(|reading| reading.unanswered);
+        if !unanswered {
+            self.read_afresh(&target).await;
+        }
+        self.sessions.remote_subagent_reading(subagent).map(Ok)
+    }
+
+    /// Reads how `target` stands from its Remote, taking up what it answers.
+    async fn read_afresh(&self, target: &RemoteTarget) {
+        let subagent = target.session_id;
+        let asked = self.sessions.remote_reading_asked(subagent);
         let path = BROKERED_READING_PATH.replace("{session_id}", &subagent.to_string());
-        if !unanswered
-            && let Ok(read) = self
-                .remotes
-                .get::<BrokeredSubagentReading>(&target.remote_name, &path)
-                .await
-            && let Some(persist) = self.sessions.take_up_remote_reading(subagent, read)
+        if let Ok(read) = self
+            .remotes
+            .get::<BrokeredSubagentReading>(&target.remote_name, &path)
+            .await
+            && let Some(persist) = self.sessions.take_up_remote_reading(subagent, asked, read)
         {
             self.remote_subagents.write(subagent, persist);
         }
-        self.sessions.remote_subagent_reading(subagent).map(Ok)
     }
 
     /// Sends the remote brokered Subagent `target` more work for the Agent
@@ -943,6 +951,7 @@ impl SessionOperations {
     /// ends, its Remote stops answering, or it is wanted followed no longer.
     async fn follow_once(&self, target: &RemoteTarget) -> Followed {
         let subagent = target.session_id;
+        let asked = self.sessions.remote_reading_asked(subagent);
         let path = brokered_events_path(
             subagent,
             BrokeredEventsQuery {
@@ -989,7 +998,7 @@ impl SessionOperations {
                             };
                             heard = true;
                             let persist =
-                                self.sessions.take_up_remote_snapshot(subagent, snapshot);
+                                self.sessions.take_up_remote_snapshot(subagent, asked, snapshot);
                             self.tell_owed(target).await;
                             persist
                         }
@@ -999,8 +1008,23 @@ impl SessionOperations {
                             else {
                                 continue;
                             };
-                            self.sessions
-                                .take_up_remote_event(subagent, event.seq, event.event)
+                            let reading = matches!(
+                                event.event,
+                                BrokeredSubagentEvent::ReadingChanged { .. }
+                            );
+                            let persist = self
+                                .sessions
+                                .take_up_remote_event(subagent, event.seq, event.event);
+                            // What was queued there is settled by a reading
+                            // asked for after it was.
+                            if reading && self.sessions.remote_queue_in_doubt(subagent) {
+                                let operations = self.clone();
+                                let target = target.clone();
+                                tokio::spawn(async move {
+                                    operations.read_afresh(&target).await;
+                                });
+                            }
+                            persist
                         }
                         _ => continue,
                     };
