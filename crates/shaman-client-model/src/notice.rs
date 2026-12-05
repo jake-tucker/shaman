@@ -417,6 +417,7 @@ impl ModelNotices {
             kind,
             identity,
             severity,
+            log: None,
         });
     }
 

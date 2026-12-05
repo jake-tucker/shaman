@@ -6534,6 +6534,7 @@ mod tests {
         let (invite, _) = watch::channel(crate::protocol::InviteStanding::default());
         let (offers, _) = watch::channel(crate::protocol::PairBackOffers::default());
         let (onboarded, _) = watch::channel(true);
+        let updates = watch::channel(updates::dev_build_snapshot()).0;
         let (standing, _) = watch::channel(crate::protocol::IdentityStanding {
             backing: crate::protocol::IdentityBacking::None,
             allow_software: None,
@@ -6564,7 +6565,10 @@ mod tests {
                 remotes,
                 identity: standing.subscribe(),
             },
-            onboarded.subscribe(),
+            OnboardingAndUpdates {
+                onboarded: onboarded.subscribe(),
+                updates: updates.subscribe(),
+            },
             Duration::from_secs(60),
         );
         pin_mut!(stream);

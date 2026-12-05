@@ -793,11 +793,14 @@ mod tests {
                 "{refused}"
             );
         }
-        for role in [
-            crate::broker::BrokerRole::Agent,
-            crate::broker::BrokerRole::Sidekick,
+        for profile in [
+            crate::broker::BrokerProfile::REACHING,
+            crate::broker::BrokerProfile::CONFINED,
+            crate::broker::BrokerProfile::PEERS,
+            crate::broker::BrokerProfile::CONFINED_PEERS,
+            crate::broker::BrokerProfile::SIDEKICK,
         ] {
-            for tool in crate::broker::tools::BrokerTool::offered_to(role) {
+            for tool in crate::broker::tools::BrokerTool::offered_to(profile) {
                 let name = tool.name();
                 assert!(
                     ![
