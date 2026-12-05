@@ -76,6 +76,21 @@ fn attached_window(platform: Platform) -> (Runtime<Window>, Replies<Desktop>) {
     (rt, replies)
 }
 
+/// Wheels the settings list until the row keyed `key` stands wholly within it.
+fn scroll_list_to(rt: &mut Runtime<Window>, key: &str) {
+    let list = rect(rt, SETTINGS_LIST_KEY);
+    let (x, y) = (list.x + list.w * 0.5, list.y + list.h * 0.5);
+    for _ in 0..32 {
+        let row = rect(rt, key);
+        if row.y >= list.y && row.bottom() <= list.bottom() {
+            return;
+        }
+        rt.wheel(x, y, if row.y < list.y { 120.0 } else { -120.0 });
+        rt.frame(1.0 / 60.0);
+    }
+    panic!("the settings list never brought {key:?} into view");
+}
+
 /// Extracts all `RuntimeRequest::MutateSetting` asks from `replies`.
 fn setting_mutations(replies: &mut Replies<Desktop>) -> Vec<(u64, SettingMutation)> {
     asked(replies)
@@ -532,7 +547,9 @@ fn only_modified_rows_show_dot_and_reset_and_reset_takes_pin_out() {
     assert!(find(&rt, &row_reset_key("sidebar.rowDensity")).is_none());
 
     // Clicking a switch row (`composer.collapsePastes`, default true) toggles it off, marks it modified,
-    // and clicking its Reset takes the pin out.
+    // and clicking its Reset takes the pin out. The "Software update" card heads General, so the row is scrolled to
+    // first.
+    scroll_list_to(&mut rt, &row_key("composer.collapsePastes"));
     press(&mut rt, &row_switch_key("composer.collapsePastes"));
     let switch_edits = setting_mutations(&mut replies);
     assert_eq!(switch_edits.len(), 1);
