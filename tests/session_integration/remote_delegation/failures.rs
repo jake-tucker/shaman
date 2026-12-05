@@ -202,8 +202,7 @@ async fn the_stop_a_restart_owes_a_remote_not_answering_reaches_it_once_it_answe
     paired.serving.route_mut().set_online(false).await;
 
     paired.peer = paired.peer.restart().await;
-    // Several retry intervals pass with the Remote not answering the stop.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_dialled_unanswered(&mut paired).await;
     paired.serving.route_mut().set_online(true).await;
 
     timeout(PROGRESS_DEADLINE, provider.next_interrupt())
@@ -211,6 +210,34 @@ async fn the_stop_a_restart_owes_a_remote_not_answering_reaches_it_once_it_answe
         .expect("the stop the restart owes reaches the Subagent once its Remote answers")
         .succeed();
     paired.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_stop_a_restart_owes_a_remote_not_answering_is_owed_it_still_past_another_restart() {
+    let mut paired = PairedServers::start("remote-delegation-restart-stop-kept", timings()).await;
+    let mut delegating = delegating(&mut paired.peer).await;
+    let (_session_id, mut provider) = working_remote(&mut paired, &mut delegating).await;
+    drop(delegating);
+    paired.serving.route_mut().set_online(false).await;
+
+    paired.peer = paired.peer.restart().await;
+    until_dialled_unanswered(&mut paired).await;
+    paired.peer = paired.peer.restart().await;
+    paired.serving.route_mut().set_online(true).await;
+
+    timeout(PROGRESS_DEADLINE, provider.next_interrupt())
+        .await
+        .expect("the stop the first restart owes reaches the Subagent past the second")
+        .succeed();
+    paired.shutdown().await;
+}
+
+/// Waits until the Peer of `paired` has dialled its Remote, offline, several
+/// times more: what it asks there has gone unanswered over retry intervals.
+async fn until_dialled_unanswered(paired: &mut PairedServers) {
+    let route = paired.serving.route_mut();
+    let dialled = route.opened_connections();
+    route.wait_for_opened_connections(dialled + 3).await;
 }
 
 #[tokio::test]

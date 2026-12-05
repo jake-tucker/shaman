@@ -440,10 +440,8 @@ pub(crate) struct TakenUp {
     pub(crate) orphans: Vec<RemoteSubagentRow>,
     /// Those whose records changed as they were taken up.
     pub(crate) rerecorded: Vec<SessionId>,
-    /// Those whose stretches this restart failed, each to be asked to stop
-    /// there until its Remote answers.
-    pub(crate) to_stop: Vec<RemoteTarget>,
-    /// Those wanted followed: owing more, or standing in a watched tree.
+    /// Those wanted followed: owing more, owed a stop, or standing in a
+    /// watched tree.
     pub(crate) to_follow: Vec<SessionId>,
 }
 
@@ -453,8 +451,9 @@ impl SessionStore {
     /// is owed a deletion on its Remote. One whose stretch stood open when
     /// Shaman stopped was told of by no one since, so its row settles as
     /// failed once its Transcript is read (ADR 0029), this Server lets go of
-    /// its work, and its Remote is to be asked to stop it; a stop owed from
-    /// before the restart is owed no longer. Each tree a Client already
+    /// its work, and its Remote is owed a stop. That stop is owed across
+    /// every restart until the Remote answers it or the Pairing ends; a stop
+    /// an interrupt owed is owed no longer. Each tree a Client already
     /// watches is told of what it holds.
     pub(crate) fn take_up_remote_subagents(&self, rows: Vec<RemoteSubagentRow>) -> TakenUp {
         let mut state = self
@@ -487,7 +486,11 @@ impl SessionStore {
                 created_at: row.created_at,
                 meta: meta.clone(),
                 last_seq: row.last_seq,
-                pending_stop: false,
+                // Only a restart lets go of work as failed, so a stop owed
+                // one let go of so is the stop a restart owes, still
+                // unanswered.
+                pending_stop: row.pending_stop
+                    && meta.let_go == Some(BrokeredSubagentStatus::Failed),
                 descendants: Vec::new(),
                 interventions: Vec::new(),
                 unanswered: false,
@@ -501,12 +504,12 @@ impl SessionStore {
                 meta.open_rows.clear();
                 meta.let_go = Some(BrokeredSubagentStatus::Failed);
                 link.meta = meta;
-                taken.to_stop.push(link.target());
+                link.pending_stop = true;
             }
             if link.row() != row {
                 taken.rerecorded.push(link.session_id);
             }
-            if link.owes_more() {
+            if link.owes_more() || link.pending_stop {
                 taken.to_follow.push(link.session_id);
             }
             let parent = link.parent;
@@ -1204,9 +1207,9 @@ impl SessionStore {
         state.remote_moved(&self.storage, parent);
     }
 
-    /// Takes up that the Remote of `subagent` could not be asked to stop it:
-    /// the stop is owed it once it answers, unless this Server restarts or
-    /// its Pairing ends first.
+    /// Takes up that the Remote of `subagent` could not be asked to stop it
+    /// as an interrupt asked: the stop is owed it once it answers, unless
+    /// this Server restarts or its Pairing ends first.
     pub(crate) fn remote_stop_owed(&self, subagent: SessionId) -> Option<Persist> {
         let mut state = self
             .state
@@ -2317,6 +2320,56 @@ mod tests {
             .expect("a spawn let go of frees its slot");
     }
 
+    /// `row` as recorded once this Server let go of its work as `status`
+    /// says, owing its Remote a stop where `stop_owed`.
+    fn let_go_of(
+        mut row: RemoteSubagentRow,
+        status: BrokeredSubagentStatus,
+        stop_owed: bool,
+    ) -> RemoteSubagentRow {
+        let mut meta = serde_json::from_str::<RemoteMeta>(&row.cached_meta_json).unwrap();
+        meta.open_rows.clear();
+        meta.let_go = Some(status);
+        row.cached_meta_json = serde_json::to_string(&meta).unwrap();
+        row.pending_stop = stop_owed;
+        row
+    }
+
+    #[tokio::test]
+    async fn the_stop_a_restart_owes_is_owed_past_the_next_restart_and_an_interrupts_is_not() {
+        let (_writer, store, parent, _directories) = one_session().await;
+        let working = || recorded(parent, BrokeredSubagentStatus::Working, true, 0);
+        let restart_owed = let_go_of(working(), BrokeredSubagentStatus::Failed, true);
+        let restart_answered = let_go_of(working(), BrokeredSubagentStatus::Failed, false);
+        let interrupt_owed = let_go_of(working(), BrokeredSubagentStatus::Stopped, true);
+
+        let taken = store.take_up_remote_subagents(vec![
+            restart_owed.clone(),
+            restart_answered.clone(),
+            interrupt_owed.clone(),
+        ]);
+
+        assert_eq!(
+            store
+                .remote_stops_owed()
+                .iter()
+                .map(|target| target.session_id)
+                .collect::<Vec<_>>(),
+            [restart_owed.session_id],
+            "only the stop an earlier restart owed and its Remote never answered is owed still"
+        );
+        assert_eq!(
+            taken.to_follow,
+            [restart_owed.session_id],
+            "and its Subagent is followed, to tell its Remote the stop once it answers"
+        );
+        assert_eq!(
+            taken.rerecorded,
+            [interrupt_owed.session_id],
+            "the stop an interrupt owed is recorded owed no longer"
+        );
+    }
+
     #[tokio::test]
     async fn taking_up_recorded_remote_subagents_reaps_the_parentless_and_lets_go_of_failed_work() {
         let data_dir = tempfile::tempdir().unwrap();
@@ -2372,22 +2425,20 @@ mod tests {
             "a Subagent whose parent is gone is owed a deletion"
         );
         assert_eq!(
-            taken
-                .to_stop
+            store
+                .remote_stops_owed()
                 .iter()
                 .map(|target| target.session_id)
                 .collect::<Vec<_>>(),
             [working.session_id],
-            "the Remote of work the restart failed is asked to stop it"
+            "the Remote of work the restart failed is owed a stop; \
+             no stop an interrupt owed is owed past a restart"
         );
         assert_eq!(
             taken.to_follow,
-            [watching.session_id],
-            "a settled Subagent that owes more is followed; one let go of is not"
-        );
-        assert!(
-            store.remote_stops_owed().is_empty(),
-            "no stop is owed past a restart"
+            [working.session_id, watching.session_id],
+            "a Subagent owed a stop is followed, to be told it, as is a settled one \
+             that owes more; one settled owing nothing is not"
         );
         let reading = store.remote_subagent_reading(working.session_id).unwrap();
         assert!(

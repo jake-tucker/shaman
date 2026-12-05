@@ -15,9 +15,9 @@
 //! the Remote answers it or its Pairing ends. So is the Subagent of a Session
 //! deleted here while its Remote does not answer. A stop an interrupt here
 //! could not carry to a Remote is owed it likewise, until this Server
-//! restarts or the Pairing ends; so is the stop a restart asks of the Remote
-//! of each Subagent whose stretch it failed, until that Remote answers it
-//! or the Pairing ends.
+//! restarts or the Pairing ends; so is the stop a restart owes the Remote of
+//! each Subagent whose stretch it failed, until that Remote answers it or
+//! the Pairing ends, however often this Server restarts meanwhile.
 //!
 //! A followed Subagent's stream is opened past the last event taken up from
 //! it, so nothing it kept is heard twice or missed, and opened again
@@ -356,10 +356,9 @@ impl SessionOperations {
 
     /// Takes up the brokered Subagents recorded before this Server started,
     /// as [`crate::sessions::SessionStore::take_up_remote_subagents`] does,
-    /// following each wanted followed and asking the Remote of each whose
-    /// stretch the restart failed to stop it — owing it the stop, where it
-    /// does not answer, until it does or its Pairing ends; then lets the
-    /// Broker's Tools reach them.
+    /// following each wanted followed — each whose Remote a restart owes a
+    /// stop among them, so it is told the stop once it answers; then lets
+    /// the Broker's Tools reach them.
     async fn take_up_recorded_remote_subagents(&self) {
         let driven = &self.remote_subagents;
         match driven.repository.remote_subagents().await {
@@ -373,10 +372,6 @@ impl SessionOperations {
                 }
                 for subagent in taken.to_follow {
                     self.follow_remote_subagent(subagent);
-                }
-                for target in taken.to_stop {
-                    let operations = self.clone();
-                    tokio::spawn(async move { operations.stop_or_owe(&target).await });
                 }
             }
             Err(error) => {
